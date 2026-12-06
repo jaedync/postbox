@@ -1,0 +1,11 @@
+/target
+Cargo.lock
+*.db
+*.db-wal
+*.db-shm
+*.sock
+/TASKS.md
+/node_modules
+/dist
+/.env
+.DS_Store
