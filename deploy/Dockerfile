@@ -1,14 +1,15 @@
 # Multi-stage Dockerfile for Postbox (Apache-2.0)
-FROM rust:1.86-slim-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /src
 
-# Build workspace release binary.
-COPY Cargo.toml ./
+# Build workspace release binary with embedded web assets.
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY web ./web
 COPY formal ./formal
 
-RUN cargo build --release --locked --bin postbox 2>/dev/null || cargo build --release --bin postbox
+RUN cargo build --release --locked --bin postbox
 
 FROM debian:bookworm-slim AS runtime
 
