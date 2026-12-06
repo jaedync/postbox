@@ -310,6 +310,7 @@ pub(super) struct RemoteReplyRoute {
     pub(super) reply_to_peer: String,
     pub(super) reply_endpoint: Option<String>,
     pub(super) reply_token: Option<String>,
+    pub(super) created_at: u64,
 }
 
 /// Authenticated caller context resolved from `Authorization: Bearer ...`.

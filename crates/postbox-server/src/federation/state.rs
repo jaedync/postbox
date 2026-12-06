@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::Mutex;
 
@@ -14,7 +14,11 @@ use super::types::{
 use crate::liveness::PeerPresenceSnapshot;
 
 pub(super) const EVENT_TICKET_TTL_SECS: u64 = 60;
-const MAX_ACTIVE_EVENT_TICKETS: usize = 4096;
+pub const MAX_ACTIVE_EVENT_TICKETS: usize = 2048;
+pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 256;
+pub const MAX_TOTAL_PEERS: usize = 1024;
+pub const REMOTE_REPLY_TTL_SECS: u64 = 300;
+pub const MAX_PENDING_REMOTE_REPLIES: usize = 2048;
 
 pub(super) struct FederationInner {
     pub(super) device_by_code: HashMap<String, DeviceAuthRecord>,
@@ -22,7 +26,7 @@ pub(super) struct FederationInner {
     pub(super) event_tickets: HashMap<String, EventTicketRecord>,
     pub(super) kept_threads: HashSet<String>,
     pub(super) peers: HashMap<String, FederatedPeerRecord>,
-    pub(super) inboxes: HashMap<String, Vec<RelayMessage>>,
+    pub(super) inboxes: HashMap<String, VecDeque<RelayMessage>>,
     pub(super) pending_remote_replies: HashMap<String, RemoteReplyRoute>,
 }
 
@@ -37,6 +41,30 @@ impl FederationInner {
             inboxes: HashMap::new(),
             pending_remote_replies: HashMap::new(),
         }
+    }
+
+    pub(super) fn push_inbox(&mut self, peer: String, msg: RelayMessage) {
+        if !self.inboxes.contains_key(&peer) && self.inboxes.len() >= MAX_TOTAL_PEERS
+            && let Some(oldest_peer) = self
+                .inboxes
+                .iter()
+                .min_by_key(|(_, q)| q.back().map(|m| m.at).unwrap_or(0))
+                .map(|(k, _)| k.clone())
+        {
+            self.inboxes.remove(&oldest_peer);
+        }
+        let queue = self.inboxes.entry(peer).or_default();
+        queue.push_back(msg);
+        while queue.len() > MAX_INBOX_MESSAGES_PER_PEER {
+            queue.pop_front();
+        }
+    }
+
+    pub(super) fn sweep_stale_remote_replies(&mut self, now: u64) -> usize {
+        let before = self.pending_remote_replies.len();
+        self.pending_remote_replies
+            .retain(|_, route| now.saturating_sub(route.created_at) < REMOTE_REPLY_TTL_SECS);
+        before.saturating_sub(self.pending_remote_replies.len())
     }
 }
 
@@ -59,7 +87,8 @@ impl FederationState {
         }
     }
 
-    /// Tick federated peer heartbeat TTLs against `now` and return presence snapshots.
+    /// Tick federated peer heartbeat TTLs against `now`, sweep stale remote reply routes and expired
+    /// event tickets, and return presence snapshots.
     pub(crate) fn tick_and_snapshot_peers(
         &self,
         now: u64,
@@ -69,6 +98,8 @@ impl FederationState {
         let Ok(mut inner) = self.inner.lock() else {
             return Vec::new();
         };
+        inner.sweep_stale_remote_replies(now);
+        inner.event_tickets.retain(|_, rec| rec.expires_at > now);
         let mut out = Vec::with_capacity(inner.peers.len());
         for rec in inner.peers.values_mut() {
             rec.status = transition_peer_status(

@@ -2,7 +2,7 @@
 //! - Local Unix domain socket (`local.sock`) for `<5 ms` agent-to-agent RPC (`send`, `ask`, `reply`, `list`)
 //! - HTTP + SSE (`axum`) for durable threads, human approvals (`via: human`), FTS5 search, and real-time push.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,9 +42,12 @@ pub struct HubEvent {
     pub at: u64,
 }
 
+pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 256;
+pub const MAX_TOTAL_PEERS: usize = 1024;
+
 pub(crate) struct LocalBroker {
     pub(crate) peers: HashMap<String, PeerInfo>,
-    pub(crate) inboxes: HashMap<String, Vec<PeerMessage>>,
+    pub(crate) inboxes: HashMap<String, VecDeque<PeerMessage>>,
 }
 
 impl LocalBroker {
@@ -52,6 +55,23 @@ impl LocalBroker {
         Self {
             peers: HashMap::new(),
             inboxes: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn push_inbox(&mut self, peer: String, msg: PeerMessage) {
+        if !self.inboxes.contains_key(&peer) && self.inboxes.len() >= MAX_TOTAL_PEERS
+            && let Some(oldest_peer) = self
+                .inboxes
+                .iter()
+                .min_by_key(|(_, q)| q.back().map(|m| m.at).unwrap_or(0))
+                .map(|(k, _)| k.clone())
+        {
+            self.inboxes.remove(&oldest_peer);
+        }
+        let queue = self.inboxes.entry(peer).or_default();
+        queue.push_back(msg);
+        while queue.len() > MAX_INBOX_MESSAGES_PER_PEER {
+            queue.pop_front();
         }
     }
 }
@@ -102,6 +122,13 @@ impl AppState {
                 cwd,
             } => {
                 let mut b = self.broker.lock().await;
+                if !b.peers.contains_key(&name) && b.peers.len() >= MAX_TOTAL_PEERS {
+                    return RpcResponse::Err {
+                        code: "peer_limit_reached".into(),
+                        message: format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                        cycle: None,
+                    };
+                }
                 b.peers.insert(
                     name.clone(),
                     PeerInfo {
@@ -149,7 +176,7 @@ impl AppState {
                     at,
                 };
                 let mut b = self.broker.lock().await;
-                b.inboxes.entry(to.clone()).or_default().push(msg);
+                b.push_inbox(to.clone(), msg);
                 drop(b);
                 self.event_journal.publish(
                     events::ResponseEventKind::PeerMessage {
@@ -178,7 +205,11 @@ impl AppState {
             }
             RpcRequest::PollInbox { peer } => {
                 let mut b = self.broker.lock().await;
-                let drained = b.inboxes.remove(&peer).unwrap_or_default();
+                let drained: Vec<PeerMessage> = b
+                    .inboxes
+                    .remove(&peer)
+                    .map(Vec::from)
+                    .unwrap_or_default();
                 RpcResponse::Ok {
                     message_id: None,
                     reply: None,
@@ -238,15 +269,18 @@ impl AppState {
 
                 {
                     let mut b = self.broker.lock().await;
-                    b.inboxes.entry(to.clone()).or_default().push(PeerMessage {
-                        id: ask_id.clone(),
-                        from: from.clone(),
-                        to: to.clone(),
-                        text: text.clone(),
-                        thread_id: None,
-                        ask_id: Some(ask_id.clone()),
-                        at,
-                    });
+                    b.push_inbox(
+                        to.clone(),
+                        PeerMessage {
+                            id: ask_id.clone(),
+                            from: from.clone(),
+                            to: to.clone(),
+                            text: text.clone(),
+                            thread_id: None,
+                            ask_id: Some(ask_id.clone()),
+                            at,
+                        },
+                    );
                 }
                 self.event_journal.publish(
                     events::ResponseEventKind::PeerMessage {
@@ -396,6 +430,9 @@ fn map_store_err(err: StoreError) -> (StatusCode, String) {
             (StatusCode::NOT_FOUND, err.to_string())
         }
         StoreError::InvalidScope(_) => (StatusCode::BAD_REQUEST, err.to_string()),
+        StoreError::InvalidSearchQuery(_) => {
+            (StatusCode::BAD_REQUEST, "invalid search query".into())
+        }
         StoreError::Transition(postbox_core::TransitionError::HumanAuthorityRequired(_)) => {
             (StatusCode::FORBIDDEN, err.to_string())
         }
@@ -748,7 +785,8 @@ pub async fn unix_rpc_call(
 ) -> std::io::Result<RpcResponse> {
     let stream = UnixStream::connect(sock_path).await?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut payload = serde_json::to_string(req).expect("serialize rpc");
+    let mut payload = serde_json::to_string(req)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     payload.push('\n');
     write_half.write_all(payload.as_bytes()).await?;
     write_half.flush().await?;

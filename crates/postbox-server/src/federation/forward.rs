@@ -10,6 +10,7 @@ use crate::events::ResponseEventKind;
 use crate::{now_secs, AppState, HubEvent};
 
 use super::peers::deliver_local_message;
+use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
     allow_local_federation, lock_inner, require_relay_principal, validate_endpoint,
@@ -128,12 +129,20 @@ async fn forward_peer_ask(
         Some(ep) if !ep.trim().is_empty() => Some(validate_endpoint(ep)?),
         _ => None,
     };
+    let now = now_secs();
     {
         let mut inner = lock_inner(state)?;
+        inner.sweep_stale_remote_replies(now);
         if inner.pending_remote_replies.contains_key(&correlation_id) {
             return Err((
                 StatusCode::CONFLICT,
                 format!("correlation_id `{correlation_id}` is already active"),
+            ));
+        }
+        if inner.pending_remote_replies.len() >= MAX_PENDING_REMOTE_REPLIES {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many pending remote replies".into(),
             ));
         }
         let (safe_endpoint, safe_token) = if let Some(ep) = validated_reply_endpoint {
@@ -160,6 +169,7 @@ async fn forward_peer_ask(
                 reply_to_peer: from.clone(),
                 reply_endpoint: safe_endpoint,
                 reply_token: safe_token,
+                created_at: now,
             },
         );
     }

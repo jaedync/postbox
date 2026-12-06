@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::{now_secs, AppState};
 
+use super::state::MAX_TOTAL_PEERS;
 use super::types::{
     transition_peer_status, FederatedPeerRecord, PeerEvent, PeerStatus, PeerTransport, PeerView,
     RelayMessage,
@@ -55,7 +56,7 @@ pub(super) async fn deliver_local_message(
 ) -> Result<(), (StatusCode, String)> {
     {
         let mut inner = lock_inner(state)?;
-        inner.inboxes.entry(msg.to.clone()).or_default().push(msg.clone());
+        inner.push_inbox(msg.to.clone(), msg.clone());
     }
 
     // Bridge to local Unix-socket broker only for peers not already reading HTTP inbox,
@@ -63,15 +64,18 @@ pub(super) async fn deliver_local_message(
     if let Some((short_name, _)) = msg.to.split_once('@') {
         let mut b = state.broker.lock().await;
         if b.peers.contains_key(short_name) {
-            b.inboxes.entry(short_name.to_string()).or_default().push(PeerMessage {
-                id: msg.id,
-                from: msg.from,
-                to: msg.to,
-                text: msg.text,
-                thread_id: msg.thread_id,
-                ask_id: Some(msg.correlation_id),
-                at: msg.at,
-            });
+            b.push_inbox(
+                short_name.to_string(),
+                PeerMessage {
+                    id: msg.id,
+                    from: msg.from,
+                    to: msg.to,
+                    text: msg.text,
+                    thread_id: msg.thread_id,
+                    ask_id: Some(msg.correlation_id),
+                    at: msg.at,
+                },
+            );
         }
     }
     Ok(())
@@ -117,13 +121,17 @@ pub(super) async fn register_peer(
 
     let view = {
         let mut inner = lock_inner(&state)?;
-        if let Some(existing) = inner.peers.get(&address)
-            && !is_human
-            && existing.owner_principal_id != caller_id
-        {
+        if let Some(existing) = inner.peers.get(&address) {
+            if !is_human && existing.owner_principal_id != caller_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("peer `{address}` is owned by another principal"),
+                ));
+            }
+        } else if inner.peers.len() >= MAX_TOTAL_PEERS {
             return Err((
-                StatusCode::FORBIDDEN,
-                format!("peer `{address}` is owned by another principal"),
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("peer registry full (max {MAX_TOTAL_PEERS})"),
             ));
         }
         let next_status = inner
@@ -159,17 +167,19 @@ pub(super) async fn register_peer(
     // Bridge local peers into the Unix-socket broker registry.
     if transport == PeerTransport::LocalUnix {
         let mut b = state.broker.lock().await;
-        b.peers.insert(
-            address.clone(),
-            PeerInfo {
-                id: address,
-                name,
-                machine,
-                status: "online".into(),
-                cwd,
-                last_seen_at: now,
-            },
-        );
+        if b.peers.contains_key(&address) || b.peers.len() < crate::MAX_TOTAL_PEERS {
+            b.peers.insert(
+                address.clone(),
+                PeerInfo {
+                    id: address,
+                    name,
+                    machine,
+                    status: "online".into(),
+                    cwd,
+                    last_seen_at: now,
+                },
+            );
+        }
     }
 
     Ok(Json(view))
@@ -334,6 +344,12 @@ pub(super) async fn heartbeat_peer(
             }
         }
         if !updated {
+            if inner.peers.len() >= MAX_TOTAL_PEERS {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                ));
+            }
             let addr = if resolved.contains('@') {
                 resolved.clone()
             } else {
@@ -407,6 +423,12 @@ pub(super) async fn disconnect_peer(
             }
         }
         if !updated {
+            if inner.peers.len() >= MAX_TOTAL_PEERS {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                ));
+            }
             let addr = if resolved.contains('@') {
                 resolved.clone()
             } else {

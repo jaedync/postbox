@@ -542,8 +542,20 @@ async fn run_serve(
         loop {
             tick.tick().await;
             let now = now_secs();
-            if let Ok(mut s) = sweep_state.store.lock() {
-                let _ = s.sweep_due(now);
+            match sweep_state.store.lock() {
+                Ok(mut s) => match s.sweep_due_detailed(now) {
+                    Ok(report) => {
+                        for (thread_id, err) in report.errors {
+                            tracing::warn!(thread_id = %thread_id, error = %err, "lease sweep skipped failing thread");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("lease sweep query failed: {e}");
+                    }
+                },
+                Err(e) => {
+                    tracing::error!("lease sweeper failed to lock store mutex: {e}");
+                }
             }
             let _ = sweep_state.sweep_liveness(now).await;
         }
