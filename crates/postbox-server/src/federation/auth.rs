@@ -225,24 +225,12 @@ pub(super) struct CreateTokenBody {
     principal_id: Option<String>,
 }
 
-fn sweep_expired_devices(inner: &mut FederationInner, now: u64) {
-    let expired_codes: Vec<String> = inner
-        .device_by_code
-        .iter()
-        .filter_map(|(code, rec)| {
-            let expired = matches!(rec.state, DeviceAuthState::Pending { expires_at } if now >= expires_at)
-                || (matches!(rec.state, DeviceAuthState::Expired | DeviceAuthState::Denied)
-                    && now >= rec.expires_at.saturating_add(300));
-            if expired && now >= rec.expires_at.saturating_add(300) {
-                Some(code.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    for code in expired_codes {
-        inner.device_by_code.remove(&code);
-    }
+pub(super) fn sweep_expired_devices(inner: &mut FederationInner, now: u64) {
+    inner.device_by_code.retain(|_, rec| {
+        let pending_expired =
+            matches!(rec.state, DeviceAuthState::Pending { expires_at } if now >= expires_at);
+        !pending_expired && now < rec.expires_at
+    });
     let valid_codes: std::collections::HashSet<&String> = inner.device_by_code.keys().collect();
     inner
         .device_code_by_user

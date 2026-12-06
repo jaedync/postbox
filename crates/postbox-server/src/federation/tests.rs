@@ -188,3 +188,129 @@ async fn http_client_caps_response_reads_at_1_mib() {
     );
     srv.abort();
 }
+
+#[test]
+fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
+    use super::auth::sweep_expired_devices;
+    use super::state::{MAX_INBOX_MESSAGES_PER_PEER, MAX_TOTAL_PEERS};
+    use super::types::{DeviceAuthRecord, RemoteReplyRoute};
+
+    let fed = FederationState::new();
+
+    // 1. SSE tickets cap at 2,048 and expired tickets are swept on mint.
+    for _ in 0..2048 {
+        fed.mint_event_ticket(TokenScope::Read, "r1".into(), 100)
+            .expect("mint under cap");
+    }
+    assert_eq!(
+        fed.mint_event_ticket(TokenScope::Read, "r1".into(), 100),
+        Err(axum::http::StatusCode::TOO_MANY_REQUESTS)
+    );
+    // After TTL (60s), minting sweeps expired tickets and succeeds.
+    assert!(fed
+        .mint_event_ticket(TokenScope::Read, "r1".into(), 200)
+        .is_ok());
+
+    // 2. Expired device codes (including approved/pending past expires_at) are swept immediately.
+    {
+        let mut inner = fed.inner.lock().unwrap();
+        inner.device_by_code.insert(
+            "dev-old".into(),
+            DeviceAuthRecord {
+                requested_scope: TokenScope::Agent,
+                label: "old".into(),
+                created_at: 10,
+                expires_at: 100,
+                state: DeviceAuthState::Pending { expires_at: 100 },
+                plaintext_token: None,
+            },
+        );
+        inner.device_code_by_user.insert("OLD-1".into(), "dev-old".into());
+        inner.device_by_code.insert(
+            "dev-fresh".into(),
+            DeviceAuthRecord {
+                requested_scope: TokenScope::Agent,
+                label: "fresh".into(),
+                created_at: 50,
+                expires_at: 300,
+                state: DeviceAuthState::Pending { expires_at: 300 },
+                plaintext_token: None,
+            },
+        );
+        inner.device_code_by_user.insert("NEW-1".into(), "dev-fresh".into());
+        sweep_expired_devices(&mut inner, 100);
+        assert!(!inner.device_by_code.contains_key("dev-old"));
+        assert!(!inner.device_code_by_user.contains_key("OLD-1"));
+        assert!(inner.device_by_code.contains_key("dev-fresh"));
+        assert!(inner.device_code_by_user.contains_key("NEW-1"));
+    }
+
+    // 3. Stale pending_remote_replies older than 300s are swept during liveness ticks.
+    {
+        let mut inner = fed.inner.lock().unwrap();
+        inner.pending_remote_replies.insert(
+            "stale-ask".into(),
+            RemoteReplyRoute {
+                reply_to_peer: "a@m1".into(),
+                reply_endpoint: None,
+                reply_token: None,
+                created_at: 100,
+            },
+        );
+        inner.pending_remote_replies.insert(
+            "fresh-ask".into(),
+            RemoteReplyRoute {
+                reply_to_peer: "b@m1".into(),
+                reply_endpoint: None,
+                reply_token: None,
+                created_at: 350,
+            },
+        );
+    }
+    fed.tick_and_snapshot_peers(401, 60, 180);
+    {
+        let inner = fed.inner.lock().unwrap();
+        assert!(!inner.pending_remote_replies.contains_key("stale-ask"));
+        assert!(inner.pending_remote_replies.contains_key("fresh-ask"));
+    }
+
+    // 4. Federation inbox caps both per-peer (256) and total distinct peers (1,024).
+    {
+        let mut inner = fed.inner.lock().unwrap();
+        for p in 0..(MAX_TOTAL_PEERS + 10) {
+            inner.push_inbox(
+                format!("peer-{p}@m1"),
+                RelayMessage {
+                    id: format!("id-{p}"),
+                    correlation_id: format!("c-{p}"),
+                    from: "sender@m1".into(),
+                    to: format!("peer-{p}@m1"),
+                    text: "hi".into(),
+                    thread_id: None,
+                    kind: "send".into(),
+                    at: p as u64,
+                },
+            );
+        }
+        assert_eq!(inner.inboxes.len(), MAX_TOTAL_PEERS);
+
+        for m in 0..(MAX_INBOX_MESSAGES_PER_PEER + 20) {
+            inner.push_inbox(
+                "hot@m1".into(),
+                RelayMessage {
+                    id: format!("m-{m}"),
+                    correlation_id: format!("mc-{m}"),
+                    from: "sender@m1".into(),
+                    to: "hot@m1".into(),
+                    text: format!("body-{m}"),
+                    thread_id: None,
+                    kind: "send".into(),
+                    at: 10_000 + m as u64,
+                },
+            );
+        }
+        let q = inner.inboxes.get("hot@m1").unwrap();
+        assert_eq!(q.len(), MAX_INBOX_MESSAGES_PER_PEER);
+        assert_eq!(q.front().unwrap().text, "body-20");
+    }
+}

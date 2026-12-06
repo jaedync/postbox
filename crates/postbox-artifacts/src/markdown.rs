@@ -259,34 +259,536 @@ fn strip_ol_prefix(trimmed: &str) -> Option<&str> {
     }
 }
 
-/// Sanitize raw HTML by stripping active tags (`script`, `iframe`, `object`, `embed`, `form`),
-/// inline `on*` event handlers, and `javascript:`/`vbscript:` URI attributes.
+const ALLOWED_TAGS: &[&str] = &[
+    "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre",
+    "code", "em", "strong", "del", "a", "img", "table", "thead", "tbody", "tr", "th", "td", "span",
+    "div", "figure", "figcaption", "details", "summary",
+];
+
+const STRIPPED_BODY_TAGS: &[&str] = &[
+    "script", "style", "iframe", "object", "svg", "math", "form", "applet", "noscript", "template",
+    "textarea",
+];
+
+fn is_allowed_tag(tag: &str) -> bool {
+    ALLOWED_TAGS.contains(&tag)
+}
+
+fn is_void_allowed_tag(tag: &str) -> bool {
+    matches!(tag, "br" | "hr" | "img")
+}
+
+fn is_stripped_body_tag(tag: &str) -> bool {
+    STRIPPED_BODY_TAGS.contains(&tag)
+}
+
+fn is_raw_text_stripped_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style")
+}
+
+fn decode_named_entity(name: &str) -> Option<char> {
+    match name.to_ascii_lowercase().as_str() {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "colon" => Some(':'),
+        "tab" => Some('\t'),
+        "newline" => Some('\n'),
+        "nbsp" => Some('\u{00A0}'),
+        "sol" => Some('/'),
+        "bsol" => Some('\\'),
+        "semi" => Some(';'),
+        "lpar" => Some('('),
+        "rpar" => Some(')'),
+        "num" => Some('#'),
+        "equals" => Some('='),
+        _ => None,
+    }
+}
+
+fn parse_numeric_entity(part: &str, radix: u32, prefix_len: usize) -> Option<(char, usize)> {
+    let len = part
+        .bytes()
+        .take_while(|b| (radix == 16 && b.is_ascii_hexdigit()) || (radix == 10 && b.is_ascii_digit()))
+        .count();
+    if len == 0 {
+        return None;
+    }
+    let digits = part[..len].trim_start_matches('0');
+    let code = if digits.is_empty() {
+        0u32
+    } else {
+        u32::from_str_radix(digits, radix).ok()?
+    };
+    let ch = char::from_u32(code)?;
+    let semi = usize::from(part.as_bytes().get(len) == Some(&b';'));
+    Some((ch, prefix_len + len + semi))
+}
+
+/// Decode HTML numeric (`&#97;`, `&#x61;`, with or without `;`) and named entities.
+fn decode_html_entities(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some((decoded, consumed)) = parse_entity_at(&input[i..])
+        {
+            out.push(decoded);
+            i += consumed;
+        } else {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn parse_entity_at(slice: &str) -> Option<(char, usize)> {
+    let rest = slice.strip_prefix('&')?;
+    if let Some(hex_part) = rest.strip_prefix("#x").or_else(|| rest.strip_prefix("#X")) {
+        return parse_numeric_entity(hex_part, 16, 3);
+    }
+    if let Some(dec_part) = rest.strip_prefix('#') {
+        return parse_numeric_entity(dec_part, 10, 2);
+    }
+    let name_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if name_len > 0 && rest.as_bytes().get(name_len) == Some(&b';') {
+        return decode_named_entity(&rest[..name_len]).map(|ch| (ch, name_len + 2));
+    }
+    None
+}
+
+fn is_safe_sanitized_link_url(decoded: &str) -> bool {
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("//") {
+        return false;
+    }
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with('#')
+    {
+        return true;
+    }
+    !lower.contains(':')
+}
+
+fn is_safe_sanitized_image_url(decoded: &str) -> bool {
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+    ] {
+        if let Some(payload) = lower.strip_prefix(prefix) {
+            return !payload.is_empty()
+                && payload
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b' '));
+        }
+    }
+    if lower.starts_with("mailto:") {
+        return false;
+    }
+    is_safe_sanitized_link_url(trimmed)
+}
+
+fn is_safe_class_attr(decoded: &str) -> bool {
+    let trimmed = decoded.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+}
+
+fn is_safe_dimension(decoded: &str) -> bool {
+    let trimmed = decoded.trim();
+    !trimmed.is_empty() && trimmed.len() <= 5 && trimmed.chars().all(|c| c.is_ascii_digit())
+}
+
+fn filter_allowed_attrs(tag: &str, raw_attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (name, raw_val) in raw_attrs {
+        if kept.iter().any(|(existing, _)| existing == name) {
+            continue;
+        }
+        let decoded = decode_html_entities(raw_val);
+        let accepted = match (tag, name.as_str()) {
+            ("a", "href") => is_safe_sanitized_link_url(&decoded).then(|| decoded.trim().to_string()),
+            ("img", "src") => {
+                is_safe_sanitized_image_url(&decoded).then(|| decoded.trim().to_string())
+            }
+            ("img", "alt") => Some(decoded),
+            ("img", "width" | "height") => {
+                is_safe_dimension(&decoded).then(|| decoded.trim().to_string())
+            }
+            (_, "title") => Some(decoded),
+            (_, "class") => is_safe_class_attr(&decoded).then(|| decoded.trim().to_string()),
+            _ => None,
+        };
+        if let Some(val) = accepted {
+            kept.push((name.clone(), val));
+        }
+    }
+    kept
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlScanState {
+    Text,
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    AttrValueDouble,
+    AttrValueSingle,
+    AttrValueUnquoted,
+    BogusMarkup,
+    Comment,
+}
+
+struct HtmlSanitizer {
+    state: HtmlScanState,
+    out: String,
+    tag_name: String,
+    is_end_tag: bool,
+    self_closing: bool,
+    attrs: Vec<(String, String)>,
+    attr_name: String,
+    attr_val: String,
+    skip_stack: Vec<String>,
+}
+
+impl HtmlSanitizer {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: HtmlScanState::Text,
+            out: String::with_capacity(cap),
+            tag_name: String::new(),
+            is_end_tag: false,
+            self_closing: false,
+            attrs: Vec::new(),
+            attr_name: String::new(),
+            attr_val: String::new(),
+            skip_stack: Vec::new(),
+        }
+    }
+
+    fn is_skipping(&self) -> bool {
+        !self.skip_stack.is_empty()
+    }
+
+    fn push_attr(&mut self) {
+        if !self.attr_name.is_empty() {
+            let name = std::mem::take(&mut self.attr_name);
+            let val = std::mem::take(&mut self.attr_val);
+            self.attrs.push((name, val));
+        }
+    }
+
+    fn emit_tag(&mut self) {
+        let tag = std::mem::take(&mut self.tag_name);
+        let attrs = std::mem::take(&mut self.attrs);
+        let is_end = self.is_end_tag;
+        let self_closing = self.self_closing;
+        self.is_end_tag = false;
+        self.self_closing = false;
+
+        if tag.is_empty() {
+            return;
+        }
+        if let Some(top) = self.skip_stack.last() {
+            if is_end && *top == tag {
+                self.skip_stack.pop();
+            } else if !is_end && *top == tag && !self_closing {
+                self.skip_stack.push(tag);
+            }
+            return;
+        }
+        if is_stripped_body_tag(&tag) {
+            if !is_end && !(self_closing && matches!(tag.as_str(), "svg" | "math")) {
+                self.skip_stack.push(tag);
+            }
+            return;
+        }
+        if !is_allowed_tag(&tag) {
+            return;
+        }
+        if is_end {
+            if !is_void_allowed_tag(&tag) {
+                self.out.push_str("</");
+                self.out.push_str(&tag);
+                self.out.push('>');
+            }
+            return;
+        }
+        self.out.push('<');
+        self.out.push_str(&tag);
+        for (k, v) in filter_allowed_attrs(&tag, &attrs) {
+            self.out.push(' ');
+            self.out.push_str(&k);
+            self.out.push_str("=\"");
+            self.out.push_str(&escape_html(&v));
+            self.out.push('"');
+        }
+        self.out.push('>');
+    }
+
+    fn run(mut self, html: &str) -> String {
+        let bytes = html.as_bytes();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            // Raw-text stripped elements (`script`, `style`) consume everything until `</tag>`.
+            if self.state == HtmlScanState::Text
+                && let Some(top) = self.skip_stack.last()
+                && is_raw_text_stripped_tag(top)
+            {
+                if let Some(consumed) = match_raw_end_tag(&html[i..], top) {
+                    self.skip_stack.pop();
+                    i += consumed;
+                } else {
+                    let ch = html[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+
+            if self.state == HtmlScanState::Comment {
+                if html[i..].starts_with("-->") {
+                    i += 3;
+                    self.state = HtmlScanState::Text;
+                } else {
+                    let ch = html[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+
+            let ch = html[i..].chars().next().unwrap_or('\0');
+            if self.state == HtmlScanState::TagOpen && ch == '!' {
+                if html[i + 1..].starts_with("--") {
+                    self.state = HtmlScanState::Comment;
+                    i += 3;
+                } else {
+                    self.state = HtmlScanState::BogusMarkup;
+                    i += 1;
+                }
+                continue;
+            }
+
+            let reprocess = self.step_char(ch);
+            if !reprocess {
+                i += ch.len_utf8();
+            }
+        }
+        self.out
+    }
+
+    fn step_char(&mut self, ch: char) -> bool {
+        match self.state {
+            HtmlScanState::Text => {
+                if ch == '<' {
+                    self.state = HtmlScanState::TagOpen;
+                } else if !self.is_skipping() {
+                    if ch == '>' {
+                        self.out.push_str("&gt;");
+                    } else {
+                        self.out.push(ch);
+                    }
+                }
+            }
+            HtmlScanState::TagOpen => match ch {
+                '/' => {
+                    self.is_end_tag = true;
+                    self.state = HtmlScanState::EndTagOpen;
+                }
+                '?' => self.state = HtmlScanState::BogusMarkup,
+                c if c.is_ascii_alphabetic() => {
+                    self.tag_name.clear();
+                    self.attrs.clear();
+                    self.is_end_tag = false;
+                    self.self_closing = false;
+                    self.tag_name.push(c.to_ascii_lowercase());
+                    self.state = HtmlScanState::TagName;
+                }
+                _ => {
+                    if !self.is_skipping() {
+                        self.out.push_str("&lt;");
+                    }
+                    self.state = HtmlScanState::Text;
+                    return true;
+                }
+            },
+            HtmlScanState::EndTagOpen => match ch {
+                c if c.is_ascii_alphabetic() => {
+                    self.tag_name.clear();
+                    self.attrs.clear();
+                    self.is_end_tag = true;
+                    self.self_closing = false;
+                    self.tag_name.push(c.to_ascii_lowercase());
+                    self.state = HtmlScanState::TagName;
+                }
+                '>' => self.state = HtmlScanState::Text,
+                _ => self.state = HtmlScanState::BogusMarkup,
+            },
+            HtmlScanState::TagName => match ch {
+                c if c.is_ascii_alphanumeric() || c == '-' || c == ':' => {
+                    self.tag_name.push(c.to_ascii_lowercase());
+                }
+                c if c.is_ascii_whitespace() => self.state = HtmlScanState::BeforeAttrName,
+                '/' => {
+                    self.self_closing = true;
+                    self.state = HtmlScanState::BeforeAttrName;
+                }
+                '>' => {
+                    self.emit_tag();
+                    self.state = HtmlScanState::Text;
+                }
+                _ => self.state = HtmlScanState::BeforeAttrName,
+            },
+            HtmlScanState::BeforeAttrName => match ch {
+                c if c.is_ascii_whitespace() => {}
+                '/' => self.self_closing = true,
+                '>' => {
+                    self.emit_tag();
+                    self.state = HtmlScanState::Text;
+                }
+                c => {
+                    self.self_closing = false;
+                    self.attr_name.clear();
+                    self.attr_val.clear();
+                    self.attr_name.push(c.to_ascii_lowercase());
+                    self.state = HtmlScanState::AttrName;
+                }
+            },
+            HtmlScanState::AttrName => match ch {
+                '=' => self.state = HtmlScanState::BeforeAttrValue,
+                c if c.is_ascii_whitespace() => self.state = HtmlScanState::AfterAttrName,
+                '/' => {
+                    self.push_attr();
+                    self.self_closing = true;
+                    self.state = HtmlScanState::BeforeAttrName;
+                }
+                '>' => {
+                    self.push_attr();
+                    self.emit_tag();
+                    self.state = HtmlScanState::Text;
+                }
+                c => self.attr_name.push(c.to_ascii_lowercase()),
+            },
+            HtmlScanState::AfterAttrName => match ch {
+                c if c.is_ascii_whitespace() => {}
+                '=' => self.state = HtmlScanState::BeforeAttrValue,
+                '/' => {
+                    self.push_attr();
+                    self.self_closing = true;
+                    self.state = HtmlScanState::BeforeAttrName;
+                }
+                '>' => {
+                    self.push_attr();
+                    self.emit_tag();
+                    self.state = HtmlScanState::Text;
+                }
+                c => {
+                    self.push_attr();
+                    self.attr_name.push(c.to_ascii_lowercase());
+                    self.state = HtmlScanState::AttrName;
+                }
+            },
+            HtmlScanState::BeforeAttrValue => match ch {
+                c if c.is_ascii_whitespace() => {}
+                '"' => self.state = HtmlScanState::AttrValueDouble,
+                '\'' => self.state = HtmlScanState::AttrValueSingle,
+                '>' => {
+                    self.push_attr();
+                    self.emit_tag();
+                    self.state = HtmlScanState::Text;
+                }
+                c => {
+                    self.attr_val.push(c);
+                    self.state = HtmlScanState::AttrValueUnquoted;
+                }
+            },
+            HtmlScanState::AttrValueDouble => {
+                if ch == '"' {
+                    self.push_attr();
+                    self.state = HtmlScanState::BeforeAttrName;
+                } else {
+                    self.attr_val.push(ch);
+                }
+            }
+            HtmlScanState::AttrValueSingle => {
+                if ch == '\'' {
+                    self.push_attr();
+                    self.state = HtmlScanState::BeforeAttrName;
+                } else {
+                    self.attr_val.push(ch);
+                }
+            }
+            HtmlScanState::AttrValueUnquoted => match ch {
+                c if c.is_ascii_whitespace() => {
+                    self.push_attr();
+                    self.state = HtmlScanState::BeforeAttrName;
+                }
+                '>' => {
+                    self.push_attr();
+                    self.emit_tag();
+                    self.state = HtmlScanState::Text;
+                }
+                c => self.attr_val.push(c),
+            },
+            HtmlScanState::BogusMarkup => {
+                if ch == '>' {
+                    self.state = HtmlScanState::Text;
+                }
+            }
+            HtmlScanState::Comment => {}
+        }
+        false
+    }
+}
+
+fn match_raw_end_tag(slice: &str, expected_tag: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let prefix_len = 2 + expected_tag.len();
+    if bytes.len() < prefix_len + 1 || bytes[0] != b'<' || bytes[1] != b'/' {
+        return None;
+    }
+    if !bytes[2..prefix_len].eq_ignore_ascii_case(expected_tag.as_bytes()) {
+        return None;
+    }
+    let next = bytes[prefix_len];
+    if !next.is_ascii_whitespace() && next != b'>' && next != b'/' {
+        return None;
+    }
+    let close_rel = slice[prefix_len..].find('>')?;
+    Some(prefix_len + close_rel + 1)
+}
+
+/// Sanitize raw HTML using a strict state-machine tokenizer and tag/attribute allowlist.
+/// Strips dangerous elements with their bodies and decodes HTML entities before URL scheme checks.
 pub fn sanitize_html(html: &str) -> String {
-    static DANGEROUS_BLOCKS: OnceLock<Regex> = OnceLock::new();
-    static DANGEROUS_SELF: OnceLock<Regex> = OnceLock::new();
-    static EVENT_ATTRS: OnceLock<Regex> = OnceLock::new();
-    static JS_URI_ATTRS: OnceLock<Regex> = OnceLock::new();
-
-    let blocks = DANGEROUS_BLOCKS.get_or_init(|| {
-        Regex::new(r"(?is)<(script|iframe|object|applet|form)\b[^>]*>.*?</(script|iframe|object|applet|form)>")
-            .expect("valid regex")
-    });
-    let self_tags = DANGEROUS_SELF.get_or_init(|| {
-        Regex::new(r"(?is)</?(script|iframe|object|embed|applet|base|form)\b[^>]*>")
-            .expect("valid regex")
-    });
-    let event_attrs = EVENT_ATTRS.get_or_init(|| {
-        Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).expect("valid regex")
-    });
-    let js_uris = JS_URI_ATTRS.get_or_init(|| {
-        Regex::new(r#"(?i)\b(href|src|action|xlink:href)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html)[^"]*"|'\s*(?:javascript|vbscript|data:text/html)[^']*')"#)
-            .expect("valid regex")
-    });
-
-    let s = blocks.replace_all(html, "");
-    let s = self_tags.replace_all(&s, "");
-    let s = event_attrs.replace_all(&s, "");
-    js_uris.replace_all(&s, r##"$1="#""##).into_owned()
+    HtmlSanitizer::new(html.len()).run(html)
 }
 
 fn detect_image_mime(path: &Path, bytes: &[u8]) -> Result<(&'static str, bool), ArtifactError> {
@@ -364,7 +866,7 @@ pub fn export_offline_html(title: &str, kind: ArtifactKind, body_html: &str) -> 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>{safe_title}</title>
 <style>
 :root {{ color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
@@ -459,7 +961,134 @@ Hello **world** and `code`.
         let doc = export_offline_html("Demo <1>", ArtifactKind::Markdown, "<p>Body</p>");
         assert!(doc.starts_with("<!DOCTYPE html>"));
         assert!(doc.contains("Demo &lt;1&gt;"));
-        assert!(doc.contains("Content-Security-Policy"));
+        assert!(doc.contains(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+        ));
+        assert!(!doc.contains("img-src data: https:"));
         assert!(doc.contains("<p>Body</p>"));
+    }
+
+    #[test]
+    fn sanitize_html_neutralizes_all_m3_xss_bypass_vectors() {
+        // 1. Slash-separated event handler without whitespace.
+        let v1 = sanitize_html(r#"<img src="x"/onerror=alert(1)>"#);
+        assert!(!v1.to_ascii_lowercase().contains("onerror"), "v1: {v1}");
+        assert!(!v1.contains("alert(1)"), "v1: {v1}");
+        assert!(v1.contains(r#"<img src="x">"#), "v1: {v1}");
+
+        // 2. Unquoted javascript: href.
+        let v2 = sanitize_html(r#"<a href=javascript:alert(1)>click</a>"#);
+        assert!(!v2.to_ascii_lowercase().contains("javascript"), "v2: {v2}");
+        assert!(!v2.contains("href="), "v2: {v2}");
+        assert!(v2.contains("click"), "v2: {v2}");
+
+        // 3. Entity-encoded and control-char obfuscated javascript: href.
+        let v3 = sanitize_html(r#"<a href="jav&#x61;script:alert(1)">click</a>"#);
+        assert!(!v3.contains("href="), "v3: {v3}");
+        assert!(!v3.to_ascii_lowercase().contains("alert"), "v3: {v3}");
+
+        let v3b = sanitize_html(
+            r#"<a href="&#106;&#97;&#118;&#97;&#115;&#99;&#114;&#105;&#112;&#116;&colon;alert(1)">x</a>"#,
+        );
+        assert!(!v3b.contains("href="), "v3b: {v3b}");
+
+        let v3c = sanitize_html(r#"<a href="jav&#x09;ascript:alert(1)">x</a>"#);
+        assert!(!v3c.contains("href="), "v3c: {v3c}");
+
+        let v3d = sanitize_html(r#"<a href="jav&#97script:alert(1)">x</a>"#);
+        assert!(!v3d.contains("href="), "v3d: {v3d}");
+
+        // 4. SVG with animate javascript: payload (stripped including body).
+        let v4 = sanitize_html(r#"<p>Before</p><svg><animate values="javascript:alert(1)"></svg><p>After</p>"#);
+        assert!(!v4.to_ascii_lowercase().contains("<svg"), "v4: {v4}");
+        assert!(!v4.to_ascii_lowercase().contains("animate"), "v4: {v4}");
+        assert!(!v4.to_ascii_lowercase().contains("javascript"), "v4: {v4}");
+        assert!(v4.contains("<p>Before</p>"), "v4: {v4}");
+        assert!(v4.contains("<p>After</p>"), "v4: {v4}");
+
+        // 5. Meta refresh redirect (void dangerous tag stripped without eating body).
+        let v5 = sanitize_html(
+            r#"<meta http-equiv=refresh content="0;url=https://evil.example"><p>Kept</p>"#,
+        );
+        assert!(!v5.to_ascii_lowercase().contains("<meta"), "v5: {v5}");
+        assert!(!v5.contains("evil.example"), "v5: {v5}");
+        assert!(v5.contains("<p>Kept</p>"), "v5: {v5}");
+    }
+
+    #[test]
+    fn sanitize_html_strips_dangerous_bodies_and_preserves_safe_allowlist() {
+        let dirty = concat!(
+            "<!-- secret comment -->",
+            "<style>body{display:none}</style>",
+            "<iframe src=\"https://evil.example\">inside iframe</iframe>",
+            "<object data=\"x\">inside obj</object>",
+            "<math><mtext>inside math</mtext></math>",
+            "<form action=\"/steal\"><input name=\"tok\"></form>",
+            "<base href=\"https://evil.example\">",
+            "<link rel=\"stylesheet\" href=\"https://evil.example/a.css\">",
+            "<embed src=\"https://evil.example/e.swf\">",
+            "<img src=\"data:image/svg+xml;base64,PHN2Zy8+\">",
+            "<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"ok\" width=\"64\" height=\"32\">",
+            "<a href=\"https://example.org/docs\" title=\"Docs\" class=\"nav-link\" data-x=\"1\">Docs</a>",
+            "<a href=\"mailto:info@example.org\">Mail</a>",
+            "<a href=\"./rel/path\">Rel</a>",
+            "<details><summary>More</summary><table><thead><tr><th>H</th></tr></thead><tbody><tr><td>V</td></tr></tbody></table></details>"
+        );
+        let clean = sanitize_html(dirty);
+        for forbidden in [
+            "secret comment",
+            "<style",
+            "display:none",
+            "<iframe",
+            "inside iframe",
+            "<object",
+            "inside obj",
+            "<math",
+            "inside math",
+            "<form",
+            "<input",
+            "<base",
+            "<link",
+            "<embed",
+            "image/svg+xml",
+            "data-x=",
+        ] {
+            assert!(
+                !clean.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
+                "forbidden `{forbidden}` leaked into: {clean}"
+            );
+        }
+        assert!(clean.contains(r#"<img src="data:image/png;base64,iVBORw0KGgo=" alt="ok" width="64" height="32">"#), "clean: {clean}");
+        assert!(clean.contains(r#"<a href="https://example.org/docs" title="Docs" class="nav-link">Docs</a>"#), "clean: {clean}");
+        assert!(clean.contains(r#"<a href="mailto:info@example.org">Mail</a>"#), "clean: {clean}");
+        assert!(clean.contains(r#"<a href="./rel/path">Rel</a>"#), "clean: {clean}");
+        assert!(clean.contains("<details><summary>More</summary><table><thead><tr><th>H</th></tr></thead><tbody><tr><td>V</td></tr></tbody></table></details>"), "clean: {clean}");
+    }
+
+    #[test]
+    fn sanitize_html_property_fuzz_never_panics_or_emits_active_payloads() {
+        let fragments = [
+            "<p>", "</p>", "<img src=\"x\"/onerror=alert(1)>", "<script>alert(1)</script>",
+            "<svg><animate values=\"javascript:alert(1)\"></svg>", "<a href=javascript:x>",
+            "<a href=\"jav&#x61;script:alert(1)\">", "<meta http-equiv=refresh content=0>",
+            "<!-- comment -->", "</script>", "<div class=\"ok\" onclick='x'>", "</div>",
+            "<", ">", "\"", "'", "/", "&colon;", "&#x09;", "hello",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..200 {
+            let mut doc = String::new();
+            for _ in 0..10 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                doc.push_str(fragments[(seed as usize) % fragments.len()]);
+            }
+            let out = sanitize_html(&doc);
+            let lower = out.to_ascii_lowercase();
+            assert!(!lower.contains("<script"), "leaked script: {out}");
+            assert!(!lower.contains("<svg"), "leaked svg: {out}");
+            assert!(!lower.contains("<meta"), "leaked meta: {out}");
+            assert!(!lower.contains("onerror="), "leaked onerror: {out}");
+            assert!(!lower.contains("onclick="), "leaked onclick: {out}");
+            assert!(!lower.contains("javascript:"), "leaked javascript: {out}");
+        }
     }
 }

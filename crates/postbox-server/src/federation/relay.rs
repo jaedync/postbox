@@ -568,15 +568,22 @@ pub(super) async fn peer_inbox(
     let principal = require_relay_principal(&state, &headers)?;
     enforce_agent_identity(&principal, &peer, "peer")?;
 
-    let mut messages = {
+    let mut messages: Vec<RelayMessage> = {
         let mut inner = lock_inner(&state)?;
-        inner.inboxes.remove(&peer).unwrap_or_default()
+        inner
+            .inboxes
+            .remove(&peer)
+            .map(Vec::from)
+            .unwrap_or_default()
     };
 
     // Also drain any messages queued on the local Unix-socket broker for this peer.
     let unix_msgs: Vec<PeerMessage> = {
         let mut b = state.broker.lock().await;
-        b.inboxes.remove(&peer).unwrap_or_default()
+        b.inboxes
+            .remove(&peer)
+            .map(Vec::from)
+            .unwrap_or_default()
     };
     for m in unix_msgs {
         messages.push(RelayMessage {

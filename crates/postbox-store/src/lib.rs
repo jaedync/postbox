@@ -101,8 +101,16 @@ pub enum StoreError {
     HumanTokenAlreadyExists,
     #[error("invalid token scope `{0}`")]
     InvalidScope(String),
+    #[error("invalid search query: {0}")]
+    InvalidSearchQuery(String),
     #[error("invalid token")]
     Unauthorized,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SweepReport {
+    pub changed: Vec<String>,
+    pub errors: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +165,20 @@ fn phase_label(state: &ThreadState) -> &'static str {
         ThreadState::WaitingAgent { .. } => "waiting_agent",
         ThreadState::Snoozed { .. } => "snoozed",
         ThreadState::Settled => "settled",
+    }
+}
+
+fn map_fts5_err(err: rusqlite::Error) -> StoreError {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("fts5: syntax error")
+        || msg.contains("unterminated string")
+        || msg.contains("no such column")
+        || msg.contains("unknown special query")
+        || msg.contains("malformed match expression")
+    {
+        StoreError::InvalidSearchQuery("invalid search query".into())
+    } else {
+        StoreError::Sql(err)
     }
 }
 
@@ -651,24 +673,35 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StoreError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidSearchQuery(
+                "query must not be empty".into(),
+            ));
+        }
         let mut stmt = self.conn.prepare(
             "SELECT thread_id, title, snippet(fts_search, 2, '[', ']', '...', 16)
              FROM fts_search WHERE fts_search MATCH ?1 LIMIT ?2",
         )?;
-        let hits = stmt
-            .query_map(params![query, limit as i64], |r| {
+        let rows = stmt
+            .query_map(params![trimmed, limit as i64], |r| {
                 Ok(SearchHit {
                     thread_id: r.get(0)?,
                     title: r.get(1)?,
                     snippet: r.get(2)?,
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            })
+            .map_err(map_fts5_err)?;
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row.map_err(map_fts5_err)?);
+        }
         Ok(hits)
     }
 
-    /// Sweep all working/snoozed threads to expire stale leases and wake snoozed items.
-    pub fn sweep_due(&mut self, now: u64) -> Result<Vec<String>, StoreError> {
+    /// Sweep all working/snoozed threads to expire stale leases and wake snoozed items,
+    /// isolating per-thread failures and clamping `now` against backward clock steps.
+    pub fn sweep_due_detailed(&mut self, now: u64) -> Result<SweepReport, StoreError> {
         let ids: Vec<String> = {
             let mut stmt = self
                 .conn
@@ -676,18 +709,42 @@ impl Store {
             stmt.query_map([], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let mut changed = Vec::new();
+        let mut report = SweepReport::default();
         let sys = Principal::Human {
             id: "clock".to_string(),
         };
         for id in ids {
-            let before = self.get_thread(&id)?.record.state;
-            let out = self.apply_command(&id, &Command::Tick { now }, &sys, now)?;
-            if out.next.state != before {
-                changed.push(id);
+            let summary = match self.get_thread(&id) {
+                Ok(s) => s,
+                Err(err) => {
+                    report.errors.push((id, err.to_string()));
+                    continue;
+                }
+            };
+            let before = summary.record.state;
+            let effective_now = now.max(summary.record.clock);
+            match self.apply_command(
+                &id,
+                &Command::Tick { now: effective_now },
+                &sys,
+                effective_now,
+            ) {
+                Ok(out) => {
+                    if out.next.state != before {
+                        report.changed.push(id);
+                    }
+                }
+                Err(err) => {
+                    report.errors.push((id, err.to_string()));
+                }
             }
         }
-        Ok(changed)
+        Ok(report)
+    }
+
+    /// Sweep all working/snoozed threads to expire stale leases and wake snoozed items.
+    pub fn sweep_due(&mut self, now: u64) -> Result<Vec<String>, StoreError> {
+        self.sweep_due_detailed(now).map(|report| report.changed)
     }
 
     pub fn target_any() -> ThreadState {
@@ -827,5 +884,64 @@ mod tests {
             reopened.revoke_token(&read_id, 21),
             Err(StoreError::TokenAlreadyRevoked(_))
         ));
+    }
+
+    #[test]
+    fn m6_sweep_due_continues_past_clock_regression_and_corrupt_rows() {
+        let mut store = Store::open_in_memory(Config {
+            lease_ttl: 10,
+            max_hops: 2,
+            max_wakes_per_agent: 8,
+        })
+        .unwrap();
+        let agent = Principal::Agent { id: "a1".into() };
+
+        // Thread 1 has a future clock (simulating wall-clock regression when now=115).
+        let t_future = store
+            .create_thread("future", "Future clock", Store::target_any(), [], 500)
+            .unwrap();
+        store
+            .apply_command(
+                &t_future.id,
+                &Command::AgentClaim { agent: "a1".into() },
+                &agent,
+                501,
+            )
+            .unwrap();
+
+        // Thread 2 is corrupt JSON in SQLite (simulating a damaged row).
+        store
+            .conn
+            .execute(
+                "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at)
+                 VALUES('corrupt-1', 'bad', 'Bad row', '{not-json', 'working', 100, 100)",
+                [],
+            )
+            .unwrap();
+
+        // Thread 3 has an expired lease at 112 and MUST still be swept at now=115.
+        let t_due = store
+            .create_thread("due", "Due lease", Store::target_any(), [], 100)
+            .unwrap();
+        store
+            .apply_command(
+                &t_due.id,
+                &Command::AgentClaim { agent: "a1".into() },
+                &agent,
+                102,
+            )
+            .unwrap();
+
+        let swept = store
+            .sweep_due(115)
+            .expect("sweep_due must not abort on clock regression or corrupt thread");
+        assert!(
+            swept.contains(&t_due.id),
+            "due thread must still be swept: {swept:?}"
+        );
+        assert_eq!(
+            store.get_thread(&t_due.id).unwrap().record.state,
+            ThreadState::WaitingAgent { target: Target::Any }
+        );
     }
 }

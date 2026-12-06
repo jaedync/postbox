@@ -326,18 +326,25 @@ pub struct JournalSubscription {
     _ask_guard: Option<AskWatcherGuard>,
 }
 
+/// Item emitted by [`JournalSubscription::next_item`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum JournalStreamItem {
+    Event(SequencedEvent),
+    Lagged { missed: u64 },
+}
+
 impl JournalSubscription {
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }
 
-    /// Pop the next matching event, replaying buffered matches first and deduplicating by `seq`.
-    pub async fn next_event(&mut self) -> Option<SequencedEvent> {
+    /// Pop the next matching event or report broadcast lag after recovering buffered matches.
+    pub async fn next_item(&mut self) -> Option<JournalStreamItem> {
         loop {
             if let Some(ev) = self.replayed.pop_front() {
                 if ev.seq > self.last_seq {
                     self.last_seq = ev.seq;
-                    return Some(ev);
+                    return Some(JournalStreamItem::Event(ev));
                 }
                 continue;
             }
@@ -349,11 +356,11 @@ impl JournalSubscription {
                     }
                     if self.target.matches(&ev) {
                         self.last_seq = ev.seq;
-                        return Some(ev);
+                        return Some(JournalStreamItem::Event(ev));
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Recover any missed matching events from the ring buffer.
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    // Recover any missed matching events still retained in the ring buffer.
                     if let Ok(inner) = self.inner.lock() {
                         for ev in inner.buffer.iter() {
                             if ev.seq > self.last_seq && self.target.matches(ev) {
@@ -361,8 +368,19 @@ impl JournalSubscription {
                             }
                         }
                     }
+                    return Some(JournalStreamItem::Lagged { missed });
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    /// Pop the next matching event, replaying buffered matches first and deduplicating by `seq`.
+    pub async fn next_event(&mut self) -> Option<SequencedEvent> {
+        loop {
+            match self.next_item().await? {
+                JournalStreamItem::Event(ev) => return Some(ev),
+                JournalStreamItem::Lagged { .. } => continue,
             }
         }
     }
@@ -694,10 +712,16 @@ pub async fn sse_events_handler(
 
         loop {
             tokio::select! {
-                maybe_ev = journal_sub.next_event() => {
-                    match maybe_ev {
-                        Some(ev) => {
+                maybe_item = journal_sub.next_item() => {
+                    match maybe_item {
+                        Some(JournalStreamItem::Event(ev)) => {
                             let sse_ev = build_sse_event(&ev);
+                            if tx.send(Ok(sse_ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(JournalStreamItem::Lagged { missed }) => {
+                            let sse_ev = build_resync_sse_event(missed);
                             if tx.send(Ok(sse_ev)).await.is_err() {
                                 break;
                             }
@@ -718,7 +742,12 @@ pub async fn sse_events_handler(
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            let sse_ev = build_resync_sse_event(missed);
+                            if tx.send(Ok(sse_ev)).await.is_err() {
+                                break;
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -736,6 +765,15 @@ fn build_sse_event(ev: &SequencedEvent) -> Event {
         .id(ev.seq.to_string())
         .event(ev.event.kind_name())
         .data(data)
+}
+
+fn build_resync_sse_event(missed: u64) -> Event {
+    let data = serde_json::json!({
+        "kind": "resync",
+        "missed": missed,
+    })
+    .to_string();
+    Event::default().event("resync").data(data)
 }
 
 #[cfg(test)]

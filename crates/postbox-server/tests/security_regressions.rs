@@ -761,3 +761,183 @@ async fn m7_agent_cannot_impersonate_from_on_peer_relay() {
         .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn m5_bounded_inboxes_device_codes_and_sse_ticket_caps() {
+    let h = Harness::new();
+
+    // 1. Peer relay inbox caps at 256 messages per peer and evicts oldest on overflow.
+    for i in 0..270u32 {
+        let (st, _) = h
+            .req(
+                "POST",
+                "/api/peers/send",
+                Some(&h.agent1),
+                Some(json!({"from":"worker-1@m1","to":"bob@m1","text":format!("msg-{i}")})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, inbox) = h
+        .req("POST", "/api/peers/inbox/bob@m1", Some(&h.bob), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let msgs = inbox.as_array().unwrap();
+    assert_eq!(msgs.len(), 256, "federation inbox must cap at 256 messages");
+    assert_eq!(msgs.first().unwrap()["text"], "msg-14");
+    assert_eq!(msgs.last().unwrap()["text"], "msg-269");
+
+    // 2. Local RPC broker inbox caps at 256 messages per peer and evicts oldest on overflow.
+    for i in 0..270u32 {
+        let (st, _) = h
+            .req(
+                "POST",
+                "/api/rpc",
+                Some(&h.agent1),
+                Some(json!({"op":"send","from":"worker-1","to":"bob","text":format!("rpc-{i}")})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, drained) = h
+        .req(
+            "POST",
+            "/api/rpc",
+            Some(&h.bob),
+            Some(json!({"op":"poll_inbox","peer":"bob"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let rpc_msgs = drained["messages"].as_array().unwrap();
+    assert_eq!(rpc_msgs.len(), 256, "broker inbox must cap at 256 messages");
+    assert_eq!(rpc_msgs.first().unwrap()["text"], "rpc-14");
+    assert_eq!(rpc_msgs.last().unwrap()["text"], "rpc-269");
+
+    // 3. Device codes cap at 1,024 active sessions and reject the 1,025th with 429.
+    for i in 0..1024u32 {
+        let (st, _) = h
+            .req(
+                "POST",
+                "/api/auth/device/start",
+                None,
+                Some(json!({"label":format!("dev-{i}"),"expires_in":300})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "device_start #{i} should succeed");
+    }
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/auth/device/start",
+            None,
+            Some(json!({"label":"overflow","expires_in":300})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. SSE tickets cap at 2,048 active tickets and reject the 2,049th with 429.
+    for i in 0..2048u32 {
+        let (st, _) = h
+            .req("POST", "/api/events/ticket", Some(&h.read), None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "ticket #{i} should succeed");
+    }
+    let (st, _) = h
+        .req("POST", "/api/events/ticket", Some(&h.read), None)
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn m6_fts5_syntax_error_returns_400_and_sse_emits_resync_on_lag() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // 1. FTS5 syntax errors must map to 400 Bad Request without leaking SQLite internals.
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let (app, state) = build_app(store);
+
+    for bad_q in ["%22unterminated", "AND+OR", "no_such_col:foo", ""] {
+        let (st, v) = call(
+            &app,
+            "GET",
+            &format!("/api/search?q={bad_q}"),
+            Some(&human),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "FTS5 syntax error `{bad_q}` must return 400, got {st}: {v}"
+        );
+        let text = v.to_string().to_ascii_lowercase();
+        assert!(text.contains("invalid search query"), "body: {v}");
+        assert!(!text.contains("fts5"), "must not leak sqlite fts5 internals: {v}");
+        assert!(!text.contains("sqlite"), "must not leak sqlite internals: {v}");
+    }
+
+    // 2. SSE broadcast lag must emit `event: resync` with `{"kind":"resync","missed":n}`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_app = app.clone();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, srv_app).await;
+    });
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {human}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+
+    // Flood the event journal (>2048 channel capacity) to trigger broadcast::RecvError::Lagged(n).
+    for i in 0..2600u64 {
+        state.event_journal.publish(
+            postbox_server::events::ResponseEventKind::AskReplied {
+                ask_id: format!("ask-{i}"),
+                from: "worker".into(),
+                reply: "ok".into(),
+            },
+            1000 + i,
+        );
+    }
+
+    let mut saw_resync_event = false;
+    let mut saw_resync_payload = false;
+    let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..400 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            if line.trim() == "event: resync" {
+                saw_resync_event = true;
+            }
+            if line.contains("\"kind\":\"resync\"") && line.contains("\"missed\":") {
+                saw_resync_payload = true;
+                break;
+            }
+        }
+    })
+    .await;
+    srv.abort();
+    assert!(read_res.is_ok(), "timed out waiting for SSE resync event");
+    assert!(saw_resync_event, "expected `event: resync` frame on SSE lag");
+    assert!(
+        saw_resync_payload,
+        "expected `{{\"kind\":\"resync\",\"missed\":n}}` payload on SSE lag"
+    );
+}
