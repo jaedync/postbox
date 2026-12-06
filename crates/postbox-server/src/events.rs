@@ -1,0 +1,859 @@
+//! Race-free monotonic event journal, filtered SSE stream (`/api/events`),
+//! and zero-polling long-wait endpoint (`/api/wait`).
+//!
+//! Every subscription lifecycle uses a closed enum ([`SubscriptionTarget`],
+//! [`ResponseEventKind`], [`WaitSubscriptionState`]) and a single pure
+//! transition function ([`transition_wait_subscription`]).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::Json;
+use futures::stream::Stream;
+use postbox_core::DeliveryEvent;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::{AppState, HubEvent};
+
+pub const DEFAULT_RING_CAPACITY: usize = 2048;
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 300_000;
+
+/// Closed target filter for response subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target_kind", rename_all = "snake_case")]
+pub enum SubscriptionTarget {
+    Thread { thread_id: String },
+    Artifact { artifact_id: String },
+    Ask { ask_id: String },
+    Peer { peer: String },
+    All,
+}
+
+impl SubscriptionTarget {
+    /// Validate and construct a single closed target from optional query parameters.
+    pub fn from_query(
+        thread_id: Option<String>,
+        artifact_id: Option<String>,
+        ask_id: Option<String>,
+        peer: Option<String>,
+    ) -> Result<Self, String> {
+        let mut chosen: Option<SubscriptionTarget> = None;
+
+        let mut pick = |val: Option<String>,
+                        name: &str,
+                        ctor: fn(String) -> SubscriptionTarget|
+         -> Result<(), String> {
+            if let Some(raw) = val {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("query parameter `{name}` must not be empty"));
+                }
+                if chosen.is_some() {
+                    return Err(
+                        "specify at most one target filter: thread_id, artifact_id, ask_id, or peer"
+                            .into(),
+                    );
+                }
+                chosen = Some(ctor(trimmed.to_string()));
+            }
+            Ok(())
+        };
+
+        pick(thread_id, "thread_id", |id| SubscriptionTarget::Thread {
+            thread_id: id,
+        })?;
+        pick(artifact_id, "artifact_id", |id| {
+            SubscriptionTarget::Artifact { artifact_id: id }
+        })?;
+        pick(ask_id, "ask_id", |id| SubscriptionTarget::Ask {
+            ask_id: id,
+        })?;
+        pick(peer, "peer", |p| SubscriptionTarget::Peer { peer: p })?;
+
+        Ok(chosen.unwrap_or(SubscriptionTarget::All))
+    }
+
+    pub fn matches(&self, ev: &SequencedEvent) -> bool {
+        match self {
+            SubscriptionTarget::All => true,
+            SubscriptionTarget::Thread { thread_id } => match &ev.event {
+                ResponseEventKind::ThreadReply { thread_id: tid, .. }
+                | ResponseEventKind::ThreadStateChanged { thread_id: tid, .. } => tid == thread_id,
+                ResponseEventKind::FormAnswered {
+                    thread_id: Some(tid),
+                    ..
+                }
+                | ResponseEventKind::ArtifactReviewed {
+                    thread_id: Some(tid),
+                    ..
+                }
+                | ResponseEventKind::PeerMessage {
+                    thread_id: Some(tid),
+                    ..
+                } => tid == thread_id,
+                _ => false,
+            },
+            SubscriptionTarget::Artifact { artifact_id } => match &ev.event {
+                ResponseEventKind::FormAnswered {
+                    artifact_id: aid, ..
+                }
+                | ResponseEventKind::ArtifactReviewed {
+                    artifact_id: aid, ..
+                } => aid == artifact_id,
+                _ => false,
+            },
+            SubscriptionTarget::Ask { ask_id } => match &ev.event {
+                ResponseEventKind::AskReplied { ask_id: aid, .. } => aid == ask_id,
+                _ => false,
+            },
+            SubscriptionTarget::Peer { peer } => match &ev.event {
+                ResponseEventKind::PeerMessage { to, .. } => to == peer,
+                ResponseEventKind::ThreadStateChanged { deliveries, .. } => {
+                    deliveries.iter().any(|d| d.agent == *peer)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn matches_federation_hub_event(&self, ev: &HubEvent) -> bool {
+        match self {
+            SubscriptionTarget::All => true,
+            SubscriptionTarget::Thread { thread_id } => {
+                ev.thread_id.as_deref() == Some(thread_id.as_str())
+            }
+            SubscriptionTarget::Artifact { .. }
+            | SubscriptionTarget::Ask { .. }
+            | SubscriptionTarget::Peer { .. } => false,
+        }
+    }
+}
+
+/// Closed response event payload emitted into [`EventJournal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponseEventKind {
+    FormAnswered {
+        artifact_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        via: String,
+        principal_id: String,
+        server_rev: u64,
+        answers: BTreeMap<String, serde_json::Value>,
+    },
+    ThreadReply {
+        thread_id: String,
+        message_id: String,
+        actor: String,
+        via: String,
+        body: String,
+        message_kind: String,
+    },
+    ThreadStateChanged {
+        thread_id: String,
+        phase: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        deliveries: Vec<DeliveryEvent>,
+    },
+    AskReplied {
+        ask_id: String,
+        from: String,
+        reply: String,
+    },
+    PeerMessage {
+        message_id: String,
+        from: String,
+        to: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ask_id: Option<String>,
+    },
+    ArtifactReviewed {
+        artifact_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        action: String,
+        via: String,
+        actor: String,
+        summary: String,
+    },
+}
+
+impl ResponseEventKind {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            ResponseEventKind::FormAnswered { .. } => "form_answered",
+            ResponseEventKind::ThreadReply { .. } => "thread_reply",
+            ResponseEventKind::ThreadStateChanged { .. } => "thread_state_changed",
+            ResponseEventKind::AskReplied { .. } => "ask_replied",
+            ResponseEventKind::PeerMessage { .. } => "peer_message",
+            ResponseEventKind::ArtifactReviewed { .. } => "artifact_reviewed",
+        }
+    }
+}
+
+/// Monotonically sequenced event stored in the journal ring buffer and broadcast to subscribers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequencedEvent {
+    pub seq: u64,
+    pub at: u64,
+    #[serde(flatten)]
+    pub event: ResponseEventKind,
+}
+
+/// Closed lifecycle state for a wait/replay subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum WaitSubscriptionState {
+    Subscribing {
+        target: SubscriptionTarget,
+        since: Option<u64>,
+    },
+    Replaying {
+        target: SubscriptionTarget,
+        cursor: u64,
+    },
+    Waiting {
+        target: SubscriptionTarget,
+        cursor: u64,
+    },
+    Matched {
+        seq: u64,
+    },
+    TimedOut {
+        last_seq: u64,
+    },
+    Closed,
+}
+
+/// Closed event set accepted by [`transition_wait_subscription`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitSubscriptionEvent {
+    Subscribed { initial_cursor: u64 },
+    ReplayDrained,
+    EventMatched { seq: u64 },
+    TimeoutElapsed { last_seq: u64 },
+    Cancel,
+}
+
+/// Single pure transition function for [`WaitSubscriptionState`].
+pub fn transition_wait_subscription(
+    state: WaitSubscriptionState,
+    event: WaitSubscriptionEvent,
+) -> WaitSubscriptionState {
+    match (state, event) {
+        (_, WaitSubscriptionEvent::Cancel) => WaitSubscriptionState::Closed,
+        (
+            WaitSubscriptionState::Subscribing { target, .. },
+            WaitSubscriptionEvent::Subscribed { initial_cursor },
+        ) => WaitSubscriptionState::Replaying {
+            target,
+            cursor: initial_cursor,
+        },
+        (
+            WaitSubscriptionState::Replaying { target, cursor },
+            WaitSubscriptionEvent::ReplayDrained,
+        ) => WaitSubscriptionState::Waiting { target, cursor },
+        (
+            WaitSubscriptionState::Replaying { cursor, .. }
+            | WaitSubscriptionState::Waiting { cursor, .. },
+            WaitSubscriptionEvent::EventMatched { seq },
+        ) if seq > cursor => WaitSubscriptionState::Matched { seq },
+        (
+            WaitSubscriptionState::Waiting { .. },
+            WaitSubscriptionEvent::TimeoutElapsed { last_seq },
+        ) => WaitSubscriptionState::TimedOut { last_seq },
+        (other, _) => other,
+    }
+}
+
+struct JournalInner {
+    next_seq: u64,
+    capacity: usize,
+    buffer: VecDeque<SequencedEvent>,
+}
+
+struct AskWatcherGuard {
+    ask_id: String,
+    registry: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for AskWatcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock()
+            && let Some(count) = map.get_mut(&self.ask_id)
+        {
+            if *count <= 1 {
+                map.remove(&self.ask_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Active subscription handle created by [`EventJournal::subscribe`].
+pub struct JournalSubscription {
+    target: SubscriptionTarget,
+    replayed: VecDeque<SequencedEvent>,
+    last_seq: u64,
+    rx: broadcast::Receiver<SequencedEvent>,
+    inner: Arc<Mutex<JournalInner>>,
+    _ask_guard: Option<AskWatcherGuard>,
+}
+
+impl JournalSubscription {
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    /// Pop the next matching event, replaying buffered matches first and deduplicating by `seq`.
+    pub async fn next_event(&mut self) -> Option<SequencedEvent> {
+        loop {
+            if let Some(ev) = self.replayed.pop_front() {
+                if ev.seq > self.last_seq {
+                    self.last_seq = ev.seq;
+                    return Some(ev);
+                }
+                continue;
+            }
+
+            match self.rx.recv().await {
+                Ok(ev) => {
+                    if ev.seq <= self.last_seq {
+                        continue;
+                    }
+                    if self.target.matches(&ev) {
+                        self.last_seq = ev.seq;
+                        return Some(ev);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Recover any missed matching events from the ring buffer.
+                    if let Ok(inner) = self.inner.lock() {
+                        for ev in inner.buffer.iter() {
+                            if ev.seq > self.last_seq && self.target.matches(ev) {
+                                self.replayed.push_back(ev.clone());
+                            }
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+/// Result of [`EventJournal::wait_next`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaitOutcome {
+    Matched(SequencedEvent),
+    TimedOut { last_seq: u64 },
+}
+
+/// Thread-safe, strictly monotonic event journal with bounded replay buffer and zero-race subscriptions.
+#[derive(Clone)]
+pub struct EventJournal {
+    inner: Arc<Mutex<JournalInner>>,
+    tx: broadcast::Sender<SequencedEvent>,
+    ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Default for EventJournal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventJournal {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_RING_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let (tx, _) = broadcast::channel(cap.max(256));
+        Self {
+            inner: Arc::new(Mutex::new(JournalInner {
+                next_seq: 1,
+                capacity: cap,
+                buffer: VecDeque::with_capacity(cap.min(2048)),
+            })),
+            tx,
+            ask_watchers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Return the latest assigned sequence number (`0` before the first event).
+    pub fn head_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|inner| inner.next_seq.saturating_sub(1))
+            .unwrap_or(0)
+    }
+
+    /// Return true if at least one live subscriber is actively waiting on `ask_id`.
+    pub fn has_ask_watcher(&self, ask_id: &str) -> bool {
+        self.ask_watchers
+            .lock()
+            .map(|map| map.get(ask_id).copied().unwrap_or(0) > 0)
+            .unwrap_or(false)
+    }
+
+    /// Assign the next monotonic `seq`, store in the bounded ring buffer, and broadcast atomically.
+    pub fn publish(&self, event: ResponseEventKind, at: u64) -> SequencedEvent {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("event journal mutex poisoned");
+        let seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.saturating_add(1);
+        let sequenced = SequencedEvent { seq, at, event };
+        inner.buffer.push_back(sequenced.clone());
+        while inner.buffer.len() > inner.capacity {
+            inner.buffer.pop_front();
+        }
+        // Broadcast while holding the mutex so buffer order and broadcast order can never interleave.
+        let _ = self.tx.send(sequenced.clone());
+        sequenced
+    }
+
+    /// Race-free subscribe: subscribes to the broadcast channel FIRST under the journal lock,
+    /// then snapshots matching buffered events with `seq > since`.
+    pub fn subscribe(
+        &self,
+        target: SubscriptionTarget,
+        since: Option<u64>,
+    ) -> JournalSubscription {
+        let ask_guard = if let SubscriptionTarget::Ask { ref ask_id } = target {
+            if let Ok(mut map) = self.ask_watchers.lock() {
+                *map.entry(ask_id.clone()).or_insert(0) += 1;
+            }
+            Some(AskWatcherGuard {
+                ask_id: ask_id.clone(),
+                registry: Arc::clone(&self.ask_watchers),
+            })
+        } else {
+            None
+        };
+
+        let inner = self
+            .inner
+            .lock()
+            .expect("event journal mutex poisoned");
+        let rx = self.tx.subscribe();
+        let head = inner.next_seq.saturating_sub(1);
+        let (replayed, initial_cursor) = match since {
+            Some(cursor) => {
+                let matches: VecDeque<SequencedEvent> = inner
+                    .buffer
+                    .iter()
+                    .filter(|ev| ev.seq > cursor && target.matches(ev))
+                    .cloned()
+                    .collect();
+                (matches, cursor)
+            }
+            None => (VecDeque::new(), head),
+        };
+        drop(inner);
+
+        JournalSubscription {
+            target,
+            replayed,
+            last_seq: initial_cursor,
+            rx,
+            inner: Arc::clone(&self.inner),
+            _ask_guard: ask_guard,
+        }
+    }
+
+    /// Wait for the next matching event (or immediately return a replayed match when `since` is set).
+    pub async fn wait_next(
+        &self,
+        target: SubscriptionTarget,
+        since: Option<u64>,
+        timeout: Duration,
+    ) -> WaitOutcome {
+        let mut sub_state = WaitSubscriptionState::Subscribing {
+            target: target.clone(),
+            since,
+        };
+        let mut sub = self.subscribe(target, since);
+        sub_state = transition_wait_subscription(
+            sub_state,
+            WaitSubscriptionEvent::Subscribed {
+                initial_cursor: sub.last_seq(),
+            },
+        );
+
+        if let Some(ev) = sub.replayed.pop_front() {
+            sub.last_seq = ev.seq;
+            let _ = transition_wait_subscription(
+                sub_state,
+                WaitSubscriptionEvent::EventMatched { seq: ev.seq },
+            );
+            return WaitOutcome::Matched(ev);
+        }
+
+        sub_state = transition_wait_subscription(sub_state, WaitSubscriptionEvent::ReplayDrained);
+
+        match tokio::time::timeout(timeout, sub.next_event()).await {
+            Ok(Some(ev)) => {
+                let _ = transition_wait_subscription(
+                    sub_state,
+                    WaitSubscriptionEvent::EventMatched { seq: ev.seq },
+                );
+                WaitOutcome::Matched(ev)
+            }
+            Ok(None) | Err(_) => {
+                let last_seq = self.head_seq();
+                let _ = transition_wait_subscription(
+                    sub_state,
+                    WaitSubscriptionEvent::TimeoutElapsed { last_seq },
+                );
+                WaitOutcome::TimedOut { last_seq }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Handlers (`/api/wait` and upgraded `/api/events`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    pub thread_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub ask_id: Option<String>,
+    pub peer: Option<String>,
+    pub since: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub ticket: Option<String>,
+}
+
+fn resolve_since(query_since: Option<u64>, headers: &HeaderMap) -> Option<u64> {
+    if query_since.is_some() {
+        return query_since;
+    }
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+fn check_target_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    ticket: Option<&str>,
+    target: &SubscriptionTarget,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let auth = state
+        .federation
+        .resolve_auth_or_ticket(&state.store, headers, ticket, crate::now_secs())
+        .map_err(|s| {
+            (
+                s,
+                Json(serde_json::json!({ "error": "invalid or revoked token" })),
+            )
+        })?;
+
+    match auth {
+        crate::federation::AuthContext::Public => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "authentication required" })),
+            ));
+        }
+        crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Agent,
+            principal_id,
+        } => {
+            if let SubscriptionTarget::Peer { peer } = target
+                && !crate::federation::principal_matches_peer(&principal_id, peer)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "cannot subscribe to another peer's events" })),
+                ));
+            }
+        }
+        crate::federation::AuthContext::Scoped { .. } => {}
+    }
+    Ok(())
+}
+
+/// `GET /api/wait`: blocks until the next matching event arrives (or replays immediately if `seq > since`).
+pub async fn wait_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
+
+    check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
+
+    let since = resolve_since(q.since, &headers);
+    let timeout_ms = q
+        .timeout_ms
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+        .clamp(1, MAX_WAIT_TIMEOUT_MS);
+
+    match state
+        .event_journal
+        .wait_next(target, since, Duration::from_millis(timeout_ms))
+        .await
+    {
+        WaitOutcome::Matched(event) => Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "matched": true,
+                "event": event,
+            })),
+        )),
+        WaitOutcome::TimedOut { last_seq } => Ok((
+            StatusCode::REQUEST_TIMEOUT,
+            Json(serde_json::json!({
+                "matched": false,
+                "timeout": true,
+                "last_seq": last_seq,
+            })),
+        )),
+    }
+}
+
+fn is_federation_only_hub_event(ev: &HubEvent) -> bool {
+    ev.kind.starts_with("federation_")
+        || matches!(ev.kind.as_str(), "peer_send" | "peer_ask" | "peer_reply")
+}
+
+/// `GET /api/events`: filtered SSE stream with monotonic `id: <seq>` and `since` / `Last-Event-ID` replay.
+pub async fn sse_events_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<
+    Sse<impl Stream<Item = Result<Event, Infallible>>>,
+    (StatusCode, Json<serde_json::Value>),
+> {
+    let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
+
+    check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
+
+    let since = resolve_since(q.since, &headers);
+    let mut journal_sub = state.event_journal.subscribe(target.clone(), since);
+    let mut hub_rx = state.subscribe_events();
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        // First flush any replayed matches in strict seq order.
+        while let Some(ev) = journal_sub.replayed.pop_front() {
+            if ev.seq <= journal_sub.last_seq {
+                continue;
+            }
+            journal_sub.last_seq = ev.seq;
+            let sse_ev = build_sse_event(&ev);
+            if tx.send(Ok(sse_ev)).await.is_err() {
+                return;
+            }
+        }
+
+        loop {
+            tokio::select! {
+                maybe_ev = journal_sub.next_event() => {
+                    match maybe_ev {
+                        Some(ev) => {
+                            let sse_ev = build_sse_event(&ev);
+                            if tx.send(Ok(sse_ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                hub_res = hub_rx.recv() => {
+                    match hub_res {
+                        Ok(hub_ev) => {
+                            if is_federation_only_hub_event(&hub_ev)
+                                && target.matches_federation_hub_event(&hub_ev)
+                            {
+                                let data = serde_json::to_string(&hub_ev).unwrap_or_default();
+                                let sse_ev = Event::default().event(hub_ev.kind).data(data);
+                                if tx.send(Ok(sse_ev)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn build_sse_event(ev: &SequencedEvent) -> Event {
+    let data = serde_json::to_string(ev).unwrap_or_default();
+    Event::default()
+        .id(ev.seq.to_string())
+        .event(ev.event.kind_name())
+        .data(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_target_rejects_multiple_or_empty_filters() {
+        assert_eq!(
+            SubscriptionTarget::from_query(None, None, None, None).unwrap(),
+            SubscriptionTarget::All
+        );
+        assert_eq!(
+            SubscriptionTarget::from_query(Some("thr-1".into()), None, None, None).unwrap(),
+            SubscriptionTarget::Thread {
+                thread_id: "thr-1".into()
+            }
+        );
+        assert!(SubscriptionTarget::from_query(Some("  ".into()), None, None, None).is_err());
+        assert!(
+            SubscriptionTarget::from_query(Some("thr-1".into()), Some("art-1".into()), None, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn journal_assigns_monotonic_seq_and_enforces_ring_bound() {
+        let journal = EventJournal::with_capacity(4);
+        assert_eq!(journal.head_seq(), 0);
+        for i in 1..=10u64 {
+            let ev = journal.publish(
+                ResponseEventKind::AskReplied {
+                    ask_id: format!("ask-{i}"),
+                    from: "worker".into(),
+                    reply: format!("r-{i}"),
+                },
+                100 + i,
+            );
+            assert_eq!(ev.seq, i);
+        }
+        assert_eq!(journal.head_seq(), 10);
+
+        let sub = journal.subscribe(SubscriptionTarget::All, Some(0));
+        let seqs: Vec<u64> = sub.replayed.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![7, 8, 9, 10]);
+    }
+
+    #[tokio::test]
+    async fn zero_race_replay_and_dedup_across_since_and_lag() {
+        let journal = EventJournal::with_capacity(64);
+        let pre = journal.head_seq();
+        let ev1 = journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: "art-1".into(),
+                thread_id: Some("thr-1".into()),
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 1,
+                answers: BTreeMap::from([("ok".into(), serde_json::json!(true))]),
+            },
+            10,
+        );
+        assert_eq!(ev1.seq, 1);
+
+        // Wait with pre cursor returns immediately even though event happened earlier.
+        let outcome = journal
+            .wait_next(
+                SubscriptionTarget::Artifact {
+                    artifact_id: "art-1".into(),
+                },
+                Some(pre),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(outcome, WaitOutcome::Matched(ev1.clone()));
+
+        // Thread subscription also matches FormAnswered when thread_id is set.
+        let thread_outcome = journal
+            .wait_next(
+                SubscriptionTarget::Thread {
+                    thread_id: "thr-1".into(),
+                },
+                Some(pre),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(thread_outcome, WaitOutcome::Matched(ev1));
+    }
+
+    #[test]
+    fn property_fuzz_wait_subscription_state_machine_invariants() {
+        let mut seed: u64 = 0x5EED_CAFE_1234_9876;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..500 {
+            let mut state = WaitSubscriptionState::Subscribing {
+                target: SubscriptionTarget::All,
+                since: Some(next_u64() % 10),
+            };
+            let mut cursor_seen = 0u64;
+            for _ in 0..20 {
+                let ev = match next_u64() % 5 {
+                    0 => {
+                        let c = next_u64() % 20;
+                        cursor_seen = c;
+                        WaitSubscriptionEvent::Subscribed { initial_cursor: c }
+                    }
+                    1 => WaitSubscriptionEvent::ReplayDrained,
+                    2 => WaitSubscriptionEvent::EventMatched {
+                        seq: next_u64() % 30,
+                    },
+                    3 => WaitSubscriptionEvent::TimeoutElapsed {
+                        last_seq: cursor_seen + (next_u64() % 5),
+                    },
+                    _ => WaitSubscriptionEvent::Cancel,
+                };
+                let prev = state.clone();
+                state = transition_wait_subscription(state, ev);
+                // Terminal states (Matched, TimedOut) never return to Waiting/Replaying/Subscribing.
+                if matches!(
+                    prev,
+                    WaitSubscriptionState::Matched { .. } | WaitSubscriptionState::TimedOut { .. }
+                ) {
+                    assert!(matches!(
+                        state,
+                        WaitSubscriptionState::Matched { .. }
+                            | WaitSubscriptionState::TimedOut { .. }
+                            | WaitSubscriptionState::Closed
+                    ));
+                }
+                if matches!(prev, WaitSubscriptionState::Closed) {
+                    assert_eq!(state, WaitSubscriptionState::Closed);
+                }
+            }
+        }
+    }
+}

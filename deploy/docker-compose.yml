@@ -1,0 +1,30 @@
+services:
+  postbox:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: postbox:0.1
+    container_name: postbox
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7740:7740"
+    volumes:
+      - postbox_data:/var/lib/postbox
+    environment:
+      RUST_LOG: info
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:7740/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  postbox_data:

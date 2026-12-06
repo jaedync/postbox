@@ -1,0 +1,453 @@
+use postbox_artifacts::{content_hash_hex, ArtifactError, ArtifactKind};
+use postbox_core::Principal;
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use uuid::Uuid;
+
+use crate::Store;
+
+use super::content::{prepare_artifact_content, scan_publish_input, PreparedContent};
+use super::types::{
+    principal_identity, ArtifactRecord, ArtifactRevision, ArtifactSearchHit, ArtifactStoreError,
+    ArtifactWithRevision, PublishArtifactInput, PublishArtifactResult,
+};
+
+fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
+    let kind_raw: String = r.get(3)?;
+    let kind = ArtifactKind::parse(&kind_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(ArtifactRecord {
+        id: r.get(0)?,
+        slug: r.get(1)?,
+        title: r.get(2)?,
+        kind,
+        private: r.get::<_, i64>(4)? != 0,
+        current_rev: r.get::<_, i64>(5)? as u64,
+        server_rev: r.get::<_, i64>(6)? as u64,
+        thread_id: r.get(7)?,
+        author: r.get(8)?,
+        via: r.get(9)?,
+        created_at: r.get::<_, i64>(10)? as u64,
+        updated_at: r.get::<_, i64>(11)? as u64,
+    })
+}
+
+fn row_to_revision(r: &rusqlite::Row<'_>) -> Result<ArtifactRevision, rusqlite::Error> {
+    let payload_raw: String = r.get(4)?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&payload_raw).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(ArtifactRevision {
+        artifact_id: r.get(0)?,
+        rev: r.get::<_, i64>(1)? as u64,
+        title: r.get(2)?,
+        body_text: r.get(3)?,
+        payload,
+        rendered_html: r.get(5)?,
+        content_hash: r.get(6)?,
+        author: r.get(7)?,
+        via: r.get(8)?,
+        created_at: r.get::<_, i64>(9)? as u64,
+        private: r.get::<_, i64>(10)? != 0,
+    })
+}
+
+struct TargetRevision {
+    artifact_id: String,
+    slug: String,
+    thread_id: Option<String>,
+    owner_author: String,
+    owner_via: String,
+    next_rev: u64,
+    created_at: u64,
+    server_rev: u64,
+}
+
+fn resolve_target_revision(
+    tx: &Transaction<'_>,
+    input: &PublishArtifactInput,
+    principal: &Principal,
+    author: &str,
+    via: &str,
+    now: u64,
+) -> Result<TargetRevision, ArtifactStoreError> {
+    let Some(existing_id) = &input.artifact_id else {
+        return Ok(TargetRevision {
+            artifact_id: Uuid::now_v7().to_string(),
+            slug: input.slug.clone(),
+            thread_id: input.thread_id.clone(),
+            owner_author: author.to_string(),
+            owner_via: via.to_string(),
+            next_rev: 1,
+            created_at: now,
+            server_rev: 0,
+        });
+    };
+
+    type ExistingRow = (
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+    );
+    let row: Option<ExistingRow> = tx
+        .query_row(
+            "SELECT kind, slug, thread_id, private, current_rev, created_at, server_rev, author, via
+             FROM artifacts WHERE id = ?1",
+            params![existing_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (
+        existing_kind,
+        existing_slug,
+        existing_thread_id,
+        existing_private_int,
+        cur_rev,
+        created_at,
+        server_rev,
+        existing_author,
+        existing_via,
+    ) = row.ok_or_else(|| ArtifactStoreError::NotFound(existing_id.clone()))?;
+
+    let is_human = matches!(principal, Principal::Human { .. });
+    let is_owner = existing_author == author && existing_via == via;
+    if !is_human && !is_owner {
+        return Err(ArtifactStoreError::Forbidden(
+            "only the artifact author or a human may republish this artifact".into(),
+        ));
+    }
+    if existing_private_int != 0 && !input.policy.private && !is_human {
+        return Err(ArtifactStoreError::Forbidden(
+            "only a human may change a private artifact to public".into(),
+        ));
+    }
+    if existing_kind != input.kind.as_str() {
+        return Err(ArtifactStoreError::WrongKind(
+            existing_id.clone(),
+            input.kind.as_str(),
+            existing_kind,
+        ));
+    }
+
+    // Forms advance server_rev on every republish so answers from earlier revisions conflict.
+    let next_server_rev = if input.kind == ArtifactKind::Form {
+        (server_rev as u64) + 1
+    } else {
+        server_rev as u64
+    };
+
+    Ok(TargetRevision {
+        artifact_id: existing_id.clone(),
+        slug: existing_slug,
+        thread_id: existing_thread_id,
+        owner_author: existing_author,
+        owner_via: existing_via,
+        next_rev: (cur_rev as u64) + 1,
+        created_at: created_at as u64,
+        server_rev: next_server_rev,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_artifact_rows(
+    tx: &Transaction<'_>,
+    target: &TargetRevision,
+    input: &PublishArtifactInput,
+    prepared: &PreparedContent,
+    payload_json: &str,
+    content_hash: &str,
+    author: &str,
+    via: &str,
+    now: u64,
+) -> Result<(), ArtifactStoreError> {
+    let private_int: i64 = if input.policy.private { 1 } else { 0 };
+    if target.next_rev == 1 {
+        tx.execute(
+            "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,1,0,?6,?7,?8,?9,?10)",
+            params![
+                target.artifact_id,
+                input.slug,
+                input.title,
+                input.kind.as_str(),
+                private_int,
+                input.thread_id,
+                author,
+                via,
+                now as i64,
+                now as i64
+            ],
+        )?;
+    } else if input.kind == ArtifactKind::Form {
+        tx.execute(
+            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, server_rev = server_rev + 1, updated_at = ?4 WHERE id = ?5",
+            params![
+                input.title,
+                private_int,
+                target.next_rev as i64,
+                now as i64,
+                target.artifact_id
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                input.title,
+                private_int,
+                target.next_rev as i64,
+                now as i64,
+                target.artifact_id
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO artifact_revisions(artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            target.artifact_id,
+            target.next_rev as i64,
+            input.title,
+            prepared.body_text,
+            payload_json,
+            prepared.rendered_html,
+            content_hash,
+            author,
+            via,
+            now as i64,
+            private_int
+        ],
+    )?;
+
+    tx.execute(
+        "INSERT INTO fts_artifacts(artifact_id, source_kind, title, body) VALUES(?1, 'artifact', ?2, ?3)",
+        params![target.artifact_id, input.title, prepared.fts_body],
+    )?;
+    let fts_rowid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO fts_artifact_revs(fts_rowid, artifact_id, artifact_rev) VALUES(?1, ?2, ?3)",
+        params![fts_rowid, target.artifact_id, target.next_rev as i64],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// Publish a new artifact (rev 1) or append an immutable revision (rev N+1).
+    pub fn publish_artifact(
+        &mut self,
+        input: PublishArtifactInput,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PublishArtifactResult, ArtifactStoreError> {
+        let (author, via) = principal_identity(principal)?;
+        if input.title.trim().is_empty() || input.slug.trim().is_empty() {
+            return Err(
+                ArtifactError::Validation("slug and title must be non-empty".into()).into(),
+            );
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target = resolve_target_revision(&tx, &input, principal, author, via, now)?;
+        let warnings = scan_publish_input(&input)?;
+
+        let prepared =
+            prepare_artifact_content(&target.artifact_id, target.next_rev, author, &input)?;
+        let payload_json = serde_json::to_string(&prepared.payload)?;
+        let hash_material = format!("{}|{}|{}", input.title, prepared.body_text, payload_json);
+        let content_hash = content_hash_hex(hash_material.as_bytes());
+
+        write_artifact_rows(
+            &tx,
+            &target,
+            &input,
+            &prepared,
+            &payload_json,
+            &content_hash,
+            author,
+            via,
+            now,
+        )?;
+        tx.commit()?;
+
+        let artifact = ArtifactRecord {
+            id: target.artifact_id.clone(),
+            slug: target.slug,
+            title: input.title.clone(),
+            kind: input.kind,
+            private: input.policy.private,
+            current_rev: target.next_rev,
+            server_rev: target.server_rev,
+            thread_id: target.thread_id,
+            author: target.owner_author,
+            via: target.owner_via,
+            created_at: target.created_at,
+            updated_at: now,
+        };
+        let revision = ArtifactRevision {
+            artifact_id: target.artifact_id,
+            rev: target.next_rev,
+            title: input.title,
+            body_text: prepared.body_text,
+            payload: prepared.payload,
+            rendered_html: prepared.rendered_html,
+            content_hash,
+            author: author.to_string(),
+            via: via.to_string(),
+            created_at: now,
+            private: input.policy.private,
+        };
+        Ok(PublishArtifactResult {
+            artifact,
+            revision,
+            warnings,
+        })
+    }
+
+    pub fn list_artifacts(
+        &self,
+        kind: Option<ArtifactKind>,
+        include_private: bool,
+        limit: usize,
+    ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
+        let lim = limit.clamp(1, 200) as i64;
+        let sql = match (kind, include_private) {
+            (Some(_), true) => {
+                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
+                 FROM artifacts WHERE kind = ?1 ORDER BY updated_at DESC LIMIT ?2"
+            }
+            (Some(_), false) => {
+                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
+                 FROM artifacts WHERE kind = ?1 AND private = 0 ORDER BY updated_at DESC LIMIT ?2"
+            }
+            (None, true) => {
+                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
+                 FROM artifacts ORDER BY updated_at DESC LIMIT ?1"
+            }
+            (None, false) => {
+                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
+                 FROM artifacts WHERE private = 0 ORDER BY updated_at DESC LIMIT ?1"
+            }
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = match kind {
+            Some(k) => stmt
+                .query_map(params![k.as_str(), lim], row_to_artifact)?
+                .collect::<Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map(params![lim], row_to_artifact)?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn search_artifacts(
+        &self,
+        query: &str,
+        include_private: bool,
+        limit: usize,
+    ) -> Result<Vec<ArtifactSearchHit>, ArtifactStoreError> {
+        let lim = limit.clamp(1, 100) as i64;
+        let sql = if include_private {
+            "SELECT f.artifact_id, a.title, a.kind, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
+             FROM fts_artifacts f
+             JOIN artifacts a ON a.id = f.artifact_id
+             WHERE fts_artifacts MATCH ?1
+             LIMIT ?2"
+        } else {
+            "SELECT f.artifact_id, a.title, a.kind, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
+             FROM fts_artifacts f
+             JOIN artifacts a ON a.id = f.artifact_id
+             WHERE a.private = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM fts_artifact_revs fr
+                   JOIN artifact_revisions r
+                     ON r.artifact_id = fr.artifact_id AND r.rev = fr.artifact_rev
+                   WHERE fr.fts_rowid = f.rowid AND r.private = 1
+               )
+               AND fts_artifacts MATCH ?1
+             LIMIT ?2"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let hits = stmt
+            .query_map(params![query, lim], |r| {
+                let kind_raw: String = r.get(2)?;
+                let kind =
+                    ArtifactKind::parse(&kind_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Ok(ArtifactSearchHit {
+                    artifact_id: r.get(0)?,
+                    title: r.get(1)?,
+                    kind,
+                    source_kind: r.get(3)?,
+                    snippet: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(hits)
+    }
+
+    pub fn get_artifact(
+        &self,
+        artifact_id: &str,
+        rev: Option<u64>,
+    ) -> Result<ArtifactWithRevision, ArtifactStoreError> {
+        let artifact = self
+            .conn
+            .query_row(
+                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
+                 FROM artifacts WHERE id = ?1",
+                params![artifact_id],
+                row_to_artifact,
+            )
+            .optional()?
+            .ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))?;
+
+        let target_rev = rev.unwrap_or(artifact.current_rev);
+        let revision = self
+            .conn
+            .query_row(
+                "SELECT artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private
+                 FROM artifact_revisions WHERE artifact_id = ?1 AND rev = ?2",
+                params![artifact_id, target_rev as i64],
+                row_to_revision,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ArtifactStoreError::TargetNotFound(format!("rev {target_rev}"), artifact_id.into())
+            })?;
+
+        Ok(ArtifactWithRevision { artifact, revision })
+    }
+
+    pub fn list_artifact_revisions(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Vec<ArtifactRevision>, ArtifactStoreError> {
+        let _ = self.get_artifact(artifact_id, None)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private
+             FROM artifact_revisions WHERE artifact_id = ?1 ORDER BY rev ASC",
+        )?;
+        let revs = stmt
+            .query_map(params![artifact_id], row_to_revision)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(revs)
+    }
+}

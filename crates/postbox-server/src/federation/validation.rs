@@ -1,0 +1,313 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::MutexGuard;
+
+use axum::http::{HeaderMap, StatusCode};
+use postbox_core::Principal;
+
+use crate::AppState;
+
+use super::state::FederationInner;
+use super::types::{AuthContext, TokenScope};
+
+pub(super) const MAX_RELAY_BODY_BYTES: usize = 64 * 1024;
+pub(super) const ALLOW_LOCAL_FEDERATION_ENV: &str = "POSTBOX_ALLOW_LOCAL_FEDERATION";
+
+pub(super) fn lock_inner(
+    state: &AppState,
+) -> Result<MutexGuard<'_, FederationInner>, (StatusCode, String)> {
+    state
+        .federation
+        .inner
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))
+}
+
+pub(super) fn require_human(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, String)> {
+    match state
+        .federation
+        .resolve_auth(&state.store, headers)
+        .map_err(|s| (s, "unauthorized".into()))?
+    {
+        AuthContext::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
+        AuthContext::Scoped {
+            scope,
+            principal_id,
+        } if scope.can_manage_tokens() => Ok(principal_id),
+        _ => Err((
+            StatusCode::FORBIDDEN,
+            "human scope required for this operation".into(),
+        )),
+    }
+}
+
+pub fn require_relay_principal(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, (StatusCode, String)> {
+    match state
+        .federation
+        .resolve_auth(&state.store, headers)
+        .map_err(|s| (s, "unauthorized".into()))?
+    {
+        AuthContext::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
+        AuthContext::Scoped {
+            scope,
+            principal_id,
+        } => {
+            if !scope.can_relay_peers() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("scope `{scope}` cannot perform peer or federation writes"),
+                ));
+            }
+            match scope {
+                TokenScope::Human => Ok(Principal::Human { id: principal_id }),
+                TokenScope::Agent => Ok(Principal::Agent { id: principal_id }),
+                _ => Err((StatusCode::FORBIDDEN, "insufficient scope".into())),
+            }
+        }
+    }
+}
+
+/// Check whether an authenticated agent `principal_id` matches a peer or `from` value
+/// (exact match, or unqualified prefix before `@` when one side is unqualified).
+pub fn principal_matches_peer(principal_id: &str, peer_or_from: &str) -> bool {
+    let p = principal_id.trim();
+    let target = peer_or_from.trim();
+    if p.is_empty() || target.is_empty() {
+        return false;
+    }
+    if p == target {
+        return true;
+    }
+    match (p.split_once('@'), target.split_once('@')) {
+        (Some(_), Some(_)) => false,
+        (None, Some((target_name, _))) => target_name == p,
+        (Some((p_name, _)), None) => p_name == target,
+        (None, None) => false,
+    }
+}
+
+pub fn allow_local_federation() -> bool {
+    std::env::var(ALLOW_LOCAL_FEDERATION_ENV)
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+pub(super) fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_reserved = o[0] >= 240;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_reserved
+}
+
+pub(super) fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let s = ip.segments();
+    let is_ula = (s[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+pub(super) fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn is_blocked_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+}
+
+pub(super) fn parse_endpoint_host_port(endpoint: &str) -> Result<(String, u16), (StatusCode, String)> {
+    let (default_port, rest) = if let Some(r) = endpoint.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = endpoint.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "endpoint must start with http:// or https://".into(),
+        ));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err((StatusCode::BAD_REQUEST, "endpoint authority is invalid".into()));
+    }
+    if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "unclosed IPv6 host".into()))?;
+        let host = &authority[1..close];
+        let after = &authority[close + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "invalid endpoint port".into()))?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err((StatusCode::BAD_REQUEST, "invalid IPv6 endpoint".into()));
+        };
+        if host.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "empty endpoint host".into()));
+        }
+        Ok((host.to_string(), port))
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid endpoint port".into()))?;
+        if host.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "empty endpoint host".into()));
+        }
+        Ok((host.to_string(), port))
+    } else {
+        Ok((authority.to_string(), default_port))
+    }
+}
+
+pub(super) fn validate_identifier(raw: &str, field: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be 1..=64 characters"),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} contains invalid characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn parse_peer_identity(
+    peer: Option<&str>,
+    name: Option<&str>,
+    machine: Option<&str>,
+) -> Result<(String, String, String), (StatusCode, String)> {
+    if let Some(full) = peer {
+        let mut parts = full.trim().splitn(2, '@');
+        let n = parts.next().unwrap_or("");
+        let m = parts.next().unwrap_or("");
+        let valid_n = validate_identifier(n, "peer name")?;
+        let valid_m = validate_identifier(m, "peer machine")?;
+        return Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m));
+    }
+    let valid_n = validate_identifier(name.unwrap_or(""), "name")?;
+    let valid_m = validate_identifier(machine.unwrap_or(""), "machine")?;
+    Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m))
+}
+
+pub(super) fn validate_endpoint(endpoint: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "endpoint must start with http:// or https://".into(),
+        ));
+    }
+    if trimmed.len() > 256
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#'))
+    {
+        return Err((StatusCode::BAD_REQUEST, "endpoint URL is invalid".into()));
+    }
+    let (host, port) = parse_endpoint_host_port(trimmed)?;
+    if !allow_local_federation() {
+        if is_blocked_hostname(&host) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "local or private federation endpoints are blocked".into(),
+            ));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_blocked_ip(ip) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "loopback, link-local, and private IP endpoints are blocked".into(),
+                ));
+            }
+        } else if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+            for addr in addrs {
+                if is_blocked_ip(addr.ip()) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "endpoint resolves to a blocked loopback, link-local, or private IP".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) async fn ensure_outbound_host_allowed(endpoint: &str) -> Result<(), (StatusCode, String)> {
+    if allow_local_federation() {
+        return Ok(());
+    }
+    let (host, port) = parse_endpoint_host_port(endpoint)?;
+    if is_blocked_hostname(&host) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local or private federation endpoints are blocked".into(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "loopback, link-local, and private IP endpoints are blocked".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+        for addr in addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "endpoint resolves to a blocked loopback, link-local, or private IP".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_text_body(text: &str, field: &str) -> Result<(), (StatusCode, String)> {
+    if text.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, format!("{field} must not be empty")));
+    }
+    if text.len() > MAX_RELAY_BODY_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{field} exceeds {MAX_RELAY_BODY_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}

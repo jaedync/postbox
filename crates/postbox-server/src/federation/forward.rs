@@ -1,0 +1,287 @@
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use postbox_core::{Principal, SubMode, Target, ThreadState};
+use uuid::Uuid;
+
+use crate::{now_secs, AppState, HubEvent};
+
+use super::peers::deliver_local_message;
+use super::types::{ForwardEnvelope, PeerReplyPayload, RelayMessage, RemoteReplyRoute};
+use super::validation::{
+    allow_local_federation, lock_inner, require_relay_principal, validate_endpoint,
+    validate_identifier, validate_text_body,
+};
+
+pub(super) async fn federation_forward(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(envelope): Json<ForwardEnvelope>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let principal = require_relay_principal(&state, &headers)?;
+    match envelope {
+        ForwardEnvelope::PeerSend {
+            correlation_id,
+            from,
+            to,
+            text,
+            thread_id,
+        } => forward_peer_send(&state, correlation_id, from, to, text, thread_id).await,
+        ForwardEnvelope::PeerAsk {
+            correlation_id,
+            from,
+            to,
+            text,
+            reply_endpoint,
+            reply_token,
+        } => {
+            forward_peer_ask(
+                &state,
+                correlation_id,
+                from,
+                to,
+                text,
+                reply_endpoint,
+                reply_token,
+            )
+            .await
+        }
+        ForwardEnvelope::PeerReply {
+            correlation_id,
+            from,
+            text,
+        } => forward_peer_reply(&state, correlation_id, from, text).await,
+        ForwardEnvelope::ThreadHandoff {
+            source_machine,
+            slug,
+            title,
+            target,
+            body,
+            subscribers,
+        } => {
+            forward_thread_handoff(
+                &state,
+                &principal,
+                source_machine,
+                slug,
+                title,
+                target,
+                body,
+                subscribers,
+            )
+        }
+    }
+}
+
+async fn forward_peer_send(
+    state: &AppState,
+    correlation_id: String,
+    from: String,
+    to: String,
+    text: String,
+    thread_id: Option<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    validate_text_body(&text, "text")?;
+    let msg = RelayMessage {
+        id: Uuid::now_v7().to_string(),
+        correlation_id: correlation_id.clone(),
+        from,
+        to: to.clone(),
+        text,
+        thread_id: thread_id.clone(),
+        kind: "send".into(),
+        at: now_secs(),
+    };
+    deliver_local_message(state, msg).await?;
+    let _ = state.events.send(HubEvent {
+        kind: "federation_peer_send".into(),
+        thread_id,
+        phase: None,
+        deliveries: Vec::new(),
+        at: now_secs(),
+    });
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "accepted",
+            "kind": "peer_send",
+            "correlation_id": correlation_id,
+            "to": to,
+        })),
+    ))
+}
+
+async fn forward_peer_ask(
+    state: &AppState,
+    correlation_id: String,
+    from: String,
+    to: String,
+    text: String,
+    reply_endpoint: Option<String>,
+    reply_token: Option<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    validate_text_body(&text, "text")?;
+    let validated_reply_endpoint = match reply_endpoint.as_deref() {
+        Some(ep) if !ep.trim().is_empty() => Some(validate_endpoint(ep)?),
+        _ => None,
+    };
+    {
+        let mut inner = lock_inner(state)?;
+        if inner.pending_remote_replies.contains_key(&correlation_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("correlation_id `{correlation_id}` is already active"),
+            ));
+        }
+        let (safe_endpoint, safe_token) = if let Some(ep) = validated_reply_endpoint {
+            let registered = inner
+                .peers
+                .values()
+                .find(|p| p.endpoint.as_deref() == Some(ep.as_str()));
+            match registered {
+                Some(peer) => (Some(ep), peer.bearer_token.clone()),
+                None if allow_local_federation() => (Some(ep), reply_token),
+                None => {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "reply_endpoint must match a registered peer endpoint".into(),
+                    ));
+                }
+            }
+        } else {
+            (None, None)
+        };
+        inner.pending_remote_replies.insert(
+            correlation_id.clone(),
+            RemoteReplyRoute {
+                reply_to_peer: from.clone(),
+                reply_endpoint: safe_endpoint,
+                reply_token: safe_token,
+            },
+        );
+    }
+    let msg = RelayMessage {
+        id: Uuid::now_v7().to_string(),
+        correlation_id: correlation_id.clone(),
+        from,
+        to: to.clone(),
+        text,
+        thread_id: None,
+        kind: "ask".into(),
+        at: now_secs(),
+    };
+    deliver_local_message(state, msg).await?;
+    let _ = state.events.send(HubEvent {
+        kind: "federation_peer_ask".into(),
+        thread_id: None,
+        phase: None,
+        deliveries: Vec::new(),
+        at: now_secs(),
+    });
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "accepted",
+            "kind": "peer_ask",
+            "correlation_id": correlation_id,
+            "to": to,
+        })),
+    ))
+}
+
+async fn forward_peer_reply(
+    state: &AppState,
+    correlation_id: String,
+    from: String,
+    text: String,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    validate_text_body(&text, "text")?;
+    let tx = state
+        .federation
+        .pending_asks
+        .lock()
+        .await
+        .remove(&correlation_id);
+    match tx {
+        Some(sender) => {
+            let _ = sender.send(PeerReplyPayload { from, text });
+            let _ = state.events.send(HubEvent {
+                kind: "federation_peer_reply".into(),
+                thread_id: None,
+                phase: None,
+                deliveries: Vec::new(),
+                at: now_secs(),
+            });
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "accepted",
+                    "kind": "peer_reply",
+                    "correlation_id": correlation_id,
+                })),
+            ))
+        }
+        None => Err((
+            StatusCode::NOT_FOUND,
+            format!("no local pending ask `{correlation_id}`"),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_thread_handoff(
+    state: &AppState,
+    principal: &Principal,
+    source_machine: String,
+    slug: String,
+    title: String,
+    target: Option<Target>,
+    body: String,
+    subscribers: Vec<(String, SubMode)>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let valid_source = validate_identifier(&source_machine, "source_machine")?;
+    let valid_slug = validate_identifier(&slug, "slug")?;
+    validate_text_body(&title, "title")?;
+    validate_text_body(&body, "body")?;
+
+    let now = now_secs();
+    let init = ThreadState::WaitingAgent {
+        target: target.unwrap_or(Target::Any),
+    };
+    let summary = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let created = store
+            .create_thread(&valid_slug, &title, init, subscribers, now)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // Message author is always server-stamped from the authenticated bearer token.
+        store
+            .append_message(&created.id, principal, "federation_handoff", &body, now)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        created
+    };
+
+    let _ = state.events.send(HubEvent {
+        kind: "federation_thread_handoff".into(),
+        thread_id: Some(summary.id.clone()),
+        phase: Some("waiting_agent".into()),
+        deliveries: Vec::new(),
+        at: now,
+    });
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "status": "accepted",
+            "kind": "thread_handoff",
+            "source_machine": valid_source,
+            "thread_id": summary.id,
+            "slug": summary.slug,
+            "phase": "waiting_agent",
+        })),
+    ))
+}

@@ -1,0 +1,20 @@
+[package]
+name = "postbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "postbox"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+clap = { workspace = true }
+postbox-core = { path = "../postbox-core" }
+postbox-server = { path = "../postbox-server" }
+postbox-store = { path = "../postbox-store" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

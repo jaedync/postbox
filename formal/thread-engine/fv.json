@@ -1,0 +1,109 @@
+{
+  "spec": "postbox.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "claimExclusivity",
+    "humanAuthorityOnly",
+    "antiStormBounded",
+    "stateConsistency"
+  ],
+  "syncCommit": "097fb59",
+  "covers": [
+    {
+      "path": "crates/postbox-core/src/machine.rs",
+      "what": "ThreadState, Principal, SubMode, Command, apply"
+    }
+  ],
+  "checks": [
+    {
+      "name": "faithful",
+      "why": "Verify all four core safety invariants across every interleaving within bounds.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-skip-cas-claim",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs without phase == WaitingAgent CAS guard on AgentClaim",
+      "replace": [
+        {
+          "from": "phase == \"waiting_agent\",\n    target == \"any\" or target == a,",
+          "to": "phase == \"waiting_agent\" or phase == \"working\","
+        }
+      ],
+      "expect": { "violates": "claimExclusivity" }
+    },
+    {
+      "name": "mutant-agent-settles-pending-approval",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs without !approval_pending guard on AgentSettle",
+      "replace": [
+        {
+          "from": "owner == a,\n    not(approval_pending),\n    phase' = \"settled\",",
+          "to": "owner == a,\n    phase' = \"settled\","
+        }
+      ],
+      "expect": { "violates": "humanAuthorityOnly" }
+    },
+    {
+      "name": "mutant-allow-self-wake",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs without p != sender self-wake filter in AgentHandoff",
+      "replace": [
+        {
+          "from": "p != a and (next_target == \"any\" or next_target == p)",
+          "to": "next_target == \"any\" or next_target == p"
+        }
+      ],
+      "expect": { "violates": "antiStormBounded" }
+    },
+    {
+      "name": "mutant-skip-hop-cap",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs without hop_count < MAX_HOPS guard in AgentHandoff",
+      "replace": [
+        {
+          "from": "val can_wake_hop = hop_count < MAX_HOPS",
+          "to": "val can_wake_hop = true"
+        }
+      ],
+      "expect": { "violates": "antiStormBounded" }
+    },
+    {
+      "name": "mutant-keep-owner-on-expire",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs forgetting to clear owner on lease expiry in Tick",
+      "replace": [
+        {
+          "from": "owner' = if (lease_exp) \"\" else owner,",
+          "to": "owner' = owner,"
+        }
+      ],
+      "expect": { "violates": "claimExclusivity" }
+    },
+    {
+      "name": "mutant-keep-wake-on-snooze-end",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs forgetting to clear wake_at when snooze ends in Tick",
+      "replace": [
+        {
+          "from": "wake_at' = if (snooze_wake) 0 else wake_at,",
+          "to": "wake_at' = wake_at,"
+        }
+      ],
+      "expect": { "violates": "stateConsistency" }
+    }
+  ],
+  "traces": {
+    "check": "faithful",
+    "out": "traces.itf.jsonl.gz",
+    "n": 200,
+    "steps": 25,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessLeaseExpired",
+      "witnessSnoozeWoke",
+      "witnessHumanApproved",
+      "witnessHopCapReached"
+    ]
+  }
+}

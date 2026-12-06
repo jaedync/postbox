@@ -1,0 +1,703 @@
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::Json;
+use postbox_store::StoreError;
+use serde::Deserialize;
+
+use crate::{now_secs, AppState};
+
+use super::crypto::{generate_device_code, generate_user_code};
+use super::state::{FederationInner, EVENT_TICKET_TTL_SECS};
+use super::types::{
+    transition_device_auth, AuthContext, DeviceAuthCommand, DeviceAuthError, DeviceAuthRecord,
+    DeviceAuthState, TokenMetadata, TokenScope,
+};
+use super::validation::{lock_inner, require_human};
+
+const DEFAULT_DEVICE_TTL_SECS: u64 = 300;
+const MAX_DEVICE_TTL_SECS: u64 = 900;
+const MAX_PENDING_DEVICE_SESSIONS: usize = 1024;
+
+fn is_public_artifact_get(path: &str) -> bool {
+    if path == "/api/artifacts" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/artifacts/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [id] if !id.is_empty() => true,
+        [id, sub]
+            if !id.is_empty()
+                && matches!(
+                    *sub,
+                    "revisions" | "export" | "card" | "comments" | "answers"
+                ) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_public_api_route(method: &Method, path: &str) -> bool {
+    if *method == Method::POST {
+        return matches!(path, "/api/auth/device/start" | "/api/auth/device/poll");
+    }
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return is_public_artifact_get(path);
+    }
+    false
+}
+
+fn is_exact_keep_route(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/threads/") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix("/keep") else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/')
+}
+
+fn is_event_stream_route(method: &Method, path: &str) -> bool {
+    *method == Method::GET && matches!(path, "/api/events" | "/api/wait")
+}
+
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// Fail-closed middleware enforcing authentication (`401`) and scope boundaries (`403`) across `/api/*`.
+pub async fn auth_scope_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, String)> {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    if !path.starts_with("/api/") {
+        return Ok(next.run(req).await);
+    }
+
+    let auth = if is_event_stream_route(&method, &path) {
+        let ticket = extract_query_param(req.uri().query(), "ticket");
+        state
+            .federation
+            .resolve_auth_or_ticket(&state.store, req.headers(), ticket.as_deref(), now_secs())
+            .map_err(|s| (s, "invalid or revoked token".into()))?
+    } else {
+        state
+            .federation
+            .resolve_auth(&state.store, req.headers())
+            .map_err(|s| (s, "invalid or revoked token".into()))?
+    };
+
+    if matches!(auth, AuthContext::Public) {
+        if !is_public_api_route(&method, &path) {
+            return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
+        }
+        return Ok(next.run(req).await);
+    }
+
+    let is_write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let is_public_device_route =
+        method == Method::POST && matches!(path.as_str(), "/api/auth/device/start" | "/api/auth/device/poll");
+    let is_event_ticket_route = method == Method::POST && path == "/api/events/ticket";
+    let is_keep_route = is_exact_keep_route(&method, &path);
+
+    if is_write
+        && !is_public_device_route
+        && !is_event_ticket_route
+        && let AuthContext::Scoped { scope, .. } = auth
+    {
+        match scope {
+            TokenScope::Read => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "read-scoped tokens cannot perform write operations".into(),
+                ));
+            }
+            TokenScope::Keep if !is_keep_route => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "keep-scoped tokens can only keep threads".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(next.run(req).await)
+}
+
+/// `POST /api/events/ticket`: mint a short-lived ticket for browser `EventSource` on `/api/events` and `/api/wait`.
+pub(super) async fn mint_event_ticket(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let auth = state
+        .federation
+        .resolve_auth(&state.store, &headers)
+        .map_err(|s| (s, "unauthorized".into()))?;
+    let AuthContext::Scoped {
+        scope,
+        principal_id,
+    } = auth
+    else {
+        return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+    };
+    let now = now_secs();
+    let (ticket, expires_at) = state
+        .federation
+        .mint_event_ticket(scope, principal_id, now)
+        .map_err(|s| (s, "failed to mint event ticket".into()))?;
+    Ok(Json(serde_json::json!({
+        "ticket": ticket,
+        "expires_in": EVENT_TICKET_TTL_SECS,
+        "expires_at": expires_at,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeviceStartBody {
+    #[serde(default = "default_agent_scope")]
+    scope: TokenScope,
+    #[serde(default = "default_cli_label")]
+    label: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    principal_id: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+fn default_agent_scope() -> TokenScope {
+    TokenScope::Agent
+}
+
+fn default_cli_label() -> String {
+    "cli".to_string()
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeviceApproveBody {
+    user_code: String,
+    #[serde(default)]
+    scope: Option<TokenScope>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    principal_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeviceDenyBody {
+    user_code: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DevicePollBody {
+    device_code: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateTokenBody {
+    scope: TokenScope,
+    label: String,
+    #[serde(default)]
+    principal_id: Option<String>,
+}
+
+fn sweep_expired_devices(inner: &mut FederationInner, now: u64) {
+    let expired_codes: Vec<String> = inner
+        .device_by_code
+        .iter()
+        .filter_map(|(code, rec)| {
+            let expired = matches!(rec.state, DeviceAuthState::Pending { expires_at } if now >= expires_at)
+                || (matches!(rec.state, DeviceAuthState::Expired | DeviceAuthState::Denied)
+                    && now >= rec.expires_at.saturating_add(300));
+            if expired && now >= rec.expires_at.saturating_add(300) {
+                Some(code.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for code in expired_codes {
+        inner.device_by_code.remove(&code);
+    }
+    let valid_codes: std::collections::HashSet<&String> = inner.device_by_code.keys().collect();
+    inner
+        .device_code_by_user
+        .retain(|_, dev_code| valid_codes.contains(dev_code));
+}
+
+pub(super) async fn device_start(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DeviceStartBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let label = body.label.trim().to_string();
+    if label.is_empty() || label.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "label must be 1..=128 chars".into()));
+    }
+    let ttl = body
+        .expires_in
+        .unwrap_or(DEFAULT_DEVICE_TTL_SECS)
+        .clamp(1, MAX_DEVICE_TTL_SECS);
+    let now = now_secs();
+    let expires_at = now.saturating_add(ttl);
+
+    // Anti-phishing guard (H5): unauthenticated requesters cannot request `human` scope
+    // or choose `principal_id`. Cap requested scope at `agent`; only a human approver
+    // may explicitly escalate to `human` on `/api/auth/device/approve`.
+    let requested_scope = match body.scope {
+        TokenScope::Human => TokenScope::Agent,
+        other => other,
+    };
+
+    let device_code = generate_device_code();
+    let user_code = generate_user_code();
+
+    let record = DeviceAuthRecord {
+        requested_scope,
+        label,
+        created_at: now,
+        expires_at,
+        state: DeviceAuthState::Pending { expires_at },
+        plaintext_token: None,
+    };
+
+    let mut inner = lock_inner(&state)?;
+    sweep_expired_devices(&mut inner, now);
+    if inner.device_by_code.len() >= MAX_PENDING_DEVICE_SESSIONS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many pending device login sessions".into(),
+        ));
+    }
+    inner
+        .device_code_by_user
+        .insert(user_code.clone(), device_code.clone());
+    inner.device_by_code.insert(device_code.clone(), record);
+
+    Ok(Json(serde_json::json!({
+        "device_code": device_code,
+        "user_code": user_code,
+        "scope": requested_scope,
+        "expires_in": ttl,
+        "expires_at": expires_at,
+    })))
+}
+
+/// `GET /api/auth/device/pending/{user_code}` (human-only): inspect pending device login before approving.
+pub(super) async fn device_pending(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(user_code): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _approver = require_human(&state, &headers)?;
+    let normalized_code = user_code.trim().to_ascii_uppercase();
+    let now = now_secs();
+
+    let mut inner = lock_inner(&state)?;
+    let device_code = inner
+        .device_code_by_user
+        .get(&normalized_code)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown user_code".into()))?;
+    let current_state = inner
+        .device_by_code
+        .get(&device_code)
+        .map(|r| r.state.clone())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device session".into()))?;
+
+    ensure_pending_not_expired(&mut inner, &device_code, &current_state, now)?;
+
+    let rec = inner
+        .device_by_code
+        .get(&device_code)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device session".into()))?;
+    Ok(Json(serde_json::json!({
+        "user_code": normalized_code,
+        "requested_scope": rec.requested_scope,
+        "label": rec.label,
+        "created_at": rec.created_at,
+        "expires_at": rec.expires_at,
+        "age_secs": now.saturating_sub(rec.created_at),
+    })))
+}
+
+fn ensure_pending_not_expired(
+    inner: &mut FederationInner,
+    device_code: &str,
+    current_state: &DeviceAuthState,
+    now: u64,
+) -> Result<(), (StatusCode, String)> {
+    match current_state {
+        DeviceAuthState::Pending { expires_at } if now >= *expires_at => {
+            if let Some(rec) = inner.device_by_code.get_mut(device_code) {
+                rec.state = DeviceAuthState::Expired;
+            }
+            Err((StatusCode::GONE, "device code has expired".into()))
+        }
+        DeviceAuthState::Pending { .. } => Ok(()),
+        DeviceAuthState::Expired => Err((StatusCode::GONE, "device code has expired".into())),
+        DeviceAuthState::Approved { .. } | DeviceAuthState::Denied => Err((
+            StatusCode::CONFLICT,
+            "device code is no longer pending".into(),
+        )),
+    }
+}
+
+pub(super) async fn device_approve(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<DeviceApproveBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _approver = require_human(&state, &headers)?;
+    let normalized_code = body.user_code.trim().to_ascii_uppercase();
+    let now = now_secs();
+
+    // Step 1: Validate pending device code without nesting store + federation locks.
+    let (device_code, effective_scope, effective_label, effective_principal) = {
+        let mut inner = lock_inner(&state)?;
+        let device_code = inner
+            .device_code_by_user
+            .get(&normalized_code)
+            .cloned()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown user_code".into()))?;
+        let (req_scope, req_label, current_state) = {
+            let rec = inner
+                .device_by_code
+                .get(&device_code)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device session".into()))?;
+            (rec.requested_scope, rec.label.clone(), rec.state.clone())
+        };
+        ensure_pending_not_expired(&mut inner, &device_code, &current_state, now)?;
+
+        // Anti-phishing guard (H5): only issue `human` scope when approver explicitly sends `scope: human`.
+        let effective_scope = match body.scope {
+            Some(sc) => sc,
+            None => match req_scope {
+                TokenScope::Human => TokenScope::Agent,
+                other => other,
+            },
+        };
+        let effective_label = body
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or(req_label);
+        if effective_label.len() > 128 {
+            return Err((StatusCode::BAD_REQUEST, "label must be 1..=128 chars".into()));
+        }
+        let effective_principal = body
+            .principal_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{effective_scope}-{effective_label}"));
+
+        (
+            device_code,
+            effective_scope,
+            effective_label,
+            effective_principal,
+        )
+    };
+
+    // Step 2: Persist durable scoped token directly in SQLite.
+    let (token_rec, plaintext) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .issue_scoped_token(
+                &effective_scope.to_string(),
+                &effective_principal,
+                &effective_label,
+                now,
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    // Step 3: Atomically transition device session Pending -> Approved; revoke unused token on race.
+    let transition_res = {
+        let mut inner = lock_inner(&state)?;
+        let current_state = inner
+            .device_by_code
+            .get(&device_code)
+            .map(|r| r.state.clone())
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device session".into()))?;
+        match transition_device_auth(
+            &current_state,
+            DeviceAuthCommand::Approve {
+                token_id: token_rec.id.clone(),
+                scope: effective_scope,
+            },
+            now,
+        ) {
+            Ok(next_state) => {
+                if let Some(rec) = inner.device_by_code.get_mut(&device_code) {
+                    rec.state = next_state;
+                    rec.requested_scope = effective_scope;
+                    rec.plaintext_token = Some(plaintext);
+                }
+                Ok(())
+            }
+            Err(e) => Err(match e {
+                DeviceAuthError::Expired => (StatusCode::GONE, e.to_string()),
+                _ => (StatusCode::CONFLICT, e.to_string()),
+            }),
+        }
+    };
+
+    if let Err(err) = transition_res {
+        if let Ok(mut store) = state.store.lock() {
+            let _ = store.revoke_token(&token_rec.id, now);
+        }
+        return Err(err);
+    }
+
+    Ok(Json(serde_json::json!({
+        "status": "approved",
+        "user_code": normalized_code,
+        "token_id": token_rec.id,
+        "scope": effective_scope,
+        "principal_id": effective_principal,
+    })))
+}
+
+pub(super) async fn device_deny(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<DeviceDenyBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _approver = require_human(&state, &headers)?;
+    let normalized_code = body.user_code.trim().to_ascii_uppercase();
+    let now = now_secs();
+
+    let mut inner = lock_inner(&state)?;
+    let device_code = inner
+        .device_code_by_user
+        .get(&normalized_code)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown user_code".into()))?;
+    let rec = inner
+        .device_by_code
+        .get_mut(&device_code)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device session".into()))?;
+
+    let next_state = transition_device_auth(&rec.state, DeviceAuthCommand::Deny, now).map_err(
+        |e| match e {
+            DeviceAuthError::Expired => {
+                rec.state = DeviceAuthState::Expired;
+                (StatusCode::GONE, e.to_string())
+            }
+            _ => (StatusCode::CONFLICT, e.to_string()),
+        },
+    )?;
+    rec.state = next_state;
+    rec.plaintext_token = None;
+
+    Ok(Json(serde_json::json!({
+        "status": "denied",
+        "user_code": normalized_code,
+    })))
+}
+
+pub(super) async fn device_poll(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DevicePollBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let now = now_secs();
+    let mut inner = lock_inner(&state)?;
+    let rec = inner
+        .device_by_code
+        .get_mut(body.device_code.trim())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device_code".into()))?;
+
+    if let DeviceAuthState::Pending { expires_at } = rec.state
+        && now >= expires_at
+        && let Ok(expired) = transition_device_auth(&rec.state, DeviceAuthCommand::Expire, now)
+    {
+        rec.state = expired;
+    }
+
+    match &rec.state {
+        DeviceAuthState::Pending { expires_at } => Ok(Json(serde_json::json!({
+            "status": "pending",
+            "expires_at": expires_at,
+        }))),
+        DeviceAuthState::Approved { token_id, scope } => {
+            // One-time atomic consume: subsequent polls never see the plaintext token.
+            let one_time_token = rec.plaintext_token.take();
+            let consumed = one_time_token.is_none();
+            let mut resp = serde_json::json!({
+                "status": "approved",
+                "token_id": token_id,
+                "scope": scope,
+                "token_consumed": consumed,
+            });
+            if let Some(tok) = one_time_token {
+                resp["token"] = serde_json::Value::String(tok);
+            }
+            Ok(Json(resp))
+        }
+        DeviceAuthState::Denied => Ok(Json(serde_json::json!({ "status": "denied" }))),
+        DeviceAuthState::Expired => Ok(Json(serde_json::json!({ "status": "expired" }))),
+    }
+}
+
+pub(super) async fn create_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateTokenBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let _issuer = require_human(&state, &headers)?;
+    let label = body.label.trim().to_string();
+    if label.is_empty() || label.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "label must be 1..=128 chars".into()));
+    }
+    let principal_id = body
+        .principal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}-{}", body.scope, label));
+    let now = now_secs();
+
+    let (rec, plaintext) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .issue_scoped_token(&body.scope.to_string(), &principal_id, &label, now)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": rec.id,
+            "token": plaintext,
+            "scope": body.scope,
+            "principal_id": rec.principal_id,
+            "label": rec.label,
+            "created_at": rec.created_at,
+        })),
+    ))
+}
+
+pub(super) async fn list_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TokenMetadata>>, (StatusCode, String)> {
+    let _caller = require_human(&state, &headers)?;
+    let stored = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .list_tokens()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let mut items = Vec::with_capacity(stored.len());
+    for rec in stored {
+        let meta = TokenMetadata::from_stored(rec)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        items.push(meta);
+    }
+    Ok(Json(items))
+}
+
+pub(super) async fn revoke_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _caller = require_human(&state, &headers)?;
+    let now = now_secs();
+    let revoked = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store.revoke_token(&id, now).map_err(|e| match e {
+            StoreError::TokenNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            StoreError::TokenAlreadyRevoked(_) => (StatusCode::CONFLICT, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?
+    };
+    let revoked_at = revoked.revoked_at.unwrap_or(now);
+    Ok(Json(serde_json::json!({
+        "id": revoked.id,
+        "status": "revoked",
+        "revoked_at": revoked_at,
+    })))
+}
+
+pub(super) async fn keep_thread(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    match state
+        .federation
+        .resolve_auth(&state.store, &headers)
+        .map_err(|s| (s, "unauthorized".into()))?
+    {
+        AuthContext::Scoped { scope, .. } if scope.can_keep() => {}
+        AuthContext::Public => {
+            return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+        }
+        AuthContext::Scoped { scope, .. } => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("scope `{scope}` cannot keep or pin threads"),
+            ));
+        }
+    }
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .get_thread(&id)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    }
+
+    let mut inner = lock_inner(&state)?;
+    inner.kept_threads.insert(id.clone());
+    Ok(Json(serde_json::json!({
+        "thread_id": id,
+        "kept": true,
+        "at": now_secs(),
+    })))
+}

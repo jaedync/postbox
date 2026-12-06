@@ -1,0 +1,292 @@
+import type { EventEmitter } from "node:events";
+import type { BackoffConfig, ConnectionState, DeliveryEvent, WakeableEvent } from "./connection.d.ts";
+
+export interface PeerInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly machine: string;
+  readonly status: string;
+  readonly cwd: string;
+  readonly last_seen_at: number;
+}
+
+export interface PeerMessage {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly text: string;
+  readonly thread_id: string | null;
+  readonly ask_id: string | null;
+  readonly at: number;
+}
+
+export interface RpcOkResponse {
+  readonly status: "ok";
+  readonly message_id?: string;
+  readonly reply?: string;
+  readonly peers?: PeerInfo[];
+  readonly messages?: PeerMessage[];
+}
+
+export type ThreadTarget = "any" | { readonly agent: string };
+export type SubMode = "wake" | "digest" | "silent";
+
+export type ThreadState =
+  | { readonly phase: "inbox" }
+  | { readonly phase: "working"; readonly owner: string; readonly lease_until: number }
+  | { readonly phase: "waiting_agent"; readonly target: ThreadTarget }
+  | { readonly phase: "snoozed"; readonly wake_at: number }
+  | { readonly phase: "settled" };
+
+export interface ThreadRecord {
+  readonly state: ThreadState;
+  readonly approval: { readonly pending: boolean; readonly approved_by: string | null };
+  readonly hop_count: number;
+  readonly subscriptions: Record<string, SubMode>;
+  readonly wakes_sent: Record<string, number>;
+  readonly digests_sent: Record<string, number>;
+  readonly clock: number;
+}
+
+export interface ThreadSummary {
+  readonly id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly record: ThreadRecord;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface TransitionOutcome {
+  readonly next: ThreadRecord;
+  readonly deliveries: DeliveryEvent[];
+}
+
+export interface StoredMessage {
+  readonly id: string;
+  readonly thread_id: string;
+  readonly via: string;
+  readonly author: string;
+  readonly kind: string;
+  readonly body: string;
+  readonly created_at: number;
+}
+
+export type ArtifactKind =
+  | "markdown"
+  | "html"
+  | "form"
+  | "diff"
+  | "gallery"
+  | "dashboard"
+  | "motion"
+  | "card";
+
+export interface PublishArtifactOptions {
+  readonly title: string;
+  readonly kind?: ArtifactKind;
+  readonly body?: string;
+  readonly payload?: Record<string, unknown>;
+  readonly threadId?: string;
+  readonly slug?: string;
+  readonly artifactId?: string;
+  readonly private?: boolean;
+  readonly allowInfra?: boolean;
+  readonly customInfraPatterns?: readonly string[];
+}
+
+export interface ArtifactRecord {
+  readonly id: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly kind: ArtifactKind;
+  readonly private: boolean;
+  readonly current_rev: number;
+  readonly server_rev: number;
+  readonly thread_id: string | null;
+  readonly author: string;
+  readonly via: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface ArtifactRevision {
+  readonly artifact_id: string;
+  readonly rev: number;
+  readonly title: string;
+  readonly body_text: string;
+  readonly payload: unknown;
+  readonly rendered_html: string | null;
+  readonly content_hash: string;
+  readonly author: string;
+  readonly via: string;
+  readonly created_at: number;
+}
+
+export interface PublishArtifactResult {
+  readonly artifact: ArtifactRecord;
+  readonly revision: ArtifactRevision;
+  readonly warnings: readonly unknown[];
+  readonly event_seq?: number;
+}
+
+export interface SearchHit {
+  readonly thread_id: string;
+  readonly title: string;
+  readonly snippet: string;
+}
+
+export type ApiCommandBody =
+  | { readonly action: "set_subscription"; readonly agent: string; readonly mode: SubMode }
+  | { readonly action: "claim" }
+  | { readonly action: "renew" }
+  | { readonly action: "handoff"; readonly next_target: ThreadTarget }
+  | { readonly action: "ask_human" }
+  | { readonly action: "settle" }
+  | { readonly action: "ack" }
+  | { readonly action: "approve" }
+  | { readonly action: "snooze"; readonly wake_at: number };
+
+export class PostboxRpcError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string);
+}
+
+export class PostboxHttpError extends Error {
+  readonly status: number;
+  readonly body: string;
+  constructor(status: number, body: string);
+}
+
+export function defaultSocketPath(): string;
+export function encodeTarget(target: string | { agent: string } | null | undefined): ThreadTarget;
+
+export type SubscriptionTarget =
+  | { readonly kind: "thread"; readonly thread_id: string }
+  | { readonly kind: "artifact"; readonly artifact_id: string }
+  | { readonly kind: "ask"; readonly ask_id: string }
+  | { readonly kind: "peer"; readonly peer: string }
+  | { readonly kind: "all" };
+
+export type ReplySubscriptionState =
+  | { readonly phase: "Active"; readonly lastSeq: number | null }
+  | { readonly phase: "Delivered"; readonly seq: number }
+  | { readonly phase: "Cancelled" };
+
+export interface ReplySubscriptionHandle {
+  readonly id: string;
+  readonly target: SubscriptionTarget;
+  readonly since: number | null;
+  readonly once: boolean;
+  readonly state: ReplySubscriptionState;
+  unsubscribe(): boolean;
+}
+
+export interface WaitForReplyOptions {
+  readonly threadId?: string;
+  readonly artifactId?: string;
+  readonly askId?: string;
+  readonly peer?: string;
+  readonly since?: number | null;
+  readonly timeoutMs?: number;
+}
+
+export type WaitForReplyResult =
+  | { readonly matched: true; readonly event: WakeableEvent }
+  | { readonly matched: false; readonly timeout: true; readonly last_seq: number };
+
+export function normalizeSubscriptionTarget(raw: Record<string, unknown> | null | undefined): SubscriptionTarget;
+export function transitionReplySubscription(
+  state: ReplySubscriptionState,
+  event: { readonly type: "MATCH"; readonly seq: number } | { readonly type: "CANCEL" },
+  once?: boolean,
+): { state: ReplySubscriptionState; emit: boolean };
+export function matchesSubscriptionTarget(
+  target: SubscriptionTarget,
+  ev: Record<string, unknown> | null | undefined,
+): boolean;
+
+export interface PostboxWatcherOptions {
+  readonly baseUrl: string;
+  readonly token?: string | null;
+  readonly selfPrincipal?: string | null;
+  readonly backoff?: Partial<BackoffConfig>;
+  readonly initialCursor?: string | null;
+  readonly filter?: Record<string, unknown> | null;
+  readonly since?: number | null;
+}
+
+export declare class PostboxWatcher extends EventEmitter {
+  constructor(options: PostboxWatcherOptions);
+  readonly state: ConnectionState;
+  start(): void;
+  stop(): void;
+  subscribe(opts: {
+    readonly target: SubscriptionTarget | Record<string, unknown>;
+    readonly since?: number | null;
+    readonly once?: boolean;
+  }): ReplySubscriptionHandle;
+  unsubscribe(id: string): boolean;
+  listSubscriptions(): readonly Omit<ReplySubscriptionHandle, "unsubscribe">[];
+  on(event: "state", listener: (state: ConnectionState) => void): this;
+  on(event: "event", listener: (payload: WakeableEvent, id: string | null) => void): this;
+  on(event: "wake", listener: (payload: WakeableEvent, cursor: string | null) => void): this;
+  on(
+    event: "reply",
+    listener: (payload: WakeableEvent, sub: Omit<ReplySubscriptionHandle, "unsubscribe">) => void,
+  ): this;
+  on(event: "suppressed", listener: (reason: string) => void): this;
+  on(event: string | symbol, listener: (...args: unknown[]) => void): this;
+}
+
+export interface PostboxClientOptions {
+  readonly socketPath?: string;
+  readonly baseUrl?: string;
+  readonly token?: string | null;
+  readonly principal?: string;
+  readonly requestTimeoutMs?: number;
+  readonly backoff?: Partial<BackoffConfig>;
+}
+
+export declare class PostboxClient {
+  readonly socketPath: string;
+  readonly baseUrl: string;
+  readonly token: string | null;
+  readonly principal: string;
+  readonly requestTimeoutMs: number;
+  readonly backoff: Partial<BackoffConfig>;
+
+  constructor(options?: PostboxClientOptions);
+  close(): void;
+  unixRpc(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
+  rpcHttp(req: Record<string, unknown>): Promise<RpcOkResponse>;
+  rpc(req: Record<string, unknown>, opts?: { timeoutMs?: number; fallbackToHttp?: boolean }): Promise<RpcOkResponse>;
+  ping(): Promise<RpcOkResponse>;
+  register(info: { id: string; name: string; machine: string; cwd: string }): Promise<RpcOkResponse>;
+  listPeers(): Promise<PeerInfo[]>;
+  send(params: { from?: string; to: string; text: string; threadId?: string }): Promise<RpcOkResponse>;
+  pollInbox(peer?: string): Promise<PeerMessage[]>;
+  ask(params: { from?: string; to: string; text: string; timeoutMs?: number }): Promise<RpcOkResponse>;
+  reply(params: { askId: string; from?: string; text: string }): Promise<RpcOkResponse>;
+  healthz(): Promise<{ status: string; service: string }>;
+  listThreads(opts?: { phase?: string }): Promise<ThreadSummary[]>;
+  createThread(body: {
+    slug: string;
+    title: string;
+    subscribers?: [string, SubMode][];
+    target?: string | { agent: string };
+  }): Promise<ThreadSummary>;
+  sendCommand(threadId: string, commandBody: ApiCommandBody): Promise<TransitionOutcome>;
+  postMessage(threadId: string, message: { kind: string; body: string }): Promise<StoredMessage>;
+  publishArtifact(input: PublishArtifactOptions): Promise<PublishArtifactResult>;
+  search(query: string, opts?: { limit?: number }): Promise<SearchHit[]>;
+  waitForReply(opts?: WaitForReplyOptions): Promise<WaitForReplyResult>;
+  createWatcher(opts?: {
+    selfPrincipal?: string | null;
+    initialCursor?: string | null;
+    backoff?: Partial<BackoffConfig>;
+    filter?: Record<string, unknown> | null;
+    since?: number | null;
+  }): PostboxWatcher;
+  httpJson<T = unknown>(method: string, routePath: string, body?: unknown): Promise<T>;
+}

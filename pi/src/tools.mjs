@@ -1,0 +1,798 @@
+import { encodeTarget } from "./client.mjs";
+
+const VALID_SUB_MODES = new Set(["wake", "digest", "silent"]);
+const VALID_ARTIFACT_KINDS = new Set([
+  "markdown",
+  "html",
+  "form",
+  "diff",
+  "gallery",
+  "dashboard",
+  "motion",
+  "card",
+]);
+const MAX_ASK_TIMEOUT_MS = 600_000;
+const MAX_SEARCH_LIMIT = 100;
+
+export class ToolValidationError extends Error {
+  /**
+   * @param {string} toolName
+   * @param {string} message
+   */
+  constructor(toolName, message) {
+    super(`Validation error in ${toolName}: ${message}`);
+    this.name = "ToolValidationError";
+    this.toolName = toolName;
+    this.code = "validation_error";
+  }
+}
+
+function assertObject(toolName, params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new ToolValidationError(toolName, "parameters must be an object");
+  }
+  return params;
+}
+
+function requireNonEmptyString(toolName, obj, field) {
+  const val = obj[field];
+  if (typeof val !== "string" || val.trim().length === 0) {
+    throw new ToolValidationError(toolName, `field "${field}" must be a non-empty string`);
+  }
+  return val.trim();
+}
+
+function optionalNonEmptyString(toolName, obj, field) {
+  if (obj[field] === undefined || obj[field] === null) {
+    return undefined;
+  }
+  return requireNonEmptyString(toolName, obj, field);
+}
+
+function requireTarget(toolName, obj, field) {
+  const val = obj[field];
+  if (val === undefined || val === null) {
+    throw new ToolValidationError(toolName, `field "${field}" is required`);
+  }
+  try {
+    return encodeTarget(val);
+  } catch (err) {
+    throw new ToolValidationError(
+      toolName,
+      `field "${field}" is invalid: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function validateSubscribers(toolName, raw) {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new ToolValidationError(toolName, 'field "subscribers" must be an array of [agent, mode] pairs');
+  }
+  return raw.map((entry, idx) => {
+    if (!Array.isArray(entry) || entry.length !== 2) {
+      throw new ToolValidationError(toolName, `subscribers[${idx}] must be [agent, mode]`);
+    }
+    const [agent, mode] = entry;
+    if (typeof agent !== "string" || agent.trim().length === 0) {
+      throw new ToolValidationError(toolName, `subscribers[${idx}][0] must be a non-empty agent string`);
+    }
+    if (typeof mode !== "string" || !VALID_SUB_MODES.has(mode)) {
+      throw new ToolValidationError(toolName, `subscribers[${idx}][1] must be wake, digest, or silent`);
+    }
+    return [agent.trim(), mode];
+  });
+}
+
+/**
+ * Validate and normalize parameters for any Postbox Pi tool.
+ * Throws `ToolValidationError` on invalid input.
+ *
+ * @param {string} toolName
+ * @param {unknown} rawParams
+ * @param {string} [defaultPrincipal]
+ */
+export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-agent") {
+  const p = rawParams === undefined && toolName === "postbox_peers" ? {} : assertObject(toolName, rawParams);
+
+  switch (toolName) {
+    case "postbox_send":
+      return {
+        to: requireNonEmptyString(toolName, p, "to"),
+        text: requireNonEmptyString(toolName, p, "text"),
+        from: optionalNonEmptyString(toolName, p, "from"),
+        thread_id: optionalNonEmptyString(toolName, p, "thread_id"),
+      };
+
+    case "postbox_ask": {
+      let timeoutMs = 30_000;
+      if (p.timeout_ms !== undefined) {
+        if (!Number.isInteger(p.timeout_ms) || p.timeout_ms < 1 || p.timeout_ms > MAX_ASK_TIMEOUT_MS) {
+          throw new ToolValidationError(
+            toolName,
+            `field "timeout_ms" must be an integer between 1 and ${MAX_ASK_TIMEOUT_MS}`,
+          );
+        }
+        timeoutMs = p.timeout_ms;
+      }
+      return {
+        to: requireNonEmptyString(toolName, p, "to"),
+        text: requireNonEmptyString(toolName, p, "text"),
+        from: optionalNonEmptyString(toolName, p, "from"),
+        timeout_ms: timeoutMs,
+      };
+    }
+
+    case "postbox_reply":
+      return {
+        ask_id: requireNonEmptyString(toolName, p, "ask_id"),
+        text: requireNonEmptyString(toolName, p, "text"),
+        from: optionalNonEmptyString(toolName, p, "from"),
+      };
+
+    case "postbox_peers":
+      return {};
+
+    case "postbox_post": {
+      const threadId = optionalNonEmptyString(toolName, p, "thread_id");
+      if (threadId) {
+        return {
+          mode: "append",
+          thread_id: threadId,
+          kind: optionalNonEmptyString(toolName, p, "kind") ?? "message",
+          body: requireNonEmptyString(toolName, p, "body"),
+        };
+      }
+      const slug = optionalNonEmptyString(toolName, p, "slug");
+      const title = optionalNonEmptyString(toolName, p, "title");
+      if (!slug || !title) {
+        throw new ToolValidationError(
+          toolName,
+          'provide either "thread_id" with "body", or both "slug" and "title" to create a thread',
+        );
+      }
+      return {
+        mode: "create",
+        slug,
+        title,
+        body: optionalNonEmptyString(toolName, p, "body"),
+        kind: optionalNonEmptyString(toolName, p, "kind") ?? "message",
+        target: p.target === undefined ? "any" : requireTarget(toolName, p, "target"),
+        subscribers: validateSubscribers(toolName, p.subscribers),
+      };
+    }
+
+    case "postbox_claim":
+      return { thread_id: requireNonEmptyString(toolName, p, "thread_id") };
+
+    case "postbox_handoff":
+      return {
+        thread_id: requireNonEmptyString(toolName, p, "thread_id"),
+        next_target: requireTarget(toolName, p, "next_target"),
+      };
+
+    case "postbox_snooze": {
+      const threadId = requireNonEmptyString(toolName, p, "thread_id");
+      const hasWakeAt = p.wake_at !== undefined && p.wake_at !== null;
+      const hasDuration = p.duration_seconds !== undefined && p.duration_seconds !== null;
+      if (!hasWakeAt && !hasDuration) {
+        throw new ToolValidationError(toolName, 'provide either "wake_at" or "duration_seconds"');
+      }
+      let wakeAt;
+      if (hasWakeAt) {
+        if (!Number.isInteger(p.wake_at) || p.wake_at <= 0) {
+          throw new ToolValidationError(toolName, 'field "wake_at" must be a positive Unix timestamp in seconds');
+        }
+        wakeAt = p.wake_at;
+      } else {
+        if (!Number.isInteger(p.duration_seconds) || p.duration_seconds <= 0) {
+          throw new ToolValidationError(toolName, 'field "duration_seconds" must be a positive integer');
+        }
+        wakeAt = Math.floor(Date.now() / 1000) + p.duration_seconds;
+      }
+      return { thread_id: threadId, wake_at: wakeAt };
+    }
+
+    case "postbox_settle":
+      return { thread_id: requireNonEmptyString(toolName, p, "thread_id") };
+
+    case "postbox_subscribe": {
+      const threadId = requireNonEmptyString(toolName, p, "thread_id");
+      const mode = requireNonEmptyString(toolName, p, "mode");
+      if (!VALID_SUB_MODES.has(mode)) {
+        throw new ToolValidationError(toolName, 'field "mode" must be one of: wake, digest, silent');
+      }
+      return {
+        thread_id: threadId,
+        agent: optionalNonEmptyString(toolName, p, "agent") ?? defaultPrincipal,
+        mode,
+      };
+    }
+
+    case "postbox_search": {
+      const query = requireNonEmptyString(toolName, p, "query");
+      let limit = 20;
+      if (p.limit !== undefined) {
+        if (!Number.isInteger(p.limit) || p.limit < 1 || p.limit > MAX_SEARCH_LIMIT) {
+          throw new ToolValidationError(
+            toolName,
+            `field "limit" must be an integer between 1 and ${MAX_SEARCH_LIMIT}`,
+          );
+        }
+        limit = p.limit;
+      }
+      return { query, limit };
+    }
+
+    case "postbox_ask_human": {
+      const threadId = requireNonEmptyString(toolName, p, "thread_id");
+      const prompt = optionalNonEmptyString(toolName, p, "prompt") ?? optionalNonEmptyString(toolName, p, "body");
+      const artifactId = optionalNonEmptyString(toolName, p, "artifact_id");
+      let subscribe = true;
+      if (p.subscribe !== undefined) {
+        if (typeof p.subscribe !== "boolean") {
+          throw new ToolValidationError(toolName, 'field "subscribe" must be a boolean');
+        }
+        subscribe = p.subscribe;
+      }
+      return { thread_id: threadId, prompt, artifact_id: artifactId, subscribe };
+    }
+
+    case "postbox_subscribe_reply": {
+      const threadId = optionalNonEmptyString(toolName, p, "thread_id");
+      const artifactId = optionalNonEmptyString(toolName, p, "artifact_id");
+      const askId = optionalNonEmptyString(toolName, p, "ask_id");
+      const peer = optionalNonEmptyString(toolName, p, "peer");
+      const count = [threadId, artifactId, askId, peer].filter(Boolean).length;
+      if (count === 0) {
+        throw new ToolValidationError(
+          toolName,
+          'provide one target field: "thread_id", "artifact_id", "ask_id", or "peer"',
+        );
+      }
+      if (count > 1) {
+        throw new ToolValidationError(
+          toolName,
+          'provide at most one target field: "thread_id", "artifact_id", "ask_id", or "peer"',
+        );
+      }
+      let since;
+      if (p.since !== undefined && p.since !== null) {
+        if (!Number.isInteger(p.since) || p.since < 0) {
+          throw new ToolValidationError(toolName, 'field "since" must be a non-negative integer');
+        }
+        since = p.since;
+      }
+      let once = true;
+      if (p.once !== undefined) {
+        if (typeof p.once !== "boolean") {
+          throw new ToolValidationError(toolName, 'field "once" must be a boolean');
+        }
+        once = p.once;
+      }
+      return {
+        thread_id: threadId,
+        artifact_id: artifactId,
+        ask_id: askId,
+        peer,
+        since,
+        once,
+      };
+    }
+
+    case "postbox_publish": {
+      const body = optionalNonEmptyString(toolName, p, "body") ?? optionalNonEmptyString(toolName, p, "content");
+      let payload;
+      if (p.payload !== undefined && p.payload !== null) {
+        if (typeof p.payload !== "object" || Array.isArray(p.payload)) {
+          throw new ToolValidationError(toolName, 'field "payload" must be an object');
+        }
+        payload = p.payload;
+      }
+      if (!body && !payload) {
+        throw new ToolValidationError(toolName, 'provide "content" (or "body") or "payload"');
+      }
+      const kind = optionalNonEmptyString(toolName, p, "kind") ?? "markdown";
+      if (!VALID_ARTIFACT_KINDS.has(kind)) {
+        throw new ToolValidationError(
+          toolName,
+          `field "kind" must be one of: ${[...VALID_ARTIFACT_KINDS].join(", ")}`,
+        );
+      }
+      const threadId = optionalNonEmptyString(toolName, p, "thread_id");
+      const slug = optionalNonEmptyString(toolName, p, "slug");
+      const artifactId = optionalNonEmptyString(toolName, p, "artifact_id");
+      const title = threadId
+        ? optionalNonEmptyString(toolName, p, "title") ?? slug ?? `Artifact for ${threadId}`
+        : requireNonEmptyString(toolName, p, "title");
+      let isPrivate = false;
+      if (p.private !== undefined) {
+        if (typeof p.private !== "boolean") {
+          throw new ToolValidationError(toolName, 'field "private" must be a boolean');
+        }
+        isPrivate = p.private;
+      }
+      let allowInfra = false;
+      if (p.allow_infra !== undefined) {
+        if (typeof p.allow_infra !== "boolean") {
+          throw new ToolValidationError(toolName, 'field "allow_infra" must be a boolean');
+        }
+        allowInfra = p.allow_infra;
+      }
+      return {
+        title,
+        kind,
+        body,
+        payload,
+        thread_id: threadId,
+        slug,
+        artifact_id: artifactId,
+        private: isPrivate,
+        allow_infra: allowInfra,
+      };
+    }
+
+    default:
+      throw new ToolValidationError(toolName, "unknown Postbox tool");
+  }
+}
+
+function okResult(text, details) {
+  return {
+    content: [{ type: "text", text }],
+    details,
+  };
+}
+
+function errorResult(err) {
+  const code =
+    err instanceof ToolValidationError
+      ? err.code
+      : typeof err?.code === "string"
+        ? err.code
+        : typeof err?.status === "number"
+          ? `http_${err.status}`
+          : "postbox_error";
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{ type: "text", text: message }],
+    details: { ok: false, code, message },
+  };
+}
+
+function wrapTool(def, client, handler) {
+  return {
+    ...def,
+    async execute(_id, rawParams) {
+      try {
+        const validated = validateToolParams(def.name, rawParams, client.principal);
+        return await handler(validated);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+}
+
+/**
+ * Create the complete Postbox tool set for Pi registration.
+ * @param {import("./client.d.ts").PostboxClient} client
+ * @param {{ subscribeReply?: (opts: { target: Record<string, unknown>, since?: number | null, once?: boolean }) => unknown }} [options]
+ */
+export function createPostboxTools(client, options = {}) {
+  return [
+    wrapTool(
+      {
+        name: "postbox_send",
+        label: "Send peer message",
+        description: "Send a fast local RPC message to another peer over the Postbox Unix socket.",
+        parameters: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Target peer name." },
+            text: { type: "string", description: "Message text." },
+            from: { type: "string", description: "Optional sender name." },
+            thread_id: { type: "string", description: "Optional durable thread ID." },
+          },
+          required: ["to", "text"],
+        },
+      },
+      client,
+      async (p) => {
+        const resp = await client.send({ to: p.to, text: p.text, from: p.from, threadId: p.thread_id });
+        return okResult(`Sent message ${resp.message_id ?? ""} to ${p.to}.`, resp);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_ask",
+        label: "Ask peer",
+        description: "Send a blocking question to a peer over local RPC and wait for a reply.",
+        parameters: {
+          type: "object",
+          properties: {
+            to: { type: "string", description: "Target peer name." },
+            text: { type: "string", description: "Question text." },
+            from: { type: "string", description: "Optional sender name." },
+            timeout_ms: { type: "integer", description: "Timeout in milliseconds (1 to 600000)." },
+          },
+          required: ["to", "text"],
+        },
+      },
+      client,
+      async (p) => {
+        const resp = await client.ask({ to: p.to, text: p.text, from: p.from, timeoutMs: p.timeout_ms });
+        return okResult(resp.reply ?? "", resp);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_reply",
+        label: "Reply to peer ask",
+        description: "Reply to a pending peer ask by ask_id over local RPC.",
+        parameters: {
+          type: "object",
+          properties: {
+            ask_id: { type: "string", description: "Pending ask identifier." },
+            text: { type: "string", description: "Reply text." },
+            from: { type: "string", description: "Optional sender name." },
+          },
+          required: ["ask_id", "text"],
+        },
+      },
+      client,
+      async (p) => {
+        const resp = await client.reply({ askId: p.ask_id, text: p.text, from: p.from });
+        return okResult(`Replied to ask ${p.ask_id}.`, resp);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_peers",
+        label: "List Postbox peers",
+        description: "List peers registered on the local Postbox daemon.",
+        parameters: {
+          type: "object",
+          properties: {},
+        },
+      },
+      client,
+      async () => {
+        const peers = await client.listPeers();
+        const text =
+          peers.length === 0
+            ? "No peers registered."
+            : peers.map((peer) => `${peer.name} (${peer.status}, ${peer.machine})`).join("\n");
+        return okResult(text, { peers });
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_post",
+        label: "Post to durable thread",
+        description: "Create a new durable Postbox thread or append a message to an existing thread.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Existing thread ID to append to." },
+            slug: { type: "string", description: "Slug when creating a new thread." },
+            title: { type: "string", description: "Title when creating a new thread." },
+            body: { type: "string", description: "Message body." },
+            kind: { type: "string", description: "Message kind (default: message)." },
+            target: { description: 'Target agent name or "any".' },
+            subscribers: {
+              type: "array",
+              description: 'Optional list of [agent, "wake" | "digest" | "silent"] pairs.',
+            },
+          },
+        },
+      },
+      client,
+      async (p) => {
+        if (p.mode === "append") {
+          const msg = await client.postMessage(p.thread_id, { kind: p.kind, body: p.body });
+          return okResult(`Posted message ${msg.id} to thread ${p.thread_id}.`, { message: msg });
+        }
+        const thread = await client.createThread({
+          slug: p.slug,
+          title: p.title,
+          target: p.target,
+          subscribers: p.subscribers,
+        });
+        let message = null;
+        if (p.body) {
+          message = await client.postMessage(thread.id, { kind: p.kind, body: p.body });
+        }
+        return okResult(`Created thread ${thread.id} (${thread.slug}).`, { thread, message });
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_claim",
+        label: "Claim thread",
+        description: "Claim a waiting_agent thread and acquire a working lease.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID to claim." },
+          },
+          required: ["thread_id"],
+        },
+      },
+      client,
+      async (p) => {
+        const outcome = await client.sendCommand(p.thread_id, { action: "claim" });
+        return okResult(`Claimed thread ${p.thread_id}.`, outcome);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_handoff",
+        label: "Hand off thread",
+        description: "Hand off a thread to another agent or to any available agent.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID to hand off." },
+            next_target: { description: 'Target agent ID string, { agent: string }, or "any".' },
+          },
+          required: ["thread_id", "next_target"],
+        },
+      },
+      client,
+      async (p) => {
+        const outcome = await client.sendCommand(p.thread_id, {
+          action: "handoff",
+          next_target: p.next_target,
+        });
+        return okResult(`Handed off thread ${p.thread_id}.`, outcome);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_snooze",
+        label: "Snooze thread",
+        description: "Snooze an inbox or waiting thread until a future Unix timestamp.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID to snooze." },
+            wake_at: { type: "integer", description: "Wake time as Unix timestamp in seconds." },
+            duration_seconds: { type: "integer", description: "Alternative relative duration in seconds." },
+          },
+          required: ["thread_id"],
+        },
+      },
+      client,
+      async (p) => {
+        const outcome = await client.sendCommand(p.thread_id, {
+          action: "snooze",
+          wake_at: p.wake_at,
+        });
+        return okResult(`Snoozed thread ${p.thread_id} until ${p.wake_at}.`, outcome);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_settle",
+        label: "Settle thread",
+        description: "Mark a thread as settled.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID to settle." },
+          },
+          required: ["thread_id"],
+        },
+      },
+      client,
+      async (p) => {
+        const outcome = await client.sendCommand(p.thread_id, { action: "settle" });
+        return okResult(`Settled thread ${p.thread_id}.`, outcome);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_subscribe",
+        label: "Set thread subscription",
+        description: "Set an agent subscription mode (wake, digest, or silent) on a thread.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID." },
+            agent: { type: "string", description: "Agent ID (defaults to current principal)." },
+            mode: { type: "string", enum: ["wake", "digest", "silent"], description: "Delivery mode." },
+          },
+          required: ["thread_id", "mode"],
+        },
+      },
+      client,
+      async (p) => {
+        const outcome = await client.sendCommand(p.thread_id, {
+          action: "set_subscription",
+          agent: p.agent,
+          mode: p.mode,
+        });
+        return okResult(`Subscribed ${p.agent} to ${p.thread_id} with mode ${p.mode}.`, outcome);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_search",
+        label: "Search Postbox threads",
+        description: "Run a full-text search across Postbox threads and messages.",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "FTS5 search query." },
+            limit: { type: "integer", description: "Maximum number of hits (1 to 100)." },
+          },
+          required: ["query"],
+        },
+      },
+      client,
+      async (p) => {
+        const hits = await client.search(p.query, { limit: p.limit });
+        const text =
+          hits.length === 0
+            ? "No matching threads found."
+            : hits.map((h) => `${h.thread_id}: ${h.title} - ${h.snippet}`).join("\n");
+        return okResult(text, { hits });
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_ask_human",
+        label: "Request human approval",
+        description:
+          "Move a claimed thread to the human inbox with a pending approval gate and subscribe for the human reply by default.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID currently owned by this agent." },
+            artifact_id: { type: "string", description: "Optional linked form artifact ID to subscribe to." },
+            prompt: { type: "string", description: "Optional question message to record before asking the human." },
+            body: { type: "string", description: "Alias for prompt." },
+            subscribe: {
+              type: "boolean",
+              description: "Automatically subscribe for reactive follow-up when the human replies (default: true).",
+            },
+          },
+          required: ["thread_id"],
+        },
+      },
+      client,
+      async (p) => {
+        let message = null;
+        if (p.prompt) {
+          message = await client.postMessage(p.thread_id, { kind: "question", body: p.prompt });
+        }
+        const outcome = await client.sendCommand(p.thread_id, { action: "ask_human" });
+        let subscription = null;
+        if (p.subscribe && typeof options.subscribeReply === "function") {
+          const since = typeof outcome?.event_seq === "number" ? outcome.event_seq : null;
+          const target = p.artifact_id
+            ? { kind: "artifact", artifact_id: p.artifact_id }
+            : { kind: "thread", thread_id: p.thread_id };
+          subscription = options.subscribeReply({ target, since, once: true });
+        }
+        return okResult(`Requested human approval on thread ${p.thread_id}.`, {
+          message,
+          outcome,
+          subscription,
+        });
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_subscribe_reply",
+        label: "Subscribe to Postbox reply",
+        description:
+          "Subscribe reactively to a form answer, thread reply, peer ask reply, or peer message so Pi delivers a follow-up turn when it arrives.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread ID to watch for replies or linked form answers." },
+            artifact_id: { type: "string", description: "Artifact ID to watch for form answers or reviews." },
+            ask_id: { type: "string", description: "Peer ask ID to watch for an ask_replied event." },
+            peer: { type: "string", description: "Peer name to watch for incoming peer messages." },
+            since: {
+              type: "integer",
+              description: "Optional monotonic journal sequence cursor for zero-race replay.",
+            },
+            once: {
+              type: "boolean",
+              description: "Unsubscribe automatically after the first matched reply (default: true).",
+            },
+          },
+        },
+      },
+      client,
+      async (p) => {
+        if (typeof options.subscribeReply !== "function") {
+          throw new Error("reply subscription runtime is not initialized");
+        }
+        const target = p.thread_id
+          ? { kind: "thread", thread_id: p.thread_id }
+          : p.artifact_id
+            ? { kind: "artifact", artifact_id: p.artifact_id }
+            : p.ask_id
+              ? { kind: "ask", ask_id: p.ask_id }
+              : { kind: "peer", peer: p.peer };
+        const subscription = options.subscribeReply({
+          target,
+          since: p.since ?? null,
+          once: p.once,
+        });
+        const label = p.thread_id
+          ? `thread ${p.thread_id}`
+          : p.artifact_id
+            ? `artifact ${p.artifact_id}`
+            : p.ask_id
+              ? `ask ${p.ask_id}`
+              : `peer ${p.peer}`;
+        return okResult(`Subscribed for reactive reply on ${label}.`, { subscription });
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_publish",
+        label: "Publish Postbox artifact",
+        description:
+          "Publish a typed artifact through /api/artifacts so the Postbox security scanner validates secrets and private infrastructure.",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Artifact title (required unless thread_id is set)." },
+            slug: { type: "string", description: "Optional URL slug for the artifact." },
+            artifact_id: { type: "string", description: "Optional existing artifact ID to publish a new revision." },
+            thread_id: { type: "string", description: "Optional existing thread ID to link this artifact to." },
+            kind: {
+              type: "string",
+              enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card"],
+              description: "Artifact kind (default: markdown).",
+            },
+            body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
+            content: { type: "string", description: "Alias for body." },
+            payload: { type: "object", description: "Structured payload for form, gallery, dashboard, motion, or card." },
+            private: { type: "boolean", description: "Mark artifact as private (default: false)." },
+            allow_infra: { type: "boolean", description: "Allow private infrastructure warnings (default: false)." },
+          },
+        },
+      },
+      client,
+      async (p) => {
+        const res = await client.publishArtifact({
+          title: p.title,
+          kind: p.kind,
+          body: p.body,
+          payload: p.payload,
+          threadId: p.thread_id,
+          slug: p.slug,
+          artifactId: p.artifact_id,
+          private: p.private,
+          allowInfra: p.allow_infra,
+        });
+        const artifactId = res?.artifact?.id ?? "artifact";
+        const rev = res?.revision?.rev ?? 1;
+        return okResult(`Published ${p.kind} artifact ${artifactId} (rev ${rev}).`, res);
+      },
+    ),
+  ];
+}

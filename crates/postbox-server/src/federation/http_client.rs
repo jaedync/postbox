@@ -1,0 +1,231 @@
+//! Minimal zero-dependency HTTP/1.1 client for federation forwarding and CLI requests.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Maximum bytes read from a remote HTTP response (1 MiB) to bound memory usage (H6/M5).
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum HttpClientError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("request timed out")]
+    Timeout,
+    #[error("malformed HTTP response: {0}")]
+    MalformedResponse(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: String,
+}
+
+pub(super) fn parse_http_url(url: &str) -> Result<(String, u16, String), HttpClientError> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(HttpClientError::InvalidUrl(
+            "URL must not contain whitespace or control characters".into(),
+        ));
+    }
+    let rest = if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if url.starts_with("https://") {
+        return Err(HttpClientError::InvalidUrl(
+            "plain HTTP/1.1 client requires http:// (terminate TLS at a reverse proxy or loopback tunnel)".into(),
+        ));
+    } else {
+        return Err(HttpClientError::InvalidUrl(format!(
+            "unsupported scheme in `{url}`"
+        )));
+    };
+
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+
+    let (host, port) = parse_host_port(authority)?;
+    if host.is_empty() {
+        return Err(HttpClientError::InvalidUrl("empty host".into()));
+    }
+    Ok((host, port, path_and_query.to_string()))
+}
+
+fn parse_host_port(authority: &str) -> Result<(String, u16), HttpClientError> {
+    if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| HttpClientError::InvalidUrl("unclosed IPv6 host".into()))?;
+        let host = &authority[1..close];
+        let after = &authority[close + 1..];
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| HttpClientError::InvalidUrl("invalid port".into()))?
+        } else {
+            80
+        };
+        Ok((host.to_string(), port))
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| HttpClientError::InvalidUrl("invalid port".into()))?;
+        Ok((host.to_string(), port))
+    } else {
+        Ok((authority.to_string(), 80))
+    }
+}
+
+pub(super) fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, HttpClientError> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(HttpClientError::MalformedResponse(
+                "missing chunk size terminator".into(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .map_err(|_| HttpClientError::MalformedResponse("non-UTF-8 chunk size".into()))?;
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_size, 16)
+            .map_err(|_| HttpClientError::MalformedResponse(format!("bad chunk size `{hex_size}`")))?;
+        pos += rel_crlf + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size + 2 > raw.len() {
+            return Err(HttpClientError::MalformedResponse(
+                "truncated chunk body".into(),
+            ));
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
+    }
+    Ok(out)
+}
+
+fn build_http_request(
+    method: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    bearer_token: Option<&str>,
+    body_len: usize,
+) -> String {
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if body_len > 0 {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {body_len}\r\n"));
+    } else if matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str("Content-Length: 0\r\n");
+    }
+    req.push_str("\r\n");
+    req
+}
+
+fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientError> {
+    let Some(split_idx) = raw_response.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(HttpClientError::MalformedResponse(
+            "missing HTTP header separator".into(),
+        ));
+    };
+    let head_str = std::str::from_utf8(&raw_response[..split_idx])
+        .map_err(|_| HttpClientError::MalformedResponse("non-UTF-8 headers".into()))?;
+    let mut lines = head_str.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| HttpClientError::MalformedResponse("empty response".into()))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| HttpClientError::MalformedResponse(format!("bad status `{status_line}`")))?;
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let raw_body = &raw_response[split_idx + 4..];
+    let decoded = if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&decoded).to_string(),
+    })
+}
+
+/// Perform one HTTP/1.1 JSON request over `tokio::net::TcpStream` with a timeout.
+pub async fn http_request(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    json_body: Option<serde_json::Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, HttpClientError> {
+    let (host, port, path) = parse_http_url(url)?;
+    if let Some(tok) = bearer_token
+        && tok.chars().any(|c| c.is_control())
+    {
+        return Err(HttpClientError::InvalidUrl(
+            "bearer token must not contain control characters".into(),
+        ));
+    }
+    let body_bytes = match json_body {
+        Some(v) => serde_json::to_vec(&v)
+            .map_err(|e| HttpClientError::MalformedResponse(e.to_string()))?,
+        None => Vec::new(),
+    };
+    let req = build_http_request(method, &host, port, &path, bearer_token, body_bytes.len());
+
+    let raw_response = tokio::time::timeout(timeout, async move {
+        let addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(req.as_bytes()).await?;
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await?;
+        }
+        stream.flush().await?;
+
+        let mut buf = Vec::new();
+        let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES + 1);
+        limited.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    })
+    .await
+    .map_err(|_| HttpClientError::Timeout)??;
+
+    if raw_response.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+        return Err(HttpClientError::MalformedResponse(format!(
+            "response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+        )));
+    }
+
+    parse_http_response(&raw_response)
+}

@@ -1,0 +1,959 @@
+//! Single-binary Postbox CLI and daemon (`postbox`).
+
+mod client;
+mod doctor;
+mod watch;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use postbox_core::rpc::RpcRequest;
+use postbox_core::{Config, Target};
+use postbox_server::federation::TokenScope;
+use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState};
+use postbox_store::Store;
+
+use crate::client::{
+    api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
+};
+
+#[derive(Parser)]
+#[command(name = "postbox", version, about = "State-machine-first human and agent inbox")]
+struct Cli {
+    /// Directory for local SQLite database, credentials, and Unix socket.
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Remote or local Postbox HTTP server URL (defaults to POSTBOX_SERVER or http://127.0.0.1:7740).
+    #[arg(long, global = true)]
+    server: Option<String>,
+
+    /// Bearer token for authenticated HTTP commands (defaults to POSTBOX_TOKEN or credentials.json).
+    #[arg(long, global = true)]
+    token: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the Postbox daemon (HTTP + SSE + local Unix domain socket).
+    Serve {
+        /// Bind only to 127.0.0.1 with zero-config local storage.
+        #[arg(long)]
+        local: bool,
+        /// TCP listen address.
+        #[arg(long, default_value = "127.0.0.1:7740")]
+        addr: String,
+    },
+    /// Send a fast local RPC message over the Unix socket.
+    Send {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Send a blocking ask over the local Unix socket and wait for a reply.
+    Ask {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+    },
+    /// List registered peers on the local daemon.
+    Peers,
+    /// Ping the local daemon over the Unix socket.
+    Ping,
+    /// Authenticate this CLI with device-code login and save a scoped token.
+    Login {
+        /// Server base URL (overrides global --server).
+        #[arg(long)]
+        server: Option<String>,
+        /// Requested token scope: human, agent, read, or keep.
+        #[arg(long, default_value = "agent")]
+        scope: TokenScope,
+        /// Human-readable label for the issued token.
+        #[arg(long, default_value = "postbox-cli")]
+        label: String,
+        /// Optional principal identifier.
+        #[arg(long)]
+        principal: Option<String>,
+        /// Maximum seconds to wait for approval before timing out.
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        /// Start login and print codes without polling.
+        #[arg(long)]
+        no_poll: bool,
+    },
+    /// Approve a pending device-code login request (requires human token).
+    Approve {
+        /// Short human-typeable code shown by `postbox login` (e.g. ABCD-1234).
+        user_code: String,
+        /// Optional scope override (human, agent, read, keep). Required to grant `human`.
+        #[arg(long)]
+        scope: Option<TokenScope>,
+        /// Optional principal identifier assigned to the issued token.
+        #[arg(long)]
+        principal: Option<String>,
+        /// Skip interactive confirmation prompt after inspecting the pending request.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Manage scoped bearer tokens (human-only).
+    Token {
+        #[command(subcommand)]
+        action: TokenCmd,
+    },
+    /// Inspect and operate on durable threads.
+    Thread {
+        #[command(subcommand)]
+        action: ThreadCmd,
+    },
+    /// Search threads and messages using SQLite FTS5.
+    Search {
+        /// Full-text search query.
+        query: String,
+        /// Maximum hits to return (1..=100).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Create a thread with an interactive form and request human input.
+    AskHuman {
+        /// Thread title shown in the human inbox.
+        title: String,
+        /// Path to a JSON form definition file.
+        #[arg(long)]
+        form: PathBuf,
+        /// Optional thread slug (derived from title when omitted).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Optional summary body attached before asking the human.
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// Publish a file as a Postbox artifact.
+    Publish {
+        /// Path to the HTML, Markdown, or text file to publish.
+        path: PathBuf,
+        /// Mark the artifact as private (unlisted / token-gated).
+        #[arg(long)]
+        private: bool,
+        /// Retention duration such as 24h or 7d.
+        #[arg(long, default_value = "7d")]
+        expires: String,
+        /// Optional artifact title.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Wait reactively for a matching thread, artifact, ask, or peer response without polling.
+    Watch {
+        /// Match events for a specific thread ID.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Match events for a specific artifact ID.
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Match replies for a specific ask ID.
+        #[arg(long)]
+        ask: Option<String>,
+        /// Match messages or wake deliveries for a specific peer name.
+        #[arg(long)]
+        peer: Option<String>,
+        /// Replay events strictly after this monotonic journal sequence number.
+        #[arg(long)]
+        since: Option<u64>,
+        /// Print the first matching event and exit 0 immediately.
+        #[arg(long)]
+        once: bool,
+        /// Overall wait timeout (e.g. 500ms, 30s, 5m); exits 124 on timeout.
+        #[arg(long)]
+        timeout: Option<String>,
+        /// Shell command to invoke on each match with event JSON on stdin and POSTBOX_EVENT_* env vars.
+        #[arg(long)]
+        exec: Option<String>,
+        /// Output format: json, text, or claude-hook.
+        #[arg(long, value_enum, default_value_t = watch::WatchFormat::Json)]
+        format: watch::WatchFormat,
+    },
+    /// Verify local socket latency, SQLite WAL health, HTTP health, and config hygiene.
+    Doctor {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Bootstrap the first human token directly in the local SQLite database.
+    Bootstrap {
+        /// Principal ID for the human token.
+        #[arg(long, default_value = "owner")]
+        principal: String,
+        /// Human-readable label for the bootstrap token.
+        #[arg(long, default_value = "bootstrap")]
+        label: String,
+        /// Issue a new human token even when an active human token already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Mint a new scoped bearer token.
+    Create {
+        #[arg(long)]
+        scope: TokenScope,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// List issued token metadata (never shows hashes or secrets).
+    List,
+    /// Revoke an active bearer token by ID.
+    Revoke { id: String },
+}
+
+#[derive(Subcommand)]
+enum ThreadCmd {
+    /// List threads, optionally filtered by phase.
+    List {
+        #[arg(long)]
+        phase: Option<String>,
+    },
+    /// Show details for one thread by ID or slug.
+    Show { id: String },
+    /// Create a new thread in waiting_agent state.
+    Create {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "any")]
+        target: String,
+    },
+    /// Post a message to a thread.
+    Post {
+        id: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long, default_value = "note")]
+        kind: String,
+    },
+    /// Claim a waiting_agent thread as the authenticated agent.
+    Claim { id: String },
+    /// Hand off a thread to any agent or a named agent ID.
+    Handoff {
+        id: String,
+        #[arg(long, default_value = "any")]
+        target: String,
+    },
+    /// Snooze a thread until a Unix timestamp or relative duration (requires human token).
+    Snooze {
+        id: String,
+        #[arg(long)]
+        wake_at: Option<u64>,
+        #[arg(long = "for")]
+        duration: Option<String>,
+    },
+    /// Settle (close) a thread.
+    Settle { id: String },
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("postbox");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/postbox");
+    }
+    PathBuf::from(".postbox")
+}
+
+fn parse_target(raw: &str) -> Target {
+    if raw.trim().eq_ignore_ascii_case("any") {
+        Target::Any
+    } else {
+        Target::Agent(raw.trim().to_string())
+    }
+}
+
+fn slugify(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "human-request".into()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn print_json(val: &serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let sock_path = data_dir.join("local.sock");
+    let server_url = resolve_server(cli.server.as_deref(), &data_dir);
+    let bearer = resolve_token(cli.token.as_deref(), &data_dir);
+
+    match cli.cmd {
+        Cmd::Serve { local, addr } => run_serve(&data_dir, &sock_path, local, addr).await?,
+        Cmd::Send {
+            from,
+            to,
+            text,
+            thread,
+        } => {
+            let resp = unix_rpc_call(
+                &sock_path,
+                &RpcRequest::Send {
+                    from,
+                    to,
+                    text,
+                    thread_id: thread,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Cmd::Ask {
+            from,
+            to,
+            text,
+            timeout_ms,
+        } => {
+            let resp = unix_rpc_call(
+                &sock_path,
+                &RpcRequest::Ask {
+                    from,
+                    to,
+                    text,
+                    timeout_ms,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Cmd::Peers => {
+            let resp = unix_rpc_call(&sock_path, &RpcRequest::ListPeers).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Cmd::Ping => {
+            let resp = unix_rpc_call(&sock_path, &RpcRequest::Ping).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Cmd::Login {
+            server,
+            scope,
+            label,
+            principal,
+            timeout_secs,
+            no_poll,
+        } => {
+            let target_server = server
+                .map(|s| s.trim_end_matches('/').to_string())
+                .unwrap_or(server_url);
+            run_login(
+                &data_dir,
+                &target_server,
+                scope,
+                &label,
+                principal,
+                timeout_secs,
+                no_poll,
+            )
+            .await?;
+        }
+        Cmd::Approve {
+            user_code,
+            scope,
+            principal,
+            yes,
+        } => {
+            run_approve(
+                &server_url,
+                bearer.as_deref(),
+                &user_code,
+                scope,
+                principal,
+                yes,
+            )
+            .await?;
+        }
+        Cmd::Token { action } => {
+            run_token_cmd(action, &data_dir, &server_url, bearer.as_deref()).await?;
+        }
+        Cmd::Thread { action } => run_thread_cmd(action, &server_url, bearer.as_deref()).await?,
+        Cmd::Search { query, limit } => {
+            let path = format!(
+                "/api/search?q={}&limit={}",
+                url_encode(&query),
+                limit.clamp(1, 100)
+            );
+            let out = api_json("GET", &server_url, &path, bearer.as_deref(), None).await?;
+            print_json(&out)?;
+        }
+        Cmd::AskHuman {
+            title,
+            form,
+            slug,
+            body,
+        } => {
+            run_ask_human(&server_url, bearer.as_deref(), &title, &form, slug, body).await?;
+        }
+        Cmd::Publish {
+            path,
+            private,
+            expires,
+            title,
+        } => {
+            run_publish(
+                &server_url,
+                bearer.as_deref(),
+                &path,
+                private,
+                &expires,
+                title,
+            )
+            .await?;
+        }
+        Cmd::Watch {
+            thread,
+            artifact,
+            ask,
+            peer,
+            since,
+            once,
+            timeout,
+            exec,
+            format,
+        } => {
+            let opts = watch::WatchOptions {
+                thread,
+                artifact,
+                ask,
+                peer,
+                since,
+                once,
+                timeout,
+                exec,
+                format,
+            };
+            match watch::run_watch(&server_url, bearer.as_deref(), opts).await {
+                Ok(watch::WatchExit::Matched) => {}
+                Ok(watch::WatchExit::TimedOut) => {
+                    std::process::exit(watch::WATCH_TIMEOUT_EXIT_CODE);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Cmd::Doctor { json } => {
+            if let Err(e) = doctor::run_doctor(&data_dir, &server_url, json).await {
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_serve(
+    data_dir: &Path,
+    sock_path: &Path,
+    local: bool,
+    addr: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data_dir)?;
+    let bind_addr = if local {
+        format!("127.0.0.1:{}", addr.rsplit(':').next().unwrap_or("7740"))
+    } else {
+        addr
+    };
+    let db_path = data_dir.join("postbox.db");
+    let store = Store::open(&db_path, Config::default())?;
+    let state = AppState::new(store);
+
+    let sweep_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            if let Ok(mut s) = sweep_state.store.lock() {
+                let _ = s.sweep_due(now_secs());
+            }
+        }
+    });
+
+    let unix_state = Arc::clone(&state);
+    let unix_path = sock_path.to_path_buf();
+    tokio::spawn(async move {
+        if let Err(e) = serve_unix_socket(unix_state, unix_path).await {
+            tracing::error!("unix socket error: {e}");
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    println!(
+        "postbox listening on http://{bind_addr} and unix://{}",
+        sock_path.display()
+    );
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+
+async fn run_login(
+    data_dir: &Path,
+    server: &str,
+    scope: TokenScope,
+    label: &str,
+    principal: Option<String>,
+    timeout_secs: u64,
+    no_poll: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut req = serde_json::json!({
+        "scope": scope,
+        "label": label,
+    });
+    if let Some(pid) = principal {
+        req["principal_id"] = serde_json::json!(pid);
+    }
+    let started = api_json("POST", server, "/api/auth/device/start", None, Some(req)).await?;
+    let device_code = started["device_code"]
+        .as_str()
+        .ok_or("server omitted device_code")?
+        .to_string();
+    let user_code = started["user_code"]
+        .as_str()
+        .ok_or("server omitted user_code")?
+        .to_string();
+
+    if no_poll {
+        print_json(&started)?;
+        return Ok(());
+    }
+
+    eprintln!("Approve this login on a human-authenticated session:");
+    eprintln!("  postbox approve {user_code} --server {server}");
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        if Instant::now() >= deadline {
+            return Err("device login timed out waiting for approval".into());
+        }
+        let polled = api_json(
+            "POST",
+            server,
+            "/api/auth/device/poll",
+            None,
+            Some(serde_json::json!({ "device_code": device_code })),
+        )
+        .await?;
+        match polled["status"].as_str().unwrap_or("") {
+            "pending" => tokio::time::sleep(Duration::from_millis(500)).await,
+            "approved" => {
+                let token = polled["token"]
+                    .as_str()
+                    .ok_or("device login approved but token was already consumed")?;
+                let issued_scope = polled["scope"].as_str().unwrap_or("agent");
+                let saved = save_credentials(data_dir, server, token, issued_scope)?;
+                print_json(&serde_json::json!({
+                    "status": "approved",
+                    "scope": issued_scope,
+                    "token_id": polled["token_id"],
+                    "credentials_path": saved.display().to_string(),
+                }))?;
+                return Ok(());
+            }
+            "denied" => return Err("device login was denied".into()),
+            "expired" => return Err("device login expired".into()),
+            other => return Err(format!("unexpected device poll status `{other}`").into()),
+        }
+    }
+}
+
+async fn run_approve(
+    server: &str,
+    bearer: Option<&str>,
+    user_code: &str,
+    scope: Option<TokenScope>,
+    principal: Option<String>,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let normalized = user_code.trim().to_ascii_uppercase();
+    let pending_path = format!("/api/auth/device/pending/{}", url_encode(&normalized));
+    let pending = api_json("GET", server, &pending_path, bearer, None).await?;
+
+    let requested_scope = pending["requested_scope"].as_str().unwrap_or("agent");
+    let granted_scope = scope
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| requested_scope.to_string());
+    let label = pending["label"].as_str().unwrap_or("");
+    let age_secs = pending["age_secs"].as_u64().unwrap_or(0);
+
+    eprintln!(
+        "Pending login {normalized}: requested_scope={requested_scope}, granted_scope={granted_scope}, label={label}, age={age_secs}s"
+    );
+
+    if !yes {
+        eprint!("Approve this login? [y/N]: ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let trimmed = answer.trim().to_ascii_lowercase();
+        if trimmed != "y" && trimmed != "yes" {
+            return Err("device login approval cancelled".into());
+        }
+    }
+
+    let mut payload = serde_json::json!({ "user_code": normalized });
+    if let Some(sc) = scope {
+        payload["scope"] = serde_json::json!(sc);
+    }
+    if let Some(pid) = principal {
+        payload["principal_id"] = serde_json::json!(pid);
+    }
+    let out = api_json("POST", server, "/api/auth/device/approve", bearer, Some(payload)).await?;
+    print_json(&out)?;
+    Ok(())
+}
+
+async fn run_token_cmd(
+    action: TokenCmd,
+    data_dir: &Path,
+    server: &str,
+    bearer: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        TokenCmd::Bootstrap {
+            principal,
+            label,
+            force,
+        } => {
+            std::fs::create_dir_all(data_dir)?;
+            let db_path = data_dir.join("postbox.db");
+            let mut store = Store::open(&db_path, Config::default())?;
+            let (meta, raw_token) =
+                store.bootstrap_human_token(principal.trim(), label.trim(), force, now_secs())?;
+            print_json(&serde_json::json!({
+                "id": meta.id,
+                "token": raw_token,
+                "scope": meta.scope,
+                "principal_id": meta.principal_id,
+                "label": meta.label,
+                "created_at": meta.created_at,
+            }))?;
+        }
+        TokenCmd::Create {
+            scope,
+            label,
+            principal,
+        } => {
+            let mut body = serde_json::json!({ "scope": scope, "label": label });
+            if let Some(p) = principal {
+                body["principal_id"] = serde_json::json!(p);
+            }
+            let out = api_json("POST", server, "/api/tokens", bearer, Some(body)).await?;
+            print_json(&out)?;
+        }
+        TokenCmd::List => {
+            let out = api_json("GET", server, "/api/tokens", bearer, None).await?;
+            print_json(&out)?;
+        }
+        TokenCmd::Revoke { id } => {
+            let path = format!("/api/tokens/{}", url_encode(&id));
+            let out = api_json("DELETE", server, &path, bearer, None).await?;
+            print_json(&out)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_thread_cmd(
+    action: ThreadCmd,
+    server: &str,
+    bearer: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        ThreadCmd::List { phase } => {
+            let path = match phase {
+                Some(p) => format!("/api/threads?phase={}", url_encode(&p)),
+                None => "/api/threads".to_string(),
+            };
+            let out = api_json("GET", server, &path, bearer, None).await?;
+            print_json(&out)?;
+        }
+        ThreadCmd::Show { id } => {
+            let list = api_json("GET", server, "/api/threads", bearer, None).await?;
+            let found = list
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find(|t| {
+                        t.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+                            || t.get("slug").and_then(|v| v.as_str()) == Some(id.as_str())
+                    })
+                })
+                .ok_or_else(|| format!("thread `{id}` not found"))?;
+            print_json(found)?;
+        }
+        ThreadCmd::Create {
+            slug,
+            title,
+            target,
+        } => {
+            let body = serde_json::json!({
+                "slug": slug,
+                "title": title,
+                "target": parse_target(&target),
+            });
+            let out = api_json("POST", server, "/api/threads", bearer, Some(body)).await?;
+            print_json(&out)?;
+        }
+        ThreadCmd::Post { id, body, kind } => {
+            let path = format!("/api/threads/{}/messages", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({ "kind": kind, "body": body })),
+            )
+            .await?;
+            print_json(&out)?;
+        }
+        ThreadCmd::Claim { id } => {
+            let path = format!("/api/threads/{}/command", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({ "action": "claim" })),
+            )
+            .await?;
+            print_json(&out)?;
+        }
+        ThreadCmd::Handoff { id, target } => {
+            let path = format!("/api/threads/{}/command", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({
+                    "action": "handoff",
+                    "next_target": parse_target(&target),
+                })),
+            )
+            .await?;
+            print_json(&out)?;
+        }
+        ThreadCmd::Snooze {
+            id,
+            wake_at,
+            duration,
+        } => {
+            let wake = match (wake_at, duration) {
+                (Some(ts), _) => ts,
+                (None, Some(spec)) => now_secs().saturating_add(parse_duration_secs(&spec)?),
+                (None, None) => {
+                    return Err("provide either --wake-at <unix_secs> or --for <duration>".into());
+                }
+            };
+            let path = format!("/api/threads/{}/command", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({ "action": "snooze", "wake_at": wake })),
+            )
+            .await?;
+            print_json(&out)?;
+        }
+        ThreadCmd::Settle { id } => {
+            let path = format!("/api/threads/{}/command", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({ "action": "settle" })),
+            )
+            .await?;
+            print_json(&out)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_ask_human(
+    server: &str,
+    bearer: Option<&str>,
+    title: &str,
+    form_path: &Path,
+    slug: Option<String>,
+    body: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw_form = std::fs::read_to_string(form_path)?;
+    let form_json: serde_json::Value =
+        serde_json::from_str(&raw_form).map_err(|e| format!("invalid JSON form file: {e}"))?;
+
+    let thread_slug = slug.unwrap_or_else(|| slugify(title));
+    let created = api_json(
+        "POST",
+        server,
+        "/api/threads",
+        bearer,
+        Some(serde_json::json!({
+            "slug": thread_slug,
+            "title": title,
+        })),
+    )
+    .await?;
+    let tid = created["id"]
+        .as_str()
+        .ok_or("server omitted thread id")?
+        .to_string();
+
+    if let Some(summary_body) = body {
+        let msg_path = format!("/api/threads/{}/messages", url_encode(&tid));
+        let _ = api_json(
+            "POST",
+            server,
+            &msg_path,
+            bearer,
+            Some(serde_json::json!({ "kind": "summary", "body": summary_body })),
+        )
+        .await?;
+    }
+
+    let msg_path = format!("/api/threads/{}/messages", url_encode(&tid));
+    let _ = api_json(
+        "POST",
+        server,
+        &msg_path,
+        bearer,
+        Some(serde_json::json!({
+            "kind": "form",
+            "body": serde_json::to_string(&form_json)?,
+        })),
+    )
+    .await?;
+
+    let cmd_path = format!("/api/threads/{}/command", url_encode(&tid));
+    let _ = api_json(
+        "POST",
+        server,
+        &cmd_path,
+        bearer,
+        Some(serde_json::json!({ "action": "claim" })),
+    )
+    .await?;
+    let asked = api_json(
+        "POST",
+        server,
+        &cmd_path,
+        bearer,
+        Some(serde_json::json!({ "action": "ask_human" })),
+    )
+    .await?;
+
+    print_json(&serde_json::json!({
+        "thread_id": tid,
+        "slug": thread_slug,
+        "title": title,
+        "state": asked["next"]["state"],
+    }))?;
+    Ok(())
+}
+
+async fn run_publish(
+    server: &str,
+    bearer: Option<&str>,
+    path: &Path,
+    private: bool,
+    expires: &str,
+    title: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let content = std::fs::read_to_string(path)?;
+    let _expires_in_secs = parse_duration_secs(expires)?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact.md")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (kind, body, payload_field) = match ext.as_str() {
+        "html" | "htm" => ("html", Some(content), None),
+        "diff" | "patch" => ("diff", Some(content), None),
+        "json" => {
+            let parsed: serde_json::Value = serde_json::from_str(&content)?;
+            let k = parsed
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("form")
+                .to_string();
+            let p = parsed.get("payload").cloned().unwrap_or(parsed);
+            (
+                match k.as_str() {
+                    "form" => "form",
+                    "gallery" => "gallery",
+                    "dashboard" => "dashboard",
+                    "motion" => "motion",
+                    "card" => "card",
+                    _ => "form",
+                },
+                None,
+                Some(p),
+            )
+        }
+        _ => ("markdown", Some(content), None),
+    };
+    let mut payload = serde_json::json!({
+        "title": title.unwrap_or_else(|| filename.clone()),
+        "kind": kind,
+        "private": private,
+    });
+    if let Some(b) = body {
+        payload["body"] = serde_json::Value::String(b);
+    }
+    if let Some(p) = payload_field {
+        payload["payload"] = p;
+    }
+    let out = api_json("POST", server, "/api/artifacts", bearer, Some(payload)).await?;
+    print_json(&out)?;
+    Ok(())
+}

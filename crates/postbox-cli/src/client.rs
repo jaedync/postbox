@@ -1,0 +1,197 @@
+//! HTTP API client, duration parsing, URL encoding, and local auth storage for `postbox-cli`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use postbox_server::federation::{http_request, HttpResponse};
+use serde_json::Value;
+
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:7740";
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct SavedCredentials {
+    pub server: String,
+    pub token: String,
+}
+
+pub fn credentials_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("credentials.json")
+}
+
+pub fn load_credentials(data_dir: &Path) -> Option<SavedCredentials> {
+    let raw = std::fs::read_to_string(credentials_path(data_dir)).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    Some(SavedCredentials {
+        server: val.get("server")?.as_str()?.to_string(),
+        token: val.get("token")?.as_str()?.to_string(),
+    })
+}
+
+pub fn save_credentials(
+    data_dir: &Path,
+    server: &str,
+    token: &str,
+    scope: &str,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(data_dir)?;
+    let path = credentials_path(data_dir);
+    let payload = serde_json::to_string_pretty(&serde_json::json!({
+        "server": server.trim_end_matches('/'),
+        "token": token,
+        "scope": scope,
+    }))?;
+    let tmp_name = format!(
+        ".credentials.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let tmp_path = data_dir.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(payload.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(path)
+}
+
+pub fn resolve_server(flag: Option<&str>, data_dir: &Path) -> String {
+    if let Some(s) = flag
+        && !s.trim().is_empty()
+    {
+        return s.trim().trim_end_matches('/').to_string();
+    }
+    if let Ok(env_s) = std::env::var("POSTBOX_SERVER")
+        && !env_s.trim().is_empty()
+    {
+        return env_s.trim().trim_end_matches('/').to_string();
+    }
+    if let Some(creds) = load_credentials(data_dir) {
+        return creds.server.trim_end_matches('/').to_string();
+    }
+    DEFAULT_SERVER_URL.to_string()
+}
+
+pub fn resolve_token(flag: Option<&str>, data_dir: &Path) -> Option<String> {
+    if let Some(t) = flag
+        && !t.trim().is_empty()
+    {
+        return Some(t.trim().to_string());
+    }
+    if let Ok(env_t) = std::env::var("POSTBOX_TOKEN")
+        && !env_t.trim().is_empty()
+    {
+        return Some(env_t.trim().to_string());
+    }
+    load_credentials(data_dir).map(|c| c.token)
+}
+
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub fn parse_duration_secs(spec: &str) -> Result<u64, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("duration must not be empty".into());
+    }
+    let (num_part, mult) = if let Some(v) = trimmed.strip_suffix('d') {
+        (v, 86_400u64)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3_600u64)
+    } else if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = trimmed.strip_suffix('s') {
+        (v, 1u64)
+    } else {
+        (trimmed, 1u64)
+    };
+    let n: u64 = num_part
+        .parse()
+        .map_err(|_| format!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d)"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("duration `{spec}` overflows u64"))
+}
+
+pub async fn api_json(
+    method: &str,
+    server: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let url = format!("{}{}", server.trim_end_matches('/'), path);
+    let resp: HttpResponse = http_request(method, &url, token, body, DEFAULT_HTTP_TIMEOUT)
+        .await
+        .map_err(|e| format!("{method} {url} failed: {e}"))?;
+    if resp.status >= 400 {
+        return Err(format!(
+            "{method} {path} returned HTTP {}: {}",
+            resp.status, resp.body
+        ));
+    }
+    if resp.body.trim().is_empty() {
+        return Ok(serde_json::json!({ "status": resp.status }));
+    }
+    serde_json::from_str(&resp.body)
+        .map_err(|e| format!("invalid JSON response from {path}: {e} (body: {})", resp.body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_and_url_encoding() {
+        assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7_200);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("45s").unwrap(), 45);
+        assert_eq!(parse_duration_secs("120").unwrap(), 120);
+        assert!(parse_duration_secs("bad").is_err());
+
+        assert_eq!(url_encode("hello world+a"), "hello%20world%2Ba");
+    }
+
+    #[test]
+    fn save_credentials_writes_0600_atomically() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pbx-creds-{}-{nanos}", std::process::id()));
+        let path = save_credentials(&dir, "http://127.0.0.1:7740/", "pbx_test_secret", "agent")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credentials.json must have 0600 mode");
+        }
+        let loaded = load_credentials(&dir).unwrap();
+        assert_eq!(loaded.server, "http://127.0.0.1:7740");
+        assert_eq!(loaded.token, "pbx_test_secret");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

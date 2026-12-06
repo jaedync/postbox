@@ -1,0 +1,335 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  createApiClient,
+  normalizeArtifact,
+  normalizeGalleryAction,
+  normalizeHunkAction,
+} from "../src/api.js";
+
+function makeJsonResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: String(status),
+    async json() {
+      return body;
+    },
+    async text() {
+      return typeof body === "string" ? body : JSON.stringify(body);
+    },
+  };
+}
+
+test("live api client calls reviewHunk, decideGalleryItem, addArtifactComment, and listArtifacts with bearer auth", async () => {
+  const requests = [];
+  const fetchImpl = async (url, opts = {}) => {
+    requests.push({
+      url,
+      method: opts.method || "GET",
+      headers: opts.headers || {},
+      body: opts.body ? JSON.parse(opts.body) : null,
+    });
+    if (url.includes("/hunks/")) {
+      return makeJsonResponse(200, { artifact_id: "art-diff", hunk_id: "f0-h0", state: "accepted", via: "human" });
+    }
+    if (url.includes("/gallery/")) {
+      return makeJsonResponse(200, { artifact_id: "art-gal", item_id: "img-1", decision: "picked", via: "human" });
+    }
+    if (url.includes("/comments")) {
+      return makeJsonResponse(201, {
+        id: "c-1",
+        artifact_id: "art-md",
+        anchor_kind: "selection",
+        anchor_target: "blk-2",
+        body: "Looks good",
+        author: "owner",
+        via: "human",
+      });
+    }
+    if (url.startsWith("/api/artifacts?")) {
+      return makeJsonResponse(200, { artifacts: [{ id: "art-md", kind: "markdown" }] });
+    }
+    return makeJsonResponse(404, { error: "not found" });
+  };
+
+  const api = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-human-test",
+    fetchImpl,
+  });
+
+  const hunkRes = await api.reviewHunk("art-diff", "f0-h0", "accepted", 3);
+  assert.equal(hunkRes.state, "accepted");
+  assert.equal(requests[0].url, "/api/artifacts/art-diff/hunks/f0-h0/review");
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].headers.Authorization, "Bearer tok-human-test");
+  assert.deepEqual(requests[0].body, { action: "accept", artifact_rev: 3 });
+
+  const galRes = await api.decideGalleryItem("art-gal", "img-1", "pick", 2);
+  assert.equal(galRes.decision, "picked");
+  assert.equal(requests[1].url, "/api/artifacts/art-gal/gallery/img-1/decide");
+  assert.equal(requests[1].method, "POST");
+  assert.deepEqual(requests[1].body, { action: "pick", artifact_rev: 2 });
+
+  const commentRes = await api.addArtifactComment("art-md", "selection", "blk-2", "Looks good");
+  assert.equal(commentRes.anchor_target, "blk-2");
+  assert.equal(requests[2].url, "/api/artifacts/art-md/comments");
+  assert.equal(requests[2].method, "POST");
+  assert.deepEqual(requests[2].body, {
+    anchor_kind: "selection",
+    anchor_target: "blk-2",
+    body: "Looks good",
+  });
+
+  const listed = await api.listArtifacts({ kind: "markdown", limit: 10 });
+  assert.equal(listed.artifacts.length, 1);
+  assert.equal(requests[3].url, "/api/artifacts?kind=markdown&limit=10");
+  assert.equal(requests[3].method, "GET");
+});
+
+test("live api client surfaces 403 and 409 rejections instead of dropping or faking success", async () => {
+  const fetchImpl = async (url) => {
+    if (url.includes("/hunks/")) {
+      return makeJsonResponse(403, { error: "human authority required", code: "human_authority_required" });
+    }
+    return makeJsonResponse(409, { error: "stale artifact_rev", code: "rev_conflict" });
+  };
+
+  const api = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-agent",
+    fetchImpl,
+  });
+
+  await assert.rejects(
+    () => api.reviewHunk("art-diff", "f0-h0", "accept", 1),
+    (err) => err.status === 403 && /human authority required/i.test(err.message),
+  );
+
+  await assert.rejects(
+    () => api.decideGalleryItem("art-gal", "img-1", "remove", 1),
+    (err) => err.status === 409 && /stale artifact_rev/i.test(err.message),
+  );
+});
+
+test("submitArtifactAnswers sends expected_rev and artifact_rev, handles 409 current_rev, and never fakes approved_by", async () => {
+  const sent = [];
+  let mode = "ok";
+  const fetchImpl = async (url, opts) => {
+    sent.push({ url, body: JSON.parse(opts.body) });
+    if (mode === "conflict") {
+      return makeJsonResponse(409, { error: "stale rev", current_rev: 5 });
+    }
+    return makeJsonResponse(200, {
+      id: 9,
+      artifact_id: "art-form-1",
+      artifact_rev: 2,
+      server_rev: 4,
+      via: "human",
+      principal_id: "owner",
+      answers: { env: "prod" },
+      created_at: 1700000000,
+    });
+  };
+
+  const api = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-human",
+    fetchImpl,
+  });
+
+  const ok = await api.submitArtifactAnswers("art-form-1", {
+    server_rev: 3,
+    artifact_rev: 2,
+    answers: { env: "prod" },
+  });
+  assert.equal(sent[0].url, "/api/artifacts/art-form-1/answers");
+  assert.deepEqual(sent[0].body, {
+    expected_rev: 3,
+    artifact_rev: 2,
+    answers: { env: "prod" },
+  });
+  assert.equal(ok.conflict, false);
+  assert.equal(ok.server_rev, 4);
+  assert.equal(ok.approved_by, undefined);
+  assert.equal(ok.approval, undefined);
+
+  mode = "conflict";
+  const conflict = await api.submitArtifactAnswers("art-form-1", {
+    server_rev: 3,
+    artifact_rev: 2,
+    answers: { env: "prod" },
+  });
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.server_rev, 5);
+});
+
+test("demo mode submitArtifactAnswers does not fake thread approval", async () => {
+  const api = createApiClient({ demoMode: true });
+  const before = (await api.listThreads()).find((t) => t.id === "t-form");
+  assert.equal(before.record.approval.pending, true);
+  assert.equal(before.record.approval.approved_by, null);
+
+  const res = await api.submitArtifactAnswers("art-form-1", {
+    server_rev: 1,
+    artifact_rev: 1,
+    answers: { target: "production", checks: ["Formal model TLC check"], confidence: 5, confirm: true },
+  });
+  assert.equal(res.conflict, false);
+  assert.equal(res.server_rev, 2);
+
+  const after = (await api.listThreads()).find((t) => t.id === "t-form");
+  assert.equal(after.record.approval.approved_by, null);
+  assert.equal(after.record.approval.pending, true);
+});
+
+test("subscribeEvents requests /api/events/ticket and falls back to /api/events on 404", async () => {
+  const openedUrls = [];
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+      openedUrls.push(url);
+      queueMicrotask(() => this.onopen?.());
+    }
+    addEventListener() {}
+    close() {
+      this.closed = true;
+    }
+  }
+
+  // Case 1: server returns ticket
+  const apiTicket = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-live",
+    fetchImpl: async () => makeJsonResponse(200, { ticket: "tkt-123" }),
+    EventSourceImpl: FakeEventSource,
+  });
+  let liveCursor = 0;
+  const unsub1 = apiTicket.subscribeEvents({
+    onLive: (c) => {
+      liveCursor = c;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(openedUrls[0], "/api/events?ticket=tkt-123");
+  assert.equal(liveCursor, 1);
+  unsub1();
+
+  // Case 2: ticket endpoint missing (404) -> fallback to /api/events
+  const apiFallback = createApiClient({
+    demoMode: false,
+    getToken: () => "",
+    fetchImpl: async () => makeJsonResponse(404, { error: "not found" }),
+    EventSourceImpl: FakeEventSource,
+  });
+  const unsub2 = apiFallback.subscribeEvents({});
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(openedUrls[1], "/api/events");
+  unsub2();
+
+  // Case 3: auth rejected (401) -> reports offline instead of opening EventSource
+  const offlineErrors = [];
+  const apiDenied = createApiClient({
+    demoMode: false,
+    getToken: () => "bad-tok",
+    fetchImpl: async () => makeJsonResponse(401, { error: "invalid token" }),
+    EventSourceImpl: FakeEventSource,
+  });
+  const unsub3 = apiDenied.subscribeEvents({
+    onOffline: (msg) => offlineErrors.push(msg),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(openedUrls.length, 2);
+  assert.equal(offlineErrors.length, 1);
+  assert.match(offlineErrors[0], /invalid token/i);
+  unsub3();
+});
+
+test("normalizeArtifact converts server ArtifactWithRevision payloads for form, diff, gallery, and markdown", () => {
+  const form = normalizeArtifact(
+    {
+      artifact: { id: "a-form", slug: "deploy", title: "Deploy", kind: "form", server_rev: 2, current_rev: 3, private: false },
+      revision: {
+        rev: 3,
+        body_text: "",
+        payload: {
+          description: "Pick target",
+          fields: [{ id: "env", label: "Env", type: "choice", required: true, options: ["staging", "prod"] }],
+        },
+      },
+    },
+    {
+      answersEnvelope: {
+        server_rev: 2,
+        answers: [{ answers: { env: "prod" }, created_at: 1700000001 }],
+      },
+    },
+  );
+  assert.equal(form.id, "a-form");
+  assert.equal(form.artifact_rev, 3);
+  assert.equal(form.server_rev, 2);
+  assert.equal(form.fields[0].kind, "choice");
+  assert.equal(form.answers.env, "prod");
+  assert.equal(form.submittedAt, 1700000001);
+
+  const diff = normalizeArtifact({
+    artifact: { id: "a-diff", slug: "patch", title: "Patch", kind: "diff", server_rev: 0, current_rev: 1, private: false },
+    revision: {
+      rev: 1,
+      body_text: "",
+      payload: {
+        files: [
+          {
+            old_path: "src/lib.rs",
+            new_path: "src/lib.rs",
+            hunks: [
+              {
+                id: "f0-h0",
+                header: "@@ -1,2 +1,2 @@",
+                review_state: "pending",
+                lines: [
+                  { kind: "context", text: "fn a() {" },
+                  { kind: "removed", text: "old" },
+                  { kind: "added", text: "new" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    hunk_reviews: { "f0-h0": { state: "accepted" } },
+  });
+  assert.equal(diff.filePath, "src/lib.rs");
+  assert.equal(diff.decisions["f0-h0"], "accepted");
+  assert.deepEqual(
+    diff.hunks[0].lines.map((l) => l.kind),
+    ["ctx", "del", "add"],
+  );
+
+  const gal = normalizeArtifact({
+    artifact: { id: "a-gal", slug: "icons", title: "Icons", kind: "gallery", server_rev: 0, current_rev: 1, private: false },
+    revision: {
+      rev: 1,
+      body_text: "",
+      payload: {
+        page_size: 4,
+        items: [
+          { id: "i1", title: "One", src: "https://example.org/1.png", decision: "picked" },
+          { id: "i2", title: "Two", src: "https://example.org/2.png", decision: "removed" },
+        ],
+      },
+    },
+  });
+  assert.equal(gal.perPage, 4);
+  assert.equal(gal.items[0].picked, true);
+  assert.equal(gal.items[1].removed, true);
+
+  assert.equal(normalizeHunkAction("accepted"), "accept");
+  assert.equal(normalizeHunkAction("rejected"), "reject");
+  assert.equal(normalizeGalleryAction("picked"), "pick");
+  assert.equal(normalizeGalleryAction("removed"), "remove");
+});

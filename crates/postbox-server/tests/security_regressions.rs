@@ -1,0 +1,763 @@
+//! Security regression suite verifying every Opus adversarial finding in `secfix-auth-fed`:
+//! - C1: Fail-closed `/api/*` auth, `/api/rpc` principal binding, `/api/peers/inbox/{peer}` auth.
+//! - C2: Fail-closed thread/search/peer/SSE/wait reads & writes, `SetSubscription` binding,
+//!   browser SSE `?ticket=` auth, exact `/api/threads/{id}/keep` scope check, `ThreadSummary.artifact_id`.
+//! - H1 / M8: Durable SQLite scoped tokens surviving daemon restarts + listing/revocation of all tokens.
+//! - H5: Device-code phishing guard (scope capped at `agent`, `principal_id` ignored, pending inspect,
+//!   explicit human scope override required).
+//! - H6: SSRF host/IP blocking, human-only remote endpoints, peer ownership protection,
+//!   `reply_endpoint` allowlist enforcement.
+//! - M1: Duplicate active `correlation_id` rejected with `409 Conflict` without killing first waiter.
+//! - M7: Agent `from` identity bound to token `principal_id` across peer relay endpoints.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use postbox_core::{Config, Principal};
+use postbox_server::{router, AppState};
+use postbox_store::Store;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct Harness {
+    app: axum::Router,
+    human: String,
+    agent1: String,
+    agent2: String,
+    bob: String,
+    read: String,
+    keep: String,
+}
+
+fn build_app(store: Store) -> (axum::Router, Arc<AppState>) {
+    let state = AppState::new(store);
+    (router(Arc::clone(&state)), state)
+}
+
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = tok {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()));
+    (status, val)
+}
+
+impl Harness {
+    fn new() -> Self {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let human = store
+            .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+            .unwrap();
+        let agent1 = store
+            .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi1", 1)
+            .unwrap();
+        let agent2 = store
+            .issue_token(&Principal::Agent { id: "worker-2".into() }, "pi2", 1)
+            .unwrap();
+        let bob = store
+            .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+            .unwrap();
+        let (_, read) = store
+            .issue_scoped_token("read", "reader-1", "viewer", 1)
+            .unwrap();
+        let (_, keep) = store
+            .issue_scoped_token("keep", "keeper-1", "keeper", 1)
+            .unwrap();
+        let (app, _) = build_app(store);
+        Self {
+            app,
+            human,
+            agent1,
+            agent2,
+            bob,
+            read,
+            keep,
+        }
+    }
+
+    async fn req(
+        &self,
+        method: &str,
+        uri: &str,
+        tok: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        call(&self.app, method, uri, tok, body).await
+    }
+}
+
+#[tokio::test]
+async fn c1_c2_fail_closed_api_routes_and_allowlist() {
+    let h = Harness::new();
+
+    // Non-allowlisted `/api/*` routes MUST return 401 when unauthenticated.
+    for (method, uri, body) in [
+        ("GET", "/api/threads", None),
+        ("POST", "/api/threads", Some(json!({"slug":"s","title":"t"}))),
+        (
+            "POST",
+            "/api/threads/t1/command",
+            Some(json!({"action":"set_subscription","agent":"worker-1","mode":"silent"})),
+        ),
+        (
+            "POST",
+            "/api/threads/t1/messages",
+            Some(json!({"kind":"note","body":"anon"})),
+        ),
+        ("POST", "/api/threads/t1/keep", None),
+        ("GET", "/api/search?q=test", None),
+        ("POST", "/api/rpc", Some(json!({"op":"ping"}))),
+        ("GET", "/api/events", None),
+        ("GET", "/api/wait?timeout_ms=10", None),
+        ("POST", "/api/events/ticket", None),
+        ("GET", "/api/tokens", None),
+        ("POST", "/api/tokens", Some(json!({"scope":"read","label":"x"}))),
+        ("DELETE", "/api/tokens/id1", None),
+        ("GET", "/api/auth/device/pending/ABCD-1234", None),
+        (
+            "POST",
+            "/api/auth/device/approve",
+            Some(json!({"user_code":"ABCD-1234"})),
+        ),
+        (
+            "POST",
+            "/api/auth/device/deny",
+            Some(json!({"user_code":"ABCD-1234"})),
+        ),
+        ("GET", "/api/peers", None),
+        (
+            "POST",
+            "/api/peers/register",
+            Some(json!({"peer":"bob@m1"})),
+        ),
+        (
+            "POST",
+            "/api/peers/send",
+            Some(json!({"from":"a@m1","to":"b@m1","text":"hi"})),
+        ),
+        (
+            "POST",
+            "/api/peers/ask",
+            Some(json!({"from":"a@m1","to":"b@m1","text":"hi","timeout_ms":10})),
+        ),
+        (
+            "POST",
+            "/api/peers/reply",
+            Some(json!({"correlation_id":"c1","from":"b@m1","text":"ok"})),
+        ),
+        ("GET", "/api/peers/inbox/bob@m1", None),
+        ("POST", "/api/peers/inbox/bob@m1", None),
+        (
+            "POST",
+            "/api/federation/forward",
+            Some(json!({"kind":"peer_send","correlation_id":"c","from":"a","to":"b","text":"x"})),
+        ),
+        (
+            "POST",
+            "/api/artifacts",
+            Some(json!({"title":"t","kind":"markdown","body":"hi"})),
+        ),
+        (
+            "POST",
+            "/api/artifacts/a1/answers",
+            Some(json!({"expected_rev":0,"answers":{}})),
+        ),
+        (
+            "POST",
+            "/api/artifacts/a1/comments",
+            Some(json!({"anchor_kind":"artifact","anchor_target":"root","body":"hi"})),
+        ),
+        (
+            "POST",
+            "/api/artifacts/a1/hunks/f0-h0/review",
+            Some(json!({"action":"accept"})),
+        ),
+        (
+            "POST",
+            "/api/artifacts/a1/gallery/g1/decide",
+            Some(json!({"action":"pick"})),
+        ),
+        (
+            "POST",
+            "/api/push/subscriptions",
+            Some(json!({"endpoint":"https://example.org/p","p256dh":"k","auth_key":"a"})),
+        ),
+        ("DELETE", "/api/push/subscriptions/s1", None),
+    ] {
+        let (st, v) = h.req(method, uri, None, body).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} must fail closed with 401 when unauthenticated, got {st}: {v}"
+        );
+    }
+
+    // Explicit public allowlist remains reachable.
+    let (st, _) = h.req("GET", "/healthz", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h.req("GET", "/api/artifacts", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req("POST", "/api/auth/device/start", None, Some(json!({"label":"ok"})))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn c1_rpc_and_peer_inbox_enforce_principal_binding() {
+    let h = Harness::new();
+
+    // Agent 1 cannot send RPC as `owner` (403).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/rpc",
+            Some(&h.agent1),
+            Some(json!({"op":"send","from":"owner","to":"bob","text":"forged"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Agent 1 sends RPC as itself (200).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/rpc",
+            Some(&h.agent1),
+            Some(json!({"op":"send","from":"worker-1","to":"bob","text":"legit"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Agent 2 cannot poll bob's inbox via /api/rpc (403).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/rpc",
+            Some(&h.agent2),
+            Some(json!({"op":"poll_inbox","peer":"bob"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Bob drains its own inbox via /api/rpc (200).
+    let (st, v) = h
+        .req(
+            "POST",
+            "/api/rpc",
+            Some(&h.bob),
+            Some(json!({"op":"poll_inbox","peer":"bob"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["messages"][0]["text"], "legit");
+
+    // Peer relay inbox: send to bob@m1; unauth -> 401, worker-2 -> 403, bob -> 200 (GET and POST).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/peers/send",
+            Some(&h.agent1),
+            Some(json!({"from":"worker-1@m1","to":"bob@m1","text":"secret rotation"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = h.req("GET", "/api/peers/inbox/bob@m1", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = h
+        .req("POST", "/api/peers/inbox/bob@m1", Some(&h.agent2), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .req("GET", "/api/peers/inbox/bob@m1", Some(&h.read), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Legitimate recipient `bob` reads via POST /api/peers/inbox/bob@m1.
+    let (st, v) = h
+        .req("POST", "/api/peers/inbox/bob@m1", Some(&h.bob), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v[0]["text"], "secret rotation");
+}
+
+#[tokio::test]
+async fn c2_subscription_binding_keep_scope_sse_ticket_and_thread_artifact_id() {
+    let h = Harness::new();
+
+    // Create thread with worker-1 subscribed.
+    let (st, t) = h
+        .req(
+            "POST",
+            "/api/threads",
+            Some(&h.agent1),
+            Some(json!({"slug":"rel","title":"Release plan","subscribers":[["worker-1","wake"]]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tid = t["id"].as_str().unwrap().to_string();
+
+    // Agent 2 cannot silence worker-1's subscription (403).
+    let (st, _) = h
+        .req(
+            "POST",
+            &format!("/api/threads/{tid}/command"),
+            Some(&h.agent2),
+            Some(json!({"action":"set_subscription","agent":"worker-1","mode":"silent"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Agent 1 can update its own subscription (200), and human can update any (200).
+    let (st, _) = h
+        .req(
+            "POST",
+            &format!("/api/threads/{tid}/command"),
+            Some(&h.agent1),
+            Some(json!({"action":"set_subscription","agent":"worker-1","mode":"digest"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req(
+            "POST",
+            &format!("/api/threads/{tid}/command"),
+            Some(&h.human),
+            Some(json!({"action":"set_subscription","agent":"worker-1","mode":"wake"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // P10 keep-scope exact route check: `DELETE /api/push/subscriptions/pin` MUST be 403, not 404.
+    let (st, _) = h
+        .req("DELETE", "/api/push/subscriptions/pin", Some(&h.keep), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .req("POST", &format!("/api/threads/{tid}/keep"), Some(&h.keep), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Publish an artifact linked to `tid` and verify `GET /api/threads` returns `artifact_id` (H7 support).
+    let (st, art) = h
+        .req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent1),
+            Some(json!({"title":"Linked doc","kind":"markdown","body":"hello","thread_id":tid})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid = art["artifact"]["id"].as_str().unwrap().to_string();
+
+    let (st, threads) = h.req("GET", "/api/threads", Some(&h.read), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(threads[0]["artifact_id"], aid);
+
+    // Browser SSE ticket auth: read token can mint ticket and connect to /api/wait and /api/events.
+    let (st, ticket_resp) = h
+        .req("POST", "/api/events/ticket", Some(&h.read), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ticket_resp}");
+    let ticket = ticket_resp["ticket"].as_str().unwrap().to_string();
+
+    // Ticket works on /api/wait (replays thread_created or times out with 408, never 401).
+    let (st, _) = h
+        .req(
+            "GET",
+            &format!("/api/wait?since=0&timeout_ms=20&ticket={ticket}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Ticket works on /api/events (returns 200 SSE stream).
+    let sse_req = Request::builder()
+        .uri(format!("/api/events?ticket={ticket}"))
+        .body(Body::empty())
+        .unwrap();
+    let sse_resp = h.app.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Invalid ticket returns 401; valid ticket CANNOT authenticate /api/threads.
+    let (st, _) = h
+        .req("GET", "/api/wait?timeout_ms=10&ticket=tkt_bogus", None, None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = h
+        .req("GET", &format!("/api/threads?ticket={ticket}"), None, None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn h1_m8_tokens_persist_across_restart_and_bootstrap_token_is_revocable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("postbox.db");
+    let human_tok = {
+        let mut s = Store::open(&db, Config::default()).unwrap();
+        s.issue_token(&Principal::Human { id: "owner".into() }, "bootstrap", 1)
+            .unwrap()
+    };
+
+    let (minted_agent, device_tok, bootstrap_id) = {
+        let (app, _) = build_app(Store::open(&db, Config::default()).unwrap());
+        let (st, v) = call(
+            &app,
+            "POST",
+            "/api/tokens",
+            Some(&human_tok),
+            Some(json!({"scope":"agent","label":"w1"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let minted_agent = v["token"].as_str().unwrap().to_string();
+
+        // Also mint a device-code token.
+        let (_, started) = call(
+            &app,
+            "POST",
+            "/api/auth/device/start",
+            None,
+            Some(json!({"scope":"read","label":"tablet"})),
+        )
+        .await;
+        let uc = started["user_code"].as_str().unwrap();
+        let dc = started["device_code"].as_str().unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/device/approve",
+            Some(&human_tok),
+            Some(json!({"user_code": uc})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, polled) = call(
+            &app,
+            "POST",
+            "/api/auth/device/poll",
+            None,
+            Some(json!({"device_code": dc})),
+        )
+        .await;
+        let device_tok = polled["token"].as_str().unwrap().to_string();
+
+        // GET /api/tokens includes bootstrap token + minted agent + device read = 3.
+        let (st, list) = call(&app, "GET", "/api/tokens", Some(&human_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = list.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "all tokens must appear: {list}");
+        let bootstrap_id = arr
+            .iter()
+            .find(|t| t["label"] == "bootstrap")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (minted_agent, device_tok, bootstrap_id)
+    };
+
+    // Simulate daemon restart: brand new AppState over the same SQLite DB file.
+    let (app, _) = build_app(Store::open(&db, Config::default()).unwrap());
+    let (st, _) = call(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&minted_agent),
+        Some(json!({"slug":"after-restart","title":"Persisted"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "minted agent token must survive restart");
+
+    let (st, _) = call(&app, "GET", "/api/threads", Some(&device_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "device token must survive restart");
+
+    // Revoke the bootstrap human token itself and verify revocation persists across another restart.
+    let (st, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/tokens/{bootstrap_id}"),
+        Some(&human_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (app_after_revoke, _) = build_app(Store::open(&db, Config::default()).unwrap());
+    let (st, _) = call(&app_after_revoke, "GET", "/api/tokens", Some(&human_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn h5_device_code_phishing_guard_caps_scope_and_ignores_principal_id() {
+    let h = Harness::new();
+
+    // Attacker requests scope=human and principal_id=owner without a token.
+    let (st, started) = h
+        .req(
+            "POST",
+            "/api/auth/device/start",
+            None,
+            Some(json!({"scope":"human","label":"worker-7","principal_id":"owner"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    assert_eq!(started["scope"], "agent", "device_start must cap human -> agent");
+    let uc = started["user_code"].as_str().unwrap().to_string();
+    let dc = started["device_code"].as_str().unwrap().to_string();
+
+    // Pending inspection endpoint is human-only.
+    let (st, _) = h
+        .req("GET", &format!("/api/auth/device/pending/{uc}"), Some(&h.agent1), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, pending) = h
+        .req("GET", &format!("/api/auth/device/pending/{uc}"), Some(&h.human), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pending}");
+    assert_eq!(pending["requested_scope"], "agent");
+    assert_eq!(pending["label"], "worker-7");
+    assert!(pending["created_at"].as_u64().is_some());
+    assert!(pending["expires_at"].as_u64().is_some());
+
+    // Human approves WITHOUT passing explicit `scope: "human"`.
+    let (st, approved) = h
+        .req(
+            "POST",
+            "/api/auth/device/approve",
+            Some(&h.human),
+            Some(json!({"user_code": uc})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["scope"], "agent");
+    assert_ne!(approved["principal_id"], "owner");
+
+    let (_, polled) = h
+        .req(
+            "POST",
+            "/api/auth/device/poll",
+            None,
+            Some(json!({"device_code": dc})),
+        )
+        .await;
+    assert_eq!(polled["scope"], "agent");
+    let issued = polled["token"].as_str().unwrap();
+
+    // Issued token MUST NOT be able to mint tokens (not human).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/tokens",
+            Some(issued),
+            Some(json!({"scope":"human","label":"persist"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Explicit `scope: "human"` from human approver DOES grant human scope.
+    let (_, s2) = h
+        .req("POST", "/api/auth/device/start", None, Some(json!({"label":"ipad"})))
+        .await;
+    let uc2 = s2["user_code"].as_str().unwrap();
+    let dc2 = s2["device_code"].as_str().unwrap();
+    let (st, a2) = h
+        .req(
+            "POST",
+            "/api/auth/device/approve",
+            Some(&h.human),
+            Some(json!({"user_code": uc2, "scope": "human", "principal_id": "ipad-owner"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{a2}");
+    assert_eq!(a2["scope"], "human");
+    let (_, p2) = h
+        .req("POST", "/api/auth/device/poll", None, Some(json!({"device_code": dc2})))
+        .await;
+    assert_eq!(p2["scope"], "human");
+}
+
+#[tokio::test]
+async fn h6_ssrf_peer_hijack_and_reply_endpoint_are_blocked() {
+    let h = Harness::new();
+
+    // Agent cannot register a remote HTTP endpoint at all (403).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/peers/register",
+            Some(&h.agent1),
+            Some(json!({"peer":"bob@m2","endpoint":"http://93.184.216.34:7740","bearer_token":"pbx_x"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Agent 1 registers local peer; Agent 2 cannot hijack/overwrite it (403).
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/peers/register",
+            Some(&h.agent1),
+            Some(json!({"peer":"worker-1@m1","cwd":"/work"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/peers/register",
+            Some(&h.agent2),
+            Some(json!({"peer":"worker-1@m1","cwd":"/hijacked"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Even a human token cannot register loopback, RFC1918, link-local, CGNAT, or query-smuggled endpoints
+    // when POSTBOX_ALLOW_LOCAL_FEDERATION is not set.
+    for bad_ep in [
+        "http://127.0.0.1:7740",
+        "http://localhost:7740",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.1:7740",
+        "http://192.168.1.5:7740",
+        "http://100.64.1.5:7740",
+        "http://[::1]:7740",
+        "http://93.184.216.34:7740/admin?x=",
+    ] {
+        let (st, v) = h
+            .req(
+                "POST",
+                "/api/peers/register",
+                Some(&h.human),
+                Some(json!({"peer":"ssrf@m2","endpoint":bad_ep,"bearer_token":"pbx_x"})),
+            )
+            .await;
+        assert!(
+            st == StatusCode::FORBIDDEN || st == StatusCode::BAD_REQUEST,
+            "endpoint `{bad_ep}` must be rejected, got {st}: {v}"
+        );
+    }
+
+    // Arbitrary unregistered `reply_endpoint` on /api/federation/forward is rejected with 403.
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/federation/forward",
+            Some(&h.human),
+            Some(json!({
+                "kind": "peer_ask",
+                "correlation_id": "fwd-ssrf-1",
+                "from": "alpha@m1",
+                "to": "bob@m2",
+                "text": "hi",
+                "reply_endpoint": "http://93.184.216.34:7740"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn m1_duplicate_correlation_id_returns_409_and_preserves_first_waiter() {
+    let h = Arc::new(Harness::new());
+    let h1 = Arc::clone(&h);
+    let first = tokio::spawn(async move {
+        h1.req(
+            "POST",
+            "/api/peers/ask",
+            Some(&h1.agent1),
+            Some(json!({"from":"worker-1@m1","to":"bob@m1","text":"q1","correlation_id":"c-dup","timeout_ms":3000})),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Second concurrent ask with the same correlation_id MUST fail with 409 Conflict.
+    let (st2, _) = h
+        .req(
+            "POST",
+            "/api/peers/ask",
+            Some(&h.agent2),
+            Some(json!({"from":"worker-2@m1","to":"bob@m1","text":"q2","correlation_id":"c-dup","timeout_ms":3000})),
+        )
+        .await;
+    assert_eq!(st2, StatusCode::CONFLICT);
+
+    // Bob replies to c-dup -> FIRST waiter receives its reply cleanly.
+    let (st_rep, _) = h
+        .req(
+            "POST",
+            "/api/peers/reply",
+            Some(&h.bob),
+            Some(json!({"correlation_id":"c-dup","from":"bob@m1","text":"answer for q1"})),
+        )
+        .await;
+    assert_eq!(st_rep, StatusCode::OK);
+
+    let (st1, v1) = first.await.unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(v1["reply"], "answer for q1");
+}
+
+#[tokio::test]
+async fn m7_agent_cannot_impersonate_from_on_peer_relay() {
+    let h = Harness::new();
+
+    for (uri, body) in [
+        (
+            "/api/peers/send",
+            json!({"from":"bob@m1","to":"worker-2@m1","text":"forged"}),
+        ),
+        (
+            "/api/peers/ask",
+            json!({"from":"owner@m1","to":"bob@m1","text":"forged","timeout_ms":50}),
+        ),
+        (
+            "/api/peers/reply",
+            json!({"correlation_id":"c-any","from":"bob@m1","text":"forged"}),
+        ),
+    ] {
+        let (st, v) = h.req("POST", uri, Some(&h.agent1), Some(body)).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "worker-1 impersonating another `from` on {uri} must get 403, got {st}: {v}"
+        );
+    }
+
+    // Sending with matching identity succeeds.
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/peers/send",
+            Some(&h.agent1),
+            Some(json!({"from":"worker-1@m1","to":"bob@m1","text":"authentic"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+}

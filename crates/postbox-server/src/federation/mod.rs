@@ -1,0 +1,67 @@
+//! Device-code login, scoped tokens, cross-machine peer relay, and daemon-to-daemon
+//! federation forwarding.
+//!
+//! Every lifecycle uses an explicit closed enum with a single transition function:
+//! - [`DeviceAuthState`] via [`transition_device_auth`]
+//! - [`TokenScope`] & [`TokenStatus`] via [`transition_token`]
+//! - [`PeerStatus`] via [`transition_peer_status`]
+
+mod auth;
+mod crypto;
+mod forward;
+mod http_client;
+mod peers;
+mod relay;
+mod state;
+mod types;
+mod validation;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use axum::routing::{delete, get, post};
+use axum::Router;
+
+use crate::AppState;
+
+pub use auth::auth_scope_middleware;
+pub use crypto::sha256_hex;
+pub use http_client::{http_request, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES};
+pub use state::FederationState;
+pub use types::{
+    transition_device_auth, transition_peer_status, transition_token, AuthContext,
+    DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerEvent, PeerStatus,
+    PeerTransport, PeerView, RelayMessage, TokenCommand, TokenMetadata, TokenScope, TokenStatus,
+    TokenTransitionError,
+};
+pub use validation::{allow_local_federation, principal_matches_peer, require_relay_principal};
+
+/// Mount device-code auth, scoped token lifecycle, peer relay, and federation routes.
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/auth/device/start", post(auth::device_start))
+        .route(
+            "/api/auth/device/pending/{user_code}",
+            get(auth::device_pending),
+        )
+        .route("/api/auth/device/approve", post(auth::device_approve))
+        .route("/api/auth/device/deny", post(auth::device_deny))
+        .route("/api/auth/device/poll", post(auth::device_poll))
+        .route("/api/events/ticket", post(auth::mint_event_ticket))
+        .route("/api/tokens", get(auth::list_tokens).post(auth::create_token))
+        .route("/api/tokens/{id}", delete(auth::revoke_token))
+        .route("/api/threads/{id}/keep", post(auth::keep_thread))
+        .route("/api/peers/register", post(peers::register_peer))
+        .route("/api/peers", get(peers::list_peers))
+        .route("/api/peers/send", post(relay::peer_send))
+        .route("/api/peers/ask", post(relay::peer_ask))
+        .route("/api/peers/reply", post(relay::peer_reply))
+        .route(
+            "/api/peers/inbox/{peer}",
+            get(relay::peer_inbox).post(relay::peer_inbox),
+        )
+        .route("/api/federation/forward", post(forward::federation_forward))
+        .with_state(state)
+}

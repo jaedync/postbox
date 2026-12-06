@@ -1,0 +1,20 @@
+# Example Caddyfile for terminating HTTPS in front of Postbox.
+# Replace postbox.example.com with your domain name.
+
+postbox.example.com {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    }
+
+    # Flush Server-Sent Events (/api/events) immediately without buffering.
+    reverse_proxy 127.0.0.1:7740 {
+        flush_interval -1
+        header_up Host {upstream_hostport}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

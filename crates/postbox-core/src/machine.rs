@@ -1,0 +1,606 @@
+//! Explicit thread state machine, atomic claim leases, human-authority trust
+//! boundary, and anti-storm subscription dispatch.
+//!
+//! Mirrors `formal/thread-engine/postbox.qnt` 1-to-1.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Closed principal identity stamped by the server from authentication context.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "via", rename_all = "snake_case")]
+pub enum Principal {
+    Human { id: String },
+    Agent { id: String },
+    Public,
+}
+
+impl Principal {
+    pub fn is_human(&self) -> bool {
+        matches!(self, Principal::Human { .. })
+    }
+
+    pub fn via_label(&self) -> &'static str {
+        match self {
+            Principal::Human { .. } => "human",
+            Principal::Agent { .. } => "agent",
+            Principal::Public => "public",
+        }
+    }
+}
+
+/// Target of a `WaitingAgent` thread.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Any,
+    Agent(String),
+}
+
+impl Target {
+    pub fn matches(&self, agent_id: &str) -> bool {
+        match self {
+            Target::Any => true,
+            Target::Agent(id) => id == agent_id,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Target::Any => "any",
+            Target::Agent(id) => id.as_str(),
+        }
+    }
+}
+
+/// Closed thread lifecycle state (no loose booleans).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum ThreadState {
+    Inbox,
+    Working { owner: String, lease_until: u64 },
+    WaitingAgent { target: Target },
+    Snoozed { wake_at: u64 },
+    Settled,
+}
+
+/// How a subscribed agent receives thread events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubMode {
+    Wake,
+    Digest,
+    Silent,
+}
+
+/// Human-authority approval gate state.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ApprovalState {
+    pub pending: bool,
+    /// Server-stamped provenance of who satisfied the approval (`None` or `Some("human")`).
+    pub approved_by: Option<String>,
+}
+
+/// Anti-storm and lease configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub lease_ttl: u64,
+    pub max_hops: u32,
+    pub max_wakes_per_agent: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            lease_ttl: 300,
+            max_hops: 3,
+            max_wakes_per_agent: 64,
+        }
+    }
+}
+
+/// Complete, immutable snapshot of one thread's coordination state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRecord {
+    pub state: ThreadState,
+    pub approval: ApprovalState,
+    pub hop_count: u32,
+    pub subscriptions: BTreeMap<String, SubMode>,
+    pub wakes_sent: BTreeMap<String, u32>,
+    pub digests_sent: BTreeMap<String, u32>,
+    pub clock: u64,
+}
+
+impl ThreadRecord {
+    pub fn new(agents: impl IntoIterator<Item = String>) -> Self {
+        let mut subscriptions = BTreeMap::new();
+        let mut wakes_sent = BTreeMap::new();
+        let mut digests_sent = BTreeMap::new();
+        for a in agents {
+            subscriptions.insert(a.clone(), SubMode::Wake);
+            wakes_sent.insert(a.clone(), 0);
+            digests_sent.insert(a, 0);
+        }
+        Self {
+            state: ThreadState::WaitingAgent {
+                target: Target::Any,
+            },
+            approval: ApprovalState::default(),
+            hop_count: 0,
+            subscriptions,
+            wakes_sent,
+            digests_sent,
+            clock: 0,
+        }
+    }
+}
+
+/// Commands accepted by the single transition function `apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    SetSubscription {
+        agent: String,
+        mode: SubMode,
+    },
+    AgentClaim {
+        agent: String,
+    },
+    AgentRenew {
+        agent: String,
+    },
+    AgentHandoff {
+        agent: String,
+        next_target: Target,
+    },
+    AgentAskHuman {
+        agent: String,
+    },
+    AgentSettle {
+        agent: String,
+    },
+    AgentAck {
+        agent: String,
+    },
+    HumanApprove {
+        principal: Principal,
+    },
+    HumanHandoff {
+        principal: Principal,
+        next_target: Target,
+    },
+    HumanSnooze {
+        principal: Principal,
+        wake_at: u64,
+    },
+    HumanSettle {
+        principal: Principal,
+    },
+    Tick {
+        now: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryKind {
+    Wake,
+    Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryEvent {
+    pub agent: String,
+    pub kind: DeliveryKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitionOutcome {
+    pub next: ThreadRecord,
+    pub deliveries: Vec<DeliveryEvent>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TransitionError {
+    #[error("human authority required; received principal via `{0}`")]
+    HumanAuthorityRequired(&'static str),
+    #[error("thread is not claimable by `{agent}` in current state")]
+    NotClaimable { agent: String },
+    #[error("agent `{agent}` does not hold an active working lease")]
+    NotActiveOwner { agent: String },
+    #[error("cannot settle while a human approval gate is pending")]
+    ApprovalPending,
+    #[error("thread cannot transition from current state")]
+    InvalidState,
+    #[error("snooze wake_at ({wake_at}) must be strictly after clock ({clock})")]
+    InvalidWakeTime { wake_at: u64, clock: u64 },
+    #[error("clock cannot move backwards ({now} < {current})")]
+    ClockRegression { now: u64, current: u64 },
+}
+
+fn require_human(principal: &Principal) -> Result<(), TransitionError> {
+    if principal.is_human() {
+        Ok(())
+    } else {
+        Err(TransitionError::HumanAuthorityRequired(
+            principal.via_label(),
+        ))
+    }
+}
+
+fn dispatch_deliveries(
+    next: &mut ThreadRecord,
+    sender_agent: Option<&str>,
+    target: &Target,
+    enforce_hop_cap: bool,
+    cfg: Config,
+) -> Vec<DeliveryEvent> {
+    let can_wake_hop = !enforce_hop_cap || next.hop_count < cfg.max_hops;
+    let mut deliveries = Vec::new();
+    let mut woke_any = false;
+
+    for (peer, mode) in &next.subscriptions {
+        // Hard anti-storm rule: an agent never wakes itself.
+        if sender_agent == Some(peer.as_str()) {
+            continue;
+        }
+        if !target.matches(peer) {
+            continue;
+        }
+        let wakes_so_far = next.wakes_sent.get(peer).copied().unwrap_or(0);
+        let digests_so_far = next.digests_sent.get(peer).copied().unwrap_or(0);
+        match mode {
+            SubMode::Wake if can_wake_hop && wakes_so_far < cfg.max_wakes_per_agent => {
+                next.wakes_sent.insert(peer.clone(), wakes_so_far + 1);
+                deliveries.push(DeliveryEvent {
+                    agent: peer.clone(),
+                    kind: DeliveryKind::Wake,
+                });
+                woke_any = true;
+            }
+            SubMode::Wake if !can_wake_hop => {
+                if digests_so_far < cfg.max_wakes_per_agent {
+                    next.digests_sent.insert(peer.clone(), digests_so_far + 1);
+                }
+                deliveries.push(DeliveryEvent {
+                    agent: peer.clone(),
+                    kind: DeliveryKind::Digest,
+                });
+            }
+            SubMode::Digest => {
+                if digests_so_far < cfg.max_wakes_per_agent {
+                    next.digests_sent.insert(peer.clone(), digests_so_far + 1);
+                }
+                deliveries.push(DeliveryEvent {
+                    agent: peer.clone(),
+                    kind: DeliveryKind::Digest,
+                });
+            }
+            SubMode::Wake | SubMode::Silent => {}
+        }
+    }
+
+    if enforce_hop_cap && woke_any {
+        next.hop_count += 1;
+    }
+    deliveries
+}
+
+/// Single pure transition function for all Postbox thread state changes.
+pub fn apply(
+    current: &ThreadRecord,
+    cmd: &Command,
+    cfg: Config,
+) -> Result<TransitionOutcome, TransitionError> {
+    let mut next = current.clone();
+    let mut deliveries = Vec::new();
+
+    match cmd {
+        Command::SetSubscription { agent, mode } => {
+            next.subscriptions.insert(agent.clone(), *mode);
+            next.wakes_sent.entry(agent.clone()).or_insert(0);
+            next.digests_sent.entry(agent.clone()).or_insert(0);
+        }
+        Command::AgentClaim { agent } => match &current.state {
+            ThreadState::WaitingAgent { target } if target.matches(agent) => {
+                next.state = ThreadState::Working {
+                    owner: agent.clone(),
+                    lease_until: current.clock.saturating_add(cfg.lease_ttl),
+                };
+            }
+            _ => {
+                return Err(TransitionError::NotClaimable {
+                    agent: agent.clone(),
+                })
+            }
+        },
+        Command::AgentRenew { agent } => match &current.state {
+            ThreadState::Working { owner, lease_until }
+                if owner == agent && current.clock < *lease_until =>
+            {
+                let extended = current.clock.saturating_add(cfg.lease_ttl);
+                next.state = ThreadState::Working {
+                    owner: owner.clone(),
+                    lease_until: extended.max(*lease_until),
+                };
+            }
+            _ => {
+                return Err(TransitionError::NotActiveOwner {
+                    agent: agent.clone(),
+                })
+            }
+        },
+        Command::AgentHandoff { agent, next_target } => match &current.state {
+            ThreadState::Working { owner, .. } if owner == agent => {
+                next.state = ThreadState::WaitingAgent {
+                    target: next_target.clone(),
+                };
+                deliveries = dispatch_deliveries(
+                    &mut next,
+                    Some(agent.as_str()),
+                    next_target,
+                    true,
+                    cfg,
+                );
+            }
+            _ => {
+                return Err(TransitionError::NotActiveOwner {
+                    agent: agent.clone(),
+                })
+            }
+        },
+        Command::AgentAskHuman { agent } => match &current.state {
+            ThreadState::Working { owner, .. } if owner == agent => {
+                next.state = ThreadState::Inbox;
+                next.approval.pending = true;
+            }
+            _ => {
+                return Err(TransitionError::NotActiveOwner {
+                    agent: agent.clone(),
+                })
+            }
+        },
+        Command::AgentSettle { agent } => match &current.state {
+            ThreadState::Working { owner, .. } if owner == agent => {
+                if current.approval.pending {
+                    return Err(TransitionError::ApprovalPending);
+                }
+                next.state = ThreadState::Settled;
+            }
+            _ => {
+                return Err(TransitionError::NotActiveOwner {
+                    agent: agent.clone(),
+                })
+            }
+        },
+        Command::AgentAck { .. } => {
+            // Zero-token receipt: no state change, no hops, no wakeups.
+        }
+        Command::HumanApprove { principal } => {
+            require_human(principal)?;
+            if !current.approval.pending {
+                return Err(TransitionError::InvalidState);
+            }
+            next.state = ThreadState::Settled;
+            next.approval.pending = false;
+            next.approval.approved_by = Some("human".to_string());
+            next.hop_count = 0;
+        }
+        Command::HumanHandoff {
+            principal,
+            next_target,
+        } => {
+            require_human(principal)?;
+            if matches!(current.state, ThreadState::Working { .. }) {
+                return Err(TransitionError::InvalidState);
+            }
+            next.state = ThreadState::WaitingAgent {
+                target: next_target.clone(),
+            };
+            next.hop_count = 0;
+            deliveries = dispatch_deliveries(&mut next, None, next_target, false, cfg);
+        }
+        Command::HumanSnooze { principal, wake_at } => {
+            require_human(principal)?;
+            if !matches!(
+                current.state,
+                ThreadState::Inbox | ThreadState::WaitingAgent { .. }
+            ) {
+                return Err(TransitionError::InvalidState);
+            }
+            if *wake_at <= current.clock {
+                return Err(TransitionError::InvalidWakeTime {
+                    wake_at: *wake_at,
+                    clock: current.clock,
+                });
+            }
+            next.state = ThreadState::Snoozed { wake_at: *wake_at };
+        }
+        Command::HumanSettle { principal } => {
+            require_human(principal)?;
+            if matches!(current.state, ThreadState::Settled) {
+                return Err(TransitionError::InvalidState);
+            }
+            next.state = ThreadState::Settled;
+            if current.approval.pending {
+                next.approval.pending = false;
+                next.approval.approved_by = Some("human".to_string());
+            }
+            next.hop_count = 0;
+        }
+        Command::Tick { now } => {
+            if *now < current.clock {
+                return Err(TransitionError::ClockRegression {
+                    now: *now,
+                    current: current.clock,
+                });
+            }
+            next.clock = *now;
+            match &current.state {
+                ThreadState::Working { lease_until, .. } if *now >= *lease_until => {
+                    next.state = ThreadState::WaitingAgent {
+                        target: Target::Any,
+                    };
+                }
+                ThreadState::Snoozed { wake_at } if *now >= *wake_at => {
+                    next.state = ThreadState::Inbox;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(TransitionOutcome { next, deliveries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    #[test]
+    fn agent_cannot_forge_human_approval() {
+        let cfg = Config {
+            lease_ttl: 2,
+            max_hops: 2,
+            max_wakes_per_agent: 8,
+        };
+        let r0 = ThreadRecord::new(["a1".into(), "a2".into()]);
+        let r1 = apply(
+            &r0,
+            &Command::AgentClaim { agent: "a1".into() },
+            cfg,
+        )
+        .unwrap()
+        .next;
+        let r2 = apply(
+            &r1,
+            &Command::AgentAskHuman { agent: "a1".into() },
+            cfg,
+        )
+        .unwrap()
+        .next;
+
+        // Agent and public principals are strictly rejected.
+        let err_agent = apply(
+            &r2,
+            &Command::HumanApprove {
+                principal: Principal::Agent { id: "a1".into() },
+            },
+            cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err_agent, TransitionError::HumanAuthorityRequired("agent"));
+
+        let err_pub = apply(
+            &r2,
+            &Command::HumanApprove {
+                principal: Principal::Public,
+            },
+            cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err_pub, TransitionError::HumanAuthorityRequired("public"));
+
+        // Human succeeds and stamps approved_by = "human".
+        let r3 = apply(
+            &r2,
+            &Command::HumanApprove {
+                principal: Principal::Human { id: "owner".into() },
+            },
+            cfg,
+        )
+        .unwrap()
+        .next;
+        assert_eq!(r3.state, ThreadState::Settled);
+        assert!(!r3.approval.pending);
+        assert_eq!(r3.approval.approved_by.as_deref(), Some("human"));
+    }
+
+    #[test]
+    fn randomized_property_fuzz_1000_sequences() {
+        let cfg = Config {
+            lease_ttl: 3,
+            max_hops: 2,
+            max_wakes_per_agent: 10,
+        };
+        let agents = ["a1", "a2", "a3"];
+        let mut rng = StdRng::seed_from_u64(0x5057_B0A7);
+
+        for _ in 0..1000 {
+            let mut rec = ThreadRecord::new(agents.iter().map(|s| s.to_string()));
+            for _ in 0..40 {
+                let a = agents[rng.random_range(0..agents.len())].to_string();
+                let target = match rng.random_range(0..4) {
+                    0 => Target::Any,
+                    i => Target::Agent(agents[i - 1].to_string()),
+                };
+                let cmd = match rng.random_range(0..12) {
+                    0 => Command::SetSubscription {
+                        agent: a,
+                        mode: match rng.random_range(0..3) {
+                            0 => SubMode::Wake,
+                            1 => SubMode::Digest,
+                            _ => SubMode::Silent,
+                        },
+                    },
+                    1 => Command::AgentClaim { agent: a },
+                    2 => Command::AgentRenew { agent: a },
+                    3 => Command::AgentHandoff {
+                        agent: a,
+                        next_target: target,
+                    },
+                    4 => Command::AgentAskHuman { agent: a },
+                    5 => Command::AgentSettle { agent: a },
+                    6 => Command::AgentAck { agent: a },
+                    7 => Command::HumanApprove {
+                        principal: Principal::Human { id: "h".into() },
+                    },
+                    8 => Command::HumanHandoff {
+                        principal: Principal::Human { id: "h".into() },
+                        next_target: target,
+                    },
+                    9 => Command::HumanSnooze {
+                        principal: Principal::Human { id: "h".into() },
+                        wake_at: rec.clock + 1,
+                    },
+                    10 => Command::HumanSettle {
+                        principal: Principal::Human { id: "h".into() },
+                    },
+                    _ => Command::Tick { now: rec.clock + 1 },
+                };
+
+                if let Ok(outcome) = apply(&rec, &cmd, cfg) {
+                    // Check every invariant after every valid step.
+                    if let Command::AgentHandoff { ref agent, .. } = cmd {
+                        assert!(
+                            !outcome
+                                .deliveries
+                                .iter()
+                                .any(|d| d.agent == *agent && d.kind == DeliveryKind::Wake),
+                            "self-wake detected"
+                        );
+                    }
+                    rec = outcome.next;
+                    assert!(rec.hop_count <= cfg.max_hops);
+                    assert!(rec.approval.approved_by.is_none()
+                        || rec.approval.approved_by.as_deref() == Some("human"));
+                    if rec.state == ThreadState::Settled {
+                        assert!(!rec.approval.pending);
+                    }
+                    if let ThreadState::Working { lease_until, .. } = rec.state {
+                        assert!(lease_until > rec.clock);
+                    }
+                    if let ThreadState::Snoozed { wake_at } = rec.state {
+                        assert!(wake_at > rec.clock);
+                    }
+                    for w in rec.wakes_sent.values() {
+                        assert!(*w <= cfg.max_wakes_per_agent);
+                    }
+                }
+            }
+        }
+    }
+}

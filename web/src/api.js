@@ -1,0 +1,957 @@
+// Postbox HTTP + SSE API client with deterministic ?demo=1 fixture mode.
+
+const TOKEN_STORAGE_KEY = "postbox_api_token";
+
+const SSE_EVENT_NAMES = [
+  "thread_updated",
+  "thread_created",
+  "thread_state_changed",
+  "thread_reply",
+  "form_answered",
+  "artifact_reviewed",
+  "peer_message",
+  "ask_replied",
+];
+
+export function loadStoredToken() {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveStoredToken(token) {
+  try {
+    if (token) window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function normalizeHunkAction(action) {
+  switch (String(action || "").trim().toLowerCase()) {
+    case "accept":
+    case "accepted":
+      return "accept";
+    case "reject":
+    case "rejected":
+      return "reject";
+    case "reset":
+    case "pending":
+      return "reset";
+    default:
+      throw new Error(`Unsupported hunk review action: ${action}`);
+  }
+}
+
+export function hunkStateFromAction(action) {
+  const norm = normalizeHunkAction(action);
+  if (norm === "accept") return "accepted";
+  if (norm === "reject") return "rejected";
+  return "pending";
+}
+
+export function normalizeGalleryAction(action) {
+  switch (String(action || "").trim().toLowerCase()) {
+    case "pick":
+    case "picked":
+      return "pick";
+    case "remove":
+    case "removed":
+      return "remove";
+    case "reset":
+    case "unreviewed":
+      return "reset";
+    default:
+      throw new Error(`Unsupported gallery decision action: ${action}`);
+  }
+}
+
+export function galleryDecisionFromAction(action) {
+  const norm = normalizeGalleryAction(action);
+  if (norm === "pick") return "picked";
+  if (norm === "remove") return "removed";
+  return "unreviewed";
+}
+
+function normalizeDiffLineKind(kind) {
+  if (kind === "added" || kind === "add") return "add";
+  if (kind === "removed" || kind === "del") return "del";
+  return "ctx";
+}
+
+export function normalizeArtifact(raw, extras = {}) {
+  if (!raw || typeof raw !== "object") return null;
+
+  // Already-normalized or demo-shaped artifact.
+  if (!raw.artifact || !raw.revision) {
+    const rev = raw.artifact_rev ?? raw.rev ?? 1;
+    return {
+      ...raw,
+      artifact_rev: rev,
+      rev,
+    };
+  }
+
+  const meta = raw.artifact;
+  const revision = raw.revision;
+  const payload = revision.payload && typeof revision.payload === "object" ? revision.payload : {};
+  const base = {
+    id: meta.id,
+    slug: meta.slug,
+    title: meta.title,
+    kind: meta.kind,
+    server_rev: meta.server_rev ?? 0,
+    artifact_rev: revision.rev ?? meta.current_rev ?? 1,
+    rev: revision.rev ?? meta.current_rev ?? 1,
+    thread_id: meta.thread_id ?? null,
+    private: Boolean(meta.private),
+    author: meta.author,
+    via: meta.via,
+  };
+
+  if (meta.kind === "markdown" || meta.kind === "html") {
+    const rawComments = Array.isArray(extras.comments)
+      ? extras.comments
+      : Array.isArray(raw.comments)
+        ? raw.comments
+        : [];
+    return {
+      ...base,
+      kind: "markdown",
+      markdown: revision.body_text ?? payload.markdown ?? "",
+      comments: rawComments.map((c) => ({
+        ...c,
+        anchor: c.anchor ?? c.anchor_target ?? "blk-0",
+      })),
+    };
+  }
+
+  if (meta.kind === "form") {
+    const fields = Array.isArray(payload.fields)
+      ? payload.fields.map((f) => ({ ...f, kind: f.kind ?? f.type }))
+      : [];
+    const env = extras.answersEnvelope || null;
+    const answerList = Array.isArray(env?.answers) ? env.answers : [];
+    const latest = answerList.length > 0 ? answerList[answerList.length - 1] : null;
+    return {
+      ...base,
+      server_rev: env?.server_rev ?? base.server_rev,
+      description: payload.description ?? "",
+      fields,
+      answers: latest?.answers ? { ...latest.answers } : {},
+      submittedAt: latest?.created_at ?? null,
+      conflict: null,
+    };
+  }
+
+  if (meta.kind === "diff") {
+    const files = Array.isArray(payload.files) ? payload.files : [];
+    const hunkReviews = raw.hunk_reviews && typeof raw.hunk_reviews === "object" ? raw.hunk_reviews : {};
+    const hunks = [];
+    const decisions = {};
+    for (const file of files) {
+      for (const hunk of file.hunks || []) {
+        const review = hunkReviews[hunk.id];
+        decisions[hunk.id] = review?.state ?? hunk.review_state ?? "pending";
+        hunks.push({
+          id: hunk.id,
+          header: hunk.header,
+          lines: (hunk.lines || []).map((ln) => ({
+            kind: normalizeDiffLineKind(ln.kind),
+            text: ln.text ?? "",
+          })),
+        });
+      }
+    }
+    const filePath =
+      files.length > 0
+        ? files.map((f) => f.new_path || f.old_path).filter(Boolean).join(", ")
+        : "patch.diff";
+    return {
+      ...base,
+      filePath,
+      hunks,
+      decisions,
+    };
+  }
+
+  if (meta.kind === "gallery") {
+    const srcItems = Array.isArray(payload.items)
+      ? payload.items
+      : Array.isArray(raw.gallery_page?.items)
+        ? raw.gallery_page.items
+        : [];
+    return {
+      ...base,
+      perPage: payload.page_size ?? raw.gallery_page?.page_size ?? 3,
+      items: srcItems.map((it) => ({
+        ...it,
+        picked: it.decision === "picked" || Boolean(it.picked),
+        removed: it.decision === "removed" || Boolean(it.removed),
+      })),
+    };
+  }
+
+  if (meta.kind === "dashboard") {
+    const kpis = Array.isArray(payload.kpis)
+      ? payload.kpis.map((k) => ({
+          label: k.label,
+          value: k.unit ? `${k.value} ${k.unit}` : String(k.value ?? ""),
+          delta: k.delta != null ? String(k.delta) : "",
+        }))
+      : [];
+    const firstTable = Array.isArray(payload.tables) ? payload.tables[0] : null;
+    const table =
+      payload.table ||
+      (firstTable
+        ? {
+            headers: firstTable.columns || [],
+            rows: (firstTable.rows || []).map((r) => r.map((c) => String(c ?? ""))),
+          }
+        : null);
+    return {
+      ...base,
+      kpis,
+      table,
+      timeline: Array.isArray(payload.timeline) ? payload.timeline : [],
+    };
+  }
+
+  return {
+    ...base,
+    ...payload,
+  };
+}
+
+function buildDemoFixtures() {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    threads: [
+      {
+        id: "t-form",
+        slug: "release-v0-2-checklist",
+        title: "Release v0.2 deployment checklist",
+        artifact_kind: "form",
+        artifact_id: "art-form-1",
+        summary: "Human approval gate before promoting release candidate.",
+        record: {
+          state: { phase: "inbox" },
+          approval: { pending: true, approved_by: null },
+        },
+        created_at: now - 3600,
+        updated_at: now - 180,
+        messages: [
+          {
+            id: "m-1",
+            via: "agent",
+            author: "release-bot",
+            kind: "note",
+            body: "All 142 unit and conformance tests passed. Awaiting human sign-off.",
+            created_at: now - 200,
+          },
+        ],
+        artifact: {
+          id: "art-form-1",
+          kind: "form",
+          server_rev: 1,
+          artifact_rev: 1,
+          fields: [
+            {
+              id: "target",
+              kind: "choice",
+              label: "Promotion target",
+              required: true,
+              default: "staging",
+              options: ["staging", "production"],
+            },
+            {
+              id: "checks",
+              kind: "multi",
+              label: "Verified gates",
+              required: true,
+              default: ["Formal model TLC check"],
+              options: ["Formal model TLC check", "Migration dry run", "Rollback plan"],
+            },
+            {
+              id: "confidence",
+              kind: "scale",
+              label: "Release readiness (1 to 5)",
+              min: 1,
+              max: 5,
+              default: 4,
+              required: true,
+            },
+            {
+              id: "notes",
+              kind: "text",
+              label: "Operator note",
+              placeholder: "Optional release window note",
+              required: false,
+            },
+            {
+              id: "confirm",
+              kind: "confirm",
+              label: "Human approval",
+              statement: "Approve release promotion as human principal (via: human)",
+              required: true,
+            },
+          ],
+          answers: {},
+        },
+      },
+      {
+        id: "t-report",
+        slug: "storage-latency-audit",
+        title: "Q4 storage latency audit",
+        artifact_kind: "markdown",
+        artifact_id: "art-report-1",
+        summary: "SQLite WAL write tail dropped 64% after busy_timeout tuning.",
+        record: {
+          state: { phase: "inbox" },
+          approval: { pending: false, approved_by: null },
+        },
+        created_at: now - 7200,
+        updated_at: now - 540,
+        messages: [
+          {
+            id: "m-2",
+            via: "agent",
+            author: "perf-agent",
+            kind: "note",
+            body: "Published benchmark report from 10,000 concurrent thread transitions.",
+            created_at: now - 560,
+          },
+        ],
+        artifact: {
+          id: "art-report-1",
+          kind: "markdown",
+          artifact_rev: 1,
+          markdown: [
+            "# Storage Latency Audit",
+            "",
+            "Switching thread transitions to explicit `BEGIN IMMEDIATE` transactions eliminated retry storms under load.",
+            "",
+            "## Key findings",
+            "",
+            "- p50 write latency held steady at **1.1 ms** across 16 concurrent workers.",
+            "- p95 latency dropped from **18.4 ms** to **4.2 ms**.",
+            "- Reference spec: [SQLite WAL documentation](https://www.sqlite.org/wal.html).",
+            "",
+            "```sql",
+            "PRAGMA journal_mode = WAL;",
+            "PRAGMA busy_timeout = 5000;",
+            "```",
+            "",
+            "| Percentile | Before | After |",
+            "| --- | --- | --- |",
+            "| p50 | 1.4 ms | 1.1 ms |",
+            "| p95 | 18.4 ms | 4.2 ms |",
+            "| p99 | 41.0 ms | 8.9 ms |",
+          ].join("\n"),
+          comments: [
+            {
+              id: "c-1",
+              anchor: "blk-1",
+              author: "storage-reviewer",
+              via: "agent",
+              body: "Confirmed zero SQLITE_BUSY errors in the 24-hour soak run.",
+            },
+          ],
+        },
+      },
+      {
+        id: "t-diff",
+        slug: "wal-checkpoint-backoff",
+        title: "Fix SQLite WAL checkpoint backoff",
+        artifact_kind: "diff",
+        artifact_id: "art-diff-1",
+        summary: "2 hunks in crates/postbox-store/src/lib.rs.",
+        record: {
+          state: { phase: "inbox" },
+          approval: { pending: false, approved_by: null },
+        },
+        created_at: now - 10800,
+        updated_at: now - 900,
+        messages: [
+          {
+            id: "m-3",
+            via: "agent",
+            author: "code-agent",
+            kind: "note",
+            body: "Ready for hunk review. Both hunks are isolated to checkpoint scheduling.",
+            created_at: now - 920,
+          },
+        ],
+        artifact: {
+          id: "art-diff-1",
+          kind: "diff",
+          artifact_rev: 1,
+          filePath: "crates/postbox-store/src/lib.rs",
+          decisions: { "hunk-1": "pending", "hunk-2": "pending" },
+          hunks: [
+            {
+              id: "hunk-1",
+              header: "@@ -20,4 +20,5 @@ const SCHEMA",
+              lines: [
+                { kind: "ctx", text: "PRAGMA journal_mode = WAL;" },
+                { kind: "ctx", text: "PRAGMA foreign_keys = ON;" },
+                { kind: "del", text: "PRAGMA busy_timeout = 2000;" },
+                { kind: "add", text: "PRAGMA busy_timeout = 5000;" },
+                { kind: "add", text: "PRAGMA wal_autocheckpoint = 1000;" },
+              ],
+            },
+            {
+              id: "hunk-2",
+              header: "@@ -412,5 +413,6 @@ fn checkpoint",
+              lines: [
+                { kind: "ctx", text: "pub fn run_checkpoint(&self) -> Result<(), StoreError> {" },
+                { kind: "del", text: '    self.conn.execute_batch("PRAGMA wal_checkpoint(FULL);")?;' },
+                { kind: "add", text: '    self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;' },
+                { kind: "ctx", text: "    Ok(())" },
+                { kind: "ctx", text: "}" },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: "t-gallery",
+        slug: "postbox-icon-study",
+        title: "Postbox PWA icon set study",
+        artifact_kind: "gallery",
+        artifact_id: "art-gallery-1",
+        summary: "6 geometric postbox mark studies for light and dark paper.",
+        record: {
+          state: { phase: "working", owner: "design-agent", lease_until: now + 300 },
+          approval: { pending: false, approved_by: null },
+        },
+        created_at: now - 14400,
+        updated_at: now - 1200,
+        messages: [],
+        artifact: {
+          id: "art-gallery-1",
+          kind: "gallery",
+          artifact_rev: 1,
+          perPage: 3,
+          items: [
+            { id: "g1", title: "Study 01 · Warm cream", caption: "Radius 8px", swatch: "#faf6f1", ink: "#2c2825", accent: "#c45a2d", radius: 8, picked: true, removed: false },
+            { id: "g2", title: "Study 02 · Linen", caption: "Radius 14px", swatch: "#f1e8dc", ink: "#2c2825", accent: "#a8471f", radius: 14, picked: false, removed: false },
+            { id: "g3", title: "Study 03 · Deep walnut", caption: "Dark shell", swatch: "#191715", ink: "#ede7df", accent: "#d97348", radius: 8, picked: false, removed: false },
+            { id: "g4", title: "Study 04 · Charcoal", caption: "Radius 4px", swatch: "#262320", ink: "#ede7df", accent: "#d97348", radius: 4, picked: false, removed: false },
+            { id: "g5", title: "Study 05 · Clay", caption: "High contrast", swatch: "#ede3d6", ink: "#2c2825", accent: "#8c3b19", radius: 10, picked: false, removed: false },
+            { id: "g6", title: "Study 06 · Slate", caption: "Neutral print", swatch: "#e7e5e2", ink: "#23211f", accent: "#c45a2d", radius: 6, picked: false, removed: false },
+          ],
+        },
+      },
+      {
+        id: "t-dashboard",
+        slug: "cluster-throughput-snapshot",
+        title: "Cluster throughput weekly snapshot",
+        artifact_kind: "dashboard",
+        artifact_id: "art-dash-1",
+        summary: "KPI rollup and motion timeline preview.",
+        record: {
+          state: { phase: "snoozed", wake_at: now + 86400 },
+          approval: { pending: false, approved_by: null },
+        },
+        created_at: now - 28800,
+        updated_at: now - 3600,
+        messages: [],
+        artifact: {
+          id: "art-dash-1",
+          kind: "dashboard",
+          artifact_rev: 1,
+          kpis: [
+            { label: "Threads settled", value: "128", delta: "+14% vs prior week" },
+            { label: "Median triage", value: "6m 12s", delta: "-1m 40s" },
+            { label: "Human approvals", value: "19", delta: "100% via: human" },
+            { label: "RPC latency p95", value: "2.3 ms", delta: "Unix socket" },
+          ],
+          table: {
+            headers: ["Lane", "Queued", "Settled", "p95 Latency"],
+            rows: [
+              ["Core engine", "0", "44", "1.8 ms"],
+              ["Artifacts", "2", "39", "3.1 ms"],
+              ["Web PWA", "3", "45", "2.4 ms"],
+            ],
+          },
+          timeline: [
+            { at: "00:00", label: "Agent posts artifact", detail: "Thread enters Inbox phase" },
+            { at: "00:04", label: "Human reviews diff", detail: "2 hunks accepted" },
+            { at: "00:08", label: "Human approves gate", detail: "Stamped via: human" },
+            { at: "00:12", label: "Thread settled", detail: "Inbox reaches 0 to zero" },
+          ],
+        },
+      },
+      {
+        id: "t-settled",
+        slug: "schema-migration-v3",
+        title: "Schema migration v3 verification",
+        artifact_kind: "markdown",
+        artifact_id: "art-settled-1",
+        summary: "Verified FTS5 index rebuild with zero data loss.",
+        record: {
+          state: { phase: "settled" },
+          approval: { pending: false, approved_by: "human" },
+        },
+        created_at: now - 86400,
+        updated_at: now - 14400,
+        messages: [],
+        artifact: {
+          id: "art-settled-1",
+          kind: "markdown",
+          artifact_rev: 1,
+          markdown: "# Schema Migration v3\n\nAll 4,812 indexed messages migrated cleanly with zero FTS5 row mismatches.",
+          comments: [],
+        },
+      },
+    ],
+  };
+}
+
+async function parseErrorResponse(res) {
+  const raw = await res.text().catch(() => res.statusText || "");
+  let message = raw || `HTTP ${res.status}`;
+  let code = null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        message = parsed.error;
+      }
+      if (typeof parsed.code === "string") {
+        code = parsed.code;
+      }
+    }
+  } catch {
+    // Plain-text error body.
+  }
+  const err = new Error(message);
+  err.status = res.status;
+  if (code) err.code = code;
+  return err;
+}
+
+export function createApiClient({
+  demoMode = false,
+  baseUrl = "",
+  getToken = loadStoredToken,
+  fetchImpl = null,
+  EventSourceImpl = null,
+} = {}) {
+  if (demoMode) {
+    const db = buildDemoFixtures();
+    let cursor = 1;
+
+    const findThreadByArtifact = (id) =>
+      db.threads.find((x) => x.artifact?.id === id || x.artifact_id === id || x.id === id);
+
+    return {
+      isDemo: true,
+      async listThreads() {
+        return structuredClone(db.threads);
+      },
+      async listArtifacts(params = {}) {
+        let items = db.threads
+          .filter((t) => t.artifact)
+          .map((t) => ({
+            id: t.artifact.id,
+            slug: t.slug,
+            title: t.title,
+            kind: t.artifact.kind,
+            thread_id: t.id,
+            current_rev: t.artifact.artifact_rev ?? 1,
+            server_rev: t.artifact.server_rev ?? 0,
+            private: false,
+            updated_at: t.updated_at,
+          }));
+        if (params?.kind) {
+          items = items.filter((a) => a.kind === params.kind);
+        }
+        if (params?.q) {
+          const q = String(params.q).trim().toLowerCase();
+          items = items.filter((a) => a.title.toLowerCase().includes(q));
+        }
+        if (typeof params?.limit === "number") {
+          items = items.slice(0, params.limit);
+        }
+        return { artifacts: structuredClone(items) };
+      },
+      async getArtifact(artifactId) {
+        const t = findThreadByArtifact(artifactId);
+        return t?.artifact ? structuredClone(t.artifact) : null;
+      },
+      async getArtifactComments(artifactId) {
+        const t = findThreadByArtifact(artifactId);
+        return {
+          artifact_id: t?.artifact?.id ?? artifactId,
+          comments: structuredClone(t?.artifact?.comments || []),
+        };
+      },
+      async getArtifactAnswers(artifactId) {
+        const t = findThreadByArtifact(artifactId);
+        return {
+          artifact_id: t?.artifact?.id ?? artifactId,
+          server_rev: t?.artifact?.server_rev ?? 1,
+          answers: t?.artifact?.submittedAt
+            ? [
+                {
+                  artifact_id: t.artifact.id,
+                  server_rev: t.artifact.server_rev,
+                  answers: structuredClone(t.artifact.answers || {}),
+                  via: "human",
+                  created_at: t.artifact.submittedAt,
+                },
+              ]
+            : [],
+        };
+      },
+      async sendCommand(threadId, action) {
+        const t = db.threads.find((x) => x.id === threadId);
+        if (!t) throw new Error(`Thread ${threadId} not found`);
+        const now = Math.floor(Date.now() / 1000);
+        if (action === "claim") {
+          t.record.state = { phase: "working", owner: "human-session", lease_until: now + 300 };
+        } else if (action === "snooze") {
+          t.record.state = { phase: "snoozed", wake_at: now + 3600 };
+        } else if (action === "settle") {
+          t.record.state = { phase: "settled" };
+        } else if (action === "approve") {
+          t.record.approval = { pending: false, approved_by: "human" };
+        }
+        t.updated_at = now;
+        return { next: structuredClone(t.record) };
+      },
+      async postMessage(threadId, body, kind = "note") {
+        const t = db.threads.find((x) => x.id === threadId);
+        if (!t) throw new Error(`Thread ${threadId} not found`);
+        const msg = {
+          id: `m-${Date.now()}`,
+          via: "human",
+          author: "you",
+          kind,
+          body,
+          created_at: Math.floor(Date.now() / 1000),
+        };
+        t.messages = [...(t.messages || []), msg];
+        t.updated_at = msg.created_at;
+        return msg;
+      },
+      async reviewHunk(artifactId, hunkId, action, artifactRev) {
+        const t = findThreadByArtifact(artifactId);
+        if (!t?.artifact) throw new Error("Artifact not found");
+        const state = hunkStateFromAction(action);
+        t.artifact.decisions = { ...(t.artifact.decisions || {}), [hunkId]: state };
+        return {
+          artifact_id: t.artifact.id,
+          hunk_id: hunkId,
+          artifact_rev: artifactRev ?? t.artifact.artifact_rev ?? 1,
+          state,
+          via: "human",
+          principal_id: "you",
+          updated_at: Math.floor(Date.now() / 1000),
+        };
+      },
+      async decideGalleryItem(artifactId, itemId, action, artifactRev) {
+        const t = findThreadByArtifact(artifactId);
+        if (!t?.artifact) throw new Error("Artifact not found");
+        const decision = galleryDecisionFromAction(action);
+        t.artifact.items = (t.artifact.items || []).map((it) => {
+          if (it.id !== itemId) return it;
+          if (decision === "picked") return { ...it, picked: true, removed: false, decision };
+          if (decision === "removed") return { ...it, picked: false, removed: true, decision };
+          return { ...it, picked: false, removed: false, decision };
+        });
+        return {
+          artifact_id: t.artifact.id,
+          item_id: itemId,
+          artifact_rev: artifactRev ?? t.artifact.artifact_rev ?? 1,
+          decision,
+          via: "human",
+          principal_id: "you",
+          updated_at: Math.floor(Date.now() / 1000),
+        };
+      },
+      async addArtifactComment(artifactId, anchorKind, anchorTarget, body) {
+        const t = findThreadByArtifact(artifactId);
+        if (!t?.artifact) throw new Error("Artifact not found");
+        const comment = {
+          id: `c-${Date.now()}`,
+          artifact_id: t.artifact.id,
+          anchor_kind: anchorKind,
+          anchor_target: anchorTarget,
+          anchor: anchorTarget,
+          author: "you",
+          via: "human",
+          body,
+          created_at: Math.floor(Date.now() / 1000),
+        };
+        t.artifact.comments = [...(t.artifact.comments || []), comment];
+        return structuredClone(comment);
+      },
+      async submitArtifactAnswers(artifactId, payload) {
+        const t = findThreadByArtifact(artifactId);
+        if (!t?.artifact) throw new Error("Artifact not found");
+        const expectedRev = payload.expected_rev ?? payload.server_rev;
+        if (expectedRev !== t.artifact.server_rev) {
+          return { conflict: true, server_rev: t.artifact.server_rev };
+        }
+        const now = Math.floor(Date.now() / 1000);
+        t.artifact.server_rev += 1;
+        t.artifact.answers = { ...payload.answers };
+        t.artifact.submittedAt = now;
+        t.artifact.conflict = null;
+        return {
+          conflict: false,
+          server_rev: t.artifact.server_rev,
+          answer: {
+            artifact_id: t.artifact.id,
+            artifact_rev: payload.artifact_rev ?? t.artifact.artifact_rev ?? 1,
+            server_rev: t.artifact.server_rev,
+            via: "human",
+            principal_id: "you",
+            answers: structuredClone(payload.answers),
+            created_at: now,
+          },
+          artifact: structuredClone(t.artifact),
+        };
+      },
+      async requestEventTicket() {
+        return null;
+      },
+      async search(query) {
+        const q = String(query || "").trim().toLowerCase();
+        if (!q) return [];
+        return db.threads
+          .filter(
+            (t) =>
+              t.title.toLowerCase().includes(q) ||
+              (t.summary || "").toLowerCase().includes(q) ||
+              (t.artifact?.markdown || "").toLowerCase().includes(q),
+          )
+          .map((t) => ({ thread_id: t.id, title: t.title, snippet: t.summary || t.slug }));
+      },
+      subscribeEvents({ onConnecting, onLive }) {
+        onConnecting?.();
+        const timer = window.setTimeout(() => {
+          cursor += 1;
+          onLive?.(cursor);
+        }, 20);
+        return () => window.clearTimeout(timer);
+      },
+    };
+  }
+
+  function doFetch(url, options) {
+    const fn = fetchImpl ?? globalThis.fetch;
+    return fn(url, options);
+  }
+
+  function authHeaders() {
+    const token = typeof getToken === "function" ? getToken() : "";
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  }
+
+  async function requestJson(path, options = {}) {
+    const res = await doFetch(`${baseUrl}${path}`, {
+      ...options,
+      headers: { ...authHeaders(), ...(options.headers || {}) },
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return res.json();
+  }
+
+  async function requestEventTicket() {
+    const res = await doFetch(`${baseUrl}/api/events/ticket`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({}),
+    });
+    if (res.status === 404 || res.status === 405) {
+      return null;
+    }
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const data = await res.json().catch(() => null);
+    return typeof data?.ticket === "string" && data.ticket.length > 0 ? data.ticket : null;
+  }
+
+  return {
+    isDemo: false,
+    async listThreads() {
+      return requestJson("/api/threads");
+    },
+    async listArtifacts(params = {}) {
+      const qs = new URLSearchParams();
+      if (params?.kind) qs.set("kind", String(params.kind));
+      if (params?.q) qs.set("q", String(params.q));
+      if (params?.limit != null) qs.set("limit", String(params.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return requestJson(`/api/artifacts${suffix}`);
+    },
+    async getArtifact(artifactId) {
+      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}`);
+    },
+    async getArtifactComments(artifactId) {
+      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/comments`);
+    },
+    async getArtifactAnswers(artifactId) {
+      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/answers`);
+    },
+    async sendCommand(threadId, action) {
+      const body =
+        action === "snooze"
+          ? { action: "snooze", wake_at: Math.floor(Date.now() / 1000) + 3600 }
+          : { action };
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/command`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    },
+    async postMessage(threadId, body, kind = "note") {
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ kind, body }),
+      });
+    },
+    async reviewHunk(artifactId, hunkId, action, artifactRev) {
+      const body = { action: normalizeHunkAction(action) };
+      if (artifactRev != null) {
+        body.artifact_rev = artifactRev;
+      }
+      return requestJson(
+        `/api/artifacts/${encodeURIComponent(artifactId)}/hunks/${encodeURIComponent(hunkId)}/review`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+        },
+      );
+    },
+    async decideGalleryItem(artifactId, itemId, action, artifactRev) {
+      const body = { action: normalizeGalleryAction(action) };
+      if (artifactRev != null) {
+        body.artifact_rev = artifactRev;
+      }
+      return requestJson(
+        `/api/artifacts/${encodeURIComponent(artifactId)}/gallery/${encodeURIComponent(itemId)}/decide`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+        },
+      );
+    },
+    async addArtifactComment(artifactId, anchorKind, anchorTarget, body) {
+      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/comments`, {
+        method: "POST",
+        body: JSON.stringify({
+          anchor_kind: anchorKind,
+          anchor_target: anchorTarget,
+          body,
+        }),
+      });
+    },
+    async submitArtifactAnswers(artifactId, payload) {
+      const expectedRev = payload.expected_rev ?? payload.server_rev ?? 0;
+      const body = {
+        expected_rev: expectedRev,
+        answers: payload.answers ?? {},
+      };
+      if (payload.artifact_rev != null) {
+        body.artifact_rev = payload.artifact_rev;
+      }
+      const res = await doFetch(`${baseUrl}/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(body),
+      });
+      if (res.status === 409) {
+        const data = await res.json().catch(() => ({}));
+        return {
+          conflict: true,
+          server_rev: data.server_rev ?? data.current_rev ?? expectedRev + 1,
+        };
+      }
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
+      const data = await res.json().catch(() => ({}));
+      return {
+        conflict: false,
+        server_rev: data.server_rev ?? data.current_rev ?? expectedRev + 1,
+        answer: data,
+      };
+    },
+    requestEventTicket,
+    async search(query) {
+      const q = String(query || "").trim();
+      if (!q) return [];
+      return requestJson(`/api/search?q=${encodeURIComponent(q)}`);
+    },
+    subscribeEvents({ onConnecting, onLive, onEvent, onOffline }) {
+      const EventSourceCtor = EventSourceImpl ?? globalThis.EventSource;
+      if (typeof EventSourceCtor !== "function") {
+        onOffline?.("EventSource unavailable");
+        return () => {};
+      }
+      onConnecting?.();
+      let closed = false;
+      let es = null;
+      let cursor = 0;
+
+      const handleEvent = (ev) => {
+        cursor += 1;
+        onLive?.(cursor);
+        try {
+          onEvent?.(JSON.parse(ev.data));
+        } catch {
+          // Ignore malformed event payloads.
+        }
+      };
+
+      (async () => {
+        let ticket = null;
+        try {
+          ticket = await requestEventTicket();
+        } catch (err) {
+          if (!closed) {
+            onOffline?.(err?.message || "Event stream auth failed");
+          }
+          return;
+        }
+        if (closed) return;
+
+        const streamUrl = ticket
+          ? `${baseUrl}/api/events?ticket=${encodeURIComponent(ticket)}`
+          : `${baseUrl}/api/events`;
+        es = new EventSourceCtor(streamUrl);
+        es.onopen = () => {
+          cursor += 1;
+          onLive?.(cursor);
+        };
+        es.onmessage = handleEvent;
+        for (const name of SSE_EVENT_NAMES) {
+          es.addEventListener(name, handleEvent);
+        }
+        es.onerror = () => {
+          onOffline?.("Stream disconnected");
+        };
+      })();
+
+      return () => {
+        closed = true;
+        if (es) {
+          es.close();
+          es = null;
+        }
+      };
+    },
+  };
+}

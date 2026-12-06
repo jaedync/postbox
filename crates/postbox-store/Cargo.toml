@@ -1,0 +1,19 @@
+[package]
+name = "postbox-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+postbox-artifacts = { path = "../postbox-artifacts" }
+postbox-core = { path = "../postbox-core" }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,199 @@
+use std::collections::BTreeMap;
+
+use postbox_artifacts::diff::HunkReviewState;
+use postbox_artifacts::gallery::GalleryDecision;
+use postbox_artifacts::scanner::{PublishPolicy, ScanFinding};
+use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
+use postbox_core::Principal;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ArtifactStoreError {
+    #[error("sqlite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("artifact error: {0}")]
+    Artifact(#[from] ArtifactError),
+    #[error("artifact `{0}` not found")]
+    NotFound(String),
+    #[error("artifact `{0}` has wrong kind: expected `{1}`, got `{2}`")]
+    WrongKind(String, &'static str, String),
+    #[error("target `{0}` not found in artifact `{1}`")]
+    TargetNotFound(String, String),
+    #[error("push subscription `{0}` not found")]
+    SubscriptionNotFound(String),
+    #[error("publish refused by security scanner")]
+    ScanRefused {
+        secret_blocked: bool,
+        findings: Vec<ScanFinding>,
+    },
+    #[error("authentication required")]
+    Unauthorized,
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("artifact revision conflict: expected {expected}, current {actual}")]
+    ArtifactRevConflict { expected: u64, actual: u64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishArtifactInput {
+    pub artifact_id: Option<String>,
+    pub slug: String,
+    pub title: String,
+    pub kind: ArtifactKind,
+    pub body: Option<String>,
+    pub payload: Option<serde_json::Value>,
+    pub thread_id: Option<String>,
+    pub policy: PublishPolicy,
+    pub custom_infra_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub kind: ArtifactKind,
+    pub private: bool,
+    pub current_rev: u64,
+    pub server_rev: u64,
+    pub thread_id: Option<String>,
+    pub author: String,
+    pub via: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRevision {
+    pub artifact_id: String,
+    pub rev: u64,
+    pub title: String,
+    pub body_text: String,
+    pub payload: serde_json::Value,
+    pub rendered_html: Option<String>,
+    pub content_hash: String,
+    pub author: String,
+    pub via: String,
+    pub created_at: u64,
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishArtifactResult {
+    pub artifact: ArtifactRecord,
+    pub revision: ArtifactRevision,
+    pub warnings: Vec<ScanFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactWithRevision {
+    pub artifact: ArtifactRecord,
+    pub revision: ArtifactRevision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactSearchHit {
+    pub artifact_id: String,
+    pub title: String,
+    pub kind: ArtifactKind,
+    pub source_kind: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredFormAnswer {
+    pub id: i64,
+    pub artifact_id: String,
+    pub artifact_rev: u64,
+    pub server_rev: u64,
+    pub via: String,
+    pub principal_id: String,
+    pub answers: BTreeMap<String, serde_json::Value>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormAnswersEnvelope {
+    pub artifact_id: String,
+    pub server_rev: u64,
+    pub answers: Vec<StoredFormAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredHunkReview {
+    pub artifact_id: String,
+    pub artifact_rev: u64,
+    pub hunk_id: String,
+    pub state: HunkReviewState,
+    pub note: Option<String>,
+    pub via: String,
+    pub principal_id: String,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredGalleryDecision {
+    pub artifact_id: String,
+    pub artifact_rev: u64,
+    pub item_id: String,
+    pub decision: GalleryDecision,
+    pub via: String,
+    pub principal_id: String,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewHunkInput<'a> {
+    pub artifact_id: &'a str,
+    pub hunk_id: &'a str,
+    pub action: postbox_artifacts::diff::HunkReviewAction,
+    pub note: Option<String>,
+    pub expected_artifact_rev: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredComment {
+    pub id: String,
+    pub artifact_id: String,
+    pub artifact_rev: u64,
+    pub anchor_kind: AnchorKind,
+    pub anchor_target: String,
+    pub body: String,
+    pub author: String,
+    pub via: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddCommentInput<'a> {
+    pub artifact_id: &'a str,
+    pub anchor_kind: AnchorKind,
+    pub anchor_target: &'a str,
+    pub body: &'a str,
+    pub allow_infra: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredPushSubscription {
+    pub id: String,
+    pub principal_id: String,
+    pub via: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth_key: String,
+    pub user_agent: Option<String>,
+    pub created_at: u64,
+}
+
+pub(super) fn principal_identity(
+    principal: &Principal,
+) -> Result<(&str, &'static str), ArtifactStoreError> {
+    match principal {
+        Principal::Human { id } => Ok((id.as_str(), "human")),
+        Principal::Agent { id } => Ok((id.as_str(), "agent")),
+        Principal::Public => Err(ArtifactStoreError::Unauthorized),
+    }
+}

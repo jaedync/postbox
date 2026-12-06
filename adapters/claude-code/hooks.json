@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "postbox",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PROJECT_DIR}/adapters/claude-code/postbox-watch.sh --peer \"${POSTBOX_PEER:-claude-agent}\" --timeout 5m"
+          }
+        ]
+      }
+    ]
+  }
+}

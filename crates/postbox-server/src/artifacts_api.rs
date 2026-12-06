@@ -1,0 +1,775 @@
+//! HTTP API router for Postbox Artifacts, interactive forms, diff hunk reviews,
+//! image gallery decisions, anchored inline comments, link-preview cards,
+//! offline HTML export, FTS5 search, and Web Push subscriptions.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use postbox_artifacts::diff::{DiffDocument, HunkReviewAction};
+use postbox_artifacts::gallery::{GalleryAction, GalleryPayload};
+use postbox_artifacts::markdown::{escape_html, export_offline_html};
+use postbox_artifacts::scanner::PublishPolicy;
+use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetadata};
+use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
+use postbox_core::Principal;
+use postbox_store::artifacts::{
+    AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput,
+};
+use serde::Deserialize;
+
+use crate::events::ResponseEventKind;
+use crate::{now_secs, AppState};
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn err_json(status: StatusCode, msg: impl Into<String>) -> ApiError {
+    (status, Json(serde_json::json!({ "error": msg.into() })))
+}
+
+fn map_artifact_err(err: ArtifactStoreError) -> ApiError {
+    match err {
+        ArtifactStoreError::Unauthorized => err_json(StatusCode::UNAUTHORIZED, err.to_string()),
+        ArtifactStoreError::Forbidden(msg) => err_json(StatusCode::FORBIDDEN, msg),
+        ArtifactStoreError::Artifact(ArtifactError::HumanAuthorityRequired(via)) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!("human authority required; principal via `{via}` rejected"),
+                "code": "human_authority_required",
+                "via": via,
+            })),
+        ),
+        ArtifactStoreError::Artifact(ArtifactError::RevConflict { expected, actual }) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("stale server_rev: expected {expected}, current {actual}"),
+                "code": "rev_conflict",
+                "expected_rev": expected,
+                "current_rev": actual,
+                "server_rev": actual,
+            })),
+        ),
+        ArtifactStoreError::ArtifactRevConflict { expected, actual } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("stale artifact_rev: expected {expected}, current {actual}"),
+                "code": "rev_conflict",
+                "expected_artifact_rev": expected,
+                "current_artifact_rev": actual,
+                "artifact_rev": actual,
+            })),
+        ),
+        ArtifactStoreError::ScanRefused {
+            secret_blocked,
+            findings,
+        } => {
+            let code = if secret_blocked {
+                "secret_detected"
+            } else {
+                "private_infra_detected"
+            };
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": "publish refused by security scanner",
+                    "code": code,
+                    "secret_blocked": secret_blocked,
+                    "findings": findings,
+                })),
+            )
+        }
+        ArtifactStoreError::NotFound(_)
+        | ArtifactStoreError::TargetNotFound(_, _)
+        | ArtifactStoreError::SubscriptionNotFound(_) => {
+            err_json(StatusCode::NOT_FOUND, err.to_string())
+        }
+        ArtifactStoreError::WrongKind(..)
+        | ArtifactStoreError::Artifact(_)
+        | ArtifactStoreError::Json(_) => err_json(StatusCode::BAD_REQUEST, err.to_string()),
+        ArtifactStoreError::Sql(_) => {
+            err_json(StatusCode::INTERNAL_SERVER_ERROR, "storage error")
+        }
+    }
+}
+
+fn auth_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    let auth = state
+        .federation
+        .resolve_auth(&state.store, headers)
+        .map_err(|_| err_json(StatusCode::UNAUTHORIZED, "invalid or revoked token"))?;
+    match auth {
+        crate::federation::AuthContext::Public => Ok(Principal::Public),
+        crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Human,
+            principal_id,
+        } => Ok(Principal::Human { id: principal_id }),
+        crate::federation::AuthContext::Scoped { principal_id, .. } => {
+            Ok(Principal::Agent { id: principal_id })
+        }
+    }
+}
+
+fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, postbox_store::Store>, ApiError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))
+}
+
+fn check_private_access(private: bool, principal: &Principal) -> Result<(), ApiError> {
+    if private && matches!(principal, Principal::Public) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "private artifact requires authentication",
+        ));
+    }
+    Ok(())
+}
+
+fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "artifact".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Deserialize)]
+struct PublishArtifactBody {
+    artifact_id: Option<String>,
+    slug: Option<String>,
+    title: String,
+    kind: ArtifactKind,
+    body: Option<String>,
+    payload: Option<serde_json::Value>,
+    thread_id: Option<String>,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    allow_infra: bool,
+    #[serde(default)]
+    custom_infra_patterns: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ListArtifactsQuery {
+    kind: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct GetArtifactQuery {
+    rev: Option<u64>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct SubmitAnswerBody {
+    #[serde(alias = "server_rev")]
+    expected_rev: u64,
+    #[serde(default, alias = "artifact_rev")]
+    expected_artifact_rev: Option<u64>,
+    answers: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct CreateCommentBody {
+    anchor_kind: AnchorKind,
+    anchor_target: String,
+    body: String,
+    #[serde(default)]
+    allow_infra: bool,
+}
+
+#[derive(Deserialize)]
+struct ListCommentsQuery {
+    anchor_kind: Option<String>,
+    anchor_target: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HunkReviewBody {
+    action: HunkReviewAction,
+    note: Option<String>,
+    #[serde(default, alias = "expected_artifact_rev")]
+    artifact_rev: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct GalleryDecideBody {
+    action: GalleryAction,
+    #[serde(default, alias = "expected_artifact_rev")]
+    artifact_rev: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CardQuery {
+    format: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreatePushSubscriptionBody {
+    endpoint: String,
+    p256dh: String,
+    auth_key: String,
+    user_agent: Option<String>,
+}
+
+async fn publish_artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PublishArtifactBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let slug = body.slug.unwrap_or_else(|| slugify(&body.title));
+    let input = PublishArtifactInput {
+        artifact_id: body.artifact_id,
+        slug,
+        title: body.title,
+        kind: body.kind,
+        body: body.body,
+        payload: body.payload,
+        thread_id: body.thread_id,
+        policy: PublishPolicy {
+            private: body.private,
+            allow_infra: body.allow_infra,
+        },
+        custom_infra_patterns: body.custom_infra_patterns,
+    };
+    let res = {
+        let mut store = lock_store(&state)?;
+        store
+            .publish_artifact(input, &principal, now_secs())
+            .map_err(map_artifact_err)?
+    };
+    let mut out = serde_json::to_value(res).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "event_seq".into(),
+            serde_json::json!(state.event_journal.head_seq()),
+        );
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+async fn list_artifacts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListArtifactsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let include_private = !matches!(principal, Principal::Public);
+    let limit = q.limit.unwrap_or(50).min(200);
+    let store = lock_store(&state)?;
+
+    if let Some(ref query) = q.q
+        && !query.trim().is_empty()
+    {
+        let hits = store
+            .search_artifacts(query, include_private, limit)
+            .map_err(map_artifact_err)?;
+        return Ok(Json(serde_json::json!({ "hits": hits })));
+    }
+
+    let kind = match q.kind.as_deref() {
+        Some(raw) => Some(ArtifactKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
+        None => None,
+    };
+    let items = store
+        .list_artifacts(kind, include_private, limit)
+        .map_err(map_artifact_err)?;
+    Ok(Json(serde_json::json!({ "artifacts": items })))
+}
+
+async fn get_artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<GetArtifactQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let store = lock_store(&state)?;
+    let mut fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
+    check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
+
+    let mut extra = serde_json::Map::new();
+    match fetched.artifact.kind {
+        ArtifactKind::Diff => {
+            let reviews = store
+                .list_hunk_reviews(&id, fetched.revision.rev)
+                .map_err(map_artifact_err)?;
+            if let Ok(mut doc) = serde_json::from_value::<DiffDocument>(fetched.revision.payload.clone()) {
+                for file in &mut doc.files {
+                    for hunk in &mut file.hunks {
+                        if let Some(r) = reviews.get(&hunk.id) {
+                            hunk.review_state = r.state;
+                        }
+                    }
+                }
+                fetched.revision.payload = serde_json::to_value(&doc).unwrap_or(fetched.revision.payload);
+            }
+            extra.insert(
+                "hunk_reviews".into(),
+                serde_json::to_value(reviews).unwrap_or_default(),
+            );
+        }
+        ArtifactKind::Gallery => {
+            let decisions = store
+                .list_gallery_decisions(&id, fetched.revision.rev)
+                .map_err(map_artifact_err)?;
+            if let Ok(mut gallery) =
+                serde_json::from_value::<GalleryPayload>(fetched.revision.payload.clone())
+            {
+                for item in &mut gallery.items {
+                    if let Some(d) = decisions.get(&item.id) {
+                        item.decision = d.decision;
+                    }
+                }
+                let page_view = gallery.paginate(q.page.unwrap_or(1), q.page_size);
+                fetched.revision.payload =
+                    serde_json::to_value(&gallery).unwrap_or(fetched.revision.payload);
+                extra.insert(
+                    "gallery_page".into(),
+                    serde_json::to_value(page_view).unwrap_or_default(),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    let mut out = serde_json::to_value(&fetched).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        for (k, v) in extra {
+            obj.insert(k, v);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn list_revisions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let store = lock_store(&state)?;
+    let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+    check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
+    let mut revisions = store
+        .list_artifact_revisions(&id)
+        .map_err(map_artifact_err)?;
+    if matches!(principal, Principal::Public) {
+        revisions.retain(|r| !r.private);
+    }
+    Ok(Json(serde_json::json!({
+        "artifact_id": id,
+        "revisions": revisions,
+    })))
+}
+
+async fn export_artifact(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<GetArtifactQuery>,
+) -> Result<Response, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let store = lock_store(&state)?;
+    let fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
+    check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
+
+    let body_html = match fetched.revision.rendered_html {
+        Some(ref html) => html.clone(),
+        None => {
+            let pretty = serde_json::to_string_pretty(&fetched.revision.payload).unwrap_or_default();
+            format!("<pre><code>{}</code></pre>", escape_html(&pretty))
+        }
+    };
+    let doc = export_offline_html(&fetched.artifact.title, fetched.artifact.kind, &body_html);
+    let safe_slug: String = fetched
+        .artifact
+        .slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let filename = format!("{}-rev{}.html", safe_slug, fetched.revision.rev);
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        doc,
+    )
+        .into_response())
+}
+
+async fn post_answers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SubmitAnswerBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let at = now_secs();
+    let (stored, thread_id) = {
+        let mut store = lock_store(&state)?;
+        let stored = store
+            .submit_form_answer(
+                &id,
+                body.expected_rev,
+                body.expected_artifact_rev,
+                body.answers,
+                &principal,
+                at,
+            )
+            .map_err(map_artifact_err)?;
+        let thread_id = store
+            .get_artifact(&id, None)
+            .ok()
+            .and_then(|a| a.artifact.thread_id);
+        (stored, thread_id)
+    };
+    let ev = state.event_journal.publish(
+        ResponseEventKind::FormAnswered {
+            artifact_id: stored.artifact_id.clone(),
+            thread_id,
+            via: stored.via.clone(),
+            principal_id: stored.principal_id.clone(),
+            server_rev: stored.server_rev,
+            answers: stored.answers.clone(),
+        },
+        at,
+    );
+    let mut out = serde_json::to_value(stored).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+    }
+    Ok(Json(out))
+}
+
+async fn get_answers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let store = lock_store(&state)?;
+    let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+    check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
+    let include_private = !matches!(principal, Principal::Public);
+    let env = store
+        .list_form_answers(&id, include_private)
+        .map_err(map_artifact_err)?;
+    Ok(Json(serde_json::to_value(env).unwrap_or_default()))
+}
+
+async fn post_comment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<CreateCommentBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let at = now_secs();
+    let (stored, thread_id) = {
+        let mut store = lock_store(&state)?;
+        let stored = store
+            .add_artifact_comment(
+                AddCommentInput {
+                    artifact_id: &id,
+                    anchor_kind: body.anchor_kind,
+                    anchor_target: &body.anchor_target,
+                    body: &body.body,
+                    allow_infra: body.allow_infra,
+                },
+                &principal,
+                at,
+            )
+            .map_err(map_artifact_err)?;
+        let thread_id = store
+            .get_artifact(&id, None)
+            .ok()
+            .and_then(|a| a.artifact.thread_id);
+        (stored, thread_id)
+    };
+    state.event_journal.publish(
+        ResponseEventKind::ArtifactReviewed {
+            artifact_id: stored.artifact_id.clone(),
+            thread_id,
+            action: "comment_added".into(),
+            via: stored.via.clone(),
+            actor: stored.author.clone(),
+            summary: format!("comment on {}: {}", stored.anchor_target, stored.body),
+        },
+        at,
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(stored).unwrap_or_default()),
+    ))
+}
+
+async fn get_comments(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ListCommentsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let store = lock_store(&state)?;
+    let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+    check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
+    let kind = match q.anchor_kind.as_deref() {
+        Some(raw) => Some(AnchorKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
+        None => None,
+    };
+    let include_private = !matches!(principal, Principal::Public);
+    let comments = store
+        .list_artifact_comments(&id, kind, q.anchor_target.as_deref(), include_private)
+        .map_err(map_artifact_err)?;
+    Ok(Json(serde_json::json!({
+        "artifact_id": id,
+        "comments": comments,
+    })))
+}
+
+async fn post_hunk_review(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((id, hunk_id)): AxumPath<(String, String)>,
+    Json(body): Json<HunkReviewBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let at = now_secs();
+    let (res, thread_id) = {
+        let mut store = lock_store(&state)?;
+        let res = store
+            .review_diff_hunk(
+                ReviewHunkInput {
+                    artifact_id: &id,
+                    hunk_id: &hunk_id,
+                    action: body.action,
+                    note: body.note,
+                    expected_artifact_rev: body.artifact_rev,
+                },
+                &principal,
+                at,
+            )
+            .map_err(map_artifact_err)?;
+        let thread_id = store
+            .get_artifact(&id, None)
+            .ok()
+            .and_then(|a| a.artifact.thread_id);
+        (res, thread_id)
+    };
+    state.event_journal.publish(
+        ResponseEventKind::ArtifactReviewed {
+            artifact_id: res.artifact_id.clone(),
+            thread_id,
+            action: "hunk_reviewed".into(),
+            via: res.via.clone(),
+            actor: res.principal_id.clone(),
+            summary: format!("hunk {} {:?}", res.hunk_id, res.state),
+        },
+        at,
+    );
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn post_gallery_decide(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((id, item_id)): AxumPath<(String, String)>,
+    Json(body): Json<GalleryDecideBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let at = now_secs();
+    let (res, thread_id) = {
+        let mut store = lock_store(&state)?;
+        let res = store
+            .decide_gallery_item(
+                &id,
+                &item_id,
+                body.action,
+                body.artifact_rev,
+                &principal,
+                at,
+            )
+            .map_err(map_artifact_err)?;
+        let thread_id = store
+            .get_artifact(&id, None)
+            .ok()
+            .and_then(|a| a.artifact.thread_id);
+        (res, thread_id)
+    };
+    state.event_journal.publish(
+        ResponseEventKind::ArtifactReviewed {
+            artifact_id: res.artifact_id.clone(),
+            thread_id,
+            action: "gallery_decided".into(),
+            via: res.via.clone(),
+            actor: res.principal_id.clone(),
+            summary: format!("item {} {:?}", res.item_id, res.decision),
+        },
+        at,
+    );
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn get_card(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<CardQuery>,
+) -> Result<Response, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let store = lock_store(&state)?;
+    let fetched = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+    check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
+
+    let description = fetched
+        .revision
+        .payload
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            fetched
+                .revision
+                .body_text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Postbox artifact")
+                .to_string()
+        });
+    let tags: Vec<String> = fetched
+        .revision
+        .payload
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let meta = CardMetadata {
+        id: fetched.artifact.id,
+        title: fetched.artifact.title,
+        description,
+        kind: fetched.artifact.kind,
+        rev: fetched.revision.rev,
+        author: fetched.artifact.author,
+        tags,
+        private: fetched.artifact.private,
+    };
+
+    match q.format.as_deref().unwrap_or("svg") {
+        "svg" => Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+            render_card_svg(&meta),
+        )
+            .into_response()),
+        "html" => Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            render_card_html(&meta),
+        )
+            .into_response()),
+        "json" => Ok((StatusCode::OK, Json(meta)).into_response()),
+        other => Err(err_json(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported card format `{other}`"),
+        )),
+    }
+}
+
+async fn post_push_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreatePushSubscriptionBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let mut store = lock_store(&state)?;
+    let sub = store
+        .upsert_push_subscription(
+            &body.endpoint,
+            &body.p256dh,
+            &body.auth_key,
+            body.user_agent.as_deref(),
+            &principal,
+            now_secs(),
+        )
+        .map_err(map_artifact_err)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(sub).unwrap_or_default()),
+    ))
+}
+
+async fn delete_push_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let mut store = lock_store(&state)?;
+    store
+        .delete_push_subscription(&id, &principal)
+        .map_err(map_artifact_err)?;
+    Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/artifacts", get(list_artifacts).post(publish_artifact))
+        .route("/api/artifacts/{id}", get(get_artifact))
+        .route("/api/artifacts/{id}/revisions", get(list_revisions))
+        .route("/api/artifacts/{id}/export", get(export_artifact))
+        .route(
+            "/api/artifacts/{id}/answers",
+            get(get_answers).post(post_answers),
+        )
+        .route(
+            "/api/artifacts/{id}/comments",
+            get(get_comments).post(post_comment),
+        )
+        .route(
+            "/api/artifacts/{id}/hunks/{hunk_id}/review",
+            post(post_hunk_review),
+        )
+        .route(
+            "/api/artifacts/{id}/gallery/{item_id}/decide",
+            post(post_gallery_decide),
+        )
+        .route("/api/artifacts/{id}/card", get(get_card))
+        .route("/api/push/subscriptions", post(post_push_subscription))
+        .route(
+            "/api/push/subscriptions/{id}",
+            delete(delete_push_subscription),
+        )
+}

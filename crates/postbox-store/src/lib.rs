@@ -1,0 +1,831 @@
+//! Durable SQLite WAL + FTS5 storage engine for Postbox.
+//!
+//! All state transitions execute inside `BEGIN IMMEDIATE` transactions through
+//! `postbox_core::machine::apply`, enforcing atomic CAS claims, human-authority
+//! provenance (`via: human | agent | public`), and FTS5 search synchronization.
+
+use std::path::Path;
+
+use postbox_core::{
+    apply, Command, Config, Principal, SubMode, Target, ThreadRecord, ThreadState,
+    TransitionError, TransitionOutcome,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub mod artifacts;
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS tokens (
+    id TEXT PRIMARY KEY,
+    hash TEXT UNIQUE NOT NULL,
+    via TEXT NOT NULL CHECK (via IN ('human', 'agent')),
+    principal_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'agent',
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_threads_phase ON threads(phase, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    via TEXT NOT NULL CHECK (via IN ('human', 'agent', 'public')),
+    author TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS answers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    via TEXT NOT NULL CHECK (via IN ('human', 'agent', 'public')),
+    principal_id TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    thread_id TEXT,
+    via TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_search USING fts5(
+    thread_id UNINDEXED,
+    title,
+    body,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"#;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("transition rejected: {0}")]
+    Transition(#[from] TransitionError),
+    #[error("thread `{0}` not found")]
+    ThreadNotFound(String),
+    #[error("token `{0}` not found")]
+    TokenNotFound(String),
+    #[error("token `{0}` is already revoked")]
+    TokenAlreadyRevoked(String),
+    #[error("an active human token already exists; pass --force to issue another")]
+    HumanTokenAlreadyExists,
+    #[error("invalid token scope `{0}`")]
+    InvalidScope(String),
+    #[error("invalid token")]
+    Unauthorized,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredToken {
+    pub id: String,
+    pub scope: String,
+    pub principal_id: String,
+    pub label: String,
+    pub created_at: u64,
+    pub revoked_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub record: ThreadRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub via: String,
+    pub author: String,
+    pub kind: String,
+    pub body: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub thread_id: String,
+    pub title: String,
+    pub snippet: String,
+}
+
+pub struct Store {
+    conn: Connection,
+    cfg: Config,
+}
+
+fn phase_label(state: &ThreadState) -> &'static str {
+    match state {
+        ThreadState::Inbox => "inbox",
+        ThreadState::Working { .. } => "working",
+        ThreadState::WaitingAgent { .. } => "waiting_agent",
+        ThreadState::Snoozed { .. } => "snoozed",
+        ThreadState::Settled => "settled",
+    }
+}
+
+fn hash_secret(secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(secret.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn generate_token_secret() -> String {
+    let mut buf = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| {
+            use std::io::Read;
+            f.read_exact(&mut buf)
+        })
+        .is_ok();
+    if !filled {
+        let mut h = Sha256::new();
+        h.update(Uuid::now_v7().as_bytes());
+        h.update(Uuid::now_v7().as_bytes());
+        let digest = h.finalize();
+        buf.copy_from_slice(&digest[..16]);
+    }
+    format!("pbx_{}", hex::encode(buf))
+}
+
+fn normalize_scope(scope: &str) -> Result<(&'static str, &'static str), StoreError> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "human" => Ok(("human", "human")),
+        "agent" => Ok(("agent", "agent")),
+        "read" => Ok(("read", "agent")),
+        "keep" => Ok(("keep", "agent")),
+        other => Err(StoreError::InvalidScope(other.to_string())),
+    }
+}
+
+fn migrate_tokens(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tokens)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "scope") {
+        conn.execute(
+            "ALTER TABLE tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'agent'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tokens SET scope = via WHERE via IN ('human', 'agent')",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>, cfg: Config) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        migrate_tokens(&conn)?;
+        artifacts::migrate(&conn)?;
+        Ok(Self { conn, cfg })
+    }
+
+    pub fn open_in_memory(cfg: Config) -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        migrate_tokens(&conn)?;
+        artifacts::migrate(&conn)?;
+        Ok(Self { conn, cfg })
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg
+    }
+
+    /// Issue a durable scoped bearer token (`human`, `agent`, `read`, or `keep`) stored hashed in SQLite.
+    pub fn issue_scoped_token(
+        &mut self,
+        scope: &str,
+        principal_id: &str,
+        label: &str,
+        now: u64,
+    ) -> Result<(StoredToken, String), StoreError> {
+        let (canonical_scope, via) = normalize_scope(scope)?;
+        let raw_secret = generate_token_secret();
+        let id = Uuid::now_v7().to_string();
+        let hash = hash_secret(&raw_secret);
+        self.conn.execute(
+            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![id, hash, via, principal_id, canonical_scope, label, now as i64],
+        )?;
+        Ok((
+            StoredToken {
+                id,
+                scope: canonical_scope.to_string(),
+                principal_id: principal_id.to_string(),
+                label: label.to_string(),
+                created_at: now,
+                revoked_at: None,
+            },
+            raw_secret,
+        ))
+    }
+
+    /// Issue a bearer token bound to a server-verified `Principal::Human` or `Principal::Agent`.
+    pub fn issue_token(
+        &mut self,
+        principal: &Principal,
+        label: &str,
+        now: u64,
+    ) -> Result<String, StoreError> {
+        let (scope, pid) = match principal {
+            Principal::Human { id } => ("human", id.as_str()),
+            Principal::Agent { id } => ("agent", id.as_str()),
+            Principal::Public => {
+                return Err(StoreError::Transition(
+                    TransitionError::HumanAuthorityRequired("public"),
+                ))
+            }
+        };
+        let (_meta, raw_secret) = self.issue_scoped_token(scope, pid, label, now)?;
+        Ok(raw_secret)
+    }
+
+    /// Resolve a bearer token into its durable scoped token record, failing closed if unknown or revoked.
+    pub fn authenticate_scoped(&self, raw_token: &str) -> Result<StoredToken, StoreError> {
+        let hash = hash_secret(raw_token);
+        let row: Option<StoredToken> = self
+            .conn
+            .query_row(
+                "SELECT id, CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END, principal_id, label, created_at, revoked_at
+                 FROM tokens WHERE hash = ?1",
+                params![hash],
+                |r| {
+                    Ok(StoredToken {
+                        id: r.get(0)?,
+                        scope: r.get(1)?,
+                        principal_id: r.get(2)?,
+                        label: r.get(3)?,
+                        created_at: r.get::<_, i64>(4)? as u64,
+                        revoked_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()?;
+        match row {
+            Some(tok) if tok.revoked_at.is_none() => Ok(tok),
+            _ => Err(StoreError::Unauthorized),
+        }
+    }
+
+    /// Resolve a bearer token into its server-enforced `Principal`.
+    pub fn authenticate(&self, raw_token: &str) -> Result<Principal, StoreError> {
+        let tok = self.authenticate_scoped(raw_token)?;
+        match tok.scope.as_str() {
+            "human" => Ok(Principal::Human {
+                id: tok.principal_id,
+            }),
+            "agent" | "read" | "keep" => Ok(Principal::Agent {
+                id: tok.principal_id,
+            }),
+            _ => Err(StoreError::Unauthorized),
+        }
+    }
+
+    /// List all token metadata stored in SQLite (never returns hashes or plaintext secrets).
+    pub fn list_tokens(&self) -> Result<Vec<StoredToken>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END, principal_id, label, created_at, revoked_at
+             FROM tokens ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StoredToken {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    principal_id: r.get(2)?,
+                    label: r.get(3)?,
+                    created_at: r.get::<_, i64>(4)? as u64,
+                    revoked_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Revoke an active token by ID in SQLite.
+    pub fn revoke_token(&mut self, id: &str, now: u64) -> Result<StoredToken, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<StoredToken> = tx
+            .query_row(
+                "SELECT id, CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END, principal_id, label, created_at, revoked_at
+                 FROM tokens WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(StoredToken {
+                        id: r.get(0)?,
+                        scope: r.get(1)?,
+                        principal_id: r.get(2)?,
+                        label: r.get(3)?,
+                        created_at: r.get::<_, i64>(4)? as u64,
+                        revoked_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()?;
+        let mut tok = existing.ok_or_else(|| StoreError::TokenNotFound(id.to_string()))?;
+        if tok.revoked_at.is_some() {
+            return Err(StoreError::TokenAlreadyRevoked(id.to_string()));
+        }
+        tx.execute(
+            "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now as i64, id],
+        )?;
+        tx.commit()?;
+        tok.revoked_at = Some(now);
+        Ok(tok)
+    }
+
+    /// Return true if at least one non-revoked human token exists in SQLite.
+    pub fn has_active_human_token(&self) -> Result<bool, StoreError> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tokens WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Atomically issue the initial human bootstrap token, refusing if one already exists unless `force` is true.
+    pub fn bootstrap_human_token(
+        &mut self,
+        principal_id: &str,
+        label: &str,
+        force: bool,
+        now: u64,
+    ) -> Result<(StoredToken, String), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !force {
+            let exists: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tokens WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL)",
+                [],
+                |r| r.get(0),
+            )?;
+            if exists != 0 {
+                return Err(StoreError::HumanTokenAlreadyExists);
+            }
+        }
+        let raw_secret = generate_token_secret();
+        let id = Uuid::now_v7().to_string();
+        let hash = hash_secret(&raw_secret);
+        tx.execute(
+            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at) VALUES(?1,?2,'human',?3,'human',?4,?5)",
+            params![id, hash, principal_id, label, now as i64],
+        )?;
+        tx.commit()?;
+        Ok((
+            StoredToken {
+                id,
+                scope: "human".to_string(),
+                principal_id: principal_id.to_string(),
+                label: label.to_string(),
+                created_at: now,
+                revoked_at: None,
+            },
+            raw_secret,
+        ))
+    }
+
+    /// Create a new thread in explicit initial state and index it in FTS5.
+    pub fn create_thread(
+        &mut self,
+        slug: &str,
+        title: &str,
+        initial_state: ThreadState,
+        subscribers: impl IntoIterator<Item = (String, SubMode)>,
+        now: u64,
+    ) -> Result<ThreadSummary, StoreError> {
+        let id = Uuid::now_v7().to_string();
+        let mut rec = ThreadRecord::new(std::iter::empty());
+        rec.state = initial_state;
+        rec.clock = now;
+        for (agent, mode) in subscribers {
+            rec.subscriptions.insert(agent.clone(), mode);
+            rec.wakes_sent.insert(agent.clone(), 0);
+            rec.digests_sent.insert(agent, 0);
+        }
+        let state_json = serde_json::to_string(&rec)?;
+        let phase = phase_label(&rec.state);
+
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![id, slug, title, state_json, phase, now as i64, now as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, '')",
+            params![id, title],
+        )?;
+        tx.commit()?;
+
+        Ok(ThreadSummary {
+            id,
+            slug: slug.to_string(),
+            title: title.to_string(),
+            record: rec,
+            artifact_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Execute one state transition atomically under `BEGIN IMMEDIATE`.
+    pub fn apply_command(
+        &mut self,
+        thread_id: &str,
+        cmd: &Command,
+        actor: &Principal,
+        now: u64,
+    ) -> Result<TransitionOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT state_json FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let raw = raw.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
+        let mut current: ThreadRecord = serde_json::from_str(&raw)?;
+
+        // Always advance clock forward monotonically before applying command if `now > current.clock`.
+        if now > current.clock && !matches!(cmd, Command::Tick { .. }) {
+            current = apply(&current, &Command::Tick { now }, self.cfg)?.next;
+        }
+
+        let outcome = apply(&current, cmd, self.cfg)?;
+        let next_json = serde_json::to_string(&outcome.next)?;
+        let next_phase = phase_label(&outcome.next.state);
+
+        tx.execute(
+            "UPDATE threads SET state_json = ?1, phase = ?2, updated_at = ?3 WHERE id = ?4",
+            params![next_json, next_phase, now as i64, thread_id],
+        )?;
+        let detail = serde_json::to_string(cmd)?;
+        let actor_id = match actor {
+            Principal::Human { id } | Principal::Agent { id } => id.as_str(),
+            Principal::Public => "public",
+        };
+        tx.execute(
+            "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,?3,?4,'command',?5)",
+            params![now as i64, thread_id, actor.via_label(), actor_id, detail],
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn append_message(
+        &mut self,
+        thread_id: &str,
+        principal: &Principal,
+        kind: &str,
+        body: &str,
+        now: u64,
+    ) -> Result<StoredMessage, StoreError> {
+        let author = match principal {
+            Principal::Human { id } | Principal::Agent { id } => id.clone(),
+            Principal::Public => return Err(StoreError::Unauthorized),
+        };
+        let id = Uuid::now_v7().to_string();
+        let via = principal.via_label().to_string();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let title: Option<String> = tx
+            .query_row(
+                "SELECT title FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let title = title.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
+        tx.execute(
+            "INSERT INTO messages(id, thread_id, via, author, kind, body, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![id, thread_id, via, author, kind, body, now as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, ?3)",
+            params![thread_id, title, body],
+        )?;
+        tx.commit()?;
+
+        Ok(StoredMessage {
+            id,
+            thread_id: thread_id.to_string(),
+            via,
+            author,
+            kind: kind.to_string(),
+            body: body.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_threads(&self, phase_filter: Option<&str>) -> Result<Vec<ThreadSummary>, StoreError> {
+        let mut out = Vec::new();
+        let mut stmt = match phase_filter {
+            Some(_) => self.conn.prepare(
+                "SELECT t.id, t.slug, t.title, t.state_json,
+                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
+                        t.created_at, t.updated_at
+                 FROM threads t WHERE t.phase = ?1 ORDER BY t.updated_at DESC",
+            )?,
+            None => self.conn.prepare(
+                "SELECT t.id, t.slug, t.title, t.state_json,
+                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
+                        t.created_at, t.updated_at
+                 FROM threads t ORDER BY t.updated_at DESC",
+            )?,
+        };
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)? as u64,
+                r.get::<_, i64>(6)? as u64,
+            ))
+        };
+        let rows = if let Some(p) = phase_filter {
+            stmt.query_map(params![p], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        for (id, slug, title, raw, artifact_id, created_at, updated_at) in rows {
+            out.push(ThreadSummary {
+                id,
+                slug,
+                title,
+                record: serde_json::from_str(&raw)?,
+                artifact_id,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT t.id, t.slug, t.title, t.state_json,
+                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
+                        t.created_at, t.updated_at
+                 FROM threads t WHERE t.id = ?1",
+                params![thread_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)? as u64,
+                        r.get::<_, i64>(6)? as u64,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
+        Ok(ThreadSummary {
+            id: row.0,
+            slug: row.1,
+            title: row.2,
+            record: serde_json::from_str(&row.3)?,
+            artifact_id: row.4,
+            created_at: row.5,
+            updated_at: row.6,
+        })
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, title, snippet(fts_search, 2, '[', ']', '...', 16)
+             FROM fts_search WHERE fts_search MATCH ?1 LIMIT ?2",
+        )?;
+        let hits = stmt
+            .query_map(params![query, limit as i64], |r| {
+                Ok(SearchHit {
+                    thread_id: r.get(0)?,
+                    title: r.get(1)?,
+                    snippet: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(hits)
+    }
+
+    /// Sweep all working/snoozed threads to expire stale leases and wake snoozed items.
+    pub fn sweep_due(&mut self, now: u64) -> Result<Vec<String>, StoreError> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM threads WHERE phase IN ('working', 'snoozed')")?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut changed = Vec::new();
+        let sys = Principal::Human {
+            id: "clock".to_string(),
+        };
+        for id in ids {
+            let before = self.get_thread(&id)?.record.state;
+            let out = self.apply_command(&id, &Command::Tick { now }, &sys, now)?;
+            if out.next.state != before {
+                changed.push(id);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn target_any() -> ThreadState {
+        ThreadState::WaitingAgent { target: Target::Any }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_cas_claim_fts_and_human_boundary() {
+        let mut store = Store::open_in_memory(Config {
+            lease_ttl: 10,
+            max_hops: 2,
+            max_wakes_per_agent: 8,
+        })
+        .unwrap();
+
+        let h_tok = store
+            .issue_token(&Principal::Human { id: "owner".into() }, "inbox", 1)
+            .unwrap();
+        let a_tok = store
+            .issue_token(&Principal::Agent { id: "a1".into() }, "worker", 1)
+            .unwrap();
+        let human = store.authenticate(&h_tok).unwrap();
+        let agent = store.authenticate(&a_tok).unwrap();
+        assert!(human.is_human());
+        assert!(!agent.is_human());
+
+        let t = store
+            .create_thread(
+                "crucible-audit",
+                "Crucible GPU verification",
+                Store::target_any(),
+                [("a1".into(), SubMode::Wake), ("a2".into(), SubMode::Wake)],
+                100,
+            )
+            .unwrap();
+
+        store
+            .append_message(&t.id, &agent, "report", "FP8 prefill jumped 1.46x", 101)
+            .unwrap();
+        let hits = store.search("prefill", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, t.id);
+
+        // Claim exclusivity: a1 claims, a2 is rejected.
+        store
+            .apply_command(&t.id, &Command::AgentClaim { agent: "a1".into() }, &agent, 102)
+            .unwrap();
+        let dup = store.apply_command(
+            &t.id,
+            &Command::AgentClaim { agent: "a2".into() },
+            &Principal::Agent { id: "a2".into() },
+            103,
+        );
+        assert!(matches!(
+            dup,
+            Err(StoreError::Transition(TransitionError::NotClaimable { .. }))
+        ));
+
+        // Lease expires at 112 via sweep_due.
+        let swept = store.sweep_due(115).unwrap();
+        assert_eq!(swept, vec![t.id.clone()]);
+        assert_eq!(
+            store.get_thread(&t.id).unwrap().record.state,
+            ThreadState::WaitingAgent { target: Target::Any }
+        );
+    }
+
+    #[test]
+    fn scoped_tokens_persist_migrate_bootstrap_and_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tokens.db");
+
+        // Create a legacy tokens table without `scope` column and verify idempotent migration.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tokens (
+                    id TEXT PRIMARY KEY,
+                    hash TEXT UNIQUE NOT NULL,
+                    via TEXT NOT NULL CHECK (via IN ('human', 'agent')),
+                    principal_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    revoked_at INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens(id, hash, via, principal_id, label, created_at) VALUES(?1,?2,'human','legacy-owner','legacy',1)",
+                params!["legacy-1", hash_secret("pbx_legacy_human")],
+            )
+            .unwrap();
+        }
+
+        let (read_id, read_secret, boot2_secret) = {
+            let mut store = Store::open(&db, Config::default()).unwrap();
+            let legacy = store.authenticate_scoped("pbx_legacy_human").unwrap();
+            assert_eq!(legacy.scope, "human");
+            assert_eq!(legacy.principal_id, "legacy-owner");
+
+            // Bootstrap refuses while an active human token exists unless force=true.
+            assert!(matches!(
+                store.bootstrap_human_token("owner", "boot", false, 10),
+                Err(StoreError::HumanTokenAlreadyExists)
+            ));
+            let (_boot2_meta, boot2_secret) =
+                store.bootstrap_human_token("owner2", "boot2", true, 11).unwrap();
+
+            let (read_meta, read_secret) = store
+                .issue_scoped_token("read", "reader-1", "viewer", 12)
+                .unwrap();
+            assert_eq!(read_meta.scope, "read");
+            (read_meta.id, read_secret, boot2_secret)
+        };
+
+        // Reopen database: all tokens survive restart and can be listed and revoked.
+        let mut reopened = Store::open(&db, Config::default()).unwrap();
+        assert_eq!(reopened.authenticate_scoped(&read_secret).unwrap().scope, "read");
+        assert_eq!(
+            reopened.authenticate_scoped(&boot2_secret).unwrap().scope,
+            "human"
+        );
+        assert_eq!(reopened.list_tokens().unwrap().len(), 3);
+
+        let revoked = reopened.revoke_token(&read_id, 20).unwrap();
+        assert_eq!(revoked.revoked_at, Some(20));
+        assert!(matches!(
+            reopened.authenticate_scoped(&read_secret),
+            Err(StoreError::Unauthorized)
+        ));
+        assert!(matches!(
+            reopened.revoke_token(&read_id, 21),
+            Err(StoreError::TokenAlreadyRevoked(_))
+        ));
+    }
+}

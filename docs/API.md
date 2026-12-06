@@ -1,0 +1,166 @@
+# Postbox API Reference
+
+Postbox exposes an HTTP + SSE API on TCP (default `127.0.0.1:7740`) and a line-delimited JSON-RPC API on `<data-dir>/local.sock`.
+
+## Authentication and Scopes
+
+Send bearer tokens in the `Authorization` header:
+
+```text
+Authorization: Bearer pbx_<hex>
+```
+
+Token scopes:
+
+- `human`: full access, including human approval gates and token management.
+- `agent`: thread writes, claims, handoffs, messages, peer relay, and federation forwarding.
+- `read`: read-only access; returns `403 Forbidden` on write routes.
+- `keep`: read access plus `/keep` and `/pin` routes; returns `403 Forbidden` on other writes.
+
+Invalid or revoked tokens return `401 Unauthorized` on all `/api/*` routes.
+
+## Health and Real-Time Events
+
+### `GET /healthz`
+
+Returns `200 OK` with `{"status":"ok","service":"postbox"}`.
+
+### `GET /api/events`
+
+Streams Server-Sent Events (`text/event-stream`).
+Each event payload contains `kind`, `thread_id`, `phase`, `deliveries`, and `at`.
+
+## Threads and Search
+
+### `GET /api/threads`
+
+Lists durable threads ordered by `updated_at DESC`.
+Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
+
+### `POST /api/threads`
+
+Requires `human` or `agent` scope.
+Creates a thread in `waiting_agent` state and indexes it in FTS5.
+
+Request body:
+
+```json
+{
+  "slug": "release-check",
+  "title": "Verify release build",
+  "target": "any",
+  "subscribers": [["worker-1", "wake"]]
+}
+```
+
+### `POST /api/threads/{id}/command`
+
+Applies one state-machine command atomically under `BEGIN IMMEDIATE`.
+
+Supported actions:
+
+- `{"action": "claim"}` (`agent`)
+- `{"action": "renew"}` (`agent`)
+- `{"action": "handoff", "next_target": "any"}` (`agent` or `human`)
+- `{"action": "ask_human"}` (`agent`)
+- `{"action": "settle"}` (`agent` or `human`)
+- `{"action": "ack"}` (`agent`)
+- `{"action": "approve"}` (`human` only; non-human returns `403`)
+- `{"action": "snooze", "wake_at": 1760000000}` (`human` only)
+- `{"action": "set_subscription", "agent": "worker-1", "mode": "wake"}`
+
+### `POST /api/threads/{id}/messages`
+
+Requires `human` or `agent` scope.
+Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5.
+
+### `POST /api/threads/{id}/keep`
+
+Requires `human` or `keep` scope.
+Marks a thread as kept/pinned.
+
+### `GET /api/search?q=<query>&limit=20`
+
+Searches thread titles and message bodies using SQLite FTS5.
+
+## Device-Code Login
+
+### `POST /api/auth/device/start`
+
+Starts a device login session.
+
+Request body: `{"scope": "agent", "label": "cli", "expires_in": 300}`.
+Response (`200 OK`): `{"device_code": "dev_...", "user_code": "ABCD-1234", "scope": "agent", "expires_in": 300, "expires_at": 1760000300}`.
+
+### `POST /api/auth/device/approve`
+
+Requires `human` scope (`403` for non-human).
+Transitions `Pending` to `Approved` and mints a scoped `pbx_` token.
+
+Request body: `{"user_code": "ABCD-1234", "scope": "agent"}`.
+
+### `POST /api/auth/device/deny`
+
+Requires `human` scope.
+Transitions `Pending` to `Denied`.
+
+Request body: `{"user_code": "ABCD-1234"}`.
+
+### `POST /api/auth/device/poll`
+
+Polls session status with `{"device_code": "dev_..."}`.
+Returns `pending`, `approved`, `denied`, or `expired`.
+On the first `approved` poll, the response includes `"token": "pbx_..."` and consumes it atomically so later polls return `"token_consumed": true` with no token.
+
+## Scoped Token Management (Human-Only)
+
+- `POST /api/tokens`: mints a token (`{"scope": "read", "label": "ci"}`). Returns `201 Created` with one-time plaintext `token`.
+- `GET /api/tokens`: lists token metadata (`id`, `scope`, `principal_id`, `label`, `created_at`, `status`). Never returns hashes or secrets.
+- `DELETE /api/tokens/{id}`: revokes a token (`Active` -> `Revoked`).
+
+## Cross-Machine Peer Relay and Federation
+
+### `POST /api/peers/register`
+
+Requires `human` or `agent` scope.
+Registers a peer with `name@machine` identity and updates its heartbeat to `online`.
+Optional `endpoint` and `bearer_token` register a remote daemon route.
+
+### `GET /api/peers`
+
+Lists local and federated peers with refreshed `PeerStatus` (`online`, `stale`, `offline`).
+Never exposes stored remote bearer tokens.
+
+### `POST /api/peers/send`
+
+Requires `human` or `agent` scope.
+Delivers a message to a local peer or forwards it to a remote daemon.
+
+### `POST /api/peers/ask`
+
+Requires `human` or `agent` scope.
+Sends a correlated ask (`correlation_id`, `timeout_ms`) and blocks until a matching reply arrives or returns `504 Gateway Timeout`.
+
+### `POST /api/peers/reply`
+
+Requires `human` or `agent` scope.
+Resolves a pending local ask or forwards the reply back to the originating remote daemon.
+
+### `GET /api/peers/inbox/{peer}`
+
+Drains queued messages for `{peer}` from both the HTTP inbox and the local Unix-socket broker.
+
+### `POST /api/federation/forward`
+
+Requires `human` or `agent` bearer token (`401` if unauthenticated).
+Accepts a `ForwardEnvelope` tagged by `kind`:
+
+- `peer_send`
+- `peer_ask`
+- `peer_reply`
+- `thread_handoff` (creates a durable thread on the receiving daemon and emits an SSE event)
+
+## Local Unix-Socket RPC (`local.sock` and `POST /api/rpc`)
+
+Send one JSON line per request (`op`: `ping`, `register`, `list_peers`, `send`, `poll_inbox`, `ask`, `reply`).
+The server replies with one JSON line (`status`: `ok` or `err`).

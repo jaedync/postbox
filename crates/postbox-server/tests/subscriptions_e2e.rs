@@ -1,0 +1,750 @@
+//! End-to-end verification for Stream C cross-harness response subscriptions:
+//! 1. Zero-race replay: human submits form answer BEFORE `GET /api/wait` connects.
+//! 2. Live reactive `postbox watch --artifact <id> --once`: exits 0 in <500 ms on human answer.
+//! 3. Live reactive `postbox watch --ask <id> --once`: exits 0 with exact reply text on `RpcRequest::Reply`.
+//! 4. Filtered SSE: `GET /api/events?artifact_id=X` delivers ONLY events for artifact `X`.
+//! 5. Wait timeout (`408`), `postbox watch` timeout exit code (`124`), `--exec`, and `--format claude-hook`.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use postbox_core::rpc::RpcRequest;
+use postbox_core::{Config, Principal};
+use postbox_server::federation::http_request;
+use postbox_server::{router, AppState};
+use postbox_store::Store;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command as TokioCommand;
+use tower::ServiceExt;
+
+fn find_postbox_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_postbox") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let pb = PathBuf::from(target_dir).join("debug").join("postbox");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            let candidate = ancestor.join("postbox");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let debug_candidate = ancestor.join("debug").join("postbox");
+            if debug_candidate.is_file() {
+                return Some(debug_candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn json_response(resp: axum::response::Response) -> (StatusCode, Value) {
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        json!({ "raw": String::from_utf8_lossy(&bytes).to_string() })
+    });
+    (status, parsed)
+}
+
+fn form_artifact_payload(title: &str) -> Value {
+    json!({
+        "title": title,
+        "kind": "form",
+        "private": false,
+        "payload": {
+            "description": "Confirm deployment parameters",
+            "fields": [
+                { "id": "ship", "label": "Approve deployment?", "type": "confirm", "required": true },
+                { "id": "notes", "label": "Notes", "type": "text", "required": false }
+            ]
+        }
+    })
+}
+
+#[tokio::test]
+async fn test_1_zero_race_replay_form_answer_before_wait_connects() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_tok = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Agent publishes a form artifact and records the returned event_seq cursor.
+    let (st, published) = json_response(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/artifacts")
+                    .header("authorization", format!("Bearer {agent_tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(form_artifact_payload("Zero-race gate").to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "publish failed: {published}");
+    let artifact_id = published["artifact"]["id"].as_str().unwrap().to_string();
+    let pre_seq = published["event_seq"]
+        .as_u64()
+        .expect("POST /api/artifacts must return event_seq");
+
+    // Human submits the form answer BEFORE /api/wait ever connects.
+    let (st, ans) = json_response(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/artifacts/{artifact_id}/answers"))
+                    .header("authorization", format!("Bearer {human_tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "server_rev": 0,
+                            "answers": { "ship": true, "notes": "go ahead" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "submit answers failed: {ans}");
+    assert_eq!(ans["via"], "human");
+
+    // Now the subscriber calls GET /api/wait with since=<pre_seq>: must return 200 immediately!
+    let t0 = Instant::now();
+    let (st, waited) = json_response(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/wait?artifact_id={artifact_id}&since={pre_seq}&timeout_ms=5000"
+                    ))
+                    .header("authorization", format!("Bearer {agent_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    assert_eq!(st, StatusCode::OK, "wait failed: {waited}");
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "zero-race replay took {elapsed:?}, expected immediate return"
+    );
+    assert_eq!(waited["matched"], true);
+    assert_eq!(waited["event"]["kind"], "form_answered");
+    assert_eq!(waited["event"]["artifact_id"], artifact_id);
+    assert_eq!(waited["event"]["via"], "human");
+    assert_eq!(waited["event"]["server_rev"], 1);
+    assert_eq!(waited["event"]["answers"]["ship"], true);
+    assert_eq!(waited["event"]["answers"]["notes"], "go ahead");
+    assert!(waited["event"]["seq"].as_u64().unwrap() > pre_seq);
+
+    // Waiting again with since=matched_seq times out cleanly with 408 and last_seq.
+    let matched_seq = waited["event"]["seq"].as_u64().unwrap();
+    let (st, timed_out) = json_response(
+        app.oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/wait?artifact_id={artifact_id}&since={matched_seq}&timeout_ms=40"
+                ))
+                .header("authorization", format!("Bearer {agent_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(timed_out["matched"], false);
+    assert_eq!(timed_out["timeout"], true);
+    assert!(timed_out["last_seq"].as_u64().unwrap() >= matched_seq);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_2_live_postbox_watch_artifact_once_exits_fast_on_human_answer() {
+    let bin = find_postbox_binary().expect("compiled postbox binary must exist");
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_tok = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
+        .unwrap();
+    let state = AppState::new(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+    });
+
+    // Publish form artifact over HTTP.
+    let pub_resp = http_request(
+        "POST",
+        &format!("{server}/api/artifacts"),
+        Some(&agent_tok),
+        Some(form_artifact_payload("Live watch form")),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_resp.status, 201, "body: {}", pub_resp.body);
+    let published: Value = serde_json::from_str(&pub_resp.body).unwrap();
+    let artifact_id = published["artifact"]["id"].as_str().unwrap().to_string();
+    let pre_seq = published["event_seq"].as_u64().unwrap();
+
+    // Spawn compiled `postbox watch --artifact <id> --since <seq> --once`.
+    let watch_child = TokioCommand::new(&bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &agent_tok,
+            "watch",
+            "--artifact",
+            &artifact_id,
+            "--since",
+            &pre_seq.to_string(),
+            "--once",
+            "--timeout",
+            "5s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait 50 ms, then submit human form answer and measure exit latency.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let submit_started = Instant::now();
+    let ans_resp = http_request(
+        "POST",
+        &format!("{server}/api/artifacts/{artifact_id}/answers"),
+        Some(&human_tok),
+        Some(json!({
+            "server_rev": 0,
+            "answers": { "ship": true, "notes": "approved live" }
+        })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans_resp.status, 200, "body: {}", ans_resp.body);
+
+    let output = tokio::time::timeout(Duration::from_secs(3), watch_child.wait_with_output())
+        .await
+        .expect("postbox watch timed out")
+        .unwrap();
+    let reaction_ms = submit_started.elapsed().as_millis();
+    assert!(
+        output.status.success(),
+        "postbox watch failed (code {:?}): stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        reaction_ms < 500,
+        "postbox watch took {reaction_ms} ms after human submit (must be <500 ms)"
+    );
+
+    let event: Value = serde_json::from_slice(&output.stdout).expect("stdout must be JSON");
+    assert_eq!(event["kind"], "form_answered");
+    assert_eq!(event["artifact_id"], artifact_id);
+    assert_eq!(event["via"], "human");
+    assert_eq!(event["server_rev"], 1);
+    assert_eq!(event["answers"]["ship"], true);
+    assert_eq!(event["answers"]["notes"], "approved live");
+
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_3_live_postbox_watch_ask_once_exits_with_exact_reply() {
+    let bin = find_postbox_binary().expect("compiled postbox binary must exist");
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent_tok = store
+        .issue_token(&Principal::Agent { id: "coord".into() }, "pi", 1)
+        .unwrap();
+    let worker_tok = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "worker", 1)
+        .unwrap();
+    let state = AppState::new(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+    let srv_state = Arc::clone(&state);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(srv_state)).await;
+    });
+
+    // Start an Ask so a real ask_id is issued and queued in peer's inbox.
+    let ask_state = Arc::clone(&state);
+    let ask_task = tokio::spawn(async move {
+        ask_state
+            .handle_rpc(RpcRequest::Ask {
+                from: "coord".into(),
+                to: "worker-1".into(),
+                text: "Is build green?".into(),
+                timeout_ms: 5000,
+            })
+            .await
+    });
+
+    // Poll worker-1 inbox to obtain the ask_id.
+    let mut ask_id = None;
+    for _ in 0..50 {
+        if let postbox_core::rpc::RpcResponse::Ok {
+            messages: Some(msgs),
+            ..
+        } = state
+            .handle_rpc(RpcRequest::PollInbox {
+                peer: "worker-1".into(),
+            })
+            .await
+            && let Some(m) = msgs.into_iter().find_map(|m| m.ask_id)
+        {
+            ask_id = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ask_id = ask_id.expect("worker-1 must receive ask_id");
+    let pre_seq = state.event_journal.head_seq();
+
+    // Spawn `postbox watch --ask <id> --since <seq> --once`.
+    let watch_child = TokioCommand::new(&bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &agent_tok,
+            "watch",
+            "--ask",
+            &ask_id,
+            "--since",
+            &pre_seq.to_string(),
+            "--once",
+            "--timeout",
+            "5s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Peer sends RpcRequest::Reply over HTTP /api/rpc using worker-1's bound token.
+    let reply_resp = http_request(
+        "POST",
+        &format!("{server}/api/rpc"),
+        Some(&worker_tok),
+        Some(json!({
+            "op": "reply",
+            "ask_id": ask_id,
+            "from": "worker-1",
+            "text": "all checks green"
+        })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_resp.status, 200, "reply body: {}", reply_resp.body);
+
+    let output = tokio::time::timeout(Duration::from_secs(3), watch_child.wait_with_output())
+        .await
+        .expect("postbox watch --ask timed out")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "postbox watch --ask failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let event: Value = serde_json::from_slice(&output.stdout).expect("stdout must be JSON");
+    assert_eq!(event["kind"], "ask_replied");
+    assert_eq!(event["ask_id"], ask_id);
+    assert_eq!(event["from"], "worker-1");
+    assert_eq!(event["reply"], "all checks green");
+
+    let ask_resp = ask_task.await.unwrap();
+    assert!(matches!(
+        ask_resp,
+        postbox_core::rpc::RpcResponse::Ok { reply: Some(ref r), .. } if r == "all checks green"
+    ));
+
+    // Also verify timeout exit code 124 and claude-hook format on timeout vs match.
+    let timeout_out = TokioCommand::new(&bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &agent_tok,
+            "watch",
+            "--ask",
+            "nonexistent-ask",
+            "--once",
+            "--timeout",
+            "80ms",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout_out.status.code(),
+        Some(124),
+        "timed-out watch must exit 124"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_4_filtered_sse_delivers_only_matching_artifact_events() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_tok = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
+        .unwrap();
+    let state = AppState::new(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+    });
+
+    // Publish two distinct form artifacts X and Y plus an unrelated thread.
+    let rx = http_request(
+        "POST",
+        &format!("{server}/api/artifacts"),
+        Some(&agent_tok),
+        Some(form_artifact_payload("Artifact X")),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let art_x = serde_json::from_str::<Value>(&rx.body).unwrap()["artifact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ry = http_request(
+        "POST",
+        &format!("{server}/api/artifacts"),
+        Some(&agent_tok),
+        Some(form_artifact_payload("Artifact Y")),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let art_y = serde_json::from_str::<Value>(&ry.body).unwrap()["artifact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Connect raw SSE stream filtered to artifact_id=X.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/events?artifact_id={art_x} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {agent_tok}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    // Read HTTP response headers.
+    let mut header_line = String::new();
+    let mut status_ok = false;
+    loop {
+        header_line.clear();
+        let n = reader.read_line(&mut header_line).await.unwrap();
+        assert!(n > 0, "SSE connection closed before headers");
+        if header_line.starts_with("HTTP/1.1 200") {
+            status_ok = true;
+        }
+        if header_line == "\r\n" {
+            break;
+        }
+    }
+    assert!(status_ok, "expected 200 OK for filtered SSE");
+
+    // Emit unrelated events: thread creation, thread message, and Artifact Y form answer.
+    let tr = http_request(
+        "POST",
+        &format!("{server}/api/threads"),
+        Some(&agent_tok),
+        Some(json!({ "slug": "noise-thread", "title": "Noise" })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let noise_tid = serde_json::from_str::<Value>(&tr.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = http_request(
+        "POST",
+        &format!("{server}/api/threads/{noise_tid}/messages"),
+        Some(&agent_tok),
+        Some(json!({ "kind": "note", "body": "unrelated noise" })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let _ = http_request(
+        "POST",
+        &format!("{server}/api/artifacts/{art_y}/answers"),
+        Some(&human_tok),
+        Some(json!({ "server_rev": 0, "answers": { "ship": false } })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    // Now emit the target event on Artifact X.
+    let _ = http_request(
+        "POST",
+        &format!("{server}/api/artifacts/{art_x}/answers"),
+        Some(&human_tok),
+        Some(json!({ "server_rev": 0, "answers": { "ship": true, "notes": "target X" } })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    // Read SSE lines until we get the first `data:` payload; it MUST be Artifact X (zero noise).
+    let mut saw_id = None;
+    let mut saw_data: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match tokio::time::timeout(Duration::from_millis(300), reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(_)) => {
+                let trimmed = line.trim();
+                if let Some(id_val) = trimmed.strip_prefix("id:") {
+                    saw_id = Some(id_val.trim().to_string());
+                } else if let Some(data_val) = trimmed.strip_prefix("data:") {
+                    let parsed: Value = serde_json::from_str(data_val.trim()).unwrap();
+                    saw_data = Some(parsed);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let first_event = saw_data.expect("must receive matching SSE event for Artifact X");
+    assert_eq!(first_event["kind"], "form_answered");
+    assert_eq!(first_event["artifact_id"], art_x);
+    assert_eq!(first_event["answers"]["notes"], "target X");
+    assert!(
+        saw_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some(),
+        "SSE stream must emit numeric monotonic `id: <seq>`, got {saw_id:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_5_watch_exec_claude_hook_artifact_reviews_and_private_auth() {
+    let bin = find_postbox_binary().expect("compiled postbox binary must exist");
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_tok = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
+        .unwrap();
+    let state = AppState::new(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+    });
+
+    // 1. Private artifact wait rejects unauthenticated callers with 403.
+    let priv_pub = http_request(
+        "POST",
+        &format!("{server}/api/artifacts"),
+        Some(&agent_tok),
+        Some(json!({
+            "title": "Private note",
+            "kind": "markdown",
+            "body": "Internal review notes",
+            "private": true
+        })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(priv_pub.status, 201);
+    let priv_json: Value = serde_json::from_str(&priv_pub.body).unwrap();
+    let priv_art_id = priv_json["artifact"]["id"].as_str().unwrap().to_string();
+    let priv_seq = priv_json["event_seq"].as_u64().unwrap();
+
+    let unauth_wait = http_request(
+        "GET",
+        &format!("{server}/api/wait?artifact_id={priv_art_id}&timeout_ms=50"),
+        None,
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unauth_wait.status, 401);
+
+    // 2. Adding a comment emits ArtifactReviewed, replayable via /api/wait with since.
+    let comment_resp = http_request(
+        "POST",
+        &format!("{server}/api/artifacts/{priv_art_id}/comments"),
+        Some(&human_tok),
+        Some(json!({
+            "anchor_kind": "artifact",
+            "anchor_target": "root",
+            "body": "Looks solid"
+        })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(comment_resp.status, 201, "comment: {}", comment_resp.body);
+
+    let auth_wait = http_request(
+        "GET",
+        &format!("{server}/api/wait?artifact_id={priv_art_id}&since={priv_seq}&timeout_ms=1000"),
+        Some(&agent_tok),
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth_wait.status, 200);
+    let waited: Value = serde_json::from_str(&auth_wait.body).unwrap();
+    assert_eq!(waited["event"]["kind"], "artifact_reviewed");
+    assert_eq!(waited["event"]["action"], "comment_added");
+
+    // 3. `postbox watch --thread <id> --once --format claude-hook --exec ...`
+    let thr_resp = http_request(
+        "POST",
+        &format!("{server}/api/threads"),
+        Some(&agent_tok),
+        Some(json!({ "slug": "exec-hook", "title": "Exec hook test" })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(thr_resp.status, 201);
+    let thr_json: Value = serde_json::from_str(&thr_resp.body).unwrap();
+    let tid = thr_json["id"].as_str().unwrap().to_string();
+    let thr_seq = thr_json["event_seq"].as_u64().unwrap();
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let hook_capture = tmp_dir.path().join("captured.txt");
+    let exec_cmd = format!(
+        "printf '%s:%s:' \"$POSTBOX_EVENT_SEQ\" \"$POSTBOX_EVENT_KIND\" > '{}'; cat >> '{}'",
+        hook_capture.display(),
+        hook_capture.display()
+    );
+
+    let watch_child = TokioCommand::new(&bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &agent_tok,
+            "watch",
+            "--thread",
+            &tid,
+            "--since",
+            &thr_seq.to_string(),
+            "--once",
+            "--format",
+            "claude-hook",
+            "--exec",
+            &exec_cmd,
+            "--timeout",
+            "5s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let msg_resp = http_request(
+        "POST",
+        &format!("{server}/api/threads/{tid}/messages"),
+        Some(&human_tok),
+        Some(json!({ "kind": "reply", "body": "Ship it now" })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(msg_resp.status, 201);
+
+    let output = tokio::time::timeout(Duration::from_secs(3), watch_child.wait_with_output())
+        .await
+        .expect("watch --exec timed out")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "watch --exec failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let claude_out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        claude_out["hookSpecificOutput"]["hookEventName"],
+        "PostboxReply"
+    );
+    assert_eq!(claude_out["event"]["kind"], "thread_reply");
+    assert_eq!(claude_out["event"]["body"], "Ship it now");
+
+    let captured = std::fs::read_to_string(&hook_capture).unwrap();
+    assert!(captured.contains(":thread_reply:"));
+    assert!(captured.contains("Ship it now"));
+
+    srv.abort();
+}

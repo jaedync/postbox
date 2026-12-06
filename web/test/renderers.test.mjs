@@ -1,0 +1,114 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  applyDiffDecision,
+  paginateGallery,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+  safeHref,
+  validateFormSubmission,
+} from "../src/renderers.js";
+
+test("safeHref allows http, https, and relative paths, and blocks javascript/data/vbscript URLs", () => {
+  assert.equal(safeHref("https://example.org/doc"), "https://example.org/doc");
+  assert.equal(safeHref("http://localhost:8080/x"), "http://localhost:8080/x");
+  assert.equal(safeHref("/threads/t-1"), "/threads/t-1");
+  assert.equal(safeHref("javascript:alert(1)"), null);
+  assert.equal(safeHref("  JaVaScRiPt:alert(1)"), null);
+  assert.equal(safeHref("data:text/html,<script>alert(1)</script>"), null);
+  assert.equal(safeHref("vbscript:msgbox(1)"), null);
+});
+
+test("parseMarkdownBlocks parses headings, paragraphs, lists, tables, and fenced code safely", () => {
+  const src = [
+    "# Audit Summary",
+    "",
+    "Latency fell after WAL tuning. <script>alert('xss')</script>",
+    "",
+    "- First item",
+    "- Second item",
+    "",
+    "```sql",
+    "PRAGMA journal_mode = WAL;",
+    "```",
+    "",
+    "| Metric | Value |",
+    "| --- | --- |",
+    "| p95 | 4.2 ms |",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(src);
+  assert.equal(blocks[0].type, "heading");
+  assert.equal(blocks[0].level, 1);
+  assert.equal(blocks[0].text, "Audit Summary");
+
+  assert.equal(blocks[1].type, "paragraph");
+  assert.ok(blocks[1].text.includes("<script>alert('xss')</script>"));
+
+  assert.equal(blocks[2].type, "list");
+  assert.deepEqual(blocks[2].items, ["First item", "Second item"]);
+
+  assert.equal(blocks[3].type, "code");
+  assert.equal(blocks[3].lang, "sql");
+  assert.equal(blocks[3].text, "PRAGMA journal_mode = WAL;");
+
+  assert.equal(blocks[4].type, "table");
+  assert.deepEqual(blocks[4].headers, ["Metric", "Value"]);
+  assert.deepEqual(blocks[4].rows, [["p95", "4.2 ms"]]);
+});
+
+test("parseInlineTokens treats raw HTML as literal text and neutralizes unsafe link schemes", () => {
+  const tokens = parseInlineTokens(
+    "Click [bad](javascript:alert(1)) or [ok](https://example.org) and `code` with <img src=x onerror=alert(1)>",
+  );
+  const badLink = tokens.find((t) => t.type === "link" && t.text === "bad");
+  assert.equal(badLink, undefined);
+  const goodLink = tokens.find((t) => t.type === "link" && t.text === "ok");
+  assert.equal(goodLink.href, "https://example.org");
+  const codeTok = tokens.find((t) => t.type === "code");
+  assert.equal(codeTok.text, "code");
+  const rawHtml = tokens.filter((t) => t.type === "text").map((t) => t.text).join("");
+  assert.ok(rawHtml.includes("<img src=x onerror=alert(1)>"));
+});
+
+test("validateFormSubmission enforces required fields and explicit via: human confirmation", () => {
+  const schema = {
+    server_rev: 2,
+    fields: [
+      { id: "target", kind: "choice", label: "Deploy target", required: true, options: ["staging", "prod"] },
+      { id: "confirm", kind: "confirm", label: "Confirm human approval", required: true },
+    ],
+  };
+
+  const missing = validateFormSubmission(schema, { target: "staging", confirm: false });
+  assert.equal(missing.ok, false);
+  assert.ok(missing.errors.some((e) => e.field === "confirm"));
+
+  const ok = validateFormSubmission(schema, { target: "staging", confirm: true });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.payload.server_rev, 2);
+  assert.equal(ok.payload.human_confirmed, true);
+});
+
+test("applyDiffDecision tracks per-hunk accept/reject immutably", () => {
+  const d0 = { h1: "pending", h2: "pending" };
+  const d1 = applyDiffDecision(d0, "h1", "accepted");
+  assert.equal(d0.h1, "pending");
+  assert.equal(d1.h1, "accepted");
+  assert.equal(d1.h2, "pending");
+  const d2 = applyDiffDecision(d1, "h2", "rejected");
+  assert.equal(d2.h2, "rejected");
+});
+
+test("paginateGallery slices items and clamps page bounds", () => {
+  const items = [1, 2, 3, 4, 5, 6, 7];
+  const p0 = paginateGallery(items, 0, 3);
+  assert.deepEqual(p0.slice, [1, 2, 3]);
+  assert.equal(p0.page, 0);
+  assert.equal(p0.totalPages, 3);
+
+  const pEnd = paginateGallery(items, 99, 3);
+  assert.deepEqual(pEnd.slice, [7]);
+  assert.equal(pEnd.page, 2);
+});

@@ -1,0 +1,368 @@
+use std::fmt;
+use std::str::FromStr;
+
+use postbox_core::{SubMode, Target};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Closed scope enum governing bearer token permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenScope {
+    Human,
+    Agent,
+    Read,
+    Keep,
+}
+
+impl TokenScope {
+    pub fn can_manage_tokens(self) -> bool {
+        matches!(self, TokenScope::Human)
+    }
+
+    pub fn can_approve_device(self) -> bool {
+        matches!(self, TokenScope::Human)
+    }
+
+    pub fn can_write_threads(self) -> bool {
+        matches!(self, TokenScope::Human | TokenScope::Agent)
+    }
+
+    pub fn can_keep(self) -> bool {
+        matches!(self, TokenScope::Human | TokenScope::Keep)
+    }
+
+    pub fn can_relay_peers(self) -> bool {
+        matches!(self, TokenScope::Human | TokenScope::Agent)
+    }
+
+    pub fn can_federate(self) -> bool {
+        matches!(self, TokenScope::Human | TokenScope::Agent)
+    }
+}
+
+impl fmt::Display for TokenScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenScope::Human => write!(f, "human"),
+            TokenScope::Agent => write!(f, "agent"),
+            TokenScope::Read => write!(f, "read"),
+            TokenScope::Keep => write!(f, "keep"),
+        }
+    }
+}
+
+impl FromStr for TokenScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "human" => Ok(TokenScope::Human),
+            "agent" => Ok(TokenScope::Agent),
+            "read" => Ok(TokenScope::Read),
+            "keep" => Ok(TokenScope::Keep),
+            other => Err(format!(
+                "invalid scope `{other}`: expected one of human, agent, read, keep"
+            )),
+        }
+    }
+}
+
+/// Closed lifecycle state for a scoped bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TokenStatus {
+    Active,
+    Revoked { revoked_at: u64 },
+}
+
+/// Commands accepted by [`transition_token`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCommand {
+    Revoke,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TokenTransitionError {
+    #[error("token is already revoked")]
+    AlreadyRevoked,
+}
+
+/// Single transition function for token lifecycle.
+pub fn transition_token(
+    current: TokenStatus,
+    cmd: TokenCommand,
+    now: u64,
+) -> Result<TokenStatus, TokenTransitionError> {
+    match (current, cmd) {
+        (TokenStatus::Active, TokenCommand::Revoke) => Ok(TokenStatus::Revoked { revoked_at: now }),
+        (TokenStatus::Revoked { .. }, TokenCommand::Revoke) => {
+            Err(TokenTransitionError::AlreadyRevoked)
+        }
+    }
+}
+
+/// Closed lifecycle state for RFC-style device-code login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeviceAuthState {
+    Pending { expires_at: u64 },
+    Approved { token_id: String, scope: TokenScope },
+    Denied,
+    Expired,
+}
+
+/// Commands accepted by [`transition_device_auth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceAuthCommand {
+    Approve { token_id: String, scope: TokenScope },
+    Deny,
+    Expire,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DeviceAuthError {
+    #[error("device code has expired")]
+    Expired,
+    #[error("device code is no longer pending")]
+    NotPending,
+    #[error("device code has not reached expiry yet")]
+    NotYetExpired,
+}
+
+/// Single transition function for device-code authorization.
+pub fn transition_device_auth(
+    current: &DeviceAuthState,
+    cmd: DeviceAuthCommand,
+    now: u64,
+) -> Result<DeviceAuthState, DeviceAuthError> {
+    match (current, cmd) {
+        (DeviceAuthState::Pending { expires_at }, DeviceAuthCommand::Approve { token_id, scope }) => {
+            if now >= *expires_at {
+                Err(DeviceAuthError::Expired)
+            } else {
+                Ok(DeviceAuthState::Approved { token_id, scope })
+            }
+        }
+        (DeviceAuthState::Pending { expires_at }, DeviceAuthCommand::Deny) => {
+            if now >= *expires_at {
+                Err(DeviceAuthError::Expired)
+            } else {
+                Ok(DeviceAuthState::Denied)
+            }
+        }
+        (DeviceAuthState::Pending { expires_at }, DeviceAuthCommand::Expire) => {
+            if now >= *expires_at {
+                Ok(DeviceAuthState::Expired)
+            } else {
+                Err(DeviceAuthError::NotYetExpired)
+            }
+        }
+        (DeviceAuthState::Expired, _) => Err(DeviceAuthError::Expired),
+        _ => Err(DeviceAuthError::NotPending),
+    }
+}
+
+/// Closed presence state for local and federated peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerStatus {
+    Online,
+    Stale,
+    Offline,
+}
+
+/// Closed transport classification for a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTransport {
+    LocalUnix,
+    RemoteHttp,
+}
+
+/// Events accepted by [`transition_peer_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerEvent {
+    Heartbeat {
+        now: u64,
+    },
+    Tick {
+        last_seen_at: u64,
+        stale_after: u64,
+        offline_after: u64,
+    },
+    Disconnect,
+}
+
+/// Single transition function for peer presence.
+pub fn transition_peer_status(current: PeerStatus, event: PeerEvent, now: u64) -> PeerStatus {
+    match event {
+        PeerEvent::Heartbeat { .. } => PeerStatus::Online,
+        PeerEvent::Disconnect => PeerStatus::Offline,
+        PeerEvent::Tick {
+            last_seen_at,
+            stale_after,
+            offline_after,
+        } => {
+            if current == PeerStatus::Offline {
+                return PeerStatus::Offline;
+            }
+            let elapsed = now.saturating_sub(last_seen_at);
+            if elapsed >= offline_after {
+                PeerStatus::Offline
+            } else if elapsed >= stale_after {
+                PeerStatus::Stale
+            } else {
+                PeerStatus::Online
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenMetadata {
+    pub id: String,
+    pub scope: TokenScope,
+    pub principal_id: String,
+    pub label: String,
+    pub created_at: u64,
+    #[serde(flatten)]
+    pub status: TokenStatus,
+}
+
+impl TokenMetadata {
+    pub fn from_stored(rec: postbox_store::StoredToken) -> Result<Self, String> {
+        let scope = TokenScope::from_str(&rec.scope)?;
+        let status = match rec.revoked_at {
+            Some(revoked_at) => TokenStatus::Revoked { revoked_at },
+            None => TokenStatus::Active,
+        };
+        Ok(Self {
+            id: rec.id,
+            scope,
+            principal_id: rec.principal_id,
+            label: rec.label,
+            created_at: rec.created_at,
+            status,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct EventTicketRecord {
+    pub(super) scope: TokenScope,
+    pub(super) principal_id: String,
+    pub(super) expires_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DeviceAuthRecord {
+    pub(super) requested_scope: TokenScope,
+    pub(super) label: String,
+    pub(super) created_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) state: DeviceAuthState,
+    pub(super) plaintext_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FederatedPeerRecord {
+    pub(super) address: String,
+    pub(super) name: String,
+    pub(super) machine: String,
+    pub(super) owner_principal_id: String,
+    pub(super) status: PeerStatus,
+    pub(super) transport: PeerTransport,
+    pub(super) endpoint: Option<String>,
+    pub(super) bearer_token: Option<String>,
+    pub(super) cwd: String,
+    pub(super) last_seen_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerView {
+    pub address: String,
+    pub name: String,
+    pub machine: String,
+    pub status: PeerStatus,
+    pub transport: PeerTransport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub cwd: String,
+    pub last_seen_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayMessage {
+    pub id: String,
+    pub correlation_id: String,
+    pub from: String,
+    pub to: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub kind: String,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PeerReplyPayload {
+    pub(super) from: String,
+    pub(super) text: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RemoteReplyRoute {
+    pub(super) reply_to_peer: String,
+    pub(super) reply_endpoint: Option<String>,
+    pub(super) reply_token: Option<String>,
+}
+
+/// Authenticated caller context resolved from `Authorization: Bearer ...`.
+#[derive(Debug, Clone)]
+pub enum AuthContext {
+    Public,
+    Scoped {
+        scope: TokenScope,
+        principal_id: String,
+    },
+}
+
+/// Authenticated daemon-to-daemon federation payload accepted at `POST /api/federation/forward`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ForwardEnvelope {
+    PeerSend {
+        correlation_id: String,
+        from: String,
+        to: String,
+        text: String,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    PeerAsk {
+        correlation_id: String,
+        from: String,
+        to: String,
+        text: String,
+        #[serde(default)]
+        reply_endpoint: Option<String>,
+        #[serde(default)]
+        reply_token: Option<String>,
+    },
+    PeerReply {
+        correlation_id: String,
+        from: String,
+        text: String,
+    },
+    ThreadHandoff {
+        source_machine: String,
+        slug: String,
+        title: String,
+        #[serde(default)]
+        target: Option<Target>,
+        body: String,
+        #[serde(default)]
+        subscribers: Vec<(String, SubMode)>,
+    },
+}

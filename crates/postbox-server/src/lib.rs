@@ -1,0 +1,700 @@
+//! Dual-transport Postbox daemon:
+//! - Local Unix domain socket (`local.sock`) for `<5 ms` agent-to-agent RPC (`send`, `ask`, `reply`, `list`)
+//! - HTTP + SSE (`axum`) for durable threads, human approvals (`via: human`), FTS5 search, and real-time push.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use postbox_core::rpc::{PeerInfo, PeerMessage, RpcRequest, RpcResponse};
+use postbox_core::{Command, DeliveryEvent, Principal, SubMode, Target, ThreadState};
+use postbox_store::{SearchHit, Store, StoreError, ThreadSummary};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
+use uuid::Uuid;
+
+pub mod artifacts_api;
+pub mod events;
+pub mod federation;
+pub mod web_assets;
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubEvent {
+    pub kind: String,
+    pub thread_id: Option<String>,
+    pub phase: Option<String>,
+    pub deliveries: Vec<DeliveryEvent>,
+    pub at: u64,
+}
+
+pub(crate) struct LocalBroker {
+    pub(crate) peers: HashMap<String, PeerInfo>,
+    pub(crate) inboxes: HashMap<String, Vec<PeerMessage>>,
+    pending_asks: HashMap<String, oneshot::Sender<String>>,
+}
+
+impl LocalBroker {
+    fn new() -> Self {
+        Self {
+            peers: HashMap::new(),
+            inboxes: HashMap::new(),
+            pending_asks: HashMap::new(),
+        }
+    }
+}
+
+pub struct AppState {
+    pub store: Mutex<Store>,
+    pub(crate) broker: AsyncMutex<LocalBroker>,
+    pub(crate) events: broadcast::Sender<HubEvent>,
+    pub event_journal: events::EventJournal,
+    pub federation: federation::FederationState,
+}
+
+impl AppState {
+    pub fn new(store: Store) -> Arc<Self> {
+        let (events, _) = broadcast::channel(512);
+        Arc::new(Self {
+            store: Mutex::new(store),
+            broker: AsyncMutex::new(LocalBroker::new()),
+            events,
+            event_journal: events::EventJournal::new(),
+            federation: federation::FederationState::new(),
+        })
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HubEvent> {
+        self.events.subscribe()
+    }
+
+    fn authenticate_headers(&self, headers: &HeaderMap) -> Result<Principal, StatusCode> {
+        self.federation
+            .authenticate_write_principal(&self.store, headers)
+    }
+
+    pub async fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
+        match req {
+            RpcRequest::Ping => RpcResponse::Ok {
+                message_id: None,
+                reply: Some("pong".into()),
+                peers: None,
+                messages: None,
+            },
+            RpcRequest::Register {
+                id,
+                name,
+                machine,
+                cwd,
+            } => {
+                let mut b = self.broker.lock().await;
+                b.peers.insert(
+                    name.clone(),
+                    PeerInfo {
+                        id,
+                        name,
+                        machine,
+                        status: "idle".into(),
+                        cwd,
+                        last_seen_at: now_secs(),
+                    },
+                );
+                RpcResponse::Ok {
+                    message_id: None,
+                    reply: None,
+                    peers: None,
+                    messages: None,
+                }
+            }
+            RpcRequest::ListPeers => {
+                let b = self.broker.lock().await;
+                let mut peers: Vec<PeerInfo> = b.peers.values().cloned().collect();
+                peers.sort_by(|a, b| a.name.cmp(&b.name));
+                RpcResponse::Ok {
+                    message_id: None,
+                    reply: None,
+                    peers: Some(peers),
+                    messages: None,
+                }
+            }
+            RpcRequest::Send {
+                from,
+                to,
+                text,
+                thread_id,
+            } => {
+                let msg_id = Uuid::now_v7().to_string();
+                let at = now_secs();
+                let msg = PeerMessage {
+                    id: msg_id.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    text: text.clone(),
+                    thread_id: thread_id.clone(),
+                    ask_id: None,
+                    at,
+                };
+                let mut b = self.broker.lock().await;
+                b.inboxes.entry(to.clone()).or_default().push(msg);
+                drop(b);
+                self.event_journal.publish(
+                    events::ResponseEventKind::PeerMessage {
+                        message_id: msg_id.clone(),
+                        from,
+                        to,
+                        text,
+                        thread_id: thread_id.clone(),
+                        ask_id: None,
+                    },
+                    at,
+                );
+                let _ = self.events.send(HubEvent {
+                    kind: "rpc_message".into(),
+                    thread_id,
+                    phase: None,
+                    deliveries: Vec::new(),
+                    at,
+                });
+                RpcResponse::Ok {
+                    message_id: Some(msg_id),
+                    reply: None,
+                    peers: None,
+                    messages: None,
+                }
+            }
+            RpcRequest::PollInbox { peer } => {
+                let mut b = self.broker.lock().await;
+                let drained = b.inboxes.remove(&peer).unwrap_or_default();
+                RpcResponse::Ok {
+                    message_id: None,
+                    reply: None,
+                    peers: None,
+                    messages: Some(drained),
+                }
+            }
+            RpcRequest::Ask {
+                from,
+                to,
+                text,
+                timeout_ms,
+            } => {
+                let ask_id = Uuid::now_v7().to_string();
+                let at = now_secs();
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut b = self.broker.lock().await;
+                    b.pending_asks.insert(ask_id.clone(), tx);
+                    b.inboxes.entry(to.clone()).or_default().push(PeerMessage {
+                        id: ask_id.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        text: text.clone(),
+                        thread_id: None,
+                        ask_id: Some(ask_id.clone()),
+                        at,
+                    });
+                }
+                self.event_journal.publish(
+                    events::ResponseEventKind::PeerMessage {
+                        message_id: ask_id.clone(),
+                        from,
+                        to,
+                        text,
+                        thread_id: None,
+                        ask_id: Some(ask_id.clone()),
+                    },
+                    at,
+                );
+                match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), rx).await {
+                    Ok(Ok(reply)) => RpcResponse::Ok {
+                        message_id: Some(ask_id),
+                        reply: Some(reply),
+                        peers: None,
+                        messages: None,
+                    },
+                    Ok(Err(_)) => RpcResponse::Err {
+                        code: "ask_cancelled".into(),
+                        message: "responder dropped ask".into(),
+                    },
+                    Err(_) => {
+                        let mut b = self.broker.lock().await;
+                        b.pending_asks.remove(&ask_id);
+                        RpcResponse::Err {
+                            code: "timeout".into(),
+                            message: format!("ask timed out after {timeout_ms} ms"),
+                        }
+                    }
+                }
+            }
+            RpcRequest::Reply { ask_id, from, text } => {
+                let tx = {
+                    let mut b = self.broker.lock().await;
+                    b.pending_asks.remove(&ask_id)
+                };
+                match tx {
+                    Some(sender) => {
+                        self.event_journal.publish(
+                            events::ResponseEventKind::AskReplied {
+                                ask_id: ask_id.clone(),
+                                from,
+                                reply: text.clone(),
+                            },
+                            now_secs(),
+                        );
+                        let _ = sender.send(text);
+                        RpcResponse::Ok {
+                            message_id: Some(ask_id),
+                            reply: None,
+                            peers: None,
+                            messages: None,
+                        }
+                    }
+                    None if self.event_journal.has_ask_watcher(&ask_id) => {
+                        self.event_journal.publish(
+                            events::ResponseEventKind::AskReplied {
+                                ask_id: ask_id.clone(),
+                                from,
+                                reply: text,
+                            },
+                            now_secs(),
+                        );
+                        RpcResponse::Ok {
+                            message_id: Some(ask_id),
+                            reply: None,
+                            peers: None,
+                            messages: None,
+                        }
+                    }
+                    None => RpcResponse::Err {
+                        code: "ask_not_found".into(),
+                        message: format!("no pending ask `{ask_id}`"),
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateThreadBody {
+    slug: String,
+    title: String,
+    #[serde(default)]
+    subscribers: Vec<(String, SubMode)>,
+    #[serde(default)]
+    target: Option<Target>,
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    phase: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct MessageBody {
+    kind: String,
+    body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ApiCommandBody {
+    SetSubscription { agent: String, mode: SubMode },
+    Claim,
+    Renew,
+    Handoff { next_target: Target },
+    AskHuman,
+    Settle,
+    Ack,
+    Approve,
+    Snooze { wake_at: u64 },
+}
+
+fn map_store_err(err: StoreError) -> (StatusCode, String) {
+    match err {
+        StoreError::Unauthorized => (StatusCode::UNAUTHORIZED, err.to_string()),
+        StoreError::ThreadNotFound(_) | StoreError::TokenNotFound(_) => {
+            (StatusCode::NOT_FOUND, err.to_string())
+        }
+        StoreError::InvalidScope(_) => (StatusCode::BAD_REQUEST, err.to_string()),
+        StoreError::Transition(postbox_core::TransitionError::HumanAuthorityRequired(_)) => {
+            (StatusCode::FORBIDDEN, err.to_string())
+        }
+        StoreError::Transition(_)
+        | StoreError::TokenAlreadyRevoked(_)
+        | StoreError::HumanTokenAlreadyExists => (StatusCode::CONFLICT, err.to_string()),
+        StoreError::Sql(_) | StoreError::Json(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        }
+    }
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok", "service": "postbox" }))
+}
+
+async fn list_threads(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<ThreadSummary>>, (StatusCode, String)> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store
+        .list_threads(q.phase.as_deref())
+        .map(Json)
+        .map_err(map_store_err)
+}
+
+fn principal_actor(principal: &Principal) -> Option<String> {
+    match principal {
+        Principal::Human { id } | Principal::Agent { id } => Some(id.clone()),
+        Principal::Public => None,
+    }
+}
+
+async fn create_thread(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateThreadBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let principal = state
+        .authenticate_headers(&headers)
+        .map_err(|s| (s, "unauthorized".into()))?;
+    if matches!(principal, Principal::Public) {
+        return Err((StatusCode::UNAUTHORIZED, "token required".into()));
+    }
+    let init = ThreadState::WaitingAgent {
+        target: body.target.unwrap_or(Target::Any),
+    };
+    let at = now_secs();
+    let summary = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .create_thread(&body.slug, &body.title, init, body.subscribers, at)
+            .map_err(map_store_err)?
+    };
+    let ev = state.event_journal.publish(
+        events::ResponseEventKind::ThreadStateChanged {
+            thread_id: summary.id.clone(),
+            phase: "waiting_agent".into(),
+            actor: principal_actor(&principal),
+            deliveries: Vec::new(),
+        },
+        at,
+    );
+    let _ = state.events.send(HubEvent {
+        kind: "thread_created".into(),
+        thread_id: Some(summary.id.clone()),
+        phase: Some("waiting_agent".into()),
+        deliveries: Vec::new(),
+        at,
+    });
+    let mut out = serde_json::to_value(&summary).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+async fn post_command(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ApiCommandBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = state
+        .authenticate_headers(&headers)
+        .map_err(|s| (s, "unauthorized".into()))?;
+    if matches!(principal, Principal::Public) {
+        return Err((StatusCode::UNAUTHORIZED, "token required".into()));
+    }
+
+    // Server stamps the Principal from the authenticated token — clients can never forge `via: human`.
+    let cmd = match (body, &principal) {
+        (ApiCommandBody::SetSubscription { agent, mode }, Principal::Human { .. }) => {
+            Command::SetSubscription { agent, mode }
+        }
+        (ApiCommandBody::SetSubscription { agent, mode }, Principal::Agent { id })
+            if *id == agent =>
+        {
+            Command::SetSubscription { agent, mode }
+        }
+        (ApiCommandBody::SetSubscription { .. }, Principal::Agent { .. }) => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "agents may only update their own subscription".into(),
+            ));
+        }
+        (ApiCommandBody::Claim, Principal::Agent { id }) => Command::AgentClaim { agent: id.clone() },
+        (ApiCommandBody::Renew, Principal::Agent { id }) => Command::AgentRenew { agent: id.clone() },
+        (ApiCommandBody::Handoff { next_target }, Principal::Agent { id }) => {
+            Command::AgentHandoff {
+                agent: id.clone(),
+                next_target,
+            }
+        }
+        (ApiCommandBody::Handoff { next_target }, p) => Command::HumanHandoff {
+            principal: p.clone(),
+            next_target,
+        },
+        (ApiCommandBody::AskHuman, Principal::Agent { id }) => {
+            Command::AgentAskHuman { agent: id.clone() }
+        }
+        (ApiCommandBody::Settle, Principal::Agent { id }) => {
+            Command::AgentSettle { agent: id.clone() }
+        }
+        (ApiCommandBody::Settle, p) => Command::HumanSettle {
+            principal: p.clone(),
+        },
+        (ApiCommandBody::Ack, Principal::Agent { id }) => Command::AgentAck { agent: id.clone() },
+        (ApiCommandBody::Approve, p) => Command::HumanApprove {
+            principal: p.clone(),
+        },
+        (ApiCommandBody::Snooze { wake_at }, p) => Command::HumanSnooze {
+            principal: p.clone(),
+            wake_at,
+        },
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("action not permitted for principal via `{}`", principal.via_label()),
+            ))
+        }
+    };
+
+    let outcome = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .apply_command(&id, &cmd, &principal, now_secs())
+            .map_err(map_store_err)?
+    };
+    let phase = serde_json::to_value(&outcome.next.state)
+        .ok()
+        .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from));
+    let at = now_secs();
+    let ev = state.event_journal.publish(
+        events::ResponseEventKind::ThreadStateChanged {
+            thread_id: id.clone(),
+            phase: phase.clone().unwrap_or_else(|| "unknown".into()),
+            actor: principal_actor(&principal),
+            deliveries: outcome.deliveries.clone(),
+        },
+        at,
+    );
+    let _ = state.events.send(HubEvent {
+        kind: "thread_updated".into(),
+        thread_id: Some(id),
+        phase,
+        deliveries: outcome.deliveries.clone(),
+        at,
+    });
+    let mut out = serde_json::to_value(&outcome).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+    }
+    Ok(Json(out))
+}
+
+async fn post_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<MessageBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let principal = state
+        .authenticate_headers(&headers)
+        .map_err(|s| (s, "unauthorized".into()))?;
+    if matches!(principal, Principal::Public) {
+        return Err((StatusCode::UNAUTHORIZED, "token required".into()));
+    }
+    let at = now_secs();
+    let msg = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .append_message(&id, &principal, &body.kind, &body.body, at)
+            .map_err(map_store_err)?
+    };
+    let ev = state.event_journal.publish(
+        events::ResponseEventKind::ThreadReply {
+            thread_id: msg.thread_id.clone(),
+            message_id: msg.id.clone(),
+            actor: msg.author.clone(),
+            via: msg.via.clone(),
+            body: msg.body.clone(),
+            message_kind: msg.kind.clone(),
+        },
+        at,
+    );
+    let mut out = serde_json::to_value(&msg).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+    }
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+async fn search_threads(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<SearchHit>>, (StatusCode, String)> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store
+        .search(&q.q, q.limit.unwrap_or(20).min(100))
+        .map(Json)
+        .map_err(map_store_err)
+}
+
+async fn rpc_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RpcRequest>,
+) -> Result<Json<RpcResponse>, (StatusCode, String)> {
+    let principal = federation::require_relay_principal(&state, &headers)?;
+    if let Principal::Agent { ref id } = principal {
+        match &req {
+            RpcRequest::Send { from, .. }
+            | RpcRequest::Ask { from, .. }
+            | RpcRequest::Reply { from, .. } => {
+                if !federation::principal_matches_peer(id, from) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("agent `{id}` cannot send RPC with from `{from}`"),
+                    ));
+                }
+            }
+            RpcRequest::PollInbox { peer } => {
+                if !federation::principal_matches_peer(id, peer) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("agent `{id}` cannot poll inbox for `{peer}`"),
+                    ));
+                }
+            }
+            RpcRequest::Register { name, .. } => {
+                if !federation::principal_matches_peer(id, name) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("agent `{id}` cannot register peer `{name}`"),
+                    ));
+                }
+            }
+            RpcRequest::Ping | RpcRequest::ListPeers => {}
+        }
+    }
+    Ok(Json(state.handle_rpc(req).await))
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let fed_router = federation::router(Arc::clone(&state));
+    let mw_state = Arc::clone(&state);
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/threads", get(list_threads).post(create_thread))
+        .route("/api/threads/{id}/command", post(post_command))
+        .route("/api/threads/{id}/messages", post(post_message))
+        .route("/api/search", get(search_threads))
+        .route("/api/rpc", post(rpc_http))
+        .route("/api/events", get(events::sse_events_handler))
+        .route("/api/wait", get(events::wait_handler))
+        .merge(artifacts_api::router())
+        .with_state(state)
+        .merge(fed_router)
+        .merge(web_assets::router())
+        .layer(axum::middleware::from_fn_with_state(
+            mw_state,
+            federation::auth_scope_middleware,
+        ))
+}
+
+/// Serve local line-delimited JSON RPC over a Unix domain socket (`<5 ms` IPC).
+pub async fn serve_unix_socket(
+    state: Arc<AppState>,
+    sock_path: PathBuf,
+) -> std::io::Result<()> {
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(&sock_path)?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = handle_unix_conn(st, stream).await;
+        });
+    }
+}
+
+async fn handle_unix_conn(state: Arc<AppState>, stream: UnixStream) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    while reader.read_line(&mut line).await? > 0 {
+        let resp = match serde_json::from_str::<RpcRequest>(line.trim()) {
+            Ok(req) => state.handle_rpc(req).await,
+            Err(e) => RpcResponse::Err {
+                code: "bad_request".into(),
+                message: e.to_string(),
+            },
+        };
+        let mut out = serde_json::to_string(&resp).unwrap_or_default();
+        out.push('\n');
+        write_half.write_all(out.as_bytes()).await?;
+        write_half.flush().await?;
+        line.clear();
+    }
+    Ok(())
+}
+
+/// Client helper for sending one RPC request over the local Unix socket.
+pub async fn unix_rpc_call(
+    sock_path: &Path,
+    req: &RpcRequest,
+) -> std::io::Result<RpcResponse> {
+    let stream = UnixStream::connect(sock_path).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut payload = serde_json::to_string(req).expect("serialize rpc");
+    payload.push('\n');
+    write_half.write_all(payload.as_bytes()).await?;
+    write_half.flush().await?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    serde_json::from_str(line.trim())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
