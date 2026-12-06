@@ -324,8 +324,9 @@ pub(super) async fn heartbeat_peer(
     let principal = require_relay_principal(&state, &headers)?;
     let parsed = parse_optional_liveness_body(&body)?;
     let (resolved, short_name, machine) = resolve_liveness_peer(&principal, &parsed)?;
-    let caller_id = match &principal {
-        Principal::Human { id } | Principal::Agent { id } => id.clone(),
+    let (is_human, caller_id) = match &principal {
+        Principal::Human { id } => (true, id.clone()),
+        Principal::Agent { id } => (false, id.clone()),
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
@@ -333,15 +334,26 @@ pub(super) async fn heartbeat_peer(
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
+        let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
             if rec.address == resolved
                 || rec.name == resolved
                 || principal_matches_peer(&resolved, &rec.address)
             {
+                if !is_human && rec.owner_principal_id != caller_id {
+                    foreign_match = true;
+                    continue;
+                }
                 rec.last_seen_at = now;
                 rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
                 updated = true;
             }
+        }
+        if !updated && foreign_match {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("peer `{resolved}` is owned by another principal"),
+            ));
         }
         if !updated {
             if inner.peers.len() >= MAX_TOTAL_PEERS {
@@ -404,8 +416,9 @@ pub(super) async fn disconnect_peer(
     let principal = require_relay_principal(&state, &headers)?;
     let parsed = parse_optional_liveness_body(&body)?;
     let (resolved, short_name, machine) = resolve_liveness_peer(&principal, &parsed)?;
-    let caller_id = match &principal {
-        Principal::Human { id } | Principal::Agent { id } => id.clone(),
+    let (is_human, caller_id) = match &principal {
+        Principal::Human { id } => (true, id.clone()),
+        Principal::Agent { id } => (false, id.clone()),
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
@@ -413,14 +426,25 @@ pub(super) async fn disconnect_peer(
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
+        let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
             if rec.address == resolved
                 || rec.name == resolved
                 || principal_matches_peer(&resolved, &rec.address)
             {
+                if !is_human && rec.owner_principal_id != caller_id {
+                    foreign_match = true;
+                    continue;
+                }
                 rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
                 updated = true;
             }
+        }
+        if !updated && foreign_match {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("peer `{resolved}` is owned by another principal"),
+            ));
         }
         if !updated {
             if inner.peers.len() >= MAX_TOTAL_PEERS {

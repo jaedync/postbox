@@ -139,15 +139,63 @@ pub fn parse_duration_secs(spec: &str) -> Result<u64, String> {
 }
 
 fn validate_curl_header_value(val: &str, field: &str) -> Result<(), String> {
-    if val.chars().any(|c| c.is_control() || c == '"') {
+    if val.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err(format!("{field} contains disallowed characters for HTTPS transport"));
     }
     Ok(())
 }
 
+fn validate_http_method(method: &str) -> Result<(), String> {
+    if method.is_empty()
+        || method.len() > 16
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+    {
+        return Err(format!("invalid HTTP method `{method}`"));
+    }
+    Ok(())
+}
+
+fn escape_curl_config_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 8);
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_curl_stdin_config(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body_json: Option<&str>,
+) -> Result<String, String> {
+    validate_http_method(method)?;
+    validate_curl_header_value(url, "server URL")?;
+    if let Some(tok) = token {
+        validate_curl_header_value(tok, "bearer token")?;
+    }
+    let mut cfg = format!("url = \"{url}\"\nrequest = \"{method}\"\n");
+    if let Some(tok) = token {
+        cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
+    }
+    if let Some(payload) = body_json {
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        let escaped = escape_curl_config_value(payload);
+        cfg.push_str(&format!("data-raw = \"{escaped}\"\n"));
+    }
+    Ok(cfg)
+}
+
 /// Perform an HTTP or HTTPS JSON request.
 /// Uses the built-in pure-Rust HTTP/1.1 client for `http://`, and invokes `curl` via stdin config
-/// (so bearer tokens never appear in process arguments) for `https://`.
+/// (so bearer tokens and JSON request bodies never appear in process arguments) for `https://`.
 pub async fn http_or_https_request(
     method: &str,
     url: &str,
@@ -161,22 +209,13 @@ pub async fn http_or_https_request(
             .map_err(|e| format!("{method} {url} failed: {e}"));
     }
 
-    validate_curl_header_value(url, "server URL")?;
-    if let Some(tok) = token {
-        validate_curl_header_value(tok, "bearer token")?;
-    }
-
-    let mut cfg = format!("url = \"{url}\"\nrequest = \"{method}\"\n");
-    if let Some(tok) = token {
-        cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
-    }
     let body_json = match body {
-        Some(v) => {
-            cfg.push_str("header = \"Content-Type: application/json\"\n");
-            Some(serde_json::to_string(&v).map_err(|e| format!("failed to serialize JSON: {e}"))?)
-        }
+        Some(v) => Some(
+            serde_json::to_string(&v).map_err(|e| format!("failed to serialize JSON: {e}"))?,
+        ),
         None => None,
     };
+    let cfg = build_curl_stdin_config(method, url, token, body_json.as_deref())?;
 
     let max_time_secs = timeout.as_secs().max(1).to_string();
     let mut cmd = TokioCommand::new("curl");
@@ -196,10 +235,6 @@ pub async fn http_or_https_request(
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-
-    if let Some(ref payload) = body_json {
-        cmd.args(["--data-raw", payload]);
-    }
 
     let mut child = cmd
         .spawn()
@@ -300,5 +335,22 @@ mod tests {
         assert_eq!(loaded.server, "http://127.0.0.1:7740");
         assert_eq!(loaded.token, "pbx_test_secret");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_stdin_config_blocks_escape_injection_and_keeps_body_off_argv() {
+        assert!(build_curl_stdin_config("POST", "https://example.com\\x", None, None).is_err());
+        assert!(build_curl_stdin_config("POST", "https://example.com", Some("tok\\bad"), None).is_err());
+        assert!(build_curl_stdin_config("POST\nurl", "https://example.com", None, None).is_err());
+
+        let cfg = build_curl_stdin_config(
+            "POST",
+            "https://postbox.example.com/api/threads",
+            Some("pbx_token_123"),
+            Some(r#"{"title":"hello \"world\"","path":"a\\b"}"#),
+        )
+        .unwrap();
+        assert!(cfg.contains("header = \"Authorization: Bearer pbx_token_123\"\n"));
+        assert!(cfg.contains("data-raw = \"{\\\"title\\\":\\\"hello \\\\\\\"world\\\\\\\"\\\",\\\"path\\\":\\\"a\\\\\\\\b\\\"}\"\n"));
     }
 }
