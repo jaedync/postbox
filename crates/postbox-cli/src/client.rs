@@ -1,10 +1,14 @@
 //! HTTP API client, duration parsing, URL encoding, and local auth storage for `postbox-cli`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use postbox_server::federation::{http_request, HttpResponse};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command as TokioCommand;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:7740";
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -134,6 +138,110 @@ pub fn parse_duration_secs(spec: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("duration `{spec}` overflows u64"))
 }
 
+fn validate_curl_header_value(val: &str, field: &str) -> Result<(), String> {
+    if val.chars().any(|c| c.is_control() || c == '"') {
+        return Err(format!("{field} contains disallowed characters for HTTPS transport"));
+    }
+    Ok(())
+}
+
+/// Perform an HTTP or HTTPS JSON request.
+/// Uses the built-in pure-Rust HTTP/1.1 client for `http://`, and invokes `curl` via stdin config
+/// (so bearer tokens never appear in process arguments) for `https://`.
+pub async fn http_or_https_request(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
+    if !url.starts_with("https://") {
+        return http_request(method, url, token, body, timeout)
+            .await
+            .map_err(|e| format!("{method} {url} failed: {e}"));
+    }
+
+    validate_curl_header_value(url, "server URL")?;
+    if let Some(tok) = token {
+        validate_curl_header_value(tok, "bearer token")?;
+    }
+
+    let mut cfg = format!("url = \"{url}\"\nrequest = \"{method}\"\n");
+    if let Some(tok) = token {
+        cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
+    }
+    let body_json = match body {
+        Some(v) => {
+            cfg.push_str("header = \"Content-Type: application/json\"\n");
+            Some(serde_json::to_string(&v).map_err(|e| format!("failed to serialize JSON: {e}"))?)
+        }
+        None => None,
+    };
+
+    let max_time_secs = timeout.as_secs().max(1).to_string();
+    let mut cmd = TokioCommand::new("curl");
+    cmd.args([
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        &max_time_secs,
+        "--write-out",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    if let Some(ref payload) = body_json {
+        cmd.args(["--data-raw", payload]);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("HTTPS transport requires `curl` in PATH: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .await
+            .map_err(|e| format!("failed to send curl config: {e}"))?;
+        stdin
+            .shutdown()
+            .await
+            .map_err(|e| format!("failed to close curl stdin: {e}"))?;
+    }
+
+    let output = tokio::time::timeout(timeout + Duration::from_secs(2), child.wait_with_output())
+        .await
+        .map_err(|_| format!("{method} {url} timed out"))?
+        .map_err(|e| format!("failed waiting on curl: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{method} {url} failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (resp_body, status_str) = stdout
+        .rsplit_once('\n')
+        .ok_or_else(|| "unexpected HTTPS response format from curl".to_string())?;
+    let status: u16 = status_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid HTTP status `{status_str}` from curl"))?;
+
+    Ok(HttpResponse {
+        status,
+        headers: HashMap::new(),
+        body: resp_body.to_string(),
+    })
+}
+
 pub async fn api_json(
     method: &str,
     server: &str,
@@ -142,9 +250,8 @@ pub async fn api_json(
     body: Option<Value>,
 ) -> Result<Value, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
-    let resp: HttpResponse = http_request(method, &url, token, body, DEFAULT_HTTP_TIMEOUT)
-        .await
-        .map_err(|e| format!("{method} {url} failed: {e}"))?;
+    let resp: HttpResponse =
+        http_or_https_request(method, &url, token, body, DEFAULT_HTTP_TIMEOUT).await?;
     if resp.status >= 400 {
         return Err(format!(
             "{method} {path} returned HTTP {}: {}",

@@ -6,10 +6,11 @@ use axum::Json;
 use postbox_core::{Principal, SubMode, Target, ThreadState};
 use uuid::Uuid;
 
+use crate::events::ResponseEventKind;
 use crate::{now_secs, AppState, HubEvent};
 
 use super::peers::deliver_local_message;
-use super::types::{ForwardEnvelope, PeerReplyPayload, RelayMessage, RemoteReplyRoute};
+use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
     allow_local_federation, lock_inner, require_relay_principal, validate_endpoint,
     validate_identifier, validate_text_body,
@@ -198,35 +199,39 @@ async fn forward_peer_reply(
     text: String,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     validate_text_body(&text, "text")?;
-    let tx = state
-        .federation
-        .pending_asks
-        .lock()
-        .await
-        .remove(&correlation_id);
-    match tx {
-        Some(sender) => {
-            let _ = sender.send(PeerReplyPayload { from, text });
-            let _ = state.events.send(HubEvent {
-                kind: "federation_peer_reply".into(),
-                thread_id: None,
-                phase: None,
-                deliveries: Vec::new(),
-                at: now_secs(),
-            });
-            Ok((
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "status": "accepted",
-                    "kind": "peer_reply",
-                    "correlation_id": correlation_id,
-                })),
-            ))
-        }
-        None => Err((
+    let at = now_secs();
+    if state
+        .liveness
+        .complete_reply(&correlation_id, from.clone(), text.clone(), at)
+    {
+        state.event_journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: correlation_id.clone(),
+                from,
+                reply: text,
+            },
+            at,
+        );
+        let _ = state.events.send(HubEvent {
+            kind: "federation_peer_reply".into(),
+            thread_id: None,
+            phase: None,
+            deliveries: Vec::new(),
+            at,
+        });
+        Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "accepted",
+                "kind": "peer_reply",
+                "correlation_id": correlation_id,
+            })),
+        ))
+    } else {
+        Err((
             StatusCode::NOT_FOUND,
             format!("no local pending ask `{correlation_id}`"),
-        )),
+        ))
     }
 }
 

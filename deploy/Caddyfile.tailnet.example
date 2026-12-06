@@ -1,0 +1,32 @@
+# Example Caddyfile for a central Postbox hub served over a private tailnet.
+# Replace postbox.example.com with your domain or tailnet DNS name.
+# Restrict access to your private tailnet address ranges (Tailscale CGNAT/ULA or WireGuard subnet).
+
+postbox.example.com {
+    @tailnet {
+        remote_ip 127.0.0.1 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48
+    }
+
+    handle @tailnet {
+        encode zstd gzip
+
+        header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains"
+            X-Content-Type-Options "nosniff"
+            X-Frame-Options "DENY"
+            Referrer-Policy "no-referrer"
+            Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        }
+
+        # Flush Server-Sent Events (/api/events) and /api/wait immediately without buffering.
+        reverse_proxy 127.0.0.1:7740 {
+            flush_interval -1
+            header_up Host {upstream_hostport}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    handle {
+        respond "Forbidden" 403
+    }
+}

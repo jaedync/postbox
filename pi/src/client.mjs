@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -10,17 +11,47 @@ import { DEFAULT_BACKOFF, createConnectionState, transition } from "./connection
 const DEFAULT_BASE_URL = "http://127.0.0.1:7740";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_IDLE_UNIX_SOCKETS = 4;
+const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
 
 export class PostboxRpcError extends Error {
   /**
    * @param {string} code
    * @param {string} message
+   * @param {string[] | null} [cycle]
    */
-  constructor(code, message) {
+  constructor(code, message, cycle = null) {
     super(`Postbox RPC error (${code}): ${message}`);
     this.name = "PostboxRpcError";
     this.code = code;
+    this.cycle = Array.isArray(cycle) ? cycle : null;
   }
+}
+
+/**
+ * Return true when `baseUrl` points to a non-loopback or HTTPS remote Postbox hub.
+ * @param {string} baseUrl
+ */
+export function isRemoteBaseUrl(baseUrl) {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol === "https:") {
+      return true;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeClientTransport(raw) {
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (VALID_CLIENT_TRANSPORTS.has(lower)) {
+      return lower;
+    }
+  }
+  return "auto";
 }
 
 export class PostboxHttpError extends Error {
@@ -195,9 +226,19 @@ const REPLY_EVENT_KINDS = new Set([
   "form_answered",
   "thread_reply",
   "ask_replied",
+  "ask_failed",
   "artifact_reviewed",
   "peer_message",
 ]);
+
+function peerNamesMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (a === b) return true;
+  const aShort = a.split("@")[0];
+  const bShort = b.split("@")[0];
+  if (a.includes("@") && b.includes("@")) return false;
+  return aShort === bShort;
+}
 
 /**
  * Check whether an event matches a normalized subscription target.
@@ -218,9 +259,12 @@ export function matchesSubscriptionTarget(target, ev) {
     case "artifact":
       return ev.artifact_id === target.artifact_id;
     case "ask":
-      return ev.kind === "ask_replied" && ev.ask_id === target.ask_id;
+      return (ev.kind === "ask_replied" || ev.kind === "ask_failed") && ev.ask_id === target.ask_id;
     case "peer":
-      return ev.kind === "peer_message" && ev.to === target.peer;
+      return (
+        (ev.kind === "peer_message" && peerNamesMatch(ev.to, target.peer)) ||
+        (ev.kind === "ask_failed" && peerNamesMatch(ev.asker, target.peer))
+      );
     default:
       return false;
   }
@@ -356,13 +400,14 @@ export class PostboxWatcher extends EventEmitter {
   }
 
   #deliverToSubscriptions(payload) {
-    if (!payload || typeof payload !== "object") return;
+    if (!payload || typeof payload !== "object") return 0;
     if (
       this.#selfPrincipal &&
       (payload.actor === this.#selfPrincipal || payload.from === this.#selfPrincipal)
     ) {
-      return;
+      return 0;
     }
+    let matchedCount = 0;
     const seq = typeof payload.seq === "number" ? payload.seq : 0;
     for (const [id, entry] of [...this.#subscriptions.entries()]) {
       if (entry.state.phase !== "Active") continue;
@@ -377,6 +422,7 @@ export class PostboxWatcher extends EventEmitter {
         this.#subscriptions.delete(id);
       }
       if (emit) {
+        matchedCount += 1;
         this.emit("reply", payload, {
           id: entry.id,
           target: entry.target,
@@ -386,6 +432,7 @@ export class PostboxWatcher extends EventEmitter {
         });
       }
     }
+    return matchedCount;
   }
 
   async #replayOnceForSubscription(entry) {
@@ -548,7 +595,10 @@ export class PostboxWatcher extends EventEmitter {
           const parsed = parseSseBlock(block);
           if (parsed) {
             this.emit("event", parsed.payload, parsed.id);
-            this.#deliverToSubscriptions(parsed.payload);
+            const matchedCount = this.#deliverToSubscriptions(parsed.payload);
+            if (matchedCount === 0 && parsed.payload?.kind === "ask_failed") {
+              this.emit("ask_failed", parsed.payload);
+            }
             this.#dispatch({
               type: "EVENT_RECEIVED",
               eventId: parsed.id,
@@ -593,10 +643,10 @@ export class PostboxClient {
   #idleSockets = [];
 
   /**
-   * @param {{ socketPath?: string, baseUrl?: string, token?: string | null, principal?: string, requestTimeoutMs?: number, backoff?: { baseDelayMs?: number, maxDelayMs?: number } }} [options]
+   * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", requestTimeoutMs?: number, backoff?: { baseDelayMs?: number, maxDelayMs?: number } }} [options]
    */
   constructor(options = {}) {
-    this.socketPath = options.socketPath ?? defaultSocketPath();
+    this.socketPath = options.socketPath === null ? null : (options.socketPath ?? defaultSocketPath());
     this.baseUrl = (
       options.baseUrl ??
       process.env.POSTBOX_URL ??
@@ -605,8 +655,19 @@ export class PostboxClient {
     ).replace(/\/+$/, "");
     this.token = options.token ?? process.env.POSTBOX_TOKEN ?? null;
     this.principal = options.principal ?? process.env.POSTBOX_PRINCIPAL ?? "pi-agent";
+    this.transport = normalizeClientTransport(options.transport ?? process.env.POSTBOX_TRANSPORT);
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.backoff = options.backoff ?? DEFAULT_BACKOFF;
+  }
+
+  /**
+   * Return true when peer RPC operations should route over HTTP/HTTPS (central hub mode).
+   */
+  usesHttpTransport() {
+    if (this.transport === "http") return true;
+    if (this.transport === "unix") return false;
+    if (isRemoteBaseUrl(this.baseUrl)) return true;
+    return !this.socketPath || !fs.existsSync(this.socketPath);
   }
 
   close() {
@@ -645,7 +706,13 @@ export class PostboxClient {
         try {
           const parsed = JSON.parse(line);
           if (parsed.status === "err") {
-            reject(new PostboxRpcError(parsed.code ?? "rpc_error", parsed.message ?? "unknown error"));
+            reject(
+              new PostboxRpcError(
+                parsed.code ?? "rpc_error",
+                parsed.message ?? "unknown error",
+                parsed.cycle ?? null,
+              ),
+            );
           } else {
             resolve(parsed);
           }
@@ -736,37 +803,49 @@ export class PostboxClient {
   /**
    * Send an RPC request over HTTP (`POST /api/rpc`).
    * @param {object} req
+   * @param {number} [timeoutMs]
    */
-  async rpcHttp(req) {
-    const parsed = await this.httpJson("POST", "/api/rpc", req);
+  async rpcHttp(req, timeoutMs = this.requestTimeoutMs) {
+    const parsed = await this.httpJson("POST", "/api/rpc", req, { timeoutMs });
     if (parsed && parsed.status === "err") {
-      throw new PostboxRpcError(parsed.code ?? "rpc_error", parsed.message ?? "unknown error");
+      throw new PostboxRpcError(
+        parsed.code ?? "rpc_error",
+        parsed.message ?? "unknown error",
+        parsed.cycle ?? null,
+      );
     }
     return parsed;
   }
 
   /**
-   * Perform an RPC call preferring local Unix socket, with optional HTTP fallback.
+   * Perform an RPC call preferring local Unix socket in local mode, or direct HTTP in central-hub mode.
    * @param {object} req
    * @param {{ timeoutMs?: number, fallbackToHttp?: boolean }} [opts]
    */
   async rpc(req, opts = {}) {
     const timeoutMs = opts.timeoutMs ?? this.requestTimeoutMs;
+    if (this.usesHttpTransport()) {
+      return this.rpcHttp(req, timeoutMs);
+    }
     try {
       return await this.unixRpc(req, timeoutMs);
     } catch (err) {
       const fallback = opts.fallbackToHttp !== false;
       const code = err && typeof err === "object" ? err.code : undefined;
       if (fallback && (code === "ENOENT" || code === "ECONNREFUSED" || code === "EACCES")) {
-        return this.rpcHttp(req);
+        return this.rpcHttp(req, timeoutMs);
       }
       throw err;
     }
   }
 
-  // --- Fast peer RPC helpers ---
+  // --- Fast peer RPC & central-hub HTTP helpers ---
 
   async ping() {
+    if (this.usesHttpTransport()) {
+      const health = await this.healthz();
+      return { status: "ok", reply: health?.status === "ok" ? "pong" : "ok" };
+    }
     return this.rpc({ op: "ping" });
   }
 
@@ -774,10 +853,43 @@ export class PostboxClient {
    * @param {{ id: string, name: string, machine: string, cwd: string }} info
    */
   async register({ id, name, machine, cwd }) {
+    if (this.usesHttpTransport()) {
+      const body = name.includes("@")
+        ? { peer: name, cwd }
+        : { name, machine: machine || "remote", cwd };
+      const peer = await this.httpJson("POST", "/api/peers/register", body);
+      return { status: "ok", peer };
+    }
     return this.rpc({ op: "register", id, name, machine, cwd });
   }
 
+  /**
+   * Send an authenticated peer liveness heartbeat (`POST /api/peers/heartbeat`).
+   * @param {{ peer?: string, name?: string, machine?: string }} [params]
+   */
+  async heartbeat(params = {}) {
+    const body = params.name
+      ? { name: params.name, ...(params.machine ? { machine: params.machine } : {}) }
+      : { peer: params.peer ?? this.principal };
+    return this.httpJson("POST", "/api/peers/heartbeat", body);
+  }
+
+  /**
+   * Gracefully mark this peer offline (`POST /api/peers/disconnect`) so waiting peers fast-fail immediately.
+   * @param {{ peer?: string, name?: string, machine?: string }} [params]
+   */
+  async disconnect(params = {}) {
+    const body = params.name
+      ? { name: params.name, ...(params.machine ? { machine: params.machine } : {}) }
+      : { peer: params.peer ?? this.principal };
+    return this.httpJson("POST", "/api/peers/disconnect", body);
+  }
+
   async listPeers() {
+    if (this.usesHttpTransport()) {
+      const peers = await this.httpJson("GET", "/api/peers");
+      return Array.isArray(peers) ? peers : [];
+    }
     const resp = await this.rpc({ op: "list_peers" });
     return resp.peers ?? [];
   }
@@ -786,6 +898,12 @@ export class PostboxClient {
    * @param {{ from?: string, to: string, text: string, threadId?: string }} params
    */
   async send({ from = this.principal, to, text, threadId }) {
+    if (this.usesHttpTransport()) {
+      const body = { from, to, text };
+      if (threadId) body.thread_id = threadId;
+      const resp = await this.httpJson("POST", "/api/peers/send", body);
+      return { status: "ok", message_id: resp.correlation_id, ...resp };
+    }
     const req = { op: "send", from, to, text };
     if (threadId) {
       req.thread_id = threadId;
@@ -797,14 +915,54 @@ export class PostboxClient {
    * @param {string} [peer]
    */
   async pollInbox(peer = this.principal) {
+    if (this.usesHttpTransport()) {
+      const msgs = await this.httpJson("GET", `/api/peers/inbox/${encodeURIComponent(peer)}`);
+      if (!Array.isArray(msgs)) return [];
+      return msgs.map((m) => ({
+        ...m,
+        ask_id: m.ask_id ?? (m.kind === "ask" ? m.correlation_id : null),
+      }));
+    }
     const resp = await this.rpc({ op: "poll_inbox", peer });
     return resp.messages ?? [];
   }
 
   /**
-   * @param {{ from?: string, to: string, text: string, timeoutMs?: number }} params
+   * @param {{ from?: string, to: string, text: string, timeoutMs?: number, correlationId?: string, wait?: boolean }} params
    */
-  async ask({ from = this.principal, to, text, timeoutMs = 30_000 }) {
+  async ask({ from = this.principal, to, text, timeoutMs = 30_000, correlationId, wait = true }) {
+    if (this.usesHttpTransport()) {
+      const body = { from, to, text, timeout_ms: timeoutMs, wait };
+      if (correlationId) body.correlation_id = correlationId;
+      const reqTimeout = wait ? Math.max(timeoutMs + 5_000, this.requestTimeoutMs) : this.requestTimeoutMs;
+      try {
+        const resp = await this.httpJson("POST", "/api/peers/ask", body, { timeoutMs: reqTimeout });
+        return {
+          status: "ok",
+          message_id: resp.correlation_id,
+          correlation_id: resp.correlation_id,
+          reply: resp.reply,
+          from: resp.from,
+          ...resp,
+        };
+      } catch (err) {
+        if (err instanceof PostboxHttpError) {
+          try {
+            const parsed = JSON.parse(err.body);
+            if (parsed && typeof parsed.code === "string") {
+              throw new PostboxRpcError(
+                parsed.code,
+                parsed.error ?? err.body,
+                parsed.cycle ?? null,
+              );
+            }
+          } catch (inner) {
+            if (inner instanceof PostboxRpcError) throw inner;
+          }
+        }
+        throw err;
+      }
+    }
     return this.rpc(
       { op: "ask", from, to, text, timeout_ms: timeoutMs },
       { timeoutMs: timeoutMs + 2000 },
@@ -815,6 +973,14 @@ export class PostboxClient {
    * @param {{ askId: string, from?: string, text: string }} params
    */
   async reply({ askId, from = this.principal, text }) {
+    if (this.usesHttpTransport()) {
+      const resp = await this.httpJson("POST", "/api/peers/reply", {
+        correlation_id: askId,
+        from,
+        text,
+      });
+      return { status: "ok", message_id: resp.correlation_id ?? askId, ...resp };
+    }
     return this.rpc({ op: "reply", ask_id: askId, from, text });
   }
 
@@ -1000,8 +1166,13 @@ export class PostboxClient {
    * @param {string} method
    * @param {string} routePath
    * @param {unknown} [body]
+   * @param {{ timeoutMs?: number }} [opts]
    */
-  httpJson(method, routePath, body) {
+  httpJson(method, routePath, body, opts = {}) {
+    const timeoutMs =
+      typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : this.requestTimeoutMs;
     const url = new URL(routePath, `${this.baseUrl}/`);
     const mod = url.protocol === "https:" ? https : http;
     const payload = body === undefined ? null : JSON.stringify(body);
@@ -1018,7 +1189,7 @@ export class PostboxClient {
     }
 
     return new Promise((resolve, reject) => {
-      const req = mod.request(url, { method, headers, timeout: this.requestTimeoutMs }, (res) => {
+      const req = mod.request(url, { method, headers, timeout: timeoutMs }, (res) => {
         res.setEncoding("utf8");
         let raw = "";
         res.on("data", (chunk) => {
@@ -1043,7 +1214,7 @@ export class PostboxClient {
       });
 
       req.on("timeout", () => {
-        req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${this.requestTimeoutMs} ms`));
+        req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
       });
       req.on("error", reject);
       if (payload !== null) {

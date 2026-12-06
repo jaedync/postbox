@@ -110,11 +110,15 @@ impl SubscriptionTarget {
                 _ => false,
             },
             SubscriptionTarget::Ask { ask_id } => match &ev.event {
-                ResponseEventKind::AskReplied { ask_id: aid, .. } => aid == ask_id,
+                ResponseEventKind::AskReplied { ask_id: aid, .. }
+                | ResponseEventKind::AskFailed { ask_id: aid, .. } => aid == ask_id,
                 _ => false,
             },
             SubscriptionTarget::Peer { peer } => match &ev.event {
                 ResponseEventKind::PeerMessage { to, .. } => to == peer,
+                ResponseEventKind::AskFailed { asker, .. } => {
+                    asker == peer || crate::federation::principal_matches_peer(peer, asker)
+                }
                 ResponseEventKind::ThreadStateChanged { deliveries, .. } => {
                     deliveries.iter().any(|d| d.agent == *peer)
                 }
@@ -169,6 +173,14 @@ pub enum ResponseEventKind {
         from: String,
         reply: String,
     },
+    AskFailed {
+        ask_id: String,
+        asker: String,
+        target: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cycle: Option<Vec<String>>,
+    },
     PeerMessage {
         message_id: String,
         from: String,
@@ -197,6 +209,7 @@ impl ResponseEventKind {
             ResponseEventKind::ThreadReply { .. } => "thread_reply",
             ResponseEventKind::ThreadStateChanged { .. } => "thread_state_changed",
             ResponseEventKind::AskReplied { .. } => "ask_replied",
+            ResponseEventKind::AskFailed { .. } => "ask_failed",
             ResponseEventKind::PeerMessage { .. } => "peer_message",
             ResponseEventKind::ArtifactReviewed { .. } => "artifact_reviewed",
         }
@@ -616,13 +629,21 @@ pub async fn wait_handler(
         .wait_next(target, since, Duration::from_millis(timeout_ms))
         .await
     {
-        WaitOutcome::Matched(event) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "matched": true,
-                "event": event,
-            })),
-        )),
+        WaitOutcome::Matched(event) => {
+            let body = if matches!(event.event, ResponseEventKind::AskFailed { .. }) {
+                serde_json::json!({
+                    "matched": true,
+                    "failed": true,
+                    "event": event,
+                })
+            } else {
+                serde_json::json!({
+                    "matched": true,
+                    "event": event,
+                })
+            };
+            Ok((StatusCode::OK, Json(body)))
+        }
         WaitOutcome::TimedOut { last_seq } => Ok((
             StatusCode::REQUEST_TIMEOUT,
             Json(serde_json::json!({

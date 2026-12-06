@@ -21,6 +21,7 @@ export {
   PostboxWatcher,
   defaultSocketPath,
   encodeTarget,
+  isRemoteBaseUrl,
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
   transitionReplySubscription,
@@ -53,6 +54,13 @@ export function formatReplySummary(ev) {
       return `[Postbox reply #${seq}] Thread ${ev.thread_id} reply from ${ev.actor} (via: ${ev.via}): ${ev.body}`;
     case "ask_replied":
       return `[Postbox reply #${seq}] Ask ${ev.ask_id} replied by ${ev.from}: ${ev.reply}`;
+    case "ask_failed": {
+      const cycleSuffix =
+        Array.isArray(ev.cycle) && ev.cycle.length > 0
+          ? ` (cycle: ${ev.cycle.join(" -> ")})`
+          : "";
+      return `Postbox ask ${ev.ask_id} to ${ev.target} failed: ${ev.reason}${cycleSuffix} [seq #${seq}]`;
+    }
     case "artifact_reviewed":
       return `[Postbox reply #${seq}] Artifact ${ev.artifact_id} ${ev.action} (via: ${ev.via}): ${ev.summary}`;
     case "peer_message":
@@ -62,24 +70,57 @@ export function formatReplySummary(ev) {
   }
 }
 
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+const MAX_SEEN_FAILURE_SEQS = 512;
+
+function askerMatchesPrincipal(asker, principal) {
+  if (typeof asker !== "string" || typeof principal !== "string") return false;
+  if (asker === principal) return true;
+  if (asker.includes("@") && principal.includes("@")) return false;
+  return asker.split("@")[0] === principal.split("@")[0];
+}
+
 /**
  * Pi extension entrypoint for Postbox.
  *
  * Registers:
  * - All 14 Postbox tools (fast peer RPC, durable threads & GTD, human approvals, artifacts, and reactive reply subscriptions).
  * - `/inbox` slash command opening the GTD TUI overlay.
- * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, SSE wake delivery, and reactive follow-up turns.
+ * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and reactive follow-up turns.
  *
  * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage?: Function, sendUserMessage?: Function }} pi
- * @param {{ client?: PostboxClient, onWake?: Function, onReply?: Function, onError?: Function }} [options]
+ * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function }} [options]
  */
 export default function registerPostboxExtension(pi, options = {}) {
   const client = options.client ?? new PostboxClient();
+  const heartbeatIntervalMs =
+    typeof options.heartbeatIntervalMs === "number" && options.heartbeatIntervalMs > 0
+      ? options.heartbeatIntervalMs
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
   let watcher = null;
+  let heartbeatTimer = null;
+  const seenFailureSeqs = new Set();
   /** @type {{ target: Record<string, unknown>, since: number | null, once: boolean }[]} */
   const pendingSubscriptions = [];
 
+  const clearHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
   const handleReply = (ev, sub) => {
+    if (ev?.kind === "ask_failed" && typeof ev.seq === "number") {
+      if (seenFailureSeqs.has(ev.seq)) {
+        return;
+      }
+      seenFailureSeqs.add(ev.seq);
+      if (seenFailureSeqs.size > MAX_SEEN_FAILURE_SEQS) {
+        const oldest = seenFailureSeqs.values().next().value;
+        if (oldest !== undefined) seenFailureSeqs.delete(oldest);
+      }
+    }
     if (typeof options.onReply === "function") {
       options.onReply(ev, sub);
     }
@@ -150,6 +191,11 @@ export default function registerPostboxExtension(pi, options = {}) {
     watcher.on("reply", (ev, sub) => {
       handleReply(ev, sub);
     });
+    watcher.on("ask_failed", (ev) => {
+      if (askerMatchesPrincipal(ev?.asker, client.principal)) {
+        handleReply(ev, null);
+      }
+    });
     while (pendingSubscriptions.length > 0) {
       const next = pendingSubscriptions.shift();
       if (next && typeof watcher.subscribe === "function") {
@@ -157,13 +203,34 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
     }
     watcher.start();
+
+    clearHeartbeat();
+    heartbeatTimer = setInterval(() => {
+      if (typeof client.heartbeat !== "function") return;
+      void client.heartbeat({ peer: client.principal }).catch((err) => {
+        if (typeof options.onError === "function") {
+          options.onError(err);
+        }
+      });
+    }, heartbeatIntervalMs);
+    if (typeof heartbeatTimer.unref === "function") {
+      heartbeatTimer.unref();
+    }
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
+    clearHeartbeat();
     pendingSubscriptions.length = 0;
     if (watcher) {
       watcher.stop();
       watcher = null;
+    }
+    if (typeof client.disconnect === "function") {
+      try {
+        await client.disconnect({ peer: client.principal });
+      } catch {
+        // Best-effort disconnect when shutting down or when daemon is already stopped.
+      }
     }
     client.close();
   });

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use postbox_core::rpc::RpcRequest;
 use postbox_core::{Config, Target};
 use postbox_server::federation::TokenScope;
@@ -38,16 +38,31 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Closed operating mode enum for `postbox serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ServeMode {
+    /// Single-machine loopback server with local Unix domain socket (`local.sock`).
+    Local,
+    /// Central hub server over HTTP/HTTPS (skips Unix socket unless `--unix-socket` is passed).
+    Hub,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the Postbox daemon (HTTP + SSE + local Unix domain socket).
+    /// Run the Postbox daemon (local single-machine or central hub mode).
     Serve {
-        /// Bind only to 127.0.0.1 with zero-config local storage.
+        /// Server operating mode: `local` (default) or `hub`.
+        #[arg(long, value_enum)]
+        mode: Option<ServeMode>,
+        /// Shorthand for `--mode local` binding only to 127.0.0.1.
         #[arg(long)]
         local: bool,
         /// TCP listen address.
         #[arg(long, default_value = "127.0.0.1:7740")]
         addr: String,
+        /// Optional Unix domain socket path (enabled by default in `--mode local`; disabled in `--mode hub` unless set).
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
     },
     /// Send a fast local RPC message over the Unix socket.
     Send {
@@ -186,11 +201,14 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = watch::WatchFormat::Json)]
         format: watch::WatchFormat,
     },
-    /// Verify local socket latency, SQLite WAL health, HTTP health, and config hygiene.
+    /// Verify local daemon or remote central hub health and authentication.
     Doctor {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+        /// Check a remote central hub over HTTP/HTTPS (skips local Unix socket and SQLite checks).
+        #[arg(long)]
+        remote: bool,
     },
 }
 
@@ -325,7 +343,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bearer = resolve_token(cli.token.as_deref(), &data_dir);
 
     match cli.cmd {
-        Cmd::Serve { local, addr } => run_serve(&data_dir, &sock_path, local, addr).await?,
+        Cmd::Serve {
+            mode,
+            local,
+            addr,
+            unix_socket,
+        } => {
+            if local && mode == Some(ServeMode::Hub) {
+                return Err("cannot combine `--local` with `--mode hub`".into());
+            }
+            let effective_mode = mode.unwrap_or(ServeMode::Local);
+            run_serve(&data_dir, &sock_path, effective_mode, local, addr, unix_socket).await?;
+        }
         Cmd::Send {
             from,
             to,
@@ -469,14 +498,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             match watch::run_watch(&server_url, bearer.as_deref(), opts).await {
                 Ok(watch::WatchExit::Matched) => {}
+                Ok(watch::WatchExit::AskFailed) => {
+                    std::process::exit(watch::WATCH_ASK_FAILED_EXIT_CODE);
+                }
                 Ok(watch::WatchExit::TimedOut) => {
                     std::process::exit(watch::WATCH_TIMEOUT_EXIT_CODE);
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        Cmd::Doctor { json } => {
-            if let Err(e) = doctor::run_doctor(&data_dir, &server_url, json).await {
+        Cmd::Doctor { json, remote } => {
+            if let Err(e) =
+                doctor::run_doctor(&data_dir, &server_url, bearer.as_deref(), remote, json).await
+            {
                 return Err(e.into());
             }
         }
@@ -486,12 +520,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_serve(
     data_dir: &Path,
-    sock_path: &Path,
-    local: bool,
+    default_sock_path: &Path,
+    mode: ServeMode,
+    force_loopback: bool,
     addr: String,
+    explicit_unix_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(data_dir)?;
-    let bind_addr = if local {
+    let bind_addr = if force_loopback && mode == ServeMode::Local {
         format!("127.0.0.1:{}", addr.rsplit(':').next().unwrap_or("7740"))
     } else {
         addr
@@ -505,25 +541,52 @@ async fn run_serve(
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
+            let now = now_secs();
             if let Ok(mut s) = sweep_state.store.lock() {
-                let _ = s.sweep_due(now_secs());
+                let _ = s.sweep_due(now);
             }
+            let _ = sweep_state.sweep_liveness(now).await;
         }
     });
 
-    let unix_state = Arc::clone(&state);
-    let unix_path = sock_path.to_path_buf();
-    tokio::spawn(async move {
-        if let Err(e) = serve_unix_socket(unix_state, unix_path).await {
-            tracing::error!("unix socket error: {e}");
-        }
-    });
+    let active_unix_socket = match mode {
+        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| default_sock_path.to_path_buf())),
+        ServeMode::Hub => explicit_unix_socket,
+    };
+
+    if let Some(ref unix_path) = active_unix_socket {
+        let unix_state = Arc::clone(&state);
+        let sock = unix_path.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_unix_socket(unix_state, sock).await {
+                tracing::error!("unix socket error: {e}");
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    println!(
-        "postbox listening on http://{bind_addr} and unix://{}",
-        sock_path.display()
-    );
+    match (mode, active_unix_socket) {
+        (ServeMode::Local, Some(sock)) => {
+            println!(
+                "postbox listening (mode=local) on http://{bind_addr} and unix://{}",
+                sock.display()
+            );
+        }
+        (ServeMode::Local, None) => {
+            println!("postbox listening (mode=local) on http://{bind_addr}");
+        }
+        (ServeMode::Hub, Some(sock)) => {
+            println!(
+                "postbox hub listening (mode=hub) on http://{bind_addr} and unix://{} (lease & liveness sweepers active)",
+                sock.display()
+            );
+        }
+        (ServeMode::Hub, None) => {
+            println!(
+                "postbox hub listening (mode=hub) on http://{bind_addr} (unix socket disabled; lease & liveness sweepers active)"
+            );
+        }
+    }
     axum::serve(listener, router(state)).await?;
     Ok(())
 }

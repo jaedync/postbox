@@ -31,6 +31,7 @@ Open `http://127.0.0.1:7740/` in your browser, paste the bootstrapped token in *
 ## Documentation
 
 - [Quickstart](docs/QUICKSTART.md)
+- [Deployment (Local Mode vs Central Private Tailnet Hub)](docs/DEPLOYMENT.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Harness Integrations (Pi, Antigravity, Claude Code)](docs/HARNESSES.md)
 - [HTTP and RPC API](docs/API.md)

@@ -149,8 +149,11 @@ export type ApiCommandBody =
 
 export class PostboxRpcError extends Error {
   readonly code: string;
-  constructor(code: string, message: string);
+  readonly cycle: string[] | null;
+  constructor(code: string, message: string, cycle?: string[] | null);
 }
+
+export function isRemoteBaseUrl(baseUrl: string): boolean;
 
 export class PostboxHttpError extends Error {
   readonly status: number;
@@ -192,7 +195,7 @@ export interface WaitForReplyOptions {
 }
 
 export type WaitForReplyResult =
-  | { readonly matched: true; readonly event: WakeableEvent }
+  | { readonly matched: true; readonly failed?: boolean; readonly event: WakeableEvent }
   | { readonly matched: false; readonly timeout: true; readonly last_seq: number };
 
 export function normalizeSubscriptionTarget(raw: Record<string, unknown> | null | undefined): SubscriptionTarget;
@@ -235,38 +238,46 @@ export declare class PostboxWatcher extends EventEmitter {
     event: "reply",
     listener: (payload: WakeableEvent, sub: Omit<ReplySubscriptionHandle, "unsubscribe">) => void,
   ): this;
+  on(event: "ask_failed", listener: (payload: WakeableEvent) => void): this;
   on(event: "suppressed", listener: (reason: string) => void): this;
   on(event: string | symbol, listener: (...args: unknown[]) => void): this;
 }
 
+export type ClientTransportMode = "auto" | "unix" | "http";
+
 export interface PostboxClientOptions {
-  readonly socketPath?: string;
+  readonly socketPath?: string | null;
   readonly baseUrl?: string;
   readonly token?: string | null;
   readonly principal?: string;
+  readonly transport?: ClientTransportMode;
   readonly requestTimeoutMs?: number;
   readonly backoff?: Partial<BackoffConfig>;
 }
 
 export declare class PostboxClient {
-  readonly socketPath: string;
+  readonly socketPath: string | null;
   readonly baseUrl: string;
   readonly token: string | null;
   readonly principal: string;
+  readonly transport: ClientTransportMode;
   readonly requestTimeoutMs: number;
   readonly backoff: Partial<BackoffConfig>;
 
   constructor(options?: PostboxClientOptions);
+  usesHttpTransport(): boolean;
   close(): void;
   unixRpc(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
-  rpcHttp(req: Record<string, unknown>): Promise<RpcOkResponse>;
+  rpcHttp(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
   rpc(req: Record<string, unknown>, opts?: { timeoutMs?: number; fallbackToHttp?: boolean }): Promise<RpcOkResponse>;
   ping(): Promise<RpcOkResponse>;
   register(info: { id: string; name: string; machine: string; cwd: string }): Promise<RpcOkResponse>;
+  heartbeat(params?: { peer?: string; name?: string; machine?: string }): Promise<{ status: string; peer: string; last_seen_at: number }>;
+  disconnect(params?: { peer?: string; name?: string; machine?: string }): Promise<{ status: string; peer: string; failed_asks: number; at: number }>;
   listPeers(): Promise<PeerInfo[]>;
   send(params: { from?: string; to: string; text: string; threadId?: string }): Promise<RpcOkResponse>;
   pollInbox(peer?: string): Promise<PeerMessage[]>;
-  ask(params: { from?: string; to: string; text: string; timeoutMs?: number }): Promise<RpcOkResponse>;
+  ask(params: { from?: string; to: string; text: string; timeoutMs?: number; correlationId?: string; wait?: boolean }): Promise<RpcOkResponse>;
   reply(params: { askId: string; from?: string; text: string }): Promise<RpcOkResponse>;
   healthz(): Promise<{ status: string; service: string }>;
   listThreads(opts?: { phase?: string }): Promise<ThreadSummary[]>;
@@ -288,5 +299,5 @@ export declare class PostboxClient {
     filter?: Record<string, unknown> | null;
     since?: number | null;
   }): PostboxWatcher;
-  httpJson<T = unknown>(method: string, routePath: string, body?: unknown): Promise<T>;
+  httpJson<T = unknown>(method: string, routePath: string, body?: unknown, opts?: { timeoutMs?: number }): Promise<T>;
 }

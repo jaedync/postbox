@@ -306,12 +306,6 @@ pub struct RelayMessage {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PeerReplyPayload {
-    pub(super) from: String,
-    pub(super) text: String,
-}
-
-#[derive(Debug, Clone)]
 pub(super) struct RemoteReplyRoute {
     pub(super) reply_to_peer: String,
     pub(super) reply_endpoint: Option<String>,

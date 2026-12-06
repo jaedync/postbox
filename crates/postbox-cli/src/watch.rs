@@ -8,19 +8,22 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
-use postbox_server::federation::http_request;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
-use crate::client::url_encode;
+use crate::client::{http_or_https_request, url_encode};
 
 /// Maximum duration of a single `/api/wait` HTTP request so reverse proxies never drop connections.
 const MAX_SERVER_SLICE_MS: u64 = 25_000;
 /// Extra client-side margin above the server wait slice timeout.
 const CLIENT_TIMEOUT_MARGIN_MS: u64 = 5_000;
+/// Safe default bounded timeout (5 minutes) when `--ask <id>` is given without `--timeout`.
+pub const DEFAULT_ASK_WATCH_TIMEOUT_MS: u64 = 300_000;
 /// Exit code matching GNU `timeout` when `--timeout` expires without a matching reply.
 pub const WATCH_TIMEOUT_EXIT_CODE: i32 = 124;
+/// Distinct exit code when a watched ask terminates with `ask_failed` (`peer_offline`, `peer_stale`, `timeout`, `cycle_detected`).
+pub const WATCH_ASK_FAILED_EXIT_CODE: i32 = 125;
 
 /// Closed output format enum for `postbox watch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -37,6 +40,7 @@ pub enum WatchLoopState {
     Idle { cursor: Option<u64> },
     WaitingSlice { cursor: Option<u64> },
     Delivered { seq: u64 },
+    Failed { seq: u64 },
     TimedOut,
     Done,
 }
@@ -46,6 +50,7 @@ pub enum WatchLoopState {
 pub enum WatchLoopEvent {
     StartSlice,
     Matched { seq: u64 },
+    AskFailed { seq: u64 },
     SliceTimedOut { last_seq: Option<u64>, deadline_expired: bool },
 }
 
@@ -68,6 +73,9 @@ pub fn transition_watch_loop(
             } else {
                 WatchLoopState::Delivered { seq }
             }
+        }
+        (WatchLoopState::WaitingSlice { .. }, WatchLoopEvent::AskFailed { seq }) => {
+            WatchLoopState::Failed { seq }
         }
         (
             WatchLoopState::WaitingSlice { cursor },
@@ -107,11 +115,21 @@ pub struct WatchOptions {
     pub format: WatchFormat,
 }
 
-/// Outcome returned by [`run_watch`] so `main` can map timeout to exit code `124`.
+/// Outcome returned by [`run_watch`] so `main` can map timeout (`124`) and ask failure (`125`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchExit {
     Matched,
+    AskFailed,
     TimedOut,
+}
+
+/// Resolve the overall watch timeout in milliseconds, enforcing a safe bounded default for `--ask`.
+pub fn resolve_watch_timeout_ms(opts: &WatchOptions) -> Result<Option<u64>, String> {
+    match opts.timeout.as_deref() {
+        Some(raw) => Ok(Some(parse_duration_ms(raw)?)),
+        None if opts.ask.is_some() => Ok(Some(DEFAULT_ASK_WATCH_TIMEOUT_MS)),
+        None => Ok(None),
+    }
 }
 
 /// Parse a human duration (`500ms`, `30s`, `5m`, `2h`, `1d`, or bare seconds) into milliseconds.
@@ -196,6 +214,23 @@ fn summarize_event_text(event: &Value) -> String {
             let from = event.get("from").and_then(Value::as_str).unwrap_or("?");
             let reply = event.get("reply").and_then(Value::as_str).unwrap_or("");
             format!("[seq={seq}] ask_replied ask={ask_id} from={from} reply={reply}")
+        }
+        "ask_failed" => {
+            let ask_id = event.get("ask_id").and_then(Value::as_str).unwrap_or("?");
+            let target = event.get("target").and_then(Value::as_str).unwrap_or("?");
+            let reason = event
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if let Some(cycle) = event.get("cycle").and_then(Value::as_array) {
+                let nodes: Vec<&str> = cycle.iter().filter_map(Value::as_str).collect();
+                format!(
+                    "[seq={seq}] ask_failed ask={ask_id} target={target} reason={reason} cycle={}",
+                    nodes.join("->")
+                )
+            } else {
+                format!("[seq={seq}] ask_failed ask={ask_id} target={target} reason={reason}")
+            }
         }
         "thread_reply" => {
             let tid = event
@@ -285,6 +320,9 @@ async fn run_exec_hook(cmd_str: &str, event: &Value) -> Result<(), String> {
     if let Some(via) = event.get("via").and_then(Value::as_str) {
         cmd.env("POSTBOX_EVENT_VIA", via);
     }
+    if let Some(reason) = event.get("reason").and_then(Value::as_str) {
+        cmd.env("POSTBOX_EVENT_REASON", reason);
+    }
 
     let mut child = cmd
         .spawn()
@@ -335,17 +373,15 @@ fn build_wait_url(
     )
 }
 
-/// Execute `postbox watch`, returning [`WatchExit::Matched`] or [`WatchExit::TimedOut`].
+/// Execute `postbox watch`, returning [`WatchExit::Matched`], [`WatchExit::AskFailed`], or [`WatchExit::TimedOut`].
 pub async fn run_watch(
     server: &str,
     bearer: Option<&str>,
     opts: WatchOptions,
 ) -> Result<WatchExit, String> {
     let target = validate_single_target(&opts)?;
-    let deadline = match opts.timeout.as_deref() {
-        Some(raw) => Some(Instant::now() + Duration::from_millis(parse_duration_ms(raw)?)),
-        None => None,
-    };
+    let deadline = resolve_watch_timeout_ms(&opts)?
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
 
     let mut state = WatchLoopState::Idle { cursor: opts.since };
 
@@ -370,9 +406,7 @@ pub async fn run_watch(
 
         let url = build_wait_url(server, target.as_ref(), cursor, slice_ms);
         let client_timeout = Duration::from_millis(slice_ms.saturating_add(CLIENT_TIMEOUT_MARGIN_MS));
-        let resp = http_request("GET", &url, bearer, None, client_timeout)
-            .await
-            .map_err(|e| format!("GET /api/wait failed: {e}"))?;
+        let resp = http_or_https_request("GET", &url, bearer, None, client_timeout).await?;
 
         if resp.status == 200 {
             let parsed: Value = serde_json::from_str(&resp.body)
@@ -382,6 +416,8 @@ pub async fn run_watch(
                 .cloned()
                 .ok_or_else(|| "missing `event` field in /api/wait 200 response".to_string())?;
             let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let is_ask_failed = parsed.get("failed").and_then(Value::as_bool) == Some(true)
+                || event.get("kind").and_then(Value::as_str) == Some("ask_failed");
 
             let line = format_event(&event, opts.format)?;
             let mut stdout = std::io::stdout().lock();
@@ -393,6 +429,13 @@ pub async fn run_watch(
 
             if let Some(ref exec_cmd) = opts.exec {
                 run_exec_hook(exec_cmd, &event).await?;
+            }
+
+            if is_ask_failed && (opts.once || opts.ask.is_some()) {
+                state = transition_watch_loop(state, WatchLoopEvent::AskFailed { seq }, opts.once);
+                if matches!(state, WatchLoopState::Failed { .. }) {
+                    return Ok(WatchExit::AskFailed);
+                }
             }
 
             state = transition_watch_loop(state, WatchLoopEvent::Matched { seq }, opts.once);
@@ -492,5 +535,42 @@ mod tests {
         assert_eq!(c1, WatchLoopState::Delivered { seq: 6 });
         let c2 = transition_watch_loop(c1, WatchLoopEvent::StartSlice, false);
         assert_eq!(c2, WatchLoopState::WaitingSlice { cursor: Some(6) });
+
+        let f1 = transition_watch_loop(c2, WatchLoopEvent::AskFailed { seq: 7 }, true);
+        assert_eq!(f1, WatchLoopState::Failed { seq: 7 });
+    }
+
+    #[test]
+    fn ask_watch_enforces_bounded_default_timeout_and_formats_ask_failed() {
+        let ask_opts = WatchOptions {
+            thread: None,
+            artifact: None,
+            ask: Some("ask-9".into()),
+            peer: None,
+            since: None,
+            once: true,
+            timeout: None,
+            exec: None,
+            format: WatchFormat::Json,
+        };
+        assert_eq!(
+            resolve_watch_timeout_ms(&ask_opts).unwrap(),
+            Some(DEFAULT_ASK_WATCH_TIMEOUT_MS)
+        );
+
+        let ev = serde_json::json!({
+            "seq": 12,
+            "at": 200,
+            "kind": "ask_failed",
+            "ask_id": "ask-9",
+            "asker": "c",
+            "target": "a",
+            "reason": "cycle_detected",
+            "cycle": ["c", "a", "b", "c"],
+        });
+        let text = format_event(&ev, WatchFormat::Text).unwrap();
+        assert!(text.contains("ask_failed"));
+        assert!(text.contains("reason=cycle_detected"));
+        assert!(text.contains("c->a->b->c"));
     }
 }

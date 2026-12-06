@@ -24,10 +24,11 @@ export interface PiExtensionApi {
 
 export interface RegisterPostboxOptions {
   readonly client?: PostboxClient;
+  readonly heartbeatIntervalMs?: number;
   readonly onWake?: (event: WakeableEvent, cursor: string | null) => void;
   readonly onReply?: (
     event: WakeableEvent,
-    sub: Omit<ReplySubscriptionHandle, "unsubscribe">,
+    sub: Omit<ReplySubscriptionHandle, "unsubscribe"> | null,
   ) => void;
   readonly onError?: (error: unknown) => void;
 }

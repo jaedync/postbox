@@ -351,3 +351,217 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   assert.equal(askNoSub.isError, undefined);
   assert.equal(askNoSub.details.subscription, null);
 });
+
+test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection, and reactive ask_failed follow-up", async (t) => {
+  const binPath = findOrBuildPostboxBinary();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-hub-"));
+  const dbPath = path.join(tempDir, "postbox.db");
+  const missingSocket = path.join(tempDir, "no-local.sock");
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // Bootstrap DB schema via token bootstrap before starting hub mode.
+  const boot = spawnSync(
+    binPath,
+    ["--data-dir", tempDir, "token", "bootstrap", "--principal", "owner", "--label", "hub"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot.status, 0, `bootstrap failed: ${boot.stderr}`);
+
+  const child = spawn(
+    binPath,
+    ["--data-dir", tempDir, "serve", "--mode", "hub", "--addr", `127.0.0.1:${port}`],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  t.after(async () => {
+    if (!child.killed) {
+      child.kill("SIGTERM");
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 3000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // Wait for HTTP /healthz only (hub mode creates zero local.sock).
+  const deadline = Date.now() + 10_000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${baseUrl}/healthz`);
+      if (res.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      // Retry until ready.
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(healthy, `hub did not become healthy\nstderr: ${stderr}`);
+  assert.equal(fs.existsSync(path.join(tempDir, "local.sock")), false, "hub mode must not create local.sock");
+
+  const tokenAlpha = seedToken(dbPath, "agent", "pi-alpha", "alpha");
+  const tokenBeta = seedToken(dbPath, "agent", "pi-beta", "beta");
+
+  const alphaClient = new PostboxClient({
+    socketPath: missingSocket,
+    baseUrl,
+    token: tokenAlpha,
+    principal: "pi-alpha",
+  });
+  const betaClient = new PostboxClient({
+    socketPath: missingSocket,
+    baseUrl,
+    token: tokenBeta,
+    principal: "pi-beta",
+    transport: "http",
+  });
+
+  assert.equal(alphaClient.usesHttpTransport(), true, "missing socket must select HTTP hub transport");
+  assert.equal(betaClient.usesHttpTransport(), true, "transport: http must select HTTP hub transport");
+
+  const alphaTools = new Map();
+  const alphaHooks = new Map();
+  const alphaFollowUps = [];
+  const alphaPi = {
+    registerTool(tool) {
+      alphaTools.set(tool.name, tool);
+    },
+    registerCommand() {},
+    on(event, handler) {
+      alphaHooks.set(event, handler);
+    },
+    sendUserMessage(content, opts) {
+      alphaFollowUps.push({ content, opts });
+    },
+  };
+
+  const betaHooks = new Map();
+  const betaPi = {
+    registerTool() {},
+    registerCommand() {},
+    on(event, handler) {
+      betaHooks.set(event, handler);
+    },
+    sendUserMessage() {},
+  };
+
+  const alphaExt = registerPostboxExtension(alphaPi, {
+    client: alphaClient,
+    heartbeatIntervalMs: 100,
+  });
+  const betaExt = registerPostboxExtension(betaPi, {
+    client: betaClient,
+    heartbeatIntervalMs: 100,
+  });
+
+  await alphaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  await betaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  await waitUntil(() => alphaExt.getWatcher()?.state.kind === "Live");
+  await waitUntil(() => betaExt.getWatcher()?.state.kind === "Live");
+
+  t.after(async () => {
+    await alphaHooks.get("session_shutdown")();
+    await betaHooks.get("session_shutdown")();
+  });
+
+  // 1. Peers, send, pollInbox, heartbeat, and ask/reply all work end-to-end over HTTP only.
+  const peers = await alphaClient.listPeers();
+  assert.ok(peers.some((p) => p.name === "pi-alpha" && p.status === "online"));
+  assert.ok(peers.some((p) => p.name === "pi-beta" && p.status === "online"));
+
+  const hb = await alphaClient.heartbeat();
+  assert.equal(hb.status, "online");
+
+  await alphaClient.send({ to: "pi-beta", text: "hello over central hub" });
+  const betaInbox = await betaClient.pollInbox("pi-beta");
+  assert.equal(betaInbox.length, 1);
+  assert.equal(betaInbox[0].text, "hello over central hub");
+
+  const askPromise = alphaClient.ask({
+    to: "pi-beta",
+    text: "central hub ping?",
+    timeoutMs: 5000,
+  });
+  let askMsg = null;
+  for (let i = 0; i < 50; i += 1) {
+    const msgs = await betaClient.pollInbox("pi-beta");
+    askMsg = msgs.find((m) => m.ask_id);
+    if (askMsg) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(askMsg, "pi-beta must receive ask over HTTP inbox");
+  await betaClient.reply({ askId: askMsg.ask_id, text: "central hub pong" });
+  const askRes = await askPromise;
+  assert.equal(askRes.reply, "central hub pong");
+
+  // 2. Self-deadlock over HTTP immediately throws PostboxRpcError(wait_cycle_detected).
+  await assert.rejects(
+    () => alphaClient.ask({ to: "pi-alpha", text: "self deadlock", timeoutMs: 2000 }),
+    (err) => {
+      assert.equal(err.code, "wait_cycle_detected");
+      assert.deepEqual(err.cycle, ["pi-alpha", "pi-alpha"]);
+      return true;
+    },
+  );
+
+  // 3. When pi-beta shuts down cleanly (`session_shutdown` -> POST /api/peers/disconnect),
+  //    pi-alpha receives a reactive `ask_failed` follow-up turn immediately!
+  const failAskId = "pi-hub-disconnect-ask";
+  const pendingAsk = alphaClient.ask({
+    to: "pi-beta",
+    text: "will you reply before shutdown?",
+    correlationId: failAskId,
+    timeoutMs: 15_000,
+  });
+  await alphaTools.get("postbox_subscribe_reply").execute("call-sub-fail", {
+    ask_id: failAskId,
+  });
+
+  // Allow the ask to register on the hub before shutting down pi-beta.
+  await new Promise((r) => setTimeout(r, 50));
+  await betaHooks.get("session_shutdown")();
+
+  await assert.rejects(
+    () => pendingAsk,
+    (err) => {
+      assert.equal(err.code, "peer_offline");
+      return true;
+    },
+  );
+
+  await waitUntil(() =>
+    alphaFollowUps.some(
+      (f) => f.content.includes(failAskId) && f.content.includes("peer_offline"),
+    ),
+  );
+  const failFollowUp = alphaFollowUps.find(
+    (f) => f.content.includes(failAskId) && f.content.includes("peer_offline"),
+  );
+  assert.deepEqual(failFollowUp.opts, { deliverAs: "followUp" });
+  assert.match(failFollowUp.content, /Postbox ask .* failed: peer_offline/);
+
+  // `/api/wait` replay also reports `matched: true, failed: true`.
+  const waitFail = await alphaClient.waitForReply({
+    askId: failAskId,
+    since: 0,
+    timeoutMs: 1000,
+  });
+  assert.equal(waitFail.matched, true);
+  assert.equal(waitFail.failed, true);
+  assert.equal(waitFail.event.kind, "ask_failed");
+  assert.equal(waitFail.event.reason, "peer_offline");
+});

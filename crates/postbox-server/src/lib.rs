@@ -17,12 +17,13 @@ use postbox_store::{SearchHit, Store, StoreError, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 pub mod artifacts_api;
 pub mod events;
 pub mod federation;
+pub mod liveness;
 pub mod web_assets;
 
 pub fn now_secs() -> u64 {
@@ -44,7 +45,6 @@ pub struct HubEvent {
 pub(crate) struct LocalBroker {
     pub(crate) peers: HashMap<String, PeerInfo>,
     pub(crate) inboxes: HashMap<String, Vec<PeerMessage>>,
-    pending_asks: HashMap<String, oneshot::Sender<String>>,
 }
 
 impl LocalBroker {
@@ -52,7 +52,6 @@ impl LocalBroker {
         Self {
             peers: HashMap::new(),
             inboxes: HashMap::new(),
-            pending_asks: HashMap::new(),
         }
     }
 }
@@ -63,6 +62,7 @@ pub struct AppState {
     pub(crate) events: broadcast::Sender<HubEvent>,
     pub event_journal: events::EventJournal,
     pub federation: federation::FederationState,
+    pub liveness: liveness::LivenessEngine,
 }
 
 impl AppState {
@@ -74,6 +74,7 @@ impl AppState {
             events,
             event_journal: events::EventJournal::new(),
             federation: federation::FederationState::new(),
+            liveness: liveness::LivenessEngine::new(),
         })
     }
 
@@ -193,10 +194,50 @@ impl AppState {
             } => {
                 let ask_id = Uuid::now_v7().to_string();
                 let at = now_secs();
-                let (tx, rx) = oneshot::channel();
+                let clamped_ms = liveness::clamp_ask_timeout_ms(Some(timeout_ms));
+
+                let rx = match self.liveness.register_ask(
+                    ask_id.clone(),
+                    from.clone(),
+                    to.clone(),
+                    at,
+                    clamped_ms,
+                ) {
+                    Ok(rx) => rx,
+                    Err(liveness::RegisterAskError::CycleDetected { cycle }) => {
+                        let reason = liveness::AskFailureReason::CycleDetected {
+                            cycle: cycle.clone(),
+                        };
+                        let message = reason.describe(&ask_id, &to);
+                        self.publish_ask_failed(ask_id, from, to, &reason, at);
+                        return RpcResponse::Err {
+                            code: "wait_cycle_detected".into(),
+                            message,
+                            cycle: Some(cycle),
+                        };
+                    }
+                    Err(liveness::RegisterAskError::DuplicateAskId) => {
+                        return RpcResponse::Err {
+                            code: "duplicate_ask_id".into(),
+                            message: format!("ask `{ask_id}` is already active"),
+                            cycle: None,
+                        };
+                    }
+                };
+
+                if let Some(reason) = self.check_target_liveness(&to, at).await {
+                    if let Some(ev) = self.liveness.fail_ask(&ask_id, reason.clone(), at) {
+                        self.publish_ask_failed(ev.ask_id, ev.asker, ev.target, &ev.reason, at);
+                    }
+                    return RpcResponse::Err {
+                        code: reason.code().into(),
+                        message: reason.describe(&ask_id, &to),
+                        cycle: reason.cycle(),
+                    };
+                }
+
                 {
                     let mut b = self.broker.lock().await;
-                    b.pending_asks.insert(ask_id.clone(), tx);
                     b.inboxes.entry(to.clone()).or_default().push(PeerMessage {
                         id: ask_id.clone(),
                         from: from.clone(),
@@ -211,77 +252,96 @@ impl AppState {
                     events::ResponseEventKind::PeerMessage {
                         message_id: ask_id.clone(),
                         from,
-                        to,
+                        to: to.clone(),
                         text,
                         thread_id: None,
                         ask_id: Some(ask_id.clone()),
                     },
                     at,
                 );
-                match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), rx).await {
-                    Ok(Ok(reply)) => RpcResponse::Ok {
+                match tokio::time::timeout(Duration::from_millis(clamped_ms), rx).await {
+                    Ok(Ok(liveness::AskResolution::Replied { text, .. })) => RpcResponse::Ok {
                         message_id: Some(ask_id),
-                        reply: Some(reply),
+                        reply: Some(text),
                         peers: None,
                         messages: None,
                     },
-                    Ok(Err(_)) => RpcResponse::Err {
-                        code: "ask_cancelled".into(),
-                        message: "responder dropped ask".into(),
+                    Ok(Ok(liveness::AskResolution::Failed(reason))) => RpcResponse::Err {
+                        code: reason.code().into(),
+                        message: reason.describe(&ask_id, &to),
+                        cycle: reason.cycle(),
                     },
+                    Ok(Err(_)) => {
+                        let fail_at = now_secs();
+                        if let Some(ev) = self.liveness.fail_ask(
+                            &ask_id,
+                            liveness::AskFailureReason::Cancelled,
+                            fail_at,
+                        ) {
+                            self.publish_ask_failed(
+                                ev.ask_id,
+                                ev.asker,
+                                ev.target,
+                                &ev.reason,
+                                fail_at,
+                            );
+                        }
+                        RpcResponse::Err {
+                            code: "ask_cancelled".into(),
+                            message: "responder dropped ask".into(),
+                            cycle: None,
+                        }
+                    }
                     Err(_) => {
-                        let mut b = self.broker.lock().await;
-                        b.pending_asks.remove(&ask_id);
+                        let fail_at = now_secs();
+                        if let Some(ev) = self.liveness.fail_ask(
+                            &ask_id,
+                            liveness::AskFailureReason::Timeout,
+                            fail_at,
+                        ) {
+                            self.publish_ask_failed(
+                                ev.ask_id,
+                                ev.asker,
+                                ev.target,
+                                &ev.reason,
+                                fail_at,
+                            );
+                        }
                         RpcResponse::Err {
                             code: "timeout".into(),
-                            message: format!("ask timed out after {timeout_ms} ms"),
+                            message: format!("ask timed out after {clamped_ms} ms"),
+                            cycle: None,
                         }
                     }
                 }
             }
             RpcRequest::Reply { ask_id, from, text } => {
-                let tx = {
-                    let mut b = self.broker.lock().await;
-                    b.pending_asks.remove(&ask_id)
-                };
-                match tx {
-                    Some(sender) => {
-                        self.event_journal.publish(
-                            events::ResponseEventKind::AskReplied {
-                                ask_id: ask_id.clone(),
-                                from,
-                                reply: text.clone(),
-                            },
-                            now_secs(),
-                        );
-                        let _ = sender.send(text);
-                        RpcResponse::Ok {
-                            message_id: Some(ask_id),
-                            reply: None,
-                            peers: None,
-                            messages: None,
-                        }
+                let at = now_secs();
+                if self
+                    .liveness
+                    .complete_reply(&ask_id, from.clone(), text.clone(), at)
+                    || self.event_journal.has_ask_watcher(&ask_id)
+                {
+                    self.event_journal.publish(
+                        events::ResponseEventKind::AskReplied {
+                            ask_id: ask_id.clone(),
+                            from,
+                            reply: text,
+                        },
+                        at,
+                    );
+                    RpcResponse::Ok {
+                        message_id: Some(ask_id),
+                        reply: None,
+                        peers: None,
+                        messages: None,
                     }
-                    None if self.event_journal.has_ask_watcher(&ask_id) => {
-                        self.event_journal.publish(
-                            events::ResponseEventKind::AskReplied {
-                                ask_id: ask_id.clone(),
-                                from,
-                                reply: text,
-                            },
-                            now_secs(),
-                        );
-                        RpcResponse::Ok {
-                            message_id: Some(ask_id),
-                            reply: None,
-                            peers: None,
-                            messages: None,
-                        }
-                    }
-                    None => RpcResponse::Err {
+                } else {
+                    RpcResponse::Err {
                         code: "ask_not_found".into(),
                         message: format!("no pending ask `{ask_id}`"),
-                    },
+                        cycle: None,
+                    }
                 }
             }
         }
@@ -669,6 +729,7 @@ async fn handle_unix_conn(state: Arc<AppState>, stream: UnixStream) -> std::io::
             Err(e) => RpcResponse::Err {
                 code: "bad_request".into(),
                 message: e.to_string(),
+                cycle: None,
             },
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_default();

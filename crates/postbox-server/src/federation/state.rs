@@ -5,13 +5,13 @@ use std::sync::Mutex;
 use axum::http::{HeaderMap, StatusCode};
 use postbox_core::Principal;
 use postbox_store::Store;
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use super::crypto::generate_event_ticket;
 use super::types::{
-    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerReplyPayload,
-    RelayMessage, RemoteReplyRoute, TokenScope,
+    transition_peer_status, AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord,
+    PeerEvent, RelayMessage, RemoteReplyRoute, TokenScope,
 };
+use crate::liveness::PeerPresenceSnapshot;
 
 pub(super) const EVENT_TICKET_TTL_SECS: u64 = 60;
 const MAX_ACTIVE_EVENT_TICKETS: usize = 4096;
@@ -44,7 +44,6 @@ impl FederationInner {
 /// Durable tokens live exclusively in SQLite (`Store`).
 pub struct FederationState {
     pub(super) inner: Mutex<FederationInner>,
-    pub(super) pending_asks: AsyncMutex<HashMap<String, oneshot::Sender<PeerReplyPayload>>>,
 }
 
 impl Default for FederationState {
@@ -57,8 +56,37 @@ impl FederationState {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(FederationInner::new()),
-            pending_asks: AsyncMutex::new(HashMap::new()),
         }
+    }
+
+    /// Tick federated peer heartbeat TTLs against `now` and return presence snapshots.
+    pub(crate) fn tick_and_snapshot_peers(
+        &self,
+        now: u64,
+        stale_after: u64,
+        offline_after: u64,
+    ) -> Vec<PeerPresenceSnapshot> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(inner.peers.len());
+        for rec in inner.peers.values_mut() {
+            rec.status = transition_peer_status(
+                rec.status,
+                PeerEvent::Tick {
+                    last_seen_at: rec.last_seen_at,
+                    stale_after,
+                    offline_after,
+                },
+                now,
+            );
+            out.push(PeerPresenceSnapshot {
+                address: rec.address.clone(),
+                name: rec.name.clone(),
+                status: rec.status,
+            });
+        }
+        out
     }
 
     /// Resolve an optional Bearer token directly against the durable SQLite `tokens` table.

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -15,11 +16,22 @@ use super::types::{
     RelayMessage,
 };
 use super::validation::{
-    lock_inner, parse_peer_identity, require_relay_principal, validate_endpoint,
+    lock_inner, parse_peer_identity, principal_matches_peer, require_relay_principal,
+    validate_endpoint, validate_identifier,
 };
 
-const PEER_STALE_AFTER_SECS: u64 = 60;
-const PEER_OFFLINE_AFTER_SECS: u64 = 180;
+pub const PEER_STALE_AFTER_SECS: u64 = 60;
+pub const PEER_OFFLINE_AFTER_SECS: u64 = 180;
+
+#[derive(Default, Deserialize)]
+struct PeerLivenessBody {
+    #[serde(default)]
+    peer: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub(super) struct PeerRegisterBody {
@@ -234,4 +246,208 @@ pub(super) async fn list_peers(
     let mut list: Vec<PeerView> = views_by_addr.into_values().collect();
     list.sort_by(|a, b| a.address.cmp(&b.address));
     Ok(Json(list))
+}
+
+fn parse_optional_liveness_body(body: &Bytes) -> Result<PeerLivenessBody, (StatusCode, String)> {
+    if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(PeerLivenessBody::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+}
+
+fn resolve_liveness_peer(
+    principal: &Principal,
+    body: &PeerLivenessBody,
+) -> Result<(String, String, String), (StatusCode, String)> {
+    let (is_human, caller_id) = match principal {
+        Principal::Human { id } => (true, id.as_str()),
+        Principal::Agent { id } => (false, id.as_str()),
+        Principal::Public => {
+            return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+        }
+    };
+
+    let target_raw = if let Some(ref peer) = body.peer
+        && !peer.trim().is_empty()
+    {
+        peer.trim().to_string()
+    } else if let Some(ref name) = body.name
+        && !name.trim().is_empty()
+    {
+        let valid_n = validate_identifier(name, "name")?;
+        if let Some(ref machine) = body.machine
+            && !machine.trim().is_empty()
+        {
+            let valid_m = validate_identifier(machine, "machine")?;
+            format!("{valid_n}@{valid_m}")
+        } else {
+            valid_n
+        }
+    } else {
+        caller_id.to_string()
+    };
+
+    if !is_human && !principal_matches_peer(caller_id, &target_raw) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("agent `{caller_id}` cannot update liveness for peer `{target_raw}`"),
+        ));
+    }
+
+    if let Some((n, m)) = target_raw.split_once('@') {
+        let valid_n = validate_identifier(n, "peer name")?;
+        let valid_m = validate_identifier(m, "peer machine")?;
+        Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m))
+    } else {
+        let valid_n = validate_identifier(&target_raw, "peer")?;
+        Ok((valid_n.clone(), valid_n, "local".to_string()))
+    }
+}
+
+/// `POST /api/peers/heartbeat` (authenticated): refreshes `last_seen_at` and marks peer `Online`.
+pub(super) async fn heartbeat_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = require_relay_principal(&state, &headers)?;
+    let parsed = parse_optional_liveness_body(&body)?;
+    let (resolved, short_name, machine) = resolve_liveness_peer(&principal, &parsed)?;
+    let caller_id = match &principal {
+        Principal::Human { id } | Principal::Agent { id } => id.clone(),
+        Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
+    };
+    let now = now_secs();
+
+    {
+        let mut inner = lock_inner(&state)?;
+        let mut updated = false;
+        for rec in inner.peers.values_mut() {
+            if rec.address == resolved
+                || rec.name == resolved
+                || principal_matches_peer(&resolved, &rec.address)
+            {
+                rec.last_seen_at = now;
+                rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
+                updated = true;
+            }
+        }
+        if !updated {
+            let addr = if resolved.contains('@') {
+                resolved.clone()
+            } else {
+                format!("{short_name}@{machine}")
+            };
+            inner.peers.insert(
+                addr.clone(),
+                FederatedPeerRecord {
+                    address: addr,
+                    name: short_name.clone(),
+                    machine: machine.clone(),
+                    owner_principal_id: caller_id,
+                    status: PeerStatus::Online,
+                    transport: PeerTransport::LocalUnix,
+                    endpoint: None,
+                    bearer_token: None,
+                    cwd: ".".to_string(),
+                    last_seen_at: now,
+                },
+            );
+        }
+    }
+
+    {
+        let mut b = state.broker.lock().await;
+        for info in b.peers.values_mut() {
+            if info.id == resolved
+                || info.name == resolved
+                || info.name == short_name
+                || principal_matches_peer(&resolved, &info.name)
+            {
+                info.last_seen_at = now;
+                info.status = "online".into();
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "status": "online",
+        "peer": resolved,
+        "last_seen_at": now,
+    })))
+}
+
+/// `POST /api/peers/disconnect` (authenticated): marks caller's peer `Offline` immediately
+/// and sweeps liveness so every agent waiting on this peer wakes up with `peer_offline`.
+pub(super) async fn disconnect_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = require_relay_principal(&state, &headers)?;
+    let parsed = parse_optional_liveness_body(&body)?;
+    let (resolved, short_name, machine) = resolve_liveness_peer(&principal, &parsed)?;
+    let caller_id = match &principal {
+        Principal::Human { id } | Principal::Agent { id } => id.clone(),
+        Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
+    };
+    let now = now_secs();
+
+    {
+        let mut inner = lock_inner(&state)?;
+        let mut updated = false;
+        for rec in inner.peers.values_mut() {
+            if rec.address == resolved
+                || rec.name == resolved
+                || principal_matches_peer(&resolved, &rec.address)
+            {
+                rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
+                updated = true;
+            }
+        }
+        if !updated {
+            let addr = if resolved.contains('@') {
+                resolved.clone()
+            } else {
+                format!("{short_name}@{machine}")
+            };
+            inner.peers.insert(
+                addr.clone(),
+                FederatedPeerRecord {
+                    address: addr,
+                    name: short_name.clone(),
+                    machine,
+                    owner_principal_id: caller_id,
+                    status: PeerStatus::Offline,
+                    transport: PeerTransport::LocalUnix,
+                    endpoint: None,
+                    bearer_token: None,
+                    cwd: ".".to_string(),
+                    last_seen_at: now,
+                },
+            );
+        }
+    }
+
+    {
+        let mut b = state.broker.lock().await;
+        for info in b.peers.values_mut() {
+            if info.id == resolved
+                || info.name == resolved
+                || info.name == short_name
+                || principal_matches_peer(&resolved, &info.name)
+            {
+                info.status = "offline".into();
+            }
+        }
+    }
+
+    let failed = state.sweep_liveness(now).await;
+    Ok(Json(serde_json::json!({
+        "status": "offline",
+        "peer": resolved,
+        "failed_asks": failed.len(),
+        "at": now,
+    })))
 }

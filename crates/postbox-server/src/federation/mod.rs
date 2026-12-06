@@ -29,6 +29,7 @@ use crate::AppState;
 pub use auth::auth_scope_middleware;
 pub use crypto::sha256_hex;
 pub use http_client::{http_request, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES};
+pub use peers::{PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS};
 pub use state::FederationState;
 pub use types::{
     transition_device_auth, transition_peer_status, transition_token, AuthContext,
@@ -54,6 +55,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/tokens/{id}", delete(auth::revoke_token))
         .route("/api/threads/{id}/keep", post(auth::keep_thread))
         .route("/api/peers/register", post(peers::register_peer))
+        .route("/api/peers/heartbeat", post(peers::heartbeat_peer))
+        .route("/api/peers/disconnect", post(peers::disconnect_peer))
         .route("/api/peers", get(peers::list_peers))
         .route("/api/peers/send", post(relay::peer_send))
         .route("/api/peers/ask", post(relay::peer_ask))
