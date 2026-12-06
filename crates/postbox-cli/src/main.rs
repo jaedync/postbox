@@ -534,7 +534,11 @@ async fn run_serve(
     };
     let db_path = data_dir.join("postbox.db");
     let store = Store::open(&db_path, Config::default())?;
-    let state = AppState::new(store);
+    let paintings_dir = std::env::var_os("POSTBOX_PAINTINGS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("paintings"));
+    let state = AppState::new_with_paintings_dir(store, paintings_dir);
 
     let sweep_state = Arc::clone(&state);
     tokio::spawn(async move {

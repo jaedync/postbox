@@ -83,10 +83,22 @@ pub struct AppState {
     pub event_journal: events::EventJournal,
     pub federation: federation::FederationState,
     pub liveness: liveness::LivenessEngine,
+    pub paintings_dir: Option<std::path::PathBuf>,
 }
 
 impl AppState {
     pub fn new(store: Store) -> Arc<Self> {
+        Self::build(store, None)
+    }
+
+    pub fn new_with_paintings_dir(
+        store: Store,
+        paintings_dir: std::path::PathBuf,
+    ) -> Arc<Self> {
+        Self::build(store, Some(paintings_dir))
+    }
+
+    fn build(store: Store, paintings_dir: Option<std::path::PathBuf>) -> Arc<Self> {
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store: Mutex::new(store),
@@ -95,6 +107,7 @@ impl AppState {
             event_journal: events::EventJournal::new(),
             federation: federation::FederationState::new(),
             liveness: liveness::LivenessEngine::new(),
+            paintings_dir,
         })
     }
 
@@ -726,9 +739,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(events::sse_events_handler))
         .route("/api/wait", get(events::wait_handler))
         .merge(artifacts_api::router())
+        .merge(web_assets::router())
         .with_state(state)
         .merge(fed_router)
-        .merge(web_assets::router())
         .layer(axum::middleware::from_fn_with_state(
             mw_state,
             federation::auth_scope_middleware,

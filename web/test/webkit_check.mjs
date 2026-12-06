@@ -35,11 +35,22 @@ async function loadPlaywright() {
   return mod.default || mod;
 }
 
+// Minimal valid 320x220 WebP fixture for verifying real <img> painting loading in WebKit.
+const FIXTURE_PAINTING_WEBP = Buffer.from(
+  "UklGRioAAABXRUJQVlA4TB0AAAAvP8E2AAdQ7oaXuv8BBWkbMPUvfzei/8n9v/8CAwA=",
+  "base64",
+);
+
 function startStaticServer(rootDir) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
       let relPath = decodeURIComponent(reqUrl.pathname);
+      if (/^\/paintings\/(?:aic|cma|met|nga|ycba)-[0-9]{1,10}\.webp$/.test(relPath)) {
+        res.writeHead(200, { "Content-Type": "image/webp" });
+        res.end(FIXTURE_PAINTING_WEBP);
+        return;
+      }
       if (relPath === "/") relPath = "/index.html";
       const filePath = path.resolve(rootDir, `.${relPath}`);
       if (!filePath.startsWith(rootDir)) {
@@ -115,7 +126,7 @@ async function auditLayoutAndTouch(page, label) {
 }
 
 async function waitForCalmDisplay(page, label) {
-  await page.waitForSelector('.calm[data-calm-state="Ready"], .calm[data-calm-state="Fallback"]', {
+  await page.waitForSelector('.calm[data-calm-state="Ready"]', {
     timeout: 8000,
   });
   await page.waitForSelector(".calm.done", { timeout: 4000 });
@@ -124,19 +135,24 @@ async function waitForCalmDisplay(page, label) {
 
   const info = await page.evaluate(() => {
     const node = document.querySelector(".calm");
-    const art = node?.querySelector(".calm-art img, .calm-art svg");
+    const img = node?.querySelector(".calm-art img");
+    const fallbackSvg = document.querySelector(".calm-fallback-svg");
     const cap = node?.querySelector(".calm-cap");
-    const rect = art?.getBoundingClientRect();
+    const rect = img?.getBoundingClientRect();
     return {
       state: node?.dataset.calmState || "",
       paintingId: node?.dataset.paintingId || "",
       caption: (cap?.textContent || "").trim(),
       artWidth: Math.round(rect?.width || 0),
       artHeight: Math.round(rect?.height || 0),
+      naturalWidth: img?.naturalWidth || 0,
+      hasFallbackSvg: Boolean(fallbackSvg),
     };
   });
 
-  assert.ok(info.state === "Ready" || info.state === "Fallback", `${label}: unexpected calm state ${info.state}`);
+  assert.equal(info.state, "Ready", `${label}: expected real painting Ready state, got ${info.state}`);
+  assert.equal(info.hasFallbackSvg, false, `${label}: procedural fallback SVG must not render`);
+  assert.ok(info.naturalWidth > 0, `${label}: painting image must load cleanly`);
   assert.ok(info.caption.length > 10, `${label}: calm attribution caption missing`);
   assert.ok(info.artWidth >= 200 && info.artHeight >= 100, `${label}: calm art dimensions too small (${info.artWidth}x${info.artHeight})`);
   return info;
@@ -588,24 +604,29 @@ async function runLiveModeWebKitSuite(browser) {
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
   try {
-    // Open live mode (no ?demo=1): initially unauthenticated -> #sync-status visible as Offline.
+    // Open live mode (no ?demo=1): initially unauthenticated -> AuthRequired ("Sign in required"), NEVER Offline!
     await page.goto(`${url}/`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "offline");
-    const offlineVisible = await page.evaluate(() => !document.querySelector("#sync-status")?.hidden);
-    assert.equal(offlineVisible, true, "sync-status must be visible when Offline");
+    await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "auth");
+    const authStatus = await page.evaluate(() => ({
+      visible: !document.querySelector("#sync-status")?.hidden,
+      text: document.querySelector("#sync-status")?.textContent || "",
+      hasAuthGate: Boolean(document.querySelector(".auth-gate")),
+      calmHidden: Boolean(document.querySelector("#calm-mount")?.hidden),
+    }));
+    assert.equal(authStatus.visible, true, "sync-status must be visible when Sign in required");
+    assert.equal(authStatus.text, "Sign in required", "401 must show Sign in required, not Offline");
+    assert.equal(authStatus.hasAuthGate, true, "inline auth-gate sign-in form must render on 401");
+    assert.equal(authStatus.calmHidden, true, "inbox-zero calm painting must not show while signed out");
 
-    // Paste token in Settings, save, and confirm live SSE ticket connects and #sync-status hides cleanly.
-    await page.locator("#nav-settings-btn").tap();
-    await page.waitForSelector(".token-form");
-    await page.locator('.token-form input[type="password"]').fill(expectedToken);
-    await page.locator('.token-form button[type="submit"]').tap();
+    // Sign in directly via the inline auth-gate form and confirm live SSE connects and #sync-status hides cleanly.
+    await page.locator('.auth-gate input[type="password"]').fill(expectedToken);
+    await page.locator('.auth-gate button[type="submit"]').tap();
     await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "live");
     const liveHidden = await page.evaluate(() => Boolean(document.querySelector("#sync-status")?.hidden));
     assert.equal(liveHidden, true, "sync-status must be hidden when Live");
-    await auditLayoutAndTouch(page, "ipad-live-settings");
+    await auditLayoutAndTouch(page, "ipad-live-signin");
 
-    // Navigate to Inbox and open live diff thread (no embedded artifact; fetched via /api/artifacts/art-diff).
-    await page.locator('#bucket-nav button[data-bucket="inbox"]').tap();
+    // Open Inbox live diff thread (already on Inbox after inline sign-in).
     await page.waitForSelector('.thread-row[data-thread-id="thr-diff"]');
     await page.locator('.thread-row[data-thread-id="thr-diff"] .thread-row-main').tap();
     await page.waitForSelector(".artifact-diff");

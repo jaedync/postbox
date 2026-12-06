@@ -124,7 +124,7 @@ function applyThemeAttribute() {
 const calm = createCalmController({
   dispatch: (action) => dispatch(action),
   isDark: isDarkActive,
-  paintingBaseUrl: demoMode ? null : "/paintings",
+  paintingBaseUrl: "/paintings",
 });
 
 function dispatch(action) {
@@ -143,7 +143,11 @@ function dispatch(action) {
 
 function syncCalm() {
   const counts = bucketCounts(state.threads);
-  const shouldShow = state.view.tag === "Queue" && state.view.bucket === "inbox" && counts.inbox === 0;
+  const shouldShow =
+    state.view.tag === "Queue" &&
+    state.view.bucket === "inbox" &&
+    counts.inbox === 0 &&
+    state.sync.tag !== "AuthRequired";
   calm.sync(shouldShow, state.calm.tag);
 }
 
@@ -230,7 +234,11 @@ async function refreshThreads() {
     const threads = await api.listThreads();
     dispatch({ type: "THREADS_LOADED", threads });
   } catch (err) {
-    dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
+    if (err?.status === 401 || err?.status === 403) {
+      dispatch({ type: "SYNC_AUTH_REQUIRED" });
+    } else {
+      dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
+    }
   }
 }
 
@@ -242,6 +250,7 @@ function reconnectEvents() {
   unsubscribeEvents = api.subscribeEvents({
     onConnecting: () => dispatch({ type: "SYNC_CONNECTING" }),
     onLive: (cursor) => dispatch({ type: "SYNC_LIVE", cursor }),
+    onAuthRequired: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
     onOffline: (error) => dispatch({ type: "SYNC_OFFLINE", error }),
     onEvent: () => void refreshThreads(),
   });
@@ -321,6 +330,45 @@ function renderHeader() {
 }
 
 function renderQueueView() {
+  if (state.sync.tag === "AuthRequired") {
+    dom.calmMount.hidden = true;
+    dom.calmMount.replaceChildren();
+    dom.mainContent.hidden = false;
+
+    const gate = el("section", "auth-gate");
+    gate.append(el("h2", "auth-gate-title", "Sign in to Postbox"));
+    gate.append(el("p", "meta-text", "Enter your Postbox bearer token to load threads and live updates."));
+
+    const form = el("form", "token-form");
+    const input = el("input", "text-input");
+    input.type = "password";
+    input.value = loadStoredToken();
+    input.placeholder = "Paste bearer token";
+    input.autocomplete = "off";
+    input.autocapitalize = "off";
+    input.setAttribute("autocorrect", "off");
+    input.spellcheck = false;
+    input.setAttribute("aria-label", "Bearer token");
+
+    const submit = el("button", "btn btn-primary", "Sign in");
+    submit.type = "submit";
+    form.append(input, submit);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const nextToken = input.value.trim();
+      saveStoredToken(nextToken);
+      dispatch({ type: "NOTICE_CLEAR" });
+      if (!demoMode) {
+        reconnectEvents();
+        void refreshThreads();
+      }
+    });
+
+    gate.append(form);
+    dom.mainContent.replaceChildren(gate);
+    return;
+  }
+
   const list = visibleThreads(state);
   const bucket = state.view.bucket;
 
@@ -842,6 +890,11 @@ dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }))
 dom.searchNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.headerSearchBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.settingsNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SETTINGS" }));
+dom.syncBadge.addEventListener("click", () => {
+  if (state.sync.tag === "AuthRequired") {
+    dispatch({ type: "OPEN_SETTINGS" });
+  }
+});
 
 window.addEventListener("keydown", (e) => {
   const action = mapKeyToAction(state, {

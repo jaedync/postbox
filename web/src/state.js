@@ -26,6 +26,8 @@ export function createInitialState(overrides = {}) {
 
 export function syncDisplayOf(sync) {
   switch (sync?.tag) {
+    case "AuthRequired":
+      return { visible: true, attr: "auth", text: "Sign in required" };
     case "Offline":
       return { visible: true, attr: "offline", text: "Offline: changes will not save" };
     case "Reconnecting":
@@ -104,7 +106,11 @@ export function reduce(state, action) {
             };
           })
         : [];
-      const next = { ...state, threads };
+      const next = {
+        ...state,
+        threads,
+        sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
+      };
       const list = visibleThreads(next);
       return { ...next, selectedIndex: clampIndex(state.selectedIndex, list.length) };
     }
@@ -129,7 +135,11 @@ export function reduce(state, action) {
           approval: action.approval ?? t.record?.approval ?? { pending: false, approved_by: null },
         },
       }));
-      const next = { ...state, threads };
+      const next = {
+        ...state,
+        threads,
+        sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
+      };
       const list = visibleThreads(next);
       return { ...next, selectedIndex: clampIndex(state.selectedIndex, list.length) };
     }
@@ -257,6 +267,9 @@ export function reduce(state, action) {
 
     case "SYNC_LIVE":
       return { ...state, sync: { tag: "Live", cursor: Number(action.cursor) || 0 } };
+
+    case "SYNC_AUTH_REQUIRED":
+      return { ...state, sync: { tag: "AuthRequired" } };
 
     case "SYNC_OFFLINE":
       return { ...state, sync: { tag: "Offline", error: String(action.error || "offline") } };

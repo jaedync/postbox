@@ -144,6 +144,12 @@ test("reducer handles sync lifecycle transitions (Idle -> Connecting -> Live -> 
   assert.equal(syncDisplayOf(s.sync).visible, false);
   assert.equal(syncDisplayOf(s.sync).attr, "live");
 
+  s = reduce(s, { type: "SYNC_AUTH_REQUIRED" });
+  assert.deepEqual(s.sync, { tag: "AuthRequired" });
+  assert.equal(syncDisplayOf(s.sync).visible, true);
+  assert.equal(syncDisplayOf(s.sync).attr, "auth");
+  assert.equal(syncDisplayOf(s.sync).text, "Sign in required");
+
   s = reduce(s, { type: "SYNC_OFFLINE", error: "connection lost" });
   assert.deepEqual(s.sync, { tag: "Offline", error: "connection lost" });
   assert.equal(syncDisplayOf(s.sync).visible, true);
@@ -228,7 +234,7 @@ test("keyboard shortcut dispatcher maps j/k/Enter/c/s/e///Escape accurately", ()
 test("state machine stays invariant under randomized action sequences (property check)", () => {
   const validViews = new Set(["Queue", "Thread", "Search", "Settings"]);
   const validCalms = new Set(["Hidden", "Loading", "Ready", "Fallback"]);
-  const validSyncs = new Set(["Idle", "Connecting", "Reconnecting", "Live", "Offline", "Error"]);
+  const validSyncs = new Set(["Idle", "Connecting", "Reconnecting", "Live", "AuthRequired", "Offline", "Error"]);
   const validThemes = new Set(["system", "light", "dark"]);
   const actions = [
     { type: "THREADS_LOADED", threads: sampleThreads() },
@@ -250,6 +256,7 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "SYNC_CONNECTING" },
     { type: "SYNC_RECONNECTING" },
     { type: "SYNC_LIVE", cursor: 7 },
+    { type: "SYNC_AUTH_REQUIRED" },
     { type: "SYNC_OFFLINE", error: "timeout" },
     { type: "SYNC_ERROR", error: "denied" },
     { type: "CALM_LOADING", painting: { id: "p-1" } },

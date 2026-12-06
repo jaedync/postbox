@@ -230,8 +230,9 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
   assert.equal(openedUrls[1], "/api/events");
   unsub2();
 
-  // Case 3: auth rejected (401) -> reports offline instead of opening EventSource
+  // Case 3: auth rejected (401) -> reports authRequired (not offline) and does not open EventSource
   const offlineErrors = [];
+  const authErrors = [];
   const apiDenied = createApiClient({
     demoMode: false,
     getToken: () => "bad-tok",
@@ -240,11 +241,13 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
   });
   const unsub3 = apiDenied.subscribeEvents({
     onOffline: (msg) => offlineErrors.push(msg),
+    onAuthRequired: (msg) => authErrors.push(msg),
   });
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(openedUrls.length, 2);
-  assert.equal(offlineErrors.length, 1);
-  assert.match(offlineErrors[0], /invalid token/i);
+  assert.equal(offlineErrors.length, 0);
+  assert.equal(authErrors.length, 1);
+  assert.match(authErrors[0], /invalid token/i);
   unsub3();
 });
 

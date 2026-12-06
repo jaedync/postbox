@@ -895,7 +895,7 @@ export function createApiClient({
       if (!q) return [];
       return requestJson(`/api/search?q=${encodeURIComponent(q)}`);
     },
-    subscribeEvents({ onConnecting, onLive, onEvent, onOffline }) {
+    subscribeEvents({ onConnecting, onLive, onEvent, onOffline, onAuthRequired }) {
       const EventSourceCtor = EventSourceImpl ?? globalThis.EventSource;
       if (typeof EventSourceCtor !== "function") {
         onOffline?.("EventSource unavailable");
@@ -922,7 +922,11 @@ export function createApiClient({
           ticket = await requestEventTicket();
         } catch (err) {
           if (!closed) {
-            onOffline?.(err?.message || "Event stream auth failed");
+            if (err?.status === 401 || err?.status === 403) {
+              onAuthRequired?.(err?.message || "Authentication required");
+            } else {
+              onOffline?.(err?.message || "Event stream auth failed");
+            }
           }
           return;
         }
