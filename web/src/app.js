@@ -18,8 +18,6 @@ import {
 } from "./renderers.js";
 import {
   BUCKETS,
-  DEFAULT_PALETTE,
-  PALETTES,
   THEMES,
   bucketCounts,
   createInitialState,
@@ -30,7 +28,6 @@ import {
 } from "./state.js";
 
 const THEME_STORAGE_KEY = "postbox_theme";
-const PALETTE_STORAGE_KEY = "postbox_palette";
 const BUCKET_LABELS = {
   inbox: "Inbox",
   working: "Working",
@@ -55,24 +52,6 @@ function readStoredTheme() {
 function writeStoredTheme(theme) {
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  } catch {
-    // Ignore storage errors.
-  }
-}
-
-function readStoredPalette(queryPalette) {
-  if (PALETTES.includes(queryPalette)) return queryPalette;
-  try {
-    const val = window.localStorage.getItem(PALETTE_STORAGE_KEY);
-    return PALETTES.includes(val) ? val : DEFAULT_PALETTE;
-  } catch {
-    return DEFAULT_PALETTE;
-  }
-}
-
-function writeStoredPalette(palette) {
-  try {
-    window.localStorage.setItem(PALETTE_STORAGE_KEY, palette);
   } catch {
     // Ignore storage errors.
   }
@@ -107,7 +86,6 @@ const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 const api = createApiClient({ demoMode });
 let state = createInitialState({
   theme: readStoredTheme(),
-  palette: readStoredPalette(params.get("palette")),
   demoMode,
 });
 const artifactLoadsInFlight = new Set();
@@ -137,19 +115,9 @@ function isDarkActive() {
 
 function applyThemeAttribute() {
   document.documentElement.dataset.theme = state.theme;
-  document.documentElement.dataset.palette = state.palette;
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    const dark = isDarkActive();
-    const color =
-      state.palette === "warm"
-        ? dark
-          ? "#191715"
-          : "#faf6f1"
-        : dark
-          ? "#1a1a1d"
-          : "#ffffff";
-    metaTheme.setAttribute("content", color);
+    metaTheme.setAttribute("content", isDarkActive() ? "#1a1a1d" : "#ffffff");
   }
 }
 
@@ -164,10 +132,6 @@ function dispatch(action) {
   state = reduce(state, action);
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);
-    applyThemeAttribute();
-  }
-  if (state.palette !== prev.palette) {
-    writeStoredPalette(state.palette);
     applyThemeAttribute();
   }
   render();
@@ -763,7 +727,7 @@ function renderSettingsView() {
 
   const wrap = el("div", "settings-view");
 
-  // Appearance: Theme & Palette selectors
+  // Appearance: Theme selector
   const themeSection = el("section", "settings-card");
   themeSection.append(el("h3", "section-heading", "Appearance"));
 
@@ -780,20 +744,7 @@ function renderSettingsView() {
   }
   themeSub.append(themeGroup);
 
-  const paletteSub = el("div", "settings-sub");
-  paletteSub.append(el("span", "settings-sub-label", "Palette"));
-  const paletteGroup = el("div", "palette-options");
-  for (const p of PALETTES) {
-    const labelText = p.charAt(0).toUpperCase() + p.slice(1);
-    const btn = el("button", `btn ${state.palette === p ? "btn-primary" : "btn-secondary"}`, labelText);
-    btn.type = "button";
-    btn.setAttribute("aria-pressed", state.palette === p ? "true" : "false");
-    btn.addEventListener("click", () => dispatch({ type: "SET_PALETTE", palette: p }));
-    paletteGroup.append(btn);
-  }
-  paletteSub.append(paletteGroup);
-
-  themeSection.append(themeSub, paletteSub);
+  themeSection.append(themeSub);
   wrap.append(themeSection);
 
   // API token setting

@@ -3,16 +3,12 @@
 
 export const BUCKETS = Object.freeze(["inbox", "working", "snoozed", "settled"]);
 export const THEMES = Object.freeze(["system", "light", "dark"]);
-export const PALETTES = Object.freeze(["neutral", "warm"]);
-export const DEFAULT_PALETTE = "neutral";
 
 const BUCKET_SET = new Set(BUCKETS);
 const THEME_SET = new Set(THEMES);
-const PALETTE_SET = new Set(PALETTES);
 
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
-  const palette = PALETTE_SET.has(overrides.palette) ? overrides.palette : DEFAULT_PALETTE;
   return {
     view: { tag: "Queue", bucket: "inbox" },
     lastBucket: "inbox",
@@ -21,7 +17,6 @@ export function createInitialState(overrides = {}) {
     notice: { tag: "None" },
     drawerOpen: false,
     theme,
-    palette,
     threads: [],
     selectedIndex: 0,
     searchResults: [],
@@ -231,11 +226,6 @@ export function reduce(state, action) {
     case "SET_THEME": {
       if (!THEME_SET.has(action.theme)) return state;
       return { ...state, theme: action.theme };
-    }
-
-    case "SET_PALETTE": {
-      if (!PALETTE_SET.has(action.palette)) return state;
-      return { ...state, palette: action.palette };
     }
 
     case "CALM_LOADING":

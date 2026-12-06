@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   BUCKETS,
-  DEFAULT_PALETTE,
-  PALETTES,
+  THEMES,
   bucketCounts,
   bucketOfThread,
   createInitialState,
@@ -61,20 +60,19 @@ test("initial state has closed view, calm, sync, and drawer defaults", () => {
   assert.deepEqual(s.sync, { tag: "Idle" });
   assert.equal(s.drawerOpen, false);
   assert.equal(s.theme, "system");
-  assert.equal(s.palette, DEFAULT_PALETTE);
-  assert.deepEqual(PALETTES, ["neutral", "warm"]);
+  assert.deepEqual(THEMES, ["system", "light", "dark"]);
   assert.deepEqual(BUCKETS, ["inbox", "working", "snoozed", "settled"]);
 });
 
-test("reducer switches palette between neutral and warm and ignores invalid values", () => {
+test("reducer switches theme cleanly and ignores invalid values", () => {
   let s = createInitialState();
-  assert.equal(s.palette, "neutral");
-  s = reduce(s, { type: "SET_PALETTE", palette: "warm" });
-  assert.equal(s.palette, "warm");
-  s = reduce(s, { type: "SET_PALETTE", palette: "neon" });
-  assert.equal(s.palette, "warm");
-  s = reduce(s, { type: "SET_PALETTE", palette: "neutral" });
-  assert.equal(s.palette, "neutral");
+  assert.equal(s.theme, "system");
+  s = reduce(s, { type: "SET_THEME", theme: "dark" });
+  assert.equal(s.theme, "dark");
+  s = reduce(s, { type: "SET_THEME", theme: "neon" });
+  assert.equal(s.theme, "dark");
+  s = reduce(s, { type: "SET_THEME", theme: "light" });
+  assert.equal(s.theme, "light");
 });
 
 test("bucketOfThread maps every closed ThreadState phase to a GTD bucket", () => {
@@ -231,7 +229,7 @@ test("state machine stays invariant under randomized action sequences (property 
   const validViews = new Set(["Queue", "Thread", "Search", "Settings"]);
   const validCalms = new Set(["Hidden", "Loading", "Ready", "Fallback"]);
   const validSyncs = new Set(["Idle", "Connecting", "Reconnecting", "Live", "Offline", "Error"]);
-  const validPalettes = new Set(["neutral", "warm"]);
+  const validThemes = new Set(["system", "light", "dark"]);
   const actions = [
     { type: "THREADS_LOADED", threads: sampleThreads() },
     { type: "NAVIGATE_BUCKET", bucket: "inbox" },
@@ -244,9 +242,9 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "OPEN_THREAD", id: "t-1" },
     { type: "OPEN_SEARCH", query: "audit" },
     { type: "OPEN_SETTINGS" },
-    { type: "SET_PALETTE", palette: "warm" },
-    { type: "SET_PALETTE", palette: "neutral" },
-    { type: "SET_PALETTE", palette: "invalid" },
+    { type: "SET_THEME", theme: "dark" },
+    { type: "SET_THEME", theme: "light" },
+    { type: "SET_THEME", theme: "invalid" },
     { type: "DRAWER_TOGGLE" },
     { type: "CLOSE_OR_BACK" },
     { type: "SYNC_CONNECTING" },
@@ -268,7 +266,7 @@ test("state machine stays invariant under randomized action sequences (property 
     assert.ok(validViews.has(s.view.tag));
     assert.ok(validCalms.has(s.calm.tag));
     assert.ok(validSyncs.has(s.sync.tag));
-    assert.ok(validPalettes.has(s.palette));
+    assert.ok(validThemes.has(s.theme));
     assert.equal(typeof s.drawerOpen, "boolean");
     assert.ok(s.selectedIndex >= 0);
   }

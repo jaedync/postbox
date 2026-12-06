@@ -172,14 +172,14 @@ async function runIpadSuite(browser, baseUrl) {
       hasRev: /\brev\s+\d+/i.test(bodyText),
       hasNeedsApproval: bodyText.includes("Needs approval"),
       syncVisible,
-      palette: document.documentElement.dataset.palette,
+      bg: window.getComputedStyle(document.body).backgroundColor,
     };
   });
   assert.equal(inboxCheck.hasVia, false, "ipad-inbox must not show via: protocol jargon");
   assert.equal(inboxCheck.hasRev, false, "ipad-inbox must not show rev N counters");
   assert.equal(inboxCheck.hasNeedsApproval, true, "ipad-inbox should show plain Needs approval");
   assert.equal(inboxCheck.syncVisible, false, "ipad-inbox must hide #sync-status when Live");
-  assert.equal(inboxCheck.palette, "neutral", "default palette should be neutral");
+  assert.equal(inboxCheck.bg, "rgb(255, 255, 255)", "neutral light background should be #ffffff");
 
   await page.screenshot({ path: path.join(SHOTS_DIR, "ipad-inbox.png") });
 
@@ -289,24 +289,19 @@ async function runIphoneSuite(browser, baseUrl) {
   await page.waitForSelector(".artifact-gallery");
   await auditLayoutAndTouch(page, "iphone-gallery");
 
-  // Open drawer, switch to Settings, verify touch targets, toggle Palette & Theme cleanly, then switch back
+  // Open drawer, switch to Settings, verify touch targets, toggle Theme cleanly, then switch back
   await page.locator("#menu-btn").tap();
   await page.waitForSelector("#sidebar.is-open");
   await page.locator("#nav-settings-btn").tap();
   await page.waitForSelector(".settings-view");
   await auditLayoutAndTouch(page, "iphone-settings");
-  await page.locator(".palette-options button", { hasText: "Warm" }).tap();
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.palette), "warm");
-  const warmBg = await page.evaluate(() => window.getComputedStyle(document.body).backgroundColor);
-  assert.equal(warmBg, "rgb(250, 246, 241)", "warm light palette background should be #faf6f1");
-  await page.locator(".palette-options button", { hasText: "Neutral" }).tap();
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.palette), "neutral");
-  const neutralBg = await page.evaluate(() => window.getComputedStyle(document.body).backgroundColor);
-  assert.equal(neutralBg, "rgb(255, 255, 255)", "neutral light palette background should be #ffffff");
+  assert.equal(await page.locator(".palette-options").count(), 0, "warm palette toggle must be removed");
   await page.locator(".theme-options button", { hasText: "Dark" }).tap();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
   await page.locator(".theme-options button", { hasText: "Light" }).tap();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+  const neutralBg = await page.evaluate(() => window.getComputedStyle(document.body).backgroundColor);
+  assert.equal(neutralBg, "rgb(255, 255, 255)", "neutral light palette background should be #ffffff");
 
   // Return to Inbox and settle all 3 items to hit Inbox Zero on iPhone
   await page.locator("#menu-btn").tap();

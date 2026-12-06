@@ -1,9 +1,6 @@
-/* Postbox Web PWA — Tokenized Flat Design System
-   Palettes:
-     neutral (default): crisp white #ffffff / #f6f6f7 sidebar / #161618 ink / #2563eb accent / system sans
-       dark: #1a1a1d / #212126 sidebar / #f4f4f5 ink / #60a5fa accent
-     warm (archival paper): #faf6f1 / #f3ede4 sidebar / #2c2825 ink / #c45a2d accent / serif display
-       dark: #191715 / #211e1b sidebar / #ede7df ink / #d97348 accent
+/* Postbox Web PWA: Neutral Flat Utility Design System
+   Light: #ffffff / #f6f6f7 sidebar / #161618 ink / #2563eb accent / system sans
+   Dark:  #1a1a1d / #212126 sidebar / #f4f4f5 ink / #60a5fa accent
    Strict 4px/8px grid, flat hairline dividers, zero card inception, >= 44px touch targets. */
 
 /* Default palette: Neutral (Light) */
@@ -86,87 +83,6 @@
   --err-fg: #fca5a5;
   --add-bg: #162a1e;
   --del-bg: #331919;
-}
-
-/* Warm archival paper palette (Light) */
-:root[data-palette="warm"] {
-  --bg: #faf6f1;
-  --bg-subtle: #f3ede4;
-  --bg-card: #ffffff;
-  --bg-hover: #efe8de;
-  --bg-active: #ebe1d4;
-  --fg: #2c2825;
-  --fg-2: #5a524b;
-  --fg-3: #6b625a;
-  --line: #dfd6ca;
-  --line-strong: #c7bbb0;
-  --accent: #c45a2d;
-  --accent-ink: #a4451d;
-  --accent-fill: #a8471f;
-  --accent-on-fill: #faf6f1;
-  --accent-tint: #f6ebe3;
-  --ok-bg: #ecf3ea;
-  --ok-fg: #2a5934;
-  --err-bg: #f9ebe7;
-  --err-fg: #8c2c16;
-  --add-bg: #eaf3ea;
-  --del-bg: #f8e9e6;
-  --font-display: var(--font-serif);
-  --radius-sm: 4px;
-  --radius-md: 8px;
-}
-
-/* Warm archival paper palette (Dark) */
-@media (prefers-color-scheme: dark) {
-  :root[data-theme="system"][data-palette="warm"] {
-    --bg: #191715;
-    --bg-subtle: #211e1b;
-    --bg-card: #26221f;
-    --bg-hover: #2a2521;
-    --bg-active: #302b27;
-    --fg: #ede7df;
-    --fg-2: #bdb4a8;
-    --fg-3: #9e9589;
-    --line: #36302b;
-    --line-strong: #4d453e;
-    --accent: #d97348;
-    --accent-ink: #e4845b;
-    --accent-fill: #d97348;
-    --accent-on-fill: #191715;
-    --accent-tint: #2d231e;
-    --ok-bg: #223025;
-    --ok-fg: #9ed4a8;
-    --err-bg: #38221d;
-    --err-fg: #f0a796;
-    --add-bg: #1f2e22;
-    --del-bg: #36201c;
-    --font-display: var(--font-serif);
-  }
-}
-
-:root[data-theme="dark"][data-palette="warm"] {
-  --bg: #191715;
-  --bg-subtle: #211e1b;
-  --bg-card: #26221f;
-  --bg-hover: #2a2521;
-  --bg-active: #302b27;
-  --fg: #ede7df;
-  --fg-2: #bdb4a8;
-  --fg-3: #9e9589;
-  --line: #36302b;
-  --line-strong: #4d453e;
-  --accent: #d97348;
-  --accent-ink: #e4845b;
-  --accent-fill: #d97348;
-  --accent-on-fill: #191715;
-  --accent-tint: #2d231e;
-  --ok-bg: #223025;
-  --ok-fg: #9ed4a8;
-  --err-bg: #38221d;
-  --err-fg: #f0a796;
-  --add-bg: #1f2e22;
-  --del-bg: #36201c;
-  --font-display: var(--font-serif);
 }
 
 *,
