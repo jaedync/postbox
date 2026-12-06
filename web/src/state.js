@@ -3,12 +3,16 @@
 
 export const BUCKETS = Object.freeze(["inbox", "working", "snoozed", "settled"]);
 export const THEMES = Object.freeze(["system", "light", "dark"]);
+export const PALETTES = Object.freeze(["neutral", "warm"]);
+export const DEFAULT_PALETTE = "neutral";
 
 const BUCKET_SET = new Set(BUCKETS);
 const THEME_SET = new Set(THEMES);
+const PALETTE_SET = new Set(PALETTES);
 
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
+  const palette = PALETTE_SET.has(overrides.palette) ? overrides.palette : DEFAULT_PALETTE;
   return {
     view: { tag: "Queue", bucket: "inbox" },
     lastBucket: "inbox",
@@ -17,11 +21,33 @@ export function createInitialState(overrides = {}) {
     notice: { tag: "None" },
     drawerOpen: false,
     theme,
+    palette,
     threads: [],
     selectedIndex: 0,
     searchResults: [],
     demoMode: Boolean(overrides.demoMode),
   };
+}
+
+export function syncDisplayOf(sync) {
+  switch (sync?.tag) {
+    case "Offline":
+      return { visible: true, attr: "offline", text: "Offline: changes will not save" };
+    case "Reconnecting":
+      return { visible: true, attr: "reconnecting", text: "Reconnecting..." };
+    case "Error":
+      return {
+        visible: true,
+        attr: "error",
+        text: sync.error ? `Sync error: ${sync.error}` : "Sync error",
+      };
+    case "Live":
+      return { visible: false, attr: "live", text: "" };
+    case "Connecting":
+      return { visible: false, attr: "connecting", text: "" };
+    default:
+      return { visible: false, attr: "idle", text: "" };
+  }
 }
 
 export function bucketOfThread(thread) {
@@ -207,6 +233,11 @@ export function reduce(state, action) {
       return { ...state, theme: action.theme };
     }
 
+    case "SET_PALETTE": {
+      if (!PALETTE_SET.has(action.palette)) return state;
+      return { ...state, palette: action.palette };
+    }
+
     case "CALM_LOADING":
       return { ...state, calm: { tag: "Loading", painting: action.painting } };
 
@@ -223,13 +254,25 @@ export function reduce(state, action) {
       return { ...state, sync: { tag: "Idle" } };
 
     case "SYNC_CONNECTING":
-      return { ...state, sync: { tag: "Connecting" } };
+      return {
+        ...state,
+        sync:
+          state.sync.tag === "Offline" || state.sync.tag === "Error" || state.sync.tag === "Live"
+            ? { tag: "Reconnecting" }
+            : { tag: "Connecting" },
+      };
+
+    case "SYNC_RECONNECTING":
+      return { ...state, sync: { tag: "Reconnecting" } };
 
     case "SYNC_LIVE":
       return { ...state, sync: { tag: "Live", cursor: Number(action.cursor) || 0 } };
 
     case "SYNC_OFFLINE":
       return { ...state, sync: { tag: "Offline", error: String(action.error || "offline") } };
+
+    case "SYNC_ERROR":
+      return { ...state, sync: { tag: "Error", error: String(action.error || "sync error") } };
 
     case "NOTICE_INFO":
       return { ...state, notice: { tag: "Info", text: String(action.text || "") } };

@@ -161,6 +161,26 @@ async function runIpadSuite(browser, baseUrl) {
   await page.waitForSelector(".thread-row");
   assert.equal((await page.textContent("#to-zero-counter")).trim(), "3 to zero");
   await auditLayoutAndTouch(page, "ipad-inbox");
+
+  // Verify Smells 2 & 3 on inbox: no protocol jargon, no visible telemetry dot during Live state.
+  const inboxCheck = await page.evaluate(() => {
+    const bodyText = document.body.innerText;
+    const syncEl = document.querySelector("#sync-status");
+    const syncVisible = syncEl ? !syncEl.hidden && window.getComputedStyle(syncEl).display !== "none" : false;
+    return {
+      hasVia: /via:\s*(human|agent|public)/i.test(bodyText),
+      hasRev: /\brev\s+\d+/i.test(bodyText),
+      hasNeedsApproval: bodyText.includes("Needs approval"),
+      syncVisible,
+      palette: document.documentElement.dataset.palette,
+    };
+  });
+  assert.equal(inboxCheck.hasVia, false, "ipad-inbox must not show via: protocol jargon");
+  assert.equal(inboxCheck.hasRev, false, "ipad-inbox must not show rev N counters");
+  assert.equal(inboxCheck.hasNeedsApproval, true, "ipad-inbox should show plain Needs approval");
+  assert.equal(inboxCheck.syncVisible, false, "ipad-inbox must hide #sync-status when Live");
+  assert.equal(inboxCheck.palette, "neutral", "default palette should be neutral");
+
   await page.screenshot({ path: path.join(SHOTS_DIR, "ipad-inbox.png") });
 
   // Open Interactive Form thread by touch tap
@@ -168,11 +188,37 @@ async function runIpadSuite(browser, baseUrl) {
   await page.waitForSelector(".artifact-form");
   await auditLayoutAndTouch(page, "ipad-thread-form");
 
-  // Fill form and submit with via: human confirmation
+  // Fill form and submit with human confirmation
   await page.locator(".choice-item", { hasText: "production" }).tap();
   await page.locator(".confirm-item").tap();
   await page.locator('button[type="submit"]', { hasText: "Submit answer" }).tap();
   await page.waitForSelector(".banner-ok:not([hidden])");
+
+  // Verify Smells 2 & 5 on form thread: plain copy, no slug, no nested bordered card boxes.
+  const formCheck = await page.evaluate(() => {
+    const bodyText = document.body.innerText;
+    const okText = document.querySelector(".banner-ok")?.textContent?.trim() || "";
+    const artStyle = window.getComputedStyle(document.querySelector(".artifact"));
+    const choiceStyle = window.getComputedStyle(document.querySelector(".choice-item"));
+    const msgStyle = window.getComputedStyle(document.querySelector(".message-card"));
+    return {
+      hasVia: /via:\s*(human|agent|public)/i.test(bodyText),
+      hasRev: /\brev\s+\d+/i.test(bodyText),
+      hasSlug: bodyText.includes("release-v0-2-checklist"),
+      okText,
+      artifactBorderTop: artStyle.borderTopWidth,
+      choiceBorderTop: choiceStyle.borderTopWidth,
+      msgBorderTop: msgStyle.borderTopWidth,
+    };
+  });
+  assert.equal(formCheck.hasVia, false, "ipad-thread-form must not show via: protocol jargon");
+  assert.equal(formCheck.hasRev, false, "ipad-thread-form must not show rev N counters");
+  assert.equal(formCheck.hasSlug, false, "ipad-thread-form must not show raw thread slug");
+  assert.equal(formCheck.okText, "Response recorded.", "form submit banner should use plain copy");
+  assert.equal(formCheck.artifactBorderTop, "0px", "artifact must be flat without outer card border");
+  assert.equal(formCheck.choiceBorderTop, "0px", "choice-item must be flat without bordered box");
+  assert.equal(formCheck.msgBorderTop, "0px", "message-card must be flat without bordered box");
+
   await page.screenshot({ path: path.join(SHOTS_DIR, "ipad-thread-form.png") });
 
   // Settle this thread, then settle remaining 2 inbox threads to reach 0 to zero
@@ -243,12 +289,20 @@ async function runIphoneSuite(browser, baseUrl) {
   await page.waitForSelector(".artifact-gallery");
   await auditLayoutAndTouch(page, "iphone-gallery");
 
-  // Open drawer, switch to Settings, verify touch targets, toggle Dark theme cleanly, then switch back to Light & Inbox
+  // Open drawer, switch to Settings, verify touch targets, toggle Palette & Theme cleanly, then switch back
   await page.locator("#menu-btn").tap();
   await page.waitForSelector("#sidebar.is-open");
   await page.locator("#nav-settings-btn").tap();
   await page.waitForSelector(".settings-view");
   await auditLayoutAndTouch(page, "iphone-settings");
+  await page.locator(".palette-options button", { hasText: "Warm" }).tap();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.palette), "warm");
+  const warmBg = await page.evaluate(() => window.getComputedStyle(document.body).backgroundColor);
+  assert.equal(warmBg, "rgb(250, 246, 241)", "warm light palette background should be #faf6f1");
+  await page.locator(".palette-options button", { hasText: "Neutral" }).tap();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.palette), "neutral");
+  const neutralBg = await page.evaluate(() => window.getComputedStyle(document.body).backgroundColor);
+  assert.equal(neutralBg, "rgb(255, 255, 255)", "neutral light palette background should be #ffffff");
   await page.locator(".theme-options button", { hasText: "Dark" }).tap();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
   await page.locator(".theme-options button", { hasText: "Light" }).tap();
@@ -539,13 +593,20 @@ async function runLiveModeWebKitSuite(browser) {
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
   try {
-    // Open live mode (no ?demo=1), paste token in Settings, save, and confirm live SSE ticket + threads load.
+    // Open live mode (no ?demo=1): initially unauthenticated -> #sync-status visible as Offline.
     await page.goto(`${url}/`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "offline");
+    const offlineVisible = await page.evaluate(() => !document.querySelector("#sync-status")?.hidden);
+    assert.equal(offlineVisible, true, "sync-status must be visible when Offline");
+
+    // Paste token in Settings, save, and confirm live SSE ticket connects and #sync-status hides cleanly.
     await page.locator("#nav-settings-btn").tap();
     await page.waitForSelector(".token-form");
     await page.locator('.token-form input[type="password"]').fill(expectedToken);
     await page.locator('.token-form button[type="submit"]').tap();
     await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "live");
+    const liveHidden = await page.evaluate(() => Boolean(document.querySelector("#sync-status")?.hidden));
+    assert.equal(liveHidden, true, "sync-status must be hidden when Live");
     await auditLayoutAndTouch(page, "ipad-live-settings");
 
     // Navigate to Inbox and open live diff thread (no embedded artifact; fetched via /api/artifacts/art-diff).
@@ -564,7 +625,7 @@ async function runLiveModeWebKitSuite(browser) {
     const hunk1Pending = await page.evaluate(() => document.querySelectorAll(".diff-hunk")[1]?.classList.contains("diff-pending"));
     assert.equal(hunk1Pending, true, "rejected 403 hunk review must not fake local state");
 
-    // Open live form thread -> submit answer -> verify server_rev advances and NO fake approved via: human badge appears!
+    // Open live form thread -> submit answer -> verify server_rev advances and NO fake Approved badge appears!
     await page.locator("button", { hasText: "Back" }).tap();
     await page.locator('.thread-row[data-thread-id="thr-form"] .thread-row-main').tap();
     await page.waitForSelector(".artifact-form");
@@ -572,8 +633,9 @@ async function runLiveModeWebKitSuite(browser) {
     await page.locator(".confirm-item").tap();
     await page.locator('button[type="submit"]', { hasText: "Submit answer" }).tap();
     await page.waitForSelector(".banner-ok:not([hidden])");
-    const metaText = await page.textContent(".thread-meta-bar");
-    assert.equal(metaText.includes("approved via: human"), false, "form submit must never fake thread approval");
+    const metaText = (await page.textContent(".thread-meta-bar")) || "";
+    assert.equal(metaText.includes("Approved"), false, "form submit must never fake thread approval");
+    assert.equal(metaText.includes("via: human"), false, "thread-meta-bar must not leak via: human");
 
     // Open live gallery thread -> tap Pick -> verify API persistence.
     await page.locator("button", { hasText: "Back" }).tap();

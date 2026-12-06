@@ -3,8 +3,8 @@
   "short_name": "Postbox",
   "start_url": "./",
   "display": "standalone",
-  "background_color": "#faf6f1",
-  "theme_color": "#faf6f1",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
   "icons": [
     {
       "src": "./icon.svg",

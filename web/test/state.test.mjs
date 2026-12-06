@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 
 import {
   BUCKETS,
+  DEFAULT_PALETTE,
+  PALETTES,
   bucketCounts,
   bucketOfThread,
   createInitialState,
   mapKeyToAction,
   reduce,
+  syncDisplayOf,
   visibleThreads,
 } from "../src/state.js";
 
@@ -58,7 +61,20 @@ test("initial state has closed view, calm, sync, and drawer defaults", () => {
   assert.deepEqual(s.sync, { tag: "Idle" });
   assert.equal(s.drawerOpen, false);
   assert.equal(s.theme, "system");
+  assert.equal(s.palette, DEFAULT_PALETTE);
+  assert.deepEqual(PALETTES, ["neutral", "warm"]);
   assert.deepEqual(BUCKETS, ["inbox", "working", "snoozed", "settled"]);
+});
+
+test("reducer switches palette between neutral and warm and ignores invalid values", () => {
+  let s = createInitialState();
+  assert.equal(s.palette, "neutral");
+  s = reduce(s, { type: "SET_PALETTE", palette: "warm" });
+  assert.equal(s.palette, "warm");
+  s = reduce(s, { type: "SET_PALETTE", palette: "neon" });
+  assert.equal(s.palette, "warm");
+  s = reduce(s, { type: "SET_PALETTE", palette: "neutral" });
+  assert.equal(s.palette, "neutral");
 });
 
 test("bucketOfThread maps every closed ThreadState phase to a GTD bucket", () => {
@@ -117,16 +133,33 @@ test("reducer handles calm watercolor lifecycle transitions cleanly", () => {
   assert.deepEqual(s.calm, { tag: "Hidden" });
 });
 
-test("reducer handles sync lifecycle transitions (Idle -> Connecting -> Live -> Offline)", () => {
+test("reducer handles sync lifecycle transitions (Idle -> Connecting -> Live -> Offline -> Reconnecting)", () => {
   let s = createInitialState();
+  assert.equal(syncDisplayOf(s.sync).visible, false);
+
   s = reduce(s, { type: "SYNC_CONNECTING" });
   assert.deepEqual(s.sync, { tag: "Connecting" });
+  assert.equal(syncDisplayOf(s.sync).visible, false);
 
   s = reduce(s, { type: "SYNC_LIVE", cursor: 42 });
   assert.deepEqual(s.sync, { tag: "Live", cursor: 42 });
+  assert.equal(syncDisplayOf(s.sync).visible, false);
+  assert.equal(syncDisplayOf(s.sync).attr, "live");
 
   s = reduce(s, { type: "SYNC_OFFLINE", error: "connection lost" });
   assert.deepEqual(s.sync, { tag: "Offline", error: "connection lost" });
+  assert.equal(syncDisplayOf(s.sync).visible, true);
+  assert.match(syncDisplayOf(s.sync).text, /Offline/i);
+
+  s = reduce(s, { type: "SYNC_CONNECTING" });
+  assert.deepEqual(s.sync, { tag: "Reconnecting" });
+  assert.equal(syncDisplayOf(s.sync).visible, true);
+  assert.equal(syncDisplayOf(s.sync).text, "Reconnecting...");
+
+  s = reduce(s, { type: "SYNC_ERROR", error: "auth expired" });
+  assert.deepEqual(s.sync, { tag: "Error", error: "auth expired" });
+  assert.equal(syncDisplayOf(s.sync).visible, true);
+  assert.match(syncDisplayOf(s.sync).text, /auth expired/);
 });
 
 test("reducer updates thread phase via THREAD_UPDATED and returns to inbox zero cleanly", () => {
@@ -197,7 +230,8 @@ test("keyboard shortcut dispatcher maps j/k/Enter/c/s/e///Escape accurately", ()
 test("state machine stays invariant under randomized action sequences (property check)", () => {
   const validViews = new Set(["Queue", "Thread", "Search", "Settings"]);
   const validCalms = new Set(["Hidden", "Loading", "Ready", "Fallback"]);
-  const validSyncs = new Set(["Idle", "Connecting", "Live", "Offline"]);
+  const validSyncs = new Set(["Idle", "Connecting", "Reconnecting", "Live", "Offline", "Error"]);
+  const validPalettes = new Set(["neutral", "warm"]);
   const actions = [
     { type: "THREADS_LOADED", threads: sampleThreads() },
     { type: "NAVIGATE_BUCKET", bucket: "inbox" },
@@ -210,11 +244,16 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "OPEN_THREAD", id: "t-1" },
     { type: "OPEN_SEARCH", query: "audit" },
     { type: "OPEN_SETTINGS" },
+    { type: "SET_PALETTE", palette: "warm" },
+    { type: "SET_PALETTE", palette: "neutral" },
+    { type: "SET_PALETTE", palette: "invalid" },
     { type: "DRAWER_TOGGLE" },
     { type: "CLOSE_OR_BACK" },
     { type: "SYNC_CONNECTING" },
+    { type: "SYNC_RECONNECTING" },
     { type: "SYNC_LIVE", cursor: 7 },
     { type: "SYNC_OFFLINE", error: "timeout" },
+    { type: "SYNC_ERROR", error: "denied" },
     { type: "CALM_LOADING", painting: { id: "p-1" } },
     { type: "CALM_READY", painting: { id: "p-1" } },
     { type: "CALM_FALLBACK", painting: { id: "p-1" } },
@@ -229,6 +268,7 @@ test("state machine stays invariant under randomized action sequences (property 
     assert.ok(validViews.has(s.view.tag));
     assert.ok(validCalms.has(s.calm.tag));
     assert.ok(validSyncs.has(s.sync.tag));
+    assert.ok(validPalettes.has(s.palette));
     assert.equal(typeof s.drawerOpen, "boolean");
     assert.ok(s.selectedIndex >= 0);
   }

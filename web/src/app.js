@@ -9,6 +9,7 @@ import {
 } from "./api.js";
 import { createCalmController } from "./calm.js";
 import {
+  formatMessageBody,
   renderDashboardArtifact,
   renderDiffArtifact,
   renderFormArtifact,
@@ -17,20 +18,29 @@ import {
 } from "./renderers.js";
 import {
   BUCKETS,
+  DEFAULT_PALETTE,
+  PALETTES,
   THEMES,
   bucketCounts,
   createInitialState,
   mapKeyToAction,
   reduce,
+  syncDisplayOf,
   visibleThreads,
 } from "./state.js";
 
 const THEME_STORAGE_KEY = "postbox_theme";
+const PALETTE_STORAGE_KEY = "postbox_palette";
 const BUCKET_LABELS = {
   inbox: "Inbox",
   working: "Working",
   snoozed: "Snoozed",
   settled: "Settled",
+};
+const COMMAND_NOTICE_LABELS = {
+  claim: "Claimed thread.",
+  snooze: "Snoozed thread.",
+  settle: "Settled thread.",
 };
 
 function readStoredTheme() {
@@ -45,6 +55,24 @@ function readStoredTheme() {
 function writeStoredTheme(theme) {
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function readStoredPalette(queryPalette) {
+  if (PALETTES.includes(queryPalette)) return queryPalette;
+  try {
+    const val = window.localStorage.getItem(PALETTE_STORAGE_KEY);
+    return PALETTES.includes(val) ? val : DEFAULT_PALETTE;
+  } catch {
+    return DEFAULT_PALETTE;
+  }
+}
+
+function writeStoredPalette(palette) {
+  try {
+    window.localStorage.setItem(PALETTE_STORAGE_KEY, palette);
   } catch {
     // Ignore storage errors.
   }
@@ -77,12 +105,17 @@ const demoMode = params.get("demo") === "1";
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
 const api = createApiClient({ demoMode });
-let state = createInitialState({ theme: readStoredTheme(), demoMode });
+let state = createInitialState({
+  theme: readStoredTheme(),
+  palette: readStoredPalette(params.get("palette")),
+  demoMode,
+});
 const artifactLoadsInFlight = new Set();
 let unsubscribeEvents = null;
 
 const dom = {
   sidebar: document.getElementById("sidebar"),
+  sidebarFoot: document.getElementById("sidebar-foot"),
   backdrop: document.getElementById("drawer-backdrop"),
   menuBtn: document.getElementById("menu-btn"),
   drawerCloseBtn: document.getElementById("drawer-close-btn"),
@@ -104,9 +137,19 @@ function isDarkActive() {
 
 function applyThemeAttribute() {
   document.documentElement.dataset.theme = state.theme;
+  document.documentElement.dataset.palette = state.palette;
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute("content", isDarkActive() ? "#191715" : "#faf6f1");
+    const dark = isDarkActive();
+    const color =
+      state.palette === "warm"
+        ? dark
+          ? "#191715"
+          : "#faf6f1"
+        : dark
+          ? "#1a1a1d"
+          : "#ffffff";
+    metaTheme.setAttribute("content", color);
   }
 }
 
@@ -121,6 +164,10 @@ function dispatch(action) {
   state = reduce(state, action);
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);
+    applyThemeAttribute();
+  }
+  if (state.palette !== prev.palette) {
+    writeStoredPalette(state.palette);
     applyThemeAttribute();
   }
   render();
@@ -207,7 +254,7 @@ async function runThreadCommand(threadId, action) {
     if (state.view.tag === "Queue" && state.view.bucket === "inbox" && counts.inbox === 0) {
       dispatch({ type: "NOTICE_CLEAR" });
     } else {
-      dispatch({ type: "NOTICE_INFO", text: `Updated thread (${action}).` });
+      dispatch({ type: "NOTICE_INFO", text: COMMAND_NOTICE_LABELS[action] || "Updated thread." });
     }
   } catch (err) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Command failed." });
@@ -248,7 +295,7 @@ function renderSidebar() {
     btn.setAttribute("aria-current", active ? "page" : "false");
 
     const label = el("span", "nav-label", BUCKET_LABELS[bucket]);
-    const count = el("span", "nav-count mono-meta", String(counts[bucket]));
+    const count = el("span", "nav-count", String(counts[bucket]));
     btn.append(label, count);
     btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_BUCKET", bucket }));
     dom.navList.append(btn);
@@ -257,23 +304,13 @@ function renderSidebar() {
   dom.searchNavBtn.classList.toggle("is-active", state.view.tag === "Search");
   dom.settingsNavBtn.classList.toggle("is-active", state.view.tag === "Settings");
 
-  // Sync status
-  const sync = state.sync;
-  if (demoMode) {
-    dom.syncBadge.textContent = sync.tag === "Live" ? `Demo · live #${sync.cursor}` : "Demo mode";
-    dom.syncBadge.dataset.sync = "live";
-  } else if (sync.tag === "Live") {
-    dom.syncBadge.textContent = `Live · #${sync.cursor}`;
-    dom.syncBadge.dataset.sync = "live";
-  } else if (sync.tag === "Connecting") {
-    dom.syncBadge.textContent = "Connecting";
-    dom.syncBadge.dataset.sync = "connecting";
-  } else if (sync.tag === "Offline") {
-    dom.syncBadge.textContent = `Offline · ${sync.error}`;
-    dom.syncBadge.dataset.sync = "offline";
-  } else {
-    dom.syncBadge.textContent = "Idle";
-    dom.syncBadge.dataset.sync = "idle";
+  // Sync status: hidden during normal Idle / Live operation; shown only on exceptional states.
+  const syncDisplay = syncDisplayOf(state.sync);
+  dom.syncBadge.dataset.sync = syncDisplay.attr;
+  dom.syncBadge.textContent = syncDisplay.text;
+  dom.syncBadge.hidden = !syncDisplay.visible;
+  if (dom.sidebarFoot) {
+    dom.sidebarFoot.hidden = !syncDisplay.visible;
   }
 
   // Mobile drawer state
@@ -358,16 +395,13 @@ function renderQueueView() {
     top.append(el("span", "thread-title", thread.title));
 
     const meta = el("div", "thread-row-meta");
-    if (thread.artifact_kind) {
-      meta.append(el("span", "badge", thread.artifact_kind));
-    }
     if (thread.record?.approval?.pending) {
-      meta.append(el("span", "badge badge-human", "via: human"));
+      meta.append(el("span", "meta-status meta-status-approval", "Needs approval"));
     }
     if (thread.record?.state?.owner) {
-      meta.append(el("span", "mono-meta", thread.record.state.owner));
+      meta.append(el("span", "meta-text", thread.record.state.owner));
     }
-    meta.append(el("span", "mono-meta", formatAge(thread.updated_at)));
+    meta.append(el("span", "meta-text", formatAge(thread.updated_at)));
     top.append(meta);
 
     mainBtn.append(top);
@@ -448,7 +482,10 @@ function renderArtifactForThread(thread) {
                 artifact: { ...(latest.artifact || art), conflict: { server_rev: result.server_rev } },
               },
             });
-            dispatch({ type: "NOTICE_ERROR", text: `Revision conflict: reload rev ${result.server_rev}.` });
+            dispatch({
+              type: "NOTICE_ERROR",
+              text: "This form changed before you submitted. Review the updated version and submit again.",
+            });
             return;
           }
 
@@ -606,17 +643,15 @@ function renderThreadView() {
   toolbar.append(backBtn, cmdGroup);
   wrap.append(toolbar);
 
-  const meta = el("div", "thread-meta-bar");
-  meta.append(
-    el("span", "badge", thread.record?.state?.phase || "inbox"),
-    el("span", "mono-meta", thread.slug || thread.id),
-  );
   if (thread.record?.approval?.approved_by === "human") {
-    meta.append(el("span", "badge badge-human", "approved via: human"));
+    const meta = el("div", "thread-meta-bar");
+    meta.append(el("span", "meta-status meta-status-approved", "Approved"));
+    wrap.append(meta);
   } else if (thread.record?.approval?.pending) {
-    meta.append(el("span", "badge badge-human", "approval pending · via: human"));
+    const meta = el("div", "thread-meta-bar");
+    meta.append(el("span", "meta-status meta-status-approval", "Needs approval"));
+    wrap.append(meta);
   }
-  wrap.append(meta);
 
   const artifactNode = renderArtifactForThread(thread);
   if (artifactNode) {
@@ -632,15 +667,14 @@ function renderThreadView() {
     const item = el("article", "message-card");
     const mHead = el("div", "message-head");
     mHead.append(
-      el("strong", null, m.author || "unknown"),
-      el("span", `badge ${m.via === "human" ? "badge-human" : ""}`, `via: ${m.via || "public"}`),
-      el("span", "mono-meta", formatAge(m.created_at)),
+      el("strong", "message-author", m.author || "unknown"),
+      el("span", "meta-text", formatAge(m.created_at)),
     );
-    item.append(mHead, el("p", "message-body", m.body));
+    item.append(mHead, el("p", "message-body", formatMessageBody(m.body)));
     msgList.append(item);
   }
   if ((thread.messages || []).length === 0) {
-    msgList.append(el("p", "mono-meta", "No messages yet."));
+    msgList.append(el("p", "meta-text", "No messages yet."));
   }
   msgSection.append(msgList);
 
@@ -729,9 +763,12 @@ function renderSettingsView() {
 
   const wrap = el("div", "settings-view");
 
-  // Theme selector
+  // Appearance: Theme & Palette selectors
   const themeSection = el("section", "settings-card");
   themeSection.append(el("h3", "section-heading", "Appearance"));
+
+  const themeSub = el("div", "settings-sub");
+  themeSub.append(el("span", "settings-sub-label", "Theme"));
   const themeGroup = el("div", "theme-options");
   for (const t of THEMES) {
     const labelText = t.charAt(0).toUpperCase() + t.slice(1);
@@ -741,7 +778,22 @@ function renderSettingsView() {
     btn.addEventListener("click", () => dispatch({ type: "SET_THEME", theme: t }));
     themeGroup.append(btn);
   }
-  themeSection.append(themeGroup);
+  themeSub.append(themeGroup);
+
+  const paletteSub = el("div", "settings-sub");
+  paletteSub.append(el("span", "settings-sub-label", "Palette"));
+  const paletteGroup = el("div", "palette-options");
+  for (const p of PALETTES) {
+    const labelText = p.charAt(0).toUpperCase() + p.slice(1);
+    const btn = el("button", `btn ${state.palette === p ? "btn-primary" : "btn-secondary"}`, labelText);
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", state.palette === p ? "true" : "false");
+    btn.addEventListener("click", () => dispatch({ type: "SET_PALETTE", palette: p }));
+    paletteGroup.append(btn);
+  }
+  paletteSub.append(paletteGroup);
+
+  themeSection.append(themeSub, paletteSub);
   wrap.append(themeSection);
 
   // API token setting
@@ -750,7 +802,7 @@ function renderSettingsView() {
   tokenSection.append(el("h3", "section-heading", "Access token"));
   const tokenStatus = el(
     "p",
-    "mono-meta",
+    "meta-text",
     storedToken ? "Token saved in browser storage." : "No token saved.",
   );
   const tokenForm = el("form", "token-form");
