@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="system">
+<html lang="en" data-theme="system" data-palette="neutral">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#faf6f1">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="Postbox inbox, threads, and artifact workspace.">
   <title>Postbox</title>
   <link rel="manifest" href="./manifest.webmanifest">
@@ -31,7 +31,7 @@
         </button>
       </div>
 
-      <nav id="bucket-nav" class="nav-group" aria-label="GTD buckets"></nav>
+      <nav id="bucket-nav" class="nav-group" aria-label="Queues"></nav>
 
       <div class="nav-divider" role="separator"></div>
 
@@ -45,8 +45,8 @@
         </button>
       </div>
 
-      <div class="sidebar-foot">
-        <span id="sync-status" class="sync-status mono-meta" data-sync="idle">Idle</span>
+      <div id="sidebar-foot" class="sidebar-foot" hidden>
+        <span id="sync-status" class="sync-status" data-sync="idle" hidden></span>
       </div>
     </aside>
 
@@ -59,7 +59,7 @@
             </svg>
           </button>
           <h1 id="page-title" class="page-title">Inbox</h1>
-          <span id="to-zero-counter" class="zero-counter mono-meta">0 to zero</span>
+          <span id="to-zero-counter" class="zero-counter">0 to zero</span>
         </div>
 
         <div class="topbar-right">

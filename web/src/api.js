@@ -294,8 +294,8 @@ function buildDemoFixtures() {
             {
               id: "confirm",
               kind: "confirm",
-              label: "Human approval",
-              statement: "Approve release promotion as human principal (via: human)",
+              label: "Approval",
+              statement: "Approve release promotion",
               required: true,
             },
           ],
@@ -467,7 +467,7 @@ function buildDemoFixtures() {
           kpis: [
             { label: "Threads settled", value: "128", delta: "+14% vs prior week" },
             { label: "Median triage", value: "6m 12s", delta: "-1m 40s" },
-            { label: "Human approvals", value: "19", delta: "100% via: human" },
+            { label: "Human approvals", value: "19", delta: "All verified" },
             { label: "RPC latency p95", value: "2.3 ms", delta: "Unix socket" },
           ],
           table: {
@@ -481,8 +481,8 @@ function buildDemoFixtures() {
           timeline: [
             { at: "00:00", label: "Agent posts artifact", detail: "Thread enters Inbox phase" },
             { at: "00:04", label: "Human reviews diff", detail: "2 hunks accepted" },
-            { at: "00:08", label: "Human approves gate", detail: "Stamped via: human" },
-            { at: "00:12", label: "Thread settled", detail: "Inbox reaches 0 to zero" },
+            { at: "00:08", label: "Human approves gate", detail: "Approval recorded" },
+            { at: "00:12", label: "Thread settled", detail: "Inbox cleared" },
           ],
         },
       },
@@ -732,7 +732,7 @@ export function createApiClient({
               (t.summary || "").toLowerCase().includes(q) ||
               (t.artifact?.markdown || "").toLowerCase().includes(q),
           )
-          .map((t) => ({ thread_id: t.id, title: t.title, snippet: t.summary || t.slug }));
+          .map((t) => ({ thread_id: t.id, title: t.title, snippet: t.summary || "" }));
       },
       subscribeEvents({ onConnecting, onLive }) {
         onConnecting?.();

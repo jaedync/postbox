@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   applyDiffDecision,
+  formatConfirmStatement,
+  formatMessageBody,
   paginateGallery,
   parseInlineTokens,
   parseMarkdownBlocks,
@@ -111,4 +113,17 @@ test("paginateGallery slices items and clamps page bounds", () => {
   const pEnd = paginateGallery(items, 99, 3);
   assert.deepEqual(pEnd.slice, [7]);
   assert.equal(pEnd.page, 2);
+});
+
+test("formatConfirmStatement and formatMessageBody strip protocol jargon cleanly", () => {
+  assert.equal(
+    formatConfirmStatement("Approve release promotion as human principal (via: human)"),
+    "Approve release promotion",
+  );
+  assert.equal(formatConfirmStatement("Approve as human principal (via: human)"), "Confirm approval");
+  assert.equal(formatConfirmStatement(""), "Confirm approval");
+  assert.equal(formatConfirmStatement("Approve release promotion"), "Approve release promotion");
+
+  assert.equal(formatMessageBody("Submitted form answers (rev 2) via: human."), "Submitted response.");
+  assert.equal(formatMessageBody("All 142 tests passed."), "All 142 tests passed.");
 });

@@ -134,6 +134,25 @@ export function parseInlineTokens(text) {
   return tokens;
 }
 
+export function formatConfirmStatement(raw) {
+  const cleaned = String(raw || "")
+    .replace(/\s+as human principal\s*\(via:\s*human\)\s*$/i, "")
+    .replace(/\s*\(via:\s*human\)\s*$/i, "")
+    .trim();
+  if (!cleaned || /^approve$/i.test(cleaned)) {
+    return "Confirm approval";
+  }
+  return cleaned;
+}
+
+export function formatMessageBody(raw) {
+  const text = String(raw ?? "");
+  if (/^Submitted form answers \(rev \d+\) via:\s*human\.?$/i.test(text.trim())) {
+    return "Submitted response.";
+  }
+  return text;
+}
+
 export function validateFormSubmission(schema, values) {
   const errors = [];
   const fields = Array.isArray(schema?.fields) ? schema.fields : [];
@@ -141,12 +160,13 @@ export function validateFormSubmission(schema, values) {
     const kind = field.kind ?? field.type;
     const val = values[field.id];
     if (!field.required) continue;
+    const label = field.label || field.id;
     if (kind === "confirm" && val !== true) {
-      errors.push({ field: field.id, message: "Confirmation required." });
+      errors.push({ field: field.id, label, message: "Confirmation required." });
     } else if (kind === "multi" && (!Array.isArray(val) || val.length === 0)) {
-      errors.push({ field: field.id, message: "Select at least one option." });
+      errors.push({ field: field.id, label, message: "Select at least one option." });
     } else if (kind !== "confirm" && kind !== "multi" && (val === undefined || val === null || String(val).trim() === "")) {
-      errors.push({ field: field.id, message: "Value required." });
+      errors.push({ field: field.id, label, message: "Value required." });
     }
   }
   if (errors.length > 0) {
@@ -287,7 +307,7 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
     drawer.hidden = anchorComments.length === 0;
     for (const c of anchorComments) {
       const item = makeEl("div", "md-comment-item");
-      item.append(makeEl("span", "md-comment-author", `${c.author} (${c.via})`), makeEl("p", null, c.body));
+      item.append(makeEl("span", "md-comment-author", c.author || "you"), makeEl("p", null, c.body));
       drawer.append(item);
     }
 
@@ -328,7 +348,7 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
   return root;
 }
 
-// 2. Interactive Form renderer with via: human indicator and server_rev conflict handling
+// 2. Interactive Form renderer with optimistic server_rev conflict handling
 export function renderFormArtifact(artifact, { onSubmit, onReload }) {
   const root = makeEl("section", "artifact artifact-form");
   const values = { ...(artifact.answers || {}) };
@@ -342,16 +362,16 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
     }
   }
 
-  const head = makeEl("div", "form-authority-bar");
-  const badge = makeEl("span", "badge badge-human", "via: human");
-  const rev = makeEl("span", "mono-meta", `rev ${artifact.server_rev ?? 1}`);
-  head.append(badge, rev);
-  root.append(head);
+  if (artifact.description) {
+    root.append(makeEl("p", "form-description", artifact.description));
+  }
 
   const conflictBox = makeEl("div", "banner banner-error");
   conflictBox.hidden = !artifact.conflict;
   if (artifact.conflict) {
-    conflictBox.append(makeEl("span", null, `Revision conflict: server is at rev ${artifact.conflict.server_rev}.`));
+    conflictBox.append(
+      makeEl("span", null, "This form changed before you submitted. Review the updated version and submit again."),
+    );
     const reloadBtn = makeEl("button", "btn btn-secondary", "Reload form");
     reloadBtn.type = "button";
     reloadBtn.addEventListener("click", () => onReload?.());
@@ -366,7 +386,7 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
   const submittedBox = makeEl("div", "banner banner-ok");
   submittedBox.hidden = !artifact.submittedAt;
   if (artifact.submittedAt) {
-    submittedBox.textContent = `Submitted via: human at rev ${artifact.server_rev ?? 1}.`;
+    submittedBox.textContent = "Response recorded.";
   }
   root.append(submittedBox);
 
@@ -380,33 +400,41 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
 
     if (fieldKind === "choice") {
       const list = makeEl("div", "choice-list");
+      const choiceLabels = [];
       for (const opt of field.options || []) {
-        const label = makeEl("label", "choice-item");
+        const isChecked = values[field.id] === opt;
+        const label = makeEl("label", `choice-item ${isChecked ? "is-checked" : ""}`);
         const input = document.createElement("input");
         input.type = "radio";
         input.name = `field-${field.id}`;
         input.value = opt;
-        input.checked = values[field.id] === opt;
+        input.checked = isChecked;
         input.addEventListener("change", () => {
           values[field.id] = opt;
+          for (const item of choiceLabels) {
+            item.label.classList.toggle("is-checked", item.opt === opt);
+          }
         });
         label.append(input, makeEl("span", null, opt));
+        choiceLabels.push({ label, opt });
         list.append(label);
       }
       group.append(list);
     } else if (fieldKind === "multi") {
       const list = makeEl("div", "choice-list");
       for (const opt of field.options || []) {
-        const label = makeEl("label", "choice-item");
+        const isChecked = Array.isArray(values[field.id]) && values[field.id].includes(opt);
+        const label = makeEl("label", `choice-item ${isChecked ? "is-checked" : ""}`);
         const input = document.createElement("input");
         input.type = "checkbox";
         input.value = opt;
-        input.checked = Array.isArray(values[field.id]) && values[field.id].includes(opt);
+        input.checked = isChecked;
         input.addEventListener("change", () => {
           const set = new Set(values[field.id] || []);
           if (input.checked) set.add(opt);
           else set.delete(opt);
           values[field.id] = [...set];
+          label.classList.toggle("is-checked", input.checked);
         });
         label.append(input, makeEl("span", null, opt));
         list.append(label);
@@ -424,7 +452,7 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
       range.step = "1";
       range.value = String(values[field.id]);
       range.setAttribute("aria-label", field.label);
-      const readout = makeEl("span", "mono-meta scale-value", `${values[field.id]} / ${max}`);
+      const readout = makeEl("span", "meta-text scale-value", `${values[field.id]} / ${max}`);
       range.addEventListener("input", () => {
         values[field.id] = Number(range.value);
         readout.textContent = `${range.value} / ${max}`;
@@ -442,14 +470,16 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
       });
       group.append(area);
     } else if (fieldKind === "confirm") {
-      const label = makeEl("label", "choice-item confirm-item");
+      const isChecked = Boolean(values[field.id]);
+      const label = makeEl("label", `choice-item confirm-item ${isChecked ? "is-checked" : ""}`);
       const input = document.createElement("input");
       input.type = "checkbox";
-      input.checked = Boolean(values[field.id]);
+      input.checked = isChecked;
       input.addEventListener("change", () => {
         values[field.id] = input.checked;
+        label.classList.toggle("is-checked", input.checked);
       });
-      label.append(input, makeEl("span", null, field.statement || "Approve as human principal (via: human)"));
+      label.append(input, makeEl("span", null, formatConfirmStatement(field.statement)));
       group.append(label);
     }
 
@@ -466,7 +496,7 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
     e.preventDefault();
     const check = validateFormSubmission(artifact, values);
     if (!check.ok) {
-      errorBox.textContent = check.errors.map((err) => `${err.field}: ${err.message}`).join(" ");
+      errorBox.textContent = check.errors.map((err) => `${err.label || err.field}: ${err.message}`).join(" ");
       errorBox.hidden = false;
       return;
     }
@@ -516,7 +546,10 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
       head.append(makeEl("span", "mono-meta", hunk.header));
 
       const controls = makeEl("div", "diff-hunk-actions");
-      const statusBadge = makeEl("span", "badge", state);
+      if (state === "accepted" || state === "rejected") {
+        const label = state === "accepted" ? "Accepted" : "Rejected";
+        controls.append(makeEl("span", `diff-status diff-status-${state}`, label));
+      }
       const acceptBtn = makeEl("button", `btn btn-secondary ${state === "accepted" ? "is-active" : ""}`, "Accept");
       const rejectBtn = makeEl("button", `btn btn-quiet ${state === "rejected" ? "is-active" : ""}`, "Reject");
       acceptBtn.type = "button";
@@ -543,7 +576,7 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
       rejectBtn.addEventListener("click", () => {
         void runDecision("rejected");
       });
-      controls.append(statusBadge, acceptBtn, rejectBtn);
+      controls.append(acceptBtn, rejectBtn);
       head.append(controls);
       card.append(head);
 
