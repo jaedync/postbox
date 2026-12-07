@@ -45,17 +45,16 @@ const WIDE_BREAKPOINT = 1024;
 const RESIZE_KEY_STEP = 24;
 
 const MAIL_FILTER_LABELS = {
-  needs_you: "Needs you",
-  all: "All",
+  inbox: "Inbox",
   snoozed: "Snoozed",
-  settled: "Settled",
+  all: "All",
   trash: "Trash",
 };
 
 const EMPTY_FILTER_MESSAGES = {
-  all: "No threads yet.",
+  inbox: "Inbox is clear.",
   snoozed: "No snoozed threads.",
-  settled: "No settled threads.",
+  all: "No threads yet.",
   trash: "Trash is empty.",
 };
 
@@ -63,7 +62,6 @@ const QUICK_REACTIONS = ["👍", "👀", "✅", "🎉", "🤔", "❤️"];
 
 const COMMAND_NOTICE_LABELS = {
   snooze: "Snoozed thread.",
-  settle: "Settled thread.",
 };
 
 function readStoredTheme() {
@@ -325,7 +323,6 @@ function buildPaletteCommands() {
       id: "act-new-thread",
       group: "Actions",
       title: "New thread",
-      subtitle: "Start a forum thread or assign work to an agent",
       shortcut: "c",
       keywords: "compose create post topic",
       run: () => dispatch({ type: "COMPOSER_OPEN" }),
@@ -336,7 +333,6 @@ function buildPaletteCommands() {
       id: `mail-${filter}`,
       group: "Mail",
       title: MAIL_FILTER_LABELS[filter],
-      subtitle: `Filter Mail by ${MAIL_FILTER_LABELS[filter]}`,
       keywords: `mail filter queue ${filter}`,
       run: () => dispatch({ type: "NAVIGATE_MAIL", filter }),
     });
@@ -345,7 +341,7 @@ function buildPaletteCommands() {
     id: "view-agents",
     group: "Agents",
     title: "Agents",
-    subtitle: "Live agent conversations, active threads, and fleet",
+    subtitle: "Conversations, active threads, and fleet",
     keywords: "agents fleet peers activity conversations",
     run: () => dispatch({ type: "OPEN_AGENTS" }),
   });
@@ -361,15 +357,6 @@ function buildPaletteCommands() {
         shortcut: "s",
         keywords: "later defer",
         run: () => void runThreadCommand(active.id, "snooze"),
-      },
-      {
-        id: "act-settle",
-        group: "Actions",
-        title: "Settle",
-        subtitle: active.title,
-        shortcut: "e",
-        keywords: "done archive finish",
-        run: () => void runThreadCommand(active.id, "settle"),
       },
       {
         id: "act-trash",
@@ -388,8 +375,7 @@ function buildPaletteCommands() {
       id: "act-search",
       group: "Actions",
       title: "Search",
-      subtitle: "Search threads and artifacts",
-      keywords: "find query",
+      keywords: "find query threads artifacts",
       run: () => dispatch({ type: "OPEN_SEARCH", query: "" }),
     },
     {
@@ -408,7 +394,7 @@ function buildPaletteCommands() {
       id: `theme-${t}`,
       group: "Appearance",
       title: `Theme: ${label}`,
-      subtitle: state.theme === t ? "Active" : `Switch to ${label} theme`,
+      subtitle: state.theme === t ? "Active" : "",
       keywords: `theme color dark light system ${t}`,
       run: () => dispatch({ type: "SET_THEME", theme: t }),
     });
@@ -448,7 +434,7 @@ function syncComposerModal() {
     // Populate route select with live peers.
     const opts = [
       { value: "waiting_agent:any", label: "Assign to any available agent" },
-      { value: "inbox:human", label: "Keep in Needs you" },
+      { value: "inbox:human", label: "Keep in Inbox" },
     ];
     for (const p of state.peers || []) {
       const handle = p.handle || p.name || p.address;
@@ -516,8 +502,8 @@ function syncCalm() {
   const filter = activeMailFilter(state);
   const shouldShow =
     (state.view.tag === "Mail" || (isWideViewport() && state.view.tag === "Thread")) &&
-    filter === "needs_you" &&
-    counts.needs_you === 0 &&
+    filter === "inbox" &&
+    counts.inbox === 0 &&
     state.sync.tag !== "AuthRequired";
   calm.sync(shouldShow, state.calm.tag);
 }
@@ -664,18 +650,18 @@ async function runThreadCommand(threadId, action) {
   try {
     const res = await api.sendCommand(threadId, action);
     const nextState =
-      res?.next?.state || { phase: action === "settle" ? "settled" : action === "snooze" ? "snoozed" : "working" };
+      res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
     dispatch({
       type: "THREAD_PHASE_CHANGED",
       id: threadId,
       state: nextState,
       approval: res?.next?.approval,
     });
-    if (state.view.tag === "Thread" && state.view.id === threadId && (action === "settle" || action === "snooze")) {
+    if (state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
     const counts = mailFilterCounts(state.threads, state.trashedThreads);
-    if (state.view.tag === "Mail" && state.view.filter === "needs_you" && counts.needs_you === 0) {
+    if (state.view.tag === "Mail" && state.view.filter === "inbox" && counts.inbox === 0) {
       dispatch({ type: "NOTICE_CLEAR" });
     } else {
       dispatch({ type: "NOTICE_INFO", text: COMMAND_NOTICE_LABELS[action] || "Updated thread." });
@@ -698,7 +684,7 @@ async function runBulkCommand(ids, action) {
     try {
       const res = await api.sendCommand(id, action);
       const nextState =
-        res?.next?.state || { phase: action === "settle" ? "settled" : action === "snooze" ? "snoozed" : "working" };
+        res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
       dispatch({
         type: "THREAD_PHASE_CHANGED",
         id,
@@ -714,7 +700,7 @@ async function runBulkCommand(ids, action) {
   if (lastError && okCount === 0) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
   } else if (okCount > 0) {
-    const verb = action === "snooze" ? "Snoozed" : "Settled";
+    const verb = action === "snooze" ? "Snoozed" : "Updated";
     dispatch({ type: "NOTICE_INFO", text: `${verb} ${okCount} ${okCount === 1 ? "thread" : "threads"}.` });
   }
 }
@@ -946,9 +932,13 @@ function reconnectEvents() {
       ) {
         lastDetailSig = null;
       }
+      if (eventName === "peer_updated") {
+        void refreshPeers();
+      }
       const needsActivity =
         eventName === "peer_activity" ||
         eventName === "peer_message" ||
+        eventName === "peer_updated" ||
         eventName === "ask_replied" ||
         eventName === "form_answered" ||
         eventName === "delivery_updated" ||
@@ -966,9 +956,9 @@ function renderSidebar() {
     dom.mailNavBtn.setAttribute("aria-current", mailActive ? "page" : "false");
   }
   if (dom.mailNavBadge) {
-    if (counts.needs_you > 0) {
+    if (counts.inbox > 0) {
       dom.mailNavBadge.hidden = false;
-      dom.mailNavBadge.textContent = String(counts.needs_you);
+      dom.mailNavBadge.textContent = String(counts.inbox);
     } else {
       dom.mailNavBadge.hidden = true;
       dom.mailNavBadge.textContent = "";
@@ -1122,10 +1112,13 @@ function renderBulkBar(bucket) {
     return b;
   };
 
+  const allVisible = visibleThreads(state);
+  const allSelected = allVisible.length > 0 && state.selectedIds.length >= allVisible.length;
+
   actions.append(
     makeBtn("Snooze", "btn-secondary", () => void runBulkCommand(ids, "snooze")),
-    makeBtn("Settle", "btn-primary", () => void runBulkCommand(ids, "settle")),
     makeBtn("Trash", "btn-danger", () => void runBulkCommand(ids, "trash")),
+    ...(allSelected ? [] : [makeBtn("Select all", "btn-quiet", () => dispatch({ type: "BULK_SELECT_ALL" }))]),
     makeBtn("Clear", "btn-quiet", () => dispatch({ type: "BULK_CLEAR" })),
   );
 
@@ -1234,20 +1227,6 @@ function renderThreadList(filter) {
       mainBtn.append(el("p", "thread-summary", previewText));
     }
     topWrap.append(mainBtn);
-
-    if (filter !== "settled" && filter !== "trash") {
-      const actions = el("div", "thread-row-actions");
-      const settleBtn = el("button", "btn btn-quiet row-settle-btn", "Settle");
-      settleBtn.type = "button";
-      settleBtn.setAttribute("aria-label", `Settle ${thread.title}`);
-      settleBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        void runThreadCommand(thread.id, "settle");
-      });
-      actions.append(settleBtn);
-      topWrap.append(actions);
-    }
-
     li.append(topWrap);
 
     if (filter === "trash") {
@@ -1517,7 +1496,7 @@ function buildAuditEventNodes(ev) {
         break;
       case "agent_settle":
       case "human_settle":
-        verb = "settled this thread";
+        verb = "marked this thread done";
         break;
       default:
         verb = "updated thread";
@@ -1532,7 +1511,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (!thread) {
     if (showBackButton) {
       const missing = el("div", "empty-state");
-      const back = el("button", "btn btn-secondary", "Back to queue");
+      const back = el("button", "btn btn-secondary", "Back to Mail");
       back.type = "button";
       back.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
       missing.append(back);
@@ -1585,17 +1564,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     snoozeBtn.type = "button";
     snoozeBtn.addEventListener("click", () => void runThreadCommand(thread.id, "snooze"));
 
-    // Keep terracotta focal accent on pending approval submit; use secondary for Settle until approved.
-    const settleCls = thread.record?.approval?.pending ? "btn btn-secondary" : "btn btn-primary";
-    const settleBtn = el("button", settleCls, "Settle");
-    settleBtn.type = "button";
-    settleBtn.addEventListener("click", () => void runThreadCommand(thread.id, "settle"));
-
     const trashBtn = el("button", "btn btn-quiet thread-trash-btn", "Trash");
     trashBtn.type = "button";
     trashBtn.addEventListener("click", () => void runTrashThreads([thread.id]));
 
-    cmdGroup.append(snoozeBtn, settleBtn, trashBtn);
+    cmdGroup.append(snoozeBtn, trashBtn);
   }
   toolbar.append(cmdGroup);
   header.append(toolbar);
@@ -1611,9 +1584,9 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     if (thread.record?.approval?.approved_by === "human") {
       phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Approved"));
     } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Needs your approval"));
+      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Approval required"));
     } else if (phase === "inbox" && deliveryInfo?.stage !== "waiting_human") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Needs you"));
+      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Inbox"));
     } else if (phase === "working") {
       const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
       phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Working · ${ownerLabel}`));
@@ -1624,7 +1597,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     } else if (phase === "snoozed") {
       phaseStrip.append(el("span", "phase-tag", "Snoozed"));
     } else if (phase === "settled") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Settled"));
+      phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Done"));
     }
     if (deliveryInfo) {
       const dPill = el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label);
@@ -1814,7 +1787,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
     replyInput.rows = 3;
-    replyInput.placeholder = "Write a reply (Markdown supported)";
+    replyInput.placeholder = "Write a reply";
     replyInput.setAttribute("aria-label", "Reply to thread");
 
     const submitReply = async () => {
@@ -2030,9 +2003,9 @@ function renderWorkspaceQueueOrThread() {
   const wide = isWideViewport();
   const filter = activeMailFilter(state);
   const list = visibleThreads(state);
-  const inboxZero = filter === "needs_you" && list.length === 0;
+  const inboxZero = filter === "inbox" && list.length === 0;
 
-  // Full-bleed quiet calm watercolor when Needs you has zero items (desktop AND mobile).
+  // Full-bleed quiet calm watercolor when Inbox has zero items (desktop AND mobile).
   if (inboxZero) {
     dom.workspacePane.classList.remove("is-split");
     dom.listPane.hidden = true;
@@ -2391,7 +2364,7 @@ function renderSettingsView() {
   const pwWarning = el(
     "div",
     "banner banner-warn",
-    "Default password is still active. Set a personal password to secure this Postbox.",
+    "Default password is active. Set a new password.",
   );
   pwWarning.id = "settings-default-pw-banner";
   pwWarning.hidden = !state.isDefaultPassword;
@@ -2588,7 +2561,7 @@ function renderSettingsView() {
   const tokenSection = el("section", "settings-card");
   tokenSection.append(el("h3", "section-heading", "Browser session token"));
   tokenSection.append(
-    el("p", "meta-text", storedToken ? "Token saved in browser storage." : "No token saved."),
+    el("p", "meta-text", storedToken ? "Saved in this browser." : "Not set."),
   );
   const tokenForm = el("form", "token-form");
   const tokenInput = el("input", "text-input");
@@ -2640,9 +2613,7 @@ function renderSettingsView() {
     ["x", "Toggle bulk select"],
     ["Enter", "Open thread"],
     ["s", "Snooze thread"],
-    ["e", "Settle thread"],
     ["Delete", "Move to Trash"],
-    ["/", "Search"],
     ["Esc", "Back or close"],
   ];
   const dl = el("dl", "shortcut-list");

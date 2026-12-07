@@ -473,7 +473,7 @@ export function renderAgentsWorkspace(
   fleetSection.setAttribute("aria-label", "Agent fleet");
 
   if (peers.length === 0) {
-    fleetSection.append(el("p", "meta-text fleet-empty", "No agents registered yet."));
+    fleetSection.append(el("p", "meta-text fleet-empty", "No agents registered."));
   } else {
     const strip = el("div", "fleet-strip");
     for (const peer of peers) {
@@ -559,7 +559,7 @@ export function renderAgentsWorkspace(
     const feedWrap = el("div", "agents-feed-wrap");
     const feedItems = filterActivityByAgent(activity, selectedAgent).sort((a, b) => b.at - a.at);
     if (feedItems.length === 0) {
-      feedWrap.append(el("div", "empty-state", "No agent activity recorded yet."));
+      feedWrap.append(el("div", "empty-state", "No agent activity yet."));
     } else {
       const stream = el("div", "exchange-stream");
       for (const item of feedItems) {
@@ -591,7 +591,7 @@ export function renderAgentsWorkspace(
     rail.append(peerHeading);
 
     if (conversations.length === 0) {
-      rail.append(el("p", "meta-text agents-rail-empty", "No direct peer exchanges yet."));
+      rail.append(el("p", "meta-text agents-rail-empty", "No peer exchanges yet."));
     } else {
       const convoList = el("div", "convo-list");
       for (const convo of conversations) {
@@ -643,7 +643,7 @@ export function renderAgentsWorkspace(
     rail.append(threadsHeading);
 
     if (agentThreads.length === 0) {
-      rail.append(el("p", "meta-text agents-rail-empty", "No active agent threads right now."));
+      rail.append(el("p", "meta-text agents-rail-empty", "No active agent threads."));
     } else {
       const tList = el("div", "agent-thread-list");
       for (const t of agentThreads) {

@@ -1,7 +1,8 @@
-// Playwright WebKit verification suite for Postbox Web PWA v0.4.
+// Playwright WebKit verification suite for Postbox Web PWA v0.5.
 // Covers Desktop (1440x900 light & dark), iPad Pro 12.9 (1024x1366, hasTouch),
 // iPhone (390x844, hasTouch), and a live-mode mock server exercising password login,
-// password status/change, minimal 3-item sidebar, inline Mail filters, delivery badges,
+// password status/change, minimal 3-item sidebar, 4 inline Mail filters (Inbox/Snoozed/All/Trash),
+// zero Settle controls, pure-vector geometric avatars, live peer_updated SSE,
 // interactive Agents workspace, and full-bleed Inbox Zero calm watercolor.
 //
 // Env overrides (optional):
@@ -131,6 +132,7 @@ function startLiveMockServer(rootDir) {
       },
     },
     answers: [],
+    peers: [{ handle: "release-bot", address: "release@agent-server", status: "online", cwd: "~/dev/postbox" }],
   };
 
   function emitSse(eventName, data) {
@@ -254,13 +256,13 @@ function startLiveMockServer(rootDir) {
 
         if (pathname === "/api/peers") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify([{ handle: "cedar-finch", address: "release@agent-server", status: "online", cwd: "~/dev/postbox" }]));
+          res.end(JSON.stringify(state.peers));
           return;
         }
 
         if (pathname === "/api/activity") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ peers: [{ handle: "cedar-finch", status: "online" }], items: [] }));
+          res.end(JSON.stringify({ peers: state.peers, items: [] }));
           return;
         }
 
@@ -335,6 +337,10 @@ function startLiveMockServer(rootDir) {
           state.thread.delivery = delivery;
           emitSse("form_answered", { thread_id: "t-live-1", delivery });
         },
+        renamePeer(nextHandle) {
+          state.peers = [{ ...state.peers[0], handle: nextHandle }];
+          emitSse("peer_updated", { address: state.peers[0].address, handle: nextHandle });
+        },
         closeAll() {
           for (const res of state.sseClients) res.end();
           state.sseClients.clear();
@@ -381,6 +387,11 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
       })
       .map((n) => n.className);
 
+    const avatarTextNodes = document.querySelectorAll(".avatar text").length;
+    const settleButtons = [...document.querySelectorAll("button")]
+      .filter((b) => /\bsettle\b/i.test((b.textContent || "").trim()) || /\bsettle\b/i.test(b.getAttribute("aria-label") || ""))
+      .map((b) => (b.textContent || b.getAttribute("aria-label") || "").trim());
+
     return {
       scrollWidth: document.documentElement.scrollWidth,
       clientWidth: document.documentElement.clientWidth,
@@ -388,6 +399,8 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
       smallTargets,
       brokenImages,
       zeroBadges,
+      avatarTextNodes,
+      settleButtons,
     };
   }, minTarget);
 
@@ -397,6 +410,8 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
   );
   assert.equal(report.brokenImages, 0, `${label}: found broken visible <img>`);
   assert.deepEqual(report.zeroBadges, [], `${label}: found zero-value badges: ${JSON.stringify(report.zeroBadges)}`);
+  assert.equal(report.avatarTextNodes, 0, `${label}: found <text> inside .avatar`);
+  assert.deepEqual(report.settleButtons, [], `${label}: found Settle button(s): ${JSON.stringify(report.settleButtons)}`);
   assert.deepEqual(
     report.smallTargets,
     [],
@@ -435,12 +450,26 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(sidebarCheck.mailBadge, "3");
   assert.equal(sidebarCheck.agentsBadge, "3");
 
-  // 2. Inline Mail filter bar & Delivery pill on form + header
-  const filterLabels = await page.locator(".mail-filter-pill").allTextContents();
-  assert.equal(filterLabels.length, 5, "Mail filter bar must show 5 pills");
-  assert.ok(filterLabels[0].startsWith("Needs you"));
+  // 2. Inline Mail filter bar (4 natural filters: Inbox, Snoozed, All, Trash) & Delivery pill
+  const filterLabels = await page.locator(".mail-filter-pill .mail-filter-label").allTextContents();
+  assert.deepEqual(filterLabels, ["Inbox", "Snoozed", "All", "Trash"], "Mail filter bar must show 4 pills");
   assert.equal(await page.locator(".form-delivery-bar .delivery-pill").textContent(), "Waiting on you");
   assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Waiting on you");
+
+  // Thread detail toolbar must have ONLY Snooze and Trash (no Settle)
+  const toolbarButtons = await page.locator(".thread-commands button").allTextContents();
+  assert.deepEqual(toolbarButtons, ["Snooze", "Trash"]);
+  // Verify pure-vector avatars are present with zero <text>
+  assert.ok((await page.locator(".avatar").count()) >= 3, "Mail thread must render vector avatars");
+  assert.equal(await page.locator(".avatar text").count(), 0);
+  assert.ok(!/Needs you/i.test(await page.evaluate(() => document.body.innerText)), "No Needs you copy in Mail");
+
+  // Check bulk bar has ONLY Snooze, Trash, Select all, Clear (no Settle)
+  await page.locator(".row-check-btn").first().click();
+  await page.waitForSelector("#bulk-bar:not([hidden])");
+  const bulkButtons = await page.locator("#bulk-bar button").allTextContents();
+  assert.deepEqual(bulkButtons, ["Snooze", "Trash", "Select all", "Clear"]);
+  await page.locator("#bulk-bar button", { hasText: "Clear" }).click();
 
   await auditLayoutAndTouch(page, "desktop-mail-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "01-mail-desktop-light.png") });
@@ -453,23 +482,27 @@ async function runDesktopSuite(browser, baseUrl) {
   );
   assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Sent · waiting for agent");
 
-  // Check Settled filter shows Picked up by cedar-finch
-  await page.locator('[data-mail-filter="settled"]').click();
+  // Check All filter shows older settled thread with "Done" status tag and "Picked up by release-bot"
+  await page.locator('[data-mail-filter="all"]').click();
+  await page.locator('[data-thread-id="t-settled"] .thread-row-main').click();
   await page.waitForSelector(".delivery-pill-ok");
-  assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Picked up by cedar-finch");
-  await page.locator('[data-mail-filter="needs_you"]').click();
+  assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Picked up by release-bot");
+  assert.ok(!/Settled/i.test(await page.evaluate(() => document.querySelector(".forum-phase-strip")?.textContent || "")));
+  await page.locator('[data-mail-filter="inbox"]').click();
 
   // 3. Interactive Agents view (Conversations + Live feed + agent chip filter)
   await page.locator("#nav-agents-btn").click();
   await page.waitForSelector(".agents-workspace");
   assert.equal(await page.locator(".agent-chip").count(), 4, "Live Fleet Strip must show 4 demo agents");
+  const agentHandles = await page.locator(".agent-chip-handle").allTextContents();
+  assert.deepEqual(agentHandles, ["release-bot", "crucible-soak", "postbox-ui", "docs-sync"]);
   assert.ok((await page.locator(".convo-row").count()) >= 3, "Must group peer conversations");
   assert.ok((await page.locator(".agent-thread-row").count()) >= 2, "Must list active agent threads");
   await auditLayoutAndTouch(page, "desktop-agents-conversations-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "02-agents-desktop-light.png") });
 
   // Click agent chip to filter, then toggle Live feed
-  await page.locator('[data-agent-handle="cobalt-wren"]').click();
+  await page.locator('[data-agent-handle="crucible-soak"]').click();
   await page.waitForSelector(".agents-clear-filter-btn");
   assert.equal(await page.locator(".agent-chip.is-active").count(), 1);
   await page.locator('[data-agents-mode="feed"]').click();
@@ -478,9 +511,12 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.screenshot({ path: path.join(SHOTS_DIR, "03-agents-feed-desktop-light.png") });
   await page.locator(".agents-clear-filter-btn").click();
 
-  // 4. Settings Password change clears warning banner & notification dot
+  // 4. Settings Password change clears warning banner & notification dot; verify shortcut list removes e & /
   await page.locator("#nav-settings-btn").click();
   await page.waitForSelector("#settings-default-pw-banner:not([hidden])");
+  const shortcutKeys = await page.locator(".shortcut-list dt").allTextContents();
+  assert.ok(!shortcutKeys.includes("e"), "Settings shortcuts must not list e (Settle)");
+  assert.ok(!shortcutKeys.includes("/"), "Settings shortcuts must not list /");
   await page.fill("#pw-current-input", "postbox");
   await page.fill("#pw-new-input", "personal-pass-2026");
   await page.fill("#pw-confirm-input", "personal-pass-2026");
@@ -499,11 +535,11 @@ async function runDesktopSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "desktop-settings-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
 
-  // 5. Clear all Needs you threads -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
+  // 5. Clear all Inbox threads via Snooze -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
   await page.locator("#nav-mail-btn").click();
-  await page.locator('[data-mail-filter="needs_you"]').click();
+  await page.locator('[data-mail-filter="inbox"]').click();
   while ((await page.locator(".thread-row").count()) > 0) {
-    await page.locator(".thread-commands button", { hasText: "Settle" }).click();
+    await page.locator(".thread-commands button", { hasText: "Snooze" }).click();
     await page.waitForTimeout(80);
   }
   await page.waitForSelector('.calm[data-calm-state="Ready"]', { timeout: 8000 });
@@ -512,10 +548,12 @@ async function runDesktopSuite(browser, baseUrl) {
   const calmCheck = await page.evaluate(() => ({
     filterBarVisible: !document.getElementById("mail-filter-bar").hidden,
     mailBadgeHidden: document.getElementById("nav-mail-badge").hidden,
+    calmAria: document.querySelector(".calm")?.getAttribute("aria-label") || "",
     bodyText: document.body.innerText,
   }));
   assert.equal(calmCheck.filterBarVisible, true, "Mail filter strip stays unobtrusive above watercolor");
   assert.equal(calmCheck.mailBadgeHidden, true, "Mail badge hides completely at 0");
+  assert.equal(calmCheck.calmAria, "Inbox is clear");
   assert.ok(!/Inbox is clear/i.test(calmCheck.bodyText), "No duplicate Inbox is clear text");
   assert.ok(!/Select a thread to read/i.test(calmCheck.bodyText), "No Select a thread placeholder");
   assert.ok(!/New painting/i.test(calmCheck.bodyText), "No New painting button");
@@ -639,22 +677,28 @@ async function runLiveAuthAndDeliverySuite(browser) {
     mock.setDelivery({
       stage: "delivered",
       artifact_id: "art-live-form",
-      delivered_to_handle: "cedar-finch",
+      delivered_to_handle: "release-bot",
       updated_at: Math.floor(Date.now() / 1000),
     });
     await page.waitForFunction(
-      () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Delivered to cedar-finch",
+      () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Delivered to release-bot",
     );
 
     mock.setDelivery({
       stage: "picked_up",
       artifact_id: "art-live-form",
-      picked_up_by_handle: "cedar-finch",
+      picked_up_by_handle: "release-bot",
       updated_at: Math.floor(Date.now() / 1000),
     });
     await page.waitForFunction(
-      () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Picked up by cedar-finch",
+      () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Picked up by release-bot",
     );
+
+    // Navigate to Agents and verify live peer_updated SSE refreshes the fleet strip
+    await page.locator("#nav-agents-btn").click();
+    await page.waitForSelector('[data-agent-handle="release-bot"]');
+    mock.renamePeer("crucible-soak");
+    await page.waitForSelector('[data-agent-handle="crucible-soak"]', { timeout: 4000 });
   } finally {
     await context.close();
     mock.closeAll();

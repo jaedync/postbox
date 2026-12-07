@@ -141,7 +141,7 @@ export function createCalmController({ dispatch, isDark, paintingBaseUrl = "/pai
       wrapper.className = `calm ${dark ? "on-dark" : "on-paper"}`;
       wrapper.dataset.calmState = calmState.tag;
       wrapper.dataset.paintingId = painting?.id || "";
-      wrapper.setAttribute("aria-label", "Needs you is clear");
+      wrapper.setAttribute("aria-label", "Inbox is clear");
 
       if (calmState.tag === "Ready" && painting?._img) {
         const art = document.createElement("div");
@@ -189,7 +189,7 @@ export function createCalmController({ dispatch, isDark, paintingBaseUrl = "/pai
       wrapper.classList.add("done");
       const quiet = document.createElement("p");
       quiet.className = "calm-quiet-note";
-      quiet.textContent = "Nothing needs your attention right now.";
+      quiet.textContent = "No messages in Inbox.";
       wrapper.append(quiet);
       container.replaceChildren(wrapper);
     },
