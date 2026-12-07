@@ -229,6 +229,37 @@ pub(crate) fn phase_label(state: &ThreadState) -> &'static str {
     }
 }
 
+pub(crate) fn insert_thread_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    slug: &str,
+    title: &str,
+    initial_state: ThreadState,
+    subscribers: impl IntoIterator<Item = (String, SubMode)>,
+    now: u64,
+) -> Result<(String, ThreadRecord), StoreError> {
+    let id = Uuid::now_v7().to_string();
+    let mut rec = ThreadRecord::new(std::iter::empty());
+    rec.state = initial_state;
+    rec.clock = now;
+    for (agent, mode) in subscribers {
+        rec.subscriptions.insert(agent.clone(), mode);
+        rec.wakes_sent.insert(agent.clone(), 0);
+        rec.digests_sent.insert(agent, 0);
+    }
+    let state_json = serde_json::to_string(&rec)?;
+    let phase = phase_label(&rec.state);
+
+    tx.execute(
+        "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![id, slug, title, state_json, phase, now as i64, now as i64],
+    )?;
+    tx.execute(
+        "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, '')",
+        params![id, title],
+    )?;
+    Ok((id, rec))
+}
+
 fn map_fts5_err(err: rusqlite::Error) -> StoreError {
     let msg = err.to_string().to_ascii_lowercase();
     if msg.contains("fts5: syntax error")
@@ -303,6 +334,7 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
@@ -317,6 +349,7 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
@@ -576,27 +609,10 @@ impl Store {
         subscribers: impl IntoIterator<Item = (String, SubMode)>,
         now: u64,
     ) -> Result<ThreadSummary, StoreError> {
-        let id = Uuid::now_v7().to_string();
-        let mut rec = ThreadRecord::new(std::iter::empty());
-        rec.state = initial_state;
-        rec.clock = now;
-        for (agent, mode) in subscribers {
-            rec.subscriptions.insert(agent.clone(), mode);
-            rec.wakes_sent.insert(agent.clone(), 0);
-            rec.digests_sent.insert(agent, 0);
-        }
-        let state_json = serde_json::to_string(&rec)?;
-        let phase = phase_label(&rec.state);
-
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![id, slug, title, state_json, phase, now as i64, now as i64],
-        )?;
-        tx.execute(
-            "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, '')",
-            params![id, title],
-        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (id, rec) = insert_thread_on_tx(&tx, slug, title, initial_state, subscribers, now)?;
         tx.commit()?;
 
         Ok(ThreadSummary {

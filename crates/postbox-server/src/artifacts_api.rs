@@ -165,6 +165,9 @@ struct PublishArtifactBody {
     payload: Option<serde_json::Value>,
     thread_id: Option<String>,
     #[serde(default)]
+    create_thread: bool,
+    thread_slug: Option<String>,
+    #[serde(default)]
     private: bool,
     #[serde(default)]
     allow_infra: bool,
@@ -248,6 +251,9 @@ async fn publish_artifact(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let principal = auth_principal(&state, &headers)?;
     let slug = body.slug.unwrap_or_else(|| slugify(&body.title));
+    let create_thread = body.create_thread;
+    let had_thread_id = body.thread_id.is_some();
+    let had_artifact_id = body.artifact_id.is_some();
     let input = PublishArtifactInput {
         artifact_id: body.artifact_id,
         slug,
@@ -256,18 +262,34 @@ async fn publish_artifact(
         body: body.body,
         payload: body.payload,
         thread_id: body.thread_id,
+        create_thread,
+        thread_slug: body.thread_slug,
         policy: PublishPolicy {
             private: body.private,
             allow_infra: body.allow_infra,
         },
         custom_infra_patterns: body.custom_infra_patterns,
     };
+    let at = now_secs();
     let res = {
         let mut store = lock_store(&state)?;
         store
-            .publish_artifact(input, &principal, now_secs())
+            .publish_artifact(input, &principal, at)
             .map_err(map_artifact_err)?
     };
+    if create_thread
+        && !had_thread_id
+        && !had_artifact_id
+        && let Some(ref tid) = res.artifact.thread_id
+    {
+        let _ = state.events.send(HubEvent {
+            kind: "thread_created".into(),
+            thread_id: Some(tid.clone()),
+            phase: Some("waiting_agent".into()),
+            deliveries: Vec::new(),
+            at,
+        });
+    }
     let mut out = serde_json::to_value(res).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert(

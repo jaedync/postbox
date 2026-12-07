@@ -330,6 +330,20 @@ function sanitizePeerSegment(raw, maxLen = 24, fallback = "agent") {
 }
 
 /**
+ * Return true when `rawPath` points inside a plugin installation folder (not a user workspace).
+ * @param {unknown} rawPath
+ */
+export function isPluginInstallDir(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return false;
+  const norm = rawPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return (
+    norm.includes("/.gemini/config/plugins/") ||
+    norm.includes("/.claude/plugins/") ||
+    norm.endsWith("/plugins/postbox")
+  );
+}
+
+/**
  * Sanitize a candidate session display name to a readable lowercase ASCII slug (`1..=36` chars).
  * Rejects empty, generic (`.`, `..`, `~`), punctuation-only, and reserved names.
  */
@@ -400,7 +414,7 @@ export function deriveSessionDisplayName({
   if (rawCwd && rawCwd !== "." && rawCwd !== ".." && rawCwd !== "~") {
     const normalizedHome = nonEmpty(homedir) ? path.resolve(homedir) : null;
     const resolvedCwd = path.resolve(rawCwd);
-    if (!normalizedHome || resolvedCwd !== normalizedHome) {
+    if (!isPluginInstallDir(resolvedCwd) && (!normalizedHome || resolvedCwd !== normalizedHome)) {
       const baseSlug = sanitizeDisplayName(path.basename(resolvedCwd));
       const homeBaseSlug = normalizedHome ? sanitizeDisplayName(path.basename(normalizedHome)) : null;
       if (baseSlug && baseSlug !== homeBaseSlug) {
@@ -440,12 +454,15 @@ export function deriveSessionPeerAddress({
       : rawClient.toLowerCase().includes("claude")
         ? "cc"
         : sanitizePeerSegment(rawClient, 10, "mcp");
-  const dirSlug = sanitizePeerSegment(path.basename(cwd || "."), 18, "work");
+  const dirSlug = isPluginInstallDir(cwd)
+    ? null
+    : sanitizePeerSegment(path.basename(cwd || "."), 18, "work");
   const pane = nonEmpty(env.HERDR_PANE_ID);
   const rand = sanitizePeerSegment(randomHex ?? crypto.randomBytes(2).toString("hex"), 6, "0000");
   // Always include a per-process random suffix so two MCP processes sharing one Herdr pane never collide.
   const suffix = pane ? `${sanitizePeerSegment(pane, 12, "p0")}-${rand}` : rand;
-  return `${`${shortClient}-${dirSlug}-${suffix}`.slice(0, 56)}@${hostSlug}`;
+  const peerBase = dirSlug ? `${shortClient}-${dirSlug}-${suffix}` : `${shortClient}-${suffix}`;
+  return `${peerBase.slice(0, 56)}@${hostSlug}`;
 }
 
 /**

@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use postbox_server::federation::{http_request_with_headers, HttpResponse};
+use postbox_store::sanitize_agent_display_name;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
@@ -295,6 +296,89 @@ pub async fn http_or_https_request_with_headers(
     })
 }
 
+fn is_plugin_install_dir(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.gemini/config/plugins/")
+        || norm.contains("/.claude/plugins/")
+        || norm.ends_with("/plugins/postbox")
+}
+
+/// Derive a clean session display name for CLI HTTP headers (`X-Postbox-Name`).
+///
+/// Priority: explicit flag -> `POSTBOX_NAME` -> harness/Herdr session title env vars ->
+/// workspace directory basename (ignoring `$HOME`, `/`, plugin install directories, and reserved names).
+pub fn resolve_cli_display_name_from(
+    explicit: Option<&str>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<String> {
+    if let Some(clean) = explicit.and_then(sanitize_agent_display_name) {
+        return Some(clean);
+    }
+    for key in [
+        "POSTBOX_NAME",
+        "AGY_CONVERSATION_TITLE",
+        "AGY_SESSION_NAME",
+        "CLAUDE_SESSION_NAME",
+        "HERDR_TAB_NAME",
+        "HERDR_SESSION_NAME",
+    ] {
+        if let Some(clean) = env_lookup(key)
+            .as_deref()
+            .and_then(sanitize_agent_display_name)
+        {
+            return Some(clean);
+        }
+    }
+    let dir = cwd?;
+    if is_plugin_install_dir(dir) {
+        return None;
+    }
+    if let Some(h) = home
+        && dir == h
+    {
+        return None;
+    }
+    let base = dir.file_name()?.to_str()?;
+    let clean = sanitize_agent_display_name(base)?;
+    if let Some(home_base) = home
+        .and_then(|h| h.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(sanitize_agent_display_name)
+        && clean == home_base
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+pub fn resolve_cli_display_name(explicit: Option<&str>) -> Option<String> {
+    let cwd = std::env::current_dir().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_cli_display_name_from(
+        explicit,
+        |k| std::env::var(k).ok(),
+        cwd.as_deref(),
+        home.as_deref(),
+    )
+}
+
+pub fn resolve_cli_peer(explicit: Option<&str>) -> Option<String> {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    for key in ["POSTBOX_PEER", "POSTBOX_PEER_NAME"] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub async fn api_json(
     method: &str,
     server: &str,
@@ -303,8 +387,18 @@ pub async fn api_json(
     body: Option<Value>,
 ) -> Result<Value, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
+    let peer = resolve_cli_peer(None);
+    let display_name = resolve_cli_display_name(None);
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref p) = peer {
+        extra.push(("X-Postbox-Peer", p.as_str()));
+    }
+    if let Some(ref n) = display_name {
+        extra.push(("X-Postbox-Name", n.as_str()));
+    }
     let resp: HttpResponse =
-        http_or_https_request(method, &url, token, body, DEFAULT_HTTP_TIMEOUT).await?;
+        http_or_https_request_with_headers(method, &url, token, &extra, body, DEFAULT_HTTP_TIMEOUT)
+            .await?;
     if resp.status >= 400 {
         return Err(format!(
             "{method} {path} returned HTTP {}: {}",
@@ -372,5 +466,50 @@ mod tests {
         assert!(cfg.contains("header = \"Authorization: Bearer pbx_token_123\"\n"));
         assert!(cfg.contains("header = \"X-Postbox-Peer: worker@host\"\n"));
         assert!(cfg.contains("data-raw = \"{\\\"title\\\":\\\"hello \\\\\\\"world\\\\\\\"\\\",\\\"path\\\":\\\"a\\\\\\\\b\\\"}\"\n"));
+    }
+
+    #[test]
+    fn resolves_cli_display_name_with_priority_and_plugin_dir_exclusion() {
+        let home = Path::new("/home/tester");
+        let work = Path::new("/home/tester/dev/crucible");
+        let plugin = Path::new("/home/tester/.gemini/config/plugins/postbox");
+
+        // Explicit flag wins over env and cwd.
+        assert_eq!(
+            resolve_cli_display_name_from(
+                Some("Crucible / Soak"),
+                |k| (k == "POSTBOX_NAME").then(|| "env-name".into()),
+                Some(work),
+                Some(home),
+            ),
+            Some("crucible-soak".into())
+        );
+
+        // Env wins over cwd.
+        assert_eq!(
+            resolve_cli_display_name_from(
+                None,
+                |k| (k == "HERDR_TAB_NAME").then(|| "kiln-loop".into()),
+                Some(work),
+                Some(home),
+            ),
+            Some("kiln-loop".into())
+        );
+
+        // Falls back to workspace directory basename.
+        assert_eq!(
+            resolve_cli_display_name_from(None, |_| None, Some(work), Some(home)),
+            Some("crucible".into())
+        );
+
+        // Ignores $HOME and plugin install directories.
+        assert_eq!(
+            resolve_cli_display_name_from(None, |_| None, Some(home), Some(home)),
+            None
+        );
+        assert_eq!(
+            resolve_cli_display_name_from(None, |_| None, Some(plugin), Some(home)),
+            None
+        );
     }
 }

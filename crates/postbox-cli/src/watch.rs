@@ -12,7 +12,9 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
-use crate::client::{http_or_https_request_with_headers, url_encode};
+use crate::client::{
+    http_or_https_request_with_headers, resolve_cli_display_name, resolve_cli_peer, url_encode,
+};
 
 /// Maximum duration of a single `/api/wait` HTTP request so reverse proxies never drop connections.
 const MAX_SERVER_SLICE_MS: u64 = 25_000;
@@ -116,6 +118,12 @@ pub struct WatchOptions {
     /// Match messages or wake deliveries for a specific peer name.
     #[arg(long)]
     pub peer: Option<String>,
+    /// Caller peer address sent on `X-Postbox-Peer` for delivery attribution (defaults to POSTBOX_PEER).
+    #[arg(long = "as-peer", value_name = "PEER")]
+    pub as_peer: Option<String>,
+    /// Caller display name sent on `X-Postbox-Name` (defaults to POSTBOX_NAME, harness env, or workspace directory).
+    #[arg(long = "name", value_name = "NAME")]
+    pub name: Option<String>,
     /// Replay events strictly after this monotonic journal sequence number.
     #[arg(long)]
     pub since: Option<u64>,
@@ -508,19 +516,28 @@ pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
 }
 
 fn resolve_peer_header(opts: &WatchOptions) -> Option<String> {
-    if let Some(p) = opts.peer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(p.to_string());
+    resolve_cli_peer(opts.as_peer.as_deref().or(opts.peer.as_deref()))
+}
+
+fn build_identity_headers<'a>(
+    peer_header: Option<&'a str>,
+    name_header: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut headers = Vec::with_capacity(2);
+    if let Some(p) = peer_header {
+        headers.push(("X-Postbox-Peer", p));
     }
-    std::env::var("POSTBOX_PEER")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    if let Some(n) = name_header {
+        headers.push(("X-Postbox-Name", n));
+    }
+    headers
 }
 
 async fn send_delivery_ack(
     server: &str,
     bearer: Option<&str>,
     peer_header: Option<&str>,
+    name_header: Option<&str>,
     event: &Value,
 ) {
     let Some(tid) = non_empty_str(event, "thread_id") else {
@@ -536,9 +553,7 @@ async fn send_delivery_ack(
         "stage": "delivered",
         "artifact_id": artifact_id,
     });
-    let extra: Vec<(&str, &str)> = peer_header
-        .map(|p| vec![("X-Postbox-Peer", p)])
-        .unwrap_or_default();
+    let extra = build_identity_headers(peer_header, name_header);
     match http_or_https_request_with_headers(
         "POST",
         &url,
@@ -697,6 +712,7 @@ pub async fn run_watch(
         None => None,
     };
     let peer_header = resolve_peer_header(&opts);
+    let name_header = resolve_cli_display_name(opts.name.as_deref());
     let deadline = resolve_watch_timeout_ms(&opts)?
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
@@ -723,10 +739,7 @@ pub async fn run_watch(
 
         let url = build_wait_url(server, target.as_ref(), cursor, slice_ms);
         let client_timeout = Duration::from_millis(slice_ms.saturating_add(CLIENT_TIMEOUT_MARGIN_MS));
-        let wait_headers: Vec<(&str, &str)> = peer_header
-            .as_deref()
-            .map(|p| vec![("X-Postbox-Peer", p)])
-            .unwrap_or_default();
+        let wait_headers = build_identity_headers(peer_header.as_deref(), name_header.as_deref());
         let resp = http_or_https_request_with_headers(
             "GET",
             &url,
@@ -757,7 +770,14 @@ pub async fn run_watch(
             drop(stdout);
 
             if opts.should_ack(&event) {
-                send_delivery_ack(server, bearer, peer_header.as_deref(), &event).await;
+                send_delivery_ack(
+                    server,
+                    bearer,
+                    peer_header.as_deref(),
+                    name_header.as_deref(),
+                    &event,
+                )
+                .await;
             }
             if let Some(ref nudge_target) = nudge_target_clean {
                 run_herdr_nudge(nudge_target, &event).await;
@@ -997,6 +1017,8 @@ mod tests {
             artifact: None,
             ask: Some("ask-9".into()),
             peer: None,
+            as_peer: None,
+            name: None,
             since: None,
             once: true,
             timeout: None,
@@ -1056,6 +1078,7 @@ mod tests {
             &format!("http://{addr}"),
             Some("tok-test"),
             Some("worker@host"),
+            Some("crucible"),
             &ev,
         )
         .await;
@@ -1063,8 +1086,37 @@ mod tests {
         let raw_req = server_task.await.unwrap();
         assert!(raw_req.starts_with("POST /api/threads/thr-ack-9/delivery/ack HTTP/1.1"));
         assert!(raw_req.contains("X-Postbox-Peer: worker@host\r\n"));
+        assert!(raw_req.contains("X-Postbox-Name: crucible\r\n"));
         assert!(raw_req.contains("\"stage\":\"delivered\""));
         assert!(raw_req.contains("\"artifact_id\":\"art-ack-9\""));
+    }
+
+    #[test]
+    fn as_peer_combines_with_artifact_target_without_conflict() {
+        let opts = WatchOptions {
+            thread: None,
+            artifact: Some("art-123".into()),
+            ask: None,
+            peer: None,
+            as_peer: Some("agy-1a2b@host".into()),
+            name: Some("crucible".into()),
+            since: Some(10),
+            once: true,
+            timeout: None,
+            exec: None,
+            format: WatchFormat::Json,
+            ack: false,
+            no_ack: false,
+            nudge_herdr: None,
+        };
+        assert_eq!(
+            validate_single_target(&opts).unwrap(),
+            Some(("artifact_id", "art-123".into()))
+        );
+        assert_eq!(
+            resolve_peer_header(&opts).as_deref(),
+            Some("agy-1a2b@host")
+        );
     }
 
     #[test]

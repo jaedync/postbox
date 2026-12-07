@@ -48,6 +48,10 @@ pub struct PublishArtifactInput {
     pub body: Option<String>,
     pub payload: Option<serde_json::Value>,
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub create_thread: bool,
+    #[serde(default)]
+    pub thread_slug: Option<String>,
     pub policy: PublishPolicy,
     pub custom_infra_patterns: Vec<String>,
 }

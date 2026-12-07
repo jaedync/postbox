@@ -57,6 +57,43 @@ const RESERVED_AGENT_NAMES: &[&str] = &[
     "unknown",
 ];
 
+// Exact v0.3/v0.4 random adjective-noun wordlists so legacy auto-generated handles
+// can be retired cleanly without touching real human-chosen or project-derived handles.
+const LEGACY_ADJECTIVES: &[&str] = &[
+    "amber", "ash", "birch", "cedar", "chalk", "clay", "cobalt", "copper",
+    "cypress", "dusk", "elm", "fern", "flint", "frost", "hazel", "indigo",
+    "iron", "ivory", "jade", "juniper", "laurel", "lichen", "linen", "maple",
+    "moss", "ochre", "olive", "opal", "pebble", "pine", "quartz", "reed",
+    "river", "rowan", "rust", "sage", "sand", "shale", "silver", "slate",
+    "sorrel", "spruce", "stone", "thistle", "timber", "umber", "walnut", "willow",
+];
+
+const LEGACY_NOUNS: &[&str] = &[
+    "alder", "avocet", "badger", "bittern", "bunting", "cairn", "chough", "compass",
+    "condor", "crane", "curlew", "dipper", "drake", "egret", "falcon", "finch",
+    "gannet", "grebe", "grouse", "harrier", "heron", "ibis", "kestrel", "kinglet",
+    "kite", "lapwing", "lark", "linnet", "martin", "merlin", "osprey", "otter",
+    "owl", "petrel", "pipit", "plover", "puffin", "quail", "raven", "robin",
+    "siskin", "snipe", "swift", "tern", "thrush", "wagtail", "warbler", "wren",
+];
+
+/// Return true if `handle` matches a legacy v0.3/v0.4 generated `<adj>-<noun>` (or `-<n>` suffix).
+pub fn is_legacy_generated_handle(handle: &str) -> bool {
+    let parts: Vec<&str> = handle.split('-').collect();
+    let (adj, noun) = match parts.as_slice() {
+        [a, n] => (*a, *n),
+        [a, n, num]
+            if !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && num.parse::<u32>().ok().is_some_and(|v| v > 0) =>
+        {
+            (*a, *n)
+        }
+        _ => return false,
+    };
+    LEGACY_ADJECTIVES.contains(&adj) && LEGACY_NOUNS.contains(&noun)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandleRecord {
     pub principal_id: String,
@@ -149,8 +186,22 @@ pub fn sanitize_agent_display_name(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+fn is_workspace_token(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('w') else {
+        return false;
+    };
+    (1..=6).contains(&rest.len())
+        && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+}
+
+fn is_pane_token(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('p') else {
+        return false;
+    };
+    (1..=6).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_four_hex(s: &str) -> bool {
@@ -162,23 +213,23 @@ fn is_short_hex(s: &str) -> bool {
 }
 
 fn strip_trailing_session_suffix(s: &str) -> &str {
-    // Pattern 1: `...-w<digits>-p<digits>-<4..=8 hex>`
+    // Pattern 1: `...-w<id>-p<hex>-<4..=8 hex>` (supports Herdr base36/hex IDs like `w1e-pc-5b68`)
     if let Some((before_hex, hex_seg)) = s.rsplit_once('-')
         && is_short_hex(hex_seg)
         && let Some((before_p, p_seg)) = before_hex.rsplit_once('-')
-        && p_seg.strip_prefix('p').is_some_and(is_ascii_digits)
+        && is_pane_token(p_seg)
         && let Some((before_w, w_seg)) = before_p.rsplit_once('-')
         && !before_w.is_empty()
-        && w_seg.strip_prefix('w').is_some_and(is_ascii_digits)
+        && is_workspace_token(w_seg)
     {
         return before_w;
     }
-    // Pattern 2: `...-w<digits>-p<digits>`
+    // Pattern 2: `...-w<id>-p<hex>`
     if let Some((before_p, p_seg)) = s.rsplit_once('-')
-        && p_seg.strip_prefix('p').is_some_and(is_ascii_digits)
+        && is_pane_token(p_seg)
         && let Some((before_w, w_seg)) = before_p.rsplit_once('-')
         && !before_w.is_empty()
-        && w_seg.strip_prefix('w').is_some_and(is_ascii_digits)
+        && is_workspace_token(w_seg)
     {
         return before_w;
     }
@@ -417,34 +468,104 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
         ));
     }
 
-    if let Some(cur) = existing {
+    if let Some(cur) = existing
+        && !is_legacy_generated_handle(&cur)
+    {
         return Ok(cur);
     }
 
     for attempt in 0u32..4096 {
         let candidate = candidate_agent_handle(principal_id, attempt);
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO handles(principal_id, handle, via, created_at) VALUES(?1, ?2, 'agent', ?3)",
-            params![principal_id, candidate, now as i64],
-        )?;
-        if inserted > 0 {
-            return Ok(candidate);
-        }
-        if let Some(cur) = conn
+        let owner: Option<String> = conn
             .query_row(
-                "SELECT handle FROM handles WHERE principal_id = ?1",
-                params![principal_id],
-                |r| r.get::<_, String>(0),
+                "SELECT principal_id FROM handles WHERE handle = ?1",
+                params![candidate],
+                |r| r.get(0),
             )
-            .optional()?
-        {
-            return Ok(cur);
+            .optional()?;
+        if let Some(ref other) = owner {
+            if other == principal_id {
+                return Ok(candidate);
+            }
+            continue;
+        }
+        match conn.execute(
+            "INSERT INTO handles(principal_id, handle, via, created_at)
+             VALUES(?1, ?2, 'agent', ?3)
+             ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle",
+            params![principal_id, candidate, now as i64],
+        ) {
+            Ok(_) => return Ok(candidate),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 
     Err(StoreError::InvalidInput(
         "failed to allocate unique handle".into(),
     ))
+}
+
+/// Idempotently retire legacy v0.3/v0.4 random `<adj>-<noun>` agent handles on startup,
+/// replacing them with clean principal-derived handles while preserving non-legacy handles.
+pub fn migrate_legacy_agent_handles(conn: &Connection) -> Result<usize, StoreError> {
+    let legacy_rows: Vec<(String, String, u64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT principal_id, handle, created_at
+             FROM handles
+             WHERE via = 'agent'
+             ORDER BY created_at ASC, principal_id ASC",
+        )?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(_, h, _)| is_legacy_generated_handle(h))
+        .collect()
+    };
+
+    if legacy_rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut migrated = 0usize;
+    conn.execute_batch("SAVEPOINT migrate_legacy_agent_handles")?;
+    let res: Result<(), StoreError> = (|| {
+        for (principal_id, old_handle, created_at) in legacy_rows {
+            let next = ensure_handle_with_preference_on_conn(
+                conn,
+                &principal_id,
+                "agent",
+                None,
+                created_at,
+            )?;
+            if next != old_handle {
+                migrated += 1;
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT migrate_legacy_agent_handles")?;
+            Ok(migrated)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT migrate_legacy_agent_handles; RELEASE SAVEPOINT migrate_legacy_agent_handles",
+            );
+            Err(e)
+        }
+    }
 }
 
 pub(crate) fn ensure_handle_on_conn(
@@ -882,6 +1003,14 @@ mod tests {
             "agy-postbox"
         );
         assert_eq!(
+            candidate_agent_handle("host-a::agy-postbox-w1e-pc-5b68@dev", 0),
+            "agy-postbox"
+        );
+        assert_eq!(
+            candidate_agent_handle("host-a::pi-crucible-w1m-p2-a9be@dev", 0),
+            "crucible"
+        );
+        assert_eq!(
             candidate_agent_handle("host-a::cc-bench-soak-a1b2@dev", 0),
             "bench-soak"
         );
@@ -1032,5 +1161,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn migrates_legacy_bird_handles_idempotently_without_touching_clean_names() {
+        let store = Store::open_in_memory(Config::default()).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO handles(principal_id, handle, via, created_at) VALUES
+                    ('agent-server', 'copper-plover', 'agent', 100),
+                    ('agent-server::pi-dev-9004@host', 'chalk-thrush', 'agent', 101),
+                    ('agent-server::agy-postbox-w1e-pc-5b68@host', 'cobalt-chough', 'agent', 102),
+                    ('agent-server::pi-crucible-1111@host', 'crucible-soak', 'agent', 103),
+                    ('owner', 'amber-lark', 'human', 104);",
+            )
+            .unwrap();
+
+        assert!(is_legacy_generated_handle("copper-plover"));
+        assert!(is_legacy_generated_handle("sage-lark-2"));
+        assert!(!is_legacy_generated_handle("crucible-soak"));
+        assert!(!is_legacy_generated_handle("copper-plover-extra"));
+
+        let count1 = migrate_legacy_agent_handles(&store.conn).unwrap();
+        assert_eq!(count1, 3);
+        let count2 = migrate_legacy_agent_handles(&store.conn).unwrap();
+        assert_eq!(count2, 0, "migration must be idempotent");
+
+        let by_pid: HashMap<String, String> = store
+            .list_handles()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.principal_id, r.handle))
+            .collect();
+        assert_eq!(by_pid["agent-server"], "agent-server");
+        assert_eq!(by_pid["agent-server::pi-dev-9004@host"], "dev");
+        assert_eq!(
+            by_pid["agent-server::agy-postbox-w1e-pc-5b68@host"],
+            "agy-postbox"
+        );
+        assert_eq!(by_pid["agent-server::pi-crucible-1111@host"], "crucible-soak");
+        assert_eq!(by_pid["owner"], "amber-lark");
     }
 }

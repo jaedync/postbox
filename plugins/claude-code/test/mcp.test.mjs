@@ -364,9 +364,11 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
   const askHumanData = JSON.parse(askHumanResp.result.content[0].text);
   assert.ok(askHumanData.artifact_id);
   assert.ok(askHumanData.thread_id);
-  assert.equal(
+  assert.match(
     askHumanData.watch_command,
-    `postbox watch --artifact ${askHumanData.artifact_id} --since ${askHumanData.event_seq} --once`,
+    new RegExp(
+      `^postbox watch --artifact ${askHumanData.artifact_id} --since ${askHumanData.event_seq} --as-peer [^\\s]+ --once$`,
+    ),
   );
   assert.match(askHumanData.delivery_note, /Start watch_command in a background task immediately/);
   const watchPromise = mcp.request("tools/call", {
@@ -883,7 +885,15 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
       }
       if (req.url === "/api/artifacts" && req.method === "POST") {
         res.writeHead(201, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ artifact: { id: "art-ack-1" }, event_seq: 42 }));
+        res.end(
+          JSON.stringify({
+            artifact: {
+              id: "art-ack-1",
+              ...(body?.create_thread ? { thread_id: "thr-ack-1" } : {}),
+            },
+            event_seq: 42,
+          }),
+        );
         return;
       }
       if (req.url === "/api/threads/thr-ack-1/command" && req.method === "POST") {
@@ -948,7 +958,10 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
   });
   assert.equal(noWaitResp.result.isError, undefined, JSON.stringify(noWaitResp.result));
   const noWaitData = JSON.parse(noWaitResp.result.content[0].text);
-  assert.equal(noWaitData.watch_command, "postbox watch --artifact art-ack-1 --since 43 --once");
+  assert.match(
+    noWaitData.watch_command,
+    /^postbox watch --artifact art-ack-1 --since 43 --as-peer [^\s]+ --once$/,
+  );
   assert.equal(
     noWaitData.delivery_note,
     "Start watch_command in a background task immediately so you wake up reactively when the human submits this form.",
@@ -1186,4 +1199,130 @@ test("MCP server sends display_name on register/heartbeat and X-Postbox-Name on 
   );
   assert.ok(hbReq, `expected heartbeat with updated display_name, got: ${JSON.stringify(requests)}`);
   assert.equal(hbReq.nameHeader, "crucible-release");
+});
+
+test("postbox_ask_human uses atomic create_thread (zero orphan threads on failure) and roots/list resolves plugin cwd", async (t) => {
+  const requests = [];
+  const mockHub = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({
+        method: req.method,
+        url: req.url,
+        nameHeader: req.headers["x-postbox-name"] ?? null,
+        body,
+      });
+      if (req.url === "/api/peers/register" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ address: body?.peer ?? "agy-1234@local", handle: body?.display_name ?? "agy" }));
+        return;
+      }
+      if (req.url === "/api/peers/heartbeat" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, handle: body?.display_name ?? "agy" }));
+        return;
+      }
+      if (req.url === "/api/peers/disconnect" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/api/artifacts" && req.method === "POST") {
+        res.writeHead(422, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "publish refused by security scanner", code: "private_infra_detected" }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+
+  await new Promise((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+  const serverUrl = `http://127.0.0.1:${mockHub.address().port}`;
+  t.after(() => mockHub.close());
+
+  let currentRoot = { uri: "file:///home/developer/dev/crucible", name: "crucible" };
+  const handle = createMcpRequestHandler({
+    env: { POSTBOX_CLIENT_NAME: "antigravity" },
+    cwd: "/home/developer/.gemini/config/plugins/postbox",
+    homedir: "/home/developer",
+    heartbeatIntervalMs: 60_000,
+    requestClient: async (method) => {
+      assert.equal(method, "roots/list");
+      return {
+        roots: [currentRoot],
+      };
+    },
+    ensureConnection: async () => ({
+      mode: "remote",
+      serverUrl,
+      token: "pbx_mock_atomic_token",
+      spawned: false,
+    }),
+  });
+  t.after(() => handle.shutdown());
+
+  await handle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2024-11-05",
+      capabilities: { roots: { listChanged: true } },
+      clientInfo: { name: "antigravity", version: "1.0.0" },
+    },
+  });
+
+  // Plugin install directory must NOT leak `postbox` into peer address.
+  const initialPeer = handle.getSession().peer;
+  assert.ok(initialPeer && !initialPeer.includes("postbox"), `unexpected plugin peer: ${initialPeer}`);
+
+  // Trigger roots/list via notifications/initialized and verify workspace discovery reports crucible.
+  await handle({ jsonrpc: "2.0", method: "notifications/initialized" });
+  await new Promise((r) => setTimeout(r, 60));
+
+  const rootReport = requests.find(
+    (r) =>
+      (r.url === "/api/peers/register" || r.url === "/api/peers/heartbeat") &&
+      r.body?.display_name === "crucible",
+  );
+  assert.ok(rootReport, `expected roots/list register or heartbeat for crucible, got: ${JSON.stringify(requests)}`);
+  assert.equal(rootReport.body.cwd, "/home/developer/dev/crucible");
+
+  // Changing workspace root triggers heartbeat with updated display_name and cwd.
+  currentRoot = { uri: "file:///home/developer/dev/kiln", name: "kiln" };
+  await handle({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+  await new Promise((r) => setTimeout(r, 60));
+  const changedHb = requests.find(
+    (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "kiln",
+  );
+  assert.ok(changedHb, `expected heartbeat after roots/list_changed for kiln, got: ${JSON.stringify(requests)}`);
+  assert.equal(changedHb.body.cwd, "/home/developer/dev/kiln");
+
+  // Failed postbox_ask_human must NOT call POST /api/threads at all (zero orphan threads).
+  const errResp = await handle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "postbox_ask_human",
+      arguments: {
+        title: "Soak approval",
+        fields: [{ type: "confirm", id: "ok", label: "Run soak?" }],
+      },
+    },
+  });
+  assert.equal(errResp.result.isError, true);
+  assert.equal(
+    requests.filter((r) => r.url === "/api/threads").length,
+    0,
+    "postbox_ask_human must not call POST /api/threads separately before POST /api/artifacts",
+  );
+  const artReq = requests.find((r) => r.url === "/api/artifacts");
+  assert.equal(artReq?.body?.create_thread, true);
+  assert.equal(artReq?.nameHeader, "kiln");
 });

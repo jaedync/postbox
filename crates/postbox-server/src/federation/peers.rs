@@ -81,6 +81,8 @@ struct PeerLivenessBody {
     machine: Option<String>,
     #[serde(default)]
     display_name: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -515,6 +517,14 @@ pub(super) async fn heartbeat_peer(
                 }
                 rec.last_seen_at = now;
                 rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
+                if let Some(new_cwd) = parsed
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    rec.cwd = new_cwd.to_string();
+                }
                 if let Some(new_h) = resolved_handles.get(&rec.address) {
                     if rec.handle != *new_h {
                         rec.handle = new_h.clone();

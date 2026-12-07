@@ -22,6 +22,8 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
                 body: Some("# Summary\nMeasured p99 at 12ms.".into()),
                 payload: None,
                 thread_id: None,
+                create_thread: false,
+                thread_slug: None,
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -41,6 +43,8 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
                 body: Some("# Updated\nMeasured p99 at 8ms.".into()),
                 payload: None,
                 thread_id: None,
+                create_thread: false,
+                thread_slug: None,
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -211,6 +215,8 @@ fn agent_with_same_id_as_human_cannot_republish_human_artifact() {
                 body: Some("authored by human".into()),
                 payload: None,
                 thread_id: None,
+                create_thread: false,
+                thread_slug: None,
                 policy: PublishPolicy {
                     private: true,
                     allow_infra: false,
@@ -232,6 +238,8 @@ fn agent_with_same_id_as_human_cannot_republish_human_artifact() {
                 body: Some("spoof".into()),
                 payload: None,
                 thread_id: None,
+                create_thread: false,
+                thread_slug: None,
                 policy: PublishPolicy {
                     private: true,
                     allow_infra: false,
@@ -243,4 +251,105 @@ fn agent_with_same_id_as_human_cannot_republish_human_artifact() {
         )
         .unwrap_err();
     assert!(matches!(err, ArtifactStoreError::Forbidden(_)));
+}
+
+#[test]
+fn atomic_create_thread_leaves_zero_orphan_threads_on_scanner_or_validation_failure() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent = Principal::Agent {
+        id: "agent-server::crucible@host".into(),
+    };
+
+    // 1. Secret refusal must create zero threads.
+    let synthetic_token = format!("{}{}", "ghp_", "0123456789abcdef0123456789abcdef0123");
+    let secret_err = store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: None,
+                slug: "bad-secret-form".into(),
+                title: "Leaky form".into(),
+                kind: ArtifactKind::Form,
+                body: None,
+                payload: Some(serde_json::json!({
+                    "description": format!("token {synthetic_token}"),
+                    "fields": [{ "id": "ok", "type": "confirm", "label": "Proceed?" }]
+                })),
+                thread_id: None,
+                create_thread: true,
+                thread_slug: Some("leaky-form-slug".into()),
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            100,
+        )
+        .unwrap_err();
+    assert!(matches!(secret_err, ArtifactStoreError::ScanRefused { .. }));
+    assert!(
+        store.list_threads(None).unwrap().is_empty(),
+        "rejected secret publish must not leave an orphan thread"
+    );
+
+    // 2. Invalid form schema must create zero threads.
+    let bad_form_err = store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: None,
+                slug: "bad-schema-form".into(),
+                title: "Broken form".into(),
+                kind: ArtifactKind::Form,
+                body: None,
+                payload: Some(serde_json::json!({ "fields": [] })),
+                thread_id: None,
+                create_thread: true,
+                thread_slug: Some("broken-form-slug".into()),
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            101,
+        )
+        .unwrap_err();
+    assert!(matches!(bad_form_err, ArtifactStoreError::Artifact(_)));
+    assert!(
+        store.list_threads(None).unwrap().is_empty(),
+        "invalid form publish must not leave an orphan thread"
+    );
+
+    // 3. Valid form with create_thread=true creates thread + artifact + delivery atomically.
+    let ok = store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: None,
+                slug: "valid-form".into(),
+                title: "Approve soak".into(),
+                kind: ArtifactKind::Form,
+                body: None,
+                payload: Some(serde_json::json!({
+                    "fields": [{ "id": "ok", "type": "confirm", "label": "Run soak?" }]
+                })),
+                thread_id: None,
+                create_thread: true,
+                thread_slug: Some("approve-soak-slug".into()),
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            102,
+        )
+        .unwrap();
+    let tid = ok
+        .artifact
+        .thread_id
+        .as_deref()
+        .expect("atomic publish must populate thread_id");
+    let threads = store.list_threads(None).unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].id, tid);
+    assert_eq!(threads[0].slug, "approve-soak-slug");
+    assert_eq!(threads[0].artifact_id.as_deref(), Some(ok.artifact.id.as_str()));
+    assert_eq!(
+        threads[0].delivery.as_ref().map(|d| d.stage.as_str()),
+        Some("waiting_human")
+    );
 }

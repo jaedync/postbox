@@ -1,5 +1,5 @@
 use postbox_artifacts::{content_hash_hex, ArtifactError, ArtifactKind};
-use postbox_core::Principal;
+use postbox_core::{Principal, Target, ThreadState};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
@@ -186,7 +186,7 @@ fn write_artifact_rows(
                 input.title,
                 input.kind.as_str(),
                 private_int,
-                input.thread_id,
+                target.thread_id,
                 author,
                 via,
                 now as i64,
@@ -270,7 +270,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let target = resolve_target_revision(&tx, &input, principal, author, via, now)?;
+        let mut target = resolve_target_revision(&tx, &input, principal, author, via, now)?;
         let warnings = scan_publish_input(&input)?;
 
         let prepared =
@@ -278,6 +278,33 @@ impl Store {
         let payload_json = serde_json::to_string(&prepared.payload)?;
         let hash_material = format!("{}|{}|{}", input.title, prepared.body_text, payload_json);
         let content_hash = content_hash_hex(hash_material.as_bytes());
+
+        // Create the linked thread only after scanner + schema validation succeed so rejected
+        // publishes never leave empty orphan threads behind.
+        if input.create_thread && target.thread_id.is_none() && input.artifact_id.is_none() {
+            let thread_slug = input
+                .thread_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&input.slug);
+            let (new_tid, _) = crate::insert_thread_on_tx(
+                &tx,
+                thread_slug,
+                &input.title,
+                ThreadState::WaitingAgent {
+                    target: Target::Any,
+                },
+                std::iter::empty(),
+                now,
+            )
+            .map_err(|e| match e {
+                crate::StoreError::Sql(sql) => ArtifactStoreError::Sql(sql),
+                crate::StoreError::Json(j) => ArtifactStoreError::Json(j),
+                other => ArtifactStoreError::Artifact(ArtifactError::Validation(other.to_string())),
+            })?;
+            target.thread_id = Some(new_tid);
+        }
 
         write_artifact_rows(
             &tx,

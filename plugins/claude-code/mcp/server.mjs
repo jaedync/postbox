@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { pathToFileURL } from "node:url";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   checkHealthz,
@@ -7,6 +9,7 @@ import {
   deriveSessionPeerAddress,
   ensurePostboxConnection,
   httpJsonRequest,
+  isPluginInstallDir,
   sanitizeDisplayName,
 } from "./daemon.mjs";
 
@@ -1038,28 +1041,30 @@ async function executeTool(name, validated, conn, session = null) {
 
     case "postbox_ask_human": {
       let threadId = validated.thread_id;
-      if (!threadId) {
-        const slug = `${validated.slug ?? slugify(validated.title)}-${Date.now().toString(36)}`;
-        const created = await req({
-          method: "POST",
-          routePath: "/api/threads",
-          body: { slug, title: validated.title, target: "any" },
-        });
-        threadId = created.data?.id;
+      const publishBody = {
+        title: validated.title,
+        kind: "form",
+        payload: validated.formPayload,
+        private: validated.private,
+      };
+      if (threadId) {
+        publishBody.thread_id = threadId;
+      } else {
+        // Atomic server-side thread creation after scanner + schema validation succeed
+        // so rejected publishes never leave empty orphan threads behind.
+        publishBody.create_thread = true;
+        publishBody.thread_slug = `${validated.slug ?? slugify(validated.title)}-${Date.now().toString(36)}`;
       }
 
       const published = await req({
         method: "POST",
         routePath: "/api/artifacts",
-        body: {
-          title: validated.title,
-          kind: "form",
-          payload: validated.formPayload,
-          thread_id: threadId,
-          private: validated.private,
-        },
+        body: publishBody,
       });
       const artifactId = published.data?.artifact?.id;
+      if (!threadId) {
+        threadId = nonEmptyText(published.data?.artifact?.thread_id) ?? undefined;
+      }
       let eventSeq = typeof published.data?.event_seq === "number" ? published.data.event_seq : 0;
       let threadGateStatus = "not_requested";
 
@@ -1125,10 +1130,14 @@ async function executeTool(name, validated, conn, session = null) {
           result: watched,
         });
       }
+      const safeAsPeerFlag =
+        typeof peer === "string" && /^[a-zA-Z0-9._@:-]+$/.test(peer)
+          ? ` --as-peer ${peer}`
+          : "";
       const watchCommand = artifactId
-        ? `postbox watch --artifact ${artifactId} --since ${eventSeq} --once`
+        ? `postbox watch --artifact ${artifactId} --since ${eventSeq}${safeAsPeerFlag} --once`
         : threadId
-          ? `postbox watch --thread ${threadId} --since ${eventSeq} --once`
+          ? `postbox watch --thread ${threadId} --since ${eventSeq}${safeAsPeerFlag} --once`
           : null;
       return toolJson({
         ...baseResult,
@@ -1367,6 +1376,8 @@ export function createMcpRequestHandler(options = {}) {
         : null,
     displayName:
       typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null,
+    workspaceCwd: null,
+    clientSupportsRoots: false,
     clientName: null,
     handle: null,
     conn: null,
@@ -1376,6 +1387,10 @@ export function createMcpRequestHandler(options = {}) {
     heartbeatTimer: null,
   };
 
+  function effectiveCwd() {
+    return session.workspaceCwd ?? options.cwd ?? process.cwd();
+  }
+
   function resolveSessionDisplayName() {
     const explicit =
       typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null;
@@ -1383,7 +1398,7 @@ export function createMcpRequestHandler(options = {}) {
       explicit ??
       deriveSessionDisplayName({
         env: options.env ?? process.env,
-        cwd: options.cwd ?? process.cwd(),
+        cwd: effectiveCwd(),
         clientName: session.clientName,
         homedir: options.homedir,
       });
@@ -1395,12 +1410,62 @@ export function createMcpRequestHandler(options = {}) {
     if (!session.peer) {
       session.peer = deriveSessionPeerAddress({
         env: options.env ?? process.env,
-        cwd: options.cwd ?? process.cwd(),
+        cwd: effectiveCwd(),
         clientName: session.clientName,
       });
     }
     resolveSessionDisplayName();
     return session.peer;
+  }
+
+  async function refreshWorkspaceRoots() {
+    if (!session.clientSupportsRoots || typeof options.requestClient !== "function" || session.closed) {
+      return;
+    }
+    try {
+      const result = await options.requestClient("roots/list", {}, 3_000);
+      const roots = Array.isArray(result?.roots) ? result.roots : [];
+      const home = path.resolve(options.homedir ?? os.homedir());
+      for (const root of roots) {
+        if (typeof root?.uri !== "string" || !root.uri.startsWith("file://")) continue;
+        let rootPath;
+        try {
+          rootPath = path.resolve(fileURLToPath(root.uri));
+        } catch {
+          continue;
+        }
+        if (rootPath === home || isPluginInstallDir(rootPath)) continue;
+        const prevCwd = session.workspaceCwd;
+        const prevName = session.displayName;
+        session.workspaceCwd = rootPath;
+        const nextName = resolveSessionDisplayName();
+        if (
+          session.registered &&
+          session.conn &&
+          session.peer &&
+          (rootPath !== prevCwd || nextName !== prevName)
+        ) {
+          const hbBody = {
+            peer: session.peer,
+            cwd: rootPath,
+            ...(nextName ? { display_name: nextName } : {}),
+          };
+          await httpJsonRequest({
+            baseUrl: session.conn.serverUrl,
+            token: session.conn.token,
+            peer: session.peer,
+            displayName: nextName,
+            method: "POST",
+            routePath: "/api/peers/heartbeat",
+            body: hbBody,
+            timeoutMs: 5_000,
+          }).catch(() => {});
+        }
+        return;
+      }
+    } catch {
+      // Best-effort workspace root discovery; clients without roots remain unaffected.
+    }
   }
 
   function startHeartbeat(conn) {
@@ -1448,7 +1513,7 @@ export function createMcpRequestHandler(options = {}) {
       try {
         const regBody = {
           peer: session.peer,
-          cwd: options.cwd ?? process.cwd(),
+          cwd: effectiveCwd(),
           ...(displayName ? { display_name: displayName } : {}),
         };
         const resp = await httpJsonRequest({
@@ -1544,6 +1609,9 @@ export function createMcpRequestHandler(options = {}) {
         if (typeof msg.params?.clientInfo?.name === "string" && msg.params.clientInfo.name.trim()) {
           session.clientName = msg.params.clientInfo.name.trim();
         }
+        if (msg.params?.capabilities?.roots && typeof msg.params.capabilities.roots === "object") {
+          session.clientSupportsRoots = true;
+        }
         ensurePeerName();
         if (autoRegister) {
           void ensureConn()
@@ -1558,6 +1626,12 @@ export function createMcpRequestHandler(options = {}) {
       }
 
       case "notifications/initialized":
+      case "notifications/roots/list_changed":
+        if (session.clientSupportsRoots) {
+          void refreshWorkspaceRoots();
+        }
+        return null;
+
       case "notifications/cancelled":
         return null;
 
@@ -1631,15 +1705,47 @@ export function createMcpRequestHandler(options = {}) {
 }
 
 function startStdioServer() {
-  const handle = createMcpRequestHandler();
   let buffer = "";
   let inFlight = 0;
   let stdinEnded = false;
   let shuttingDown = false;
+  let nextServerReqId = 1;
+  const pendingClientRequests = new Map();
+
+  const writeResponse = (resp) => {
+    if (resp !== null && resp !== undefined) {
+      process.stdout.write(`${JSON.stringify(resp)}\n`);
+    }
+  };
+
+  const requestClient = (method, params = {}, timeoutMs = 3_000) =>
+    new Promise((resolve, reject) => {
+      if (shuttingDown || stdinEnded) {
+        reject(new Error("stdio server is shutting down"));
+        return;
+      }
+      const id = `postbox-srv-${nextServerReqId++}`;
+      const timer = setTimeout(() => {
+        pendingClientRequests.delete(id);
+        reject(new Error(`client request ${method} timed out`));
+      }, timeoutMs);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+      pendingClientRequests.set(id, { resolve, reject, timer });
+      writeResponse({ jsonrpc: "2.0", id, method, params });
+    });
+
+  const handle = createMcpRequestHandler({ requestClient });
 
   const maybeExit = () => {
     if (stdinEnded && inFlight === 0 && !shuttingDown) {
       shuttingDown = true;
+      for (const pending of pendingClientRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error("stdio server shutting down"));
+      }
+      pendingClientRequests.clear();
       void handle.shutdown().finally(() => {
         process.exit(0);
       });
@@ -1650,17 +1756,16 @@ function startStdioServer() {
     process.on(sig, () => {
       if (shuttingDown) return;
       shuttingDown = true;
+      for (const pending of pendingClientRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error("stdio server shutting down"));
+      }
+      pendingClientRequests.clear();
       void handle.shutdown().finally(() => {
         process.exit(0);
       });
     });
   }
-
-  const writeResponse = (resp) => {
-    if (resp !== null && resp !== undefined) {
-      process.stdout.write(`${JSON.stringify(resp)}\n`);
-    }
-  };
 
   const processLine = async (line) => {
     inFlight += 1;
@@ -1674,6 +1779,23 @@ function startStdioServer() {
           id: null,
           error: { code: -32700, message: "Parse error: invalid JSON" },
         });
+        return;
+      }
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.method !== "string" &&
+        parsed.id !== undefined &&
+        pendingClientRequests.has(parsed.id)
+      ) {
+        const pending = pendingClientRequests.get(parsed.id);
+        pendingClientRequests.delete(parsed.id);
+        clearTimeout(pending.timer);
+        if (parsed.error) {
+          pending.reject(new Error(parsed.error.message || "client JSON-RPC error"));
+        } else {
+          pending.resolve(parsed.result);
+        }
         return;
       }
       try {
