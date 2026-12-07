@@ -3,6 +3,9 @@
 //! Lifecycle: `WaitingHuman` -> `Sent` -> `Delivered` -> `PickedUp`
 //! enforced through a single pure transition function [`transition_delivery`].
 
+use std::collections::BTreeMap;
+
+use postbox_core::{Target, ThreadRecord, ThreadState};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -279,6 +282,259 @@ pub fn transition_delivery(
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(FORM_DELIVERIES_SCHEMA)?;
     Ok(())
+}
+
+fn form_has_rejected_confirm(
+    payload: &serde_json::Value,
+    answers: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let Some(fields) = payload.get("fields").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    for field in fields {
+        let ftype = field
+            .get("type")
+            .or_else(|| field.get("kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if ftype != "confirm" {
+            continue;
+        }
+        let Some(fid) = field.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if matches!(answers.get(fid), Some(serde_json::Value::Bool(false))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Idempotent migration for pre-v0.4.0 threads with human-answered form artifacts.
+///
+/// Clears stale `approval.pending` (unless any `confirm` field is `false`), moves
+/// legacy `inbox` threads to `waiting_agent`, and backfills missing `form_deliveries`
+/// rows (`picked_up` if an agent replied at/after the answer timestamp, otherwise `sent`).
+/// Returns the number of threads modified (`0` when already migrated).
+pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
+    struct Candidate {
+        thread_id: String,
+        record: ThreadRecord,
+        current_phase: String,
+        has_delivery: bool,
+    }
+
+    let candidates: Vec<Candidate> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.id, t.state_json, t.phase, (fd.thread_id IS NOT NULL) AS has_delivery
+             FROM threads t
+             JOIN artifacts a ON a.thread_id = t.id
+               AND a.kind = 'form'
+               AND a.trashed_at IS NULL
+             JOIN artifact_form_answers fa ON fa.artifact_id = a.id
+               AND fa.via = 'human'
+             LEFT JOIN form_deliveries fd ON fd.thread_id = t.id
+             WHERE t.trashed_at IS NULL
+             ORDER BY t.id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (thread_id, state_json, current_phase, has_delivery) = row?;
+            let Ok(record) = serde_json::from_str::<ThreadRecord>(&state_json) else {
+                continue;
+            };
+            if !has_delivery || record.approval.pending {
+                out.push(Candidate {
+                    thread_id,
+                    record,
+                    current_phase,
+                    has_delivery,
+                });
+            }
+        }
+        out
+    };
+
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    struct DeliveryBackfill {
+        artifact_id: String,
+        answered_at: u64,
+        agent_reply: Option<(String, u64)>,
+    }
+
+    struct WorkItem {
+        thread_id: String,
+        thread_update: Option<(String, &'static str)>,
+        delivery_insert: Option<DeliveryBackfill>,
+    }
+
+    let mut work_items = Vec::new();
+    for mut cand in candidates {
+        let latest_answer: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT a.id, fa.answers_json, fa.created_at
+                 FROM artifacts a
+                 JOIN artifact_form_answers fa ON fa.artifact_id = a.id
+                 WHERE a.thread_id = ?1
+                   AND a.kind = 'form'
+                   AND a.trashed_at IS NULL
+                   AND fa.via = 'human'
+                 ORDER BY fa.created_at DESC, fa.id DESC
+                 LIMIT 1",
+                params![cand.thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((artifact_id, answers_json, fa_created_at_raw)) = latest_answer else {
+            continue;
+        };
+        let fa_created_at = fa_created_at_raw.max(0) as u64;
+
+        let payload_raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json
+                 FROM artifact_revisions
+                 WHERE artifact_id = ?1
+                 ORDER BY rev DESC
+                 LIMIT 1",
+                params![artifact_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let payload: serde_json::Value = payload_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let answers: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&answers_json).unwrap_or_default();
+
+        let confirm_rejected = form_has_rejected_confirm(&payload, &answers);
+        let thread_update = if !confirm_rejected {
+            let mut changed = false;
+            if cand.record.approval.pending || cand.record.approval.approved_by.is_none() {
+                cand.record.approval.pending = false;
+                cand.record.approval.approved_by = Some("human".to_string());
+                changed = true;
+            }
+            if matches!(cand.record.state, ThreadState::Inbox) {
+                cand.record.state = ThreadState::WaitingAgent {
+                    target: Target::Any,
+                };
+                changed = true;
+            }
+            let next_phase = crate::phase_label(&cand.record.state);
+            if changed || cand.current_phase != next_phase {
+                Some((serde_json::to_string(&cand.record)?, next_phase))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let delivery_insert = if !cand.has_delivery {
+            let earliest_agent_msg: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT author, created_at
+                     FROM messages
+                     WHERE thread_id = ?1
+                       AND via = 'agent'
+                       AND created_at >= ?2
+                     ORDER BY created_at ASC, rowid ASC
+                     LIMIT 1",
+                    params![cand.thread_id, fa_created_at_raw],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let agent_reply =
+                earliest_agent_msg.map(|(author, at)| (author, at.max(0) as u64));
+            Some(DeliveryBackfill {
+                artifact_id,
+                answered_at: fa_created_at,
+                agent_reply,
+            })
+        } else {
+            None
+        };
+
+        if thread_update.is_some() || delivery_insert.is_some() {
+            work_items.push(WorkItem {
+                thread_id: cand.thread_id,
+                thread_update,
+                delivery_insert,
+            });
+        }
+    }
+
+    if work_items.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    let mut modified = 0usize;
+    for item in work_items {
+        if let Some((next_json, next_phase)) = item.thread_update {
+            tx.execute(
+                "UPDATE threads SET state_json = ?1, phase = ?2 WHERE id = ?3",
+                params![next_json, next_phase, item.thread_id],
+            )?;
+        }
+        if let Some(DeliveryBackfill {
+            artifact_id,
+            answered_at,
+            agent_reply,
+        }) = item.delivery_insert
+        {
+            let rec = match agent_reply {
+                Some((author, msg_at)) => {
+                    let handle =
+                        crate::forum::ensure_handle_on_conn(&tx, &author, "agent", msg_at)?;
+                    DeliveryRecord {
+                        thread_id: item.thread_id.clone(),
+                        artifact_id,
+                        stage: DeliveryStage::PickedUp,
+                        answered_at: Some(answered_at),
+                        delivered_at: None,
+                        delivered_to: None,
+                        delivered_to_handle: None,
+                        picked_up_at: Some(msg_at),
+                        picked_up_by: Some(author),
+                        picked_up_by_handle: Some(handle),
+                        updated_at: msg_at,
+                    }
+                }
+                None => DeliveryRecord {
+                    thread_id: item.thread_id.clone(),
+                    artifact_id,
+                    stage: DeliveryStage::Sent,
+                    answered_at: Some(answered_at),
+                    delivered_at: None,
+                    delivered_to: None,
+                    delivered_to_handle: None,
+                    picked_up_at: None,
+                    picked_up_by: None,
+                    picked_up_by_handle: None,
+                    updated_at: answered_at,
+                },
+            };
+            upsert_record(&tx, &rec)?;
+        }
+        modified += 1;
+    }
+    tx.commit()?;
+    Ok(modified)
 }
 
 /// Initialize a `WaitingHuman` form delivery row inside an active transaction,
@@ -714,5 +970,144 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn seed_legacy_answered_form(
+        conn: &Connection,
+        thread_id: &str,
+        artifact_id: &str,
+        payload_json: &str,
+        answers_json: &str,
+        answer_at: u64,
+        agent_reply: Option<(&str, u64)>,
+    ) {
+        let mut rec = ThreadRecord::new(std::iter::empty());
+        rec.state = ThreadState::Inbox;
+        rec.approval.pending = true;
+        rec.approval.approved_by = None;
+        rec.clock = 100;
+        let state_json = serde_json::to_string(&rec).unwrap();
+        conn.execute(
+            "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at)
+             VALUES(?1, ?1, 'Legacy Form Thread', ?2, 'inbox', 100, 100)",
+            params![thread_id, state_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at)
+             VALUES(?1, ?1, 'Legacy Form', 'form', 1, 1, 1, ?2, 'agent-1', 'agent', 100, ?3)",
+            params![artifact_id, thread_id, answer_at as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_revisions(artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private)
+             VALUES(?1, 1, 'Legacy Form', '', ?2, NULL, 'hash', 'agent-1', 'agent', 100, 1)",
+            params![artifact_id, payload_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_form_answers(artifact_id, artifact_rev, server_rev, via, principal_id, answers_json, created_at)
+             VALUES(?1, 1, 1, 'human', 'owner', ?2, ?3)",
+            params![artifact_id, answers_json, answer_at as i64],
+        )
+        .unwrap();
+        if let Some((author, reply_at)) = agent_reply {
+            conn.execute(
+                "INSERT INTO messages(id, thread_id, via, author, kind, body, created_at)
+                 VALUES(?1, ?2, 'agent', ?3, 'comment', 'Picked this up', ?4)",
+                params![format!("msg-{thread_id}"), thread_id, author, reply_at as i64],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn backfill_answered_forms_handles_sent_picked_up_rejected_confirm_and_idempotency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_backfill.db");
+
+        // Initialize schema, then insert pre-v0.4.0 rows directly (no `form_deliveries` rows).
+        {
+            let store = Store::open(&db_path, postbox_core::Config::default()).unwrap();
+            let conn = &store.conn;
+
+            // 1. Answered form with no agent reply -> approval cleared, waiting_agent, stage = sent.
+            seed_legacy_answered_form(
+                conn,
+                "thr-sent",
+                "art-sent",
+                r#"{"fields":[{"type":"confirm","id":"go","label":"Proceed?","required":true}]}"#,
+                r#"{"go":true}"#,
+                500,
+                None,
+            );
+
+            // 2. Answered form with subsequent agent reply -> approval cleared, waiting_agent, stage = picked_up.
+            seed_legacy_answered_form(
+                conn,
+                "thr-picked",
+                "art-picked",
+                r#"{"fields":[{"type":"text","id":"note","label":"Note"}]}"#,
+                r#"{"note":"looks good"}"#,
+                600,
+                Some(("agent-server::crucible-soak@devhost", 615)),
+            );
+
+            // 3. Answered form with confirm = false -> NOT approved, stays inbox, delivery backfilled as sent.
+            seed_legacy_answered_form(
+                conn,
+                "thr-rejected",
+                "art-rejected",
+                r#"{"fields":[{"kind":"confirm","id":"ship","label":"Ship?"}]}"#,
+                r#"{"ship":false}"#,
+                700,
+                None,
+            );
+        }
+
+        // Reopen triggers automatic backfill migration.
+        let store = Store::open(&db_path, postbox_core::Config::default()).unwrap();
+
+        let t_sent = store.get_thread("thr-sent").unwrap();
+        assert!(!t_sent.record.approval.pending);
+        assert_eq!(t_sent.record.approval.approved_by.as_deref(), Some("human"));
+        assert_eq!(
+            t_sent.record.state,
+            ThreadState::WaitingAgent { target: Target::Any }
+        );
+        let d_sent = t_sent.delivery.expect("sent delivery backfilled");
+        assert_eq!(d_sent.stage, DeliveryStage::Sent);
+        assert_eq!(d_sent.updated_at, 500);
+
+        let t_picked = store.get_thread("thr-picked").unwrap();
+        assert!(!t_picked.record.approval.pending);
+        assert_eq!(
+            t_picked.record.approval.approved_by.as_deref(),
+            Some("human")
+        );
+        assert_eq!(
+            t_picked.record.state,
+            ThreadState::WaitingAgent { target: Target::Any }
+        );
+        let d_picked = t_picked.delivery.expect("picked_up delivery backfilled");
+        assert_eq!(d_picked.stage, DeliveryStage::PickedUp);
+        assert_eq!(d_picked.updated_at, 615);
+        assert_eq!(
+            d_picked.picked_up_by_handle.as_deref(),
+            Some("crucible-soak")
+        );
+
+        let t_rej = store.get_thread("thr-rejected").unwrap();
+        assert!(t_rej.record.approval.pending);
+        assert_eq!(t_rej.record.approval.approved_by, None);
+        assert_eq!(t_rej.record.state, ThreadState::Inbox);
+        let d_rej = t_rej.delivery.expect("rejected form delivery backfilled");
+        assert_eq!(d_rej.stage, DeliveryStage::Sent);
+
+        // Second run is 100% idempotent (zero changes).
+        assert_eq!(backfill_answered_forms(&store.conn).unwrap(), 0);
+        drop(store);
+        let reopened = Store::open(&db_path, postbox_core::Config::default()).unwrap();
+        assert_eq!(backfill_answered_forms(&reopened.conn).unwrap(), 0);
     }
 }

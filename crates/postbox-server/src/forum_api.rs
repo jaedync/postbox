@@ -40,6 +40,7 @@ struct MarkReadBody {
 
 struct ForumActor {
     principal_key: String,
+    token_principal_id: String,
     via: String,
     scope: String,
     peer: Option<String>,
@@ -81,6 +82,7 @@ fn require_forum_actor(
             };
             Ok(ForumActor {
                 principal_key: effective_key,
+                token_principal_id: principal_id,
                 via,
                 scope: scope_name.to_string(),
                 peer: peer_header,
@@ -96,15 +98,30 @@ async fn get_me(
 ) -> Result<Json<MeResponse>, (StatusCode, String)> {
     let actor = require_forum_actor(&state, &headers)?;
     let now = now_secs();
+    let preferred_name = crate::extract_preferred_name(&headers, None);
     let handle = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
-            .ensure_handle(&actor.principal_key, &actor.via, now)
-            .map_err(map_store_err)?
+        if actor.via == "agent" {
+            store
+                .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), now)
+                .map_err(map_store_err)?
+        } else {
+            store
+                .ensure_handle(&actor.principal_key, &actor.via, now)
+                .map_err(map_store_err)?
+        }
     };
+    if actor.via == "agent" {
+        state.sync_registered_peer_handle(
+            actor.peer.as_deref(),
+            &actor.token_principal_id,
+            &handle,
+            now,
+        );
+    }
     Ok(Json(MeResponse {
         principal_id: actor.principal_key,
         via: actor.via,
@@ -128,11 +145,17 @@ async fn toggle_reaction(
         ));
     }
     let at = now_secs();
+    let preferred_name = crate::extract_preferred_name(&headers, None);
     let outcome = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if actor.via == "agent" && preferred_name.is_some() {
+            store
+                .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), at)
+                .map_err(map_store_err)?;
+        }
         store
             .toggle_reaction(
                 &thread_id,
@@ -144,6 +167,14 @@ async fn toggle_reaction(
             )
             .map_err(map_store_err)?
     };
+    if actor.via == "agent" {
+        state.sync_registered_peer_handle(
+            actor.peer.as_deref(),
+            &actor.token_principal_id,
+            &outcome.handle,
+            at,
+        );
+    }
 
     let ev = state.event_journal.publish(
         ResponseEventKind::MessageReaction {
@@ -174,11 +205,17 @@ async fn mark_thread_read(
     let actor = require_forum_actor(&state, &headers)?;
     let last_read_id = body.and_then(|Json(b)| b.last_read_message_id);
     let at = now_secs();
+    let preferred_name = crate::extract_preferred_name(&headers, None);
     let (handle, reads, delivery_update) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if actor.via == "agent" && preferred_name.is_some() {
+            store
+                .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), at)
+                .map_err(map_store_err)?;
+        }
         let (handle, reads) = store
             .mark_thread_read(
                 &thread_id,
@@ -197,6 +234,14 @@ async fn mark_thread_read(
         };
         (handle, reads, delivery_update)
     };
+    if actor.via == "agent" {
+        state.sync_registered_peer_handle(
+            actor.peer.as_deref(),
+            &actor.token_principal_id,
+            &handle,
+            at,
+        );
+    }
 
     if let Some(delivery) = delivery_update {
         state.event_journal.publish(
@@ -245,6 +290,7 @@ async fn get_thread_timeline(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let viewer = require_forum_actor(&state, &headers).ok();
     let viewer_pid = viewer.as_ref().map(|a| a.principal_key.as_str());
+    let preferred_name = crate::extract_preferred_name(&headers, None);
     let now = now_secs();
 
     let (messages, events, reads, participants, viewer_handle, delivery) = {
@@ -252,19 +298,27 @@ async fn get_thread_timeline(
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let viewer_handle = match &viewer {
+            Some(a) if a.via == "agent" => store
+                .upsert_agent_handle(&a.principal_key, preferred_name.as_deref(), now)
+                .ok(),
+            Some(a) => store.ensure_handle(&a.principal_key, &a.via, now).ok(),
+            None => None,
+        };
         let messages = store
             .list_messages_enriched(&thread_id, viewer_pid)
             .map_err(map_store_err)?;
         let events = store.list_thread_audit(&thread_id).map_err(map_store_err)?;
         let reads = store.list_thread_reads(&thread_id).map_err(map_store_err)?;
         let participants = store.thread_participants(&messages, &events, &reads);
-        let viewer_handle = match &viewer {
-            Some(a) => store.ensure_handle(&a.principal_key, &a.via, now).ok(),
-            None => None,
-        };
         let delivery = store.get_delivery(&thread_id).map_err(map_store_err)?;
         (messages, events, reads, participants, viewer_handle, delivery)
     };
+    if let (Some(a), Some(h)) = (&viewer, viewer_handle.as_deref())
+        && a.via == "agent"
+    {
+        state.sync_registered_peer_handle(a.peer.as_deref(), &a.token_principal_id, h, now);
+    }
 
     Ok(Json(serde_json::json!({
         "thread_id": thread_id,

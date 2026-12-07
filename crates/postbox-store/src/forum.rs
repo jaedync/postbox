@@ -41,23 +41,20 @@ CREATE INDEX IF NOT EXISTS idx_reads_thread ON thread_reads(thread_id);
 "#;
 
 const MAX_REACTIONS_PER_USER_PER_MESSAGE: usize = 12;
+const MAX_AGENT_HANDLE_LEN: usize = 36;
 
-const ADJECTIVES: &[&str] = &[
-    "amber", "ash", "birch", "cedar", "chalk", "clay", "cobalt", "copper",
-    "cypress", "dusk", "elm", "fern", "flint", "frost", "hazel", "indigo",
-    "iron", "ivory", "jade", "juniper", "laurel", "lichen", "linen", "maple",
-    "moss", "ochre", "olive", "opal", "pebble", "pine", "quartz", "reed",
-    "river", "rowan", "rust", "sage", "sand", "shale", "silver", "slate",
-    "sorrel", "spruce", "stone", "thistle", "timber", "umber", "walnut", "willow",
-];
-
-const NOUNS: &[&str] = &[
-    "alder", "avocet", "badger", "bittern", "bunting", "cairn", "chough", "compass",
-    "condor", "crane", "curlew", "dipper", "drake", "egret", "falcon", "finch",
-    "gannet", "grebe", "grouse", "harrier", "heron", "ibis", "kestrel", "kinglet",
-    "kite", "lapwing", "lark", "linnet", "martin", "merlin", "osprey", "otter",
-    "owl", "petrel", "pipit", "plover", "puffin", "quail", "raven", "robin",
-    "siskin", "snipe", "swift", "tern", "thrush", "wagtail", "warbler", "wren",
+const RESERVED_AGENT_NAMES: &[&str] = &[
+    "owner",
+    "you",
+    "human",
+    "admin",
+    "system",
+    "postbox",
+    "all",
+    "any",
+    "everyone",
+    "anonymous",
+    "unknown",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,22 +113,134 @@ pub fn init_forum_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Generate a deterministic server-assigned handle candidate for an agent.
-/// Agents cannot choose or override their handle.
-pub fn candidate_agent_handle(principal_id: &str, attempt: u32) -> String {
+/// Sanitize a self-reported agent display name into a clean lowercase ASCII handle.
+///
+/// Allows `a-z`, `0-9`, `-`, `_`, `.`; collapses spaces, slashes, and separators into `-`;
+/// trims leading/trailing `-`; truncates to 36 chars; rejects empty or reserved names.
+pub fn sanitize_agent_display_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let lower = ch.to_ascii_lowercase();
+        let is_sep = lower == '-'
+            || ch.is_whitespace()
+            || matches!(lower, '/' | '\\' | ':' | '@' | ',' | ';' | '|');
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '_' | '.') {
+            out.push(lower);
+            prev_dash = false;
+        } else if is_sep && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= MAX_AGENT_HANDLE_LEN {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty()
+        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+        || RESERVED_AGENT_NAMES.contains(&trimmed)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_four_hex(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_short_hex(s: &str) -> bool {
+    (4..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn strip_trailing_session_suffix(s: &str) -> &str {
+    // Pattern 1: `...-w<digits>-p<digits>-<4..=8 hex>`
+    if let Some((before_hex, hex_seg)) = s.rsplit_once('-')
+        && is_short_hex(hex_seg)
+        && let Some((before_p, p_seg)) = before_hex.rsplit_once('-')
+        && p_seg.strip_prefix('p').is_some_and(is_ascii_digits)
+        && let Some((before_w, w_seg)) = before_p.rsplit_once('-')
+        && !before_w.is_empty()
+        && w_seg.strip_prefix('w').is_some_and(is_ascii_digits)
+    {
+        return before_w;
+    }
+    // Pattern 2: `...-w<digits>-p<digits>`
+    if let Some((before_p, p_seg)) = s.rsplit_once('-')
+        && p_seg.strip_prefix('p').is_some_and(is_ascii_digits)
+        && let Some((before_w, w_seg)) = before_p.rsplit_once('-')
+        && !before_w.is_empty()
+        && w_seg.strip_prefix('w').is_some_and(is_ascii_digits)
+    {
+        return before_w;
+    }
+    // Pattern 3: trailing 4-hex `-a1b2`
+    if let Some((prefix, last)) = s.rsplit_once('-')
+        && !prefix.is_empty()
+        && is_four_hex(last)
+    {
+        return prefix;
+    }
+    s
+}
+
+fn strip_agent_runtime_prefix(s: &str) -> &str {
+    for prefix in ["pi-", "agy-", "cc-"] {
+        if let Some(rest) = s.strip_prefix(prefix)
+            && let Some(clean) = sanitize_agent_display_name(rest)
+            && clean.len() >= 2
+            && clean.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+fn fallback_agent_handle(principal_id: &str) -> String {
     let mut h = Sha256::new();
-    h.update(b"postbox-agent-handle-v1\0");
+    h.update(b"postbox-agent-handle-v2\0");
     h.update(principal_id.as_bytes());
-    h.update(b"\0");
-    h.update(attempt.to_le_bytes());
     let digest = h.finalize();
-    let a = u16::from_le_bytes([digest[0], digest[1]]) as usize % ADJECTIVES.len();
-    let n = u16::from_le_bytes([digest[2], digest[3]]) as usize % NOUNS.len();
-    let base = format!("{}-{}", ADJECTIVES[a], NOUNS[n]);
-    if attempt < 16 {
+    format!("agent-{}", hex::encode(&digest[..3]))
+}
+
+fn derive_agent_base_slug(principal_id: &str) -> Option<String> {
+    let after_token = principal_id
+        .rsplit_once("::")
+        .map(|(_, peer)| peer)
+        .unwrap_or(principal_id);
+    let before_machine = after_token
+        .split_once('@')
+        .map(|(name, _)| name)
+        .unwrap_or(after_token);
+    let lowered = before_machine.trim().to_ascii_lowercase();
+    let without_suffix = strip_trailing_session_suffix(&lowered);
+    let without_prefix = strip_agent_runtime_prefix(without_suffix);
+    sanitize_agent_display_name(without_prefix)
+        .or_else(|| sanitize_agent_display_name(without_suffix))
+}
+
+/// Derive a clean readable handle candidate from an agent `principal_id`.
+///
+/// Strips `{token_principal}::`, `@machine`, trailing session suffixes (`-w1-p2-a1b2`, `-a1b2`),
+/// and leading runtime prefixes (`pi-`/`agy-`/`cc-`) when a meaningful project slug follows;
+/// falls back to `agent-{short_sha_hex}` when nothing clean remains.
+pub fn candidate_agent_handle(principal_id: &str, attempt: u32) -> String {
+    let base = derive_agent_base_slug(principal_id)
+        .unwrap_or_else(|| fallback_agent_handle(principal_id));
+    if attempt == 0 {
         base
     } else {
-        format!("{base}-{}", attempt - 14)
+        format!("{base}-{}", attempt + 1)
     }
 }
 
@@ -180,25 +289,38 @@ pub fn validate_reaction_emoji(raw: &str) -> Result<String, StoreError> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn ensure_handle_on_conn(
+fn is_numbered_variant(handle: &str, base: &str) -> bool {
+    let Some(rest) = handle.strip_prefix(base) else {
+        return false;
+    };
+    let Some(suffix) = rest.strip_prefix('-') else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix.parse::<u32>().ok().is_some_and(|n| n > 0)
+}
+
+pub(crate) fn ensure_handle_with_preference_on_conn(
     conn: &Connection,
     principal_id: &str,
     via: &str,
+    preferred_name: Option<&str>,
     now: u64,
 ) -> Result<String, StoreError> {
     let norm_via = if via == "human" { "human" } else { "agent" };
-    if let Some(existing) = conn
-        .query_row(
-            "SELECT handle FROM handles WHERE principal_id = ?1",
-            params![principal_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        return Ok(existing);
-    }
 
     if norm_via == "human" {
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT handle FROM handles WHERE principal_id = ?1",
+                params![principal_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
         let base = sanitize_human_handle(principal_id);
         for attempt in 0u32..1000 {
             let candidate = if attempt == 0 {
@@ -224,32 +346,114 @@ pub(crate) fn ensure_handle_on_conn(
                 return Ok(existing);
             }
         }
-    } else {
-        for attempt in 0u32..4096 {
-            let candidate = candidate_agent_handle(principal_id, attempt);
-            let inserted = conn.execute(
-                "INSERT OR IGNORE INTO handles(principal_id, handle, via, created_at) VALUES(?1, ?2, 'agent', ?3)",
-                params![principal_id, candidate, now as i64],
-            )?;
-            if inserted > 0 {
-                return Ok(candidate);
-            }
-            if let Some(existing) = conn
+        return Err(StoreError::InvalidInput(
+            "failed to allocate unique handle".into(),
+        ));
+    }
+
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT handle FROM handles WHERE principal_id = ?1",
+            params![principal_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    if let Some(base) = preferred_name.and_then(sanitize_agent_display_name) {
+        if existing.as_deref() == Some(base.as_str()) {
+            return Ok(base);
+        }
+        if let Some(ref cur) = existing
+            && is_numbered_variant(cur, &base)
+        {
+            let base_owner: Option<String> = conn
                 .query_row(
-                    "SELECT handle FROM handles WHERE principal_id = ?1",
-                    params![principal_id],
-                    |r| r.get::<_, String>(0),
+                    "SELECT principal_id FROM handles WHERE handle = ?1",
+                    params![base],
+                    |r| r.get(0),
                 )
-                .optional()?
-            {
-                return Ok(existing);
+                .optional()?;
+            if base_owner.as_deref().is_some_and(|o| o != principal_id) {
+                return Ok(cur.clone());
             }
+        }
+
+        for attempt in 0u32..4096 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{}", attempt + 1)
+            };
+            let owner: Option<String> = conn
+                .query_row(
+                    "SELECT principal_id FROM handles WHERE handle = ?1",
+                    params![candidate],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(ref other) = owner {
+                if other == principal_id {
+                    return Ok(candidate);
+                }
+                continue;
+            }
+            match conn.execute(
+                "INSERT INTO handles(principal_id, handle, via, created_at)
+                 VALUES(?1, ?2, 'agent', ?3)
+                 ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle",
+                params![principal_id, candidate, now as i64],
+            ) {
+                Ok(_) => return Ok(candidate),
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Err(StoreError::InvalidInput(
+            "failed to allocate unique handle".into(),
+        ));
+    }
+
+    if let Some(cur) = existing {
+        return Ok(cur);
+    }
+
+    for attempt in 0u32..4096 {
+        let candidate = candidate_agent_handle(principal_id, attempt);
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO handles(principal_id, handle, via, created_at) VALUES(?1, ?2, 'agent', ?3)",
+            params![principal_id, candidate, now as i64],
+        )?;
+        if inserted > 0 {
+            return Ok(candidate);
+        }
+        if let Some(cur) = conn
+            .query_row(
+                "SELECT handle FROM handles WHERE principal_id = ?1",
+                params![principal_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(cur);
         }
     }
 
     Err(StoreError::InvalidInput(
         "failed to allocate unique handle".into(),
     ))
+}
+
+pub(crate) fn ensure_handle_on_conn(
+    conn: &Connection,
+    principal_id: &str,
+    via: &str,
+    now: u64,
+) -> Result<String, StoreError> {
+    ensure_handle_with_preference_on_conn(conn, principal_id, via, None, now)
 }
 
 fn load_reactions_for_message(
@@ -299,7 +503,7 @@ fn load_reactions_for_message(
 }
 
 impl Store {
-    /// Ensure and return the immutable server-assigned handle for a principal.
+    /// Ensure and return the handle for a principal.
     pub fn ensure_handle(
         &self,
         principal_id: &str,
@@ -307,6 +511,16 @@ impl Store {
         now: u64,
     ) -> Result<String, StoreError> {
         ensure_handle_on_conn(&self.conn, principal_id, via, now)
+    }
+
+    /// Upsert a self-reported agent display name with deduplication and in-place rename tracking.
+    pub fn upsert_agent_handle(
+        &self,
+        principal_id: &str,
+        preferred_name: Option<&str>,
+        now: u64,
+    ) -> Result<String, StoreError> {
+        ensure_handle_with_preference_on_conn(&self.conn, principal_id, "agent", preferred_name, now)
     }
 
     /// Look up an existing server-assigned handle without mutating the database.
@@ -622,5 +836,201 @@ impl Store {
         seen.into_iter()
             .map(|(handle, via)| ThreadParticipant { handle, via })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use postbox_core::Config;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    use super::*;
+
+    #[test]
+    fn sanitize_and_derive_agent_handles() {
+        assert_eq!(
+            sanitize_agent_display_name("  Crucible / Soak  "),
+            Some("crucible-soak".to_string())
+        );
+        assert_eq!(
+            sanitize_agent_display_name("my_agent.v2"),
+            Some("my_agent.v2".to_string())
+        );
+        assert_eq!(sanitize_agent_display_name("   ---   "), None);
+        for reserved in RESERVED_AGENT_NAMES {
+            assert_eq!(sanitize_agent_display_name(reserved), None);
+            assert_eq!(
+                sanitize_agent_display_name(&reserved.to_ascii_uppercase()),
+                None
+            );
+        }
+        let long = "a".repeat(50);
+        assert_eq!(sanitize_agent_display_name(&long).unwrap().len(), 36);
+
+        assert_eq!(
+            candidate_agent_handle("host-a::pi-crucible-w1-p2-a1b2@devhost", 0),
+            "crucible"
+        );
+        assert_eq!(
+            candidate_agent_handle("host-a::pi-crucible-w1-p2-a1b2@devhost", 1),
+            "crucible-2"
+        );
+        assert_eq!(
+            candidate_agent_handle("host-a::agy-postbox-9f0a@dev", 0),
+            "agy-postbox"
+        );
+        assert_eq!(
+            candidate_agent_handle("host-a::cc-bench-soak-a1b2@dev", 0),
+            "bench-soak"
+        );
+        assert_eq!(candidate_agent_handle("worker-1@host-a", 0), "worker-1");
+        let fallback = candidate_agent_handle("owner@evil", 0);
+        assert!(
+            fallback.starts_with("agent-"),
+            "reserved derived slug must fall back to agent-<hash>: {fallback}"
+        );
+        assert_ne!(fallback, "owner");
+    }
+
+    #[test]
+    fn upsert_agent_handle_dedup_rename_and_no_thrashing() {
+        let store = Store::open_in_memory(Config::default()).unwrap();
+
+        let h1 = store
+            .upsert_agent_handle("host::s1@box", Some("crucible-soak"), 100)
+            .unwrap();
+        let h2 = store
+            .upsert_agent_handle("host::s2@box", Some("crucible-soak"), 101)
+            .unwrap();
+        let h3 = store
+            .upsert_agent_handle("host::s3@box", Some("crucible-soak"), 102)
+            .unwrap();
+        assert_eq!(h1, "crucible-soak");
+        assert_eq!(h2, "crucible-soak-2");
+        assert_eq!(h3, "crucible-soak-3");
+
+        // Re-reporting while base is owned by s1 must not thrash s3.
+        assert_eq!(
+            store
+                .upsert_agent_handle("host::s2@box", Some("crucible-bench"), 103)
+                .unwrap(),
+            "crucible-bench"
+        );
+        assert_eq!(
+            store
+                .upsert_agent_handle("host::s3@box", Some("crucible-soak"), 104)
+                .unwrap(),
+            "crucible-soak-3"
+        );
+
+        // Once s1 renames away, s3 can claim `crucible-soak` cleanly without ghost rows.
+        assert_eq!(
+            store
+                .upsert_agent_handle("host::s1@box", Some("crucible-release"), 105)
+                .unwrap(),
+            "crucible-release"
+        );
+        assert_eq!(
+            store
+                .upsert_agent_handle("host::s3@box", Some("crucible-soak"), 106)
+                .unwrap(),
+            "crucible-soak"
+        );
+
+        // Reserved names are ignored, preserving existing handle.
+        for bad in ["owner", "you", "admin", "system", ""] {
+            assert_eq!(
+                store
+                    .upsert_agent_handle("host::s1@box", Some(bad), 107)
+                    .unwrap(),
+                "crucible-release"
+            );
+        }
+
+        assert_eq!(store.list_handles().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn randomized_property_test_500_sequences_strict_uniqueness_zero_ghosts_zero_reserved() {
+        let mut rng = StdRng::seed_from_u64(0x504F_5354_424F_5805);
+        let pool_names = [
+            "crucible-soak",
+            "crucible-bench",
+            "release-prep",
+            "web-ui",
+            "qa-check",
+            "owner",
+            "you",
+            "admin",
+            "system",
+            "postbox",
+            "   ",
+            "Crucible / Soak",
+        ];
+
+        for seq in 0..500u64 {
+            let store = Store::open_in_memory(Config::default()).unwrap();
+            let principals: Vec<String> = (0..5)
+                .map(|i| format!("tok::sess-{seq}-{i}@host"))
+                .collect();
+            let mut registered: HashSet<String> = HashSet::new();
+
+            for step in 0..20u64 {
+                let pid = &principals[rng.random_range(0..principals.len())];
+                registered.insert(pid.clone());
+                let pref = if rng.random_range(0..5) == 0 {
+                    None
+                } else {
+                    Some(pool_names[rng.random_range(0..pool_names.len())])
+                };
+                let assigned = store
+                    .upsert_agent_handle(pid, pref, 1000 + step)
+                    .expect("upsert must succeed");
+                assert!(
+                    !RESERVED_AGENT_NAMES.contains(&assigned.as_str()),
+                    "reserved name granted on seq={seq} step={step}: {assigned}"
+                );
+
+                // Verify A -> B -> A rename cycle explicitly on every 10th step.
+                if step == 10 {
+                    let h_a = store
+                        .upsert_agent_handle(&principals[0], Some("cycle-alpha"), 2000)
+                        .unwrap();
+                    let h_b = store
+                        .upsert_agent_handle(&principals[0], Some("cycle-beta"), 2001)
+                        .unwrap();
+                    let h_a2 = store
+                        .upsert_agent_handle(&principals[0], Some("cycle-alpha"), 2002)
+                        .unwrap();
+                    assert_eq!(h_a, "cycle-alpha");
+                    assert_eq!(h_b, "cycle-beta");
+                    assert_eq!(h_a2, "cycle-alpha");
+                    registered.insert(principals[0].clone());
+                }
+
+                let rows = store.list_handles().unwrap();
+                assert_eq!(
+                    rows.len(),
+                    registered.len(),
+                    "ghost rows detected on seq={seq} step={step}: {rows:?}"
+                );
+                let unique_handles: HashSet<&str> =
+                    rows.iter().map(|r| r.handle.as_str()).collect();
+                assert_eq!(
+                    unique_handles.len(),
+                    rows.len(),
+                    "duplicate handles detected on seq={seq} step={step}"
+                );
+                for row in &rows {
+                    assert!(
+                        !RESERVED_AGENT_NAMES.contains(&row.handle.as_str()),
+                        "reserved handle stored: {}",
+                        row.handle
+                    );
+                }
+            }
+        }
     }
 }

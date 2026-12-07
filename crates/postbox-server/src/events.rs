@@ -696,21 +696,28 @@ pub async fn wait_handler(
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let preferred_name = crate::extract_preferred_name(&headers, None);
                 let agent_pid =
                     crate::federation::resolve_effective_principal_key(principal_id, peer_header);
                 let at = crate::now_secs();
-                let updated = if let Ok(mut store) = state.store.lock() {
-                    if let Ok(handle) = store.ensure_handle(&agent_pid, "agent", at) {
-                        store
+                let (updated, resolved_handle) = if let Ok(mut store) = state.store.lock() {
+                    if let Ok(handle) =
+                        store.upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
+                    {
+                        let delivery = store
                             .mark_delivery_delivered(tid, &agent_pid, &handle, at)
                             .ok()
-                            .flatten()
+                            .flatten();
+                        (delivery, Some(handle))
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 };
+                if let Some(ref handle) = resolved_handle {
+                    state.sync_registered_peer_handle(peer_header, principal_id, handle, at);
+                }
                 if let Some(delivery) = updated {
                     state.event_journal.publish(
                         ResponseEventKind::DeliveryUpdated {
@@ -758,7 +765,12 @@ fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
     ev.kind.starts_with("federation_")
         || matches!(
             ev.kind.as_str(),
-            "peer_send" | "peer_ask" | "peer_reply" | "peer_activity" | "thread_updated"
+            "peer_send"
+                | "peer_ask"
+                | "peer_reply"
+                | "peer_activity"
+                | "peer_updated"
+                | "thread_updated"
         )
 }
 

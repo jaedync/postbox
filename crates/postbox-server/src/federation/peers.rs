@@ -79,6 +79,8 @@ struct PeerLivenessBody {
     name: Option<String>,
     #[serde(default)]
     machine: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +91,8 @@ pub(super) struct PeerRegisterBody {
     name: Option<String>,
     #[serde(default)]
     machine: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
@@ -166,17 +170,19 @@ pub(super) async fn register_peer(
     let cwd = body.cwd.unwrap_or_else(|| ".".to_string());
     let now = now_secs();
     let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
+    let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
     let assigned_handle = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         store
-            .ensure_handle(&handle_key, "agent", now)
+            .upsert_agent_handle(&handle_key, preferred_name.as_deref(), now)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
 
     let mut evicted: Vec<String> = Vec::new();
+    let mut handle_changed = false;
     let view = {
         let mut inner = lock_inner(&state)?;
         evicted.extend(prune_expired_offline_peers(&mut inner, now));
@@ -186,6 +192,9 @@ pub(super) async fn register_peer(
                     StatusCode::FORBIDDEN,
                     format!("peer `{address}` is owned by another principal"),
                 ));
+            }
+            if existing.handle != assigned_handle {
+                handle_changed = true;
             }
         } else if inner.peers.len() >= MAX_TOTAL_PEERS {
             if let Some(victim) = evict_oldest_offline_peer(&mut inner) {
@@ -260,6 +269,16 @@ pub(super) async fn register_peer(
                 );
             }
         }
+    }
+
+    if handle_changed {
+        let _ = state.events.send(crate::HubEvent {
+            kind: "peer_updated".into(),
+            thread_id: None,
+            phase: None,
+            deliveries: Vec::new(),
+            at: now,
+        });
     }
 
     Ok(Json(view))
@@ -418,22 +437,65 @@ pub(super) async fn heartbeat_peer(
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
+    let preferred_name = crate::extract_preferred_name(&headers, parsed.display_name.as_deref());
     let insert_addr = if resolved.contains('@') {
         resolved.clone()
     } else {
         format!("{short_name}@{machine}")
     };
-    // Resolve handle before taking `federation.inner` lock so we never nest `inner -> store`.
-    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
-    let precomputed_handle = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|st| st.ensure_handle(&insert_handle_key, "agent", now).ok())
-        .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
-
     let exact_qualified = resolved.contains('@');
+
+    // Collect matching registered peers first, then drop `federation.inner` before locking `store`.
+    let matched_targets: Vec<(String, String)> = {
+        let inner = lock_inner(&state)?;
+        let mut out = Vec::new();
+        for rec in inner.peers.values() {
+            let matches = if exact_qualified {
+                rec.address == resolved
+            } else {
+                rec.address == resolved
+                    || rec.name == resolved
+                    || principal_matches_peer(&resolved, &rec.address)
+            };
+            if matches && (is_human || rec.owner_principal_id == caller_id) {
+                out.push((rec.address.clone(), rec.owner_principal_id.clone()));
+            }
+        }
+        out
+    };
+
+    // Upsert handle(s) in SQLite while `federation.inner` is NOT held.
+    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
+    let (resolved_handles, precomputed_handle): (HashMap<String, String>, String) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let mut map = HashMap::new();
+        for (addr, owner) in &matched_targets {
+            let key = resolve_effective_principal_key(owner, Some(addr));
+            let h = store
+                .upsert_agent_handle(&key, preferred_name.as_deref(), now)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            map.insert(addr.clone(), h);
+        }
+        let fallback = if let Some(existing) = map.get(&insert_addr) {
+            existing.clone()
+        } else if matched_targets.is_empty() {
+            store
+                .upsert_agent_handle(&insert_handle_key, preferred_name.as_deref(), now)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        } else {
+            map.values().next().cloned().unwrap_or_else(|| {
+                postbox_store::candidate_agent_handle(&insert_handle_key, 0)
+            })
+        };
+        (map, fallback)
+    };
+
     let mut updated_addrs: Vec<String> = Vec::new();
+    let mut handle_changed = false;
+    let mut response_handle = precomputed_handle.clone();
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
@@ -453,6 +515,15 @@ pub(super) async fn heartbeat_peer(
                 }
                 rec.last_seen_at = now;
                 rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
+                if let Some(new_h) = resolved_handles.get(&rec.address) {
+                    if rec.handle != *new_h {
+                        rec.handle = new_h.clone();
+                        handle_changed = true;
+                    }
+                    response_handle = new_h.clone();
+                } else {
+                    response_handle = rec.handle.clone();
+                }
                 updated_addrs.push(rec.address.clone());
                 updated = true;
             }
@@ -471,6 +542,7 @@ pub(super) async fn heartbeat_peer(
                 ));
             }
             updated_addrs.push(insert_addr.clone());
+            response_handle = precomputed_handle.clone();
             inner.peers.insert(
                 insert_addr.clone(),
                 FederatedPeerRecord {
@@ -490,6 +562,16 @@ pub(super) async fn heartbeat_peer(
         }
     }
 
+    if handle_changed {
+        let _ = state.events.send(crate::HubEvent {
+            kind: "peer_updated".into(),
+            thread_id: None,
+            phase: None,
+            deliveries: Vec::new(),
+            at: now,
+        });
+    }
+
     {
         let mut b = state.broker.lock().await;
         for info in b.peers.values_mut() {
@@ -505,6 +587,7 @@ pub(super) async fn heartbeat_peer(
     Ok(Json(serde_json::json!({
         "status": "online",
         "peer": resolved,
+        "handle": response_handle,
         "last_seen_at": now,
     })))
 }
