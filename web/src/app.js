@@ -1406,15 +1406,16 @@ function buildAuditEventNodes(ev) {
 
 function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (!thread) {
-    const missing = el("div", "empty-state");
-    missing.append(el("p", null, "Select a thread to read."));
     if (showBackButton) {
+      const missing = el("div", "empty-state");
       const back = el("button", "btn btn-secondary", "Back to queue");
       back.type = "button";
       back.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
       missing.append(back);
+      dom.mainContent.replaceChildren(missing);
+    } else {
+      dom.mainContent.replaceChildren();
     }
-    dom.mainContent.replaceChildren(missing);
     return;
   }
 
