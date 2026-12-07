@@ -21,7 +21,9 @@ use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, Trans
 use postbox_store::artifacts::{
     AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput,
 };
-use postbox_store::{DeliveryView, StoreError};
+use postbox_store::{
+    ActivityKind, ActivityStatus, DeliveryView, NewActivity, StoreError,
+};
 use serde::Deserialize;
 
 use crate::events::ResponseEventKind;
@@ -560,6 +562,20 @@ async fn post_answers(
                 {
                     return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
                 }
+                let _ = store.record_activity(NewActivity {
+                    kind: ActivityKind::FormAnswered,
+                    correlation_id: Some(stored.artifact_id.clone()),
+                    from_peer: stored.principal_id.clone(),
+                    from_handle: "you".to_string(),
+                    to_peer: None,
+                    to_handle: None,
+                    thread_id: Some(tid.clone()),
+                    thread_title: Some(before_thread.title.clone()),
+                    body: summary_body,
+                    status: ActivityStatus::Sent,
+                    latency_ms: None,
+                    created_at: at,
+                });
 
                 let phase = store
                     .get_thread(tid)
@@ -608,11 +624,12 @@ async fn post_answers(
         );
         let _ = state.events.send(HubEvent {
             kind: "thread_updated".into(),
-            thread_id: Some(comp.thread_id),
+            thread_id: Some(comp.thread_id.clone()),
             phase: Some(comp.phase),
             deliveries: comp.deliveries,
             at,
         });
+        state.broadcast_peer_activity(Some(comp.thread_id), at);
     }
 
     let mut out = serde_json::to_value(stored).unwrap_or_default();
