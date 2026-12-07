@@ -28,6 +28,9 @@ const SRC_RENDERERS_JS: &str = include_str!("../../../web/src/renderers.js");
 const SRC_CALM_JS: &str = include_str!("../../../web/src/calm.js");
 const SRC_CALM_PICK_JS: &str = include_str!("../../../web/src/calm-pick.js");
 const SRC_PAINTINGS_JS: &str = include_str!("../../../web/src/paintings.js");
+const SRC_PALETTE_JS: &str = include_str!("../../../web/src/palette.js");
+const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
+const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
 
 fn static_response(body: &'static str, content_type: &'static str) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
@@ -110,6 +113,9 @@ async fn src_js(AxumPath(name): AxumPath<String>) -> Response {
         "calm.js" => SRC_CALM_JS,
         "calm-pick.js" => SRC_CALM_PICK_JS,
         "paintings.js" => SRC_PAINTINGS_JS,
+        "palette.js" => SRC_PALETTE_JS,
+        "diff.js" => SRC_DIFF_JS,
+        "tap-guard.js" => SRC_TAP_GUARD_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     static_response(body, "application/javascript; charset=utf-8")
