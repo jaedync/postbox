@@ -1,6 +1,6 @@
 {
   "name": "postbox",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Human and agent forum, inbox, artifact server, and peer orchestration hub.",
   "logo": "assets/logo.svg",
   "author": {

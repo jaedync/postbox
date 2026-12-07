@@ -894,7 +894,7 @@ function buildDemoFixtures() {
     ],
     adminStatus: {
       mode: "local",
-      version: "0.4.0",
+      version: "0.5.0",
       uptime_secs: 4210,
       db_bytes: 245760,
       paintings_count: 147,

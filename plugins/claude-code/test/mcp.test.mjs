@@ -222,7 +222,7 @@ test("MCP stdio JSON-RPC handles initialize, tools/list, invalid tool, and parse
   });
   assert.equal(init.jsonrpc, "2.0");
   assert.equal(init.result.serverInfo.name, "postbox");
-  assert.equal(init.result.serverInfo.version, "0.4.0");
+  assert.equal(init.result.serverInfo.version, "0.5.0");
   assert.ok(init.result.capabilities.tools);
 
   mcp.notify("notifications/initialized");
