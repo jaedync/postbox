@@ -2,6 +2,7 @@
 // Never uses innerHTML on untrusted input; all DOM is built with createElement and textContent.
 
 import { earlierRevision, lineDiff, revisionText } from "./diff.js";
+import { formatDeliveryStatus } from "./state.js";
 
 const SAFE_URL_RE = /^(https?:\/\/|\/(?!\/))/i;
 
@@ -680,8 +681,8 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
   return root;
 }
 
-// 2. Interactive Form renderer with optimistic server_rev conflict handling
-export function renderFormArtifact(artifact, { onSubmit, onReload }) {
+// 2. Interactive Form renderer with delivery status badge and optimistic server_rev conflict handling
+export function renderFormArtifact(artifact, { delivery = null, onSubmit, onReload }) {
   const root = makeEl("section", "artifact artifact-form");
   const values = { ...(artifact.answers || {}) };
   for (const f of artifact.fields || []) {
@@ -692,6 +693,16 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
       else if (fKind === "confirm") values[f.id] = false;
       else values[f.id] = f.default ?? "";
     }
+  }
+
+  const deliveryInfo = formatDeliveryStatus(delivery);
+  if (deliveryInfo) {
+    const statusRow = makeEl("div", "form-delivery-bar");
+    statusRow.dataset.deliveryStage = deliveryInfo.stage;
+    statusRow.append(
+      makeEl("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label),
+    );
+    root.append(statusRow);
   }
 
   if (artifact.description) {
@@ -716,7 +727,7 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
   root.append(errorBox);
 
   const submittedBox = makeEl("div", "banner banner-ok");
-  submittedBox.hidden = !artifact.submittedAt;
+  submittedBox.hidden = !artifact.submittedAt || Boolean(deliveryInfo && deliveryInfo.stage !== "waiting_human");
   if (artifact.submittedAt) {
     submittedBox.textContent = "Response recorded.";
   }

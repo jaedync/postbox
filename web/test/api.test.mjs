@@ -506,3 +506,96 @@ test("demo mode supports trash, restore, purge, 2-revision report, device approv
   assert.equal(status.mode, "local");
   assert.ok(status.paintings_count > 0);
 });
+
+test("live api client calls password login, password status, password change, and activity endpoints", async () => {
+  const requests = [];
+  const fetchImpl = async (url, opts = {}) => {
+    requests.push({
+      url,
+      method: opts.method || "GET",
+      headers: opts.headers || {},
+      body: opts.body ? JSON.parse(opts.body) : null,
+    });
+    if (url === "/api/auth/login") {
+      return makeJsonResponse(200, {
+        token: "pb_session_123",
+        principal_id: "owner",
+        via: "human",
+        is_default_password: true,
+      });
+    }
+    if (url === "/api/auth/password/status") {
+      return makeJsonResponse(200, { is_default_password: true });
+    }
+    if (url === "/api/auth/password") {
+      return makeJsonResponse(200, { ok: true, is_default_password: false });
+    }
+    if (url === "/api/activity") {
+      return makeJsonResponse(200, {
+        peers: [{ handle: "cedar-finch", status: "online" }],
+        items: [{ id: "a1", kind: "send", from_handle: "cedar-finch", to_handle: "cobalt-wren", body: "Ready" }],
+      });
+    }
+    return makeJsonResponse(404, { error: "not found" });
+  };
+
+  const api = createApiClient({ demoMode: false, getToken: () => "tok-human", fetchImpl });
+
+  const login = await api.loginWithPassword("postbox", "web-browser");
+  assert.equal(login.token, "pb_session_123");
+  assert.equal(login.is_default_password, true);
+  assert.equal(requests[0].url, "/api/auth/login");
+  assert.deepEqual(requests[0].body, { password: "postbox", label: "web-browser" });
+  assert.equal(requests[0].headers.Authorization, undefined);
+
+  const pwStatus = await api.getPasswordStatus();
+  assert.equal(pwStatus.is_default_password, true);
+  assert.equal(requests[1].headers.Authorization, "Bearer tok-human");
+
+  const changed = await api.changePassword("postbox", "new-secret-99");
+  assert.equal(changed.is_default_password, false);
+  assert.deepEqual(requests[2].body, { current_password: "postbox", new_password: "new-secret-99" });
+
+  const act = await api.getActivity();
+  assert.equal(act.items.length, 1);
+  assert.equal(act.peers.length, 1);
+
+  const olderApi = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-human",
+    fetchImpl: async () => makeJsonResponse(404, { error: "not found" }),
+  });
+  assert.equal(await olderApi.getPasswordStatus(), null);
+  assert.equal(await olderApi.getActivity(), null);
+});
+
+test("demo mode supports password login/change lifecycle, delivery stage update, and rich activity fixtures", async () => {
+  const api = createApiClient({ demoMode: true });
+
+  const status0 = await api.getPasswordStatus();
+  assert.equal(status0.is_default_password, true);
+
+  await assert.rejects(() => api.loginWithPassword("wrong"), (err) => err.status === 401);
+  const okLogin = await api.loginWithPassword("postbox", "web-browser");
+  assert.equal(okLogin.is_default_password, true);
+  assert.ok(okLogin.token.startsWith("pb_demo_"));
+
+  await api.changePassword("postbox", "fresh-secret-42");
+  const status1 = await api.getPasswordStatus();
+  assert.equal(status1.is_default_password, false);
+
+  const act = await api.getActivity();
+  assert.ok(act.peers.length >= 4);
+  assert.ok(act.items.some((i) => i.kind === "ask" && i.reply && i.latency_ms > 0));
+  assert.ok(act.items.some((i) => i.kind === "send"));
+  assert.ok(act.items.some((i) => i.kind === "claim"));
+  assert.ok(act.items.some((i) => i.kind === "handoff"));
+  assert.ok(act.items.some((i) => i.kind === "form_answered"));
+
+  const submitted = await api.submitArtifactAnswers("art-form-1", {
+    server_rev: 1,
+    artifact_rev: 1,
+    answers: { target: "staging", checks: ["Formal model TLC check"], confidence: 5, confirm: true },
+  });
+  assert.equal(submitted.delivery.stage, "sent");
+});
