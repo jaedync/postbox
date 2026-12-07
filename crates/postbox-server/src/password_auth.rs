@@ -564,14 +564,17 @@ async fn ack_delivery(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let effective_pid = match auth {
+    let (owner_pid, effective_pid) = match auth {
         AuthContext::Public => {
             return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
         }
         AuthContext::Scoped {
             scope: TokenScope::Agent,
             principal_id,
-        } => resolve_effective_principal_key(&principal_id, peer_header.as_deref()),
+        } => {
+            let eff = resolve_effective_principal_key(&principal_id, peer_header.as_deref());
+            (principal_id, eff)
+        }
         AuthContext::Scoped {
             scope: TokenScope::Human,
             principal_id,
@@ -582,7 +585,8 @@ async fn ack_delivery(
                     "agent principal or X-Postbox-Peer header required".into(),
                 ));
             }
-            resolve_effective_principal_key(&principal_id, peer_header.as_deref())
+            let eff = resolve_effective_principal_key(&principal_id, peer_header.as_deref());
+            (principal_id, eff)
         }
         AuthContext::Scoped { .. } => {
             return Err((
@@ -597,16 +601,17 @@ async fn ack_delivery(
         AckStage::PickedUp => DeliveryStage::PickedUp,
     };
     let at = now_secs();
+    let preferred_name = crate::extract_preferred_name(&headers, None);
 
-    let (delivery, changed) = {
+    let (delivery, changed, resolved_handle) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         let handle = store
-            .ensure_handle(&effective_pid, "agent", at)
+            .upsert_agent_handle(&effective_pid, preferred_name.as_deref(), at)
             .map_err(map_store_err)?;
-        store
+        let (delivery, changed) = store
             .ack_delivery(
                 &thread_id,
                 target_stage,
@@ -615,8 +620,10 @@ async fn ack_delivery(
                 &handle,
                 at,
             )
-            .map_err(map_store_err)?
+            .map_err(map_store_err)?;
+        (delivery, changed, handle)
     };
+    state.sync_registered_peer_handle(peer_header.as_deref(), &owner_pid, &resolved_handle, at);
 
     if changed {
         state.event_journal.publish(

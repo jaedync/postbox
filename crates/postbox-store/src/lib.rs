@@ -23,6 +23,7 @@ pub mod delivery;
 pub mod forum;
 pub mod trash;
 
+pub use rusqlite;
 pub use activity::{
     canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
     ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
@@ -34,11 +35,12 @@ pub use auth_settings::{
     PBKDF2_ITERATIONS,
 };
 pub use delivery::{
-    transition_delivery, DeliveryRecord, DeliveryStage, DeliveryTransitionEvent, DeliveryView,
+    backfill_answered_forms, transition_delivery, DeliveryRecord, DeliveryStage,
+    DeliveryTransitionEvent, DeliveryView,
 };
 pub use forum::{
-    candidate_agent_handle, validate_reaction_emoji, HandleRecord, ReactionSummary,
-    ThreadAuditEvent, ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome,
+    candidate_agent_handle, sanitize_agent_display_name, validate_reaction_emoji, HandleRecord,
+    ReactionSummary, ThreadAuditEvent, ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome,
 };
 pub use trash::{
     transition_trash_state, TrashCommand, TrashListing, TrashReceipt, TrashState, TrashSweepReport,
@@ -217,7 +219,7 @@ pub struct Store {
     cfg: Config,
 }
 
-fn phase_label(state: &ThreadState) -> &'static str {
+pub(crate) fn phase_label(state: &ThreadState) -> &'static str {
     match state {
         ThreadState::Inbox => "inbox",
         ThreadState::Working { .. } => "working",
@@ -303,6 +305,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
+        delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
@@ -316,6 +319,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
+        delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
         Ok(Self { conn, cfg })
     }

@@ -57,6 +57,23 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Extract an agent's self-reported preferred display name from a request body field first,
+/// falling back to the `X-Postbox-Name` HTTP header.
+pub fn extract_preferred_name(headers: &HeaderMap, body_name: Option<&str>) -> Option<String> {
+    body_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            headers
+                .get("x-postbox-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubEvent {
     pub kind: String,
@@ -179,6 +196,30 @@ impl AppState {
             deliveries: Vec::new(),
             at,
         });
+    }
+
+    /// Sync an updated agent handle into the in-memory peer cache (never nesting locks)
+    /// and broadcast `peer_updated` if the cached handle changed.
+    pub(crate) fn sync_registered_peer_handle(
+        &self,
+        peer_addr: Option<&str>,
+        owner_principal_id: &str,
+        new_handle: &str,
+        at: u64,
+    ) {
+        if let Some(peer) = peer_addr
+            && self
+                .federation
+                .update_peer_handle_if_registered(peer, owner_principal_id, new_handle)
+        {
+            let _ = self.events.send(HubEvent {
+                kind: "peer_updated".into(),
+                thread_id: None,
+                phase: None,
+                deliveries: Vec::new(),
+                at,
+            });
+        }
     }
 
     fn authenticate_headers(&self, headers: &HeaderMap) -> Result<Principal, StatusCode> {
@@ -639,11 +680,29 @@ async fn create_thread(
     };
     let at = now_secs();
     let msg_principal = forum_api::effective_message_principal(&principal, &headers);
-    let summary = {
+    let preferred_name = extract_preferred_name(&headers, None);
+    let peer_header = headers
+        .get("x-postbox-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let (summary, synced_handle) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let synced_handle = if let Principal::Agent { ref id } = msg_principal
+            && preferred_name.is_some()
+        {
+            Some(
+                store
+                    .upsert_agent_handle(id, preferred_name.as_deref(), at)
+                    .map_err(map_store_err)?,
+            )
+        } else {
+            None
+        };
         let mut created = store
             .create_thread(&body.slug, &body.title, init, body.subscribers, at)
             .map_err(map_store_err)?;
@@ -653,8 +712,11 @@ async fn create_thread(
                 .map_err(map_store_err)?;
             created = store.get_thread(&created.id).map_err(map_store_err)?;
         }
-        created
+        (created, synced_handle)
     };
+    if let (Some(h), Principal::Agent { id: owner_id }) = (synced_handle, &principal) {
+        state.sync_registered_peer_handle(peer_header.as_deref(), owner_id, &h, at);
+    }
     let ev = state.event_journal.publish(
         events::ResponseEventKind::ThreadStateChanged {
             thread_id: summary.id.clone(),
@@ -860,18 +922,43 @@ async fn post_command(
     };
 
     let at = now_secs();
-    let (outcome, delivery_update, thread_title) = {
+    let preferred_name = extract_preferred_name(&headers, None);
+    let peer_header = headers
+        .get("x-postbox-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let (outcome, delivery_update, thread_title, synced_handle) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let synced_handle = if let Principal::Agent { ref id } = effective {
+            if preferred_name.is_some()
+                || matches!(cmd, Command::AgentClaim { .. } | Command::AgentHandoff { .. })
+            {
+                Some(
+                    store
+                        .upsert_agent_handle(id, preferred_name.as_deref(), at)
+                        .map_err(map_store_err)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let outcome = store
             .apply_command(&id, &cmd, &effective, at)
             .map_err(map_store_err)?;
         let delivery_update = if let Command::AgentClaim { ref agent } = cmd {
-            let handle = store
-                .ensure_handle(agent, "agent", at)
-                .map_err(map_store_err)?;
+            let handle = match synced_handle.as_deref() {
+                Some(h) => h.to_string(),
+                None => store
+                    .upsert_agent_handle(agent, preferred_name.as_deref(), at)
+                    .map_err(map_store_err)?,
+            };
             store
                 .mark_delivery_picked_up(&id, agent, &handle, at)
                 .map_err(map_store_err)?
@@ -883,8 +970,11 @@ async fn post_command(
         } else {
             None
         };
-        (outcome, delivery_update, title)
+        (outcome, delivery_update, title, synced_handle)
     };
+    if let (Some(h), Some(owner_id)) = (synced_handle, raw_agent_id) {
+        state.sync_registered_peer_handle(peer_header.as_deref(), owner_id, &h, at);
+    }
     let phase = serde_json::to_value(&outcome.next.state)
         .ok()
         .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from));
@@ -940,11 +1030,25 @@ async fn post_message(
     }
     let at = now_secs();
     let effective = forum_api::effective_message_principal(&principal, &headers);
+    let preferred_name = extract_preferred_name(&headers, None);
+    let peer_header = headers
+        .get("x-postbox-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let (msg, delivery_update) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if let Principal::Agent { ref id } = effective
+            && preferred_name.is_some()
+        {
+            store
+                .upsert_agent_handle(id, preferred_name.as_deref(), at)
+                .map_err(map_store_err)?;
+        }
         let msg = store
             .append_message(&id, &effective, &body.kind, &body.body, at)
             .map_err(map_store_err)?;
@@ -957,6 +1061,9 @@ async fn post_message(
         };
         (msg, delivery_update)
     };
+    if let Principal::Agent { ref id } = principal {
+        state.sync_registered_peer_handle(peer_header.as_deref(), id, &msg.author_handle, at);
+    }
     let ev = state.event_journal.publish(
         events::ResponseEventKind::ThreadReply {
             thread_id: msg.thread_id.clone(),

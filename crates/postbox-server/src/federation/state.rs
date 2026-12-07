@@ -143,6 +143,31 @@ impl FederationState {
             .map(|rec| rec.handle.clone())
     }
 
+    /// Update the cached handle for an already-registered peer owned by `owner_principal_id`
+    /// without touching `Store`. Returns `true` if the cached handle changed.
+    pub(crate) fn update_peer_handle_if_registered(
+        &self,
+        peer_addr: &str,
+        owner_principal_id: &str,
+        new_handle: &str,
+    ) -> bool {
+        let trimmed = peer_addr.trim();
+        if trimmed.is_empty() || new_handle.is_empty() {
+            return false;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if let Some(rec) = inner.peers.get_mut(trimmed)
+            && rec.owner_principal_id == owner_principal_id
+            && rec.handle != new_handle
+        {
+            rec.handle = new_handle.to_string();
+            return true;
+        }
+        false
+    }
+
     /// Tick peer presence TTLs and snapshot `PeerView` metadata, dropping `inner` before returning.
     pub(crate) fn snapshot_peer_views(
         &self,
