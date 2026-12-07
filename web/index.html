@@ -72,7 +72,7 @@
     <div class="main-column">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="mobile-back-btn" class="btn btn-quiet icon-btn mobile-only" type="button" aria-label="Back to queue" hidden>
+          <button id="mobile-back-btn" class="btn btn-quiet icon-btn mobile-only" type="button" aria-label="Back to Mail" hidden>
             <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
@@ -144,7 +144,7 @@
           aria-expanded="true"
           aria-controls="palette-list"
           aria-autocomplete="list"
-          placeholder="Jump to queue, thread, or command"
+          placeholder="Search threads or commands"
           autocomplete="off"
           spellcheck="false"
         >
@@ -176,18 +176,18 @@
       <form id="new-thread-form" class="composer-modal-form">
         <label class="field-stack">
           <span class="settings-sub-label">Title</span>
-          <input id="new-thread-title" class="text-input" type="text" required maxlength="160" placeholder="What should we discuss or decide">
+          <input id="new-thread-title" class="text-input" type="text" required maxlength="160" placeholder="Topic or decision">
         </label>
         <label class="field-stack">
           <span class="settings-sub-label">Routing</span>
           <select id="new-thread-route" class="select-input">
             <option value="waiting_agent:any">Assign to any available agent</option>
-            <option value="inbox:human">Keep in Needs you</option>
+            <option value="inbox:human">Keep in Inbox</option>
           </select>
         </label>
         <label class="field-stack">
-          <span class="settings-sub-label">Opening post (Markdown supported)</span>
-          <textarea id="new-thread-body" class="text-area" rows="5" placeholder="Write context, questions, or links"></textarea>
+          <span class="settings-sub-label">Opening post</span>
+          <textarea id="new-thread-body" class="text-area" rows="5" placeholder="Details or links"></textarea>
         </label>
         <div class="composer-modal-actions">
           <button id="new-thread-cancel-btn" class="btn btn-quiet" type="button">Cancel</button>

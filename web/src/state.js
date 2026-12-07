@@ -1,8 +1,8 @@
 // Explicit closed UI state machine for Postbox Web PWA (Mail + Interactive Agents Workspace).
 // All view, mail filter, agents mode, calm watercolor, sync, palette, and notice lifecycles use tagged unions.
 
-export const MAIL_FILTERS = Object.freeze(["needs_you", "all", "snoozed", "settled", "trash"]);
-export const HUMAN_BUCKETS = Object.freeze(["inbox", "all", "snoozed", "settled", "trash"]);
+export const MAIL_FILTERS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
+export const HUMAN_BUCKETS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
 export const AGENT_BUCKETS = Object.freeze(["working", "waiting_agent"]);
 export const BUCKETS = Object.freeze([
   "inbox",
@@ -30,7 +30,6 @@ export function clampListWidth(width) {
 }
 
 export function normalizeMailFilter(filter) {
-  if (filter === "inbox") return "needs_you";
   return MAIL_FILTER_SET.has(filter) ? filter : null;
 }
 
@@ -65,8 +64,8 @@ export function formatDeliveryStatus(delivery) {
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
   return {
-    view: { tag: "Mail", filter: "needs_you" },
-    lastMailFilter: "needs_you",
+    view: { tag: "Mail", filter: "inbox" },
+    lastMailFilter: "inbox",
     agentsMode: "conversations",
     agentsFilterHandle: null,
     agentsSelectedConversation: null,
@@ -140,8 +139,7 @@ export function mailFilterOfThread(thread) {
   if (thread?.trashed_at != null) return "trash";
   const phase = thread?.record?.state?.phase;
   if (phase === "snoozed") return "snoozed";
-  if (phase === "settled") return "settled";
-  if (needsHumanAttention(thread)) return "needs_you";
+  if (needsHumanAttention(thread)) return "inbox";
   return "all";
 }
 
@@ -156,21 +154,19 @@ export function needsHumanAttention(thread) {
 
 export function mailFilterCounts(threads, trashedThreads = []) {
   const counts = {
-    needs_you: 0,
-    all: 0,
+    inbox: 0,
     snoozed: 0,
-    settled: 0,
+    all: 0,
     trash: 0,
   };
   for (const thread of threads || []) {
     if (!thread || thread.trashed_at != null) continue;
     counts.all += 1;
     if (needsHumanAttention(thread)) {
-      counts.needs_you += 1;
+      counts.inbox += 1;
     }
     const phase = thread.record?.state?.phase;
     if (phase === "snoozed") counts.snoozed += 1;
-    if (phase === "settled") counts.settled += 1;
   }
   for (const trashed of trashedThreads || []) {
     if (trashed) counts.trash += 1;
@@ -181,7 +177,6 @@ export function mailFilterCounts(threads, trashedThreads = []) {
 export function bucketCounts(threads, trashedThreads = []) {
   const counts = {
     inbox: 0,
-    needs_you: 0,
     all: 0,
     working: 0,
     waiting_agent: 0,
@@ -195,12 +190,10 @@ export function bucketCounts(threads, trashedThreads = []) {
     const b = bucketOfThread(thread);
     if (b === "inbox") {
       counts.inbox += 1;
-      counts.needs_you += 1;
     } else {
       if (b in counts) counts[b] += 1;
       if (needsHumanAttention(thread)) {
         counts.inbox += 1;
-        counts.needs_you += 1;
       }
     }
   }
@@ -225,7 +218,7 @@ export function visibleThreads(state) {
   let filtered;
   if (filter === "all") {
     filtered = active;
-  } else if (filter === "needs_you") {
+  } else if (filter === "inbox") {
     filtered = active.filter((t) => needsHumanAttention(t));
   } else {
     filtered = active.filter((t) => bucketOfThread(t) === filter);
@@ -811,7 +804,6 @@ export function mapKeyToAction(state, keyEvent) {
     if (!isTrash && active) {
       if (key === "x") return { type: "BULK_TOGGLE", id: active.id };
       if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
-      if (key === "e") return { type: "COMMAND_THREAD", id: active.id, action: "settle" };
       if (key === "Delete" || key === "Backspace" || key === "#") {
         return { type: "TRASH_REQUEST", id: active.id };
       }
@@ -823,7 +815,6 @@ export function mapKeyToAction(state, keyEvent) {
     const isTrashed = state.trashedThreads?.some((t) => t.id === state.view.id);
     if (!isTrashed) {
       if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
-      if (key === "e") return { type: "COMMAND_THREAD", id: state.view.id, action: "settle" };
       if (key === "Delete" || key === "Backspace" || key === "#") {
         return { type: "TRASH_REQUEST", id: state.view.id };
       }

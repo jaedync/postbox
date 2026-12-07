@@ -46,7 +46,7 @@ function sampleThreads() {
       id: "t-3",
       slug: "icon-study",
       title: "Icon set study",
-      record: { state: { phase: "working", owner: "cedar-finch", lease_until: 900 }, approval: { pending: false, approved_by: null } },
+      record: { state: { phase: "working", owner: "release-bot", lease_until: 900 }, approval: { pending: false, approved_by: null } },
       updated_at: 250,
     },
     {
@@ -61,7 +61,7 @@ function sampleThreads() {
       slug: "schema-v3",
       title: "Schema migration verification",
       record: { state: { phase: "settled" }, approval: { pending: false, approved_by: "human" } },
-      delivery: { stage: "picked_up", artifact_id: "art-5", picked_up_by_handle: "cedar-finch", updated_at: 110 },
+      delivery: { stage: "picked_up", artifact_id: "art-5", picked_up_by_handle: "release-bot", updated_at: 110 },
       updated_at: 100,
     },
   ];
@@ -84,8 +84,8 @@ function sampleTrash() {
 
 test("initial state has closed Mail view, Agents defaults, password status, calm, sync, and split-pane defaults", () => {
   const s = createInitialState();
-  assert.deepEqual(s.view, { tag: "Mail", filter: "needs_you" });
-  assert.equal(s.lastMailFilter, "needs_you");
+  assert.deepEqual(s.view, { tag: "Mail", filter: "inbox" });
+  assert.equal(s.lastMailFilter, "inbox");
   assert.equal(s.agentsMode, "conversations");
   assert.equal(s.agentsFilterHandle, null);
   assert.equal(s.agentsSelectedConversation, null);
@@ -100,7 +100,7 @@ test("initial state has closed Mail view, Agents defaults, password status, calm
   assert.deepEqual(s.trashedThreads, []);
   assert.equal(s.listWidth, DEFAULT_LIST_WIDTH);
   assert.deepEqual(THEMES, ["system", "light", "dark"]);
-  assert.deepEqual(MAIL_FILTERS, ["needs_you", "all", "snoozed", "settled", "trash"]);
+  assert.deepEqual(MAIL_FILTERS, ["inbox", "snoozed", "all", "trash"]);
   assert.deepEqual(AGENTS_MODES, ["conversations", "feed"]);
   assert.deepEqual(BUCKETS, ["inbox", "all", "working", "waiting_agent", "snoozed", "settled", "trash"]);
 });
@@ -116,9 +116,9 @@ test("formatDeliveryStatus formats all four stages and handles missing handles c
     label: "Sent · waiting for agent",
     tone: "pending",
   });
-  assert.deepEqual(formatDeliveryStatus({ stage: "delivered", delivered_to_handle: "cobalt-wren" }), {
+  assert.deepEqual(formatDeliveryStatus({ stage: "delivered", delivered_to_handle: "crucible-soak" }), {
     stage: "delivered",
-    label: "Delivered to cobalt-wren",
+    label: "Delivered to crucible-soak",
     tone: "agent",
   });
   assert.deepEqual(formatDeliveryStatus({ stage: "delivered" }), {
@@ -126,9 +126,9 @@ test("formatDeliveryStatus formats all four stages and handles missing handles c
     label: "Delivered to agent",
     tone: "agent",
   });
-  assert.deepEqual(formatDeliveryStatus({ stage: "picked_up", picked_up_by_handle: "cedar-finch" }), {
+  assert.deepEqual(formatDeliveryStatus({ stage: "picked_up", picked_up_by_handle: "release-bot" }), {
     stage: "picked_up",
-    label: "Picked up by cedar-finch",
+    label: "Picked up by release-bot",
     tone: "ok",
   });
   assert.equal(formatDeliveryStatus(null), null);
@@ -174,21 +174,20 @@ test("bucketOfThread and mailFilterOfThread map all phases cleanly", () => {
   assert.equal(bucketOfThread({ record: { state: { phase: "settled" } } }), "settled");
   assert.equal(bucketOfThread({ trashed_at: 1234, record: { state: { phase: "inbox" } } }), "trash");
 
-  assert.equal(mailFilterOfThread({ record: { state: { phase: "inbox" } } }), "needs_you");
+  assert.equal(mailFilterOfThread({ record: { state: { phase: "inbox" } } }), "inbox");
   assert.equal(mailFilterOfThread({ record: { state: { phase: "working" } } }), "all");
   assert.equal(mailFilterOfThread({ record: { state: { phase: "snoozed" } } }), "snoozed");
-  assert.equal(mailFilterOfThread({ record: { state: { phase: "settled" } } }), "settled");
+  assert.equal(mailFilterOfThread({ record: { state: { phase: "settled" } } }), "all");
   assert.equal(mailFilterOfThread({ trashed_at: 1234 }), "trash");
 });
 
 test("mailFilterCounts and bucketCounts compute exact filter and trash totals", () => {
   const mCounts = mailFilterCounts(sampleThreads(), sampleTrash());
-  assert.deepEqual(mCounts, { needs_you: 2, all: 5, snoozed: 1, settled: 1, trash: 1 });
+  assert.deepEqual(mCounts, { inbox: 2, snoozed: 1, all: 5, trash: 1 });
 
   const counts = bucketCounts(sampleThreads(), sampleTrash());
   assert.deepEqual(counts, {
     inbox: 2,
-    needs_you: 2,
     all: 5,
     working: 1,
     waiting_agent: 0,
@@ -216,9 +215,9 @@ test("split-pane activeThreadId tracks selection on load, j/k navigation, and in
   assert.equal(s.selectedIndex, 0);
   assert.equal(s.activeThreadId, "t-1");
 
-  s = reduce(s, { type: "NAVIGATE_MAIL", filter: "settled" });
-  assert.deepEqual(s.view, { tag: "Mail", filter: "settled" });
-  assert.equal(s.activeThreadId, "t-5");
+  s = reduce(s, { type: "NAVIGATE_MAIL", filter: "snoozed" });
+  assert.deepEqual(s.view, { tag: "Mail", filter: "snoozed" });
+  assert.equal(s.activeThreadId, "t-4");
 });
 
 test("Agents view transitions mode, agent filter toggle, conversation selection, and Escape back", () => {
@@ -232,13 +231,13 @@ test("Agents view transitions mode, agent filter toggle, conversation selection,
   s = reduce(s, { type: "SET_AGENTS_MODE", mode: "invalid" });
   assert.equal(s.agentsMode, "feed");
 
-  s = reduce(s, { type: "TOGGLE_AGENT_FILTER", handle: "cedar-finch" });
-  assert.equal(s.agentsFilterHandle, "cedar-finch");
-  s = reduce(s, { type: "TOGGLE_AGENT_FILTER", handle: "cedar-finch" });
+  s = reduce(s, { type: "TOGGLE_AGENT_FILTER", handle: "release-bot" });
+  assert.equal(s.agentsFilterHandle, "release-bot");
+  s = reduce(s, { type: "TOGGLE_AGENT_FILTER", handle: "release-bot" });
   assert.equal(s.agentsFilterHandle, null);
 
-  s = reduce(s, { type: "SELECT_AGENT_CONVERSATION", key: "cedar-finch::cobalt-wren" });
-  assert.equal(s.agentsSelectedConversation, "cedar-finch::cobalt-wren");
+  s = reduce(s, { type: "SELECT_AGENT_CONVERSATION", key: "release-bot::crucible-soak" });
+  assert.equal(s.agentsSelectedConversation, "release-bot::crucible-soak");
 
   // First CLOSE_OR_BACK clears selected conversation; second returns to Mail
   s = reduce(s, { type: "CLOSE_OR_BACK" });
@@ -246,7 +245,7 @@ test("Agents view transitions mode, agent filter toggle, conversation selection,
   assert.equal(s.agentsSelectedConversation, null);
 
   s = reduce(s, { type: "CLOSE_OR_BACK" });
-  assert.deepEqual(s.view, { tag: "Mail", filter: "needs_you" });
+  assert.deepEqual(s.view, { tag: "Mail", filter: "inbox" });
 });
 
 test("reducer transitions view, closes drawer on navigation, and preserves split selection", () => {
@@ -296,7 +295,7 @@ test("bulk selection toggles, selects all, clears on Escape or filter switch", (
 test("trash, restore, and purge transitions update active and trashed lists cleanly", () => {
   let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
   s = reduce(s, { type: "TRASH_LOADED", threads: sampleTrash() });
-  assert.equal(mailFilterCounts(s.threads, s.trashedThreads).needs_you, 2);
+  assert.equal(mailFilterCounts(s.threads, s.trashedThreads).inbox, 2);
   assert.equal(mailFilterCounts(s.threads, s.trashedThreads).trash, 1);
 
   s = reduce(s, {
@@ -306,7 +305,7 @@ test("trash, restore, and purge transitions update active and trashed lists clea
     purge_at: 2000 + 86400 * 30,
     trashed_by: "owner",
   });
-  assert.equal(mailFilterCounts(s.threads, s.trashedThreads).needs_you, 1);
+  assert.equal(mailFilterCounts(s.threads, s.trashedThreads).inbox, 1);
   assert.equal(mailFilterCounts(s.threads, s.trashedThreads).trash, 2);
   assert.equal(s.activeThreadId, "t-2");
 
@@ -316,7 +315,7 @@ test("trash, restore, and purge transitions update active and trashed lists clea
   assert.equal(trashVisible[0].id, "t-1");
 
   s = reduce(s, { type: "THREAD_RESTORED", id: "t-1" });
-  assert.equal(mailFilterCounts(s.threads, s.trashedThreads).needs_you, 2);
+  assert.equal(mailFilterCounts(s.threads, s.trashedThreads).inbox, 2);
   assert.equal(mailFilterCounts(s.threads, s.trashedThreads).trash, 1);
 
   s = reduce(s, { type: "THREAD_PURGED", id: "t-trash-1" });
@@ -339,10 +338,14 @@ test("notice state supports undo metadata for safe trash restore", () => {
   assert.deepEqual(s.notice, { tag: "None" });
 });
 
-test("reducer ignores invalid filter values instead of entering open string state", () => {
+test("reducer ignores invalid filter values including removed settled and needs_you", () => {
   const s0 = createInitialState();
   const s1 = reduce(s0, { type: "NAVIGATE_MAIL", filter: "archive" });
-  assert.deepEqual(s1.view, { tag: "Mail", filter: "needs_you" });
+  assert.deepEqual(s1.view, { tag: "Mail", filter: "inbox" });
+  const s2 = reduce(s0, { type: "NAVIGATE_MAIL", filter: "settled" });
+  assert.deepEqual(s2.view, { tag: "Mail", filter: "inbox" });
+  const s3 = reduce(s0, { type: "NAVIGATE_MAIL", filter: "needs_you" });
+  assert.deepEqual(s3.view, { tag: "Mail", filter: "inbox" });
 });
 
 test("reducer handles calm watercolor lifecycle transitions cleanly", () => {
@@ -398,11 +401,11 @@ test("reducer handles sync lifecycle transitions (Idle -> Connecting -> Live -> 
 
 test("reducer updates thread phase via THREAD_PHASE_CHANGED and returns to inbox zero cleanly", () => {
   let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
-  assert.equal(mailFilterCounts(s.threads).needs_you, 2);
+  assert.equal(mailFilterCounts(s.threads).inbox, 2);
 
-  s = reduce(s, { type: "THREAD_PHASE_CHANGED", id: "t-1", state: { phase: "settled" } });
-  s = reduce(s, { type: "THREAD_PHASE_CHANGED", id: "t-2", state: { phase: "settled" } });
-  assert.equal(mailFilterCounts(s.threads).needs_you, 0);
+  s = reduce(s, { type: "THREAD_PHASE_CHANGED", id: "t-1", state: { phase: "snoozed", wake_at: 9999 } });
+  s = reduce(s, { type: "THREAD_PHASE_CHANGED", id: "t-2", state: { phase: "snoozed", wake_at: 9999 } });
+  assert.equal(mailFilterCounts(s.threads).inbox, 0);
   assert.equal(visibleThreads(s).length, 0);
   assert.equal(s.activeThreadId, null);
 });
@@ -431,7 +434,7 @@ test("THREADS_LOADED preserves loaded artifact while adopting server approval an
         slug: "release-check",
         title: "Release v0.4 checklist",
         record: { state: { phase: "waiting_agent" }, approval: { pending: false, approved_by: "human" } },
-        delivery: { stage: "delivered", artifact_id: "art-1", delivered_to_handle: "cedar-finch", updated_at: 310 },
+        delivery: { stage: "delivered", artifact_id: "art-1", delivered_to_handle: "release-bot", updated_at: 310 },
         updated_at: 310,
       },
     ],
@@ -441,10 +444,10 @@ test("THREADS_LOADED preserves loaded artifact while adopting server approval an
   assert.equal(s.threads[0].artifact.id, "art-1");
   assert.equal(s.threads[0].record.approval.approved_by, "human");
   assert.equal(s.threads[0].delivery.stage, "delivered");
-  assert.equal(s.threads[0].delivery.delivered_to_handle, "cedar-finch");
+  assert.equal(s.threads[0].delivery.delivered_to_handle, "release-bot");
 });
 
-test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s/e///Escape accurately", () => {
+test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s///Escape and removes e settle", () => {
   const s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
 
   assert.deepEqual(mapKeyToAction(s, { key: "k", metaKey: true }), { type: "PALETTE_TOGGLE" });
@@ -457,7 +460,7 @@ test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s/e///Escape
   assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "c" }), { type: "COMPOSER_OPEN" });
   assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
-  assert.deepEqual(mapKeyToAction(s, { key: "e" }), { type: "COMMAND_THREAD", id: "t-1", action: "settle" });
+  assert.equal(mapKeyToAction(s, { key: "e" }), null);
   assert.deepEqual(mapKeyToAction(s, { key: "/" }), { type: "OPEN_SEARCH", query: "" });
 
   assert.equal(mapKeyToAction(s, { key: "j", inEditable: true }), null);
@@ -473,7 +476,8 @@ test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s/e///Escape
   assert.equal(mapKeyToAction(withPalette, { key: "j" }), null);
 
   const inThread = reduce(s, { type: "OPEN_THREAD", id: "t-2" });
-  assert.deepEqual(mapKeyToAction(inThread, { key: "e" }), { type: "COMMAND_THREAD", id: "t-2", action: "settle" });
+  assert.equal(mapKeyToAction(inThread, { key: "e" }), null);
+  assert.deepEqual(mapKeyToAction(inThread, { key: "s" }), { type: "COMMAND_THREAD", id: "t-2", action: "snooze" });
   assert.deepEqual(mapKeyToAction(inThread, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-2" });
   assert.deepEqual(mapKeyToAction(inThread, { key: "Escape" }), { type: "CLOSE_OR_BACK" });
 });
@@ -511,10 +515,10 @@ test("tap-guard blocks destructive shortcuts during typing bursts and key repeat
 test("palette fuzzyScore and filterPaletteEntries rank filters, actions, and threads cleanly", () => {
   assert.ok(fuzzyScore("Move to Trash", "trash") > 0);
   assert.ok(fuzzyScore("Theme: Dark", "tdrk") > 0);
-  assert.equal(fuzzyScore("Needs you", "zzz"), 0);
+  assert.equal(fuzzyScore("Inbox", "zzz"), 0);
 
   const commands = [
-    { id: "mail-needs_you", group: "Mail", title: "Needs you", run: () => {} },
+    { id: "mail-inbox", group: "Mail", title: "Inbox", run: () => {} },
     { id: "mail-trash", group: "Mail", title: "Trash", run: () => {} },
     { id: "act-trash", group: "Actions", title: "Move to Trash", keywords: "delete remove", run: () => {} },
     { id: "theme-dark", group: "Appearance", title: "Theme: Dark", run: () => {} },
@@ -546,18 +550,18 @@ test("state machine stays invariant under randomized action sequences (property 
   const actions = [
     { type: "THREADS_LOADED", threads: sampleThreads() },
     { type: "TRASH_LOADED", threads: sampleTrash() },
-    { type: "NAVIGATE_MAIL", filter: "needs_you" },
-    { type: "NAVIGATE_MAIL", filter: "all" },
+    { type: "NAVIGATE_MAIL", filter: "inbox" },
     { type: "NAVIGATE_MAIL", filter: "snoozed" },
-    { type: "NAVIGATE_MAIL", filter: "settled" },
+    { type: "NAVIGATE_MAIL", filter: "all" },
     { type: "NAVIGATE_MAIL", filter: "trash" },
+    { type: "NAVIGATE_MAIL", filter: "settled" },
     { type: "NAVIGATE_MAIL", filter: "bogus" },
     { type: "OPEN_AGENTS" },
     { type: "SET_AGENTS_MODE", mode: "conversations" },
     { type: "SET_AGENTS_MODE", mode: "feed" },
     { type: "SET_AGENTS_MODE", mode: "bogus" },
-    { type: "TOGGLE_AGENT_FILTER", handle: "cedar-finch" },
-    { type: "SELECT_AGENT_CONVERSATION", key: "cedar-finch::cobalt-wren" },
+    { type: "TOGGLE_AGENT_FILTER", handle: "release-bot" },
+    { type: "SELECT_AGENT_CONVERSATION", key: "release-bot::crucible-soak" },
     { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: true },
     { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false },
     { type: "MOVE_SELECTION", delta: 1 },

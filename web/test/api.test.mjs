@@ -187,6 +187,7 @@ test("demo mode submitArtifactAnswers does not fake thread approval", async () =
 
 test("subscribeEvents requests /api/events/ticket and falls back to /api/events on 404", async () => {
   const openedUrls = [];
+  const registeredEvents = [];
   class FakeEventSource {
     constructor(url) {
       this.url = url;
@@ -194,7 +195,9 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
       openedUrls.push(url);
       queueMicrotask(() => this.onopen?.());
     }
-    addEventListener() {}
+    addEventListener(name) {
+      registeredEvents.push(name);
+    }
     close() {
       this.closed = true;
     }
@@ -216,6 +219,7 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(openedUrls[0], "/api/events?ticket=tkt-123");
   assert.equal(liveCursor, 1);
+  assert.ok(registeredEvents.includes("peer_updated"), "SSE client must subscribe to peer_updated");
   unsub1();
 
   // Case 2: ticket endpoint missing (404) -> fallback to /api/events
@@ -532,8 +536,8 @@ test("live api client calls password login, password status, password change, an
     }
     if (url === "/api/activity") {
       return makeJsonResponse(200, {
-        peers: [{ handle: "cedar-finch", status: "online" }],
-        items: [{ id: "a1", kind: "send", from_handle: "cedar-finch", to_handle: "cobalt-wren", body: "Ready" }],
+        peers: [{ handle: "release-bot", status: "online" }],
+        items: [{ id: "a1", kind: "send", from_handle: "release-bot", to_handle: "crucible-soak", body: "Ready" }],
       });
     }
     return makeJsonResponse(404, { error: "not found" });
@@ -586,6 +590,8 @@ test("demo mode supports password login/change lifecycle, delivery stage update,
 
   const act = await api.getActivity();
   assert.ok(act.peers.length >= 4);
+  const handles = act.peers.map((p) => p.handle);
+  assert.deepEqual(handles, ["release-bot", "crucible-soak", "postbox-ui", "docs-sync"]);
   assert.ok(act.items.some((i) => i.kind === "ask" && i.reply && i.latency_ms > 0));
   assert.ok(act.items.some((i) => i.kind === "send"));
   assert.ok(act.items.some((i) => i.kind === "claim"));

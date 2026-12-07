@@ -10,15 +10,15 @@ import {
 
 test("normalizeActivityPayload pairs standalone ask and reply events with computed latency", () => {
   const raw = {
-    peers: [{ handle: "cedar-finch", status: "online" }],
+    peers: [{ handle: "release-bot", status: "online" }],
     events: [
       {
         id: "e1",
         type: "peer_ask",
         ask_id: "ask-1",
         at: 1000,
-        from_handle: "cedar-finch",
-        to_handle: "cobalt-wren",
+        from_handle: "release-bot",
+        to_handle: "crucible-soak",
         body: "Is WAL patch green?",
       },
       {
@@ -26,16 +26,16 @@ test("normalizeActivityPayload pairs standalone ask and reply events with comput
         type: "ask_replied",
         ask_id: "ask-1",
         at: 1002,
-        from_handle: "cobalt-wren",
-        to_handle: "cedar-finch",
+        from_handle: "crucible-soak",
+        to_handle: "release-bot",
         body: "Yes, 0 busy errors.",
       },
       {
         id: "e3",
         type: "peer_send",
         at: 1010,
-        from_handle: "cobalt-wren",
-        to_handle: "amber-lark",
+        from_handle: "crucible-soak",
+        to_handle: "postbox-ui",
         body: "Diff ready.",
       },
     ],
@@ -57,21 +57,21 @@ test("groupPeerConversations groups by sorted peer pair, tracks pending asks, an
       id: "1",
       kind: "ask",
       at: 100,
-      from_handle: "cedar-finch",
+      from_handle: "release-bot",
       from_via: "agent",
-      to_handle: "cobalt-wren",
+      to_handle: "crucible-soak",
       to_via: "agent",
       body: "Check WAL?",
       status: "replied",
-      reply: { id: "r1", at: 101, from_handle: "cobalt-wren", from_via: "agent", body: "Green." },
+      reply: { id: "r1", at: 101, from_handle: "crucible-soak", from_via: "agent", body: "Green." },
     },
     {
       id: "2",
       kind: "send",
       at: 150,
-      from_handle: "cobalt-wren",
+      from_handle: "crucible-soak",
       from_via: "agent",
-      to_handle: "cedar-finch",
+      to_handle: "release-bot",
       to_via: "agent",
       body: "Attached benchmark.",
     },
@@ -79,9 +79,9 @@ test("groupPeerConversations groups by sorted peer pair, tracks pending asks, an
       id: "3",
       kind: "ask",
       at: 200,
-      from_handle: "cedar-finch",
+      from_handle: "release-bot",
       from_via: "agent",
-      to_handle: "moss-kestrel",
+      to_handle: "docs-sync",
       to_via: "agent",
       body: "Update docs?",
       status: "pending",
@@ -91,7 +91,7 @@ test("groupPeerConversations groups by sorted peer pair, tracks pending asks, an
       id: "4",
       kind: "form_answered",
       at: 220,
-      from_handle: "cedar-finch",
+      from_handle: "release-bot",
       from_via: "agent",
       to_handle: "owner",
       to_via: "human",
@@ -101,17 +101,17 @@ test("groupPeerConversations groups by sorted peer pair, tracks pending asks, an
 
   const allConvos = groupPeerConversations(items);
   assert.equal(allConvos.length, 2);
-  assert.equal(allConvos[0].key, "cedar-finch::moss-kestrel");
+  assert.equal(allConvos[0].key, "docs-sync::release-bot");
   assert.equal(allConvos[0].pendingAsks, 1);
-  assert.equal(allConvos[1].key, "cedar-finch::cobalt-wren");
+  assert.equal(allConvos[1].key, "crucible-soak::release-bot");
   assert.equal(allConvos[1].items.length, 2);
   assert.equal(allConvos[1].lastSnippet, "Attached benchmark.");
 
-  const wrenOnly = groupPeerConversations(items, "cobalt-wren");
+  const wrenOnly = groupPeerConversations(items, "crucible-soak");
   assert.equal(wrenOnly.length, 1);
-  assert.equal(wrenOnly[0].key, "cedar-finch::cobalt-wren");
+  assert.equal(wrenOnly[0].key, "crucible-soak::release-bot");
 
-  const finchActivity = filterActivityByAgent(items, "cedar-finch");
+  const finchActivity = filterActivityByAgent(items, "release-bot");
   assert.equal(finchActivity.length, 4);
 });
 
@@ -121,21 +121,21 @@ test("filterAgentThreads selects only active working/waiting_agent threads and f
     {
       id: "t2",
       title: "Working thread",
-      owner_handle: "cedar-finch",
-      record: { state: { phase: "working", owner: "cedar-finch" } },
+      owner_handle: "release-bot",
+      record: { state: { phase: "working", owner: "release-bot" } },
       updated_at: 200,
     },
     {
       id: "t3",
       title: "Waiting thread",
-      record: { state: { phase: "waiting_agent", target: "cobalt-wren" } },
+      record: { state: { phase: "waiting_agent", target: "crucible-soak" } },
       updated_at: 300,
     },
     {
       id: "t4",
       title: "Trashed working",
       trashed_at: 500,
-      record: { state: { phase: "working", owner: "cedar-finch" } },
+      record: { state: { phase: "working", owner: "release-bot" } },
       updated_at: 400,
     },
   ];
@@ -146,13 +146,13 @@ test("filterAgentThreads selects only active working/waiting_agent threads and f
     ["t3", "t2"],
   );
 
-  const finchActive = filterAgentThreads(threads, "cedar-finch");
+  const finchActive = filterAgentThreads(threads, "release-bot");
   assert.deepEqual(
     finchActive.map((t) => t.id),
     ["t2"],
   );
 
-  const wrenActive = filterAgentThreads(threads, "cobalt-wren");
+  const wrenActive = filterAgentThreads(threads, "crucible-soak");
   assert.deepEqual(
     wrenActive.map((t) => t.id),
     ["t3"],
@@ -167,8 +167,8 @@ test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, 
         id: "1",
         kind: "ask",
         correlation_id: "ask-corr-1",
-        from_handle: "amber-lark",
-        to_handle: "cedar-finch",
+        from_handle: "postbox-ui",
+        to_handle: "release-bot",
         body: "Ready for release?",
         status: "pending",
         created_at: 2000,
@@ -177,8 +177,8 @@ test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, 
         id: "2",
         kind: "reply",
         correlation_id: "ask-corr-1",
-        from_handle: "cedar-finch",
-        to_handle: "amber-lark",
+        from_handle: "release-bot",
+        to_handle: "postbox-ui",
         body: "All checks green.",
         status: "replied",
         latency_ms: 420,
@@ -188,8 +188,8 @@ test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, 
         id: "3",
         kind: "ask",
         correlation_id: "ask-corr-2",
-        from_handle: "amber-lark",
-        to_handle: "moss-kestrel",
+        from_handle: "postbox-ui",
+        to_handle: "docs-sync",
         body: "Ping?",
         status: "pending",
         created_at: 2005,
@@ -198,8 +198,8 @@ test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, 
         id: "4",
         kind: "ask_failed",
         correlation_id: "ask-corr-2",
-        from_handle: "amber-lark",
-        to_handle: "moss-kestrel",
+        from_handle: "postbox-ui",
+        to_handle: "docs-sync",
         body: "peer_offline",
         status: "failed",
         created_at: 2006,
