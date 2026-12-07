@@ -490,21 +490,43 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.ok(!/Settled/i.test(await page.evaluate(() => document.querySelector(".forum-phase-strip")?.textContent || "")));
   await page.locator('[data-mail-filter="inbox"]').click();
 
-  // 3. Interactive Agents view (Conversations + Live feed + agent chip filter)
+  // 3. Interactive Agents view (Live-only auto-scrolling carousel + Last seen + Conversations + Live feed)
   await page.locator("#nav-agents-btn").click();
   await page.waitForSelector(".agents-workspace");
-  assert.equal(await page.locator(".agent-chip").count(), 4, "Live Fleet Strip must show 4 demo agents");
-  const agentHandles = await page.locator(".agent-chip-handle").allTextContents();
-  assert.deepEqual(agentHandles, ["release-bot", "crucible-soak", "postbox-ui", "docs-sync"]);
+  assert.equal(
+    await page.locator('[data-carousel-primary] .agent-chip').count(),
+    3,
+    "Live Fleet Carousel must show only the 3 online demo agents (excluding stale/offline)",
+  );
+  const agentHandles = await page.locator('[data-carousel-primary] .agent-chip-handle').allTextContents();
+  assert.deepEqual(agentHandles, ["release-bot", "crucible-soak", "postbox-ui"]);
+  const lastSeenTexts = await page.locator('[data-carousel-primary] .agent-chip-last-seen').allTextContents();
+  assert.equal(lastSeenTexts.length, 3, "Every live agent chip must display a Last seen stat");
+  for (const txt of lastSeenTexts) {
+    assert.match(txt, /^Last seen (just now|\d+[smhd] ago)$/, `Unexpected last seen stat: ${txt}`);
+  }
+  await page.waitForSelector(".fleet-strip-wrap.is-carousel-active");
+  const scrollBefore = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
+  await page.waitForTimeout(450);
+  const scrollAfter = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
+  assert.ok(
+    scrollAfter !== scrollBefore,
+    `Live agents carousel must auto-scroll gently (before=${scrollBefore}, after=${scrollAfter})`,
+  );
   assert.ok((await page.locator(".convo-row").count()) >= 3, "Must group peer conversations");
   assert.ok((await page.locator(".agent-thread-row").count()) >= 2, "Must list active agent threads");
   await auditLayoutAndTouch(page, "desktop-agents-conversations-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "02-agents-desktop-light.png") });
 
-  // Click agent chip to filter, then toggle Live feed
-  await page.locator('[data-agent-handle="crucible-soak"]').click();
+  // Hover pauses auto-scroll so clicking an agent chip is effortless; then toggle Live feed
+  await page.locator(".fleet-strip-wrap").hover();
+  const pausedBefore = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
+  await page.waitForTimeout(180);
+  const pausedAfter = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
+  assert.equal(pausedAfter, pausedBefore, "Hovering over the live agents carousel must pause auto-scroll");
+  await page.locator('[data-carousel-primary] [data-agent-handle="crucible-soak"]').click();
   await page.waitForSelector(".agents-clear-filter-btn");
-  assert.equal(await page.locator(".agent-chip.is-active").count(), 1);
+  assert.equal(await page.locator('[data-carousel-primary] .agent-chip.is-active').count(), 1);
   await page.locator('[data-agents-mode="feed"]').click();
   await page.waitForSelector(".agents-feed-wrap");
   await auditLayoutAndTouch(page, "desktop-agents-feed-light");

@@ -2,10 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  computeLoopCopyCount,
+  createCarouselState,
   filterActivityByAgent,
   filterAgentThreads,
+  filterLivePeers,
+  formatLastSeen,
   groupPeerConversations,
   normalizeActivityPayload,
+  transitionCarouselState,
 } from "../src/agents-view.js";
 
 test("normalizeActivityPayload pairs standalone ask and reply events with computed latency", () => {
@@ -228,4 +233,74 @@ test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, 
 
   assert.equal(items[2].kind, "form_answered");
   assert.equal(items[2].from_via, "human");
+});
+
+test("filterLivePeers keeps only online agents sorted by last_seen_at descending", () => {
+  const peers = [
+    { handle: "offline-bot", status: "offline", last_seen_at: 9999 },
+    { handle: "stale-bot", status: "stale", last_seen_at: 9998 },
+    { handle: "beta", status: "online", last_seen_at: 1010 },
+    { handle: "alpha", status: "online", last_seen_at: 1020 },
+    { handle: "aardvark", status: "online", last_seen_at: 1010 },
+  ];
+  const live = filterLivePeers(peers);
+  assert.deepEqual(
+    live.map((p) => p.handle),
+    ["alpha", "aardvark", "beta"],
+  );
+});
+
+test("formatLastSeen renders concise relative stats across all time ranges", () => {
+  const now = 1_700_000_000;
+  assert.equal(formatLastSeen(now - 2, now), "Last seen just now");
+  assert.equal(formatLastSeen(now + 10, now), "Last seen just now");
+  assert.equal(formatLastSeen(now - 14, now), "Last seen 14s ago");
+  assert.equal(formatLastSeen(now - 125, now), "Last seen 2m ago");
+  assert.equal(formatLastSeen(now - 7200, now), "Last seen 2h ago");
+  assert.equal(formatLastSeen(now - 172_800, now), "Last seen 2d ago");
+  assert.equal(formatLastSeen(0, now), "Last seen unknown");
+  assert.equal(formatLastSeen(null, now), "Last seen unknown");
+});
+
+test("carousel state machine enforces closed transitions, multi-reason pauses, and terminal disposal", () => {
+  let s = createCarouselState();
+  assert.equal(s.phase, "Static");
+
+  // Reduced motion or non-scrollable stays Static.
+  s = transitionCarouselState(s, { type: "START", canScroll: true, reducedMotion: true });
+  assert.equal(s.phase, "Static");
+  s = transitionCarouselState(s, { type: "START", canScroll: false, reducedMotion: false });
+  assert.equal(s.phase, "Static");
+
+  // Start scrolling when eligible.
+  s = transitionCarouselState(s, { type: "START", canScroll: true, reducedMotion: false });
+  assert.equal(s.phase, "Scrolling");
+
+  // Stacking hover + focus pauses requires both to resume before Scrolling returns.
+  s = transitionCarouselState(s, { type: "PAUSE", reason: "hover" });
+  assert.equal(s.phase, "Paused");
+  s = transitionCarouselState(s, { type: "PAUSE", reason: "focus" });
+  assert.deepEqual(s.reasons, ["hover", "focus"]);
+
+  s = transitionCarouselState(s, { type: "RESUME", reason: "hover" });
+  assert.equal(s.phase, "Paused");
+  assert.deepEqual(s.reasons, ["focus"]);
+
+  s = transitionCarouselState(s, { type: "RESUME", reason: "focus" });
+  assert.equal(s.phase, "Scrolling");
+  assert.deepEqual(s.reasons, []);
+
+  // Disposed is terminal.
+  s = transitionCarouselState(s, { type: "DISPOSE" });
+  assert.equal(s.phase, "Disposed");
+  assert.equal(
+    transitionCarouselState(s, { type: "START", canScroll: true, reducedMotion: false }).phase,
+    "Disposed",
+  );
+
+  // Copy count covers wide viewports plus wrap period cleanly and caps safely.
+  assert.equal(computeLoopCopyCount(1200, 600), 4);
+  assert.equal(computeLoopCopyCount(390, 800), 3);
+  assert.equal(computeLoopCopyCount(50_000, 100), 12);
+  assert.equal(computeLoopCopyCount(1200, 0), 1);
 });

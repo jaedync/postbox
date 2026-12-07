@@ -5,6 +5,11 @@ import { createAvatarNode } from "./avatars.js";
 import { renderMarkdownFragment } from "./renderers.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const CAROUSEL_GAP_PX = 12;
+const CAROUSEL_SPEED_PX_PER_SEC = 22;
+const CAROUSEL_MAX_DT_SEC = 0.05;
+const CAROUSEL_INTERACTION_RESUME_MS = 1600;
+const CAROUSEL_MAX_COPIES = 12;
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -20,6 +25,110 @@ function formatAge(epochSecs) {
   if (delta < 3600) return `${Math.floor(delta / 60)}m`;
   if (delta < 86400) return `${Math.floor(delta / 3600)}h`;
   return `${Math.floor(delta / 86400)}d`;
+}
+
+/**
+ * Format a peer's `last_seen_at` Unix timestamp as a concise "Last seen ..." stat.
+ */
+export function formatLastSeen(epochSecs, nowSecs = Math.floor(Date.now() / 1000)) {
+  const ts = Number(epochSecs);
+  if (!Number.isFinite(ts) || ts <= 0) return "Last seen unknown";
+  const delta = Math.max(0, Math.floor(Number(nowSecs) - ts));
+  if (delta < 5) return "Last seen just now";
+  if (delta < 60) return `Last seen ${delta}s ago`;
+  if (delta < 3600) return `Last seen ${Math.floor(delta / 60)}m ago`;
+  if (delta < 86400) return `Last seen ${Math.floor(delta / 3600)}h ago`;
+  return `Last seen ${Math.floor(delta / 86400)}d ago`;
+}
+
+/**
+ * Filter peer list to live (`online`) agents only, sorted by most recently seen then handle.
+ */
+export function filterLivePeers(peers = []) {
+  return (peers || [])
+    .filter((p) => p && String(p.status || "").toLowerCase() === "online")
+    .sort((a, b) => {
+      const seenDiff = (Number(b.last_seen_at) || 0) - (Number(a.last_seen_at) || 0);
+      if (seenDiff !== 0) return seenDiff;
+      const ha = String(a.handle || a.name || a.address || "");
+      const hb = String(b.handle || b.name || b.address || "");
+      return ha.localeCompare(hb);
+    });
+}
+
+/**
+ * Compute how many identical groups are needed so an infinite horizontal carousel
+ * covers the entire viewport plus one full wrap period with zero right-edge gap.
+ */
+export function computeLoopCopyCount(viewportWidth, groupWidth) {
+  const vw = Number(viewportWidth);
+  const gw = Number(groupWidth);
+  if (!Number.isFinite(gw) || gw <= 0) return 1;
+  const safeVw = Number.isFinite(vw) && vw > 0 ? vw : gw;
+  return Math.min(CAROUSEL_MAX_COPIES, Math.max(2, Math.ceil(safeVw / gw) + 2));
+}
+
+/**
+ * Closed lifecycle state for the live-agent marquee carousel.
+ * Phases: Static | Scrolling | Paused | Disposed
+ */
+export function createCarouselState() {
+  return Object.freeze({ phase: "Static", reasons: Object.freeze([]) });
+}
+
+/**
+ * Single pure transition function for the live-agent carousel lifecycle.
+ */
+export function transitionCarouselState(state, event) {
+  if (!state || state.phase === "Disposed" || !event || typeof event !== "object") {
+    return state;
+  }
+  switch (event.type) {
+    case "DISPOSE":
+      return Object.freeze({ phase: "Disposed", reasons: Object.freeze([]) });
+    case "START":
+      if (event.reducedMotion || !event.canScroll) {
+        return Object.freeze({ phase: "Static", reasons: Object.freeze([]) });
+      }
+      if (state.phase === "Paused" && state.reasons.length > 0) {
+        return state;
+      }
+      return Object.freeze({ phase: "Scrolling", reasons: Object.freeze([]) });
+    case "STOP":
+      return Object.freeze({ phase: "Static", reasons: Object.freeze([]) });
+    case "PAUSE": {
+      if (state.phase === "Static") return state;
+      const reason = String(event.reason || "interaction");
+      if (state.reasons.includes(reason)) {
+        return state.phase === "Paused"
+          ? state
+          : Object.freeze({ phase: "Paused", reasons: state.reasons });
+      }
+      return Object.freeze({
+        phase: "Paused",
+        reasons: Object.freeze([...state.reasons, reason]),
+      });
+    }
+    case "RESUME": {
+      if (state.phase !== "Paused") return state;
+      const reason = String(event.reason || "interaction");
+      const nextReasons = state.reasons.filter((r) => r !== reason);
+      if (nextReasons.length === 0) {
+        return Object.freeze({ phase: "Scrolling", reasons: Object.freeze([]) });
+      }
+      return Object.freeze({
+        phase: "Paused",
+        reasons: Object.freeze(nextReasons),
+      });
+    }
+    default:
+      return state;
+  }
+}
+
+function wrapCarouselOffset(offset, period) {
+  if (!Number.isFinite(period) || period <= 0) return 0;
+  return ((offset % period) + period) % period;
 }
 
 function formatLatency(ms) {
@@ -447,6 +556,269 @@ function renderActivityCard(item, { onOpenThread }) {
   return row;
 }
 
+function buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone = false }) {
+  const handle = peer.handle || peer.name || peer.address;
+  const isSelected = selectedAgent === handle;
+  const leases = activeLeaseCountFor(peer, threads);
+  const status = peer.status || "online";
+
+  const chip = el("button", `agent-chip ${isSelected ? "is-active" : ""}`);
+  chip.type = "button";
+  chip.dataset.agentHandle = handle;
+  chip.setAttribute("aria-pressed", isSelected ? "true" : "false");
+  if (isClone) {
+    chip.dataset.carouselClone = "true";
+    chip.tabIndex = -1;
+  }
+
+  chip.append(createAvatarNode(handle, "agent", 28));
+
+  const body = el("span", "agent-chip-body");
+  const top = el("span", "agent-chip-top");
+  const dot = el("span", `agent-status-dot is-${status}`);
+  dot.setAttribute("aria-label", status);
+  top.append(dot, el("span", "agent-chip-handle", handle));
+  if (leases > 0) {
+    top.append(el("span", "agent-lease-pill", leases === 1 ? "1 lease" : `${leases} leases`));
+  }
+
+  const meta = el("span", "agent-chip-meta");
+  const loc = [peer.machine, peer.cwd].filter(Boolean).join(" · ") || peer.address || "";
+  if (loc) {
+    meta.append(el("span", "agent-chip-sub", loc), el("span", "agent-chip-sep", "·"));
+  }
+  const lastSeenSpan = el("span", "agent-chip-last-seen", formatLastSeen(peer.last_seen_at));
+  if (peer.last_seen_at) {
+    lastSeenSpan.dataset.lastSeenAt = String(peer.last_seen_at);
+  }
+  meta.append(lastSeenSpan);
+
+  body.append(top, meta);
+  chip.append(body);
+
+  chip.addEventListener("click", () => onToggleAgent?.(handle));
+  return chip;
+}
+
+function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeers, buildCloneGroup) {
+  let cState = createCarouselState();
+  let rafId = null;
+  let lastFrameTs = null;
+  let lastSeenTickTs = 0;
+  let interactionResumeTimer = null;
+  let resizeObserver = null;
+  let periodPx = 0;
+  let floatOffset = Number(container._fleetCarouselOffset) || 0;
+
+  const prefersReducedMotion = () =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const refreshLastSeenLabels = () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    for (const node of track.querySelectorAll("[data-last-seen-at]")) {
+      const ts = Number(node.dataset.lastSeenAt);
+      if (Number.isFinite(ts) && ts > 0) {
+        const nextText = formatLastSeen(ts, nowSecs);
+        if (node.textContent !== nextText) {
+          node.textContent = nextText;
+        }
+      }
+    }
+  };
+
+  const syncClonesAndBounds = () => {
+    if (cState.phase === "Disposed" || !stripWrap.isConnected) return;
+    const reduced = prefersReducedMotion();
+    const canAutoScroll = !reduced && livePeers.length >= 2;
+
+    const existingClones = track.querySelectorAll('[data-carousel-clone-group="true"]');
+    if (!canAutoScroll) {
+      for (const clone of existingClones) clone.remove();
+      stripWrap.classList.remove("is-carousel-active");
+      periodPx = 0;
+      cState = transitionCarouselState(cState, { type: "STOP" });
+      return;
+    }
+
+    const groupWidth = primaryGroup.getBoundingClientRect().width;
+    if (groupWidth <= 0) return;
+
+    periodPx = groupWidth + CAROUSEL_GAP_PX;
+    const neededCopies = computeLoopCopyCount(stripWrap.clientWidth, periodPx);
+    const desiredClones = Math.max(1, neededCopies - 1);
+
+    if (existingClones.length < desiredClones) {
+      for (let i = existingClones.length; i < desiredClones; i += 1) {
+        track.append(buildCloneGroup());
+      }
+    } else if (existingClones.length > desiredClones) {
+      for (let i = existingClones.length - 1; i >= desiredClones; i -= 1) {
+        existingClones[i].remove();
+      }
+    }
+
+    stripWrap.classList.add("is-carousel-active");
+    floatOffset = wrapCarouselOffset(floatOffset, periodPx);
+    stripWrap.scrollLeft = floatOffset;
+    container._fleetCarouselOffset = floatOffset;
+
+    cState = transitionCarouselState(cState, {
+      type: "START",
+      canScroll: periodPx > 0,
+      reducedMotion: reduced,
+    });
+  };
+
+  const scheduleInteractionResume = (reason) => {
+    if (interactionResumeTimer) clearTimeout(interactionResumeTimer);
+    interactionResumeTimer = setTimeout(() => {
+      interactionResumeTimer = null;
+      if (cState.phase === "Disposed") return;
+      if (periodPx > 0) {
+        floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
+        stripWrap.scrollLeft = floatOffset;
+        container._fleetCarouselOffset = floatOffset;
+      }
+      lastFrameTs = null;
+      cState = transitionCarouselState(cState, { type: "RESUME", reason });
+    }, CAROUSEL_INTERACTION_RESUME_MS);
+  };
+
+  const onPointerEnter = (ev) => {
+    if (ev?.pointerType === "touch") return;
+    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "hover" });
+  };
+  const onPointerLeave = (ev) => {
+    if (ev?.pointerType === "touch") return;
+    if (periodPx > 0) {
+      floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
+      container._fleetCarouselOffset = floatOffset;
+    }
+    lastFrameTs = null;
+    cState = transitionCarouselState(cState, { type: "RESUME", reason: "hover" });
+  };
+  const onFocusIn = () => {
+    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "focus" });
+  };
+  const onFocusOut = (ev) => {
+    if (ev.relatedTarget && stripWrap.contains(ev.relatedTarget)) return;
+    lastFrameTs = null;
+    cState = transitionCarouselState(cState, { type: "RESUME", reason: "focus" });
+  };
+  const onTouchStart = () => {
+    if (interactionResumeTimer) {
+      clearTimeout(interactionResumeTimer);
+      interactionResumeTimer = null;
+    }
+    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "touch" });
+  };
+  const onTouchEnd = () => {
+    scheduleInteractionResume("touch");
+  };
+  const onWheel = () => {
+    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "wheel" });
+    scheduleInteractionResume("wheel");
+  };
+  const onScroll = () => {
+    if (periodPx <= 0 || cState.phase !== "Paused") return;
+    const raw = stripWrap.scrollLeft;
+    if (raw >= periodPx * 1.5 || raw <= 0) {
+      const wrapped = wrapCarouselOffset(raw, periodPx);
+      floatOffset = wrapped;
+      stripWrap.scrollLeft = wrapped;
+      container._fleetCarouselOffset = wrapped;
+    } else {
+      floatOffset = raw;
+      container._fleetCarouselOffset = raw;
+    }
+  };
+
+  stripWrap.addEventListener("pointerenter", onPointerEnter);
+  stripWrap.addEventListener("pointerleave", onPointerLeave);
+  stripWrap.addEventListener("focusin", onFocusIn);
+  stripWrap.addEventListener("focusout", onFocusOut);
+  stripWrap.addEventListener("touchstart", onTouchStart, { passive: true });
+  stripWrap.addEventListener("touchend", onTouchEnd, { passive: true });
+  stripWrap.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  stripWrap.addEventListener("wheel", onWheel, { passive: true });
+  stripWrap.addEventListener("scroll", onScroll, { passive: true });
+
+  const cleanup = () => {
+    if (cState.phase === "Disposed") return;
+    if (periodPx > 0) {
+      container._fleetCarouselOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
+    }
+    cState = transitionCarouselState(cState, { type: "DISPOSE" });
+    if (rafId != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (interactionResumeTimer) {
+      clearTimeout(interactionResumeTimer);
+      interactionResumeTimer = null;
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    stripWrap.removeEventListener("pointerenter", onPointerEnter);
+    stripWrap.removeEventListener("pointerleave", onPointerLeave);
+    stripWrap.removeEventListener("focusin", onFocusIn);
+    stripWrap.removeEventListener("focusout", onFocusOut);
+    stripWrap.removeEventListener("touchstart", onTouchStart);
+    stripWrap.removeEventListener("touchend", onTouchEnd);
+    stripWrap.removeEventListener("touchcancel", onTouchEnd);
+    stripWrap.removeEventListener("wheel", onWheel);
+    stripWrap.removeEventListener("scroll", onScroll);
+  };
+
+  const tick = (ts) => {
+    if (cState.phase === "Disposed") return;
+    if (!stripWrap.isConnected) {
+      cleanup();
+      return;
+    }
+    if (ts - lastSeenTickTs >= 1000) {
+      lastSeenTickTs = ts;
+      refreshLastSeenLabels();
+    }
+    if (cState.phase === "Scrolling" && periodPx > 0) {
+      if (lastFrameTs != null) {
+        const dt = Math.min(CAROUSEL_MAX_DT_SEC, Math.max(0, (ts - lastFrameTs) / 1000));
+        floatOffset = wrapCarouselOffset(floatOffset + CAROUSEL_SPEED_PX_PER_SEC * dt, periodPx);
+        stripWrap.scrollLeft = floatOffset;
+        container._fleetCarouselOffset = floatOffset;
+      }
+      lastFrameTs = ts;
+    } else {
+      lastFrameTs = null;
+    }
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(tick);
+    }
+  };
+
+  if (typeof ResizeObserver === "function") {
+    resizeObserver = new ResizeObserver(() => syncClonesAndBounds());
+    resizeObserver.observe(stripWrap);
+    resizeObserver.observe(primaryGroup);
+  }
+
+  if (typeof requestAnimationFrame === "function") {
+    rafId = requestAnimationFrame((ts) => {
+      syncClonesAndBounds();
+      lastSeenTickTs = ts;
+      tick(ts);
+    });
+  } else {
+    syncClonesAndBounds();
+  }
+
+  container._fleetCarouselCleanup = cleanup;
+}
+
 /**
  * Render the complete Interactive Agents Workspace into `container`.
  */
@@ -466,46 +838,47 @@ export function renderAgentsWorkspace(
     onOpenThread,
   },
 ) {
+  if (typeof container._fleetCarouselCleanup === "function") {
+    container._fleetCarouselCleanup();
+    container._fleetCarouselCleanup = null;
+  }
+
   const wrap = el("div", "agents-workspace");
+  const livePeers = filterLivePeers(peers);
 
-  // 1. Live Fleet Strip
+  // 1. Live Fleet Carousel (live agents only, gentle infinite auto-scroll, "Last seen" stat)
   const fleetSection = el("section", "fleet-strip-wrap");
-  fleetSection.setAttribute("aria-label", "Agent fleet");
+  fleetSection.setAttribute("aria-label", "Live agents");
 
-  if (peers.length === 0) {
-    fleetSection.append(el("p", "meta-text fleet-empty", "No agents registered."));
+  let carouselSetup = null;
+  if (livePeers.length === 0) {
+    fleetSection.append(el("p", "meta-text fleet-empty", "No live agents right now."));
   } else {
     const strip = el("div", "fleet-strip");
-    for (const peer of peers) {
-      const handle = peer.handle || peer.name || peer.address;
-      const isSelected = selectedAgent === handle;
-      const leases = activeLeaseCountFor(peer, threads);
-      const status = peer.status || "offline";
-
-      const chip = el("button", `agent-chip ${isSelected ? "is-active" : ""}`);
-      chip.type = "button";
-      chip.dataset.agentHandle = handle;
-      chip.setAttribute("aria-pressed", isSelected ? "true" : "false");
-
-      chip.append(createAvatarNode(handle, "agent", 28));
-
-      const body = el("span", "agent-chip-body");
-      const top = el("span", "agent-chip-top");
-      const dot = el("span", `agent-status-dot is-${status}`);
-      dot.setAttribute("aria-label", status);
-      top.append(dot, el("span", "agent-chip-handle", handle));
-      if (leases > 0) {
-        top.append(el("span", "agent-lease-pill", leases === 1 ? "1 lease" : `${leases} leases`));
-      }
-
-      const loc = [peer.machine, peer.cwd].filter(Boolean).join(" · ") || peer.address || "";
-      body.append(top, el("span", "agent-chip-sub", loc));
-      chip.append(body);
-
-      chip.addEventListener("click", () => onToggleAgent?.(handle));
-      strip.append(chip);
+    const primaryGroup = el("div", "fleet-carousel-group");
+    primaryGroup.dataset.carouselPrimary = "true";
+    for (const peer of livePeers) {
+      primaryGroup.append(
+        buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone: false }),
+      );
     }
+    strip.append(primaryGroup);
     fleetSection.append(strip);
+
+    const buildCloneGroup = () => {
+      const cloneGroup = el("div", "fleet-carousel-group");
+      cloneGroup.dataset.carouselCloneGroup = "true";
+      cloneGroup.setAttribute("aria-hidden", "true");
+      for (const peer of livePeers) {
+        cloneGroup.append(
+          buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone: true }),
+        );
+      }
+      return cloneGroup;
+    };
+
+    carouselSetup = () =>
+      attachFleetCarousel(container, fleetSection, strip, primaryGroup, livePeers, buildCloneGroup);
   }
   wrap.append(fleetSection);
 
@@ -569,6 +942,7 @@ export function renderAgentsWorkspace(
     }
     wrap.append(feedWrap);
     container.replaceChildren(wrap);
+    carouselSetup?.();
     return;
   }
 
@@ -731,4 +1105,5 @@ export function renderAgentsWorkspace(
 
   wrap.append(split);
   container.replaceChildren(wrap);
+  carouselSetup?.();
 }
