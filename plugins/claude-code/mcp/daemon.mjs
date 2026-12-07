@@ -11,6 +11,8 @@ const DEFAULT_HEALTH_TIMEOUT_MS = 1_500;
 const DEFAULT_START_TIMEOUT_MS = 10_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const MAX_DISPLAY_NAME_LEN = 36;
+const RESERVED_DISPLAY_NAMES = new Set(["owner", "you", "human", "admin", "system"]);
 
 /**
  * Create the initial closed daemon lifecycle state.
@@ -316,6 +318,89 @@ function sanitizePeerSegment(raw, maxLen = 24, fallback = "agent") {
 }
 
 /**
+ * Sanitize a candidate session display name to a readable lowercase ASCII slug (`1..=36` chars).
+ * Rejects empty, generic (`.`, `..`, `~`), punctuation-only, and reserved names.
+ */
+export function sanitizeDisplayName(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || trimmed === "~") {
+    return null;
+  }
+  const slug = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, MAX_DISPLAY_NAME_LEN)
+    .replace(/[-._]+$/g, "");
+  if (slug.length === 0 || !/[a-z0-9]/.test(slug)) {
+    return null;
+  }
+  if (RESERVED_DISPLAY_NAMES.has(slug)) {
+    return null;
+  }
+  return slug;
+}
+
+function shortClientDisplayName(rawClient) {
+  const text = nonEmpty(rawClient);
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower.includes("antigravity") || lower === "agy") {
+    return "agy";
+  }
+  if (lower.includes("claude")) {
+    return "claude-code";
+  }
+  return sanitizeDisplayName(text);
+}
+
+/**
+ * Derive a human-readable session display name in priority order:
+ * 1. `env.POSTBOX_NAME`
+ * 2. `env.AGY_CONVERSATION_TITLE` / `env.AGY_SESSION_NAME` / `env.CLAUDE_SESSION_NAME` /
+ *    `env.HERDR_TAB_NAME` / `env.HERDR_SESSION_NAME`
+ * 3. Project / worktree directory basename (`path.basename(cwd)` when `cwd !== homedir`)
+ * 4. Short client name (`agy` / `claude-code`) as last fallback
+ */
+export function deriveSessionDisplayName({
+  env = process.env,
+  cwd = undefined,
+  clientName = null,
+  homedir = os.homedir(),
+} = {}) {
+  const safeEnv = env ?? {};
+  const candidates = [
+    safeEnv.POSTBOX_NAME,
+    safeEnv.AGY_CONVERSATION_TITLE,
+    safeEnv.AGY_SESSION_NAME,
+    safeEnv.CLAUDE_SESSION_NAME,
+    safeEnv.HERDR_TAB_NAME,
+    safeEnv.HERDR_SESSION_NAME,
+  ];
+  for (const candidate of candidates) {
+    const clean = sanitizeDisplayName(candidate);
+    if (clean) return clean;
+  }
+
+  const rawCwd = cwd === undefined ? process.cwd() : nonEmpty(cwd);
+  if (rawCwd && rawCwd !== "." && rawCwd !== ".." && rawCwd !== "~") {
+    const normalizedHome = nonEmpty(homedir) ? path.resolve(homedir) : null;
+    const resolvedCwd = path.resolve(rawCwd);
+    if (!normalizedHome || resolvedCwd !== normalizedHome) {
+      const baseSlug = sanitizeDisplayName(path.basename(resolvedCwd));
+      const homeBaseSlug = normalizedHome ? sanitizeDisplayName(path.basename(normalizedHome)) : null;
+      if (baseSlug && baseSlug !== homeBaseSlug) {
+        return baseSlug;
+      }
+    }
+  }
+
+  return shortClientDisplayName(clientName ?? safeEnv.POSTBOX_CLIENT_NAME);
+}
+
+/**
  * Derive a unique per-session peer address (`name@host`) so concurrent MCP sessions
  * sharing one machine token get distinct server handles, independent thread leases,
  * and live presence in the Peers view with zero manual env config.
@@ -359,6 +444,7 @@ export function httpJsonRequest({
   baseUrl,
   token = null,
   peer = null,
+  displayName = null,
   method = "GET",
   routePath,
   body = undefined,
@@ -375,6 +461,9 @@ export function httpJsonRequest({
   }
   if (typeof peer === "string" && peer.trim().length > 0) {
     headers["X-Postbox-Peer"] = peer.trim();
+  }
+  if (typeof displayName === "string" && displayName.trim().length > 0) {
+    headers["X-Postbox-Name"] = displayName.trim();
   }
   if (payload !== null) {
     headers["Content-Type"] = "application/json";

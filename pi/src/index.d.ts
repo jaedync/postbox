@@ -43,5 +43,9 @@ export default function registerPostboxExtension(
     readonly since?: number | null;
     readonly once?: boolean;
   }) => ReplySubscriptionHandle;
+  syncSessionDisplayName: (
+    ctx?: { cwd?: string; sessionManager?: { getSessionName?: () => string | null | undefined } },
+    opts?: { sendHeartbeat?: boolean },
+  ) => boolean;
   getWatcher: () => PostboxWatcher | null;
 };

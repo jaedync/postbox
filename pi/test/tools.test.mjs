@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import registerPostboxExtension, {
+  deriveSessionDisplayName,
   deriveSessionPeerAddress,
   formatReplySummary,
   shortPeerName,
@@ -655,4 +656,236 @@ test("PostboxClient.ackDelivery posts to /delivery/ack and falls back to /read o
   assert.equal(fallbackAck.fallback, "read");
   assert.equal(requests[1].url, "/api/threads/thr-1/delivery/ack");
   assert.equal(requests[2].url, "/api/threads/thr-1/read");
+});
+
+test("deriveSessionDisplayName enforces priority order, sanitization, home-dir skip, and reserved names", () => {
+  const home = "/home/developer";
+
+  // Priority 1: POSTBOX_NAME overrides sessionName, Herdr tab, and cwd.
+  assert.equal(
+    deriveSessionDisplayName({
+      sessionName: "pi-session",
+      cwd: "/work/project-alpha",
+      homedir: home,
+      env: {
+        POSTBOX_NAME: "  GPU Worker #1! ",
+        HERDR_TAB_NAME: "herdr-tab",
+        HERDR_SESSION_NAME: "herdr-session",
+      },
+    }),
+    "gpu-worker-1",
+  );
+
+  // Priority 2: Pi sessionName overrides Herdr env vars and cwd.
+  assert.equal(
+    deriveSessionDisplayName({
+      sessionName: "Crucible Soak (v0.5)",
+      cwd: "/work/project-alpha",
+      homedir: home,
+      env: {
+        HERDR_TAB_NAME: "herdr-tab",
+        HERDR_SESSION_NAME: "herdr-session",
+      },
+    }),
+    "crucible-soak-v0.5",
+  );
+
+  // Priority 3: HERDR_TAB_NAME > HERDR_SESSION_NAME > project folder.
+  assert.equal(
+    deriveSessionDisplayName({
+      cwd: "/work/project-alpha",
+      homedir: home,
+      env: {
+        HERDR_TAB_NAME: "Bench Tab",
+        HERDR_SESSION_NAME: "bench-sess",
+      },
+    }),
+    "bench-tab",
+  );
+  assert.equal(
+    deriveSessionDisplayName({
+      cwd: "/work/project-alpha",
+      homedir: home,
+      env: {
+        HERDR_SESSION_NAME: "bench_sess.2",
+      },
+    }),
+    "bench_sess.2",
+  );
+
+  // Priority 4: project folder basename when cwd !== homedir.
+  assert.equal(
+    deriveSessionDisplayName({
+      cwd: "/work/postbox-v05",
+      homedir: home,
+      env: {},
+    }),
+    "postbox-v05",
+  );
+
+  // Home directory skip & generic names return null.
+  assert.equal(deriveSessionDisplayName({ cwd: home, homedir: home, env: {} }), null);
+  assert.equal(deriveSessionDisplayName({ cwd: `${home}/`, homedir: home, env: {} }), null);
+  assert.equal(deriveSessionDisplayName({ cwd: "/tmp/developer", homedir: home, env: {} }), null);
+  assert.equal(deriveSessionDisplayName({ cwd: ".", homedir: home, env: {} }), null);
+  assert.equal(deriveSessionDisplayName({ cwd: "~", homedir: home, env: {} }), null);
+
+  // Reserved names are filtered out and fall through to next valid candidate.
+  for (const reserved of ["owner", "OWNER", "you", "human", "admin", "system"]) {
+    assert.equal(
+      deriveSessionDisplayName({
+        cwd: home,
+        homedir: home,
+        env: { POSTBOX_NAME: reserved },
+      }),
+      null,
+      `reserved name ${reserved} must be ignored`,
+    );
+  }
+  assert.equal(
+    deriveSessionDisplayName({
+      sessionName: "real-session",
+      cwd: "/work/fallback",
+      homedir: home,
+      env: { POSTBOX_NAME: "owner" },
+    }),
+    "real-session",
+  );
+
+  // Max length 36 without trailing hyphen.
+  const longName = deriveSessionDisplayName({
+    sessionName: `${"a".repeat(35)}-overflow-tail`,
+    cwd: home,
+    homedir: home,
+    env: {},
+  });
+  assert.equal(longName, "a".repeat(35));
+  assert.ok(longName.length <= 36);
+});
+
+test("Pi session_start and live session rename send updated display_name and X-Postbox-Name", async (t) => {
+  const { default: http } = await import("node:http");
+  const { PostboxClient } = await import("../src/client.mjs");
+
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({
+        method: req.method,
+        url: req.url,
+        nameHeader: req.headers["x-postbox-name"] ?? null,
+        body,
+      });
+      if (req.url === "/api/peers/register" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ address: body?.peer ?? "pi-test@local", handle: body?.display_name ?? "pi-test" }));
+        return;
+      }
+      if (req.url === "/api/peers/heartbeat" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", peer: body?.peer, last_seen_at: 100 }));
+        return;
+      }
+      if (req.url === "/api/peers/disconnect" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/api/me" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ principal_id: "pi-test@local", handle: req.headers["x-postbox-name"] ?? "pi-test" }));
+        return;
+      }
+      if (req.url?.startsWith("/api/events")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const { port } = server.address();
+  const prevPostboxName = process.env.POSTBOX_NAME;
+  delete process.env.POSTBOX_NAME;
+  t.after(() => {
+    if (prevPostboxName === undefined) delete process.env.POSTBOX_NAME;
+    else process.env.POSTBOX_NAME = prevPostboxName;
+  });
+
+  const client = new PostboxClient({
+    baseUrl: `http://127.0.0.1:${port}`,
+    token: "tok-live-name",
+    principal: "pi-test@local",
+    transport: "http",
+    env: {},
+  });
+
+  // Verify setDisplayName sanitization and boolean change return value.
+  assert.equal(client.setDisplayName("Initial Session"), true);
+  assert.equal(client.displayName, "initial-session");
+  assert.equal(client.setDisplayName("initial-session"), false);
+
+  const hooks = new Map();
+  const fakePi = {
+    registerTool() {},
+    registerCommand() {},
+    on(event, handler) {
+      hooks.set(event, handler);
+    },
+  };
+
+  registerPostboxExtension(fakePi, { client, heartbeatIntervalMs: 40 });
+  assert.ok(hooks.has("before_agent_start"));
+  assert.ok(hooks.has("turn_start"));
+
+  let currentSessionName = "crucible-soak";
+  const ctx = {
+    mode: "tui",
+    cwd: "/work/fallback-dir",
+    sessionManager: {
+      getSessionName: () => currentSessionName,
+    },
+  };
+
+  await hooks.get("session_start")({}, ctx);
+  t.after(async () => {
+    await hooks.get("session_shutdown")();
+  });
+
+  const regReq = requests.find((r) => r.url === "/api/peers/register");
+  assert.ok(regReq, "session_start must register peer");
+  assert.equal(regReq.body.display_name, "crucible-soak");
+  assert.equal(regReq.nameHeader, "crucible-soak");
+
+  // Rename session and trigger turn hook -> immediate heartbeat with updated display_name & header.
+  currentSessionName = "crucible-bench";
+  await hooks.get("before_agent_start")({}, ctx);
+  await new Promise((r) => setTimeout(r, 25));
+
+  const renameHb = requests.find(
+    (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-bench",
+  );
+  assert.ok(renameHb, `expected rename heartbeat, got: ${JSON.stringify(requests)}`);
+  assert.equal(renameHb.nameHeader, "crucible-bench");
+
+  // Rename again without turn hook -> next periodic heartbeat timer tick syncs the new name.
+  currentSessionName = "crucible-verify";
+  await new Promise((r) => setTimeout(r, 80));
+
+  const tickHb = requests.find(
+    (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-verify",
+  );
+  assert.ok(tickHb, `expected timer tick heartbeat with updated name, got: ${JSON.stringify(requests)}`);
+  assert.equal(tickHb.nameHeader, "crucible-verify");
 });

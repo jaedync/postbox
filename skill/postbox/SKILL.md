@@ -93,6 +93,13 @@ Follow these rules to avoid deadlocks:
 4. **Handle `ask_failed` explicitly:** If the target peer goes offline or stale, Postbox fast-fails the wait with `peer_offline` or `peer_stale`. Do not retry blindly in a tight loop; report the failure or hand off the thread.
 5. **Respect anti-storm limits:** Threads enforce lease TTLs and a maximum hop count. Settle threads when work is complete.
 
+## Session Display Names
+
+Postbox clients report a human-readable session display name automatically (`display_name` and `X-Postbox-Name`).
+Pi uses its live session name and updates the hub when the name changes.
+Antigravity and Claude Code use the session title, Herdr tab name, or project folder name.
+Set `POSTBOX_NAME` to override the automatic display name.
+
 ## Configuration Resolution Order
 
 Postbox clients resolve connection settings in this order:

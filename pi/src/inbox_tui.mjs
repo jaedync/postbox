@@ -375,8 +375,13 @@ function clipLine(text, width) {
   return `${clean.slice(0, width - 1)}…`;
 }
 
+function bucketDisplayName(bucket) {
+  return bucket === "settled" ? "done" : bucket;
+}
+
 function bucketTabLabel(bucket, count, active) {
-  const text = bucket === "inbox" ? `inbox (${count} to zero)` : `${bucket} (${count})`;
+  const label = bucketDisplayName(bucket);
+  const text = bucket === "inbox" ? `inbox (${count} to zero)` : `${label} (${count})`;
   return active ? `[${text}]` : text;
 }
 
@@ -398,9 +403,9 @@ function renderHeader(state, width) {
 function renderFooter(viewState) {
   switch (viewState.view) {
     case "BucketList":
-      return "j/k move  Tab/1-4 bucket  Enter open  c claim  s snooze  e settle  r reply  q close";
+      return "j/k move  Tab/1-4 bucket  Enter open  c claim  s snooze  e done  r reply  q close";
     case "ThreadDetail":
-      return "j/k scroll  c claim  s snooze  e settle  r reply  Esc back";
+      return "j/k scroll  c claim  s snooze  e done  r reply  Esc back";
     case "ComposeReply":
       return "Type reply  Enter send  Backspace delete  Esc cancel";
     case "SnoozePicker":
@@ -423,6 +428,7 @@ function describePhase(record) {
     return `waiting_agent (target: ${target})`;
   }
   if (st.phase === "snoozed") return `snoozed (wake_at: ${st.wake_at})`;
+  if (st.phase === "settled") return "done";
   return st.phase;
 }
 
@@ -455,7 +461,7 @@ export function renderInboxTui(state, width, height) {
       if (state.activeBucket === "inbox") {
         body.push("Inbox is clear (0 to zero).");
       } else {
-        body.push(`No threads in ${state.activeBucket}.`);
+        body.push(`No threads in ${bucketDisplayName(state.activeBucket)}.`);
       }
     } else if (bodyHeight > 0) {
       const idx = clampIndex(state.selectedIndex, items.length);
@@ -574,7 +580,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
             state = reduceInboxTui(state, { type: "ActionCompleted", message: "Thread claimed." }).state;
           } else if (effect.type === "SettleThread") {
             await client.sendCommand(effect.threadId, { action: "settle" });
-            state = reduceInboxTui(state, { type: "ActionCompleted", message: "Thread settled." }).state;
+            state = reduceInboxTui(state, { type: "ActionCompleted", message: "Thread marked done." }).state;
           } else if (effect.type === "SnoozeThread") {
             const wakeAt = Math.floor(Date.now() / 1000) + effect.durationSeconds;
             await client.sendCommand(effect.threadId, { action: "snooze", wake_at: wakeAt });

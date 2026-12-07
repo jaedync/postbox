@@ -9,11 +9,12 @@ import path from "node:path";
 
 import {
   createDaemonState,
+  deriveSessionDisplayName,
   ensurePostboxConnection,
   stopManagedDaemon,
   transitionDaemonState,
 } from "../mcp/daemon.mjs";
-import { formatEventSummary } from "../mcp/server.mjs";
+import { createMcpRequestHandler, formatEventSummary } from "../mcp/server.mjs";
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
 
@@ -982,4 +983,207 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
   assert.match(waitData.summary, /- approve: true/);
   assert.equal(ackRequests.length, 2);
   assert.deepEqual(ackRequests[1], { stage: "picked_up", artifact_id: "art-ack-1" });
+});
+
+test("MCP deriveSessionDisplayName enforces priority order, home-dir skip, reserved names, and client fallback", () => {
+  const home = "/home/developer";
+
+  assert.equal(
+    deriveSessionDisplayName({
+      env: {
+        POSTBOX_NAME: "Custom Agent!",
+        AGY_CONVERSATION_TITLE: "Ignored Title",
+      },
+      cwd: "/work/postbox",
+      clientName: "antigravity",
+      homedir: home,
+    }),
+    "custom-agent",
+  );
+
+  assert.equal(
+    deriveSessionDisplayName({
+      env: {
+        AGY_CONVERSATION_TITLE: "Postbox v0.5 Harnesses",
+        HERDR_TAB_NAME: "herdr-tab",
+      },
+      cwd: "/work/postbox",
+      clientName: "antigravity",
+      homedir: home,
+    }),
+    "postbox-v0.5-harnesses",
+  );
+
+  assert.equal(
+    deriveSessionDisplayName({
+      env: {
+        CLAUDE_SESSION_NAME: "Refactor Auth",
+        HERDR_TAB_NAME: "herdr-tab",
+      },
+      cwd: "/work/postbox",
+      clientName: "claude-code",
+      homedir: home,
+    }),
+    "refactor-auth",
+  );
+
+  assert.equal(
+    deriveSessionDisplayName({
+      env: { HERDR_TAB_NAME: "gpu-bench" },
+      cwd: "/work/postbox",
+      clientName: "antigravity",
+      homedir: home,
+    }),
+    "gpu-bench",
+  );
+
+  assert.equal(
+    deriveSessionDisplayName({
+      env: {},
+      cwd: "/work/v05-harnesses",
+      clientName: "antigravity",
+      homedir: home,
+    }),
+    "v05-harnesses",
+  );
+
+  // Home directory skip falls back to short client name.
+  assert.equal(
+    deriveSessionDisplayName({
+      env: {},
+      cwd: home,
+      clientName: "antigravity",
+      homedir: home,
+    }),
+    "agy",
+  );
+  assert.equal(
+    deriveSessionDisplayName({
+      env: {},
+      cwd: home,
+      clientName: "claude-code",
+      homedir: home,
+    }),
+    "claude-code",
+  );
+
+  // Reserved names are filtered out and fall through cleanly.
+  assert.equal(
+    deriveSessionDisplayName({
+      env: { POSTBOX_NAME: "owner", AGY_SESSION_NAME: "human" },
+      cwd: home,
+      clientName: "antigravity",
+      homedir: home,
+    }),
+    "agy",
+  );
+});
+
+test("MCP server sends display_name on register/heartbeat and X-Postbox-Name on all HTTP requests", async (t) => {
+  const requests = [];
+  const mockHub = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({
+        method: req.method,
+        url: req.url,
+        nameHeader: req.headers["x-postbox-name"] ?? null,
+        body,
+      });
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/api/peers/register" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ address: body?.peer ?? "agy@local", handle: body?.display_name ?? "agy" }));
+        return;
+      }
+      if (req.url === "/api/peers/heartbeat" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/api/peers/disconnect" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/api/peers" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (req.url === "/api/me" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ principal_id: "agy@local", handle: req.headers["x-postbox-name"] ?? "agy" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+  t.after(() => mockHub.close());
+
+  const serverUrl = `http://127.0.0.1:${mockHub.address().port}`;
+  const dynEnv = { AGY_CONVERSATION_TITLE: "Crucible Benchmark" };
+  const handle = createMcpRequestHandler({
+    env: dynEnv,
+    cwd: "/home/developer",
+    homedir: "/home/developer",
+    heartbeatIntervalMs: 40,
+    ensureConnection: async () => ({
+      mode: "remote",
+      serverUrl,
+      token: "pbx_mock_name_token",
+      spawned: false,
+    }),
+  });
+  t.after(() => handle.shutdown());
+
+  await handle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "antigravity", version: "1.0.0" },
+    },
+  });
+
+  const statusResp = await handle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "postbox_status", arguments: {} },
+  });
+  assert.equal(statusResp.result.isError, undefined);
+
+  const regReq = requests.find((r) => r.url === "/api/peers/register");
+  assert.ok(regReq, "expected register request");
+  assert.equal(regReq.body.display_name, "crucible-benchmark");
+  assert.equal(regReq.nameHeader, "crucible-benchmark");
+
+  const peersReq = requests.find((r) => r.url === "/api/peers");
+  assert.ok(peersReq, "expected /api/peers request");
+  assert.equal(peersReq.nameHeader, "crucible-benchmark");
+
+  // Update title env -> next heartbeat sends updated display_name and X-Postbox-Name.
+  dynEnv.AGY_CONVERSATION_TITLE = "Crucible Release";
+  await new Promise((r) => setTimeout(r, 80));
+
+  const hbReq = requests.find(
+    (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-release",
+  );
+  assert.ok(hbReq, `expected heartbeat with updated display_name, got: ${JSON.stringify(requests)}`);
+  assert.equal(hbReq.nameHeader, "crucible-release");
 });

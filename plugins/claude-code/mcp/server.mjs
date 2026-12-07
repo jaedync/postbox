@@ -3,9 +3,11 @@ import { pathToFileURL } from "node:url";
 
 import {
   checkHealthz,
+  deriveSessionDisplayName,
   deriveSessionPeerAddress,
   ensurePostboxConnection,
   httpJsonRequest,
+  sanitizeDisplayName,
 } from "./daemon.mjs";
 
 const SERVER_INFO = Object.freeze({
@@ -676,7 +678,7 @@ function defaultPeerName(sessionPeer = null) {
   return raw || deriveSessionPeerAddress();
 }
 
-async function waitSliced(conn, params, peer = null) {
+async function waitSliced(conn, params, peer = null, displayName = null) {
   let state = Object.freeze({ phase: "Waiting", cursor: params.since ?? null });
   const deadline = Date.now() + params.timeout_ms;
 
@@ -698,6 +700,7 @@ async function waitSliced(conn, params, peer = null) {
       baseUrl: conn.serverUrl,
       token: conn.token,
       peer,
+      displayName,
       method: "GET",
       routePath: `/api/wait?${qs.toString()}`,
       timeoutMs: sliceMs + 5_000,
@@ -861,7 +864,7 @@ export function formatEventSummary(ev) {
   }
 }
 
-async function ackDeliveryBestEffort(conn, peer, event) {
+async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
   if (!event || (event.kind !== "form_answered" && event.kind !== "thread_reply")) {
     return;
   }
@@ -873,6 +876,7 @@ async function ackDeliveryBestEffort(conn, peer, event) {
       baseUrl: conn.serverUrl,
       token: conn.token,
       peer,
+      displayName,
       method: "POST",
       routePath: `/api/threads/${encodeURIComponent(threadId)}/delivery/ack`,
       body: { stage: "picked_up", artifact_id: artifactId },
@@ -884,6 +888,7 @@ async function ackDeliveryBestEffort(conn, peer, event) {
         baseUrl: conn.serverUrl,
         token: conn.token,
         peer,
+        displayName,
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(threadId)}/read`,
         body: {},
@@ -926,11 +931,13 @@ function toolError(err) {
 
 async function executeTool(name, validated, conn, session = null) {
   const peer = session?.peer ?? null;
+  const displayName = session?.displayName ?? null;
   const req = (opts) =>
     httpJsonRequest({
       baseUrl: conn.serverUrl,
       token: conn.token,
       peer,
+      displayName,
       ...opts,
     });
 
@@ -967,6 +974,7 @@ async function executeTool(name, validated, conn, session = null) {
         web_ui_url: buildWebUiUrl(conn.serverUrl),
         health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
         peer,
+        display_name: displayName,
         identity: me,
         handle: me?.handle ?? session?.handle ?? null,
         peer_count: peers.length,
@@ -1099,9 +1107,10 @@ async function executeTool(name, validated, conn, session = null) {
             timeout_ms: validated.timeout_ms,
           },
           peer,
+          displayName,
         );
         if (watched?.matched && watched?.event) {
-          await ackDeliveryBestEffort(conn, peer, watched.event);
+          await ackDeliveryBestEffort(conn, peer, watched.event, displayName);
           return toolJson({
             summary: formatEventSummary(watched.event),
             ...baseResult,
@@ -1131,9 +1140,9 @@ async function executeTool(name, validated, conn, session = null) {
     }
 
     case "postbox_watch": {
-      const result = await waitSliced(conn, validated, peer);
+      const result = await waitSliced(conn, validated, peer, displayName);
       if (result?.matched && result?.event) {
-        await ackDeliveryBestEffort(conn, peer, result.event);
+        await ackDeliveryBestEffort(conn, peer, result.event, displayName);
         return toolJson({
           summary: formatEventSummary(result.event),
           ...result,
@@ -1356,6 +1365,8 @@ export function createMcpRequestHandler(options = {}) {
       typeof options.peer === "string" && options.peer.trim().length > 0
         ? options.peer.trim()
         : null,
+    displayName:
+      typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null,
     clientName: null,
     handle: null,
     conn: null,
@@ -1365,13 +1376,30 @@ export function createMcpRequestHandler(options = {}) {
     heartbeatTimer: null,
   };
 
+  function resolveSessionDisplayName() {
+    const explicit =
+      typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null;
+    const next =
+      explicit ??
+      deriveSessionDisplayName({
+        env: options.env ?? process.env,
+        cwd: options.cwd ?? process.cwd(),
+        clientName: session.clientName,
+        homedir: options.homedir,
+      });
+    session.displayName = next;
+    return session.displayName;
+  }
+
   function ensurePeerName() {
     if (!session.peer) {
       session.peer = deriveSessionPeerAddress({
+        env: options.env ?? process.env,
         cwd: options.cwd ?? process.cwd(),
         clientName: session.clientName,
       });
     }
+    resolveSessionDisplayName();
     return session.peer;
   }
 
@@ -1379,13 +1407,19 @@ export function createMcpRequestHandler(options = {}) {
     if (session.heartbeatTimer || !autoRegister || session.closed) return;
     session.heartbeatTimer = setInterval(() => {
       if (session.closed || !session.registered || !session.peer) return;
+      const displayName = resolveSessionDisplayName();
+      const body = { peer: session.peer };
+      if (displayName) {
+        body.display_name = displayName;
+      }
       void httpJsonRequest({
         baseUrl: conn.serverUrl,
         token: conn.token,
         peer: session.peer,
+        displayName,
         method: "POST",
         routePath: "/api/peers/heartbeat",
-        body: { peer: session.peer },
+        body,
         timeoutMs: 5_000,
       }).catch((err) => {
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
@@ -1403,6 +1437,7 @@ export function createMcpRequestHandler(options = {}) {
   async function ensureRegistered(conn) {
     if (session.closed) return;
     ensurePeerName();
+    const displayName = resolveSessionDisplayName();
     session.conn = conn;
     if (!autoRegister || session.registered) return;
     if (session.registerPromise) {
@@ -1411,13 +1446,19 @@ export function createMcpRequestHandler(options = {}) {
     }
     session.registerPromise = (async () => {
       try {
+        const regBody = {
+          peer: session.peer,
+          cwd: options.cwd ?? process.cwd(),
+          ...(displayName ? { display_name: displayName } : {}),
+        };
         const resp = await httpJsonRequest({
           baseUrl: conn.serverUrl,
           token: conn.token,
           peer: session.peer,
+          displayName,
           method: "POST",
           routePath: "/api/peers/register",
-          body: { peer: session.peer, cwd: options.cwd ?? process.cwd() },
+          body: regBody,
           timeoutMs: 5_000,
         });
         if (session.closed) {
@@ -1427,6 +1468,7 @@ export function createMcpRequestHandler(options = {}) {
             baseUrl: conn.serverUrl,
             token: conn.token,
             peer: registeredAddr,
+            displayName,
             method: "POST",
             routePath: "/api/peers/disconnect",
             body: { peer: registeredAddr },
@@ -1467,6 +1509,7 @@ export function createMcpRequestHandler(options = {}) {
           baseUrl: session.conn.serverUrl,
           token: session.conn.token,
           peer: session.peer,
+          displayName: session.displayName,
           method: "POST",
           routePath: "/api/peers/disconnect",
           body: { peer: session.peer },
@@ -1537,7 +1580,22 @@ export function createMcpRequestHandler(options = {}) {
         }
         try {
           const conn = await ensureConn();
+          const prevDisplayName = session.displayName;
+          const nextDisplayName = resolveSessionDisplayName();
+          const wasRegistered = session.registered;
           await ensureRegistered(conn);
+          if (wasRegistered && nextDisplayName && nextDisplayName !== prevDisplayName && session.peer) {
+            void httpJsonRequest({
+              baseUrl: conn.serverUrl,
+              token: conn.token,
+              peer: session.peer,
+              displayName: nextDisplayName,
+              method: "POST",
+              routePath: "/api/peers/heartbeat",
+              body: { peer: session.peer, display_name: nextDisplayName },
+              timeoutMs: 5_000,
+            }).catch(() => {});
+          }
           try {
             const result = await executeTool(toolName, validated, conn, session);
             return ok(result);
@@ -1563,7 +1621,12 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   handleMessage.shutdown = shutdown;
-  handleMessage.getSession = () => ({ peer: session.peer, handle: session.handle, registered: session.registered });
+  handleMessage.getSession = () => ({
+    peer: session.peer,
+    displayName: session.displayName,
+    handle: session.handle,
+    registered: session.registered,
+  });
   return handleMessage;
 }
 

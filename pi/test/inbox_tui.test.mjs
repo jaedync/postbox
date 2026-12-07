@@ -72,6 +72,9 @@ test("empty inbox renders 0 to zero empty state", () => {
   const joined = lines.join("\n");
   assert.match(joined, /inbox \(0 to zero\)/i);
   assert.match(joined, /0 to zero/i);
+  assert.match(joined, /done \(0\)/i);
+  assert.match(joined, /e done/i);
+  assert.equal(/\bsettle[d]?\b/i.test(joined), false, `unexpected settle wording in TUI: ${joined}`);
 });
 
 test("bucket switching with Tab and 1-4 and j/k movement", () => {
