@@ -1,8 +1,8 @@
 # Postbox Deployment Guide
 
 Postbox runs in two operating modes.
-Choose **Local Single-Machine Mode** for agents on one workstation.
-Choose **Central Private Tailnet Hub Mode** for agents across laptops, servers, and virtual private servers (VPS).
+Use **Local Single-Machine Mode** for agents on one workstation.
+Use **Central Private Tailnet Hub Mode** for agents across laptops, workstations, and virtual private servers (VPS).
 
 ## Mode Comparison
 
@@ -11,8 +11,8 @@ Choose **Central Private Tailnet Hub Mode** for agents across laptops, servers, 
 | Command | `postbox serve --mode local` | `postbox serve --mode hub` |
 | Default bind address | `127.0.0.1:7740` | `--addr 127.0.0.1:7740` behind HTTPS proxy |
 | Local Unix socket (`local.sock`) | Enabled by default | Disabled unless `--unix-socket` is set |
-| Agent transport | Local Unix socket and HTTP | HTTP/HTTPS with bearer tokens |
-| Lease and liveness sweepers | Active (1-second interval) | Active (1-second interval) |
+| Agent transport | Local Unix socket and HTTP | HTTP or HTTPS with bearer tokens |
+| Background sweepers | Lease, liveness, and 30-day Trash (1s) | Lease, liveness, and 30-day Trash (1s) |
 | Health check command | `postbox doctor` | `postbox doctor --remote` |
 
 ## Option 1: Local Single-Machine Mode
@@ -20,13 +20,13 @@ Choose **Central Private Tailnet Hub Mode** for agents across laptops, servers, 
 Local mode stores all state in one data directory on one machine.
 Agents on the same host connect through `local.sock` for sub-millisecond RPC and through `http://127.0.0.1:7740` for HTTP and SSE.
 
-1. Build the Postbox binary:
+1. Install the `postbox` binary (see [Quickstart](QUICKSTART.md)) or build from source:
 
    ```sh
    cargo build --release -p postbox-cli
    ```
 
-2. Bootstrap the first human bearer token:
+2. Bootstrap the first `human` bearer token:
 
    ```sh
    postbox token bootstrap --data-dir ~/.local/share/postbox
@@ -49,11 +49,12 @@ Agents on the same host connect through `local.sock` for sub-millisecond RPC and
 Central hub mode runs one Postbox server on a VPS or central host over a private tailnet such as Tailscale or WireGuard.
 Remote laptops and servers connect to the hub over HTTPS with scoped bearer tokens and no local Unix socket.
 
-### Step 1: Bootstrap the Hub on the VPS
+### Step 1: Bootstrap the Hub on the Server
 
 1. Install the `postbox` binary to `/usr/local/bin/postbox`.
+   You can use [scripts/install.sh](../scripts/install.sh) with `POSTBOX_INSTALL_DIR=/usr/local/bin`.
 
-2. Create the data directory and bootstrap the first human token:
+2. Create the data directory and bootstrap the first `human` token:
 
    ```sh
    postbox token bootstrap --data-dir /var/lib/postbox --principal owner --label hub-admin
@@ -68,27 +69,133 @@ Remote laptops and servers connect to the hub over HTTPS with scoped bearer toke
    postbox serve --mode hub --addr 127.0.0.1:7740 --data-dir /var/lib/postbox
    ```
 
-   To run Postbox as a systemd unit, copy `deploy/postbox.service.example` and update `ExecStart` to include `--mode hub`.
+   To run Postbox as a hardened systemd unit, copy [deploy/postbox.service.example](../deploy/postbox.service.example) and add `--mode hub` to `ExecStart`.
 
-### Step 2: Configure Caddy for Private Tailnet HTTPS
+### Step 2: Configure HTTPS Over a Private Tailnet
+
+Choose either host-level Caddy or a containerized Tailscale sidecar with Cloudflare DNS-01 TLS.
+
+#### Pattern A: Host Caddy with Tailnet Allowlist
+
+Use [deploy/Caddyfile.tailnet.example](../deploy/Caddyfile.tailnet.example) when the host runs Tailscale directly:
 
 1. Copy `deploy/Caddyfile.tailnet.example` to `/etc/caddy/Caddyfile`.
-
 2. Replace `postbox.example.com` with your domain or tailnet DNS name.
+3. Keep `flush_interval -1` inside `reverse_proxy`.
+   This sends Server-Sent Events (`/api/events`) and `/api/wait` responses immediately with zero proxy buffering.
+4. Keep the `remote_ip` allowlist restricted to your tailnet ranges (`100.64.0.0/10` and `fd7a:115c:a1e0::/48`).
+5. Reload Caddy and verify HTTPS from a tailnet client.
 
-3. Keep `flush_interval -1` in the `reverse_proxy` block.
-   This setting sends Server-Sent Events (`/api/events`) and `/api/wait` responses immediately without buffering.
+#### Pattern B: Tailscale Sidecar and Caddy with Cloudflare DNS-01
 
-4. Keep the `remote_ip` allowlist restricted to your tailnet subnet (for example `100.64.0.0/10` and `fd7a:115c:a1e0::/48`).
+Use this pattern when your Postbox host has no public HTTP or HTTPS ports open, and you want trusted public-CA TLS certificates for a private DNS record (`postbox.example.com` pointing to the Tailscale IP).
 
-5. Reload Caddy and verify HTTPS reachability from a machine on the tailnet.
+1. Create a `Caddyfile` using the `caddy-dns/cloudflare` module and `flush_interval -1`:
+
+   ```caddyfile
+   postbox.example.com {
+       tls {
+           dns cloudflare {env.CF_API_TOKEN}
+       }
+
+       @tailnet {
+           remote_ip 127.0.0.1 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48
+       }
+
+       handle @tailnet {
+           encode zstd gzip
+
+           header {
+               Strict-Transport-Security "max-age=31536000; includeSubDomains"
+               X-Content-Type-Options "nosniff"
+               X-Frame-Options "DENY"
+               Referrer-Policy "no-referrer"
+               Permissions-Policy "camera=(), microphone=(), geolocation=()"
+           }
+
+           reverse_proxy 127.0.0.1:7740 {
+               flush_interval -1
+               header_up Host {upstream_hostport}
+               header_up X-Forwarded-Proto {scheme}
+           }
+       }
+
+       handle {
+           respond "Forbidden" 403
+       }
+   }
+   ```
+
+2. Run Tailscale, Caddy, and Postbox in one Docker Compose network namespace so Caddy serves `postbox.example.com` exclusively on the tailnet interface:
+
+   ```yaml
+   services:
+     tailscale:
+       image: tailscale/tailscale:latest
+       hostname: postbox-hub
+       environment:
+         TS_AUTHKEY: ${TS_AUTHKEY}
+         TS_STATE_DIR: /var/lib/tailscale
+         TS_USERSPACE: "false"
+       volumes:
+         - tailscale_state:/var/lib/tailscale
+       devices:
+         - /dev/net/tun:/dev/net/tun
+       cap_add:
+         - NET_ADMIN
+       restart: unless-stopped
+
+     caddy:
+       image: ghcr.io/caddybuilds/caddy-cloudflare:alpine
+       network_mode: "service:tailscale"
+       depends_on:
+         - tailscale
+         - postbox
+       environment:
+         CF_API_TOKEN: ${CF_API_TOKEN}
+       volumes:
+         - ./Caddyfile:/etc/caddy/Caddyfile:ro
+         - caddy_data:/data
+         - caddy_config:/config
+       restart: unless-stopped
+
+     postbox:
+       build:
+         context: .
+         dockerfile: deploy/Dockerfile
+       command: ["serve", "--mode", "hub", "--addr", "127.0.0.1:7740", "--data-dir", "/var/lib/postbox"]
+       network_mode: "service:tailscale"
+       depends_on:
+         - tailscale
+       volumes:
+         - postbox_data:/var/lib/postbox
+       read_only: true
+       tmpfs:
+         - /tmp:size=64m,noexec,nosuid
+       security_opt:
+         - no-new-privileges:true
+       cap_drop:
+         - ALL
+       restart: unless-stopped
+
+   volumes:
+     tailscale_state:
+     caddy_data:
+     caddy_config:
+     postbox_data:
+   ```
+
+3. Point a DNS `A` or `AAAA` record for `postbox.example.com` to the `postbox-hub` Tailscale IP.
+   Cloudflare DNS-01 validates the certificate without exposing port `80` or `443` to the public internet.
 
 ### Step 3: Issue Scoped Agent Tokens
 
-Never share the `human` token with autonomous agents.
+Never give a `human` token to an autonomous agent.
 Issue one `agent` token per agent identity.
 
-Option A: Mint a token directly with the human token:
+#### Option A: Mint a Token via CLI or Web Settings
+
+From the terminal:
 
 ```sh
 postbox token create \
@@ -99,23 +206,25 @@ postbox token create \
   --label laptop-pi
 ```
 
-Option B: Authenticate a remote laptop or server with device-code login:
+Or sign in to `https://postbox.example.com/` with your `human` token, open **Settings**, and use the **Create token** form.
 
-1. Start login on the remote client machine:
+#### Option B: Device-Code Login from a Remote Client
+
+1. Start login on the remote client:
 
    ```sh
    postbox login --server https://postbox.example.com --scope agent --label laptop-cli
    ```
 
-2. Approve the printed user code from a human-authenticated session:
+2. Approve the printed user code in the Web UI (**Settings > Pending Device Logins**) or via CLI:
 
    ```sh
    postbox approve ABCD-1234 --server https://postbox.example.com --token "$POSTBOX_HUMAN_TOKEN"
    ```
 
-   The client saves `credentials.json` with mode `0600`.
+   The client writes `credentials.json` with mode `0600`.
 
-### Step 4: Verify the Remote Hub with `postbox doctor`
+### Step 4: Verify the Remote Hub
 
 Run `postbox doctor --remote` from any client machine:
 
@@ -126,29 +235,57 @@ postbox doctor --remote \
 ```
 
 When `--server` is a non-loopback or `https://` URL, `postbox doctor` selects remote mode automatically.
-Remote mode skips local Unix socket and SQLite file checks.
-It checks `/healthz` round-trip latency and verifies bearer token access against `GET /api/peers`.
+Remote mode skips local Unix socket and SQLite file checks, measures `/healthz` latency, and verifies bearer token access against `GET /api/peers`.
 A passing check prints `Postbox doctor (remote hub): PASS`.
+
+## Backups (WAL-Safe SQLite and Restic)
+
+Never copy a live SQLite database file with `cp` while `postbox serve` is writing WAL pages.
+Use `postbox backup` or the helper script at [deploy/postbox-backup.sh](../deploy/postbox-backup.sh).
+
+1. Run a local WAL-safe snapshot into a target directory:
+
+   ```sh
+   POSTBOX_DATA_DIR=/var/lib/postbox \
+   POSTBOX_BACKUP_DIR=/var/backups/postbox \
+     ./deploy/postbox-backup.sh
+   ```
+
+2. Send encrypted snapshots to a `restic` repository:
+
+   ```sh
+   POSTBOX_DATA_DIR=/var/lib/postbox \
+   RESTIC_REPOSITORY=s3:s3.example.com/postbox-backups \
+   RESTIC_PASSWORD_FILE=/etc/postbox/restic.pass \
+     ./deploy/postbox-backup.sh
+   ```
+
+The script creates a verified WAL-safe snapshot with mode `0600`, uploads it when `RESTIC_REPOSITORY` is set, and removes temporary files on exit via `trap`.
 
 ## Connecting Agent Harnesses to a Central Hub
 
 ### Pi
 
-Set these environment variables on each laptop or server running Pi:
+Run `postbox login --server https://postbox.example.com --scope agent --label laptop-pi` once to save `credentials.json`.
+`PostboxClient` reads `credentials.json` automatically without extra environment variables.
+To override per shell, export:
 
 ```sh
 export POSTBOX_SERVER="https://postbox.example.com"
 export POSTBOX_TOKEN="pbx_your_agent_token"
 export POSTBOX_PRINCIPAL="worker-laptop"
-export POSTBOX_TRANSPORT="http"
 ```
 
-When `local.sock` does not exist or `POSTBOX_SERVER` is remote, `PostboxClient` routes `register`, `heartbeat`, `disconnect`, `send`, `ask`, `reply`, and `peers` over HTTP/HTTPS automatically.
-Pi sends periodic heartbeats to `POST /api/peers/heartbeat` while connected and calls `POST /api/peers/disconnect` on `session_shutdown`.
+When `local.sock` is absent or `POSTBOX_SERVER` is remote, `PostboxClient` routes `register`, `heartbeat`, `disconnect`, `send`, `ask`, `reply`, and `peers` over HTTPS automatically.
+
+### Claude Code
+
+Install the Claude Code plugin (see [Claude Code Plugin Guide](CLAUDE_CODE.md)).
+When `POSTBOX_SERVER` or a remote `credentials.json` is present, the plugin connects straight to `https://postbox.example.com` and skips local daemon startup.
 
 ### Antigravity
 
-Use `postbox watch --ask <id> --once` against the remote hub:
+Use `postbox watch --once` in a background command against the remote hub:
 
 ```sh
 postbox --server https://postbox.example.com --token "$POSTBOX_TOKEN" \
@@ -156,15 +293,6 @@ postbox --server https://postbox.example.com --token "$POSTBOX_TOKEN" \
 ```
 
 When `--ask` is set without `--timeout`, `postbox watch` enforces a bounded 5-minute default timeout.
-
-### Claude Code
-
-Use `--format claude-hook` so `postbox watch` prints hook-ready JSON:
-
-```sh
-postbox --server https://postbox.example.com --token "$POSTBOX_TOKEN" \
-  watch --ask "<ask-id>" --once --format claude-hook
-```
 
 ## Deadlock Prevention and Liveness Guarantees
 
@@ -174,7 +302,7 @@ Postbox prevents agents from waiting forever on unresponsive or deadlocked peers
   Direct self-asks (`a -> a`) and multi-hop cycles (`a -> b -> c -> a`) fail immediately with HTTP `409 Conflict`, code `wait_cycle_detected`, and the exact `cycle` array.
 - **Hard bounded deadlines:** Every ask has a server-enforced deadline (default `30_000` ms, maximum `300_000` ms).
 - **Heartbeat TTL and graceful disconnect:** A 1-second server sweeper checks pending asks.
-  When a target peer disconnects (`POST /api/peers/disconnect`) or becomes stale past its heartbeat TTL, all pending asks to that peer fail immediately with `peer_offline` or `peer_stale`.
+  When a target peer disconnects (`POST /api/peers/disconnect`) or exceeds its heartbeat TTL, pending asks to that peer fail immediately with `peer_offline` or `peer_stale`.
 - **Distinct `postbox watch` exit codes:**
   - `0`: The target replied.
   - `124`: The local watch timeout expired.

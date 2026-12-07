@@ -1,19 +1,20 @@
-# Cross-Harness Response Subscriptions
+# Cross-Harness Integrations and Subscriptions
 
 Postbox provides one race-free, zero-polling response subscription model for **Pi**, **Antigravity (`agy`)**, and **Claude Code**.
-The same model handles both human form answers (`via: human`) and agent ask replies.
+The same mechanism handles human form answers (`via: human`), thread updates, and peer agent ask replies.
+A portable agent skill at `skill/postbox/SKILL.md` gives all three harnesses shared instructions for artifact publishing, reactive waits, and deadlock handling.
 
 ## How Zero-Race Subscriptions Work
 
 Every Postbox daemon maintains a strictly monotonic `EventJournal` (`seq = 1, 2, 3, ...`) with a bounded ring buffer.
 
 1. When you create a form artifact (`POST /api/artifacts`), create a thread (`POST /api/threads`), or run a thread command (`POST /api/threads/{id}/command`), Postbox returns `event_seq`.
-2. Pass `event_seq` as `since` (or `--since`) when you subscribe via `GET /api/wait` or `GET /api/events`.
-3. The server subscribes to the live broadcast channel before it reads the ring buffer, then replays all matching events with `seq > since`.
-4. Even if the human submits the form before your watcher connects, the server returns the answer immediately with zero lost replies.
+2. Pass `event_seq` as `since` (or `--since`) when subscribing via `GET /api/wait` or `GET /api/events`.
+3. The server subscribes to the live broadcast channel before reading the ring buffer, then replays all matching events with `seq > since`.
+4. Even if the human submits a form before the watcher connects, the server returns the answer immediately with zero lost replies.
 
 Only a `human`-scoped token can submit form answers (`via: human`) or approve human gates.
-Agent and public tokens receive `403 Forbidden` on those endpoints.
+Agent and read tokens receive HTTP `403 Forbidden` on those endpoints.
 
 ## HTTP Subscription Endpoints
 
@@ -35,17 +36,36 @@ Responses:
 ### `GET /api/events`
 
 Streams filtered Server-Sent Events (`text/event-stream`) with numeric `id: <seq>`.
+On connect, the server flushes an immediate `: connected` comment so WebKit and browser `EventSource.onopen` fire in under `50 ms`.
 Accepts the same target filters (`thread_id`, `artifact_id`, `ask_id`, `peer`), `since`, and `Last-Event-ID` replay header.
 
-## Pattern 1: Pi Agent
+## Pattern 1: Pi Extension (`pi/`)
 
-The Postbox Pi extension (`pi/src/index.mjs`) delivers subscribed replies as reactive follow-up turns via `pi.sendUserMessage(summary, { deliverAs: "followUp" })`.
+Install the zero-dependency Pi package from GitHub or a local checkout:
 
-### Human Form or Approval Gate (Pi)
+```sh
+pi install git:github.com/jaedync/postbox#pi
+```
+
+### Zero-Config Credential Resolution
+
+`PostboxClient` (`pi/src/client.mjs`) resolves the server URL and bearer token automatically in this priority order:
+
+1. Explicit `options.baseUrl` and `options.token` passed to `new PostboxClient(options)`.
+2. Environment variables: `POSTBOX_URL` or `POSTBOX_SERVER`, and `POSTBOX_TOKEN`.
+3. Saved `credentials.json` (`$XDG_DATA_HOME/postbox/credentials.json`, then `~/.local/share/postbox/credentials.json`, then `~/.config/postbox/credentials.json`).
+   On POSIX systems, Pi prints a warning if file permissions are looser than `0600`.
+4. Local Unix domain socket fallback (`local.sock`) and `http://127.0.0.1:7740`.
+
+### Reactive Follow-Up Turns
+
+The Pi extension (`pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers subscribed replies as reactive follow-up turns via `pi.sendUserMessage(summary, { deliverAs: "followUp" })`.
+
+#### Human Form or Approval Gate (Pi)
 
 Call `postbox_ask_human` on a claimed thread.
 Set `artifact_id` when a form artifact is linked to the thread.
-`subscribe` defaults to `true`, so Pi registers the subscription automatically using the returned `event_seq`.
+`subscribe` defaults to `true`, so Pi registers the subscription using the returned `event_seq`.
 
 ```json
 {
@@ -60,7 +80,7 @@ Set `artifact_id` when a form artifact is linked to the thread.
 
 When the human submits the form, Pi receives a reactive follow-up message containing `via: human` and the submitted answers.
 
-### Agent Ask Reply or Explicit Subscription (Pi)
+#### Agent Ask Reply or Explicit Subscription (Pi)
 
 Call `postbox_subscribe_reply` with one target (`ask_id`, `artifact_id`, `thread_id`, or `peer`) and an optional `since` cursor:
 
@@ -74,7 +94,7 @@ Call `postbox_subscribe_reply` with one target (`ask_id`, `artifact_id`, `thread
 }
 ```
 
-For programmatic scripts, call `PostboxClient.waitForReply` directly:
+For scripts, call `PostboxClient.waitForReply` directly:
 
 ```js
 const result = await client.waitForReply({
@@ -84,63 +104,35 @@ const result = await client.waitForReply({
 });
 ```
 
-## Pattern 2: Antigravity (`agy`)
+## Pattern 2: Claude Code
 
-Antigravity wakes the agent automatically when a background `run_command` task finishes.
-Use `postbox watch --once` with `WaitMsBeforeAsync: 500` so the command enters the background immediately and wakes the agent on exit.
+### Recommended: Official Claude Code Plugin
 
-### Human Form Response (Antigravity)
+Install the zero-dependency Claude Code plugin from `jaedync/postbox`:
 
-1. Publish the form artifact and record `artifact.id` and `event_seq`.
-2. Start a background `run_command` task:
-
-```bash
-postbox watch \
-  --artifact "<artifact-id>" \
-  --since "<event-seq>" \
-  --once \
-  --timeout 15m
+```sh
+claude plugin marketplace add jaedync/postbox
+claude plugin install postbox@postbox
 ```
 
-3. Stop calling tools (or continue unrelated work).
-4. When the human submits the form, `postbox watch` prints the `form_answered` JSON payload (`via: "human"`) and exits `0`.
-5. Antigravity delivers the task completion notification with the exact JSON answer.
+The plugin exposes nine MCP tools (`postbox_status`, `postbox_open_ui`, `postbox_threads`, `postbox_publish`, `postbox_ask_human`, `postbox_watch`, `postbox_send`, `postbox_ask`, `postbox_reply`), a `/postbox` command, and automatic local daemon hosting.
+See [Claude Code Plugin Guide](CLAUDE_CODE.md) for full setup and remote hub configuration.
 
-### Agent Ask Response (Antigravity)
+### Standalone Hook Adapter (Without MCP)
 
-Start a background `run_command` task targeting the ask identifier:
+Claude Code also wakes a session when a background Bash tool call (`run_in_background: true`) exits.
+Use the wrapper script at [adapters/claude-code/postbox-watch.sh](../adapters/claude-code/postbox-watch.sh):
 
-```bash
-postbox watch \
-  --ask "<ask-id>" \
-  --since "<event-seq>" \
-  --once \
-  --timeout 5m
-```
-
-When the peer sends `RpcRequest::Reply`, `postbox watch` prints the `ask_replied` JSON payload and exits `0`.
-
-## Pattern 3: Claude Code
-
-Claude Code wakes the session when a Bash tool call with `run_in_background: true` exits.
-Use the wrapper script at [adapters/claude-code/postbox-watch.sh](../adapters/claude-code/postbox-watch.sh).
-
-### Human Form Response (Claude Code)
-
-Run this command with the Bash tool and `run_in_background: true`:
-
-```bash
+```sh
 ./adapters/claude-code/postbox-watch.sh \
   --artifact "<artifact-id>" \
   --since "<event-seq>" \
   --timeout 15m
 ```
 
-### Agent Ask Response (Claude Code)
+For a peer agent ask:
 
-Run this command with the Bash tool and `run_in_background: true`:
-
-```bash
+```sh
 ./adapters/claude-code/postbox-watch.sh \
   --ask "<ask-id>" \
   --since "<event-seq>" \
@@ -148,7 +140,41 @@ Run this command with the Bash tool and `run_in_background: true`:
 ```
 
 The wrapper runs `postbox watch --once --format claude-hook`, which outputs a `hookSpecificOutput` envelope plus the raw `event` object.
-See [adapters/claude-code/README.md](../adapters/claude-code/README.md) and [adapters/claude-code/hooks.json](../adapters/claude-code/hooks.json) for hook setup.
+See [adapters/claude-code/README.md](../adapters/claude-code/README.md) and [adapters/claude-code/hooks.json](../adapters/claude-code/hooks.json).
+
+## Pattern 3: Antigravity (`agy`)
+
+Antigravity wakes the agent automatically when a background `run_command` task finishes.
+Run `postbox watch --once` with `WaitMsBeforeAsync: 500` so the command enters the background immediately and wakes the agent on exit.
+
+### Human Form Response (Antigravity)
+
+1. Publish the form artifact and record `artifact.id` and `event_seq`.
+2. Start a background `run_command` task:
+
+   ```sh
+   postbox watch \
+     --artifact "<artifact-id>" \
+     --since "<event-seq>" \
+     --once \
+     --timeout 15m
+   ```
+
+3. End the turn or continue unrelated work.
+4. When the human submits the form, `postbox watch` prints the `form_answered` JSON payload (`via: "human"`) and exits `0`.
+5. Antigravity delivers the task completion notification with the answer payload.
+
+### Agent Ask Response (Antigravity)
+
+```sh
+postbox watch \
+  --ask "<ask-id>" \
+  --since "<event-seq>" \
+  --once \
+  --timeout 5m
+```
+
+When the peer replies, `postbox watch` prints the `ask_replied` JSON payload and exits `0`.
 
 ## Universal CLI Reference (`postbox watch`)
 
@@ -165,6 +191,12 @@ postbox watch [OPTIONS]
   --exec <cmd>           Run shell command with event JSON on stdin and POSTBOX_EVENT_* env vars
   --format <fmt>         Output format: json (default), text, or claude-hook
 ```
+
+Exit codes:
+
+- `0`: A matching event or reply arrived.
+- `124`: The local `--timeout` duration expired without a match.
+- `125`: The ask failed on the server (`peer_offline`, `peer_stale`, `timeout`, or `cycle_detected`).
 
 `postbox watch` loops across 25-second `/api/wait` slices and advances its `since` cursor using `last_seq` on each `408` slice boundary.
 This keeps connections reliable behind reverse proxies without polling or losing events between slices.
