@@ -259,7 +259,7 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
             None,
             Some(json!({
                 "current_password": "postbox",
-                "new_password": "neon-vault-passphrase-42"
+                "new_password": "changed-pass-1"
             })),
         )
         .await;
@@ -307,7 +307,7 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
         "/api/auth/login",
         None,
         None,
-        Some(json!({ "password": "neon-vault-passphrase-42" })),
+        Some(json!({ "password": "changed-pass-1" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "login after reopen failed: {login2}");
@@ -794,4 +794,326 @@ async fn agent_post_message_and_claim_and_explicit_ack_advance_delivery() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tl2["delivery"]["stage"], "picked_up");
     assert_eq!(tl2["delivery"]["picked_up_by_handle"], agent_handle);
+}
+
+#[tokio::test]
+async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ack_forgery() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, agent_tok) = store
+        .issue_scoped_token("agent", "agent-1", "agent-1", 1000)
+        .unwrap();
+    let (_, read_tok) = store
+        .issue_scoped_token("read", "reader-1", "reader-1", 1001)
+        .unwrap();
+    let (_, keep_tok) = store
+        .issue_scoped_token("keep", "keeper-1", "keeper-1", 1002)
+        .unwrap();
+
+    let app = router(AppState::new(store));
+
+    // H2: Authenticated sessions (e.g. agent tokens) cannot call `/api/auth/login`.
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(&agent_tok),
+        None,
+        Some(json!({ "password": "postbox" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // H1: Rotating leftmost X-Forwarded-For cannot bypass rate limit when rightmost hop is constant.
+    for i in 1..=5 {
+        let spoof = format!("198.51.100.{i}, 203.0.113.99");
+        let (st, _, _) = raw_request(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            &[("x-forwarded-for", &spoof)],
+            Some(json!({ "password": "wrong-password" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _, _) = raw_request(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        &[("x-forwarded-for", "198.51.100.250, 203.0.113.99")],
+        Some(json!({ "password": "postbox" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rightmost proxy hop must enforce 429 regardless of spoofed leftmost XFF"
+    );
+
+    // H1: Pre-PBKDF2 slot reservation blocks concurrent burst past MAX_LOGIN_FAILURES.
+    {
+        let limiter = postbox_server::password_auth::LoginRateLimiter::new();
+        let mut guards = Vec::new();
+        for _ in 0..postbox_server::password_auth::MAX_LOGIN_FAILURES {
+            guards.push(limiter.reserve_attempt("203.0.113.55", 5000).unwrap());
+        }
+        assert!(
+            limiter.reserve_attempt("203.0.113.55", 5000).is_err(),
+            "6th concurrent in-flight attempt must be rejected before PBKDF2"
+        );
+        drop(guards);
+        assert!(
+            limiter.reserve_attempt("203.0.113.55", 5000).is_ok(),
+            "dropping guards must release in-flight slots"
+        );
+    }
+
+    // H2: Two browser logins -> changing password revokes the other human session, keeps caller & agent active.
+    let (st, _, login_a) = raw_request(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        &[("x-forwarded-for", "203.0.113.10")],
+        Some(json!({ "password": "postbox", "label": "attacker-tab" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let human_a = login_a["token"].as_str().unwrap().to_string();
+
+    let (st, _, login_b) = raw_request(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        &[("x-forwarded-for", "203.0.113.11")],
+        Some(json!({ "password": "postbox", "label": "owner-ipad" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let human_b = login_b["token"].as_str().unwrap().to_string();
+
+    let (st, rotated) = json_request(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&human_b),
+        None,
+        Some(json!({
+            "current_password": "postbox",
+            "new_password": "fresh-pass-99"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "password rotation failed: {rotated}");
+    assert_eq!(rotated["revoked_sessions"], 1);
+
+    // Old human_a token is now revoked (401); human_b and agent_tok remain valid.
+    let (st, _) = json_request(&app, "GET", "/api/auth/password/status", Some(&human_a), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = json_request(&app, "GET", "/api/auth/password/status", Some(&human_b), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_request(&app, "GET", "/api/threads", Some(&agent_tok), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // H3: Agent cannot forge delivery on a non-form thread or unanswered form.
+    let (st, plain_t) = json_request(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&agent_tok),
+        None,
+        Some(json!({ "slug": "no-form-thread", "title": "Plain thread" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let plain_tid = plain_t["id"].as_str().unwrap().to_string();
+
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{plain_tid}/delivery/ack"),
+        Some(&agent_tok),
+        None,
+        Some(json!({ "stage": "picked_up", "artifact_id": "forged-art-id" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "forged delivery ack must be rejected");
+
+    // M7 + M5 + M8: Confirm=false does NOT approve; read/keep tokens on /api/wait do NOT advance delivery;
+    // second form on the same thread resets delivery cleanly.
+    let (st, t_multi) = json_request(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&agent_tok),
+        None,
+        Some(json!({ "slug": "multi-form-gate", "title": "Multi-form gate" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tid = t_multi["id"].as_str().unwrap().to_string();
+
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&agent_tok),
+        None,
+        Some(json!({ "action": "claim" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&agent_tok),
+        None,
+        Some(json!({ "action": "ask_human" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, form1) = json_request(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&agent_tok),
+        None,
+        Some(json!({
+            "slug": "gate-form-1",
+            "title": "Confirm gate 1",
+            "kind": "form",
+            "thread_id": tid,
+            "payload": {
+                "fields": [
+                    { "type": "confirm", "id": "approve_ship", "label": "Approve deploy?", "required": false }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let form1_id = form1["artifact"]["id"].as_str().unwrap().to_string();
+    let seq_before = form1["event_seq"].as_u64().unwrap();
+
+    // Unanswered form cannot be acked.
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/delivery/ack"),
+        Some(&agent_tok),
+        None,
+        Some(json!({ "stage": "delivered" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // M7: Human submits confirm = false -> must NOT stamp approval.approved_by = "human".
+    let (st, ans1) = json_request(
+        &app,
+        "POST",
+        &format!("/api/artifacts/{form1_id}/answers"),
+        Some(&human_b),
+        None,
+        Some(json!({ "server_rev": 0, "answers": { "approve_ship": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "confirm=false submit failed: {ans1}");
+    assert_eq!(ans1["delivery"]["stage"], "sent");
+
+    let (st, threads_after_reject) =
+        json_request(&app, "GET", "/api/threads", Some(&human_b), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let thr = threads_after_reject
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == tid)
+        .unwrap();
+    assert!(
+        thr["record"]["approval"]["approved_by"].is_null(),
+        "confirm=false must not approve thread: {thr}"
+    );
+
+    // M5: `read` and `keep` tokens waiting on `/api/wait` must NOT advance delivery to `delivered`.
+    for tok in [&read_tok, &keep_tok] {
+        let (st, w) = json_request(
+            &app,
+            "GET",
+            &format!("/api/wait?thread_id={tid}&since={seq_before}&timeout_ms=1000"),
+            Some(tok),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "read/keep wait failed: {w}");
+    }
+    let (st, tl_still_sent) = json_request(
+        &app,
+        "GET",
+        &format!("/api/threads/{tid}/timeline"),
+        Some(&human_b),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        tl_still_sent["delivery"]["stage"], "sent",
+        "read/keep tokens must not mutate delivery stage"
+    );
+
+    // Agent marks form1 picked_up.
+    let (st, ack1) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/delivery/ack"),
+        Some(&agent_tok),
+        None,
+        Some(json!({ "stage": "picked_up", "artifact_id": form1_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ack1["delivery"]["stage"], "picked_up");
+
+    // M8: Publishing a second form on the same thread resets delivery to `waiting_human` for form2!
+    let (st, form2) = json_request(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&agent_tok),
+        None,
+        Some(json!({
+            "slug": "gate-form-2",
+            "title": "Confirm gate 2",
+            "kind": "form",
+            "thread_id": tid,
+            "payload": {
+                "fields": [
+                    { "type": "confirm", "id": "approve_ship", "label": "Approve revised plan?", "required": true }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let form2_id = form2["artifact"]["id"].as_str().unwrap().to_string();
+    assert_ne!(form1_id, form2_id);
+
+    let (st, tl_form2) = json_request(
+        &app,
+        "GET",
+        &format!("/api/threads/{tid}/timeline"),
+        Some(&human_b),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tl_form2["delivery"]["artifact_id"], form2_id);
+    assert_eq!(tl_form2["delivery"]["stage"], "waiting_human");
 }

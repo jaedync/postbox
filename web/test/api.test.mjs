@@ -400,7 +400,7 @@ test("live api client calls trash, revisions, device login, token admin, and ser
     if (url === "/api/admin/status") {
       return makeJsonResponse(200, {
         mode: "hub",
-        version: "0.3.0",
+        version: "0.4.0",
         uptime_secs: 600,
         db_bytes: 65536,
         threads_total: 4,

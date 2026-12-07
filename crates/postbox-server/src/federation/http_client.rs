@@ -119,11 +119,15 @@ fn build_http_request(
     port: u16,
     path: &str,
     bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body_len: usize,
 ) -> String {
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
     if let Some(tok) = bearer_token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     if body_len > 0 {
         req.push_str("Content-Type: application/json\r\n");
@@ -185,6 +189,18 @@ pub async fn http_request(
     json_body: Option<serde_json::Value>,
     timeout: Duration,
 ) -> Result<HttpResponse, HttpClientError> {
+    http_request_with_headers(method, url, bearer_token, &[], json_body, timeout).await
+}
+
+/// Perform one HTTP/1.1 JSON request with optional extra request headers.
+pub async fn http_request_with_headers(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    json_body: Option<serde_json::Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, HttpClientError> {
     let (host, port, path) = parse_http_url(url)?;
     if let Some(tok) = bearer_token
         && tok.chars().any(|c| c.is_control())
@@ -193,12 +209,30 @@ pub async fn http_request(
             "bearer token must not contain control characters".into(),
         ));
     }
+    for (k, v) in extra_headers {
+        if k.is_empty()
+            || k.chars().any(|c| c.is_control() || c == ':' || c.is_whitespace())
+            || v.chars().any(|c| c.is_control())
+        {
+            return Err(HttpClientError::InvalidUrl(
+                "extra HTTP header contains disallowed characters".into(),
+            ));
+        }
+    }
     let body_bytes = match json_body {
         Some(v) => serde_json::to_vec(&v)
             .map_err(|e| HttpClientError::MalformedResponse(e.to_string()))?,
         None => Vec::new(),
     };
-    let req = build_http_request(method, &host, port, &path, bearer_token, body_bytes.len());
+    let req = build_http_request(
+        method,
+        &host,
+        port,
+        &path,
+        bearer_token,
+        extra_headers,
+        body_bytes.len(),
+    );
 
     let raw_response = tokio::time::timeout(timeout, async move {
         let addr = if host.contains(':') {

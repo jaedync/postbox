@@ -473,6 +473,32 @@ fn format_form_answer_summary(
     lines.join("\n")
 }
 
+fn form_has_rejected_confirm(
+    payload: &serde_json::Value,
+    answers: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let Some(fields) = payload.get("fields").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    for field in fields {
+        let ftype = field
+            .get("type")
+            .or_else(|| field.get("kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if ftype != "confirm" {
+            continue;
+        }
+        let Some(fid) = field.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if matches!(answers.get(fid), Some(serde_json::Value::Bool(false))) {
+            return true;
+        }
+    }
+    false
+}
+
 struct ThreadFormCompletion {
     thread_id: String,
     phase: String,
@@ -512,25 +538,32 @@ async fn post_answers(
                 .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
             if let Ok(before_thread) = store.get_thread(tid) {
+                let (title, payload) = match fetched.as_ref() {
+                    Some(a) => (a.artifact.title.as_str(), &a.revision.payload),
+                    None => ("Form", &serde_json::Value::Null),
+                };
+                let confirm_rejected = form_has_rejected_confirm(payload, &stored.answers);
                 let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
                 let mut approval_cleared = false;
                 let mut deliveries = Vec::new();
 
-                match store.apply_command(
-                    tid,
-                    &Command::HumanApprove {
-                        principal: principal.clone(),
-                    },
-                    &principal,
-                    at,
-                ) {
-                    Ok(out) => {
-                        approval_cleared = true;
-                        deliveries.extend(out.deliveries);
-                    }
-                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
-                    Err(e) => {
-                        return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                if !confirm_rejected {
+                    match store.apply_command(
+                        tid,
+                        &Command::HumanApprove {
+                            principal: principal.clone(),
+                        },
+                        &principal,
+                        at,
+                    ) {
+                        Ok(out) => {
+                            approval_cleared = true;
+                            deliveries.extend(out.deliveries);
+                        }
+                        Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                        Err(e) => {
+                            return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                        }
                     }
                 }
 
@@ -552,10 +585,6 @@ async fn post_answers(
                     }
                 }
 
-                let (title, payload) = match fetched.as_ref() {
-                    Some(a) => (a.artifact.title.as_str(), &a.revision.payload),
-                    None => ("Form", &serde_json::Value::Null),
-                };
                 let summary_body = format_form_answer_summary(title, payload, &stored.answers);
                 if let Err(e) = store.append_message(tid, &principal, "form_answer", &summary_body, at)
                     && !matches!(e, StoreError::ThreadNotFound(_))

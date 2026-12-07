@@ -87,17 +87,19 @@ function normalizeRawItem(raw, idx) {
   const kind =
     kindRaw === "peer_ask" || kindRaw === "ask"
       ? "ask"
-      : kindRaw === "ask_reply" || kindRaw === "ask_replied" || kindRaw === "reply"
-        ? "reply"
-        : kindRaw === "peer_send" || kindRaw === "peer_message" || kindRaw === "send"
-          ? "send"
-          : kindRaw === "agent_claim" || kindRaw === "claim"
-            ? "claim"
-            : kindRaw === "agent_handoff" || kindRaw === "human_handoff" || kindRaw === "handoff"
-              ? "handoff"
-              : kindRaw === "form_answered" || kindRaw === "form_pickup"
-                ? "form_answered"
-                : kindRaw;
+      : kindRaw === "ask_failed"
+        ? "ask_failed"
+        : kindRaw === "ask_reply" || kindRaw === "ask_replied" || kindRaw === "reply"
+          ? "reply"
+          : kindRaw === "peer_send" || kindRaw === "peer_message" || kindRaw === "send"
+            ? "send"
+            : kindRaw === "agent_claim" || kindRaw === "claim"
+              ? "claim"
+              : kindRaw === "agent_handoff" || kindRaw === "human_handoff" || kindRaw === "handoff"
+                ? "handoff"
+                : kindRaw === "form_answered" || kindRaw === "form_pickup"
+                  ? "form_answered"
+                  : kindRaw;
 
   const at = Number(raw.at ?? raw.created_at ?? raw.timestamp ?? 0) || 0;
   const fromHandle = String(
@@ -128,19 +130,30 @@ function normalizeRawItem(raw, idx) {
         }
       : null;
 
+  const isHumanHandle = (h) => h === "owner" || h === "you";
+
   return {
     id: String(raw.id || `act-${idx}`),
     kind,
     at,
     from_handle: fromHandle,
-    from_via: raw.from_via || (fromHandle === "owner" ? "human" : "agent"),
+    from_via: raw.from_via || (isHumanHandle(fromHandle) ? "human" : "agent"),
     to_handle: toHandle ? String(toHandle) : null,
-    to_via: raw.to_via || (toHandle === "owner" ? "human" : "agent"),
+    to_via: raw.to_via || (isHumanHandle(toHandle) ? "human" : "agent"),
     body: String(raw.body || raw.message || raw.summary || ""),
     thread_id: raw.thread_id || null,
     thread_title: raw.thread_title || null,
-    ask_id: raw.ask_id || raw.in_reply_to || null,
-    status: raw.status ? String(raw.status).toLowerCase() : reply ? "replied" : kind === "ask" ? "pending" : null,
+    ask_id: raw.correlation_id || raw.ask_id || raw.in_reply_to || null,
+    status:
+      raw.status
+        ? String(raw.status).toLowerCase()
+        : kind === "ask_failed"
+          ? "failed"
+          : reply
+            ? "replied"
+            : kind === "ask"
+              ? "pending"
+              : null,
     latency_ms: raw.latency_ms ?? reply?.latency_ms ?? null,
     reply,
   };
@@ -192,6 +205,12 @@ export function normalizeActivityPayload(raw, fallbackPeers = []) {
       }
       continue;
     }
+    if (item.kind === "ask_failed" && item.ask_id && asksById.has(item.ask_id)) {
+      const parent = asksById.get(item.ask_id);
+      parent.status = "failed";
+      parent.failure_reason = item.body || "Ask failed";
+      continue;
+    }
     paired.push(item);
   }
 
@@ -223,7 +242,7 @@ export function groupPeerConversations(items, agentHandle = null) {
   for (const item of filtered) {
     if (!item.from_handle || !item.to_handle) continue;
     if (item.from_via === "human" || item.to_via === "human") continue;
-    if (item.kind !== "ask" && item.kind !== "send" && item.kind !== "handoff") continue;
+    if (item.kind !== "ask" && item.kind !== "ask_failed" && item.kind !== "send" && item.kind !== "handoff") continue;
 
     const key = pairKeyOf(item.from_handle, item.to_handle);
     const handles = key.split("::");
@@ -291,7 +310,7 @@ function activeLeaseCountFor(peer, threads) {
 }
 
 function renderActivityCard(item, { onOpenThread }) {
-  if (item.kind === "ask") {
+  if (item.kind === "ask" || item.kind === "ask_failed") {
     const card = el("article", "ask-card");
     card.dataset.activityId = item.id;
 
@@ -306,7 +325,7 @@ function renderActivityCard(item, { onOpenThread }) {
     }
 
     const meta = el("div", "exchange-meta");
-    const status = item.status || (item.reply ? "replied" : "pending");
+    const status = item.kind === "ask_failed" ? "failed" : item.status || (item.reply ? "replied" : "pending");
     const latency = formatLatency(item.latency_ms);
     const statusText =
       status === "replied"
@@ -331,6 +350,14 @@ function renderActivityCard(item, { onOpenThread }) {
     const body = el("div", "exchange-body");
     body.append(renderMarkdownFragment(item.body));
     card.append(head, body);
+
+    if (item.failure_reason) {
+      const failNote = el("div", "ask-reply");
+      const failBody = el("div", "exchange-body");
+      failBody.append(el("span", "meta-text", item.failure_reason));
+      failNote.append(failBody);
+      card.append(failNote);
+    }
 
     if (item.reply) {
       const replyBox = el("div", "ask-reply");
@@ -400,7 +427,10 @@ function renderActivityCard(item, { onOpenThread }) {
   } else if (item.kind === "handoff") {
     verb = item.to_handle ? `handed off to ${item.to_handle}` : "handed off";
   } else if (item.kind === "form_answered") {
-    verb = "picked up form answer on";
+    verb =
+      item.from_via === "human" || item.from_handle === "you" || item.from_handle === "owner"
+        ? "answered form on"
+        : "picked up form answer on";
   }
   main.append(el("span", "meta-text", verb));
 

@@ -910,6 +910,23 @@ async function loadAdminConsoleData() {
   if (state.view.tag === "Settings") renderSettingsAdminSlots();
 }
 
+let sseRefreshTimer = null;
+let sseRefreshNeedsActivity = false;
+
+function scheduleSseRefresh(needsActivity) {
+  if (needsActivity) sseRefreshNeedsActivity = true;
+  if (sseRefreshTimer !== null) return;
+  sseRefreshTimer = window.setTimeout(() => {
+    sseRefreshTimer = null;
+    const includeActivity = sseRefreshNeedsActivity;
+    sseRefreshNeedsActivity = false;
+    void refreshThreads();
+    if (includeActivity || state.view.tag === "Agents") {
+      void refreshActivity();
+    }
+  }, 120);
+}
+
 function reconnectEvents() {
   if (typeof unsubscribeEvents === "function") {
     unsubscribeEvents();
@@ -923,23 +940,21 @@ function reconnectEvents() {
     onEvent: (_payload, eventName) => {
       if (
         eventName === "form_answered" ||
+        eventName === "delivery_updated" ||
         eventName === "thread_read" ||
         eventName === "thread_reply" ||
         eventName === "thread_updated"
       ) {
         lastDetailSig = null;
       }
-      void refreshThreads();
-      if (
+      const needsActivity =
         eventName === "peer_activity" ||
         eventName === "peer_message" ||
         eventName === "ask_replied" ||
         eventName === "form_answered" ||
-        eventName === "thread_updated" ||
-        state.view.tag === "Agents"
-      ) {
-        void refreshActivity();
-      }
+        eventName === "delivery_updated" ||
+        eventName === "thread_updated";
+      scheduleSseRefresh(needsActivity);
     },
   });
 }
@@ -1972,8 +1987,6 @@ function renderAuthGate() {
     }
   });
   gate.append(pwForm);
-
-  gate.append(el("p", "auth-default-hint", "Default password: postbox"));
 
   const disclosure = document.createElement("details");
   disclosure.className = "auth-token-disclosure";

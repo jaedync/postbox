@@ -10,7 +10,7 @@ import {
 
 const SERVER_INFO = Object.freeze({
   name: "postbox",
-  version: "0.3.0",
+  version: "0.4.0",
 });
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26"]);
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";

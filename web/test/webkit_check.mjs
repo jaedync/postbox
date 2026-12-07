@@ -610,7 +610,7 @@ async function runLiveAuthAndDeliverySuite(browser) {
   try {
     await page.goto(mock.url, { waitUntil: "networkidle" });
     await page.waitForSelector(".auth-gate");
-    assert.ok((await page.locator(".auth-default-hint").textContent()).includes("Default password: postbox"));
+    assert.equal(await page.locator(".auth-default-hint").count(), 0);
     assert.ok((await page.locator(".auth-token-summary").textContent()).includes("Use bearer token"));
     await auditLayoutAndTouch(page, "live-signin-gate");
     await page.screenshot({ path: path.join(SHOTS_DIR, "13-signin-desktop-light.png") });

@@ -160,7 +160,32 @@ pub fn transition_delivery(
             picked_up_by_handle: None,
             updated_at: at,
         }),
-        (Some(existing), DeliveryTransitionEvent::FormCreated { .. }) => Some(existing),
+        (
+            Some(existing),
+            DeliveryTransitionEvent::FormCreated {
+                thread_id,
+                artifact_id,
+                at,
+            },
+        ) => {
+            if existing.artifact_id != artifact_id {
+                Some(DeliveryRecord {
+                    thread_id,
+                    artifact_id,
+                    stage: DeliveryStage::WaitingHuman,
+                    answered_at: None,
+                    delivered_at: None,
+                    delivered_to: None,
+                    delivered_to_handle: None,
+                    picked_up_at: None,
+                    picked_up_by: None,
+                    picked_up_by_handle: None,
+                    updated_at: at.max(existing.updated_at),
+                })
+            } else {
+                Some(existing)
+            }
+        }
         (
             None,
             DeliveryTransitionEvent::HumanSubmitted {
@@ -184,16 +209,33 @@ pub fn transition_delivery(
         (
             Some(mut rec),
             DeliveryTransitionEvent::HumanSubmitted {
-                artifact_id, at, ..
+                thread_id,
+                artifact_id,
+                at,
             },
         ) => {
-            if rec.stage <= DeliveryStage::Sent {
-                rec.artifact_id = artifact_id;
-                rec.stage = DeliveryStage::Sent;
-                rec.answered_at = Some(at);
-                rec.updated_at = at.max(rec.updated_at);
+            if rec.artifact_id != artifact_id {
+                Some(DeliveryRecord {
+                    thread_id,
+                    artifact_id,
+                    stage: DeliveryStage::Sent,
+                    answered_at: Some(at),
+                    delivered_at: None,
+                    delivered_to: None,
+                    delivered_to_handle: None,
+                    picked_up_at: None,
+                    picked_up_by: None,
+                    picked_up_by_handle: None,
+                    updated_at: at.max(rec.updated_at),
+                })
+            } else {
+                if rec.stage <= DeliveryStage::Sent {
+                    rec.stage = DeliveryStage::Sent;
+                    rec.answered_at = Some(at);
+                    rec.updated_at = at.max(rec.updated_at);
+                }
+                Some(rec)
             }
-            Some(rec)
         }
         (
             Some(mut rec),
@@ -239,7 +281,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Initialize a `WaitingHuman` form delivery row inside an active transaction if none exists.
+/// Initialize a `WaitingHuman` form delivery row inside an active transaction,
+/// or reset it when a newer distinct form artifact is published to the same thread.
 pub(crate) fn init_form_delivery_on_conn(
     conn: &Connection,
     thread_id: &str,
@@ -247,11 +290,25 @@ pub(crate) fn init_form_delivery_on_conn(
     now: u64,
 ) -> Result<(), rusqlite::Error> {
     conn.execute(
-        "INSERT OR IGNORE INTO form_deliveries(
+        "INSERT INTO form_deliveries(
             thread_id, artifact_id, stage, answered_at, delivered_at,
             delivered_to, delivered_to_handle, picked_up_at, picked_up_by,
             picked_up_by_handle, updated_at
-         ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?4)",
+         ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?4)
+         ON CONFLICT(thread_id) DO UPDATE SET
+            artifact_id = excluded.artifact_id,
+            stage = excluded.stage,
+            answered_at = NULL,
+            delivered_at = NULL,
+            delivered_to = NULL,
+            delivered_to_handle = NULL,
+            picked_up_at = NULL,
+            picked_up_by = NULL,
+            picked_up_by_handle = NULL,
+            updated_at = CASE WHEN excluded.updated_at > form_deliveries.updated_at
+                              THEN excluded.updated_at
+                              ELSE form_deliveries.updated_at END
+         WHERE form_deliveries.artifact_id != excluded.artifact_id",
         params![
             thread_id,
             artifact_id,
@@ -480,26 +537,63 @@ impl Store {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
 
+        let normalized_hint = artifact_id_hint.map(str::trim).filter(|s| !s.is_empty());
+
         let current = match load_record(&tx, thread_id)? {
-            Some(rec) => rec,
-            None => {
-                // If an explicit artifact_id hint (or linked form artifact) exists, initialize as Sent first.
-                let fallback_aid: Option<String> = match artifact_id_hint
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            Some(rec) => {
+                if let Some(hint) = normalized_hint
+                    && hint != rec.artifact_id
                 {
-                    Some(aid) => Some(aid.to_string()),
+                    return Err(StoreError::InvalidInput(format!(
+                        "artifact `{hint}` does not match active form delivery for thread `{thread_id}`"
+                    )));
+                }
+                if rec.stage == DeliveryStage::WaitingHuman {
+                    return Err(StoreError::InvalidInput(format!(
+                        "form on thread `{thread_id}` has not been answered by a human yet"
+                    )));
+                }
+                rec
+            }
+            None => {
+                // Only synthesize `Sent` for legacy pre-v0.4 threads when SQLite proves
+                // a `via = 'human'` answer exists for a non-trashed `kind = 'form'` artifact on this thread.
+                let verified_aid: Option<String> = match normalized_hint {
+                    Some(aid) => tx
+                        .query_row(
+                            "SELECT a.id
+                             FROM artifacts a
+                             JOIN artifact_form_answers fa ON fa.artifact_id = a.id
+                             WHERE a.thread_id = ?1
+                               AND a.id = ?2
+                               AND a.kind = 'form'
+                               AND a.trashed_at IS NULL
+                               AND fa.via = 'human'
+                             ORDER BY fa.created_at DESC
+                             LIMIT 1",
+                            params![thread_id, aid],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
                     None => tx
                         .query_row(
-                            "SELECT id FROM artifacts WHERE thread_id = ?1 AND kind = 'form' AND trashed_at IS NULL ORDER BY updated_at DESC LIMIT 1",
+                            "SELECT a.id
+                             FROM artifacts a
+                             JOIN artifact_form_answers fa ON fa.artifact_id = a.id
+                             WHERE a.thread_id = ?1
+                               AND a.kind = 'form'
+                               AND a.trashed_at IS NULL
+                               AND fa.via = 'human'
+                             ORDER BY fa.created_at DESC
+                             LIMIT 1",
                             params![thread_id],
                             |r| r.get(0),
                         )
                         .optional()?,
                 };
-                let aid = fallback_aid.ok_or_else(|| {
+                let aid = verified_aid.ok_or_else(|| {
                     StoreError::InvalidInput(format!(
-                        "thread `{thread_id}` has no form delivery record"
+                        "thread `{thread_id}` has no human-answered form delivery record"
                     ))
                 })?;
                 transition_delivery(

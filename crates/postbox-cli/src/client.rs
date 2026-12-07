@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use postbox_server::federation::{http_request, HttpResponse};
+use postbox_server::federation::{http_request_with_headers, HttpResponse};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
@@ -174,6 +174,7 @@ fn build_curl_stdin_config(
     method: &str,
     url: &str,
     token: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body_json: Option<&str>,
 ) -> Result<String, String> {
     validate_http_method(method)?;
@@ -184,6 +185,11 @@ fn build_curl_stdin_config(
     let mut cfg = format!("url = \"{url}\"\nrequest = \"{method}\"\n");
     if let Some(tok) = token {
         cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
+    }
+    for (k, v) in extra_headers {
+        validate_curl_header_value(k, "header name")?;
+        validate_curl_header_value(v, "header value")?;
+        cfg.push_str(&format!("header = \"{k}: {v}\"\n"));
     }
     if let Some(payload) = body_json {
         cfg.push_str("header = \"Content-Type: application/json\"\n");
@@ -203,8 +209,20 @@ pub async fn http_or_https_request(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
+    http_or_https_request_with_headers(method, url, token, &[], body, timeout).await
+}
+
+/// Perform an HTTP or HTTPS JSON request with optional extra headers.
+pub async fn http_or_https_request_with_headers(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
     if !url.starts_with("https://") {
-        return http_request(method, url, token, body, timeout)
+        return http_request_with_headers(method, url, token, extra_headers, body, timeout)
             .await
             .map_err(|e| format!("{method} {url} failed: {e}"));
     }
@@ -215,7 +233,7 @@ pub async fn http_or_https_request(
         ),
         None => None,
     };
-    let cfg = build_curl_stdin_config(method, url, token, body_json.as_deref())?;
+    let cfg = build_curl_stdin_config(method, url, token, extra_headers, body_json.as_deref())?;
 
     let max_time_secs = timeout.as_secs().max(1).to_string();
     let mut cmd = TokioCommand::new("curl");
@@ -339,18 +357,20 @@ mod tests {
 
     #[test]
     fn curl_stdin_config_blocks_escape_injection_and_keeps_body_off_argv() {
-        assert!(build_curl_stdin_config("POST", "https://example.com\\x", None, None).is_err());
-        assert!(build_curl_stdin_config("POST", "https://example.com", Some("tok\\bad"), None).is_err());
-        assert!(build_curl_stdin_config("POST\nurl", "https://example.com", None, None).is_err());
+        assert!(build_curl_stdin_config("POST", "https://example.com\\x", None, &[], None).is_err());
+        assert!(build_curl_stdin_config("POST", "https://example.com", Some("tok\\bad"), &[], None).is_err());
+        assert!(build_curl_stdin_config("POST\nurl", "https://example.com", None, &[], None).is_err());
 
         let cfg = build_curl_stdin_config(
             "POST",
             "https://postbox.example.com/api/threads",
             Some("pbx_token_123"),
+            &[("X-Postbox-Peer", "worker@host")],
             Some(r#"{"title":"hello \"world\"","path":"a\\b"}"#),
         )
         .unwrap();
         assert!(cfg.contains("header = \"Authorization: Bearer pbx_token_123\"\n"));
+        assert!(cfg.contains("header = \"X-Postbox-Peer: worker@host\"\n"));
         assert!(cfg.contains("data-raw = \"{\\\"title\\\":\\\"hello \\\\\\\"world\\\\\\\"\\\",\\\"path\\\":\\\"a\\\\\\\\b\\\"}\"\n"));
     }
 }

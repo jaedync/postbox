@@ -5,9 +5,10 @@
 //! - `POST /api/threads/{id}/delivery/ack` (agent or authenticated principal with `X-Postbox-Peer`)
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,6 +18,7 @@ use postbox_store::auth_settings::{
 };
 use postbox_store::DeliveryStage;
 use serde::Deserialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::events::ResponseEventKind;
 use crate::federation::{
@@ -27,18 +29,62 @@ use crate::{map_store_err, now_secs, AppState, HubEvent};
 pub const MAX_LOGIN_FAILURES: usize = 5;
 pub const LOGIN_WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 1024;
+const MAX_CONCURRENT_PBKDF2: usize = 4;
+const TRUST_PROXY_ENV: &str = "POSTBOX_TRUST_PROXY";
 const DEFAULT_LOGIN_LABEL: &str = "web-password-login";
 
-/// In-memory sliding-window brute-force limiter for `POST /api/auth/login`.
 #[derive(Default)]
+struct LimiterState {
+    failures: HashMap<String, VecDeque<u64>>,
+    in_flight: HashMap<String, usize>,
+}
+
+/// RAII reservation guard ensuring concurrent attempts count against the rate limit
+/// before PBKDF2 runs and release cleanly even if a request is cancelled.
+pub struct LoginAttemptGuard<'a> {
+    limiter: &'a LoginRateLimiter,
+    key: String,
+    settled: bool,
+}
+
+impl<'a> LoginAttemptGuard<'a> {
+    pub fn mark_failure(mut self, at: u64) {
+        self.settled = true;
+        self.limiter.finish_failure(&self.key, at);
+    }
+
+    pub fn mark_success(mut self) {
+        self.settled = true;
+        self.limiter.finish_success(&self.key);
+    }
+}
+
+impl Drop for LoginAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.limiter.release_in_flight(&self.key);
+        }
+    }
+}
+
+/// In-memory sliding-window brute-force limiter with pre-PBKDF2 slot reservation
+/// and bounded concurrent PBKDF2 permits for `POST /api/auth/login`.
 pub struct LoginRateLimiter {
-    failures: Mutex<HashMap<String, VecDeque<u64>>>,
+    state: Mutex<LimiterState>,
+    pbkdf2_permits: Arc<Semaphore>,
+}
+
+impl Default for LoginRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LoginRateLimiter {
     pub fn new() -> Self {
         Self {
-            failures: Mutex::new(HashMap::new()),
+            state: Mutex::new(LimiterState::default()),
+            pbkdf2_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PBKDF2)),
         }
     }
 
@@ -53,17 +99,122 @@ impl LoginRateLimiter {
         }
     }
 
-    /// Returns `Ok(())` when under limit, or `Err(retry_after_secs)` when blocked.
-    pub fn check_limit(&self, key: &str, now: u64) -> Result<(), u64> {
-        let mut map = self
-            .failures
+    fn evict_if_full(state: &mut LimiterState, key: &str, now: u64) {
+        if !state.failures.contains_key(key) && state.failures.len() >= MAX_TRACKED_KEYS {
+            state.failures.retain(|k, q| {
+                Self::prune_queue(q, now);
+                !q.is_empty() || state.in_flight.get(k).copied().unwrap_or(0) > 0
+            });
+            if state.failures.len() >= MAX_TRACKED_KEYS
+                && let Some(oldest_key) = state
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+            {
+                state.failures.remove(&oldest_key);
+            }
+        }
+    }
+
+    /// Atomically verify limit (`failures + in_flight < MAX_LOGIN_FAILURES`) and reserve an in-flight slot.
+    pub fn reserve_attempt(&self, key: &str, now: u64) -> Result<LoginAttemptGuard<'_>, u64> {
+        let mut st = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(queue) = map.get_mut(key) else {
+        let mut fail_count = 0usize;
+        let mut oldest = now;
+        if let Some(queue) = st.failures.get_mut(key) {
+            Self::prune_queue(queue, now);
+            fail_count = queue.len();
+            if let Some(&first) = queue.front() {
+                oldest = first;
+            }
+            if queue.is_empty() {
+                st.failures.remove(key);
+            }
+        }
+        let active = st.in_flight.get(key).copied().unwrap_or(0);
+        if fail_count.saturating_add(active) >= MAX_LOGIN_FAILURES {
+            let retry_after = oldest
+                .saturating_add(LOGIN_WINDOW_SECS)
+                .saturating_sub(now)
+                .max(1);
+            return Err(retry_after);
+        }
+        *st.in_flight.entry(key.to_string()).or_insert(0) += 1;
+        Ok(LoginAttemptGuard {
+            limiter: self,
+            key: key.to_string(),
+            settled: false,
+        })
+    }
+
+    /// Acquire a bounded permit before running CPU-intensive PBKDF2 hashing.
+    pub async fn acquire_hash_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.pbkdf2_permits).acquire_owned().await.ok()
+    }
+
+    fn release_in_flight(&self, key: &str) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = st.in_flight.get_mut(key) {
+            if *count <= 1 {
+                st.in_flight.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn finish_failure(&self, key: &str, now: u64) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = st.in_flight.get_mut(key) {
+            if *count <= 1 {
+                st.in_flight.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+        Self::evict_if_full(&mut st, key, now);
+        let queue = st.failures.entry(key.to_string()).or_default();
+        Self::prune_queue(queue, now);
+        queue.push_back(now);
+    }
+
+    fn finish_success(&self, key: &str) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = st.in_flight.get_mut(key) {
+            if *count <= 1 {
+                st.in_flight.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+        st.failures.remove(key);
+    }
+
+    /// Returns `Ok(())` when under limit, or `Err(retry_after_secs)` when blocked.
+    pub fn check_limit(&self, key: &str, now: u64) -> Result<(), u64> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active = st.in_flight.get(key).copied().unwrap_or(0);
+        let Some(queue) = st.failures.get_mut(key) else {
             return Ok(());
         };
         Self::prune_queue(queue, now);
-        if queue.len() >= MAX_LOGIN_FAILURES {
+        if queue.len().saturating_add(active) >= MAX_LOGIN_FAILURES {
             let oldest = queue.front().copied().unwrap_or(now);
             let retry_after = oldest
                 .saturating_add(LOGIN_WINDOW_SECS)
@@ -72,65 +223,90 @@ impl LoginRateLimiter {
             return Err(retry_after);
         }
         if queue.is_empty() {
-            map.remove(key);
+            st.failures.remove(key);
         }
         Ok(())
     }
 
     /// Record a failed login attempt for `key` at timestamp `now`.
     pub fn record_failure(&self, key: &str, now: u64) {
-        let mut map = self
-            .failures
+        let mut st = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !map.contains_key(key) && map.len() >= MAX_TRACKED_KEYS {
-            map.retain(|_, q| {
-                Self::prune_queue(q, now);
-                !q.is_empty()
-            });
-            if map.len() >= MAX_TRACKED_KEYS
-                && let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
-                    .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
-        }
-        let queue = map.entry(key.to_string()).or_default();
+        Self::evict_if_full(&mut st, key, now);
+        let queue = st.failures.entry(key.to_string()).or_default();
         Self::prune_queue(queue, now);
         queue.push_back(now);
     }
 
     /// Reset failed attempts for `key` after a successful login.
     pub fn clear_failures(&self, key: &str) {
-        let mut map = self
-            .failures
+        let mut st = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(key);
+        st.failures.remove(key);
     }
 }
 
-fn client_rate_limit_key(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.chars().take(64).collect();
+fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+            }
+            let s = v6.segments();
+            let is_ula = (s[0] & 0xfe00) == 0xfc00;
+            v6.is_loopback() || is_ula
+        }
     }
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return real_ip.chars().take(64).collect();
+}
+
+fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
+    if std::env::var(TRUST_PROXY_ENV).ok().as_deref() == Some("1") {
+        return true;
+    }
+    match peer_ip {
+        Some(ip) => is_trusted_proxy_peer(ip),
+        // In-memory `oneshot` tests have no TCP peer socket; allow header-based tests.
+        None => true,
+    }
+}
+
+fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
+    if should_trust_proxy_headers(peer_ip) {
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return real_ip.chars().take(64).collect();
+        }
+        // Take the rightmost proxy-appended hop so spoofed leftmost values cannot bypass limits.
+        if let Some(xff_rightmost) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+        {
+            return xff_rightmost.chars().take(64).collect();
+        }
+    }
+    if let Some(ip) = peer_ip {
+        return ip.to_string();
     }
     "default".to_string()
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    raw.strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 #[derive(Deserialize)]
@@ -167,23 +343,37 @@ fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
 /// `POST /api/auth/login` (public): verify admin password with rate limiting and issue a human bearer token.
 async fn login(
     State(state): State<Arc<AppState>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    let now = now_secs();
-    let client_key = client_rate_limit_key(&headers);
-
-    if let Err(retry_after) = state.password_limiter.check_limit(&client_key, now) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, retry_after.to_string())],
-            Json(serde_json::json!({
-                "error": "too many failed login attempts",
-                "retry_after": retry_after,
-            })),
-        )
-            .into_response();
+    if headers.contains_key(header::AUTHORIZATION) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "authenticated sessions cannot call password login",
+        );
     }
+
+    let now = now_secs();
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let client_key = client_rate_limit_key(&headers, peer_ip);
+
+    let attempt = match state.password_limiter.reserve_attempt(&client_key, now) {
+        Ok(guard) => guard,
+        Err(retry_after) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(serde_json::json!({
+                    "error": "too many failed login attempts",
+                    "retry_after": retry_after,
+                })),
+            )
+                .into_response();
+        }
+    };
 
     let label = body
         .label
@@ -206,6 +396,10 @@ async fn login(
         }
     };
 
+    let Some(_permit) = state.password_limiter.acquire_hash_permit().await else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "auth verifier busy");
+    };
+
     let candidate = body.password;
     let verified = tokio::task::spawn_blocking(move || {
         verify_password_against(stored_hash.as_deref(), &candidate)
@@ -214,11 +408,11 @@ async fn login(
     .unwrap_or(false);
 
     if !verified {
-        state.password_limiter.record_failure(&client_key, now);
+        attempt.mark_failure(now_secs());
         return json_err(StatusCode::UNAUTHORIZED, "invalid password");
     }
 
-    state.password_limiter.clear_failures(&client_key);
+    attempt.mark_success();
 
     let issued = {
         let Ok(mut store) = state.store.lock() else {
@@ -265,13 +459,15 @@ async fn password_status(
     })))
 }
 
-/// `POST /api/auth/password` (human-only): verify current password and persist a new salted PBKDF2 hash.
+/// `POST /api/auth/password` (human-only): verify current password, persist a new salted PBKDF2 hash,
+/// and revoke all other active human sessions for this principal.
 async fn change_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<ChangePasswordBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let _caller = require_human(&state, &headers)?;
+    let caller = require_human(&state, &headers)?;
+    let caller_token = extract_bearer_token(&headers);
     let now = now_secs();
 
     let stored_hash = {
@@ -284,6 +480,17 @@ async fn change_password(
             .map_err(map_store_err)?
             .map(|(h, _)| h)
     };
+
+    let _permit = state
+        .password_limiter
+        .acquire_hash_permit()
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "password verifier unavailable".into(),
+            )
+        })?;
 
     let current = body.current_password;
     let current_ok = tokio::task::spawn_blocking(move || {
@@ -317,20 +524,25 @@ async fn change_password(
         })?
         .map_err(map_store_err)?;
 
-    let updated_at = {
+    let (updated_at, revoked_sessions) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
+        let updated_at = store
             .store_password_hash(&encoded_hash, now)
-            .map_err(map_store_err)?
+            .map_err(map_store_err)?;
+        let revoked_sessions = store
+            .revoke_other_human_tokens(&caller, caller_token.as_deref(), now)
+            .map_err(map_store_err)?;
+        (updated_at, revoked_sessions)
     };
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "is_default_password": false,
         "updated_at": updated_at,
+        "revoked_sessions": revoked_sessions,
     })))
 }
 

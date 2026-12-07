@@ -10,6 +10,7 @@ const SSE_EVENT_NAMES = [
   "message_reaction",
   "thread_read",
   "form_answered",
+  "delivery_updated",
   "artifact_reviewed",
   "peer_activity",
   "peer_message",
@@ -755,6 +756,7 @@ function buildDemoFixtures() {
       {
         id: "act-2",
         kind: "ask",
+        correlation_id: "ask-101",
         ask_id: "ask-101",
         at: now - 60,
         from_handle: "cedar-finch",
@@ -801,6 +803,7 @@ function buildDemoFixtures() {
       {
         id: "act-5",
         kind: "ask",
+        correlation_id: "ask-102",
         ask_id: "ask-102",
         at: now - 520,
         from_handle: "amber-lark",
@@ -847,6 +850,7 @@ function buildDemoFixtures() {
       {
         id: "act-8",
         kind: "ask",
+        correlation_id: "ask-103",
         ask_id: "ask-103",
         at: now - 95,
         from_handle: "cedar-finch",
@@ -889,7 +893,7 @@ function buildDemoFixtures() {
     ],
     adminStatus: {
       mode: "local",
-      version: "0.3.0",
+      version: "0.4.0",
       uptime_secs: 4210,
       db_bytes: 245760,
       paintings_count: 147,

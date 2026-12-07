@@ -158,3 +158,74 @@ test("filterAgentThreads selects only active working/waiting_agent threads and f
     ["t3"],
   );
 });
+
+test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, and human 'you' handle", () => {
+  const raw = {
+    peers: [],
+    items: [
+      {
+        id: "1",
+        kind: "ask",
+        correlation_id: "ask-corr-1",
+        from_handle: "amber-lark",
+        to_handle: "cedar-finch",
+        body: "Ready for release?",
+        status: "pending",
+        created_at: 2000,
+      },
+      {
+        id: "2",
+        kind: "reply",
+        correlation_id: "ask-corr-1",
+        from_handle: "cedar-finch",
+        to_handle: "amber-lark",
+        body: "All checks green.",
+        status: "replied",
+        latency_ms: 420,
+        created_at: 2001,
+      },
+      {
+        id: "3",
+        kind: "ask",
+        correlation_id: "ask-corr-2",
+        from_handle: "amber-lark",
+        to_handle: "moss-kestrel",
+        body: "Ping?",
+        status: "pending",
+        created_at: 2005,
+      },
+      {
+        id: "4",
+        kind: "ask_failed",
+        correlation_id: "ask-corr-2",
+        from_handle: "amber-lark",
+        to_handle: "moss-kestrel",
+        body: "peer_offline",
+        status: "failed",
+        created_at: 2006,
+      },
+      {
+        id: "5",
+        kind: "form_answered",
+        from_handle: "you",
+        thread_id: "t-1",
+        body: "Approved",
+        created_at: 2010,
+      },
+    ],
+  };
+
+  const { items } = normalizeActivityPayload(raw);
+  assert.equal(items.length, 3);
+  assert.equal(items[0].kind, "ask");
+  assert.equal(items[0].status, "replied");
+  assert.equal(items[0].reply.body, "All checks green.");
+  assert.equal(items[0].latency_ms, 420);
+
+  assert.equal(items[1].kind, "ask");
+  assert.equal(items[1].status, "failed");
+  assert.equal(items[1].failure_reason, "peer_offline");
+
+  assert.equal(items[2].kind, "form_answered");
+  assert.equal(items[2].from_via, "human");
+});

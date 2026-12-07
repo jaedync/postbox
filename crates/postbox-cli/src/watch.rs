@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
-use crate::client::{http_or_https_request, url_encode};
+use crate::client::{http_or_https_request_with_headers, url_encode};
 
 /// Maximum duration of a single `/api/wait` HTTP request so reverse proxies never drop connections.
 const MAX_SERVER_SLICE_MS: u64 = 25_000;
@@ -482,6 +482,21 @@ fn summarize_event_text(event: &Value) -> String {
     }
 }
 
+/// Validate a `--nudge-herdr` target so option-like flags (`-...`) and control chars are rejected.
+pub fn validate_herdr_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("flag `--nudge-herdr` must not be empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("flag `--nudge-herdr` must not start with `-`".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("flag `--nudge-herdr` must not contain control characters".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Build the exact argv list for `herdr agent prompt <target> <clean summary>` without shell interpolation.
 pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
     vec![
@@ -492,7 +507,22 @@ pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
     ]
 }
 
-async fn send_delivery_ack(server: &str, bearer: Option<&str>, event: &Value) {
+fn resolve_peer_header(opts: &WatchOptions) -> Option<String> {
+    if let Some(p) = opts.peer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    std::env::var("POSTBOX_PEER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn send_delivery_ack(
+    server: &str,
+    bearer: Option<&str>,
+    peer_header: Option<&str>,
+    event: &Value,
+) {
     let Some(tid) = non_empty_str(event, "thread_id") else {
         return;
     };
@@ -506,15 +536,38 @@ async fn send_delivery_ack(server: &str, bearer: Option<&str>, event: &Value) {
         "stage": "delivered",
         "artifact_id": artifact_id,
     });
-    let _ = http_or_https_request("POST", &url, bearer, Some(body), Duration::from_secs(3)).await;
+    let extra: Vec<(&str, &str)> = peer_header
+        .map(|p| vec![("X-Postbox-Peer", p)])
+        .unwrap_or_default();
+    match http_or_https_request_with_headers(
+        "POST",
+        &url,
+        bearer,
+        &extra,
+        Some(body),
+        Duration::from_secs(3),
+    )
+    .await
+    {
+        Ok(resp) if (200..300).contains(&resp.status) => {}
+        Ok(resp) => {
+            eprintln!(
+                "postbox watch: delivery ack for thread `{tid}` returned HTTP {}: {}",
+                resp.status,
+                resp.body.trim()
+            );
+        }
+        Err(err) => {
+            eprintln!("postbox watch: delivery ack for thread `{tid}` failed: {err}");
+        }
+    }
 }
 
 async fn run_herdr_nudge(target: &str, event: &Value) {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
+    let Ok(clean_target) = validate_herdr_target(target) else {
         return;
-    }
-    let args = build_herdr_nudge_args(trimmed, event);
+    };
+    let args = build_herdr_nudge_args(&clean_target, event);
     let mut cmd = TokioCommand::new("herdr");
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -639,11 +692,11 @@ pub async fn run_watch(
     opts: WatchOptions,
 ) -> Result<WatchExit, String> {
     let target = validate_single_target(&opts)?;
-    if let Some(ref nudge) = opts.nudge_herdr
-        && nudge.trim().is_empty()
-    {
-        return Err("flag `--nudge-herdr` must not be empty".into());
-    }
+    let nudge_target_clean = match opts.nudge_herdr.as_deref() {
+        Some(raw) => Some(validate_herdr_target(raw)?),
+        None => None,
+    };
+    let peer_header = resolve_peer_header(&opts);
     let deadline = resolve_watch_timeout_ms(&opts)?
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
@@ -670,7 +723,19 @@ pub async fn run_watch(
 
         let url = build_wait_url(server, target.as_ref(), cursor, slice_ms);
         let client_timeout = Duration::from_millis(slice_ms.saturating_add(CLIENT_TIMEOUT_MARGIN_MS));
-        let resp = http_or_https_request("GET", &url, bearer, None, client_timeout).await?;
+        let wait_headers: Vec<(&str, &str)> = peer_header
+            .as_deref()
+            .map(|p| vec![("X-Postbox-Peer", p)])
+            .unwrap_or_default();
+        let resp = http_or_https_request_with_headers(
+            "GET",
+            &url,
+            bearer,
+            &wait_headers,
+            None,
+            client_timeout,
+        )
+        .await?;
 
         if resp.status == 200 {
             let parsed: Value = serde_json::from_str(&resp.body)
@@ -692,9 +757,9 @@ pub async fn run_watch(
             drop(stdout);
 
             if opts.should_ack(&event) {
-                send_delivery_ack(server, bearer, &event).await;
+                send_delivery_ack(server, bearer, peer_header.as_deref(), &event).await;
             }
-            if let Some(ref nudge_target) = opts.nudge_herdr {
+            if let Some(ref nudge_target) = nudge_target_clean {
                 run_herdr_nudge(nudge_target, &event).await;
             }
             if let Some(ref exec_cmd) = opts.exec {
@@ -987,11 +1052,28 @@ mod tests {
             "via": "human",
             "answers": { "ok": true }
         });
-        send_delivery_ack(&format!("http://{addr}"), Some("tok-test"), &ev).await;
+        send_delivery_ack(
+            &format!("http://{addr}"),
+            Some("tok-test"),
+            Some("worker@host"),
+            &ev,
+        )
+        .await;
 
         let raw_req = server_task.await.unwrap();
         assert!(raw_req.starts_with("POST /api/threads/thr-ack-9/delivery/ack HTTP/1.1"));
+        assert!(raw_req.contains("X-Postbox-Peer: worker@host\r\n"));
         assert!(raw_req.contains("\"stage\":\"delivered\""));
         assert!(raw_req.contains("\"artifact_id\":\"art-ack-9\""));
+    }
+
+    #[test]
+    fn validate_herdr_target_blocks_option_injection_and_control_chars() {
+        assert_eq!(validate_herdr_target("w1:p2").unwrap(), "w1:p2");
+        assert!(validate_herdr_target("").is_err());
+        assert!(validate_herdr_target("   ").is_err());
+        assert!(validate_herdr_target("--help").is_err());
+        assert!(validate_herdr_target("-p").is_err());
+        assert!(validate_herdr_target("w1:p2\n--evil").is_err());
     }
 }

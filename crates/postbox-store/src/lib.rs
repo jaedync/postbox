@@ -481,6 +481,36 @@ impl Store {
         Ok(tok)
     }
 
+    /// Revoke all other active `human` tokens for `principal_id` except the caller's own token.
+    pub fn revoke_other_human_tokens(
+        &mut self,
+        principal_id: &str,
+        keep_raw_token: Option<&str>,
+        now: u64,
+    ) -> Result<usize, StoreError> {
+        let keep_hash = keep_raw_token.map(hash_secret);
+        let changed = match keep_hash {
+            Some(ref kh) => self.conn.execute(
+                "UPDATE tokens
+                 SET revoked_at = ?1
+                 WHERE (scope = 'human' OR via = 'human')
+                   AND principal_id = ?2
+                   AND revoked_at IS NULL
+                   AND hash != ?3",
+                params![now as i64, principal_id, kh],
+            )?,
+            None => self.conn.execute(
+                "UPDATE tokens
+                 SET revoked_at = ?1
+                 WHERE (scope = 'human' OR via = 'human')
+                   AND principal_id = ?2
+                   AND revoked_at IS NULL",
+                params![now as i64, principal_id],
+            )?,
+        };
+        Ok(changed)
+    }
+
     /// Return true if at least one non-revoked human token exists in SQLite.
     pub fn has_active_human_token(&self) -> Result<bool, StoreError> {
         let exists: i64 = self.conn.query_row(

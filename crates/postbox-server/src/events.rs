@@ -687,10 +687,9 @@ pub async fn wait_handler(
                 ..
             } = event.event
                 && let crate::federation::AuthContext::Scoped {
-                    scope,
+                    scope: crate::federation::TokenScope::Agent,
                     ref principal_id,
                 } = auth
-                && !matches!(scope, crate::federation::TokenScope::Human)
             {
                 let peer_header = headers
                     .get("x-postbox-peer")

@@ -28,7 +28,9 @@ use crate::AppState;
 
 pub use auth::auth_scope_middleware;
 pub use crypto::sha256_hex;
-pub use http_client::{http_request, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES};
+pub use http_client::{
+    http_request, http_request_with_headers, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES,
+};
 pub use peers::{PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS};
 pub use state::FederationState;
 pub use types::{
