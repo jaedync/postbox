@@ -19,11 +19,14 @@ export {
   PostboxHttpError,
   PostboxRpcError,
   PostboxWatcher,
+  credentialSearchPaths,
   defaultSocketPath,
   encodeTarget,
   isRemoteBaseUrl,
+  loadSavedCredentials,
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
+  resolveClientConfig,
   transitionReplySubscription,
 } from "./client.mjs";
 export {

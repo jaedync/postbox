@@ -1,0 +1,907 @@
+#!/usr/bin/env node
+import { pathToFileURL } from "node:url";
+
+import { checkHealthz, ensurePostboxConnection, httpJsonRequest } from "./daemon.mjs";
+
+const SERVER_INFO = Object.freeze({
+  name: "postbox",
+  version: "0.3.0",
+});
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26"]);
+const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+
+const VALID_BUCKETS = new Set(["all", "inbox", "working", "waiting_agent", "snoozed", "settled"]);
+const VALID_ARTIFACT_KINDS = new Set([
+  "markdown",
+  "html",
+  "form",
+  "diff",
+  "gallery",
+  "dashboard",
+  "motion",
+  "card",
+]);
+const MAX_WAIT_TIMEOUT_MS = 300_000;
+const MAX_SLICE_TIMEOUT_MS = 25_000;
+const MAX_ASK_TIMEOUT_MS = 300_000;
+
+class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ValidationError";
+    this.code = "validation_error";
+  }
+}
+
+function assertObject(val, label = "arguments") {
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    throw new ValidationError(`${label} must be a JSON object`);
+  }
+  return val;
+}
+
+function requireString(obj, field) {
+  const v = obj[field];
+  if (typeof v !== "string" || v.trim().length === 0) {
+    throw new ValidationError(`field "${field}" must be a non-empty string`);
+  }
+  return v.trim();
+}
+
+function optionalString(obj, field) {
+  const v = obj[field];
+  if (v === undefined || v === null) return undefined;
+  return requireString(obj, field);
+}
+
+function optionalBool(obj, field, fallback) {
+  const v = obj[field];
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== "boolean") {
+    throw new ValidationError(`field "${field}" must be a boolean`);
+  }
+  return v;
+}
+
+function optionalInt(obj, field, { min, max, fallback }) {
+  const v = obj[field];
+  if (v === undefined || v === null) return fallback;
+  if (!Number.isInteger(v) || v < min || v > max) {
+    throw new ValidationError(`field "${field}" must be an integer between ${min} and ${max}`);
+  }
+  return v;
+}
+
+function slugify(input) {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || "postbox-item";
+}
+
+/**
+ * Pure closed-state machine for sliced `/api/wait` calls so long watches stay proxy-safe
+ * and preserve a monotonic `since` cursor without dropping events.
+ */
+function transitionWatchState(state, event) {
+  if (state.phase !== "Waiting") return state;
+  switch (event.type) {
+    case "MATCH":
+      return Object.freeze({ phase: "Matched", event: event.event });
+    case "SLICE_TIMEOUT": {
+      const nextCursor =
+        typeof event.lastSeq === "number"
+          ? Math.max(state.cursor ?? 0, event.lastSeq)
+          : state.cursor;
+      if (event.expired) {
+        return Object.freeze({ phase: "TimedOut", lastSeq: nextCursor ?? 0 });
+      }
+      return Object.freeze({ phase: "Waiting", cursor: nextCursor });
+    }
+    default:
+      return state;
+  }
+}
+
+export const TOOL_DEFINITIONS = Object.freeze([
+  {
+    name: "postbox_status",
+    description:
+      "Return the active Postbox server URL, mode (local or remote), web UI URL, health check, and peer count. Automatically starts the local Postbox daemon when no remote hub is configured.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_open_ui",
+    description:
+      "Ensure the Postbox server is running and return the exact browser URL to open the web inbox, a specific thread, or an artifact.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Optional thread ID to deep-link." },
+        artifact_id: { type: "string", description: "Optional artifact ID to deep-link." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_threads",
+    description:
+      "List durable Postbox threads, optionally filtered by GTD bucket (inbox, working, waiting_agent, snoozed, settled, or all).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bucket: {
+          type: "string",
+          enum: ["all", "inbox", "working", "waiting_agent", "snoozed", "settled"],
+          description: "GTD bucket filter (default: all).",
+        },
+        phase: {
+          type: "string",
+          enum: ["inbox", "working", "waiting_agent", "snoozed", "settled"],
+          description: "Alias for bucket.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum threads to return (default: 50).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_publish",
+    description:
+      "Publish a Markdown, HTML, Form, Diff, Gallery, Dashboard, Motion, or Card artifact through Postbox's security scanner.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Artifact title." },
+        kind: {
+          type: "string",
+          enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card"],
+          description: "Artifact kind (default: markdown).",
+        },
+        body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
+        content: { type: "string", description: "Alias for body." },
+        payload: {
+          type: "object",
+          description: "Structured payload for form, gallery, dashboard, motion, or card.",
+        },
+        thread_id: { type: "string", description: "Optional durable thread ID to link." },
+        slug: { type: "string", description: "Optional URL slug." },
+        artifact_id: { type: "string", description: "Optional existing artifact ID for a new revision." },
+        private: { type: "boolean", description: "Mark artifact private (default: false)." },
+        allow_infra: { type: "boolean", description: "Allow private infra warnings (default: false)." },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_ask_human",
+    description:
+      "Publish an interactive form artifact linked to a durable thread to request human input or approval (`via: human`), with optional bounded wait via `/api/wait`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Title of the form and inbox thread." },
+        description: { type: "string", description: "Optional context shown above the form." },
+        fields: {
+          type: "array",
+          description: "Interactive Postbox form fields (choice, multi, scale, text, confirm).",
+          items: { type: "object" },
+        },
+        form: {
+          type: "object",
+          description: "Alternative complete form payload `{ description?, fields }`.",
+        },
+        thread_id: { type: "string", description: "Optional existing thread ID." },
+        slug: { type: "string", description: "Optional thread slug." },
+        private: { type: "boolean", description: "Mark form artifact private (default: false)." },
+        wait: {
+          type: "boolean",
+          description: "Block via `/api/wait` until the human submits the form (default: false).",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Wait timeout in milliseconds when `wait` is true (default: 60000).",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_watch",
+    description:
+      "Wait reactively without polling via `/api/wait` for a form answer, thread reply, ask reply, or peer message using bounded timeouts and monotonic sequence cursors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        artifact_id: { type: "string", description: "Artifact ID to watch for form answers or reviews." },
+        thread_id: { type: "string", description: "Thread ID to watch for replies." },
+        ask_id: { type: "string", description: "Peer ask correlation ID to watch." },
+        peer: { type: "string", description: "Peer name to watch for incoming messages." },
+        since: {
+          type: "integer",
+          minimum: 0,
+          description: "Monotonic sequence cursor for zero-race replay.",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Bounded wait timeout in milliseconds (default: 30000, max: 300000).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_send",
+    description: "Send an agent-to-agent message to a registered Postbox peer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Target peer name or `name@machine`." },
+        text: { type: "string", description: "Message text." },
+        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        thread_id: { type: "string", description: "Optional durable thread ID." },
+      },
+      required: ["to", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_ask",
+    description:
+      "Send an agent-to-agent ask to a peer and optionally wait for a reply, surfacing deadlock cycles and peer liveness errors explicitly.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Target peer name or `name@machine`." },
+        text: { type: "string", description: "Question text." },
+        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Timeout in milliseconds (default: 30000).",
+        },
+        wait: {
+          type: "boolean",
+          description: "Wait for the reply before returning (default: true).",
+        },
+      },
+      required: ["to", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_reply",
+    description: "Reply to a pending agent-to-agent ask by `ask_id`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ask_id: { type: "string", description: "Pending ask correlation ID." },
+        text: { type: "string", description: "Reply text." },
+        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+      },
+      required: ["ask_id", "text"],
+      additionalProperties: false,
+    },
+  },
+]);
+
+const KNOWN_TOOLS = new Set(TOOL_DEFINITIONS.map((t) => t.name));
+
+export function validateToolArgs(name, rawArgs) {
+  const args = rawArgs === undefined ? {} : assertObject(rawArgs, "arguments");
+  switch (name) {
+    case "postbox_status":
+      return {};
+
+    case "postbox_open_ui":
+      return {
+        thread_id: optionalString(args, "thread_id"),
+        artifact_id: optionalString(args, "artifact_id"),
+      };
+
+    case "postbox_threads": {
+      const bucket = optionalString(args, "bucket") ?? optionalString(args, "phase") ?? "all";
+      if (!VALID_BUCKETS.has(bucket)) {
+        throw new ValidationError(
+          `field "bucket" must be one of: ${[...VALID_BUCKETS].join(", ")}`,
+        );
+      }
+      const limit = optionalInt(args, "limit", { min: 1, max: 200, fallback: 50 });
+      return { bucket, limit };
+    }
+
+    case "postbox_publish": {
+      const title = requireString(args, "title");
+      const kind = optionalString(args, "kind") ?? "markdown";
+      if (!VALID_ARTIFACT_KINDS.has(kind)) {
+        throw new ValidationError(
+          `field "kind" must be one of: ${[...VALID_ARTIFACT_KINDS].join(", ")}`,
+        );
+      }
+      const body = optionalString(args, "body") ?? optionalString(args, "content");
+      let payload;
+      if (args.payload !== undefined && args.payload !== null) {
+        payload = assertObject(args.payload, "payload");
+      }
+      if (!body && !payload) {
+        throw new ValidationError('provide "body" (or "content") or "payload"');
+      }
+      return {
+        title,
+        kind,
+        body,
+        payload,
+        thread_id: optionalString(args, "thread_id"),
+        slug: optionalString(args, "slug"),
+        artifact_id: optionalString(args, "artifact_id"),
+        private: optionalBool(args, "private", false),
+        allow_infra: optionalBool(args, "allow_infra", false),
+      };
+    }
+
+    case "postbox_ask_human": {
+      const title = requireString(args, "title");
+      const description = optionalString(args, "description");
+      let formPayload = null;
+      if (args.form !== undefined && args.form !== null) {
+        formPayload = assertObject(args.form, "form");
+      } else if (args.fields !== undefined && args.fields !== null) {
+        if (!Array.isArray(args.fields) || args.fields.length === 0) {
+          throw new ValidationError('field "fields" must be a non-empty array');
+        }
+        formPayload = {
+          ...(description ? { description } : {}),
+          fields: args.fields,
+        };
+      } else {
+        formPayload = {
+          ...(description ? { description } : {}),
+          fields: [
+            {
+              type: "text",
+              id: "response",
+              label: title,
+              required: true,
+            },
+          ],
+        };
+      }
+      const wait = optionalBool(args, "wait", false);
+      const timeoutMs = optionalInt(args, "timeout_ms", {
+        min: 100,
+        max: MAX_WAIT_TIMEOUT_MS,
+        fallback: 60_000,
+      });
+      return {
+        title,
+        description,
+        formPayload,
+        thread_id: optionalString(args, "thread_id"),
+        slug: optionalString(args, "slug"),
+        private: optionalBool(args, "private", false),
+        wait,
+        timeout_ms: timeoutMs,
+      };
+    }
+
+    case "postbox_watch": {
+      const artifactId = optionalString(args, "artifact_id");
+      const threadId = optionalString(args, "thread_id");
+      const askId = optionalString(args, "ask_id");
+      const peer = optionalString(args, "peer");
+      const targets = [artifactId, threadId, askId, peer].filter(Boolean);
+      if (targets.length === 0) {
+        throw new ValidationError(
+          'specify one watch target: "artifact_id", "thread_id", "ask_id", or "peer"',
+        );
+      }
+      if (targets.length > 1) {
+        throw new ValidationError(
+          'specify at most one watch target: "artifact_id", "thread_id", "ask_id", or "peer"',
+        );
+      }
+      const since = optionalInt(args, "since", { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: null });
+      const timeoutMs = optionalInt(args, "timeout_ms", {
+        min: 100,
+        max: MAX_WAIT_TIMEOUT_MS,
+        fallback: 30_000,
+      });
+      return { artifact_id: artifactId, thread_id: threadId, ask_id: askId, peer, since, timeout_ms: timeoutMs };
+    }
+
+    case "postbox_send":
+      return {
+        to: requireString(args, "to"),
+        text: requireString(args, "text"),
+        from: optionalString(args, "from") ?? "claude-code",
+        thread_id: optionalString(args, "thread_id"),
+      };
+
+    case "postbox_ask":
+      return {
+        to: requireString(args, "to"),
+        text: requireString(args, "text"),
+        from: optionalString(args, "from") ?? "claude-code",
+        timeout_ms: optionalInt(args, "timeout_ms", {
+          min: 100,
+          max: MAX_ASK_TIMEOUT_MS,
+          fallback: 30_000,
+        }),
+        wait: optionalBool(args, "wait", true),
+      };
+
+    case "postbox_reply":
+      return {
+        ask_id: requireString(args, "ask_id"),
+        text: requireString(args, "text"),
+        from: optionalString(args, "from") ?? "claude-code",
+      };
+
+    default:
+      throw new ValidationError(`unknown tool: ${name}`);
+  }
+}
+
+async function waitSliced(conn, params) {
+  let state = Object.freeze({ phase: "Waiting", cursor: params.since ?? null });
+  const deadline = Date.now() + params.timeout_ms;
+
+  while (state.phase === "Waiting") {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { matched: false, timeout: true, last_seq: state.cursor ?? 0 };
+    }
+    const sliceMs = Math.max(100, Math.min(remaining, MAX_SLICE_TIMEOUT_MS));
+    const qs = new URLSearchParams();
+    if (params.artifact_id) qs.set("artifact_id", params.artifact_id);
+    if (params.thread_id) qs.set("thread_id", params.thread_id);
+    if (params.ask_id) qs.set("ask_id", params.ask_id);
+    if (params.peer) qs.set("peer", params.peer);
+    if (typeof state.cursor === "number") qs.set("since", String(state.cursor));
+    qs.set("timeout_ms", String(sliceMs));
+
+    const resp = await httpJsonRequest({
+      baseUrl: conn.serverUrl,
+      token: conn.token,
+      method: "GET",
+      routePath: `/api/wait?${qs.toString()}`,
+      timeoutMs: sliceMs + 5_000,
+      acceptStatuses: [200, 408],
+    });
+
+    if (resp.status === 200 && resp.data?.matched) {
+      state = transitionWatchState(state, { type: "MATCH", event: resp.data.event });
+      return resp.data;
+    }
+
+    const lastSeq = typeof resp.data?.last_seq === "number" ? resp.data.last_seq : state.cursor;
+    const expired = Date.now() >= deadline;
+    state = transitionWatchState(state, { type: "SLICE_TIMEOUT", lastSeq, expired });
+  }
+
+  return { matched: false, timeout: true, last_seq: state.lastSeq ?? 0 };
+}
+
+function buildWebUiUrl(baseUrl, { thread_id, artifact_id } = {}) {
+  const root = baseUrl.replace(/\/+$/, "");
+  if (artifact_id) {
+    return `${root}/a/${encodeURIComponent(artifact_id)}`;
+  }
+  if (thread_id) {
+    return `${root}/#/thread/${encodeURIComponent(thread_id)}`;
+  }
+  return root;
+}
+
+function toolJson(data) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+function toolError(err) {
+  const payload = {
+    error: err instanceof Error ? err.message : String(err),
+    code: typeof err?.code === "string" ? err.code : "postbox_error",
+    ...(Array.isArray(err?.cycle) ? { cycle: err.cycle } : {}),
+    ...(typeof err?.status === "number" ? { status: err.status } : {}),
+  };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+async function executeTool(name, validated, conn) {
+  switch (name) {
+    case "postbox_status": {
+      const health = await checkHealthz(conn.serverUrl, 3_000);
+      let peers = [];
+      try {
+        const peerResp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          method: "GET",
+          routePath: "/api/peers",
+          timeoutMs: 5_000,
+        });
+        if (Array.isArray(peerResp.data)) {
+          peers = peerResp.data;
+        }
+      } catch {
+        // Keep status informative even if /api/peers is unreachable.
+      }
+      return toolJson({
+        server_url: conn.serverUrl,
+        mode: conn.mode,
+        web_ui_url: buildWebUiUrl(conn.serverUrl),
+        health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
+        peer_count: peers.length,
+        peers,
+        spawned_local_daemon: conn.spawned,
+      });
+    }
+
+    case "postbox_open_ui": {
+      const url = buildWebUiUrl(conn.serverUrl, validated);
+      return toolJson({
+        url,
+        mode: conn.mode,
+        server_url: conn.serverUrl,
+        message: `Open ${url} in your browser.`,
+      });
+    }
+
+    case "postbox_threads": {
+      const routePath =
+        validated.bucket === "all"
+          ? "/api/threads"
+          : `/api/threads?phase=${encodeURIComponent(validated.bucket)}`;
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "GET",
+        routePath,
+      });
+      const allThreads = Array.isArray(resp.data) ? resp.data : [];
+      const sliced = allThreads.slice(0, validated.limit);
+      return toolJson({
+        bucket: validated.bucket,
+        total: allThreads.length,
+        threads: sliced,
+      });
+    }
+
+    case "postbox_publish": {
+      const reqBody = {
+        title: validated.title,
+        kind: validated.kind,
+        private: validated.private,
+        allow_infra: validated.allow_infra,
+      };
+      if (validated.body !== undefined) reqBody.body = validated.body;
+      if (validated.payload !== undefined) reqBody.payload = validated.payload;
+      if (validated.thread_id !== undefined) reqBody.thread_id = validated.thread_id;
+      if (validated.slug !== undefined) reqBody.slug = validated.slug;
+      if (validated.artifact_id !== undefined) reqBody.artifact_id = validated.artifact_id;
+
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: "/api/artifacts",
+        body: reqBody,
+      });
+      const artifactId = resp.data?.artifact?.id;
+      return toolJson({
+        ...resp.data,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: artifactId }),
+      });
+    }
+
+    case "postbox_ask_human": {
+      let threadId = validated.thread_id;
+      if (!threadId) {
+        const slug = `${validated.slug ?? slugify(validated.title)}-${Date.now().toString(36)}`;
+        const created = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          method: "POST",
+          routePath: "/api/threads",
+          body: { slug, title: validated.title, target: "any" },
+        });
+        threadId = created.data?.id;
+      }
+
+      const published = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: "/api/artifacts",
+        body: {
+          title: validated.title,
+          kind: "form",
+          payload: validated.formPayload,
+          thread_id: threadId,
+          private: validated.private,
+        },
+      });
+      const artifactId = published.data?.artifact?.id;
+      let eventSeq = typeof published.data?.event_seq === "number" ? published.data.event_seq : 0;
+      let threadGateStatus = "not_requested";
+
+      if (threadId) {
+        try {
+          await httpJsonRequest({
+            baseUrl: conn.serverUrl,
+            token: conn.token,
+            method: "POST",
+            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            body: { action: "claim" },
+          });
+          const asked = await httpJsonRequest({
+            baseUrl: conn.serverUrl,
+            token: conn.token,
+            method: "POST",
+            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            body: { action: "ask_human" },
+          });
+          if (typeof asked.data?.event_seq === "number") {
+            eventSeq = Math.max(eventSeq, asked.data.event_seq);
+          }
+          threadGateStatus = "pending_human_approval";
+        } catch (err) {
+          // Local auto-hosted mode bootstraps a human token; claim/ask_human commands require an agent token,
+          // while the form artifact itself still enforces `via: human` submission authority.
+          if (err?.status === 403 || err?.status === 409) {
+            threadGateStatus = "form_live_without_agent_claim";
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const baseResult = {
+        thread_id: threadId,
+        artifact_id: artifactId,
+        event_seq: eventSeq,
+        thread_gate: threadGateStatus,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: artifactId }),
+      };
+
+      if (validated.wait && artifactId) {
+        const watched = await waitSliced(conn, {
+          artifact_id: artifactId,
+          since: eventSeq,
+          timeout_ms: validated.timeout_ms,
+        });
+        return toolJson({ ...baseResult, waited: true, result: watched });
+      }
+      return toolJson({ ...baseResult, waited: false });
+    }
+
+    case "postbox_watch": {
+      const result = await waitSliced(conn, validated);
+      return toolJson(result);
+    }
+
+    case "postbox_send": {
+      const body = {
+        from: validated.from,
+        to: validated.to,
+        text: validated.text,
+        ...(validated.thread_id ? { thread_id: validated.thread_id } : {}),
+      };
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: "/api/peers/send",
+        body,
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_ask": {
+      const body = {
+        from: validated.from,
+        to: validated.to,
+        text: validated.text,
+        timeout_ms: validated.timeout_ms,
+        wait: validated.wait,
+      };
+      const reqTimeout = validated.wait ? validated.timeout_ms + 5_000 : 15_000;
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: "/api/peers/ask",
+        body,
+        timeoutMs: reqTimeout,
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_reply": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: "/api/peers/reply",
+        body: {
+          correlation_id: validated.ask_id,
+          from: validated.from,
+          text: validated.text,
+        },
+      });
+      return toolJson(resp.data);
+    }
+
+    default:
+      throw new ValidationError(`unknown tool: ${name}`);
+  }
+}
+
+export function createMcpRequestHandler(options = {}) {
+  const ensureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
+
+  return async function handleMessage(msg) {
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      return {
+        jsonrpc: "2.0",
+        id: msg?.id ?? null,
+        error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
+      };
+    }
+
+    const isNotification = msg.id === undefined;
+    const ok = (result) => (isNotification ? null : { jsonrpc: "2.0", id: msg.id, result });
+    const fail = (code, message) =>
+      isNotification ? null : { jsonrpc: "2.0", id: msg.id, error: { code, message } };
+
+    switch (msg.method) {
+      case "initialize": {
+        const requested = msg.params?.protocolVersion;
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
+          ? requested
+          : DEFAULT_PROTOCOL_VERSION;
+        return ok({
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: SERVER_INFO,
+        });
+      }
+
+      case "notifications/initialized":
+      case "notifications/cancelled":
+        return null;
+
+      case "ping":
+        return ok({});
+
+      case "tools/list":
+        return ok({ tools: TOOL_DEFINITIONS });
+
+      case "tools/call": {
+        const toolName = msg.params?.name;
+        if (typeof toolName !== "string" || !KNOWN_TOOLS.has(toolName)) {
+          return fail(-32602, `Unknown tool: ${String(toolName)}`);
+        }
+        let validated;
+        try {
+          validated = validateToolArgs(toolName, msg.params?.arguments);
+        } catch (err) {
+          return ok(toolError(err));
+        }
+        try {
+          const conn = await ensureConn();
+          const result = await executeTool(toolName, validated, conn);
+          return ok(result);
+        } catch (err) {
+          return ok(toolError(err));
+        }
+      }
+
+      default:
+        return fail(-32601, `Method not found: ${msg.method}`);
+    }
+  };
+}
+
+function startStdioServer() {
+  const handle = createMcpRequestHandler();
+  let buffer = "";
+  let inFlight = 0;
+  let stdinEnded = false;
+
+  const maybeExit = () => {
+    if (stdinEnded && inFlight === 0) {
+      process.exit(0);
+    }
+  };
+
+  const writeResponse = (resp) => {
+    if (resp !== null && resp !== undefined) {
+      process.stdout.write(`${JSON.stringify(resp)}\n`);
+    }
+  };
+
+  const processLine = async (line) => {
+    inFlight += 1;
+    try {
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        writeResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON" },
+        });
+        return;
+      }
+      try {
+        const resp = await handle(parsed);
+        writeResponse(resp);
+      } catch (err) {
+        writeResponse({
+          jsonrpc: "2.0",
+          id: parsed?.id ?? null,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? err.message : "Internal MCP error",
+          },
+        });
+      }
+    } finally {
+      inFlight -= 1;
+      maybeExit();
+    }
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let nl = buffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line.length > 0) {
+        void processLine(line);
+      }
+      nl = buffer.indexOf("\n");
+    }
+  });
+
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    const trailing = buffer.trim();
+    if (trailing.length > 0) {
+      void processLine(trailing);
+    } else {
+      maybeExit();
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startStdioServer();
+}

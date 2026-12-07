@@ -1,0 +1,627 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  createDaemonState,
+  ensurePostboxConnection,
+  stopManagedDaemon,
+  transitionDaemonState,
+} from "../mcp/daemon.mjs";
+
+const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
+
+function resolvePostboxBin() {
+  if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
+    return process.env.POSTBOX_BIN;
+  }
+  const targetDir =
+    process.env.CARGO_TARGET_DIR ||
+    path.resolve(import.meta.dirname, "../../../../.shared-target");
+  const candidate = path.join(targetDir, "debug", "postbox");
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
+  throw new Error(
+    `Compiled postbox binary not found. Set POSTBOX_BIN or build into ${candidate}.`,
+  );
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+class StdioMcpClient {
+  #proc;
+  #pending = new Map();
+  #nextId = 1;
+  #buffer = "";
+  #stderr = "";
+
+  constructor(env) {
+    this.#proc = spawn(process.execPath, [SERVER_SCRIPT], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.#proc.stdout.setEncoding("utf8");
+    this.#proc.stderr.setEncoding("utf8");
+    this.#proc.stderr.on("data", (chunk) => {
+      this.#stderr += chunk;
+    });
+    this.#proc.stdout.on("data", (chunk) => {
+      this.#buffer += chunk;
+      let nl = this.#buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = this.#buffer.slice(0, nl).trim();
+        this.#buffer = this.#buffer.slice(nl + 1);
+        if (line.length > 0) {
+          const msg = JSON.parse(line);
+          if (msg.id !== undefined && this.#pending.has(msg.id)) {
+            const { resolve, timer } = this.#pending.get(msg.id);
+            clearTimeout(timer);
+            this.#pending.delete(msg.id);
+            resolve(msg);
+          }
+        }
+        nl = this.#buffer.indexOf("\n");
+      }
+    });
+    this.#proc.on("exit", (code, signal) => {
+      for (const [id, entry] of this.#pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(
+          new Error(
+            `MCP server exited (code=${code}, signal=${signal}) while awaiting id=${id}\nstderr:\n${this.#stderr}`,
+          ),
+        );
+      }
+      this.#pending.clear();
+    });
+  }
+
+  get stderr() {
+    return this.#stderr;
+  }
+
+  request(method, params = {}, timeoutMs = 15_000) {
+    const id = this.#nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`MCP request ${method} (id=${id}) timed out\nstderr:\n${this.#stderr}`));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve, reject, timer });
+      const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      this.#proc.stdin.write(`${payload}\n`, "utf8");
+    });
+  }
+
+  sendRaw(line, idForResponse = null, timeoutMs = 5_000) {
+    return new Promise((resolve, reject) => {
+      const key = idForResponse;
+      if (key !== undefined) {
+        const timer = setTimeout(() => {
+          this.#pending.delete(key);
+          reject(new Error(`MCP raw request timed out\nstderr:\n${this.#stderr}`));
+        }, timeoutMs);
+        this.#pending.set(key, { resolve, reject, timer });
+      }
+      this.#proc.stdin.write(`${line}\n`, "utf8");
+      if (key === undefined) {
+        resolve(null);
+      }
+    });
+  }
+
+  notify(method, params = {}) {
+    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
+    this.#proc.stdin.write(`${payload}\n`, "utf8");
+  }
+
+  async close() {
+    if (this.#proc.exitCode !== null) return;
+    this.#proc.stdin.end();
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.#proc.kill("SIGKILL");
+        resolve();
+      }, 3000);
+      this.#proc.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
+
+test("daemon state machine enforces closed lifecycle transitions", () => {
+  let state = createDaemonState();
+  assert.equal(state.kind, "Idle");
+
+  state = transitionDaemonState(state, { type: "RESOLVE" });
+  assert.equal(state.kind, "Resolving");
+
+  const remote = transitionDaemonState(state, {
+    type: "REMOTE_CONNECTED",
+    serverUrl: "https://hub.example.test",
+    hasToken: true,
+  });
+  assert.equal(remote.kind, "RemoteReady");
+  assert.equal(remote.serverUrl, "https://hub.example.test");
+
+  let local = transitionDaemonState(state, {
+    type: "START_BOOTSTRAP",
+    dataDir: "/tmp/postbox",
+    serverUrl: "http://127.0.0.1:7740",
+  });
+  assert.equal(local.kind, "Bootstrapping");
+
+  local = transitionDaemonState(local, {
+    type: "SPAWN_LOCAL",
+    dataDir: "/tmp/postbox",
+    serverUrl: "http://127.0.0.1:7740",
+    pid: 4242,
+  });
+  assert.equal(local.kind, "Starting");
+  assert.equal(local.pid, 4242);
+
+  local = transitionDaemonState(local, {
+    type: "LOCAL_HEALTHY",
+    dataDir: "/tmp/postbox",
+    serverUrl: "http://127.0.0.1:7740",
+    pid: 4242,
+    spawned: true,
+  });
+  assert.equal(local.kind, "LocalReady");
+  assert.equal(local.spawned, true);
+
+  // Invalid transition from Idle directly to LocalReady is ignored safely.
+  const unchanged = transitionDaemonState(createDaemonState(), {
+    type: "LOCAL_HEALTHY",
+    dataDir: "/tmp/postbox",
+    serverUrl: "http://127.0.0.1:7740",
+    pid: 1,
+    spawned: true,
+  });
+  assert.equal(unchanged.kind, "Idle");
+});
+
+test("MCP stdio JSON-RPC handles initialize, tools/list, invalid tool, and parse errors", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-proto-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    XDG_DATA_HOME: path.join(root, "xdg"),
+    POSTBOX_SERVER: "http://127.0.0.1:1",
+  };
+  const mcp = new StdioMcpClient(env);
+  t.after(() => mcp.close());
+
+  const init = await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "test-harness", version: "1.0.0" },
+  });
+  assert.equal(init.jsonrpc, "2.0");
+  assert.equal(init.result.serverInfo.name, "postbox");
+  assert.equal(init.result.serverInfo.version, "0.3.0");
+  assert.ok(init.result.capabilities.tools);
+
+  mcp.notify("notifications/initialized");
+
+  const list = await mcp.request("tools/list");
+  const names = list.result.tools.map((tool) => tool.name);
+  for (const expected of [
+    "postbox_status",
+    "postbox_open_ui",
+    "postbox_threads",
+    "postbox_publish",
+    "postbox_ask_human",
+    "postbox_watch",
+    "postbox_send",
+    "postbox_ask",
+    "postbox_reply",
+  ]) {
+    assert.ok(names.includes(expected), `missing tool ${expected}`);
+  }
+
+  const invalidTool = await mcp.request("tools/call", {
+    name: "postbox_does_not_exist",
+    arguments: {},
+  });
+  assert.ok(invalidTool.error, "unknown tool must return JSON-RPC error");
+  assert.equal(invalidTool.error.code, -32602);
+
+  const badValidation = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { thread_id: "t-1", artifact_id: "a-1" },
+  });
+  assert.equal(badValidation.result.isError, true);
+  assert.match(badValidation.result.content[0].text, /at most one/i);
+
+  const parseErr = await mcp.sendRaw("{bad json", null);
+  assert.equal(parseErr.error.code, -32700);
+});
+
+test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch, IPC, and teardown", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-e2e-"));
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+  const port = await getFreePort();
+  const localAddr = `127.0.0.1:${port}`;
+  const expectedUrl = `http://${localAddr}`;
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: xdgDir,
+    POSTBOX_BIN: binPath,
+    POSTBOX_LOCAL_ADDR: localAddr,
+  };
+
+  const mcp = new StdioMcpClient(env);
+  t.after(async () => {
+    await mcp.close();
+    await stopManagedDaemon(dataDir);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  mcp.notify("notifications/initialized");
+
+  // 1. postbox_status triggers zero-setup local bootstrap + daemon spawn!
+  const statusResp = await mcp.request("tools/call", {
+    name: "postbox_status",
+    arguments: {},
+  });
+  assert.equal(statusResp.result.isError, undefined, JSON.stringify(statusResp.result));
+  const statusData = JSON.parse(statusResp.result.content[0].text);
+  assert.equal(statusData.mode, "local");
+  assert.equal(statusData.server_url, expectedUrl);
+  assert.equal(statusData.web_ui_url, expectedUrl);
+  assert.equal(statusData.health.status, "ok");
+  assert.equal(typeof statusData.peer_count, "number");
+
+  // Verify credentials.json was written with 0600 permissions and PID file exists.
+  const credsPath = path.join(dataDir, "credentials.json");
+  assert.ok(fs.existsSync(credsPath), "credentials.json must be bootstrapped");
+  if (process.platform !== "win32") {
+    const mode = fs.statSync(credsPath).mode & 0o777;
+    assert.equal(mode, 0o600, `expected 0600 credentials.json, got ${mode.toString(8)}`);
+  }
+  const savedCreds = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+  assert.ok(typeof savedCreds.token === "string" && savedCreds.token.length > 0);
+  assert.ok(fs.existsSync(path.join(dataDir, "postbox.pid")), "PID file must exist");
+  // Secret token must NEVER appear in stderr logs.
+  assert.ok(!mcp.stderr.includes(savedCreds.token), "token must never appear in stderr");
+
+  // 2. postbox_open_ui returns exact URL without respawning daemon.
+  const uiResp = await mcp.request("tools/call", {
+    name: "postbox_open_ui",
+    arguments: {},
+  });
+  assert.equal(uiResp.result.isError, undefined);
+  const uiData = JSON.parse(uiResp.result.content[0].text);
+  assert.equal(uiData.url, expectedUrl);
+  assert.equal(uiData.mode, "local");
+
+  // 3. postbox_publish creates a Markdown artifact cleanly.
+  const pubResp = await mcp.request("tools/call", {
+    name: "postbox_publish",
+    arguments: {
+      title: "Plugin E2E Report",
+      kind: "markdown",
+      body: "# E2E Report\nAll checks passed.",
+    },
+  });
+  assert.equal(pubResp.result.isError, undefined, JSON.stringify(pubResp.result));
+  const pubData = JSON.parse(pubResp.result.content[0].text);
+  assert.ok(pubData.artifact.id);
+  assert.equal(pubData.revision.rev, 1);
+  assert.ok(pubData.web_ui_url.startsWith(expectedUrl));
+
+  // 4. postbox_ask_human publishes a form + postbox_watch receives real human answer via /api/wait.
+  const askHumanResp = await mcp.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      title: "Release decision",
+      description: "Approve v0.3 release?",
+      fields: [{ type: "confirm", id: "ship", label: "Ship release", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(askHumanResp.result.isError, undefined, JSON.stringify(askHumanResp.result));
+  const askHumanData = JSON.parse(askHumanResp.result.content[0].text);
+  assert.ok(askHumanData.artifact_id);
+  assert.ok(askHumanData.thread_id);
+  const watchPromise = mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: {
+      artifact_id: askHumanData.artifact_id,
+      since: askHumanData.event_seq ?? 0,
+      timeout_ms: 5000,
+    },
+  });
+
+  // Submit form answer as human using bootstrapped human token.
+  const answerRes = await fetch(`${expectedUrl}/api/artifacts/${askHumanData.artifact_id}/answers`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${savedCreds.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      expected_rev: 0,
+      answers: { ship: true },
+    }),
+  });
+  assert.equal(answerRes.status, 200, await answerRes.clone().text());
+
+  const watchResp = await watchPromise;
+  assert.equal(watchResp.result.isError, undefined, JSON.stringify(watchResp.result));
+  const watchData = JSON.parse(watchResp.result.content[0].text);
+  assert.equal(watchData.matched, true);
+  assert.equal(watchData.event.kind, "form_answered");
+  assert.equal(watchData.event.via, "human");
+  assert.equal(watchData.event.answers.ship, true);
+
+  // 5. postbox_threads returns the thread created above.
+  const threadsResp = await mcp.request("tools/call", {
+    name: "postbox_threads",
+    arguments: { bucket: "all" },
+  });
+  assert.equal(threadsResp.result.isError, undefined);
+  const threadsData = JSON.parse(threadsResp.result.content[0].text);
+  assert.ok(threadsData.threads.some((th) => th.id === askHumanData.thread_id));
+
+  // 6. Peer IPC: postbox_send + postbox_ask + postbox_reply + cycle detection surfacing.
+  // Register two peers via HTTP.
+  for (const peerName of ["alpha@local", "beta@local"]) {
+    const reg = await fetch(`${expectedUrl}/api/peers/register`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${savedCreds.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ peer: peerName, cwd: root }),
+    });
+    assert.equal(reg.status, 200);
+  }
+
+  const sendResp = await mcp.request("tools/call", {
+    name: "postbox_send",
+    arguments: { from: "alpha@local", to: "beta@local", text: "hello beta" },
+  });
+  assert.equal(sendResp.result.isError, undefined, JSON.stringify(sendResp.result));
+
+  // Self-ask or 2-peer wait cycle triggers deadlock cycle error surfacing.
+  const pendingAsk = mcp.request("tools/call", {
+    name: "postbox_ask",
+    arguments: {
+      from: "alpha@local",
+      to: "beta@local",
+      text: "need status",
+      timeout_ms: 4000,
+      wait: true,
+    },
+  });
+  // Wait briefly for alpha -> beta ask to be registered, then beta asks alpha to trigger cycle!
+  await new Promise((r) => setTimeout(r, 80));
+  const cycleResp = await mcp.request("tools/call", {
+    name: "postbox_ask",
+    arguments: {
+      from: "beta@local",
+      to: "alpha@local",
+      text: "loop back",
+      timeout_ms: 2000,
+      wait: true,
+    },
+  });
+  assert.equal(cycleResp.result.isError, true, "deadlock cycle must return tool error");
+  assert.match(cycleResp.result.content[0].text, /cycle/i);
+
+  // Now drain beta's inbox and reply via postbox_reply so pendingAsk completes cleanly.
+  const betaInbox = await (
+    await fetch(`${expectedUrl}/api/peers/inbox/${encodeURIComponent("beta@local")}`, {
+      headers: { Authorization: `Bearer ${savedCreds.token}` },
+    })
+  ).json();
+  const askMsg = betaInbox.find((m) => m.kind === "ask");
+  assert.ok(askMsg, "beta must have pending ask");
+
+  const replyResp = await mcp.request("tools/call", {
+    name: "postbox_reply",
+    arguments: {
+      ask_id: askMsg.correlation_id,
+      from: "beta@local",
+      text: "all green",
+    },
+  });
+  assert.equal(replyResp.result.isError, undefined, JSON.stringify(replyResp.result));
+
+  const askDone = await pendingAsk;
+  assert.equal(askDone.result.isError, undefined, JSON.stringify(askDone.result));
+  const askDoneData = JSON.parse(askDone.result.content[0].text);
+  assert.equal(askDoneData.reply, "all green");
+
+  // Clean teardown stops managed daemon and removes PID file.
+  const stopped = await stopManagedDaemon(dataDir);
+  assert.equal(stopped, true);
+  assert.equal(fs.existsSync(path.join(dataDir, "postbox.pid")), false);
+});
+
+test("remote hub mode: POSTBOX_SERVER never spawns a local daemon", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-remote-"));
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+
+  const requests = [];
+  const remoteHub = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, auth: req.headers.authorization ?? null });
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", service: "postbox" }));
+      return;
+    }
+    if (req.url === "/api/peers") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([{ address: "hub-agent@remote", status: "online" }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => remoteHub.listen(0, "127.0.0.1", resolve));
+  const addr = remoteHub.address();
+  const remoteUrl = `http://127.0.0.1:${addr.port}`;
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: xdgDir,
+    POSTBOX_SERVER: remoteUrl,
+    POSTBOX_TOKEN: "pbx_remote_hub_token_test",
+    // Point POSTBOX_BIN at a non-existent path to prove it is never invoked!
+    POSTBOX_BIN: path.join(root, "nonexistent-postbox-binary"),
+  };
+
+  const mcp = new StdioMcpClient(env);
+  t.after(async () => {
+    await mcp.close();
+    remoteHub.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // Also test ensurePostboxConnection directly.
+  const directConn = await ensurePostboxConnection({ env, homedir: env.HOME });
+  assert.equal(directConn.mode, "remote");
+  assert.equal(directConn.spawned, false);
+  assert.equal(directConn.pid, null);
+  assert.equal(directConn.serverUrl, remoteUrl);
+
+  await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  mcp.notify("notifications/initialized");
+
+  const statusResp = await mcp.request("tools/call", {
+    name: "postbox_status",
+    arguments: {},
+  });
+  assert.equal(statusResp.result.isError, undefined, JSON.stringify(statusResp.result));
+  const data = JSON.parse(statusResp.result.content[0].text);
+  assert.equal(data.mode, "remote");
+  assert.equal(data.server_url, remoteUrl);
+  assert.equal(data.peer_count, 1);
+
+  // Zero local files spawned.
+  assert.equal(fs.existsSync(path.join(dataDir, "postbox.pid")), false);
+  assert.equal(fs.existsSync(path.join(dataDir, "postbox.db")), false);
+  assert.ok(requests.some((r) => r.url === "/healthz"));
+  assert.ok(requests.some((r) => r.url === "/api/peers" && r.auth === "Bearer pbx_remote_hub_token_test"));
+});
+
+test("remote credentials.json never spawns a local daemon even when POSTBOX_SERVER is unset", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-remotecreds-"));
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const credsPath = path.join(dataDir, "credentials.json");
+  fs.writeFileSync(
+    credsPath,
+    JSON.stringify({ server: "https://hub.example.test/", token: "pbx_saved_remote_token" }),
+    { mode: 0o600 },
+  );
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const conn = await ensurePostboxConnection({
+    env: {
+      PATH: process.env.PATH,
+      HOME: path.join(root, "home"),
+      XDG_DATA_HOME: xdgDir,
+      POSTBOX_BIN: path.join(root, "missing-binary"),
+    },
+    homedir: path.join(root, "home"),
+  });
+  assert.equal(conn.mode, "remote");
+  assert.equal(conn.serverUrl, "https://hub.example.test");
+  assert.equal(conn.token, "pbx_saved_remote_token");
+  assert.equal(conn.spawned, false);
+  assert.equal(fs.existsSync(path.join(dataDir, "postbox.pid")), false);
+});
+
+test("postbox_publish surfaces 422 PublishScanner secret refusals and session-hook stays non-blocking", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-scan-"));
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+  const port = await getFreePort();
+  const localAddr = `127.0.0.1:${port}`;
+  const env = {
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: xdgDir,
+    POSTBOX_BIN: binPath,
+    POSTBOX_LOCAL_ADDR: localAddr,
+  };
+
+  const mcp = new StdioMcpClient(env);
+  t.after(async () => {
+    await mcp.close();
+    await stopManagedDaemon(dataDir);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  mcp.notify("notifications/initialized");
+
+  // Trigger secret refusal through real PublishScanner.
+  const syntheticToken = `${"pbx"}_${"1a2b3c4d".repeat(4)}`;
+  const refused = await mcp.request("tools/call", {
+    name: "postbox_publish",
+    arguments: {
+      title: "Accidental secret",
+      kind: "markdown",
+      body: `token=${syntheticToken}`,
+    },
+  });
+  assert.equal(refused.result.isError, true);
+  const errObj = JSON.parse(refused.result.content[0].text);
+  assert.equal(errObj.status, 422);
+  assert.equal(errObj.code, "secret_detected");
+
+  // Verify non-blocking session-hook exits 0 and prints valid JSON on session-start.
+  const hookScript = path.resolve(import.meta.dirname, "../hooks/session-hook.mjs");
+  const hookOut = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [hookScript, "session-start"], {
+      env: { ...env, POSTBOX_SERVER: `http://${localAddr}` },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    child.stdout.on("data", (c) => {
+      stdout += c.toString();
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => resolve({ code, stdout }));
+  });
+  assert.equal(hookOut.code, 0);
+  const parsedHook = JSON.parse(hookOut.stdout);
+  assert.equal(parsedHook.hookSpecificOutput.hookEventName, "SessionStart");
+  assert.match(parsedHook.hookSpecificOutput.additionalContext, /Postbox online/);
+});

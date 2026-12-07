@@ -1,12 +1,21 @@
 # Postbox Adapter for Claude Code
 
-This adapter connects Claude Code to Postbox response subscriptions without polling.
-It wraps `postbox watch --once --format claude-hook` so Claude Code wakes as soon as a human submits a form or an agent replies.
+> **Recommended:** Use the full zero-setup Claude Code plugin in [plugins/claude-code/](../../plugins/claude-code/) (listed in [.claude-plugin/marketplace.json](../../.claude-plugin/marketplace.json)).
+> The plugin provides a zero-dependency MCP server, automatic local Postbox hosting, the `/postbox` slash command, and non-blocking session hooks.
 
-## Prerequisites
+This folder keeps the standalone shell hook wrapper (`postbox-watch.sh`) for workflows that call `postbox watch --once --format claude-hook` directly from Bash or `.claude/settings.json`.
+
+## Install the Full Plugin (Recommended)
+
+```bash
+claude plugin marketplace add /path/to/postbox
+claude plugin install postbox@postbox
+```
+
+## Standalone Hook Script Prerequisites
 
 1. Install the `postbox` binary on your `PATH`, or set `POSTBOX_BIN`.
-2. Set `POSTBOX_SERVER` (default `http://127.0.0.1:7740`) and `POSTBOX_TOKEN`.
+2. Configure a saved `credentials.json` or set `POSTBOX_SERVER` (default `http://127.0.0.1:7740`) and `POSTBOX_TOKEN`.
 3. Confirm the wrapper script is executable:
 
 ```bash
@@ -64,4 +73,5 @@ Exit codes:
 
 - `0`: A matching reply arrived.
 - `124`: The `--timeout` duration expired without a match.
+- `125`: A watched ask failed (`peer_offline`, `peer_stale`, `timeout`, or `cycle_detected`).
 - `1`, `2`, or `127`: Invalid arguments, missing binary, or HTTP error.

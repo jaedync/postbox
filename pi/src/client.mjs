@@ -69,15 +69,189 @@ export class PostboxHttpError extends Error {
 
 /**
  * Resolve the default local Unix domain socket path matching `postbox-cli`.
+ * @param {{ env?: NodeJS.ProcessEnv, homedir?: string }} [opts]
  */
-export function defaultSocketPath() {
-  if (process.env.POSTBOX_SOCKET) {
-    return process.env.POSTBOX_SOCKET;
+export function defaultSocketPath(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.homedir ?? os.homedir();
+  if (typeof env.POSTBOX_SOCKET === "string" && env.POSTBOX_SOCKET.trim().length > 0) {
+    return env.POSTBOX_SOCKET.trim();
   }
-  if (process.env.XDG_DATA_HOME) {
-    return path.join(process.env.XDG_DATA_HOME, "postbox", "local.sock");
+  if (typeof env.XDG_DATA_HOME === "string" && env.XDG_DATA_HOME.trim().length > 0) {
+    return path.join(env.XDG_DATA_HOME.trim(), "postbox", "local.sock");
   }
-  return path.join(os.homedir(), ".local", "share", "postbox", "local.sock");
+  return path.join(home, ".local", "share", "postbox", "local.sock");
+}
+
+/**
+ * Return ordered candidate paths for saved Postbox credentials:
+ * 1. `$XDG_DATA_HOME/postbox/credentials.json`
+ * 2. `~/.local/share/postbox/credentials.json`
+ * 3. `~/.config/postbox/credentials.json`
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, homedir?: string }} [opts]
+ */
+export function credentialSearchPaths(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.homedir ?? os.homedir();
+  const candidates = [];
+  if (typeof env.XDG_DATA_HOME === "string" && env.XDG_DATA_HOME.trim().length > 0) {
+    candidates.push(path.join(env.XDG_DATA_HOME.trim(), "postbox", "credentials.json"));
+  }
+  candidates.push(path.join(home, ".local", "share", "postbox", "credentials.json"));
+  candidates.push(path.join(home, ".config", "postbox", "credentials.json"));
+
+  const unique = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const normalized = path.resolve(candidate);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(candidate);
+    }
+  }
+  return unique;
+}
+
+function nonEmptyTrimmed(val) {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function emitWarning(onWarning, message) {
+  if (typeof onWarning === "function") {
+    onWarning(message);
+  } else {
+    console.warn(`[postbox] ${message}`);
+  }
+}
+
+/**
+ * Load saved `{ server, token }` credentials from the first valid Postbox credentials file.
+ * Warns (without crashing or logging secrets) if POSIX file permissions are looser than 0600,
+ * or if a candidate file cannot be parsed as a JSON object.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, homedir?: string, credentialsPath?: string | null, onWarning?: (msg: string) => void }} [opts]
+ */
+export function loadSavedCredentials(opts = {}) {
+  const candidates =
+    typeof opts.credentialsPath === "string" && opts.credentialsPath.trim().length > 0
+      ? [opts.credentialsPath.trim()]
+      : credentialSearchPaths({ env: opts.env, homedir: opts.homedir });
+
+  for (const filePath of candidates) {
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch (err) {
+      if (err && typeof err === "object" && err.code === "ENOENT") {
+        continue;
+      }
+      emitWarning(opts.onWarning, `Could not stat credentials file ${filePath}: ${err.message}`);
+      continue;
+    }
+
+    if (!stat.isFile()) {
+      continue;
+    }
+
+    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+      const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
+      emitWarning(
+        opts.onWarning,
+        `Credentials file ${filePath} has permissions ${octal} (looser than 0600). Run: chmod 600 "${filePath}"`,
+      );
+    }
+
+    let raw;
+    try {
+      raw = fs.readFileSync(filePath, "utf8");
+    } catch (err) {
+      emitWarning(opts.onWarning, `Could not read credentials file ${filePath}: ${err.message}`);
+      continue;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      emitWarning(opts.onWarning, `Ignoring invalid JSON in credentials file ${filePath}`);
+      continue;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      emitWarning(opts.onWarning, `Ignoring non-object credentials file ${filePath}`);
+      continue;
+    }
+
+    const server = nonEmptyTrimmed(parsed.server)?.replace(/\/+$/, "") ?? null;
+    const token = nonEmptyTrimmed(parsed.token);
+    const scope = nonEmptyTrimmed(parsed.scope);
+    if (!server && !token) {
+      emitWarning(opts.onWarning, `Ignoring credentials file ${filePath} with no server or token`);
+      continue;
+    }
+
+    return Object.freeze({
+      server,
+      token,
+      scope,
+      path: filePath,
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Resolve Postbox client configuration in priority order:
+ * 1. Explicit options (`options.baseUrl`, `options.token`)
+ * 2. Environment variables (`POSTBOX_URL` -> `POSTBOX_SERVER`, `POSTBOX_TOKEN`)
+ * 3. Saved credentials file (`credentials.json`)
+ * 4. Local Unix socket (`local.sock`) + `http://127.0.0.1:7740`
+ *
+ * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", credentialsPath?: string | null, env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [runtime]
+ */
+export function resolveClientConfig(options = {}, runtime = {}) {
+  const env = options.env ?? runtime.env ?? process.env;
+  const homedir = options.homedir ?? runtime.homedir ?? os.homedir();
+  const onWarning = options.onWarning ?? runtime.onWarning;
+
+  const optBaseUrl = nonEmptyTrimmed(options.baseUrl);
+  const envBaseUrl = nonEmptyTrimmed(env.POSTBOX_URL) ?? nonEmptyTrimmed(env.POSTBOX_SERVER);
+
+  const hasExplicitToken = options.token !== undefined;
+  const optToken = options.token === null ? null : nonEmptyTrimmed(options.token);
+  const envToken = nonEmptyTrimmed(env.POSTBOX_TOKEN);
+
+  const needsCreds = (!optBaseUrl && !envBaseUrl) || (!hasExplicitToken && !envToken);
+  const saved =
+    needsCreds && options.credentialsPath !== null
+      ? loadSavedCredentials({
+          env,
+          homedir,
+          credentialsPath: options.credentialsPath ?? null,
+          onWarning,
+        })
+      : null;
+
+  const baseUrl = (optBaseUrl ?? envBaseUrl ?? saved?.server ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const token = hasExplicitToken ? optToken : (envToken ?? saved?.token ?? null);
+  const socketPath =
+    options.socketPath === null
+      ? null
+      : (nonEmptyTrimmed(options.socketPath) ?? defaultSocketPath({ env, homedir }));
+  const principal = nonEmptyTrimmed(options.principal) ?? nonEmptyTrimmed(env.POSTBOX_PRINCIPAL) ?? "pi-agent";
+  const transport = normalizeClientTransport(options.transport ?? env.POSTBOX_TRANSPORT);
+
+  return Object.freeze({
+    baseUrl,
+    token,
+    socketPath,
+    principal,
+    transport,
+    credentialsPath: saved?.path ?? null,
+  });
 }
 
 /**
@@ -643,19 +817,16 @@ export class PostboxClient {
   #idleSockets = [];
 
   /**
-   * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", requestTimeoutMs?: number, backoff?: { baseDelayMs?: number, maxDelayMs?: number } }} [options]
+   * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", requestTimeoutMs?: number, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, credentialsPath?: string | null, env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [options]
    */
   constructor(options = {}) {
-    this.socketPath = options.socketPath === null ? null : (options.socketPath ?? defaultSocketPath());
-    this.baseUrl = (
-      options.baseUrl ??
-      process.env.POSTBOX_URL ??
-      process.env.POSTBOX_SERVER ??
-      DEFAULT_BASE_URL
-    ).replace(/\/+$/, "");
-    this.token = options.token ?? process.env.POSTBOX_TOKEN ?? null;
-    this.principal = options.principal ?? process.env.POSTBOX_PRINCIPAL ?? "pi-agent";
-    this.transport = normalizeClientTransport(options.transport ?? process.env.POSTBOX_TRANSPORT);
+    const resolved = resolveClientConfig(options);
+    this.socketPath = resolved.socketPath;
+    this.baseUrl = resolved.baseUrl;
+    this.token = resolved.token;
+    this.principal = resolved.principal;
+    this.transport = resolved.transport;
+    this.credentialsPath = resolved.credentialsPath;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.backoff = options.backoff ?? DEFAULT_BACKOFF;
   }
