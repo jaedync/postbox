@@ -481,10 +481,10 @@ impl Store {
         Ok(tok)
     }
 
-    /// Revoke all other active `human` tokens for `principal_id` except the caller's own token.
+    /// Revoke all other active `human` tokens across the hub except the caller's own token.
     pub fn revoke_other_human_tokens(
         &mut self,
-        principal_id: &str,
+        _principal_id: &str,
         keep_raw_token: Option<&str>,
         now: u64,
     ) -> Result<usize, StoreError> {
@@ -494,18 +494,16 @@ impl Store {
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
-                   AND principal_id = ?2
                    AND revoked_at IS NULL
-                   AND hash != ?3",
-                params![now as i64, principal_id, kh],
+                   AND hash != ?2",
+                params![now as i64, kh],
             )?,
             None => self.conn.execute(
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
-                   AND principal_id = ?2
                    AND revoked_at IS NULL",
-                params![now as i64, principal_id],
+                params![now as i64],
             )?,
         };
         Ok(changed)

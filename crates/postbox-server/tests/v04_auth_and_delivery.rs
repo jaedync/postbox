@@ -823,15 +823,17 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // H1: Rotating leftmost X-Forwarded-For cannot bypass rate limit when rightmost hop is constant.
+    // H1: Rotating leftmost X-Forwarded-For or rotating X-Real-IP cannot bypass rate limit
+    // when rightmost proxy-appended X-Forwarded-For hop is constant.
     for i in 1..=5 {
-        let spoof = format!("198.51.100.{i}, 203.0.113.99");
+        let spoof_xff = format!("198.51.100.{i}, 203.0.113.99");
+        let spoof_real = format!("198.51.100.{}", 100 + i);
         let (st, _, _) = raw_request(
             &app,
             "POST",
             "/api/auth/login",
             None,
-            &[("x-forwarded-for", &spoof)],
+            &[("x-forwarded-for", &spoof_xff), ("x-real-ip", &spoof_real)],
             Some(json!({ "password": "wrong-password" })),
         )
         .await;
@@ -842,14 +844,17 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
         "POST",
         "/api/auth/login",
         None,
-        &[("x-forwarded-for", "198.51.100.250, 203.0.113.99")],
+        &[
+            ("x-forwarded-for", "198.51.100.250, 203.0.113.99"),
+            ("x-real-ip", "198.51.100.251"),
+        ],
         Some(json!({ "password": "postbox" })),
     )
     .await;
     assert_eq!(
         st,
         StatusCode::TOO_MANY_REQUESTS,
-        "rightmost proxy hop must enforce 429 regardless of spoofed leftmost XFF"
+        "rightmost XFF hop must override spoofed X-Real-IP and enforce 429"
     );
 
     // H1: Pre-PBKDF2 slot reservation blocks concurrent burst past MAX_LOGIN_FAILURES.

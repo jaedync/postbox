@@ -252,14 +252,12 @@ impl LoginRateLimiter {
 
 fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+                return v4.is_loopback();
             }
-            let s = v6.segments();
-            let is_ula = (s[0] & 0xfe00) == 0xfc00;
-            v6.is_loopback() || is_ula
+            v6.is_loopback()
         }
     }
 }
@@ -277,6 +275,16 @@ fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
 
 fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
     if should_trust_proxy_headers(peer_ip) {
+        // Check rightmost proxy-appended `X-Forwarded-For` BEFORE `X-Real-IP` so proxies
+        // like Caddy/ALB that append `X-Forwarded-For` without stripping client `X-Real-IP`
+        // cannot be bypassed via spoofed `X-Real-IP`.
+        if let Some(xff_rightmost) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+        {
+            return xff_rightmost.chars().take(64).collect();
+        }
         if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
@@ -284,14 +292,6 @@ fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String
             .filter(|s| !s.is_empty())
         {
             return real_ip.chars().take(64).collect();
-        }
-        // Take the rightmost proxy-appended hop so spoofed leftmost values cannot bypass limits.
-        if let Some(xff_rightmost) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
-        {
-            return xff_rightmost.chars().take(64).collect();
         }
     }
     if let Some(ip) = peer_ip {
