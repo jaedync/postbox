@@ -1,11 +1,20 @@
 // Explicit closed UI state machine for Postbox Web PWA.
-// All view, calm watercolor, sync, and notice lifecycles use tagged unions.
+// All view, calm watercolor, sync, palette, and notice lifecycles use tagged unions.
 
-export const BUCKETS = Object.freeze(["inbox", "working", "snoozed", "settled"]);
+export const BUCKETS = Object.freeze(["inbox", "working", "snoozed", "settled", "trash"]);
 export const THEMES = Object.freeze(["system", "light", "dark"]);
+export const MIN_LIST_WIDTH = 260;
+export const MAX_LIST_WIDTH = 520;
+export const DEFAULT_LIST_WIDTH = 340;
 
 const BUCKET_SET = new Set(BUCKETS);
 const THEME_SET = new Set(THEMES);
+
+export function clampListWidth(width) {
+  const num = Number(width);
+  if (!Number.isFinite(num)) return DEFAULT_LIST_WIDTH;
+  return Math.round(Math.max(MIN_LIST_WIDTH, Math.min(MAX_LIST_WIDTH, num)));
+}
 
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
@@ -15,10 +24,15 @@ export function createInitialState(overrides = {}) {
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
     notice: { tag: "None" },
+    palette: { tag: "Closed" },
     drawerOpen: false,
     theme,
+    listWidth: clampListWidth(overrides.listWidth),
     threads: [],
+    trashedThreads: [],
     selectedIndex: 0,
+    activeThreadId: null,
+    selectedIds: [],
     searchResults: [],
     demoMode: Boolean(overrides.demoMode),
   };
@@ -48,6 +62,9 @@ export function syncDisplayOf(sync) {
 }
 
 export function bucketOfThread(thread) {
+  if (thread?.trashed_at != null) {
+    return "trash";
+  }
   const phase = thread?.record?.state?.phase;
   switch (phase) {
     case "inbox":
@@ -64,19 +81,47 @@ export function bucketOfThread(thread) {
   }
 }
 
-export function bucketCounts(threads) {
-  const counts = { inbox: 0, working: 0, snoozed: 0, settled: 0 };
-  for (const thread of threads) {
+export function bucketCounts(threads, trashedThreads = []) {
+  const counts = { inbox: 0, working: 0, snoozed: 0, settled: 0, trash: 0 };
+  for (const thread of threads || []) {
     counts[bucketOfThread(thread)] += 1;
+  }
+  for (const trashed of trashedThreads || []) {
+    if (trashed) counts.trash += 1;
   }
   return counts;
 }
 
 export function visibleThreads(state) {
   const bucket = state.view.tag === "Queue" ? state.view.bucket : state.lastBucket;
-  return state.threads
+  if (bucket === "trash") {
+    return [...(state.trashedThreads || [])].sort(
+      (a, b) => (b.trashed_at || b.updated_at || 0) - (a.trashed_at || a.updated_at || 0),
+    );
+  }
+  return (state.threads || [])
     .filter((t) => bucketOfThread(t) === bucket)
     .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+}
+
+export function activeThreadOf(state) {
+  if (state.view.tag === "Thread") {
+    return (
+      state.threads.find((t) => t.id === state.view.id) ||
+      state.trashedThreads.find((t) => t.id === state.view.id) ||
+      null
+    );
+  }
+  if (state.view.tag === "Queue") {
+    const list = visibleThreads(state);
+    if (list.length === 0) return null;
+    if (state.activeThreadId) {
+      const found = list.find((t) => t.id === state.activeThreadId);
+      if (found) return found;
+    }
+    return list[clampIndex(state.selectedIndex, list.length)] || list[0] || null;
+  }
+  return null;
 }
 
 function clampIndex(index, length) {
@@ -86,6 +131,41 @@ function clampIndex(index, length) {
 
 function updateThreadById(threads, id, updater) {
   return threads.map((t) => (t.id === id ? updater(t) : t));
+}
+
+function syncQueueSelection(next, preferActiveId = true) {
+  const list = visibleThreads(next);
+  const validIds = new Set(list.map((t) => t.id));
+  const selectedIds = (next.selectedIds || []).filter((id) => validIds.has(id));
+
+  if (list.length === 0) {
+    return {
+      ...next,
+      selectedIndex: 0,
+      activeThreadId: null,
+      selectedIds,
+    };
+  }
+
+  if (preferActiveId && next.activeThreadId) {
+    const idx = list.findIndex((t) => t.id === next.activeThreadId);
+    if (idx >= 0) {
+      return {
+        ...next,
+        selectedIndex: idx,
+        activeThreadId: list[idx].id,
+        selectedIds,
+      };
+    }
+  }
+
+  const clamped = clampIndex(next.selectedIndex, list.length);
+  return {
+    ...next,
+    selectedIndex: clamped,
+    activeThreadId: list[clamped].id,
+    selectedIds,
+  };
 }
 
 export function reduce(state, action) {
@@ -111,18 +191,30 @@ export function reduce(state, action) {
         threads,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
-      const list = visibleThreads(next);
-      return { ...next, selectedIndex: clampIndex(state.selectedIndex, list.length) };
+      return syncQueueSelection(next, true);
+    }
+
+    case "TRASH_LOADED": {
+      const trashedThreads = Array.isArray(action.threads) ? [...action.threads] : [];
+      const next = { ...state, trashedThreads };
+      return syncQueueSelection(next, true);
     }
 
     case "THREAD_UPSERT": {
       if (!action.thread?.id) return state;
+      const isTrashed = action.thread.trashed_at != null;
+      if (isTrashed) {
+        const exists = state.trashedThreads.some((t) => t.id === action.thread.id);
+        const trashedThreads = exists
+          ? updateThreadById(state.trashedThreads, action.thread.id, () => action.thread)
+          : [action.thread, ...state.trashedThreads];
+        return syncQueueSelection({ ...state, trashedThreads }, true);
+      }
       const exists = state.threads.some((t) => t.id === action.thread.id);
       const threads = exists
         ? updateThreadById(state.threads, action.thread.id, () => action.thread)
         : [action.thread, ...state.threads];
-      const next = { ...state, threads };
-      return { ...next, selectedIndex: clampIndex(state.selectedIndex, visibleThreads(next).length) };
+      return syncQueueSelection({ ...state, threads }, true);
     }
 
     case "THREAD_PHASE_CHANGED": {
@@ -140,27 +232,121 @@ export function reduce(state, action) {
         threads,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
-      const list = visibleThreads(next);
-      return { ...next, selectedIndex: clampIndex(state.selectedIndex, list.length) };
+      return syncQueueSelection(next, true);
+    }
+
+    case "THREAD_TRASHED": {
+      const target = state.threads.find((t) => t.id === action.id);
+      const threads = state.threads.filter((t) => t.id !== action.id);
+      const now = Math.floor(Date.now() / 1000);
+      const trashedItem = target
+        ? {
+            ...target,
+            trashed_at: action.trashed_at ?? now,
+            purge_at: action.purge_at ?? now + 2592000,
+            trashed_by: action.trashed_by ?? "owner",
+          }
+        : null;
+      const trashedThreads = trashedItem
+        ? [trashedItem, ...state.trashedThreads.filter((t) => t.id !== action.id)]
+        : state.trashedThreads;
+      const nextView =
+        state.view.tag === "Thread" && state.view.id === action.id
+          ? { tag: "Queue", bucket: state.lastBucket }
+          : state.view;
+      return syncQueueSelection(
+        {
+          ...state,
+          view: nextView,
+          threads,
+          trashedThreads,
+          selectedIds: state.selectedIds.filter((id) => id !== action.id),
+        },
+        true,
+      );
+    }
+
+    case "THREAD_RESTORED": {
+      const target = state.trashedThreads.find((t) => t.id === action.id);
+      const trashedThreads = state.trashedThreads.filter((t) => t.id !== action.id);
+      let threads = state.threads;
+      if (target) {
+        const restored = { ...target };
+        delete restored.trashed_at;
+        delete restored.purge_at;
+        delete restored.trashed_by;
+        threads = [restored, ...state.threads.filter((t) => t.id !== action.id)];
+      }
+      return syncQueueSelection({ ...state, threads, trashedThreads }, true);
+    }
+
+    case "THREAD_PURGED": {
+      const trashedThreads = state.trashedThreads.filter((t) => t.id !== action.id);
+      const threads = state.threads.filter((t) => t.id !== action.id);
+      const nextView =
+        state.view.tag === "Thread" && state.view.id === action.id
+          ? { tag: "Queue", bucket: state.lastBucket }
+          : state.view;
+      return syncQueueSelection(
+        {
+          ...state,
+          view: nextView,
+          threads,
+          trashedThreads,
+          selectedIds: state.selectedIds.filter((id) => id !== action.id),
+        },
+        true,
+      );
     }
 
     case "NAVIGATE_BUCKET": {
       if (!BUCKET_SET.has(action.bucket)) return state;
-      return {
+      const next = {
         ...state,
         view: { tag: "Queue", bucket: action.bucket },
         lastBucket: action.bucket,
         drawerOpen: false,
+        palette: { tag: "Closed" },
         selectedIndex: 0,
+        activeThreadId: null,
+        selectedIds: [],
+      };
+      return syncQueueSelection(next, false);
+    }
+
+    case "SELECT_THREAD": {
+      if (!action.id) return state;
+      const list = visibleThreads(state);
+      const idx = list.findIndex((t) => t.id === action.id);
+      if (idx < 0) return state;
+      return {
+        ...state,
+        selectedIndex: idx,
+        activeThreadId: action.id,
+        drawerOpen: false,
       };
     }
 
     case "OPEN_THREAD": {
       if (!action.id) return state;
-      return {
+      const found =
+        state.threads.find((t) => t.id === action.id) ||
+        state.trashedThreads.find((t) => t.id === action.id) ||
+        null;
+      const nextBucket = found ? bucketOfThread(found) : state.lastBucket;
+      const next = {
         ...state,
         view: { tag: "Thread", id: action.id },
+        lastBucket: nextBucket,
+        activeThreadId: action.id,
         drawerOpen: false,
+        palette: { tag: "Closed" },
+      };
+      const list = visibleThreads(next);
+      const idx = list.findIndex((t) => t.id === action.id);
+      return {
+        ...next,
+        selectedIndex: idx >= 0 ? idx : clampIndex(state.selectedIndex, list.length),
       };
     }
 
@@ -169,6 +355,7 @@ export function reduce(state, action) {
         ...state,
         view: { tag: "Search", query: typeof action.query === "string" ? action.query : "" },
         drawerOpen: false,
+        palette: { tag: "Closed" },
       };
     }
 
@@ -192,19 +379,27 @@ export function reduce(state, action) {
         ...state,
         view: { tag: "Settings" },
         drawerOpen: false,
+        palette: { tag: "Closed" },
       };
     }
 
     case "CLOSE_OR_BACK": {
+      if (state.palette.tag === "Open") {
+        return { ...state, palette: { tag: "Closed" } };
+      }
       if (state.drawerOpen) {
         return { ...state, drawerOpen: false };
       }
       if (state.view.tag !== "Queue") {
-        return {
+        const next = {
           ...state,
           view: { tag: "Queue", bucket: state.lastBucket },
           drawerOpen: false,
         };
+        return syncQueueSelection(next, true);
+      }
+      if (state.selectedIds.length > 0) {
+        return { ...state, selectedIds: [] };
       }
       return state;
     }
@@ -212,20 +407,59 @@ export function reduce(state, action) {
     case "MOVE_SELECTION": {
       if (state.view.tag !== "Queue") return state;
       const list = visibleThreads(state);
+      const nextIdx = clampIndex(state.selectedIndex + (action.delta || 0), list.length);
       return {
         ...state,
-        selectedIndex: clampIndex(state.selectedIndex + (action.delta || 0), list.length),
+        selectedIndex: nextIdx,
+        activeThreadId: list[nextIdx]?.id || null,
       };
     }
 
     case "SET_SELECTION": {
       if (state.view.tag !== "Queue") return state;
       const list = visibleThreads(state);
+      const nextIdx = clampIndex(action.index || 0, list.length);
       return {
         ...state,
-        selectedIndex: clampIndex(action.index || 0, list.length),
+        selectedIndex: nextIdx,
+        activeThreadId: list[nextIdx]?.id || null,
       };
     }
+
+    case "BULK_TOGGLE": {
+      if (!action.id) return state;
+      const exists = state.selectedIds.includes(action.id);
+      const selectedIds = exists
+        ? state.selectedIds.filter((id) => id !== action.id)
+        : [...state.selectedIds, action.id];
+      return { ...state, selectedIds };
+    }
+
+    case "BULK_SELECT_ALL": {
+      const list = visibleThreads(state);
+      return { ...state, selectedIds: list.map((t) => t.id) };
+    }
+
+    case "BULK_CLEAR": {
+      return state.selectedIds.length === 0 ? state : { ...state, selectedIds: [] };
+    }
+
+    case "SET_LIST_WIDTH": {
+      return { ...state, listWidth: clampListWidth(action.width) };
+    }
+
+    case "PALETTE_OPEN":
+      return state.palette.tag === "Open" ? state : { ...state, palette: { tag: "Open" }, drawerOpen: false };
+
+    case "PALETTE_CLOSE":
+      return state.palette.tag === "Closed" ? state : { ...state, palette: { tag: "Closed" } };
+
+    case "PALETTE_TOGGLE":
+      return {
+        ...state,
+        palette: state.palette.tag === "Open" ? { tag: "Closed" } : { tag: "Open" },
+        drawerOpen: false,
+      };
 
     case "DRAWER_TOGGLE":
       return { ...state, drawerOpen: !state.drawerOpen };
@@ -278,7 +512,14 @@ export function reduce(state, action) {
       return { ...state, sync: { tag: "Error", error: String(action.error || "sync error") } };
 
     case "NOTICE_INFO":
-      return { ...state, notice: { tag: "Info", text: String(action.text || "") } };
+      return {
+        ...state,
+        notice: {
+          tag: "Info",
+          text: String(action.text || ""),
+          undo: action.undo || null,
+        },
+      };
 
     case "NOTICE_ERROR":
       return { ...state, notice: { tag: "Error", text: String(action.text || "") } };
@@ -292,11 +533,27 @@ export function reduce(state, action) {
 }
 
 export function mapKeyToAction(state, keyEvent) {
-  if (!keyEvent || keyEvent.metaKey || keyEvent.ctrlKey || keyEvent.altKey) {
+  if (!keyEvent) return null;
+  const key = keyEvent.key;
+  const mod = Boolean(keyEvent.metaKey || keyEvent.ctrlKey);
+
+  if (mod && !keyEvent.altKey && !keyEvent.shiftKey && String(key || "").toLowerCase() === "k") {
+    return { type: "PALETTE_TOGGLE" };
+  }
+
+  if (state.palette?.tag === "Open") {
+    if (key === "Escape") return { type: "PALETTE_CLOSE" };
     return null;
   }
-  const key = keyEvent.key;
+
+  if (mod || keyEvent.altKey) {
+    return null;
+  }
+
   if (key === "Escape") {
+    if (!keyEvent.inEditable && state.selectedIds?.length > 0 && state.view.tag === "Queue") {
+      return { type: "BULK_CLEAR" };
+    }
     return { type: "CLOSE_OR_BACK" };
   }
   if (keyEvent.inEditable) {
@@ -309,19 +566,32 @@ export function mapKeyToAction(state, keyEvent) {
   if (state.view.tag === "Queue") {
     const list = visibleThreads(state);
     const active = list[state.selectedIndex] || null;
+    const isTrash = state.view.bucket === "trash";
     if (key === "j") return { type: "MOVE_SELECTION", delta: 1 };
     if (key === "k") return { type: "MOVE_SELECTION", delta: -1 };
     if (key === "Enter" && active) return { type: "OPEN_THREAD", id: active.id };
-    if (key === "c" && active) return { type: "COMMAND_THREAD", id: active.id, action: "claim" };
-    if (key === "s" && active) return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
-    if (key === "e" && active) return { type: "COMMAND_THREAD", id: active.id, action: "settle" };
+    if (!isTrash && active) {
+      if (key === "x") return { type: "BULK_TOGGLE", id: active.id };
+      if (key === "c") return { type: "COMMAND_THREAD", id: active.id, action: "claim" };
+      if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
+      if (key === "e") return { type: "COMMAND_THREAD", id: active.id, action: "settle" };
+      if (key === "Delete" || key === "Backspace" || key === "#") {
+        return { type: "TRASH_REQUEST", id: active.id };
+      }
+    }
     return null;
   }
 
   if (state.view.tag === "Thread") {
-    if (key === "c") return { type: "COMMAND_THREAD", id: state.view.id, action: "claim" };
-    if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
-    if (key === "e") return { type: "COMMAND_THREAD", id: state.view.id, action: "settle" };
+    const isTrashed = state.trashedThreads?.some((t) => t.id === state.view.id);
+    if (!isTrashed) {
+      if (key === "c") return { type: "COMMAND_THREAD", id: state.view.id, action: "claim" };
+      if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
+      if (key === "e") return { type: "COMMAND_THREAD", id: state.view.id, action: "settle" };
+      if (key === "Delete" || key === "Backspace" || key === "#") {
+        return { type: "TRASH_REQUEST", id: state.view.id };
+      }
+    }
   }
 
   return null;

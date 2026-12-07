@@ -1,6 +1,6 @@
 // Postbox Web PWA service worker: network-first shell, uncached API and immutable paintings.
 
-const CACHE_NAME = "postbox-pwa-v2";
+const CACHE_NAME = "postbox-pwa-v3";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -11,6 +11,9 @@ const SHELL_ASSETS = [
   "./src/state.js",
   "./src/api.js",
   "./src/renderers.js",
+  "./src/palette.js",
+  "./src/diff.js",
+  "./src/tap-guard.js",
   "./src/calm.js",
   "./src/calm-pick.js",
   "./src/paintings.js",

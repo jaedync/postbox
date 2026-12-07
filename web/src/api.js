@@ -106,6 +106,7 @@ export function normalizeArtifact(raw, extras = {}) {
     server_rev: meta.server_rev ?? 0,
     artifact_rev: revision.rev ?? meta.current_rev ?? 1,
     rev: revision.rev ?? meta.current_rev ?? 1,
+    current_rev: meta.current_rev ?? revision.rev ?? 1,
     thread_id: meta.thread_id ?? null,
     private: Boolean(meta.private),
     author: meta.author,
@@ -328,7 +329,8 @@ function buildDemoFixtures() {
         artifact: {
           id: "art-report-1",
           kind: "markdown",
-          artifact_rev: 1,
+          artifact_rev: 2,
+          current_rev: 2,
           markdown: [
             "# Storage Latency Audit",
             "",
@@ -351,6 +353,58 @@ function buildDemoFixtures() {
             "| p95 | 18.4 ms | 4.2 ms |",
             "| p99 | 41.0 ms | 8.9 ms |",
           ].join("\n"),
+          revisions: [
+            {
+              rev: 1,
+              created_at: now - 3600,
+              author: "perf-agent",
+              via: "agent",
+              body_text: [
+                "# Storage Latency Audit",
+                "",
+                "Initial benchmark run showed write contention under 16 concurrent workers.",
+                "",
+                "## Key findings",
+                "",
+                "- p50 write latency measured **1.4 ms** with default deferred transactions.",
+                "- p95 latency spiked to **18.4 ms** during WAL checkpoint stalls.",
+                "- Reference spec: [SQLite WAL documentation](https://www.sqlite.org/wal.html).",
+                "",
+                "```sql",
+                "PRAGMA journal_mode = WAL;",
+                "PRAGMA busy_timeout = 2000;",
+                "```",
+              ].join("\n"),
+            },
+            {
+              rev: 2,
+              created_at: now - 540,
+              author: "perf-agent",
+              via: "agent",
+              body_text: [
+                "# Storage Latency Audit",
+                "",
+                "Switching thread transitions to explicit `BEGIN IMMEDIATE` transactions eliminated retry storms under load.",
+                "",
+                "## Key findings",
+                "",
+                "- p50 write latency held steady at **1.1 ms** across 16 concurrent workers.",
+                "- p95 latency dropped from **18.4 ms** to **4.2 ms**.",
+                "- Reference spec: [SQLite WAL documentation](https://www.sqlite.org/wal.html).",
+                "",
+                "```sql",
+                "PRAGMA journal_mode = WAL;",
+                "PRAGMA busy_timeout = 5000;",
+                "```",
+                "",
+                "| Percentile | Before | After |",
+                "| --- | --- | --- |",
+                "| p50 | 1.4 ms | 1.1 ms |",
+                "| p95 | 18.4 ms | 4.2 ms |",
+                "| p99 | 41.0 ms | 8.9 ms |",
+              ].join("\n"),
+            },
+          ],
           comments: [
             {
               id: "c-1",
@@ -509,6 +563,69 @@ function buildDemoFixtures() {
         },
       },
     ],
+    trashedThreads: [
+      {
+        id: "t-old-draft",
+        slug: "deprecated-cache-note",
+        title: "Deprecated cache sizing draft",
+        artifact_kind: "markdown",
+        artifact_id: "art-old-draft",
+        summary: "Replaced by Q4 storage latency audit.",
+        record: {
+          state: { phase: "settled" },
+          approval: { pending: false, approved_by: null },
+        },
+        created_at: now - 86400 * 6,
+        updated_at: now - 86400 * 4,
+        trashed_at: now - 86400 * 3,
+        purge_at: now + 86400 * 27,
+        trashed_by: "owner",
+        messages: [],
+        artifact: {
+          id: "art-old-draft",
+          kind: "markdown",
+          artifact_rev: 1,
+          markdown: "# Deprecated Cache Draft\n\nSuperseded by the Q4 storage latency audit.",
+          comments: [],
+        },
+      },
+    ],
+    devices: [
+      {
+        user_code: "PB42-K9",
+        label: "workstation-cli",
+        scope: "agent",
+        principal_id: "agent-workstation",
+        created_at: now - 90,
+        expires_at: now + 510,
+      },
+    ],
+    tokens: [
+      {
+        id: "tok-demo-1",
+        scope: "human",
+        principal_id: "owner",
+        label: "primary-browser",
+        created_at: now - 86400 * 12,
+        status: { status: "active" },
+      },
+      {
+        id: "tok-demo-2",
+        scope: "agent",
+        principal_id: "agent-ci",
+        label: "release-runner",
+        created_at: now - 86400 * 2,
+        status: { status: "active" },
+      },
+    ],
+    adminStatus: {
+      mode: "local",
+      version: "0.3.0",
+      uptime_secs: 4210,
+      db_bytes: 245760,
+      paintings_count: 147,
+      push_enabled: false,
+    },
   };
 }
 
@@ -547,12 +664,145 @@ export function createApiClient({
     let cursor = 1;
 
     const findThreadByArtifact = (id) =>
-      db.threads.find((x) => x.artifact?.id === id || x.artifact_id === id || x.id === id);
+      db.threads.find((x) => x.artifact?.id === id || x.artifact_id === id || x.id === id) ||
+      db.trashedThreads.find((x) => x.artifact?.id === id || x.artifact_id === id || x.id === id);
 
     return {
       isDemo: true,
       async listThreads() {
         return structuredClone(db.threads);
+      },
+      async listTrash() {
+        return {
+          threads: structuredClone(db.trashedThreads),
+          artifacts: [],
+        };
+      },
+      async trashThread(threadId) {
+        const idx = db.threads.findIndex((x) => x.id === threadId);
+        if (idx < 0) throw new Error(`Thread ${threadId} not found`);
+        const now = Math.floor(Date.now() / 1000);
+        const [removed] = db.threads.splice(idx, 1);
+        const trashed = {
+          ...removed,
+          trashed_at: now,
+          purge_at: now + 2592000,
+          trashed_by: "owner",
+        };
+        db.trashedThreads.unshift(trashed);
+        return { ok: true, id: threadId, trashed_at: trashed.trashed_at, purge_at: trashed.purge_at };
+      },
+      async restoreThread(threadId) {
+        const idx = db.trashedThreads.findIndex((x) => x.id === threadId);
+        if (idx < 0) throw new Error(`Trashed thread ${threadId} not found`);
+        const [item] = db.trashedThreads.splice(idx, 1);
+        delete item.trashed_at;
+        delete item.purge_at;
+        delete item.trashed_by;
+        db.threads.unshift(item);
+        return { ok: true, id: threadId };
+      },
+      async purgeThread(threadId) {
+        const prevLen = db.trashedThreads.length + db.threads.length;
+        db.trashedThreads = db.trashedThreads.filter((x) => x.id !== threadId);
+        db.threads = db.threads.filter((x) => x.id !== threadId);
+        if (db.trashedThreads.length + db.threads.length === prevLen) {
+          throw new Error(`Thread ${threadId} not found`);
+        }
+        return { ok: true, id: threadId, purged: true };
+      },
+      async getArtifactRevisions(artifactId) {
+        const t = findThreadByArtifact(artifactId);
+        const art = t?.artifact;
+        const revisions = Array.isArray(art?.revisions)
+          ? structuredClone(art.revisions)
+          : art
+            ? [
+                {
+                  rev: art.artifact_rev ?? 1,
+                  created_at: t.updated_at,
+                  author: "agent",
+                  via: "agent",
+                  body_text: art.markdown || "",
+                  payload: {},
+                },
+              ]
+            : [];
+        return {
+          artifact_id: art?.id ?? artifactId,
+          current_rev: art?.current_rev ?? art?.artifact_rev ?? (revisions.length || 1),
+          revisions,
+        };
+      },
+      async listPendingDevices() {
+        return { devices: structuredClone(db.devices) };
+      },
+      async approveDevice(userCode, opts = {}) {
+        const code = String(userCode || "").trim().toUpperCase();
+        const idx = db.devices.findIndex((d) => d.user_code === code);
+        if (idx < 0) throw new Error(`Unknown device code ${code}`);
+        const [dev] = db.devices.splice(idx, 1);
+        const now = Math.floor(Date.now() / 1000);
+        const tokId = `tok-demo-${Date.now()}`;
+        const scope = opts.scope || dev.scope || "agent";
+        db.tokens.push({
+          id: tokId,
+          scope,
+          principal_id: opts.principal_id || dev.principal_id || `${scope}-${dev.label}`,
+          label: opts.label || dev.label,
+          created_at: now,
+          status: { status: "active" },
+        });
+        return { status: "approved", user_code: code, token_id: tokId, scope };
+      },
+      async denyDevice(userCode) {
+        const code = String(userCode || "").trim().toUpperCase();
+        const idx = db.devices.findIndex((d) => d.user_code === code);
+        if (idx < 0) throw new Error(`Unknown device code ${code}`);
+        db.devices.splice(idx, 1);
+        return { status: "denied", user_code: code };
+      },
+      async listTokens() {
+        return structuredClone(db.tokens);
+      },
+      async createToken({ scope = "agent", label = "token", principal_id = "" } = {}) {
+        const cleanLabel = String(label || "").trim();
+        if (!cleanLabel) throw new Error("Label is required");
+        const now = Math.floor(Date.now() / 1000);
+        const id = `tok-demo-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const resolvedPrincipal = String(principal_id || "").trim() || `${scope}-${cleanLabel}`;
+        const token = `pb_demo_${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 10)}`;
+        db.tokens.push({
+          id,
+          scope,
+          principal_id: resolvedPrincipal,
+          label: cleanLabel,
+          created_at: now,
+          status: { status: "active" },
+        });
+        return {
+          id,
+          token,
+          scope,
+          principal_id: resolvedPrincipal,
+          label: cleanLabel,
+          created_at: now,
+        };
+      },
+      async revokeToken(tokenId) {
+        const rec = db.tokens.find((t) => t.id === tokenId);
+        if (!rec) throw new Error("Token not found");
+        const now = Math.floor(Date.now() / 1000);
+        rec.status = { status: "revoked", revoked_at: now };
+        return { id: tokenId, status: "revoked", revoked_at: now };
+      },
+      async getAdminStatus() {
+        return {
+          ...db.adminStatus,
+          threads_total: db.threads.length,
+          artifacts_total: db.threads.filter((t) => t.artifact).length,
+          trash_total: db.trashedThreads.length,
+        };
       },
       async listArtifacts(params = {}) {
         let items = db.threads
@@ -788,6 +1038,111 @@ export function createApiClient({
     isDemo: false,
     async listThreads() {
       return requestJson("/api/threads");
+    },
+    async listTrash() {
+      try {
+        const data = await requestJson("/api/trash");
+        return {
+          threads: Array.isArray(data?.threads) ? data.threads : [],
+          artifacts: Array.isArray(data?.artifacts) ? data.artifacts : [],
+        };
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) {
+          return { threads: [], artifacts: [] };
+        }
+        throw err;
+      }
+    },
+    async trashThread(threadId) {
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/trash`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    },
+    async restoreThread(threadId) {
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/restore`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    },
+    async purgeThread(threadId) {
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}?now=1`, {
+        method: "DELETE",
+      });
+    },
+    async getArtifactRevisions(artifactId) {
+      try {
+        const data = await requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/revisions`);
+        const revisions = Array.isArray(data?.revisions) ? data.revisions : [];
+        return {
+          artifact_id: data?.artifact_id ?? artifactId,
+          current_rev: data?.current_rev ?? (revisions.length ? revisions[revisions.length - 1].rev : 1),
+          revisions,
+        };
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) {
+          return { artifact_id: artifactId, current_rev: 1, revisions: [] };
+        }
+        throw err;
+      }
+    },
+    async listPendingDevices() {
+      try {
+        const data = await requestJson("/api/auth/devices");
+        return { devices: Array.isArray(data?.devices) ? data.devices : [] };
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) {
+          return { devices: [], unsupported: true };
+        }
+        throw err;
+      }
+    },
+    async approveDevice(userCode, opts = {}) {
+      const payload = { user_code: String(userCode || "").trim().toUpperCase() };
+      if (opts?.scope) payload.scope = opts.scope;
+      if (opts?.label) payload.label = opts.label;
+      if (opts?.principal_id) payload.principal_id = opts.principal_id;
+      return requestJson("/api/auth/device/approve", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    async denyDevice(userCode) {
+      return requestJson("/api/auth/device/deny", {
+        method: "POST",
+        body: JSON.stringify({ user_code: String(userCode || "").trim().toUpperCase() }),
+      });
+    },
+    async listTokens() {
+      const data = await requestJson("/api/tokens");
+      if (Array.isArray(data)) return data;
+      if (Array.isArray(data?.tokens)) return data.tokens;
+      return [];
+    },
+    async createToken({ scope, label, principal_id } = {}) {
+      const payload = { scope, label };
+      if (principal_id && String(principal_id).trim()) {
+        payload.principal_id = String(principal_id).trim();
+      }
+      return requestJson("/api/tokens", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    async revokeToken(tokenId) {
+      return requestJson(`/api/tokens/${encodeURIComponent(tokenId)}`, {
+        method: "DELETE",
+      });
+    },
+    async getAdminStatus() {
+      try {
+        return await requestJson("/api/admin/status");
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) {
+          return null;
+        }
+        throw err;
+      }
     },
     async listArtifacts(params = {}) {
       const qs = new URLSearchParams();

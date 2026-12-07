@@ -336,3 +336,173 @@ test("normalizeArtifact converts server ArtifactWithRevision payloads for form, 
   assert.equal(normalizeGalleryAction("picked"), "pick");
   assert.equal(normalizeGalleryAction("removed"), "remove");
 });
+
+test("live api client calls trash, revisions, device login, token admin, and server status endpoints", async () => {
+  const requests = [];
+  const fetchImpl = async (url, opts = {}) => {
+    requests.push({
+      url,
+      method: opts.method || "GET",
+      headers: opts.headers || {},
+      body: opts.body ? JSON.parse(opts.body) : null,
+    });
+    if (url === "/api/trash") {
+      return makeJsonResponse(200, { threads: [{ id: "t-old", trashed_at: 100, purge_at: 200 }], artifacts: [] });
+    }
+    if (url === "/api/threads/t-1/trash") {
+      return makeJsonResponse(200, { ok: true, id: "t-1", trashed_at: 500, purge_at: 500 + 2592000 });
+    }
+    if (url === "/api/threads/t-1/restore") {
+      return makeJsonResponse(200, { ok: true, id: "t-1" });
+    }
+    if (url === "/api/threads/t-1?now=1" && opts.method === "DELETE") {
+      return makeJsonResponse(200, { ok: true, id: "t-1", purged: true });
+    }
+    if (url === "/api/artifacts/art-md/revisions") {
+      return makeJsonResponse(200, {
+        artifact_id: "art-md",
+        current_rev: 2,
+        revisions: [
+          { rev: 1, body_text: "# v1", created_at: 100 },
+          { rev: 2, body_text: "# v2", created_at: 200 },
+        ],
+      });
+    }
+    if (url === "/api/auth/devices") {
+      return makeJsonResponse(200, {
+        devices: [{ user_code: "AB12-CD", label: "cli", scope: "agent", created_at: 100, expires_at: 700 }],
+      });
+    }
+    if (url === "/api/auth/device/approve") {
+      return makeJsonResponse(200, { status: "approved", user_code: "AB12-CD" });
+    }
+    if (url === "/api/auth/device/deny") {
+      return makeJsonResponse(200, { status: "denied", user_code: "XY99-ZZ" });
+    }
+    if (url === "/api/tokens" && (opts.method || "GET") === "GET") {
+      return makeJsonResponse(200, [
+        { id: "tok-1", scope: "human", label: "owner", principal_id: "owner", status: { status: "active" } },
+      ]);
+    }
+    if (url === "/api/tokens" && opts.method === "POST") {
+      return makeJsonResponse(201, {
+        id: "tok-2",
+        token: "pb_secret_once",
+        scope: "agent",
+        label: "bot",
+        principal_id: "agent-bot",
+        created_at: 300,
+      });
+    }
+    if (url === "/api/tokens/tok-1" && opts.method === "DELETE") {
+      return makeJsonResponse(200, { id: "tok-1", status: "revoked" });
+    }
+    if (url === "/api/admin/status") {
+      return makeJsonResponse(200, {
+        mode: "hub",
+        version: "0.3.0",
+        uptime_secs: 600,
+        db_bytes: 65536,
+        threads_total: 4,
+        artifacts_total: 4,
+        trash_total: 1,
+        paintings_count: 147,
+        push_enabled: false,
+      });
+    }
+    return makeJsonResponse(404, { error: "not found" });
+  };
+
+  const api = createApiClient({ demoMode: false, getToken: () => "tok-human", fetchImpl });
+
+  const trash = await api.listTrash();
+  assert.equal(trash.threads.length, 1);
+
+  const trashed = await api.trashThread("t-1");
+  assert.equal(trashed.ok, true);
+  assert.equal(requests[1].method, "POST");
+
+  const restored = await api.restoreThread("t-1");
+  assert.equal(restored.ok, true);
+
+  const purged = await api.purgeThread("t-1");
+  assert.equal(purged.purged, true);
+
+  const revs = await api.getArtifactRevisions("art-md");
+  assert.equal(revs.revisions.length, 2);
+
+  const devs = await api.listPendingDevices();
+  assert.equal(devs.devices[0].user_code, "AB12-CD");
+
+  await api.approveDevice("AB12-CD", { scope: "agent" });
+  await api.denyDevice("XY99-ZZ");
+
+  const tokens = await api.listTokens();
+  assert.equal(tokens.length, 1);
+
+  const minted = await api.createToken({ scope: "agent", label: "bot", principal_id: "agent-bot" });
+  assert.equal(minted.token, "pb_secret_once");
+
+  const revoked = await api.revokeToken("tok-1");
+  assert.equal(revoked.status, "revoked");
+
+  const status = await api.getAdminStatus();
+  assert.equal(status.mode, "hub");
+  assert.equal(status.paintings_count, 147);
+});
+
+test("live api client falls back gracefully when admin status or trash returns 404 on older servers", async () => {
+  const api = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-human",
+    fetchImpl: async () => makeJsonResponse(404, { error: "not found" }),
+  });
+
+  const status = await api.getAdminStatus();
+  assert.equal(status, null);
+
+  const trash = await api.listTrash();
+  assert.deepEqual(trash, { threads: [], artifacts: [] });
+
+  const revs = await api.getArtifactRevisions("art-1");
+  assert.deepEqual(revs, { artifact_id: "art-1", current_rev: 1, revisions: [] });
+});
+
+test("demo mode supports trash, restore, purge, 2-revision report, device approval, and token lifecycle", async () => {
+  const api = createApiClient({ demoMode: true });
+
+  const revs = await api.getArtifactRevisions("art-report-1");
+  assert.equal(revs.revisions.length, 2);
+  assert.equal(revs.current_rev, 2);
+
+  const beforeTrash = await api.listTrash();
+  const initialTrashCount = beforeTrash.threads.length;
+
+  await api.trashThread("t-report");
+  const afterTrash = await api.listTrash();
+  assert.equal(afterTrash.threads.length, initialTrashCount + 1);
+  assert.equal((await api.listThreads()).some((t) => t.id === "t-report"), false);
+
+  await api.restoreThread("t-report");
+  assert.equal((await api.listThreads()).some((t) => t.id === "t-report"), true);
+
+  await api.trashThread("t-report");
+  await api.purgeThread("t-report");
+  assert.equal((await api.listTrash()).threads.some((t) => t.id === "t-report"), false);
+
+  const devs = await api.listPendingDevices();
+  assert.ok(devs.devices.length >= 1);
+  const code = devs.devices[0].user_code;
+  await api.approveDevice(code);
+  assert.equal((await api.listPendingDevices()).devices.some((d) => d.user_code === code), false);
+
+  const created = await api.createToken({ scope: "read", label: "readonly-demo" });
+  assert.ok(created.token.startsWith("pb_demo_"));
+  const tokens = await api.listTokens();
+  assert.ok(tokens.some((t) => t.id === created.id));
+  await api.revokeToken(created.id);
+
+  const status = await api.getAdminStatus();
+  assert.equal(status.mode, "local");
+  assert.ok(status.paintings_count > 0);
+});

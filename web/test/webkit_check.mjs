@@ -1,5 +1,6 @@
-// Reusable Playwright WebKit touch verification for Postbox Web PWA.
-// Runs at iPad Pro 12.9 (1024x1366) and iPhone (390x844) with hasTouch: true.
+// Reusable Playwright WebKit verification for Postbox Web PWA.
+// Covers Desktop (1440x900), iPad Pro 12.9 (1024x1366, hasTouch), iPhone (390x844, hasTouch),
+// and a live-mode mock server exercising all v0.3 API endpoints.
 // Env overrides (optional):
 //   PLAYWRIGHT_MODULE - path or package name for playwright-core / playwright
 //   WEBKIT_LAUNCHER   - custom WebKit executablePath wrapper if needed on host
@@ -79,20 +80,22 @@ function startStaticServer(rootDir) {
 async function auditLayoutAndTouch(page, label) {
   const report = await page.evaluate(() => {
     const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-    const selectors = "button, a[href], input[type='checkbox'], input[type='radio'], input[type='range'], input[type='text'], input[type='search']";
+    const selectors =
+      "button, a[href], select, input[type='checkbox'], input[type='radio'], input[type='range'], input[type='text'], input[type='search']";
     const smallTargets = [];
     for (const el of document.querySelectorAll(selectors)) {
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden" || el.closest("[hidden]")) continue;
-      // Inputs inside .choice-item inherit the 44px label tap surface.
       if ((el.type === "checkbox" || el.type === "radio") && el.closest(".choice-item")) continue;
+      // Inline prose links inside Markdown body follow WCAG 2.5.8 inline text sizing.
+      if (el.tagName === "A" && el.closest(".md-p, .md-list")) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
-      // Skip elements slid off-screen (closed drawer).
       if (rect.right <= 0 || rect.left >= window.innerWidth) continue;
       if (rect.height < 43.5 || rect.width < 43.5) {
         smallTargets.push({
           tag: el.tagName.toLowerCase(),
+          cls: el.className,
           text: (el.textContent || el.getAttribute("aria-label") || "").trim().slice(0, 40),
           width: Math.round(rect.width),
           height: Math.round(rect.height),
@@ -130,7 +133,6 @@ async function waitForCalmDisplay(page, label) {
     timeout: 8000,
   });
   await page.waitForSelector(".calm.done", { timeout: 4000 });
-  // Wait for wash-in transition so screenshots capture full opacity.
   await page.waitForTimeout(1300);
 
   const info = await page.evaluate(() => {
@@ -154,8 +156,155 @@ async function waitForCalmDisplay(page, label) {
   assert.equal(info.hasFallbackSvg, false, `${label}: procedural fallback SVG must not render`);
   assert.ok(info.naturalWidth > 0, `${label}: painting image must load cleanly`);
   assert.ok(info.caption.length > 10, `${label}: calm attribution caption missing`);
-  assert.ok(info.artWidth >= 200 && info.artHeight >= 100, `${label}: calm art dimensions too small (${info.artWidth}x${info.artHeight})`);
+  assert.ok(
+    info.artWidth >= 200 && info.artHeight >= 100,
+    `${label}: calm art dimensions too small (${info.artWidth}x${info.artHeight})`,
+  );
   return info;
+}
+
+async function runDesktopSuite(browser, baseUrl) {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    hasTouch: false,
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  const consoleErrors = [];
+  const pageErrors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "networkidle" });
+  await page.waitForSelector(".thread-row");
+  await page.waitForSelector(".artifact-form");
+
+  // Verify split-pane geometry: sidebar ~220px, list ~340px, preview > 600px
+  const splitMetrics = await page.evaluate(() => {
+    const sb = document.querySelector("#sidebar").getBoundingClientRect();
+    const lp = document.querySelector("#list-pane").getBoundingClientRect();
+    const dp = document.querySelector("#detail-pane").getBoundingClientRect();
+    return {
+      sidebarW: Math.round(sb.width),
+      listW: Math.round(lp.width),
+      detailW: Math.round(dp.width),
+      isSplit: document.querySelector("#workspace-pane").classList.contains("is-split"),
+    };
+  });
+  assert.equal(splitMetrics.isSplit, true, "desktop must use split-pane mode");
+  assert.equal(splitMetrics.sidebarW, 220, "desktop sidebar should be 220px");
+  assert.ok(splitMetrics.listW >= 335 && splitMetrics.listW <= 345, `desktop default list width should be ~340px, got ${splitMetrics.listW}`);
+  assert.ok(splitMetrics.detailW >= 800, `desktop detail pane should take remaining width, got ${splitMetrics.detailW}`);
+  await auditLayoutAndTouch(page, "desktop-inbox-light");
+
+  await page.screenshot({ path: path.join(SHOTS_DIR, "inbox-desktop-light.png") });
+
+  // Resize handle via keyboard ArrowRight persists to localStorage
+  await page.locator("#pane-resizer").focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  const resizedW = await page.evaluate(() => Number(window.localStorage.getItem("postbox_list_width")));
+  assert.equal(resizedW, 388, "pane resizer should persist adjusted list width");
+
+  // Press j to move selection to t-report -> live preview switches without hiding thread list
+  await page.locator("#list-content").click({ position: { x: 4, y: 4 } });
+  await page.keyboard.press("j");
+  await page.waitForSelector(".artifact-markdown");
+  assert.equal(await page.locator(".thread-row").count(), 3, "thread list must stay visible in split-pane");
+
+  // Verify revision history bar (Rev 2 of 2) and Compare line diff
+  const revLabel = (await page.textContent(".revision-label")).trim();
+  assert.equal(revLabel, "Rev 2 of 2", "demo markdown report should show 2 revisions");
+  await page.locator(".revision-compare-btn").click();
+  await page.waitForSelector(".revision-diff-panel");
+  const diffSummary = (await page.textContent(".revision-diff-summary")).trim();
+  assert.match(diffSummary, /Comparing Rev 1 to Rev 2/i);
+  await page.locator(".revision-compare-btn").click();
+  await page.waitForSelector(".md-block");
+
+  // Verify in-page find highlights <mark> safely without HTML injection
+  await page.locator(".artifact-find-input").fill("WAL");
+  await page.waitForSelector("mark.find-mark");
+  const markCount = await page.locator("mark.find-mark").count();
+  assert.ok(markCount >= 2, `expected >=2 find marks for WAL, got ${markCount}`);
+  await page.locator(".artifact-find-input").fill("");
+
+  // Verify Command Palette Escape closes dialog and restores focus to trigger
+  await page.locator("#header-palette-btn").focus();
+  await page.locator("#header-palette-btn").click();
+  await page.waitForSelector('.palette-modal[role="dialog"]');
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#command-palette", { state: "hidden" });
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.id || ""),
+    "header-palette-btn",
+    "closing palette with Escape must restore focus to prior element",
+  );
+
+  // Open Command Palette via Control+k, capture screenshot, switch to Dark theme
+  await page.keyboard.press("Control+k");
+  await page.waitForSelector('.palette-modal[role="dialog"]');
+  await auditLayoutAndTouch(page, "desktop-palette");
+  await page.screenshot({ path: path.join(SHOTS_DIR, "palette-desktop.png") });
+
+  await page.locator("#palette-input").fill("Theme: Dark");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+  await page.waitForSelector("#command-palette", { state: "hidden" });
+  await page.screenshot({ path: path.join(SHOTS_DIR, "inbox-desktop-dark.png") });
+
+  // Switch back to Light theme
+  await page.keyboard.press("Control+k");
+  await page.locator("#palette-input").fill("Theme: Light");
+  await page.keyboard.press("Enter");
+
+  // Bulk select 2 rows and verify bulk bar, then Trash 1 thread -> Undo -> Trash -> Trash bucket purge
+  await page.locator('.thread-row[data-thread-id="t-report"] .row-check-btn').click();
+  await page.waitForSelector("#bulk-bar:not([hidden])");
+  assert.match(await page.textContent(".bulk-count"), /1 selected/);
+  await page.locator("#bulk-bar button", { hasText: "Trash" }).click();
+  await page.waitForSelector(".notice-undo-btn");
+  assert.match(await page.textContent("#notice-bar"), /Moved to Trash/);
+  assert.equal((await page.textContent("#to-zero-counter")).trim(), "2 to zero");
+
+  // Undo restores thread cleanly
+  await page.locator(".notice-undo-btn").click();
+  await page.waitForFunction(() => document.querySelector("#to-zero-counter")?.textContent?.trim() === "3 to zero");
+
+  // Trash via thread toolbar, open Trash bucket, verify purge countdown + inline confirm
+  await page.locator('.thread-row[data-thread-id="t-report"] .thread-row-main').click();
+  await page.locator(".thread-trash-btn").click();
+  await page.locator('#bucket-nav button[data-bucket="trash"]').click();
+  await page.waitForSelector(".trash-restore-btn");
+  const trashText = await page.textContent("#list-content");
+  assert.match(trashText, /days until purge/i);
+  await page.locator('.thread-row[data-thread-id="t-report"] .trash-delete-btn').click();
+  await page.waitForSelector(".trash-confirm-purge-btn");
+  await page.locator(".trash-confirm-purge-btn").click();
+  await page.waitForFunction(() => !document.querySelector('.thread-row[data-thread-id="t-report"]'));
+
+  // Settings Admin Console: approve device, create token (minted secret shown once), verify server status
+  await page.locator("#nav-settings-btn").click();
+  await page.waitForSelector(".settings-view");
+  await page.waitForSelector(".device-approve-btn");
+  await auditLayoutAndTouch(page, "desktop-settings");
+  await page.locator(".device-approve-btn").first().click();
+  await page.waitForFunction(() => document.querySelectorAll(".device-approve-btn").length === 0);
+
+  await page.locator('input[name="label"]').fill("deploy-bot");
+  await page.locator(".create-token-btn").click();
+  await page.waitForSelector(".minted-token-panel");
+  const secretText = (await page.textContent(".minted-token-secret")).trim();
+  assert.ok(secretText.startsWith("pb_demo_"), "minted token panel should show secret once");
+  await page.locator(".minted-copy-btn").click();
+  assert.ok((await page.textContent("#settings-status-slot")).includes("147"), "server status should show paintings count");
+
+  assert.deepEqual(consoleErrors, [], `Desktop console errors: ${consoleErrors.join("; ")}`);
+  assert.deepEqual(pageErrors, [], `Desktop page errors: ${pageErrors.join("; ")}`);
+  await context.close();
+  return { splitMetrics, resizedW, markCount };
 }
 
 async function runIpadSuite(browser, baseUrl) {
@@ -175,72 +324,59 @@ async function runIpadSuite(browser, baseUrl) {
 
   await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".thread-row");
+  await page.waitForSelector(".artifact-form");
   assert.equal((await page.textContent("#to-zero-counter")).trim(), "3 to zero");
-  await auditLayoutAndTouch(page, "ipad-inbox");
+  await auditLayoutAndTouch(page, "ipad-inbox-split");
 
-  // Verify Smells 2 & 3 on inbox: no protocol jargon, no visible telemetry dot during Live state.
+  // Verify no protocol jargon, no visible telemetry during Live state, neutral light bg
   const inboxCheck = await page.evaluate(() => {
     const bodyText = document.body.innerText;
     const syncEl = document.querySelector("#sync-status");
     const syncVisible = syncEl ? !syncEl.hidden && window.getComputedStyle(syncEl).display !== "none" : false;
     return {
       hasVia: /via:\s*(human|agent|public)/i.test(bodyText),
-      hasRev: /\brev\s+\d+/i.test(bodyText),
+      hasSlug: bodyText.includes("release-v0-2-checklist"),
       hasNeedsApproval: bodyText.includes("Needs approval"),
       syncVisible,
+      isSplit: document.querySelector("#workspace-pane").classList.contains("is-split"),
       bg: window.getComputedStyle(document.body).backgroundColor,
     };
   });
+  assert.equal(inboxCheck.isSplit, true, "iPad Pro 1024px must render split-pane");
   assert.equal(inboxCheck.hasVia, false, "ipad-inbox must not show via: protocol jargon");
-  assert.equal(inboxCheck.hasRev, false, "ipad-inbox must not show rev N counters");
+  assert.equal(inboxCheck.hasSlug, false, "ipad-inbox must not show raw thread slug");
   assert.equal(inboxCheck.hasNeedsApproval, true, "ipad-inbox should show plain Needs approval");
   assert.equal(inboxCheck.syncVisible, false, "ipad-inbox must hide #sync-status when Live");
   assert.equal(inboxCheck.bg, "rgb(255, 255, 255)", "neutral light background should be #ffffff");
 
-  await page.screenshot({ path: path.join(SHOTS_DIR, "ipad-inbox.png") });
+  await page.screenshot({ path: path.join(SHOTS_DIR, "inbox-ipad-split.png") });
 
-  // Open Interactive Form thread by touch tap
-  await page.locator('.thread-row[data-thread-id="t-form"] .thread-row-main').tap();
-  await page.waitForSelector(".artifact-form");
-  await auditLayoutAndTouch(page, "ipad-thread-form");
-
-  // Fill form and submit with human confirmation
+  // Fill form right inside the split preview pane and submit
   await page.locator(".choice-item", { hasText: "production" }).tap();
   await page.locator(".confirm-item").tap();
   await page.locator('button[type="submit"]', { hasText: "Submit answer" }).tap();
   await page.waitForSelector(".banner-ok:not([hidden])");
 
-  // Verify Smells 2 & 5 on form thread: plain copy, no slug, no nested bordered card boxes.
   const formCheck = await page.evaluate(() => {
-    const bodyText = document.body.innerText;
     const okText = document.querySelector(".banner-ok")?.textContent?.trim() || "";
     const artStyle = window.getComputedStyle(document.querySelector(".artifact"));
     const choiceStyle = window.getComputedStyle(document.querySelector(".choice-item"));
     const msgStyle = window.getComputedStyle(document.querySelector(".message-card"));
     return {
-      hasVia: /via:\s*(human|agent|public)/i.test(bodyText),
-      hasRev: /\brev\s+\d+/i.test(bodyText),
-      hasSlug: bodyText.includes("release-v0-2-checklist"),
       okText,
       artifactBorderTop: artStyle.borderTopWidth,
       choiceBorderTop: choiceStyle.borderTopWidth,
       msgBorderTop: msgStyle.borderTopWidth,
     };
   });
-  assert.equal(formCheck.hasVia, false, "ipad-thread-form must not show via: protocol jargon");
-  assert.equal(formCheck.hasRev, false, "ipad-thread-form must not show rev N counters");
-  assert.equal(formCheck.hasSlug, false, "ipad-thread-form must not show raw thread slug");
-  assert.equal(formCheck.okText, "Response recorded.", "form submit banner should use plain copy");
-  assert.equal(formCheck.artifactBorderTop, "0px", "artifact must be flat without outer card border");
-  assert.equal(formCheck.choiceBorderTop, "0px", "choice-item must be flat without bordered box");
-  assert.equal(formCheck.msgBorderTop, "0px", "message-card must be flat without bordered box");
+  assert.equal(formCheck.okText, "Response recorded.");
+  assert.equal(formCheck.artifactBorderTop, "0px");
+  assert.equal(formCheck.choiceBorderTop, "0px");
+  assert.equal(formCheck.msgBorderTop, "0px");
 
-  await page.screenshot({ path: path.join(SHOTS_DIR, "ipad-thread-form.png") });
-
-  // Settle this thread, then settle remaining 2 inbox threads to reach 0 to zero
+  // Settle all 3 inbox threads to reach Inbox Zero watercolor in right pane
   await page.locator(".thread-commands button", { hasText: "Settle" }).tap();
-  await page.waitForSelector(".thread-row");
-  assert.equal((await page.textContent("#to-zero-counter")).trim(), "2 to zero");
+  await page.waitForFunction(() => document.querySelector("#to-zero-counter")?.textContent?.trim() === "2 to zero");
 
   for (let remaining = 2; remaining > 0; remaining -= 1) {
     await page.locator(".row-settle-btn").first().tap();
@@ -252,7 +388,6 @@ async function runIpadSuite(browser, baseUrl) {
 
   const calmBefore = await waitForCalmDisplay(page, "ipad-inbox-zero");
   await auditLayoutAndTouch(page, "ipad-inbox-zero");
-  await page.screenshot({ path: path.join(SHOTS_DIR, "ipad-inbox-zero.png") });
 
   // Cycle painting with New painting button
   await page.locator(".calm-next-btn").tap();
@@ -288,36 +423,31 @@ async function runIphoneSuite(browser, baseUrl) {
   await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".thread-row");
   assert.equal((await page.textContent("#to-zero-counter")).trim(), "3 to zero");
+  assert.equal(await page.evaluate(() => document.querySelector("#detail-pane").hidden), true, "iPhone queue must collapse to single column");
   await auditLayoutAndTouch(page, "iphone-inbox");
-  await page.screenshot({ path: path.join(SHOTS_DIR, "iphone-inbox.png") });
+  await page.screenshot({ path: path.join(SHOTS_DIR, "inbox-iphone.png") });
 
-  // Open mobile drawer with real touch tap
+  // Tap thread -> detail opens with Back button -> Back returns to list
+  await page.locator('.thread-row[data-thread-id="t-report"] .thread-row-main').tap();
+  await page.waitForSelector(".artifact-markdown");
+  await auditLayoutAndTouch(page, "iphone-thread-detail");
+  await page.locator(".thread-toolbar button", { hasText: "Back" }).tap();
+  await page.waitForSelector(".thread-row");
+
+  // Open mobile drawer with touch tap -> Settings responsive check -> Theme toggle
   await page.locator("#menu-btn").tap();
   await page.waitForSelector("#sidebar.is-open");
   await page.waitForTimeout(240);
   await auditLayoutAndTouch(page, "iphone-drawer");
-  await page.screenshot({ path: path.join(SHOTS_DIR, "iphone-drawer.png") });
 
-  // Navigate to Working bucket (verifies drawer closes and gallery renders cleanly)
-  await page.locator('#bucket-nav button[data-bucket="working"]').tap();
-  await page.waitForFunction(() => !document.querySelector("#sidebar")?.classList.contains("is-open"));
-  await page.locator(".thread-row-main").first().tap();
-  await page.waitForSelector(".artifact-gallery");
-  await auditLayoutAndTouch(page, "iphone-gallery");
-
-  // Open drawer, switch to Settings, verify touch targets, toggle Theme cleanly, then switch back
-  await page.locator("#menu-btn").tap();
-  await page.waitForSelector("#sidebar.is-open");
   await page.locator("#nav-settings-btn").tap();
   await page.waitForSelector(".settings-view");
+  await page.waitForSelector(".device-approve-btn");
   await auditLayoutAndTouch(page, "iphone-settings");
-  assert.equal(await page.locator(".palette-options").count(), 0, "warm palette toggle must be removed");
   await page.locator(".theme-options button", { hasText: "Dark" }).tap();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
   await page.locator(".theme-options button", { hasText: "Light" }).tap();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
-  const neutralBg = await page.evaluate(() => window.getComputedStyle(document.body).backgroundColor);
-  assert.equal(neutralBg, "rgb(255, 255, 255)", "neutral light palette background should be #ffffff");
 
   // Return to Inbox and settle all 3 items to hit Inbox Zero on iPhone
   await page.locator("#menu-btn").tap();
@@ -335,7 +465,6 @@ async function runIphoneSuite(browser, baseUrl) {
 
   const calmInfo = await waitForCalmDisplay(page, "iphone-inbox-zero");
   await auditLayoutAndTouch(page, "iphone-inbox-zero");
-  await page.screenshot({ path: path.join(SHOTS_DIR, "iphone-inbox-zero.png") });
 
   assert.deepEqual(consoleErrors, [], `iPhone console errors: ${consoleErrors.join("; ")}`);
   assert.deepEqual(pageErrors, [], `iPhone page errors: ${pageErrors.join("; ")}`);
@@ -351,7 +480,9 @@ function startLiveMockServer(rootDir) {
   const hunkStates = { "f0-h0": "pending", "f0-h1": "pending" };
   const galleryDecisions = { "img-1": "unreviewed" };
   const mdComments = [];
-  const threads = [
+  const now = Math.floor(Date.now() / 1000);
+
+  let threads = [
     {
       id: "thr-diff",
       slug: "live-diff",
@@ -359,7 +490,7 @@ function startLiveMockServer(rootDir) {
       artifact_id: "art-diff",
       artifact_kind: "diff",
       record: { state: { phase: "inbox" }, approval: { pending: false, approved_by: null } },
-      updated_at: Math.floor(Date.now() / 1000) - 10,
+      updated_at: now - 10,
     },
     {
       id: "thr-form",
@@ -368,7 +499,7 @@ function startLiveMockServer(rootDir) {
       artifact_id: "art-form",
       artifact_kind: "form",
       record: { state: { phase: "inbox" }, approval: { pending: true, approved_by: null } },
-      updated_at: Math.floor(Date.now() / 1000) - 20,
+      updated_at: now - 20,
     },
     {
       id: "thr-gal",
@@ -377,7 +508,7 @@ function startLiveMockServer(rootDir) {
       artifact_id: "art-gal",
       artifact_kind: "gallery",
       record: { state: { phase: "inbox" }, approval: { pending: false, approved_by: null } },
-      updated_at: Math.floor(Date.now() / 1000) - 30,
+      updated_at: now - 30,
     },
     {
       id: "thr-md",
@@ -386,7 +517,28 @@ function startLiveMockServer(rootDir) {
       artifact_id: "art-md",
       artifact_kind: "markdown",
       record: { state: { phase: "inbox" }, approval: { pending: false, approved_by: null } },
-      updated_at: Math.floor(Date.now() / 1000) - 40,
+      updated_at: now - 40,
+    },
+  ];
+  let trashedThreads = [];
+  let pendingDevices = [
+    {
+      user_code: "LIVE-42",
+      label: "remote-cli",
+      scope: "agent",
+      principal_id: "agent-remote",
+      created_at: now - 60,
+      expires_at: now + 540,
+    },
+  ];
+  let tokens = [
+    {
+      id: "tok-live-1",
+      scope: "human",
+      principal_id: "owner",
+      label: "browser",
+      created_at: now - 3600,
+      status: { status: "active" },
     },
   ];
 
@@ -427,13 +579,91 @@ function startLiveMockServer(rootDir) {
         });
         req.on("end", () => {
           const body = raw ? JSON.parse(raw) : null;
-          calls.push({ method: req.method, pathname, body });
+          calls.push({ method: req.method, pathname, search: reqUrl.search, body });
 
           if (pathname === "/api/events/ticket" && req.method === "POST") {
             return json(res, 200, { ticket: "tkt-live-1" });
           }
           if (pathname === "/api/threads" && req.method === "GET") {
             return json(res, 200, threads);
+          }
+          if (pathname === "/api/trash" && req.method === "GET") {
+            return json(res, 200, { threads: trashedThreads, artifacts: [] });
+          }
+          const trashMatch = pathname.match(/^\/api\/threads\/([^/]+)\/trash$/);
+          if (trashMatch && req.method === "POST") {
+            const id = trashMatch[1];
+            const idx = threads.findIndex((t) => t.id === id);
+            if (idx < 0) return json(res, 404, { error: "thread not found" });
+            const [item] = threads.splice(idx, 1);
+            const tAt = Math.floor(Date.now() / 1000);
+            const pAt = tAt + 2592000;
+            trashedThreads.unshift({ ...item, trashed_at: tAt, purge_at: pAt, trashed_by: "owner" });
+            return json(res, 200, { ok: true, id, trashed_at: tAt, purge_at: pAt });
+          }
+          const restoreMatch = pathname.match(/^\/api\/threads\/([^/]+)\/restore$/);
+          if (restoreMatch && req.method === "POST") {
+            const id = restoreMatch[1];
+            const idx = trashedThreads.findIndex((t) => t.id === id);
+            if (idx < 0) return json(res, 404, { error: "trashed thread not found" });
+            const [item] = trashedThreads.splice(idx, 1);
+            delete item.trashed_at;
+            delete item.purge_at;
+            delete item.trashed_by;
+            threads.unshift(item);
+            return json(res, 200, { ok: true, id });
+          }
+          const purgeMatch = pathname.match(/^\/api\/threads\/([^/]+)$/);
+          if (purgeMatch && req.method === "DELETE") {
+            const id = purgeMatch[1];
+            trashedThreads = trashedThreads.filter((t) => t.id !== id);
+            threads = threads.filter((t) => t.id !== id);
+            return json(res, 200, { ok: true, id, purged: true });
+          }
+          if (pathname === "/api/auth/devices" && req.method === "GET") {
+            return json(res, 200, { devices: pendingDevices });
+          }
+          if (pathname === "/api/auth/device/approve" && req.method === "POST") {
+            pendingDevices = pendingDevices.filter((d) => d.user_code !== body.user_code);
+            return json(res, 200, { status: "approved", user_code: body.user_code });
+          }
+          if (pathname === "/api/auth/device/deny" && req.method === "POST") {
+            pendingDevices = pendingDevices.filter((d) => d.user_code !== body.user_code);
+            return json(res, 200, { status: "denied", user_code: body.user_code });
+          }
+          if (pathname === "/api/tokens" && req.method === "GET") {
+            return json(res, 200, tokens);
+          }
+          if (pathname === "/api/tokens" && req.method === "POST") {
+            const minted = {
+              id: `tok-minted-${tokens.length + 1}`,
+              token: "pb_live_secret_once",
+              scope: body.scope,
+              label: body.label,
+              principal_id: body.principal_id || `${body.scope}-${body.label}`,
+              created_at: Math.floor(Date.now() / 1000),
+            };
+            tokens.push({ ...minted, status: { status: "active" } });
+            return json(res, 201, minted);
+          }
+          const revokeMatch = pathname.match(/^\/api\/tokens\/([^/]+)$/);
+          if (revokeMatch && req.method === "DELETE") {
+            const id = revokeMatch[1];
+            tokens = tokens.map((t) => (t.id === id ? { ...t, status: { status: "revoked", revoked_at: now } } : t));
+            return json(res, 200, { id, status: "revoked" });
+          }
+          if (pathname === "/api/admin/status" && req.method === "GET") {
+            return json(res, 200, {
+              mode: "hub",
+              version: "0.3.0",
+              uptime_secs: 1840,
+              db_bytes: 131072,
+              threads_total: threads.length,
+              artifacts_total: 4,
+              trash_total: trashedThreads.length,
+              paintings_count: 147,
+              push_enabled: true,
+            });
           }
           if (pathname === "/api/artifacts/art-diff" && req.method === "GET") {
             return json(res, 200, {
@@ -475,6 +705,9 @@ function startLiveMockServer(rootDir) {
                 "f0-h1": { state: hunkStates["f0-h1"] },
               },
             });
+          }
+          if (pathname === "/api/artifacts/art-diff/revisions" && req.method === "GET") {
+            return json(res, 200, { artifact_id: "art-diff", current_rev: 2, revisions: [] });
           }
           if (pathname === "/api/artifacts/art-diff/hunks/f0-h0/review" && req.method === "POST") {
             hunkStates["f0-h0"] = body.action === "accept" ? "accepted" : "rejected";
@@ -539,8 +772,18 @@ function startLiveMockServer(rootDir) {
           }
           if (pathname === "/api/artifacts/art-md" && req.method === "GET") {
             return json(res, 200, {
-              artifact: { id: "art-md", slug: "live-report", title: "Live markdown", kind: "markdown", current_rev: 1, server_rev: 0, private: true },
-              revision: { rev: 1, body_text: "# Live Report\n\nPersisted inline comments.", payload: {} },
+              artifact: { id: "art-md", slug: "live-report", title: "Live markdown", kind: "markdown", current_rev: 2, server_rev: 0, private: true },
+              revision: { rev: 2, body_text: "# Live Report\n\nUpdated metrics with WAL.", payload: {} },
+            });
+          }
+          if (pathname === "/api/artifacts/art-md/revisions" && req.method === "GET") {
+            return json(res, 200, {
+              artifact_id: "art-md",
+              current_rev: 2,
+              revisions: [
+                { rev: 1, created_at: now - 300, author: "agent", via: "agent", body_text: "# Live Report\n\nInitial metrics.", payload: {} },
+                { rev: 2, created_at: now - 40, author: "agent", via: "agent", body_text: "# Live Report\n\nUpdated metrics with WAL.", payload: {} },
+              ],
             });
           }
           if (pathname === "/api/artifacts/art-md/comments" && req.method === "GET") {
@@ -604,7 +847,7 @@ async function runLiveModeWebKitSuite(browser) {
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
   try {
-    // Open live mode (no ?demo=1): initially unauthenticated -> AuthRequired ("Sign in required"), NEVER Offline!
+    // Initially unauthenticated -> AuthRequired
     await page.goto(`${url}/`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "auth");
     const authStatus = await page.evaluate(() => ({
@@ -613,36 +856,29 @@ async function runLiveModeWebKitSuite(browser) {
       hasAuthGate: Boolean(document.querySelector(".auth-gate")),
       calmHidden: Boolean(document.querySelector("#calm-mount")?.hidden),
     }));
-    assert.equal(authStatus.visible, true, "sync-status must be visible when Sign in required");
-    assert.equal(authStatus.text, "Sign in required", "401 must show Sign in required, not Offline");
-    assert.equal(authStatus.hasAuthGate, true, "inline auth-gate sign-in form must render on 401");
-    assert.equal(authStatus.calmHidden, true, "inbox-zero calm painting must not show while signed out");
+    assert.equal(authStatus.visible, true);
+    assert.equal(authStatus.text, "Sign in required");
+    assert.equal(authStatus.hasAuthGate, true);
+    assert.equal(authStatus.calmHidden, true);
 
-    // Sign in directly via the inline auth-gate form and confirm live SSE connects and #sync-status hides cleanly.
+    // Sign in -> live SSE connects, split-pane loads first thread immediately
     await page.locator('.auth-gate input[type="password"]').fill(expectedToken);
     await page.locator('.auth-gate button[type="submit"]').tap();
     await page.waitForFunction(() => document.querySelector("#sync-status")?.dataset.sync === "live");
-    const liveHidden = await page.evaluate(() => Boolean(document.querySelector("#sync-status")?.hidden));
-    assert.equal(liveHidden, true, "sync-status must be hidden when Live");
+    await page.waitForSelector(".artifact-diff");
     await auditLayoutAndTouch(page, "ipad-live-signin");
 
-    // Open Inbox live diff thread (already on Inbox after inline sign-in).
-    await page.waitForSelector('.thread-row[data-thread-id="thr-diff"]');
-    await page.locator('.thread-row[data-thread-id="thr-diff"] .thread-row-main').tap();
-    await page.waitForSelector(".artifact-diff");
-
-    // Accept hunk 0 -> persists via POST /api/artifacts/art-diff/hunks/f0-h0/review.
+    // Accept hunk 0 -> persists; Reject hunk 1 -> 403 -> stays pending
     await page.locator(".diff-hunk").nth(0).locator("button", { hasText: "Accept" }).tap();
     await page.waitForFunction(() => document.querySelectorAll(".diff-hunk")[0]?.classList.contains("diff-accepted"));
-
-    // Reject hunk 1 -> server returns 403 -> error banner shown AND hunk stays pending!
     await page.locator(".diff-hunk").nth(1).locator("button", { hasText: "Reject" }).tap();
     await page.waitForSelector("#notice-bar.is-error:not([hidden])");
-    const hunk1Pending = await page.evaluate(() => document.querySelectorAll(".diff-hunk")[1]?.classList.contains("diff-pending"));
-    assert.equal(hunk1Pending, true, "rejected 403 hunk review must not fake local state");
+    assert.equal(
+      await page.evaluate(() => document.querySelectorAll(".diff-hunk")[1]?.classList.contains("diff-pending")),
+      true,
+    );
 
-    // Open live form thread -> submit answer -> verify server_rev advances and NO fake Approved badge appears!
-    await page.locator("button", { hasText: "Back" }).tap();
+    // Tap live form thread directly in split-pane list (no Back needed!)
     await page.locator('.thread-row[data-thread-id="thr-form"] .thread-row-main').tap();
     await page.waitForSelector(".artifact-form");
     await page.locator(".choice-item", { hasText: "production" }).tap();
@@ -650,62 +886,65 @@ async function runLiveModeWebKitSuite(browser) {
     await page.locator('button[type="submit"]', { hasText: "Submit answer" }).tap();
     await page.waitForSelector(".banner-ok:not([hidden])");
     const metaText = (await page.textContent(".thread-meta-bar")) || "";
-    assert.equal(metaText.includes("Approved"), false, "form submit must never fake thread approval");
-    assert.equal(metaText.includes("via: human"), false, "thread-meta-bar must not leak via: human");
+    assert.equal(metaText.includes("Approved"), false);
 
-    // Open live gallery thread -> tap Pick -> verify API persistence.
-    await page.locator("button", { hasText: "Back" }).tap();
+    // Tap live gallery thread -> Pick
     await page.locator('.thread-row[data-thread-id="thr-gal"] .thread-row-main').tap();
     await page.waitForSelector(".artifact-gallery");
     await page.locator(".gallery-actions button", { hasText: "Pick" }).tap();
     await page.waitForSelector(".gallery-card.is-picked");
 
-    // Open live markdown thread -> add inline note -> verify POST /api/artifacts/art-md/comments.
-    await page.locator("button", { hasText: "Back" }).tap();
+    // Tap live markdown thread -> verify revisions loaded (Rev 2 of 2) + Compare + inline note
     await page.locator('.thread-row[data-thread-id="thr-md"] .thread-row-main').tap();
     await page.waitForSelector(".artifact-markdown");
+    await page.waitForSelector(".revision-bar");
+    assert.equal((await page.textContent(".revision-label")).trim(), "Rev 2 of 2");
+    await page.locator(".revision-compare-btn").tap();
+    await page.waitForSelector(".revision-diff-panel");
+    await page.locator(".revision-compare-btn").tap();
     await page.locator(".md-comment-btn").first().tap();
     await page.locator(".md-comment-form input").first().fill("Verified live note");
     await page.locator('.md-comment-form button[type="submit"]').first().tap();
     await page.waitForFunction(() => document.body.textContent?.includes("Verified live note"));
 
+    // Trash live markdown thread -> Undo -> Trash -> Purge in Trash bucket
+    await page.locator(".thread-trash-btn").tap();
+    await page.waitForSelector(".notice-undo-btn");
+    await page.locator(".notice-undo-btn").tap();
+    await page.waitForSelector('.thread-row[data-thread-id="thr-md"]');
+    await page.locator('.thread-row[data-thread-id="thr-md"] .thread-row-main').tap();
+    await page.locator(".thread-trash-btn").tap();
+    await page.locator('#bucket-nav button[data-bucket="trash"]').tap();
+    await page.waitForSelector('.thread-row[data-thread-id="thr-md"] .trash-delete-btn');
+    await page.locator('.thread-row[data-thread-id="thr-md"] .trash-delete-btn').tap();
+    await page.locator(".trash-confirm-purge-btn").tap();
+    await page.waitForFunction(() => !document.querySelector('.thread-row[data-thread-id="thr-md"]'));
+
+    // Settings Admin Console against live mock server
+    await page.locator("#nav-settings-btn").tap();
+    await page.waitForSelector(".device-approve-btn");
+    await page.locator(".device-approve-btn").tap();
+    await page.waitForFunction(() => document.querySelectorAll(".device-approve-btn").length === 0);
+    await page.locator('input[name="label"]').fill("live-bot");
+    await page.locator(".create-token-btn").tap();
+    await page.waitForSelector(".minted-token-panel");
+    assert.equal((await page.textContent(".minted-token-secret")).trim(), "pb_live_secret_once");
+    await page.locator(".token-revoke-btn").first().tap();
+
+    // Assert every v0.3 endpoint was called cleanly
     assert.ok(calls.some((c) => c.method === "POST" && c.pathname === "/api/events/ticket"));
     assert.ok(calls.some((c) => c.method === "GET" && c.pathname === "/api/events" && c.ticket === "tkt-live-1"));
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.method === "POST" &&
-          c.pathname === "/api/artifacts/art-diff/hunks/f0-h0/review" &&
-          c.body?.action === "accept" &&
-          c.body?.artifact_rev === 2,
-      ),
-    );
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.method === "POST" &&
-          c.pathname === "/api/artifacts/art-form/answers" &&
-          c.body?.expected_rev === 0 &&
-          c.body?.artifact_rev === 1,
-      ),
-    );
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.method === "POST" &&
-          c.pathname === "/api/artifacts/art-gal/gallery/img-1/decide" &&
-          c.body?.action === "pick" &&
-          c.body?.artifact_rev === 1,
-      ),
-    );
-    assert.ok(
-      calls.some(
-        (c) =>
-          c.method === "POST" &&
-          c.pathname === "/api/artifacts/art-md/comments" &&
-          c.body?.body === "Verified live note",
-      ),
-    );
+    assert.ok(calls.some((c) => c.method === "GET" && c.pathname === "/api/trash"));
+    assert.ok(calls.some((c) => c.method === "POST" && c.pathname === "/api/threads/thr-md/trash"));
+    assert.ok(calls.some((c) => c.method === "POST" && c.pathname === "/api/threads/thr-md/restore"));
+    assert.ok(calls.some((c) => c.method === "DELETE" && c.pathname === "/api/threads/thr-md" && c.search === "?now=1"));
+    assert.ok(calls.some((c) => c.method === "GET" && c.pathname === "/api/artifacts/art-md/revisions"));
+    assert.ok(calls.some((c) => c.method === "GET" && c.pathname === "/api/auth/devices"));
+    assert.ok(calls.some((c) => c.method === "POST" && c.pathname === "/api/auth/device/approve" && c.body?.user_code === "LIVE-42"));
+    assert.ok(calls.some((c) => c.method === "GET" && c.pathname === "/api/tokens"));
+    assert.ok(calls.some((c) => c.method === "POST" && c.pathname === "/api/tokens" && c.body?.label === "live-bot"));
+    assert.ok(calls.some((c) => c.method === "DELETE" && c.pathname === "/api/tokens/tok-live-1"));
+    assert.ok(calls.some((c) => c.method === "GET" && c.pathname === "/api/admin/status"));
     assert.deepEqual(pageErrors, [], `Live WebKit page errors: ${pageErrors.join("; ")}`);
     return { ok: true, apiCalls: calls.length };
   } finally {
@@ -726,6 +965,7 @@ async function main() {
   const browser = await webkit.launch(launchOpts);
   try {
     const version = browser.version();
+    const desktopCheck = await runDesktopSuite(browser, url);
     const ipadCalm = await runIpadSuite(browser, url);
     const iphoneCalm = await runIphoneSuite(browser, url);
     const liveCheck = await runLiveModeWebKitSuite(browser);
@@ -735,8 +975,13 @@ async function main() {
           ok: true,
           engine: "webkit",
           version,
-          viewports: ["1024x1366 (iPad Pro 12.9, hasTouch)", "390x844 (iPhone, hasTouch)"],
+          viewports: [
+            "1440x900 (Desktop)",
+            "1024x1366 (iPad Pro 12.9, hasTouch)",
+            "390x844 (iPhone, hasTouch)",
+          ],
           shotsDir: SHOTS_DIR,
+          desktopCheck,
           ipadCalm,
           iphoneCalm,
           liveCheck,

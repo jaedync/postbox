@@ -9,8 +9,10 @@ import {
   parseInlineTokens,
   parseMarkdownBlocks,
   safeHref,
+  splitMatchSegments,
   validateFormSubmission,
 } from "../src/renderers.js";
+import { earlierRevision, lineDiff, revisionText } from "../src/diff.js";
 
 test("safeHref allows http, https, and relative paths, and blocks javascript/data/vbscript URLs", () => {
   assert.equal(safeHref("https://example.org/doc"), "https://example.org/doc");
@@ -126,4 +128,45 @@ test("formatConfirmStatement and formatMessageBody strip protocol jargon cleanly
 
   assert.equal(formatMessageBody("Submitted form answers (rev 2) via: human."), "Submitted response.");
   assert.equal(formatMessageBody("All 142 tests passed."), "All 142 tests passed.");
+});
+
+test("lineDiff produces unified line edits with folded unchanged context", () => {
+  const oldText = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"].join("\n");
+  const newText = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "X", "k"].join("\n");
+  const d = lineDiff(oldText, newText, { context: 2 });
+  assert.equal(d.added, 1);
+  assert.equal(d.removed, 1);
+  assert.equal(d.rough, false);
+  assert.ok(d.rows.some((r) => r.kind === "gap" && r.count > 0));
+  assert.ok(d.rows.some((r) => r.kind === "del" && r.text === "j"));
+  assert.ok(d.rows.some((r) => r.kind === "add" && r.text === "X"));
+
+  const same = lineDiff("hello\nworld", "hello\nworld");
+  assert.equal(same.added, 0);
+  assert.equal(same.removed, 0);
+});
+
+test("earlierRevision and revisionText resolve prior versions cleanly", () => {
+  const revs = [
+    { rev: 1, body_text: "first draft" },
+    { rev: 2, body_text: "second draft" },
+    { rev: 3, payload: { markdown: "third draft" } },
+  ];
+  assert.equal(earlierRevision(revs, 1), null);
+  assert.equal(earlierRevision(revs, 2).rev, 1);
+  assert.equal(earlierRevision(revs, 3).rev, 2);
+  assert.equal(revisionText(revs[0]), "first draft");
+  assert.equal(revisionText(revs[2]), "third draft");
+});
+
+test("splitMatchSegments splits text case-insensitively without HTML interpretation", () => {
+  const segs = splitMatchSegments("SQLite <script>WAL</script> wal mode", "wal");
+  assert.deepEqual(segs, [
+    { text: "SQLite <script>", match: false },
+    { text: "WAL", match: true },
+    { text: "</script> ", match: false },
+    { text: "wal", match: true },
+    { text: " mode", match: false },
+  ]);
+  assert.deepEqual(splitMatchSegments("unchanged", ""), [{ text: "unchanged", match: false }]);
 });
