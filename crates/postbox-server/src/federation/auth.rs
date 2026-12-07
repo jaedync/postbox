@@ -47,7 +47,10 @@ fn is_public_artifact_get(path: &str) -> bool {
 
 fn is_public_api_route(method: &Method, path: &str) -> bool {
     if *method == Method::POST {
-        return matches!(path, "/api/auth/device/start" | "/api/auth/device/poll");
+        return matches!(
+            path,
+            "/api/auth/login" | "/api/auth/device/start" | "/api/auth/device/poll"
+        );
     }
     if matches!(*method, Method::GET | Method::HEAD) {
         return path == "/api/calm/current" || is_public_artifact_get(path);
@@ -117,13 +120,16 @@ pub async fn auth_scope_middleware(
     }
 
     let is_write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-    let is_public_device_route =
-        method == Method::POST && matches!(path.as_str(), "/api/auth/device/start" | "/api/auth/device/poll");
+    let is_public_auth_route = method == Method::POST
+        && matches!(
+            path.as_str(),
+            "/api/auth/login" | "/api/auth/device/start" | "/api/auth/device/poll"
+        );
     let is_event_ticket_route = method == Method::POST && path == "/api/events/ticket";
     let is_keep_route = is_exact_keep_route(&method, &path);
 
     if is_write
-        && !is_public_device_route
+        && !is_public_auth_route
         && !is_event_ticket_route
         && let AuthContext::Scoped { scope, .. } = auth
     {

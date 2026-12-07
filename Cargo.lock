@@ -793,6 +793,7 @@ dependencies = [
  "hex",
  "postbox-artifacts",
  "postbox-core",
+ "rand",
  "rusqlite",
  "serde",
  "serde_json",

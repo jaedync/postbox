@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::ResponseEventKind;
 use crate::federation::{resolve_effective_principal_key, AuthContext, TokenScope};
-use crate::{map_store_err, now_secs, AppState};
+use crate::{map_store_err, now_secs, AppState, HubEvent};
 
 #[derive(Debug, Serialize)]
 struct MeResponse {
@@ -174,12 +174,12 @@ async fn mark_thread_read(
     let actor = require_forum_actor(&state, &headers)?;
     let last_read_id = body.and_then(|Json(b)| b.last_read_message_id);
     let at = now_secs();
-    let (handle, reads) = {
+    let (handle, reads, delivery_update) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
+        let (handle, reads) = store
             .mark_thread_read(
                 &thread_id,
                 &actor.principal_key,
@@ -187,8 +187,34 @@ async fn mark_thread_read(
                 last_read_id.as_deref(),
                 at,
             )
-            .map_err(map_store_err)?
+            .map_err(map_store_err)?;
+        let delivery_update = if actor.via == "agent" {
+            store
+                .mark_delivery_picked_up(&thread_id, &actor.principal_key, &handle, at)
+                .map_err(map_store_err)?
+        } else {
+            None
+        };
+        (handle, reads, delivery_update)
     };
+
+    if let Some(delivery) = delivery_update {
+        state.event_journal.publish(
+            ResponseEventKind::DeliveryUpdated {
+                thread_id: thread_id.clone(),
+                artifact_id: delivery.artifact_id.clone(),
+                delivery,
+            },
+            at,
+        );
+        let _ = state.events.send(HubEvent {
+            kind: "thread_updated".into(),
+            thread_id: Some(thread_id.clone()),
+            phase: None,
+            deliveries: Vec::new(),
+            at,
+        });
+    }
 
     let ev = state.event_journal.publish(
         ResponseEventKind::ThreadRead {
@@ -221,7 +247,7 @@ async fn get_thread_timeline(
     let viewer_pid = viewer.as_ref().map(|a| a.principal_key.as_str());
     let now = now_secs();
 
-    let (messages, events, reads, participants, viewer_handle) = {
+    let (messages, events, reads, participants, viewer_handle, delivery) = {
         let store = state
             .store
             .lock()
@@ -236,7 +262,8 @@ async fn get_thread_timeline(
             Some(a) => store.ensure_handle(&a.principal_key, &a.via, now).ok(),
             None => None,
         };
-        (messages, events, reads, participants, viewer_handle)
+        let delivery = store.get_delivery(&thread_id).map_err(map_store_err)?;
+        (messages, events, reads, participants, viewer_handle, delivery)
     };
 
     Ok(Json(serde_json::json!({
@@ -246,6 +273,7 @@ async fn get_thread_timeline(
         "events": events,
         "reads": reads,
         "participants": participants,
+        "delivery": delivery,
     })))
 }
 

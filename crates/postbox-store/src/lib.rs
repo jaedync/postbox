@@ -17,9 +17,18 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod artifacts;
+pub mod auth_settings;
+pub mod delivery;
 pub mod forum;
 pub mod trash;
 
+pub use auth_settings::{
+    hash_password, pbkdf2_hmac_sha256, verify_password_against, verify_stored_hash, PasswordStatus,
+    PBKDF2_ITERATIONS,
+};
+pub use delivery::{
+    transition_delivery, DeliveryRecord, DeliveryStage, DeliveryTransitionEvent, DeliveryView,
+};
 pub use forum::{
     candidate_agent_handle, validate_reaction_emoji, HandleRecord, ReactionSummary,
     ThreadAuditEvent, ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome,
@@ -166,6 +175,8 @@ pub struct ThreadSummary {
     pub unread_for_human: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryView>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -283,6 +294,8 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        auth_settings::init_schema(&conn)?;
+        delivery::init_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -293,6 +306,8 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        auth_settings::init_schema(&conn)?;
+        delivery::init_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -553,6 +568,7 @@ impl Store {
             message_count: 0,
             unread_for_human: false,
             last_message_preview: None,
+            delivery: None,
             created_at: now,
             updated_at: now,
         })
@@ -755,6 +771,7 @@ impl Store {
                 message_count: 0,
                 unread_for_human: false,
                 last_message_preview: None,
+                delivery: None,
                 created_at,
                 updated_at,
             })?;
@@ -814,6 +831,7 @@ impl Store {
         };
         base.unread_for_human = unread_for_human;
         base.last_message_preview = last_message_preview;
+        base.delivery = self.get_delivery(&base.id)?;
         Ok(base)
     }
 
@@ -851,6 +869,7 @@ impl Store {
             message_count: 0,
             unread_for_human: false,
             last_message_preview: None,
+            delivery: None,
             created_at: row.5,
             updated_at: row.6,
         })

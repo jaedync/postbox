@@ -87,7 +87,8 @@ impl SubscriptionTarget {
                 ResponseEventKind::ThreadReply { thread_id: tid, .. }
                 | ResponseEventKind::ThreadStateChanged { thread_id: tid, .. }
                 | ResponseEventKind::MessageReaction { thread_id: tid, .. }
-                | ResponseEventKind::ThreadRead { thread_id: tid, .. } => tid == thread_id,
+                | ResponseEventKind::ThreadRead { thread_id: tid, .. }
+                | ResponseEventKind::DeliveryUpdated { thread_id: tid, .. } => tid == thread_id,
                 ResponseEventKind::FormAnswered {
                     thread_id: Some(tid),
                     ..
@@ -223,6 +224,11 @@ pub enum ResponseEventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         last_read_message_id: Option<String>,
     },
+    DeliveryUpdated {
+        thread_id: String,
+        artifact_id: String,
+        delivery: postbox_store::DeliveryView,
+    },
 }
 
 impl ResponseEventKind {
@@ -237,6 +243,7 @@ impl ResponseEventKind {
             ResponseEventKind::ArtifactReviewed { .. } => "artifact_reviewed",
             ResponseEventKind::MessageReaction { .. } => "message_reaction",
             ResponseEventKind::ThreadRead { .. } => "thread_read",
+            ResponseEventKind::DeliveryUpdated { .. } => "delivery_updated",
         }
     }
 }
@@ -614,7 +621,7 @@ fn check_target_access(
     headers: &HeaderMap,
     ticket: Option<&str>,
     target: &SubscriptionTarget,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<crate::federation::AuthContext, (StatusCode, Json<serde_json::Value>)> {
     let auth = state
         .federation
         .resolve_auth_or_ticket(&state.store, headers, ticket, crate::now_secs())
@@ -625,7 +632,7 @@ fn check_target_access(
             )
         })?;
 
-    match auth {
+    match &auth {
         crate::federation::AuthContext::Public => {
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -637,7 +644,7 @@ fn check_target_access(
             principal_id,
         } => {
             if let SubscriptionTarget::Peer { peer } = target {
-                let allowed = crate::federation::principal_owns_peer(state, &principal_id, peer)
+                let allowed = crate::federation::principal_owns_peer(state, principal_id, peer)
                     .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
                 if !allowed {
                     return Err((
@@ -649,7 +656,7 @@ fn check_target_access(
         }
         crate::federation::AuthContext::Scoped { .. } => {}
     }
-    Ok(())
+    Ok(auth)
 }
 
 /// `GET /api/wait`: blocks until the next matching event arrives (or replays immediately if `seq > since`).
@@ -661,7 +668,7 @@ pub async fn wait_handler(
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
 
-    check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
+    let auth = check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
 
     let since = resolve_since(q.since, &headers);
     let timeout_ms = q
@@ -675,6 +682,54 @@ pub async fn wait_handler(
         .await
     {
         WaitOutcome::Matched(event) => {
+            if let ResponseEventKind::FormAnswered {
+                thread_id: Some(ref tid),
+                ..
+            } = event.event
+                && let crate::federation::AuthContext::Scoped {
+                    scope,
+                    ref principal_id,
+                } = auth
+                && !matches!(scope, crate::federation::TokenScope::Human)
+            {
+                let peer_header = headers
+                    .get("x-postbox-peer")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let agent_pid =
+                    crate::federation::resolve_effective_principal_key(principal_id, peer_header);
+                let at = crate::now_secs();
+                let updated = if let Ok(mut store) = state.store.lock() {
+                    if let Ok(handle) = store.ensure_handle(&agent_pid, "agent", at) {
+                        store
+                            .mark_delivery_delivered(tid, &agent_pid, &handle, at)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(delivery) = updated {
+                    state.event_journal.publish(
+                        ResponseEventKind::DeliveryUpdated {
+                            thread_id: tid.clone(),
+                            artifact_id: delivery.artifact_id.clone(),
+                            delivery,
+                        },
+                        at,
+                    );
+                    let _ = state.events.send(HubEvent {
+                        kind: "thread_updated".into(),
+                        thread_id: Some(tid.clone()),
+                        phase: None,
+                        deliveries: Vec::new(),
+                        at,
+                    });
+                }
+            }
             let body = if matches!(event.event, ResponseEventKind::AskFailed { .. }) {
                 serde_json::json!({
                     "matched": true,

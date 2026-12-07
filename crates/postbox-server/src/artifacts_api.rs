@@ -11,19 +11,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use postbox_artifacts::diff::{DiffDocument, HunkReviewAction};
+use postbox_artifacts::form::FormSchema;
 use postbox_artifacts::gallery::{GalleryAction, GalleryPayload};
 use postbox_artifacts::markdown::{escape_html, export_offline_html};
 use postbox_artifacts::scanner::PublishPolicy;
 use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetadata};
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
-use postbox_core::Principal;
+use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
     AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput,
 };
+use postbox_store::{DeliveryView, StoreError};
 use serde::Deserialize;
 
 use crate::events::ResponseEventKind;
-use crate::{now_secs, AppState};
+use crate::{now_secs, AppState, HubEvent};
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
@@ -430,6 +432,52 @@ async fn export_artifact(
         .into_response())
 }
 
+fn format_answer_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => "(none)".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(format_answer_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::Object(_) => val.to_string(),
+    }
+}
+
+fn format_form_answer_summary(
+    title: &str,
+    payload: &serde_json::Value,
+    answers: &BTreeMap<String, serde_json::Value>,
+) -> String {
+    let mut lines = vec![format!("Submitted answers for \"{title}\":")];
+    let mut emitted = std::collections::HashSet::new();
+
+    if let Ok(schema) = serde_json::from_value::<FormSchema>(payload.clone()) {
+        for field in &schema.fields {
+            if let Some(val) = answers.get(field.id()) {
+                lines.push(format!("- {}: {}", field.label(), format_answer_value(val)));
+                emitted.insert(field.id().to_string());
+            }
+        }
+    }
+    for (key, val) in answers {
+        if !emitted.contains(key) {
+            lines.push(format!("- {key}: {}", format_answer_value(val)));
+        }
+    }
+    lines.join("\n")
+}
+
+struct ThreadFormCompletion {
+    thread_id: String,
+    phase: String,
+    deliveries: Vec<DeliveryEvent>,
+    delivery: DeliveryView,
+}
+
 async fn post_answers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -438,7 +486,7 @@ async fn post_answers(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = auth_principal(&state, &headers)?;
     let at = now_secs();
-    let (stored, thread_id) = {
+    let (stored, thread_id, completion) = {
         let mut store = lock_store(&state)?;
         let stored = store
             .submit_form_answer(
@@ -450,12 +498,91 @@ async fn post_answers(
                 at,
             )
             .map_err(map_artifact_err)?;
-        let thread_id = store
-            .get_artifact(&id, None)
-            .ok()
-            .and_then(|a| a.artifact.thread_id);
-        (stored, thread_id)
+        let fetched = store.get_artifact(&id, None).ok();
+        let thread_id = fetched.as_ref().and_then(|a| a.artifact.thread_id.clone());
+
+        let mut completion: Option<ThreadFormCompletion> = None;
+        if matches!(principal, Principal::Human { .. })
+            && let Some(ref tid) = thread_id
+        {
+            let delivery = store
+                .mark_delivery_sent(tid, &stored.artifact_id, at)
+                .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            if let Ok(before_thread) = store.get_thread(tid) {
+                let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
+                let mut approval_cleared = false;
+                let mut deliveries = Vec::new();
+
+                match store.apply_command(
+                    tid,
+                    &Command::HumanApprove {
+                        principal: principal.clone(),
+                    },
+                    &principal,
+                    at,
+                ) {
+                    Ok(out) => {
+                        approval_cleared = true;
+                        deliveries.extend(out.deliveries);
+                    }
+                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                    Err(e) => {
+                        return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                    }
+                }
+
+                if was_inbox || approval_cleared {
+                    match store.apply_command(
+                        tid,
+                        &Command::HumanHandoff {
+                            principal: principal.clone(),
+                            next_target: Target::Any,
+                        },
+                        &principal,
+                        at,
+                    ) {
+                        Ok(out) => deliveries.extend(out.deliveries),
+                        Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                        Err(e) => {
+                            return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                        }
+                    }
+                }
+
+                let (title, payload) = match fetched.as_ref() {
+                    Some(a) => (a.artifact.title.as_str(), &a.revision.payload),
+                    None => ("Form", &serde_json::Value::Null),
+                };
+                let summary_body = format_form_answer_summary(title, payload, &stored.answers);
+                if let Err(e) = store.append_message(tid, &principal, "form_answer", &summary_body, at)
+                    && !matches!(e, StoreError::ThreadNotFound(_))
+                {
+                    return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                }
+
+                let phase = store
+                    .get_thread(tid)
+                    .ok()
+                    .and_then(|t| {
+                        serde_json::to_value(&t.record.state)
+                            .ok()
+                            .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from))
+                    })
+                    .unwrap_or_else(|| "waiting_agent".to_string());
+
+                completion = Some(ThreadFormCompletion {
+                    thread_id: tid.clone(),
+                    phase,
+                    deliveries,
+                    delivery,
+                });
+            }
+        }
+        (stored, thread_id, completion)
     };
+
+    // Publish FormAnswered FIRST so `/api/wait` on artifact_id or thread_id matches it cleanly.
     let ev = state.event_journal.publish(
         ResponseEventKind::FormAnswered {
             artifact_id: stored.artifact_id.clone(),
@@ -467,9 +594,36 @@ async fn post_answers(
         },
         at,
     );
+
+    let delivery_view = completion.as_ref().map(|c| c.delivery.clone());
+    if let Some(comp) = completion {
+        state.event_journal.publish(
+            ResponseEventKind::ThreadStateChanged {
+                thread_id: comp.thread_id.clone(),
+                phase: comp.phase.clone(),
+                actor: Some(stored.principal_id.clone()),
+                deliveries: comp.deliveries.clone(),
+            },
+            at,
+        );
+        let _ = state.events.send(HubEvent {
+            kind: "thread_updated".into(),
+            thread_id: Some(comp.thread_id),
+            phase: Some(comp.phase),
+            deliveries: comp.deliveries,
+            at,
+        });
+    }
+
     let mut out = serde_json::to_value(stored).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+        if let Some(delivery) = delivery_view {
+            obj.insert(
+                "delivery".into(),
+                serde_json::to_value(delivery).unwrap_or_default(),
+            );
+        }
     }
     Ok(Json(out))
 }

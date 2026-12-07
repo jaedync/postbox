@@ -244,6 +244,11 @@ fn write_artifact_rows(
         "INSERT INTO fts_artifact_revs(fts_rowid, artifact_id, artifact_rev) VALUES(?1, ?2, ?3)",
         params![fts_rowid, target.artifact_id, target.next_rev as i64],
     )?;
+    if input.kind == ArtifactKind::Form
+        && let Some(ref tid) = target.thread_id
+    {
+        crate::delivery::init_form_delivery_on_conn(tx, tid, &target.artifact_id, now)?;
+    }
     Ok(())
 }
 

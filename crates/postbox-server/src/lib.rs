@@ -26,6 +26,7 @@ pub mod events;
 pub mod federation;
 pub mod forum_api;
 pub mod liveness;
+pub mod password_auth;
 pub mod trash_api;
 pub mod web_assets;
 
@@ -102,6 +103,7 @@ pub struct AppState {
     pub event_journal: events::EventJournal,
     pub federation: federation::FederationState,
     pub liveness: liveness::LivenessEngine,
+    pub password_limiter: password_auth::LoginRateLimiter,
     pub paintings_dir: Option<std::path::PathBuf>,
     pub mode: ServerMode,
     pub started_at: u64,
@@ -140,6 +142,7 @@ impl AppState {
             event_journal: events::EventJournal::new(),
             federation: federation::FederationState::new(),
             liveness: liveness::LivenessEngine::new(),
+            password_limiter: password_auth::LoginRateLimiter::new(),
             paintings_dir,
             mode,
             started_at: now_secs(),
@@ -680,19 +683,30 @@ async fn post_command(
         }
     };
 
-    let outcome = {
+    let at = now_secs();
+    let (outcome, delivery_update) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
-            .apply_command(&id, &cmd, &effective, now_secs())
-            .map_err(map_store_err)?
+        let outcome = store
+            .apply_command(&id, &cmd, &effective, at)
+            .map_err(map_store_err)?;
+        let delivery_update = if let Command::AgentClaim { ref agent } = cmd {
+            let handle = store
+                .ensure_handle(agent, "agent", at)
+                .map_err(map_store_err)?;
+            store
+                .mark_delivery_picked_up(&id, agent, &handle, at)
+                .map_err(map_store_err)?
+        } else {
+            None
+        };
+        (outcome, delivery_update)
     };
     let phase = serde_json::to_value(&outcome.next.state)
         .ok()
         .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from));
-    let at = now_secs();
     let ev = state.event_journal.publish(
         events::ResponseEventKind::ThreadStateChanged {
             thread_id: id.clone(),
@@ -702,6 +716,16 @@ async fn post_command(
         },
         at,
     );
+    if let Some(delivery) = delivery_update {
+        state.event_journal.publish(
+            events::ResponseEventKind::DeliveryUpdated {
+                thread_id: id.clone(),
+                artifact_id: delivery.artifact_id.clone(),
+                delivery,
+            },
+            at,
+        );
+    }
     let _ = state.events.send(HubEvent {
         kind: "thread_updated".into(),
         thread_id: Some(id),
@@ -730,14 +754,22 @@ async fn post_message(
     }
     let at = now_secs();
     let effective = forum_api::effective_message_principal(&principal, &headers);
-    let msg = {
+    let (msg, delivery_update) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
+        let msg = store
             .append_message(&id, &effective, &body.kind, &body.body, at)
-            .map_err(map_store_err)?
+            .map_err(map_store_err)?;
+        let delivery_update = if matches!(effective, Principal::Agent { .. }) {
+            store
+                .mark_delivery_picked_up(&id, &msg.author, &msg.author_handle, at)
+                .map_err(map_store_err)?
+        } else {
+            None
+        };
+        (msg, delivery_update)
     };
     let ev = state.event_journal.publish(
         events::ResponseEventKind::ThreadReply {
@@ -751,6 +783,23 @@ async fn post_message(
         },
         at,
     );
+    if let Some(delivery) = delivery_update {
+        state.event_journal.publish(
+            events::ResponseEventKind::DeliveryUpdated {
+                thread_id: id.clone(),
+                artifact_id: delivery.artifact_id.clone(),
+                delivery,
+            },
+            at,
+        );
+        let _ = state.events.send(HubEvent {
+            kind: "thread_updated".into(),
+            thread_id: Some(id),
+            phase: None,
+            deliveries: Vec::new(),
+            at,
+        });
+    }
     let mut out = serde_json::to_value(&msg).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert("event_seq".into(), serde_json::json!(ev.seq));
@@ -851,6 +900,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/wait", get(events::wait_handler))
         .merge(calm_api::router())
         .merge(forum_api::router())
+        .merge(password_auth::router())
         .merge(trash_api::router())
         .merge(artifacts_api::router())
         .merge(web_assets::router())
