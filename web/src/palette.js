@@ -1,7 +1,7 @@
 // Accessible Cmd+K / Ctrl+K command palette for Postbox Web PWA.
 // Fuzzy filters queues, open threads, and commands with zero innerHTML.
 
-const DEFAULT_GROUP_ORDER = ["Queues", "Actions", "Threads", "Appearance"];
+const DEFAULT_GROUP_ORDER = ["Mail", "Agents", "Queues", "Actions", "Threads", "Appearance"];
 
 export function fuzzyScore(text, query) {
   const q = String(query || "").trim().toLowerCase();

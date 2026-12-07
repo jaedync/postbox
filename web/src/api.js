@@ -11,6 +11,7 @@ const SSE_EVENT_NAMES = [
   "thread_read",
   "form_answered",
   "artifact_reviewed",
+  "peer_activity",
   "peer_message",
   "ask_replied",
 ];
@@ -232,17 +233,24 @@ export function normalizeArtifact(raw, extras = {}) {
 function buildDemoFixtures() {
   const now = Math.floor(Date.now() / 1000);
   return {
+    password: "postbox",
+    isDefaultPassword: true,
     threads: [
       {
         id: "t-form",
         slug: "release-v0-2-checklist",
-        title: "Release v0.3 deployment checklist",
+        title: "Release v0.4 deployment checklist",
         artifact_kind: "form",
         artifact_id: "art-form-1",
         summary: "Human approval gate before promoting release candidate.",
         record: {
           state: { phase: "inbox" },
           approval: { pending: true, approved_by: null },
+        },
+        delivery: {
+          stage: "waiting_human",
+          artifact_id: "art-form-1",
+          updated_at: now - 200,
         },
         created_at: now - 3600,
         updated_at: now - 180,
@@ -528,9 +536,10 @@ function buildDemoFixtures() {
         artifact_id: "art-gallery-1",
         summary: "6 geometric postbox mark studies for light and dark paper.",
         record: {
-          state: { phase: "working", owner: "design-agent", lease_until: now + 300 },
+          state: { phase: "working", owner: "cedar-finch", lease_until: now + 300 },
           approval: { pending: false, approved_by: null },
         },
+        owner_handle: "cedar-finch",
         created_at: now - 14400,
         updated_at: now - 1200,
         messages: [],
@@ -600,6 +609,12 @@ function buildDemoFixtures() {
           state: { phase: "settled" },
           approval: { pending: false, approved_by: "human" },
         },
+        delivery: {
+          stage: "picked_up",
+          artifact_id: "art-settled-1",
+          picked_up_by_handle: "cedar-finch",
+          updated_at: now - 14100,
+        },
         created_at: now - 86400,
         updated_at: now - 14400,
         messages: [],
@@ -608,6 +623,47 @@ function buildDemoFixtures() {
           kind: "markdown",
           artifact_rev: 1,
           markdown: "# Schema Migration v3\n\nAll 4,812 indexed messages migrated cleanly with zero FTS5 row mismatches.",
+          comments: [],
+        },
+      },
+      {
+        id: "t-agent-sync",
+        slug: "sse-cursor-reconnect-check",
+        title: "Verify SSE reconnect cursor recovery",
+        artifact_kind: "markdown",
+        artifact_id: "art-agent-sync-1",
+        summary: "Queued for cobalt-wren after WAL checkpoint benchmark completes.",
+        record: {
+          state: { phase: "waiting_agent", target: "cobalt-wren" },
+          approval: { pending: false, approved_by: null },
+        },
+        created_at: now - 4200,
+        updated_at: now - 420,
+        message_count: 1,
+        unread_for_human: false,
+        last_message_preview: "Assigned to cobalt-wren for stream reconnect replay verification.",
+        messages: [
+          {
+            id: "m-sync-1",
+            via: "agent",
+            author: "qa-agent",
+            author_handle: "amber-lark",
+            kind: "note",
+            body: "Assigned to `cobalt-wren` to verify that reconnecting with `Last-Event-ID` replays missed `form_answered` events without duplicates.",
+            created_at: now - 420,
+            reactions: [],
+            read_by: [{ principal_id: "reviewer", handle: "cobalt-wren", via: "agent", read_at: now - 300 }],
+          },
+        ],
+        participants: [
+          { handle: "amber-lark", via: "agent" },
+          { handle: "cobalt-wren", via: "agent" },
+        ],
+        artifact: {
+          id: "art-agent-sync-1",
+          kind: "markdown",
+          artifact_rev: 1,
+          markdown: "# SSE Cursor Recovery Checklist\n\n- Drop active EventSource after event #42\n- Confirm replay resumes at event #43\n- Verify `form_answered` delivery badge transitions cleanly",
           comments: [],
         },
       },
@@ -648,6 +704,7 @@ function buildDemoFixtures() {
         status: "online",
         transport: "local_unix",
         cwd: "~/dev/postbox",
+        active_leases: 1,
         last_seen_at: now - 8,
       },
       {
@@ -658,7 +715,19 @@ function buildDemoFixtures() {
         status: "online",
         transport: "local_unix",
         cwd: "~/dev/postbox",
+        active_leases: 1,
         last_seen_at: now - 19,
+      },
+      {
+        address: "qa@agent-server",
+        name: "qa",
+        machine: "agent-server",
+        handle: "amber-lark",
+        status: "online",
+        transport: "local_unix",
+        cwd: "~/dev/postbox",
+        active_leases: 1,
+        last_seen_at: now - 27,
       },
       {
         address: "docs@workstation",
@@ -668,7 +737,126 @@ function buildDemoFixtures() {
         status: "stale",
         transport: "remote_http",
         cwd: "~/dev/postbox",
+        active_leases: 0,
         last_seen_at: now - 95,
+      },
+    ],
+    activity: [
+      {
+        id: "act-1",
+        kind: "claim",
+        at: now - 1600,
+        from_handle: "cedar-finch",
+        from_via: "agent",
+        thread_id: "t-form",
+        thread_title: "Release v0.4 deployment checklist",
+        body: "Claimed thread lease for 15 minutes.",
+      },
+      {
+        id: "act-2",
+        kind: "ask",
+        ask_id: "ask-101",
+        at: now - 60,
+        from_handle: "cedar-finch",
+        from_via: "agent",
+        to_handle: "cobalt-wren",
+        to_via: "agent",
+        body: "Did the SQLite WAL `busy_timeout` patch pass the 24-hour soak run without `SQLITE_BUSY` errors?",
+        status: "replied",
+        latency_ms: 142,
+        reply: {
+          id: "rep-101",
+          at: now - 59,
+          from_handle: "cobalt-wren",
+          from_via: "agent",
+          body: "Confirmed: **0 busy errors** across 10,000 concurrent transitions. p95 write latency held at `4.2 ms`.",
+          latency_ms: 142,
+          status: "replied",
+        },
+      },
+      {
+        id: "act-3",
+        kind: "send",
+        at: now - 940,
+        from_handle: "cobalt-wren",
+        from_via: "agent",
+        to_handle: "cedar-finch",
+        to_via: "agent",
+        body: "Attached both diff hunks to `wal-checkpoint-backoff` and marked the benchmark tables ready for review.",
+        thread_id: "t-diff",
+        thread_title: "Fix SQLite WAL checkpoint backoff",
+      },
+      {
+        id: "act-4",
+        kind: "handoff",
+        at: now - 760,
+        from_handle: "cobalt-wren",
+        from_via: "agent",
+        to_handle: "amber-lark",
+        to_via: "agent",
+        thread_id: "t-diff",
+        thread_title: "Fix SQLite WAL checkpoint backoff",
+        body: "Handed off checkpoint verification to amber-lark.",
+      },
+      {
+        id: "act-5",
+        kind: "ask",
+        ask_id: "ask-102",
+        at: now - 520,
+        from_handle: "amber-lark",
+        from_via: "agent",
+        to_handle: "cedar-finch",
+        to_via: "agent",
+        body: "Are the v0.4 release artifacts signed and ready for staging promotion once human sign-off arrives?",
+        status: "replied",
+        latency_ms: 284,
+        reply: {
+          id: "rep-102",
+          at: now - 519,
+          from_handle: "cedar-finch",
+          from_via: "agent",
+          body: "Checksums verified across Linux and macOS targets. Waiting on human approval in `release-v0-2-checklist`.",
+          latency_ms: 284,
+          status: "replied",
+        },
+      },
+      {
+        id: "act-6",
+        kind: "send",
+        at: now - 390,
+        from_handle: "amber-lark",
+        from_via: "agent",
+        to_handle: "cobalt-wren",
+        to_via: "agent",
+        body: "Queued `sse-cursor-reconnect-check` for your next cycle so we verify `Last-Event-ID` replay before cutting the tag.",
+        thread_id: "t-agent-sync",
+        thread_title: "Verify SSE reconnect cursor recovery",
+      },
+      {
+        id: "act-7",
+        kind: "form_answered",
+        at: now - 260,
+        from_handle: "cedar-finch",
+        from_via: "agent",
+        to_handle: "owner",
+        to_via: "human",
+        thread_id: "t-settled",
+        thread_title: "Schema migration v3 verification",
+        body: "Picked up human form response and resumed migration verification.",
+      },
+      {
+        id: "act-8",
+        kind: "ask",
+        ask_id: "ask-103",
+        at: now - 95,
+        from_handle: "cedar-finch",
+        from_via: "agent",
+        to_handle: "moss-kestrel",
+        to_via: "agent",
+        body: "Can you refresh the Web PWA quickstart notes once staging promotion completes?",
+        status: "pending",
+        latency_ms: null,
+        reply: null,
       },
     ],
     devices: [
@@ -943,8 +1131,45 @@ export function createApiClient({
       async getMe() {
         return { principal_id: "owner", via: "human", scope: "human", handle: "owner" };
       },
+      async loginWithPassword(password, label = "web-browser") {
+        if (String(password || "") !== db.password) {
+          const err = new Error("Invalid password.");
+          err.status = 401;
+          throw err;
+        }
+        return {
+          token: `pb_demo_login_${label}`,
+          principal_id: "owner",
+          via: "human",
+          is_default_password: db.isDefaultPassword,
+        };
+      },
+      async getPasswordStatus() {
+        return { is_default_password: db.isDefaultPassword };
+      },
+      async changePassword(currentPassword, newPassword) {
+        if (String(currentPassword || "") !== db.password) {
+          const err = new Error("Current password is incorrect.");
+          err.status = 401;
+          throw err;
+        }
+        if (String(newPassword || "").length < 6) {
+          const err = new Error("New password must be at least 6 characters.");
+          err.status = 400;
+          throw err;
+        }
+        db.password = String(newPassword);
+        db.isDefaultPassword = false;
+        return { ok: true, is_default_password: false };
+      },
       async listPeers() {
         return structuredClone(db.peers || []);
+      },
+      async getActivity() {
+        return {
+          peers: structuredClone(db.peers || []),
+          items: structuredClone(db.activity || []),
+        };
       },
       async createThread({ title, slug, body = "", target = null, initial_phase = "waiting_agent" } = {}) {
         const now = Math.floor(Date.now() / 1000);
@@ -1162,9 +1387,17 @@ export function createApiClient({
         t.artifact.answers = { ...payload.answers };
         t.artifact.submittedAt = now;
         t.artifact.conflict = null;
+        t.delivery = {
+          stage: "sent",
+          artifact_id: t.artifact.id,
+          updated_at: now,
+        };
+        t.updated_at = now;
         return {
           conflict: false,
           server_rev: t.artifact.server_rev,
+          delivery: structuredClone(t.delivery),
+          thread: structuredClone(t),
           answer: {
             artifact_id: t.artifact.id,
             artifact_rev: payload.artifact_rev ?? t.artifact.artifact_rev ?? 1,
@@ -1387,12 +1620,48 @@ export function createApiClient({
         throw err;
       }
     },
+    async loginWithPassword(password, label = "web-browser") {
+      const res = await doFetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: String(password || ""), label }),
+      });
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
+      return res.json();
+    },
+    async getPasswordStatus() {
+      try {
+        return await requestJson("/api/auth/password/status");
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) return null;
+        throw err;
+      }
+    },
+    async changePassword(currentPassword, newPassword) {
+      return requestJson("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: String(currentPassword || ""),
+          new_password: String(newPassword || ""),
+        }),
+      });
+    },
     async listPeers() {
       try {
         const data = await requestJson("/api/peers");
         return Array.isArray(data) ? data : [];
       } catch (err) {
         if (err?.status === 404 || err?.status === 405) return [];
+        throw err;
+      }
+    },
+    async getActivity() {
+      try {
+        return await requestJson("/api/activity");
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) return null;
         throw err;
       }
     },
@@ -1525,6 +1794,8 @@ export function createApiClient({
         conflict: false,
         server_rev: data.server_rev ?? data.current_rev ?? expectedRev + 1,
         answer: data,
+        thread: data.thread || null,
+        delivery: data.delivery || null,
       };
     },
     requestEventTicket,
@@ -1548,7 +1819,7 @@ export function createApiClient({
         cursor += 1;
         onLive?.(cursor);
         try {
-          onEvent?.(JSON.parse(ev.data));
+          onEvent?.(JSON.parse(ev.data), ev.type || "message");
         } catch {
           // Ignore malformed event payloads.
         }

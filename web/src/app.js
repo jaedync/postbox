@@ -7,11 +7,11 @@ import {
   normalizeArtifact,
   saveStoredToken,
 } from "./api.js";
+import { normalizeActivityPayload, renderAgentsWorkspace } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
 import { createCalmController } from "./calm.js";
 import { createPaletteController } from "./palette.js";
 import {
-  formatMessageBody,
   renderDashboardArtifact,
   renderDiffArtifact,
   renderFormArtifact,
@@ -20,18 +20,18 @@ import {
   renderMarkdownFragment,
 } from "./renderers.js";
 import {
-  AGENT_BUCKETS,
-  BUCKETS,
   DEFAULT_LIST_WIDTH,
-  HUMAN_BUCKETS,
+  MAIL_FILTERS,
   MAX_LIST_WIDTH,
   MIN_LIST_WIDTH,
   THEMES,
+  activeMailFilter,
   activeThreadOf,
-  bucketCounts,
-  bucketOfThread,
   clampListWidth,
   createInitialState,
+  formatDeliveryStatus,
+  mailFilterCounts,
+  mailFilterOfThread,
   mapKeyToAction,
   reduce,
   syncDisplayOf,
@@ -44,14 +44,19 @@ const LIST_WIDTH_STORAGE_KEY = "postbox_list_width";
 const WIDE_BREAKPOINT = 1024;
 const RESIZE_KEY_STEP = 24;
 
-const BUCKET_LABELS = {
-  inbox: "Needs you",
-  all: "All threads",
-  working: "Active work",
-  waiting_agent: "Waiting on agent",
+const MAIL_FILTER_LABELS = {
+  needs_you: "Needs you",
+  all: "All",
   snoozed: "Snoozed",
   settled: "Settled",
   trash: "Trash",
+};
+
+const EMPTY_FILTER_MESSAGES = {
+  all: "No threads yet.",
+  snoozed: "No snoozed threads.",
+  settled: "No settled threads.",
+  trash: "Trash is empty.",
 };
 
 const QUICK_REACTIONS = ["👍", "👀", "✅", "🎉", "🤔", "❤️"];
@@ -222,8 +227,8 @@ async function applyPendingDeepLink() {
   }
   if (!thread) return;
   pendingDeepLink = null;
-  const bucket = bucketOfThread(thread);
-  dispatch({ type: "NAVIGATE_BUCKET", bucket });
+  const filter = mailFilterOfThread(thread);
+  dispatch({ type: "NAVIGATE_MAIL", filter });
   if (isWideViewport()) {
     dispatch({ type: "SELECT_THREAD", id: thread.id });
   } else {
@@ -255,10 +260,12 @@ const dom = {
   mobileBackBtn: document.getElementById("mobile-back-btn"),
   menuBtn: document.getElementById("menu-btn"),
   drawerCloseBtn: document.getElementById("drawer-close-btn"),
-  humanNav: document.getElementById("human-nav"),
-  agentNav: document.getElementById("agent-nav"),
-  searchNavBtn: document.getElementById("nav-search-btn"),
+  mailNavBtn: document.getElementById("nav-mail-btn"),
+  mailNavBadge: document.getElementById("nav-mail-badge"),
+  agentsNavBtn: document.getElementById("nav-agents-btn"),
+  agentsNavBadge: document.getElementById("nav-agents-badge"),
   settingsNavBtn: document.getElementById("nav-settings-btn"),
+  settingsDefaultPwDot: document.getElementById("settings-default-pw-dot"),
   newThreadBtn: document.getElementById("new-thread-btn"),
   headerPaletteBtn: document.getElementById("header-palette-btn"),
   headerSearchBtn: document.getElementById("header-search-btn"),
@@ -266,6 +273,7 @@ const dom = {
   pageTitle: document.getElementById("page-title"),
   toZeroCounter: document.getElementById("to-zero-counter"),
   noticeBar: document.getElementById("notice-bar"),
+  mailFilterBar: document.getElementById("mail-filter-bar"),
   workspacePane: document.getElementById("workspace-pane"),
   listPane: document.getElementById("list-pane"),
   bulkBar: document.getElementById("bulk-bar"),
@@ -323,23 +331,23 @@ function buildPaletteCommands() {
       run: () => dispatch({ type: "COMPOSER_OPEN" }),
     },
   ];
-  for (const bucket of BUCKETS) {
+  for (const filter of MAIL_FILTERS) {
     cmds.push({
-      id: `bucket-${bucket}`,
-      group: HUMAN_BUCKETS.includes(bucket) ? "You" : "Agents",
-      title: BUCKET_LABELS[bucket],
-      subtitle: `Open ${BUCKET_LABELS[bucket]}`,
-      keywords: `bucket queue ${bucket}`,
-      run: () => dispatch({ type: "NAVIGATE_BUCKET", bucket }),
+      id: `mail-${filter}`,
+      group: "Mail",
+      title: MAIL_FILTER_LABELS[filter],
+      subtitle: `Filter Mail by ${MAIL_FILTER_LABELS[filter]}`,
+      keywords: `mail filter queue ${filter}`,
+      run: () => dispatch({ type: "NAVIGATE_MAIL", filter }),
     });
   }
   cmds.push({
-    id: "view-peers",
+    id: "view-agents",
     group: "Agents",
-    title: "Peers",
-    subtitle: "Online agents and assigned handles",
-    keywords: "agents fleet peers handles",
-    run: () => dispatch({ type: "OPEN_PEERS" }),
+    title: "Agents",
+    subtitle: "Live agent conversations, active threads, and fleet",
+    keywords: "agents fleet peers activity conversations",
+    run: () => dispatch({ type: "OPEN_AGENTS" }),
   });
 
   const active = activeThreadOf(state);
@@ -419,8 +427,8 @@ const palette = createPaletteController({
   }),
   onSelectThread: (thread) => {
     if (isWideViewport()) {
-      const bucket = bucketOfThread(thread);
-      dispatch({ type: "NAVIGATE_BUCKET", bucket });
+      const filter = mailFilterOfThread(thread);
+      dispatch({ type: "NAVIGATE_MAIL", filter });
       dispatch({ type: "SELECT_THREAD", id: thread.id });
     } else {
       dispatch({ type: "OPEN_THREAD", id: thread.id });
@@ -474,7 +482,7 @@ function dispatch(action) {
     writeStoredListWidth(state.listWidth);
     applyListWidthStyle();
   }
-  if (prev.view.tag !== state.view.tag || prev.lastBucket !== state.lastBucket) {
+  if (prev.view.tag !== state.view.tag || prev.lastMailFilter !== state.lastMailFilter) {
     pendingPurgeId = null;
     openPickerMsgId = null;
   }
@@ -492,24 +500,25 @@ function dispatch(action) {
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
     void loadAdminConsoleData();
   }
-  if (state.view.tag === "Peers" && prev.view.tag !== "Peers") {
+  if (state.view.tag === "Agents" && prev.view.tag !== "Agents") {
+    void refreshActivity();
     void refreshPeers();
   }
 
   const active = activeThreadOf(state);
-  if (active && (state.view.tag === "Thread" || (state.view.tag === "Queue" && isWideViewport()))) {
+  if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
     void ensureThreadArtifact(active.id);
     void markActiveThreadRead(active);
   }
 }
 
 function syncCalm() {
-  const counts = bucketCounts(state.threads, state.trashedThreads);
-  const bucket = state.view.tag === "Queue" ? state.view.bucket : state.lastBucket;
+  const counts = mailFilterCounts(state.threads, state.trashedThreads);
+  const filter = activeMailFilter(state);
   const shouldShow =
-    (state.view.tag === "Queue" || (isWideViewport() && state.view.tag === "Thread")) &&
-    bucket === "inbox" &&
-    counts.inbox === 0 &&
+    (state.view.tag === "Mail" || (isWideViewport() && state.view.tag === "Thread")) &&
+    filter === "needs_you" &&
+    counts.needs_you === 0 &&
     state.sync.tag !== "AuthRequired";
   calm.sync(shouldShow, state.calm.tag);
 }
@@ -666,8 +675,8 @@ async function runThreadCommand(threadId, action) {
     if (state.view.tag === "Thread" && state.view.id === threadId && (action === "settle" || action === "snooze")) {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
-    const counts = bucketCounts(state.threads, state.trashedThreads);
-    if (state.view.tag === "Queue" && state.view.bucket === "inbox" && counts.inbox === 0) {
+    const counts = mailFilterCounts(state.threads, state.trashedThreads);
+    if (state.view.tag === "Mail" && state.view.filter === "needs_you" && counts.needs_you === 0) {
       dispatch({ type: "NOTICE_CLEAR" });
     } else {
       dispatch({ type: "NOTICE_INFO", text: COMMAND_NOTICE_LABELS[action] || "Updated thread." });
@@ -810,6 +819,31 @@ async function refreshViewer() {
   }
 }
 
+async function refreshPasswordStatus() {
+  try {
+    const status = await api.getPasswordStatus();
+    if (status && typeof status.is_default_password === "boolean") {
+      dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: status.is_default_password });
+    }
+  } catch {
+    // Non-fatal on older servers lacking password auth.
+  }
+}
+
+async function refreshActivity() {
+  try {
+    const raw = await api.getActivity();
+    if (!raw) return;
+    const normalized = normalizeActivityPayload(raw, state.peers);
+    if (Array.isArray(raw?.peers) && normalized.peers.length > 0) {
+      dispatch({ type: "PEERS_LOADED", peers: normalized.peers });
+    }
+    dispatch({ type: "ACTIVITY_LOADED", activity: normalized.items });
+  } catch {
+    // Non-fatal if activity endpoint is unavailable.
+  }
+}
+
 async function refreshThreads() {
   try {
     const threads = await api.listThreads();
@@ -818,6 +852,8 @@ async function refreshThreads() {
     void refreshTrash();
     void refreshPeers();
     void refreshViewer();
+    void refreshPasswordStatus();
+    void refreshActivity();
     void applyPendingDeepLink();
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
@@ -884,42 +920,71 @@ function reconnectEvents() {
     onLive: (cursor) => dispatch({ type: "SYNC_LIVE", cursor }),
     onAuthRequired: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
     onOffline: (error) => dispatch({ type: "SYNC_OFFLINE", error }),
-    onEvent: () => void refreshThreads(),
+    onEvent: (_payload, eventName) => {
+      if (
+        eventName === "form_answered" ||
+        eventName === "thread_read" ||
+        eventName === "thread_reply" ||
+        eventName === "thread_updated"
+      ) {
+        lastDetailSig = null;
+      }
+      void refreshThreads();
+      if (
+        eventName === "peer_activity" ||
+        eventName === "peer_message" ||
+        eventName === "ask_replied" ||
+        eventName === "form_answered" ||
+        eventName === "thread_updated" ||
+        state.view.tag === "Agents"
+      ) {
+        void refreshActivity();
+      }
+    },
   });
 }
 
-function renderNavButton(bucket, counts) {
-  const active =
-    (state.view.tag === "Queue" && state.view.bucket === bucket) ||
-    (state.view.tag === "Thread" && isWideViewport() && state.lastBucket === bucket);
-  const btn = el("button", `nav-item ${active ? "is-active" : ""}`);
-  btn.type = "button";
-  btn.dataset.bucket = bucket;
-  btn.setAttribute("aria-current", active ? "page" : "false");
-
-  btn.append(el("span", "nav-label", BUCKET_LABELS[bucket]), el("span", "nav-count", String(counts[bucket] ?? 0)));
-  btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_BUCKET", bucket }));
-  return btn;
-}
-
 function renderSidebar() {
-  const counts = bucketCounts(state.threads, state.trashedThreads);
-  dom.humanNav.replaceChildren(...HUMAN_BUCKETS.map((bucket) => renderNavButton(bucket, counts)));
+  const counts = mailFilterCounts(state.threads, state.trashedThreads);
+  const mailActive = state.view.tag === "Mail" || state.view.tag === "Thread";
+  if (dom.mailNavBtn) {
+    dom.mailNavBtn.classList.toggle("is-active", mailActive);
+    dom.mailNavBtn.setAttribute("aria-current", mailActive ? "page" : "false");
+  }
+  if (dom.mailNavBadge) {
+    if (counts.needs_you > 0) {
+      dom.mailNavBadge.hidden = false;
+      dom.mailNavBadge.textContent = String(counts.needs_you);
+    } else {
+      dom.mailNavBadge.hidden = true;
+      dom.mailNavBadge.textContent = "";
+    }
+  }
 
-  const agentItems = AGENT_BUCKETS.map((bucket) => renderNavButton(bucket, counts));
   const onlinePeers = (state.peers || []).filter((p) => p.status === "online").length;
-  const peersActive = state.view.tag === "Peers";
-  const peersBtn = el("button", `nav-item ${peersActive ? "is-active" : ""}`);
-  peersBtn.type = "button";
-  peersBtn.id = "nav-peers-btn";
-  peersBtn.setAttribute("aria-current", peersActive ? "page" : "false");
-  peersBtn.append(el("span", "nav-label", "Peers"), el("span", "nav-count", String(onlinePeers)));
-  peersBtn.addEventListener("click", () => dispatch({ type: "OPEN_PEERS" }));
-  agentItems.push(peersBtn);
-  dom.agentNav.replaceChildren(...agentItems);
+  const agentsActive = state.view.tag === "Agents";
+  if (dom.agentsNavBtn) {
+    dom.agentsNavBtn.classList.toggle("is-active", agentsActive);
+    dom.agentsNavBtn.setAttribute("aria-current", agentsActive ? "page" : "false");
+  }
+  if (dom.agentsNavBadge) {
+    if (onlinePeers > 0) {
+      dom.agentsNavBadge.hidden = false;
+      const dot = el("span", "nav-live-dot");
+      dot.setAttribute("aria-hidden", "true");
+      dom.agentsNavBadge.replaceChildren(dot, el("span", "nav-count", String(onlinePeers)));
+    } else {
+      dom.agentsNavBadge.hidden = true;
+      dom.agentsNavBadge.replaceChildren();
+    }
+  }
 
-  dom.searchNavBtn.classList.toggle("is-active", state.view.tag === "Search");
-  dom.settingsNavBtn.classList.toggle("is-active", state.view.tag === "Settings");
+  const settingsActive = state.view.tag === "Settings";
+  dom.settingsNavBtn.classList.toggle("is-active", settingsActive);
+  dom.settingsNavBtn.setAttribute("aria-current", settingsActive ? "page" : "false");
+  if (dom.settingsDefaultPwDot) {
+    dom.settingsDefaultPwDot.hidden = !state.isDefaultPassword;
+  }
 
   const syncDisplay = syncDisplayOf(state.sync);
   dom.syncBadge.dataset.sync = syncDisplay.attr;
@@ -935,44 +1000,71 @@ function renderSidebar() {
   dom.menuBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
 }
 
+function renderMailFilterBar() {
+  if (!dom.mailFilterBar) return;
+  const show =
+    state.sync.tag !== "AuthRequired" &&
+    (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport()));
+  dom.mailFilterBar.hidden = !show;
+  if (!show) {
+    dom.mailFilterBar.replaceChildren();
+    return;
+  }
+
+  const counts = mailFilterCounts(state.threads, state.trashedThreads);
+  const current = activeMailFilter(state);
+  const pills = MAIL_FILTERS.map((filter) => {
+    const active = current === filter;
+    const count = counts[filter] || 0;
+    const btn = el("button", `mail-filter-pill ${active ? "is-active" : ""}`);
+    btn.type = "button";
+    btn.dataset.mailFilter = filter;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.append(el("span", "mail-filter-label", MAIL_FILTER_LABELS[filter]));
+    if (count > 0) {
+      btn.append(el("span", "mail-filter-count", String(count)));
+    }
+    btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter }));
+    return btn;
+  });
+  dom.mailFilterBar.replaceChildren(...pills);
+}
+
 function renderHeader() {
-  const counts = bucketCounts(state.threads, state.trashedThreads);
-  const activeBucket = state.view.tag === "Queue" ? state.view.bucket : state.lastBucket;
+  const filter = activeMailFilter(state);
   const mobileThread = state.view.tag === "Thread" && !isWideViewport();
+  const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
 
   if (dom.mobileBackBtn) {
     dom.mobileBackBtn.hidden = !mobileThread;
   }
   if (dom.menuBtn) {
-    dom.menuBtn.hidden = mobileThread;
+    dom.menuBtn.hidden = mobileThread || authGate;
   }
   if (dom.newThreadBtn) {
-    dom.newThreadBtn.hidden = mobileThread;
+    dom.newThreadBtn.hidden = mobileThread || authGate;
+  }
+  if (dom.headerPaletteBtn) {
+    dom.headerPaletteBtn.hidden = authGate;
+  }
+  if (dom.headerSearchBtn) {
+    dom.headerSearchBtn.hidden = authGate;
   }
 
-  if (state.view.tag === "Queue" || (state.view.tag === "Thread" && isWideViewport())) {
-    dom.pageTitle.textContent = BUCKET_LABELS[activeBucket] || "Needs you";
-    if (activeBucket === "inbox" && counts.inbox > 0) {
-      dom.toZeroCounter.hidden = false;
-      dom.toZeroCounter.textContent = `${counts.inbox} waiting`;
-    } else {
-      dom.toZeroCounter.hidden = true;
-    }
+  dom.toZeroCounter.hidden = true;
+  if (authGate) {
+    dom.pageTitle.textContent = "Sign in";
+  } else if (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport())) {
+    dom.pageTitle.textContent = "Mail";
   } else if (state.view.tag === "Thread") {
-    dom.pageTitle.textContent = BUCKET_LABELS[activeBucket] || "Thread";
-    dom.toZeroCounter.hidden = true;
-  } else if (state.view.tag === "Peers") {
-    const total = (state.peers || []).length;
-    const online = (state.peers || []).filter((p) => p.status === "online").length;
-    dom.pageTitle.textContent = "Peers";
-    dom.toZeroCounter.hidden = total === 0;
-    dom.toZeroCounter.textContent = `${online} online · ${total} total`;
+    dom.pageTitle.textContent = MAIL_FILTER_LABELS[filter] || "Mail";
+  } else if (state.view.tag === "Agents") {
+    dom.pageTitle.textContent = "Agents";
   } else if (state.view.tag === "Search") {
     dom.pageTitle.textContent = "Search";
-    dom.toZeroCounter.hidden = true;
   } else if (state.view.tag === "Settings") {
     dom.pageTitle.textContent = "Settings";
-    dom.toZeroCounter.hidden = true;
   }
 
   if (state.notice.tag === "None") {
@@ -1026,19 +1118,13 @@ function renderBulkBar(bucket) {
   dom.bulkBar.replaceChildren(count, actions);
 }
 
-function renderThreadList(bucket) {
+function renderThreadList(filter) {
   const list = visibleThreads(state);
-  renderBulkBar(bucket);
+  renderBulkBar(filter);
 
   if (list.length === 0) {
     const empty = el("div", "empty-state");
-    empty.append(
-      el(
-        "p",
-        null,
-        bucket === "inbox" ? "Inbox is clear." : `No threads in ${BUCKET_LABELS[bucket]}.`,
-      ),
-    );
+    empty.append(el("p", null, EMPTY_FILTER_MESSAGES[filter] || "No threads here."));
     dom.listContent.replaceChildren(empty);
     return;
   }
@@ -1059,7 +1145,7 @@ function renderThreadList(bucket) {
 
     const topWrap = el("div", "thread-row-top-wrap");
 
-    if (bucket !== "trash") {
+    if (filter !== "trash") {
       const checkBtn = el("button", "row-check-btn");
       checkBtn.type = "button";
       checkBtn.setAttribute("role", "checkbox");
@@ -1091,19 +1177,26 @@ function renderThreadList(bucket) {
 
     const top = el("div", "thread-row-top");
     const ageWrap = el("div", "thread-age-wrap");
-    if (thread.unread_for_human && bucket !== "trash") {
+    if (thread.unread_for_human && filter !== "trash") {
       const dot = el("span", "unread-dot");
       dot.setAttribute("aria-label", "Unread");
       ageWrap.append(dot);
     }
-    ageWrap.append(el("span", "meta-text", formatAge(bucket === "trash" ? thread.trashed_at : thread.updated_at)));
+    ageWrap.append(el("span", "meta-text", formatAge(filter === "trash" ? thread.trashed_at : thread.updated_at)));
     top.append(el("span", "thread-title", thread.title), ageWrap);
 
     const meta = el("div", "thread-row-meta");
-    if (bucket === "trash") {
+    if (filter === "trash") {
       meta.append(el("span", "meta-status meta-status-danger", formatPurgeCountdown(thread.purge_at)));
     } else {
-      if (thread.record?.approval?.pending) {
+      const deliveryInfo = formatDeliveryStatus(thread.delivery);
+      if (deliveryInfo) {
+        const cls =
+          deliveryInfo.stage === "waiting_human"
+            ? "meta-status meta-status-approval"
+            : `meta-status delivery-row-status delivery-row-${deliveryInfo.tone}`;
+        meta.append(el("span", cls, deliveryInfo.label));
+      } else if (thread.record?.approval?.pending) {
         meta.append(el("span", "meta-status meta-status-approval", "Needs approval"));
       } else if (thread.record?.state?.phase === "waiting_agent") {
         const tgt = thread.record.state.target;
@@ -1128,7 +1221,7 @@ function renderThreadList(bucket) {
     }
     topWrap.append(mainBtn);
 
-    if (bucket !== "settled" && bucket !== "trash") {
+    if (filter !== "settled" && filter !== "trash") {
       const actions = el("div", "thread-row-actions");
       const settleBtn = el("button", "btn btn-quiet row-settle-btn", "Settle");
       settleBtn.type = "button";
@@ -1143,7 +1236,7 @@ function renderThreadList(bucket) {
 
     li.append(topWrap);
 
-    if (bucket === "trash") {
+    if (filter === "trash") {
       const trashControls = el("div", "trash-row-controls");
       const restoreBtn = el("button", "btn btn-secondary trash-restore-btn", "Restore");
       restoreBtn.type = "button";
@@ -1225,6 +1318,7 @@ function renderArtifactForThread(thread) {
 
   if (art.kind === "form") {
     return renderFormArtifact(art, {
+      delivery: thread.delivery || null,
       onSubmit: async (payload) => {
         try {
           const submitPayload = {
@@ -1234,6 +1328,7 @@ function renderArtifactForThread(thread) {
           const result = await api.submitArtifactAnswers(artifactId, submitPayload);
           if (result.conflict) {
             const latest = state.threads.find((t) => t.id === thread.id) || thread;
+            lastDetailSig = null;
             dispatch({
               type: "THREAD_UPSERT",
               thread: {
@@ -1253,9 +1348,17 @@ function renderArtifactForThread(thread) {
             refreshThreads(),
           ]);
 
-          const latest = state.threads.find((t) => t.id === thread.id) || thread;
+          const latest = state.threads.find((t) => t.id === thread.id) || result.thread || thread;
           const submittedAt =
             result.answer?.created_at ?? freshArtifact?.submittedAt ?? Math.floor(Date.now() / 1000);
+          const nextDelivery =
+            result.delivery ??
+            result.thread?.delivery ??
+            latest.delivery ?? {
+              stage: "sent",
+              artifact_id: artifactId,
+              updated_at: submittedAt,
+            };
           const nextArtifact = freshArtifact
             ? { ...freshArtifact, submittedAt, conflict: null }
             : {
@@ -1265,9 +1368,16 @@ function renderArtifactForThread(thread) {
                 submittedAt,
                 conflict: null,
               };
+          lastDetailSig = null;
           dispatch({
             type: "THREAD_UPSERT",
-            thread: { ...latest, artifact_id: artifactId, artifact: nextArtifact },
+            thread: {
+              ...latest,
+              ...(result.thread || {}),
+              delivery: nextDelivery,
+              artifact_id: artifactId,
+              artifact: nextArtifact,
+            },
           });
           dispatch({ type: "NOTICE_CLEAR" });
         } catch (err) {
@@ -1483,11 +1593,12 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (isTrashed) {
     phaseStrip.append(el("span", "phase-tag phase-tag-danger", formatPurgeCountdown(thread.purge_at)));
   } else {
+    const deliveryInfo = formatDeliveryStatus(thread.delivery);
     if (thread.record?.approval?.approved_by === "human") {
       phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Approved"));
-    } else if (thread.record?.approval?.pending) {
+    } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
       phaseStrip.append(el("span", "phase-tag phase-tag-human", "Needs your approval"));
-    } else if (phase === "inbox") {
+    } else if (phase === "inbox" && deliveryInfo?.stage !== "waiting_human") {
       phaseStrip.append(el("span", "phase-tag phase-tag-human", "Needs you"));
     } else if (phase === "working") {
       const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
@@ -1500,6 +1611,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       phaseStrip.append(el("span", "phase-tag", "Snoozed"));
     } else if (phase === "settled") {
       phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Settled"));
+    }
+    if (deliveryInfo) {
+      const dPill = el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label);
+      dPill.dataset.deliveryStage = deliveryInfo.stage;
+      phaseStrip.append(dPill);
     }
   }
   const postCount = (thread.messages || []).length;
@@ -1734,55 +1850,60 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   dom.mainContent.replaceChildren(wrap);
 }
 
-function renderPeersView() {
+function makeBrandMarkSvg(size = 28) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "brand-mark");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 64 64");
+  svg.setAttribute("aria-hidden", "true");
+  const bg = document.createElementNS(ns, "rect");
+  bg.setAttribute("width", "64");
+  bg.setAttribute("height", "64");
+  bg.setAttribute("rx", "14");
+  bg.setAttribute("fill", "currentColor");
+  const top = document.createElementNS(ns, "path");
+  top.setAttribute("fill", "var(--bg, #faf8f5)");
+  top.setAttribute("d", "M13 18 A4 4 0 0 1 17 14 H47 A4 4 0 0 1 51 18 V26.5 H39.5 A7.5 7.5 0 0 1 24.5 26.5 H13 Z");
+  const bot = document.createElementNS(ns, "path");
+  bot.setAttribute("fill", "var(--bg, #faf8f5)");
+  bot.setAttribute("d", "M13 31 H20.876 A12 12 0 0 0 43.124 31 H51 V46 A4 4 0 0 1 47 50 H17 A4 4 0 0 1 13 46 Z");
+  svg.append(bg, top, bot);
+  return svg;
+}
+
+function renderAgentsView() {
   dom.workspacePane.classList.remove("is-split");
   dom.listPane.hidden = true;
   dom.detailPane.hidden = false;
   dom.calmMount.hidden = true;
   dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
-  lastDetailSig = "peers";
+  lastDetailSig = "agents";
 
-  const wrap = el("div", "peers-view");
-  const peers = Array.isArray(state.peers) ? state.peers : [];
-
-  if (peers.length === 0) {
-    wrap.append(el("div", "empty-state", "No agent peers are registered."));
-    dom.mainContent.replaceChildren(wrap);
-    return;
-  }
-
-  const list = el("div", "peers-list");
-  for (const p of peers) {
-    const row = el("div", "peer-row");
-    const idCol = el("div", "peer-identity");
-    const handle = p.handle || p.name || p.address;
-    idCol.append(createAvatarNode(handle, "agent", 32));
-
-    const metaCol = el("div", "peer-meta-col");
-    metaCol.append(
-      el("span", "peer-handle", handle),
-      el("span", "meta-text", `${p.address} · ${p.cwd || "."}`),
-    );
-    idCol.append(metaCol);
-
-    const right = el("div", "forum-phase-strip");
-    const statusCls =
-      p.status === "online"
-        ? "peer-status-online"
-        : p.status === "stale"
-          ? "peer-status-stale"
-          : "peer-status-offline";
-    right.append(
-      el("span", `peer-status-pill ${statusCls}`, p.status || "offline"),
-      el("span", "mono-meta", formatAge(p.last_seen_at)),
-    );
-
-    row.append(idCol, right);
-    list.append(row);
-  }
-  wrap.append(list);
-  dom.mainContent.replaceChildren(wrap);
+  renderAgentsWorkspace(dom.mainContent, {
+    peers: state.peers,
+    activity: state.activity,
+    threads: state.threads,
+    mode: state.agentsMode,
+    selectedAgent: state.agentsFilterHandle,
+    selectedConversation: state.agentsSelectedConversation,
+    wide: isWideViewport(),
+    onToggleAgent: (handle) => dispatch({ type: "TOGGLE_AGENT_FILTER", handle }),
+    onSetMode: (mode) => dispatch({ type: "SET_AGENTS_MODE", mode }),
+    onSelectConversation: (key) => dispatch({ type: "SELECT_AGENT_CONVERSATION", key }),
+    onOpenThread: (threadId) => {
+      const thread = state.threads.find((t) => t.id === threadId);
+      if (isWideViewport() && thread) {
+        const filter = mailFilterOfThread(thread);
+        dispatch({ type: "NAVIGATE_MAIL", filter });
+        dispatch({ type: "SELECT_THREAD", id: threadId });
+      } else {
+        dispatch({ type: "OPEN_THREAD", id: threadId });
+      }
+    },
+  });
 }
 
 function renderAuthGate() {
@@ -1792,46 +1913,112 @@ function renderAuthGate() {
   dom.calmMount.hidden = true;
   dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
+
+  if (lastDetailSig === "auth-gate" && document.querySelector(".auth-gate")) {
+    return;
+  }
   lastDetailSig = "auth-gate";
 
   const gate = el("section", "auth-gate");
-  gate.append(el("h2", "auth-gate-title", "Sign in to Postbox"));
-  gate.append(el("p", "meta-text", "Enter your Postbox bearer token to load threads and live updates."));
+  const head = el("div", "auth-gate-head");
+  head.append(makeBrandMarkSvg(32), el("h2", "auth-gate-title", "Sign in to Postbox"));
+  gate.append(head);
 
-  const form = el("form", "token-form");
-  const input = el("input", "text-input");
-  input.type = "password";
-  input.value = loadStoredToken();
-  input.placeholder = "Paste bearer token";
-  input.autocomplete = "off";
-  input.autocapitalize = "off";
-  input.setAttribute("autocorrect", "off");
-  input.spellcheck = false;
-  input.setAttribute("aria-label", "Bearer token");
+  const errorBox = el("div", "banner banner-error auth-gate-error");
+  errorBox.hidden = true;
+  gate.append(errorBox);
 
-  const submit = el("button", "btn btn-primary", "Sign in");
-  submit.type = "submit";
-  form.append(input, submit);
-  form.addEventListener("submit", (e) => {
+  const pwForm = el("form", "auth-password-form");
+  const pwInput = el("input", "text-input");
+  pwInput.id = "auth-password-input";
+  pwInput.type = "password";
+  pwInput.autocomplete = "current-password";
+  pwInput.placeholder = "Password";
+  pwInput.required = true;
+  pwInput.setAttribute("aria-label", "Password");
+
+  const pwSubmit = el("button", "btn btn-primary auth-submit-btn", "Sign in");
+  pwSubmit.type = "submit";
+  pwForm.append(pwInput, pwSubmit);
+
+  pwForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const nextToken = input.value.trim();
+    const password = pwInput.value;
+    if (!password) return;
+    errorBox.hidden = true;
+    pwSubmit.disabled = true;
+    try {
+      const res = await api.loginWithPassword(password, "web-browser");
+      if (res?.token) {
+        saveStoredToken(res.token);
+      }
+      dispatch({
+        type: "PASSWORD_STATUS_UPDATED",
+        isDefaultPassword: Boolean(res?.is_default_password),
+      });
+      dispatch({ type: "NOTICE_CLEAR" });
+      lastDetailSig = null;
+      if (!demoMode) {
+        reconnectEvents();
+        await refreshThreads();
+      } else {
+        dispatch({ type: "SYNC_LIVE", cursor: 1 });
+      }
+    } catch (err) {
+      errorBox.textContent = err?.message || "Invalid password.";
+      errorBox.hidden = false;
+    } finally {
+      pwSubmit.disabled = false;
+    }
+  });
+  gate.append(pwForm);
+
+  gate.append(el("p", "auth-default-hint", "Default password: postbox"));
+
+  const disclosure = document.createElement("details");
+  disclosure.className = "auth-token-disclosure";
+  const summary = document.createElement("summary");
+  summary.className = "auth-token-summary";
+  summary.textContent = "Use bearer token";
+  disclosure.append(summary);
+
+  const tokenForm = el("form", "token-form auth-token-form");
+  const tokenInput = el("input", "text-input");
+  tokenInput.type = "password";
+  tokenInput.value = loadStoredToken();
+  tokenInput.placeholder = "Paste bearer token";
+  tokenInput.autocomplete = "off";
+  tokenInput.autocapitalize = "off";
+  tokenInput.setAttribute("autocorrect", "off");
+  tokenInput.spellcheck = false;
+  tokenInput.setAttribute("aria-label", "Bearer token");
+
+  const tokenSubmit = el("button", "btn btn-secondary", "Sign in");
+  tokenSubmit.type = "submit";
+  tokenForm.append(tokenInput, tokenSubmit);
+  tokenForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const nextToken = tokenInput.value.trim();
     saveStoredToken(nextToken);
     dispatch({ type: "NOTICE_CLEAR" });
+    lastDetailSig = null;
     if (!demoMode) {
       reconnectEvents();
       void refreshThreads();
     }
   });
+  disclosure.append(tokenForm);
+  gate.append(disclosure);
 
-  gate.append(form);
   dom.mainContent.replaceChildren(gate);
+  pwInput.focus();
 }
 
 function renderWorkspaceQueueOrThread() {
   const wide = isWideViewport();
-  const bucket = state.view.tag === "Queue" ? state.view.bucket : state.lastBucket;
+  const filter = activeMailFilter(state);
   const list = visibleThreads(state);
-  const inboxZero = bucket === "inbox" && list.length === 0;
+  const inboxZero = filter === "needs_you" && list.length === 0;
 
   // Full-bleed quiet calm watercolor when Needs you has zero items (desktop AND mobile).
   if (inboxZero) {
@@ -1851,7 +2038,7 @@ function renderWorkspaceQueueOrThread() {
     dom.workspacePane.classList.add("is-split");
     dom.listPane.hidden = false;
     dom.detailPane.hidden = false;
-    renderThreadList(bucket);
+    renderThreadList(filter);
 
     dom.calmMount.hidden = true;
     dom.calmMount.replaceChildren();
@@ -1865,6 +2052,7 @@ function renderWorkspaceQueueOrThread() {
       messages: thread?.messages || null,
       events: thread?.events || null,
       record: thread?.record || null,
+      delivery: thread?.delivery || null,
       trashed_at: thread?.trashed_at || null,
       purge: pendingPurgeId,
       picker: openPickerMsgId,
@@ -1879,6 +2067,7 @@ function renderWorkspaceQueueOrThread() {
       lastDetailSig.messages === sig.messages &&
       lastDetailSig.events === sig.events &&
       lastDetailSig.record === sig.record &&
+      lastDetailSig.delivery === sig.delivery &&
       lastDetailSig.trashed_at === sig.trashed_at &&
       lastDetailSig.purge === sig.purge &&
       lastDetailSig.picker === sig.picker &&
@@ -1908,7 +2097,7 @@ function renderWorkspaceQueueOrThread() {
   dom.calmMount.hidden = true;
   dom.calmMount.replaceChildren();
   lastDetailSig = null;
-  renderThreadList(bucket);
+  renderThreadList(filter);
 }
 
 function renderSearchView() {
@@ -2166,12 +2355,16 @@ function renderSettingsView() {
   dom.mainContent.hidden = false;
 
   if (lastDetailSig === "settings" && document.querySelector(".settings-view")) {
-    // Update theme button active states and admin slots without losing form input focus.
+    // Update theme button active states, password warning banner, and admin slots without losing focus.
     document.querySelectorAll(".theme-options button").forEach((btn) => {
       const active = btn.dataset.themeOption === state.theme;
       btn.className = `btn ${active ? "btn-primary" : "btn-secondary"}`;
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
+    const pwBanner = document.getElementById("settings-default-pw-banner");
+    if (pwBanner) {
+      pwBanner.hidden = !state.isDefaultPassword;
+    }
     renderSettingsAdminSlots();
     return;
   }
@@ -2179,7 +2372,102 @@ function renderSettingsView() {
   lastDetailSig = "settings";
   const wrap = el("div", "settings-view");
 
-  // 1. Appearance
+  // 1. Password
+  const pwSection = el("section", "settings-card");
+  pwSection.append(el("h3", "section-heading", "Password"));
+
+  const pwWarning = el(
+    "div",
+    "banner banner-warn",
+    "Default password is still active. Set a personal password to secure this Postbox.",
+  );
+  pwWarning.id = "settings-default-pw-banner";
+  pwWarning.hidden = !state.isDefaultPassword;
+  pwSection.append(pwWarning);
+
+  const pwError = el("div", "banner banner-error");
+  pwError.id = "settings-pw-error";
+  pwError.hidden = true;
+  pwSection.append(pwError);
+
+  const pwSuccess = el("div", "banner banner-ok", "Password updated.");
+  pwSuccess.id = "settings-pw-ok";
+  pwSuccess.hidden = true;
+  pwSection.append(pwSuccess);
+
+  const pwForm = el("form", "password-change-form");
+  const curField = el("label", "field-stack");
+  curField.append(el("span", "settings-sub-label", "Current password"));
+  const curInput = el("input", "text-input");
+  curInput.id = "pw-current-input";
+  curInput.type = "password";
+  curInput.autocomplete = "current-password";
+  curInput.required = true;
+  curField.append(curInput);
+
+  const newField = el("label", "field-stack");
+  newField.append(el("span", "settings-sub-label", "New password"));
+  const newInput = el("input", "text-input");
+  newInput.id = "pw-new-input";
+  newInput.type = "password";
+  newInput.autocomplete = "new-password";
+  newInput.minLength = 6;
+  newInput.required = true;
+  newField.append(newInput);
+
+  const confirmField = el("label", "field-stack");
+  confirmField.append(el("span", "settings-sub-label", "Confirm new password"));
+  const confirmInput = el("input", "text-input");
+  confirmInput.id = "pw-confirm-input";
+  confirmInput.type = "password";
+  confirmInput.autocomplete = "new-password";
+  confirmInput.minLength = 6;
+  confirmInput.required = true;
+  confirmField.append(confirmInput);
+
+  const pwActions = el("div", "password-change-actions");
+  const pwSubmitBtn = el("button", "btn btn-primary", "Update password");
+  pwSubmitBtn.type = "submit";
+  pwActions.append(pwSubmitBtn);
+
+  pwForm.append(curField, newField, confirmField, pwActions);
+  pwForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    pwError.hidden = true;
+    pwSuccess.hidden = true;
+    const currentVal = curInput.value;
+    const nextVal = newInput.value;
+    const confirmVal = confirmInput.value;
+    if (nextVal.length < 6) {
+      pwError.textContent = "New password must be at least 6 characters.";
+      pwError.hidden = false;
+      return;
+    }
+    if (nextVal !== confirmVal) {
+      pwError.textContent = "New passwords do not match.";
+      pwError.hidden = false;
+      return;
+    }
+    pwSubmitBtn.disabled = true;
+    try {
+      await api.changePassword(currentVal, nextVal);
+      curInput.value = "";
+      newInput.value = "";
+      confirmInput.value = "";
+      pwSuccess.hidden = false;
+      dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false });
+      dispatch({ type: "NOTICE_CLEAR" });
+    } catch (err) {
+      pwError.textContent = err?.message || "Failed to update password.";
+      pwError.hidden = false;
+    } finally {
+      pwSubmitBtn.disabled = false;
+    }
+  });
+  pwSection.append(pwForm);
+  wrap.append(pwSection);
+
+  // 2. Appearance
   const themeSection = el("section", "settings-card");
   themeSection.append(el("h3", "section-heading", "Appearance"));
   const themeSub = el("div", "settings-sub");
@@ -2361,16 +2649,20 @@ function renderSettingsView() {
 function render() {
   renderSidebar();
   renderHeader();
+  renderMailFilterBar();
+
+  const wideStage = state.view.tag === "Agents" && state.sync.tag !== "AuthRequired";
+  dom.mainContent.classList.toggle("is-wide-stage", wideStage);
 
   if (state.sync.tag === "AuthRequired" && state.view.tag !== "Settings") {
     renderAuthGate();
     return;
   }
 
-  if (state.view.tag === "Queue" || state.view.tag === "Thread") {
+  if (state.view.tag === "Mail" || state.view.tag === "Thread") {
     renderWorkspaceQueueOrThread();
-  } else if (state.view.tag === "Peers") {
-    renderPeersView();
+  } else if (state.view.tag === "Agents") {
+    renderAgentsView();
   } else if (state.view.tag === "Search") {
     renderSearchView();
   } else if (state.view.tag === "Settings") {
@@ -2431,7 +2723,8 @@ dom.mobileBackBtn?.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BA
 dom.menuBtn.addEventListener("click", () => dispatch({ type: "DRAWER_TOGGLE" }));
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
-dom.searchNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
+dom.mailNavBtn?.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: state.lastMailFilter }));
+dom.agentsNavBtn?.addEventListener("click", () => dispatch({ type: "OPEN_AGENTS" }));
 dom.headerSearchBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.headerPaletteBtn.addEventListener("click", () => dispatch({ type: "PALETTE_OPEN" }));
 dom.paletteCloseBtn.addEventListener("click", () => dispatch({ type: "PALETTE_CLOSE" }));
@@ -2461,8 +2754,8 @@ dom.composerForm?.addEventListener("submit", async (e) => {
     dom.composerBody.value = "";
     dispatch({ type: "COMPOSER_CLOSE" });
     dispatch({ type: "THREAD_UPSERT", thread: created });
-    const nextBucket = bucketOfThread(created);
-    dispatch({ type: "NAVIGATE_BUCKET", bucket: nextBucket });
+    const nextFilter = mailFilterOfThread(created);
+    dispatch({ type: "NAVIGATE_MAIL", filter: nextFilter });
     if (isWideViewport()) {
       dispatch({ type: "SELECT_THREAD", id: created.id });
     } else {

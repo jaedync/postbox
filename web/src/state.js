@@ -1,6 +1,7 @@
-// Explicit closed UI state machine for Postbox Web PWA (Human + Agent Forum).
-// All view, calm watercolor, sync, palette, and notice lifecycles use tagged unions.
+// Explicit closed UI state machine for Postbox Web PWA (Mail + Interactive Agents Workspace).
+// All view, mail filter, agents mode, calm watercolor, sync, palette, and notice lifecycles use tagged unions.
 
+export const MAIL_FILTERS = Object.freeze(["needs_you", "all", "snoozed", "settled", "trash"]);
 export const HUMAN_BUCKETS = Object.freeze(["inbox", "all", "snoozed", "settled", "trash"]);
 export const AGENT_BUCKETS = Object.freeze(["working", "waiting_agent"]);
 export const BUCKETS = Object.freeze([
@@ -12,12 +13,14 @@ export const BUCKETS = Object.freeze([
   "settled",
   "trash",
 ]);
+export const AGENTS_MODES = Object.freeze(["conversations", "feed"]);
 export const THEMES = Object.freeze(["system", "light", "dark"]);
 export const MIN_LIST_WIDTH = 260;
 export const MAX_LIST_WIDTH = 520;
 export const DEFAULT_LIST_WIDTH = 360;
 
-const BUCKET_SET = new Set(BUCKETS);
+const MAIL_FILTER_SET = new Set(MAIL_FILTERS);
+const AGENTS_MODE_SET = new Set(AGENTS_MODES);
 const THEME_SET = new Set(THEMES);
 
 export function clampListWidth(width) {
@@ -26,11 +29,47 @@ export function clampListWidth(width) {
   return Math.round(Math.max(MIN_LIST_WIDTH, Math.min(MAX_LIST_WIDTH, num)));
 }
 
+export function normalizeMailFilter(filter) {
+  if (filter === "inbox") return "needs_you";
+  return MAIL_FILTER_SET.has(filter) ? filter : null;
+}
+
+export function formatDeliveryStatus(delivery) {
+  if (!delivery || typeof delivery !== "object" || !delivery.stage) return null;
+  switch (delivery.stage) {
+    case "waiting_human":
+      return { stage: "waiting_human", label: "Waiting on you", tone: "human" };
+    case "sent":
+      return { stage: "sent", label: "Sent · waiting for agent", tone: "pending" };
+    case "delivered": {
+      const handle = delivery.delivered_to_handle || delivery.handle || "";
+      return {
+        stage: "delivered",
+        label: handle ? `Delivered to ${handle}` : "Delivered to agent",
+        tone: "agent",
+      };
+    }
+    case "picked_up": {
+      const handle = delivery.picked_up_by_handle || delivery.handle || "";
+      return {
+        stage: "picked_up",
+        label: handle ? `Picked up by ${handle}` : "Picked up by agent",
+        tone: "ok",
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
   return {
-    view: { tag: "Queue", bucket: "inbox" },
-    lastBucket: "inbox",
+    view: { tag: "Mail", filter: "needs_you" },
+    lastMailFilter: "needs_you",
+    agentsMode: "conversations",
+    agentsFilterHandle: null,
+    agentsSelectedConversation: null,
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
     notice: { tag: "None" },
@@ -40,7 +79,9 @@ export function createInitialState(overrides = {}) {
     theme,
     listWidth: clampListWidth(overrides.listWidth),
     viewer: null,
+    isDefaultPassword: false,
     peers: [],
+    activity: [],
     threads: [],
     trashedThreads: [],
     selectedIndex: 0,
@@ -95,6 +136,15 @@ export function bucketOfThread(thread) {
   }
 }
 
+export function mailFilterOfThread(thread) {
+  if (thread?.trashed_at != null) return "trash";
+  const phase = thread?.record?.state?.phase;
+  if (phase === "snoozed") return "snoozed";
+  if (phase === "settled") return "settled";
+  if (needsHumanAttention(thread)) return "needs_you";
+  return "all";
+}
+
 export function needsHumanAttention(thread) {
   if (!thread || thread.trashed_at != null) return false;
   const phase = thread.record?.state?.phase;
@@ -104,9 +154,34 @@ export function needsHumanAttention(thread) {
   return false;
 }
 
+export function mailFilterCounts(threads, trashedThreads = []) {
+  const counts = {
+    needs_you: 0,
+    all: 0,
+    snoozed: 0,
+    settled: 0,
+    trash: 0,
+  };
+  for (const thread of threads || []) {
+    if (!thread || thread.trashed_at != null) continue;
+    counts.all += 1;
+    if (needsHumanAttention(thread)) {
+      counts.needs_you += 1;
+    }
+    const phase = thread.record?.state?.phase;
+    if (phase === "snoozed") counts.snoozed += 1;
+    if (phase === "settled") counts.settled += 1;
+  }
+  for (const trashed of trashedThreads || []) {
+    if (trashed) counts.trash += 1;
+  }
+  return counts;
+}
+
 export function bucketCounts(threads, trashedThreads = []) {
   const counts = {
     inbox: 0,
+    needs_you: 0,
     all: 0,
     working: 0,
     waiting_agent: 0,
@@ -120,10 +195,12 @@ export function bucketCounts(threads, trashedThreads = []) {
     const b = bucketOfThread(thread);
     if (b === "inbox") {
       counts.inbox += 1;
+      counts.needs_you += 1;
     } else {
       if (b in counts) counts[b] += 1;
       if (needsHumanAttention(thread)) {
         counts.inbox += 1;
+        counts.needs_you += 1;
       }
     }
   }
@@ -133,21 +210,25 @@ export function bucketCounts(threads, trashedThreads = []) {
   return counts;
 }
 
+export function activeMailFilter(state) {
+  return state.view.tag === "Mail" ? state.view.filter : state.lastMailFilter;
+}
+
 export function visibleThreads(state) {
-  const bucket = state.view.tag === "Queue" ? state.view.bucket : state.lastBucket;
-  if (bucket === "trash") {
+  const filter = activeMailFilter(state);
+  if (filter === "trash") {
     return [...(state.trashedThreads || [])].sort(
       (a, b) => (b.trashed_at || b.updated_at || 0) - (a.trashed_at || a.updated_at || 0),
     );
   }
   const active = (state.threads || []).filter((t) => t && t.trashed_at == null);
   let filtered;
-  if (bucket === "all") {
+  if (filter === "all") {
     filtered = active;
-  } else if (bucket === "inbox") {
+  } else if (filter === "needs_you") {
     filtered = active.filter((t) => needsHumanAttention(t));
   } else {
-    filtered = active.filter((t) => bucketOfThread(t) === bucket);
+    filtered = active.filter((t) => bucketOfThread(t) === filter);
   }
   return [...filtered].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
 }
@@ -160,7 +241,7 @@ export function activeThreadOf(state) {
       null
     );
   }
-  if (state.view.tag === "Queue") {
+  if (state.view.tag === "Mail") {
     const list = visibleThreads(state);
     if (list.length === 0) return null;
     if (state.activeThreadId) {
@@ -223,8 +304,14 @@ export function reduce(state, action) {
     case "VIEWER_LOADED":
       return { ...state, viewer: action.viewer || null };
 
+    case "PASSWORD_STATUS_UPDATED":
+      return { ...state, isDefaultPassword: Boolean(action.isDefaultPassword) };
+
     case "PEERS_LOADED":
       return { ...state, peers: Array.isArray(action.peers) ? [...action.peers] : [] };
+
+    case "ACTIVITY_LOADED":
+      return { ...state, activity: Array.isArray(action.activity) ? [...action.activity] : [] };
 
     case "THREADS_LOADED": {
       const prevById = new Map(state.threads.map((t) => [t.id, t]));
@@ -240,6 +327,7 @@ export function reduce(state, action) {
               events: incoming.events ?? prev.events,
               reads: incoming.reads ?? prev.reads,
               participants: incoming.participants ?? prev.participants,
+              delivery: incoming.delivery !== undefined ? incoming.delivery : prev.delivery,
             };
           })
         : [];
@@ -278,6 +366,7 @@ export function reduce(state, action) {
       const threads = updateThreadById(state.threads, action.id, (t) => ({
         ...t,
         updated_at: action.updatedAt ?? Math.floor(Date.now() / 1000),
+        delivery: action.delivery !== undefined ? action.delivery : t.delivery,
         record: {
           ...t.record,
           state: action.state,
@@ -309,7 +398,7 @@ export function reduce(state, action) {
         : state.trashedThreads;
       const nextView =
         state.view.tag === "Thread" && state.view.id === action.id
-          ? { tag: "Queue", bucket: state.lastBucket }
+          ? { tag: "Mail", filter: state.lastMailFilter }
           : state.view;
       return syncQueueSelection(
         {
@@ -342,7 +431,7 @@ export function reduce(state, action) {
       const threads = state.threads.filter((t) => t.id !== action.id);
       const nextView =
         state.view.tag === "Thread" && state.view.id === action.id
-          ? { tag: "Queue", bucket: state.lastBucket }
+          ? { tag: "Mail", filter: state.lastMailFilter }
           : state.view;
       return syncQueueSelection(
         {
@@ -356,12 +445,13 @@ export function reduce(state, action) {
       );
     }
 
-    case "NAVIGATE_BUCKET": {
-      if (!BUCKET_SET.has(action.bucket)) return state;
+    case "NAVIGATE_MAIL": {
+      const nextFilter = normalizeMailFilter(action.filter);
+      if (!nextFilter) return state;
       const next = {
         ...state,
-        view: { tag: "Queue", bucket: action.bucket },
-        lastBucket: action.bucket,
+        view: { tag: "Mail", filter: nextFilter },
+        lastMailFilter: nextFilter,
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
@@ -372,13 +462,62 @@ export function reduce(state, action) {
       return syncQueueSelection(next, false);
     }
 
-    case "OPEN_PEERS": {
-      return {
+    case "NAVIGATE_BUCKET": {
+      if (action.bucket === "working" || action.bucket === "waiting_agent") {
+        return {
+          ...state,
+          view: { tag: "Agents" },
+          drawerOpen: false,
+          palette: { tag: "Closed" },
+          composerOpen: false,
+        };
+      }
+      const nextFilter = normalizeMailFilter(action.bucket);
+      if (!nextFilter) return state;
+      const next = {
         ...state,
-        view: { tag: "Peers" },
+        view: { tag: "Mail", filter: nextFilter },
+        lastMailFilter: nextFilter,
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        selectedIndex: 0,
+        activeThreadId: null,
+        selectedIds: [],
+      };
+      return syncQueueSelection(next, false);
+    }
+
+    case "OPEN_AGENTS":
+    case "OPEN_PEERS": {
+      return {
+        ...state,
+        view: { tag: "Agents" },
+        drawerOpen: false,
+        palette: { tag: "Closed" },
+        composerOpen: false,
+      };
+    }
+
+    case "SET_AGENTS_MODE": {
+      if (!AGENTS_MODE_SET.has(action.mode)) return state;
+      return { ...state, agentsMode: action.mode };
+    }
+
+    case "TOGGLE_AGENT_FILTER": {
+      const handle = action.handle ? String(action.handle) : null;
+      const nextHandle = !handle || state.agentsFilterHandle === handle ? null : handle;
+      return {
+        ...state,
+        agentsFilterHandle: nextHandle,
+        agentsSelectedConversation: null,
+      };
+    }
+
+    case "SELECT_AGENT_CONVERSATION": {
+      return {
+        ...state,
+        agentsSelectedConversation: action.key ? String(action.key) : null,
       };
     }
 
@@ -401,16 +540,16 @@ export function reduce(state, action) {
         state.threads.find((t) => t.id === action.id) ||
         state.trashedThreads.find((t) => t.id === action.id) ||
         null;
-      const nextBucket =
-        state.lastBucket === "all" && found && found.trashed_at == null
+      const nextFilter =
+        state.lastMailFilter === "all" && found && found.trashed_at == null
           ? "all"
           : found
-            ? bucketOfThread(found)
-            : state.lastBucket;
+            ? mailFilterOfThread(found)
+            : state.lastMailFilter;
       const next = {
         ...state,
         view: { tag: "Thread", id: action.id },
-        lastBucket: nextBucket,
+        lastMailFilter: nextFilter,
         activeThreadId: action.id,
         drawerOpen: false,
         palette: { tag: "Closed" },
@@ -475,10 +614,13 @@ export function reduce(state, action) {
       if (state.drawerOpen) {
         return { ...state, drawerOpen: false };
       }
-      if (state.view.tag !== "Queue") {
+      if (state.view.tag === "Agents" && state.agentsSelectedConversation) {
+        return { ...state, agentsSelectedConversation: null };
+      }
+      if (state.view.tag !== "Mail") {
         const next = {
           ...state,
-          view: { tag: "Queue", bucket: state.lastBucket },
+          view: { tag: "Mail", filter: state.lastMailFilter },
           drawerOpen: false,
         };
         return syncQueueSelection(next, true);
@@ -490,7 +632,7 @@ export function reduce(state, action) {
     }
 
     case "MOVE_SELECTION": {
-      if (state.view.tag !== "Queue") return state;
+      if (state.view.tag !== "Mail") return state;
       const list = visibleThreads(state);
       const nextIdx = clampIndex(state.selectedIndex + (action.delta || 0), list.length);
       return {
@@ -501,7 +643,7 @@ export function reduce(state, action) {
     }
 
     case "SET_SELECTION": {
-      if (state.view.tag !== "Queue") return state;
+      if (state.view.tag !== "Mail") return state;
       const list = visibleThreads(state);
       const nextIdx = clampIndex(action.index || 0, list.length);
       return {
@@ -644,7 +786,7 @@ export function mapKeyToAction(state, keyEvent) {
   }
 
   if (key === "Escape") {
-    if (!keyEvent.inEditable && state.selectedIds?.length > 0 && state.view.tag === "Queue") {
+    if (!keyEvent.inEditable && state.selectedIds?.length > 0 && state.view.tag === "Mail") {
       return { type: "BULK_CLEAR" };
     }
     return { type: "CLOSE_OR_BACK" };
@@ -659,10 +801,10 @@ export function mapKeyToAction(state, keyEvent) {
     return { type: "COMPOSER_OPEN" };
   }
 
-  if (state.view.tag === "Queue") {
+  if (state.view.tag === "Mail") {
     const list = visibleThreads(state);
     const active = list[state.selectedIndex] || null;
-    const isTrash = state.view.bucket === "trash";
+    const isTrash = state.view.filter === "trash";
     if (key === "j") return { type: "MOVE_SELECTION", delta: 1 };
     if (key === "k") return { type: "MOVE_SELECTION", delta: -1 };
     if (key === "Enter" && active) return { type: "OPEN_THREAD", id: active.id };
