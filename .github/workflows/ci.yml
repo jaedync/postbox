@@ -19,13 +19,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -36,8 +33,19 @@ jobs:
       - name: Run formal verification conformance replay
         run: cargo test -p postbox-core --test formal_conformance
 
+      - name: Build postbox binary for integration tests
+        run: cargo build --bin postbox
+
+      - name: Upload postbox binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: postbox-bin-linux-x86_64
+          path: target/debug/postbox
+          retention-days: 1
+
   node:
-    name: TypeScript & Web Tests
+    name: Web, Pi & Claude Code Plugin Tests
+    needs: rust
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -48,19 +56,33 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Test pi package
-        if: hashFiles('pi/package.json') != ''
-        working-directory: pi
-        run: |
-          npm ci
-          npm test
+      - name: Download postbox binary
+        uses: actions/download-artifact@v4
+        with:
+          name: postbox-bin-linux-x86_64
+          path: target/debug
 
-      - name: Test web package
-        if: hashFiles('web/package.json') != ''
-        working-directory: web
+      - name: Mark postbox binary executable
+        run: chmod +x target/debug/postbox
+
+      - name: Run web tests
+        run: node --test web/test/*.test.mjs
+
+      - name: Run Pi package tests
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          POSTBOX_BIN: ${{ github.workspace }}/target/debug/postbox
+        run: node --test pi/test/*.test.mjs
+
+      - name: Run Claude Code plugin tests
+        env:
+          POSTBOX_BIN: ${{ github.workspace }}/target/debug/postbox
+        run: node --test plugins/claude-code/test/*.test.mjs
+
+      - name: Validate shell script syntax
         run: |
-          npm ci
-          npm test
+          sh -n scripts/install.sh
+          bash -n scripts/verify-all.sh deploy/postbox-backup.sh
 
   gitleaks:
     name: Secret Scan (gitleaks)

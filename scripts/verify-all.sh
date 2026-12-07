@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Run all Postbox verification suites: Rust, clippy, formal drift, web, Pi,
+# Claude Code plugin, shell syntax, and gitleaks secret scanning.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+OFFLINE_FLAG=()
+STRICT=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --offline)
+      OFFLINE_FLAG=(--offline)
+      ;;
+    --strict)
+      STRICT=1
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: scripts/verify-all.sh [--offline] [--strict]
+
+Options:
+  --offline   Pass --offline to cargo commands
+  --strict    Fail if optional external scanners (gitleaks) are missing
+EOF
+      exit 0
+      ;;
+    *)
+      printf 'verify-all error: unknown option: %s\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
+  OFFLINE_FLAG=(--offline)
+fi
+
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
+command -v cargo >/dev/null 2>&1 || { echo "verify-all error: cargo is required" >&2; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "verify-all error: node is required" >&2; exit 1; }
+
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+export CARGO_TARGET_DIR="$TARGET_DIR"
+export POSTBOX_BIN="${POSTBOX_BIN:-${TARGET_DIR}/debug/postbox}"
+
+step() {
+  printf '\n==> %s\n' "$1"
+}
+
+step "1/8 Rust Clippy lints"
+cargo clippy "${OFFLINE_FLAG[@]}" --workspace --all-targets -- -D warnings
+
+step "2/8 Rust workspace and formal conformance tests"
+cargo test "${OFFLINE_FLAG[@]}" --workspace
+
+step "3/8 Formal verification drift check (formal/thread-engine)"
+FV_SCRIPT="${FV_MJS:-}"
+if [[ -z "$FV_SCRIPT" ]] && command -v fv.mjs >/dev/null 2>&1; then
+  FV_SCRIPT="$(command -v fv.mjs)"
+fi
+
+if [[ -n "$FV_SCRIPT" && -f "$FV_SCRIPT" ]]; then
+  node "$FV_SCRIPT" drift formal/thread-engine
+else
+  node -e '
+    const fs = require("node:fs");
+    const { execFileSync } = require("node:child_process");
+    const manifest = JSON.parse(fs.readFileSync("formal/thread-engine/fv.json", "utf8"));
+    const paths = manifest.covers.map((c) => c.path);
+    const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();
+    if (diff) {
+      console.error("Formal verification drift detected after " + manifest.syncCommit + ":\n" + diff);
+      process.exit(1);
+    }
+    console.log("in sync: no covered file changed after " + manifest.syncCommit);
+  '
+fi
+
+step "4/8 Build postbox binary for Node integration tests"
+cargo build "${OFFLINE_FLAG[@]}" --bin postbox
+[[ -x "$POSTBOX_BIN" ]] || { echo "verify-all error: expected postbox binary at ${POSTBOX_BIN}" >&2; exit 1; }
+
+step "5/8 Web PWA unit tests"
+node --test web/test/*.test.mjs
+
+step "6/8 Pi package tests"
+node --test pi/test/*.test.mjs
+
+step "7/8 Claude Code plugin tests"
+shopt -s nullglob
+plugin_tests=(plugins/claude-code/test/*.test.mjs)
+shopt -u nullglob
+if [[ "${#plugin_tests[@]}" -gt 0 ]]; then
+  node --test "${plugin_tests[@]}"
+else
+  echo "Notice: plugins/claude-code/test/*.test.mjs not present in this checkout; skipping."
+fi
+
+step "8/8 Shell syntax and gitleaks secret scan"
+sh -n scripts/install.sh
+bash -n scripts/verify-all.sh deploy/postbox-backup.sh
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks detect --no-git --source . --redact
+else
+  if [[ "$STRICT" == "1" || "${CI:-}" == "true" ]]; then
+    echo "verify-all error: gitleaks is not installed" >&2
+    exit 1
+  fi
+  echo "Notice: gitleaks not installed; skipped secret scan."
+fi
+
+printf '\nAll verification checks passed.\n'

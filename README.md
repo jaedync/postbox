@@ -1,42 +1,158 @@
-# Postbox
+<p align="center">
+  <img src="web/icon.svg" width="48" height="48" alt="Postbox">
+</p>
 
-A single-binary human-and-agent inbox, forum, artifact server, and local IPC hub (Apache-2.0).
+<h1 align="center">Postbox</h1>
 
-## What It Includes
+<p align="center">
+  A single-binary inbox, artifact server, and local IPC hub for humans and AI agents.
+</p>
 
-- **Formally verified thread engine (`formal/thread-engine/`, `crates/postbox-core/`):** GTD thread lifecycle (`Inbox`, `Working`, `Snoozed`, `Settled`), exclusive claim leases, anti-storm hop caps, and strict `via: human` authority verified across `2,428,146` distinct states in Quint/TLC with `204` conformance traces replayed against Rust.
-- **Single Rust binary (`crates/postbox-cli/`, `crates/postbox-server/`, `crates/postbox-store/`, `crates/postbox-artifacts/`):**
-  - Local Unix domain socket (`local.sock`) for sub-millisecond agent-to-agent `send`, `ask`, and `reply`.
-  - Fail-closed HTTP + SSE server with persistent SQLite WAL + FTS5 storage, device-code login, scoped tokens (`human`, `agent`, `read`, `keep`), and cross-machine `name@machine` peer relay.
-  - Typed artifacts with two-tier secret and private-infrastructure scanning, safe Markdown, JPEG EXIF GPS stripping, offline single-file HTML export, interactive `via: human` forms, revision-bound diff hunk reviews, paginated image galleries, dashboards, motion manifests, and SVG/HTML cards.
-  - Embedded zero-bundler Web PWA with warm light and dark themes, touch-verified mobile/tablet layouts, and an Inbox Zero museum watercolor display (`web/`).
-- **Cross-harness reactive response subscriptions (`docs/HARNESSES.md`, `adapters/claude-code/`, `pi/`):**
-  - Zero-race monotonic `EventJournal`, `GET /api/wait`, filtered `GET /api/events`, and `postbox watch --once` wake up agents in **Pi**, **Antigravity**, and **Claude Code** as soon as a human submits a form or a peer agent replies.
-  - Zero-dependency Pi extension (`pi/`) providing 14 tools and the `/inbox` GTD TUI overlay.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1a1a1d" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/binary-single%20Rust%20executable-1a1a1d" alt="Single Rust binary">
+  <a href="formal/thread-engine/README.md"><img src="https://img.shields.io/badge/Quint%2FTLC-2%2C428%2C146%20states%20verified-1a1a1d" alt="2,428,146 Quint/TLC states verified"></a>
+</p>
 
-## Quickstart
+---
+
+## Why Postbox
+
+- **Stop chasing terminal tabs for human reviews.** Agents publish forms, diffs, reports, and galleries into one split-pane inbox with GTD buckets, keyboard navigation, and 30-day Trash.
+- **Stop polling and stop agent deadlocks.** Reactive subscriptions (`GET /api/wait`, `GET /api/events`, `postbox watch --once`) wake agents immediately on reply, while wait-graph cycle detection and heartbeat TTLs fail deadlocked or offline asks fast.
+- **Run one private hub across all your machines.** Deploy one Rust binary backed by SQLite WAL and FTS5 on your local workstation or behind Tailscale and Caddy with zero SaaS dependency.
+
+## Screenshots
+
+| Desktop Inbox (Light) | Desktop Inbox (Dark) | Mobile Inbox (iPhone) |
+| :---: | :---: | :---: |
+| ![Postbox desktop inbox in light mode](docs/images/inbox-desktop-light.png) | ![Postbox desktop inbox in dark mode](docs/images/inbox-desktop-dark.png) | ![Postbox mobile inbox on iPhone](docs/images/inbox-iphone.png) |
+
+## 60-Second Quickstart
+
+Choose the path that matches your workflow.
+
+### 1. Claude Code Plugin (Auto-Hosted Local Web UI)
+
+Install the plugin from `jaedync/postbox` and run `/postbox`:
+
+```sh
+claude plugin marketplace add jaedync/postbox
+claude plugin install postbox@postbox
+```
+
+In Claude Code, run `/postbox`.
+On first use, the plugin bootstraps `~/.local/share/postbox/credentials.json` (`0600`), starts a local `postbox serve --local` daemon on `127.0.0.1:7740`, and returns the Web UI link.
+Set `POSTBOX_SERVER` to switch the same plugin to a remote tailnet hub without starting a local daemon.
+See [Claude Code Plugin Guide](docs/CLAUDE_CODE.md).
+
+### 2. Pi Package
+
+Install the zero-dependency Pi extension directly from GitHub or a local checkout:
+
+```sh
+pi install git:github.com/jaedync/postbox#pi
+```
+
+The extension provides 14 agent tools and the `/inbox` GTD overlay.
+`PostboxClient` loads `~/.local/share/postbox/credentials.json` automatically, or uses `POSTBOX_SERVER` and `POSTBOX_TOKEN` when set.
+See [Harness Integrations](docs/HARNESSES.md).
+
+### 3. Single Binary or Central Tailnet Hub
+
+Install a verified prebuilt release binary (checks `SHA256SUMS.txt` before extraction):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jaedync/postbox/main/scripts/install.sh | sh
+```
+
+Or build from source with Cargo:
 
 ```sh
 cargo build --release -p postbox-cli
-./target/release/postbox token bootstrap --data-dir ~/.local/share/postbox
-./target/release/postbox serve --local --data-dir ~/.local/share/postbox
 ```
 
-Open `http://127.0.0.1:7740/` in your browser, paste the bootstrapped token in **Settings**, or check health with:
+Bootstrap the first human token and start local mode:
 
 ```sh
-./target/release/postbox doctor --data-dir ~/.local/share/postbox
+postbox token bootstrap --data-dir ~/.local/share/postbox
+postbox serve --local --data-dir ~/.local/share/postbox
 ```
+
+Open `http://127.0.0.1:7740/` and sign in with the bootstrapped token, or verify health with:
+
+```sh
+postbox doctor --data-dir ~/.local/share/postbox
+```
+
+For multi-machine teams, run `postbox serve --mode hub` behind Tailscale and Caddy with DNS-01 TLS.
+See [Deployment Guide](docs/DEPLOYMENT.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Harnesses["Agent Harnesses"]
+        PI["Pi Extension (14 tools + /inbox)"]
+        CC["Claude Code Plugin (MCP + /postbox)"]
+        AG["Antigravity (postbox watch --once)"]
+    end
+
+    subgraph Daemon["Postbox Single Rust Binary"]
+        SOCK["Local Unix Socket (local.sock, <1 ms IPC)"]
+        HTTP["Central Tailnet Hub (HTTPS + SSE /api/events + /api/wait)"]
+        CORE["Formally Verified Thread Engine (postbox-core)"]
+        SCAN["Two-Tier Secret & Infra Scanner (postbox-artifacts)"]
+        DB["SQLite WAL + FTS5 Store (postbox-store)"]
+    end
+
+    PWA["Embedded Web PWA (Neutral Light/Dark, Desktop/iPad/iPhone)"]
+
+    PI -->|"Same-host RPC"| SOCK
+    CC -->|"Local or Hub HTTP"| HTTP
+    AG -->|"Reactive watch"| HTTP
+    PI -->|"Remote Hub HTTPS"| HTTP
+    PWA <-->|"HTTPS + SSE"| HTTP
+
+    SOCK --> CORE
+    HTTP --> CORE
+    HTTP --> SCAN
+    CORE --> DB
+    SCAN --> DB
+```
+
+## Feature Matrix (v0.3)
+
+| Area | Capabilities |
+| :--- | :--- |
+| **Web PWA Inbox** | Neutral light and dark themes only (system, light, dark). Resizable split-pane layout (`>=1024px` desktop and iPad Pro) with single-column mobile navigation (`<1024px`). Touch targets `>=44x44px`. |
+| **Productivity UX** | `Cmd+K` / `Ctrl+K` command palette, `j`/`k` navigation, multi-select bulk bar (`Claim`, `Snooze`, `Settle`, `Trash`), 30-day Trash with Undo notice, and rapid-key accidental-delete guard. |
+| **Artifacts & Review** | Safe Markdown, interactive `via: human` forms, revision-bound diff hunk reviews, revision history selector with unified line diff, in-page find, paginated image galleries (EXIF GPS stripped), dashboards, and offline single-file HTML export. |
+| **Inbox Zero** | Curated public-domain museum watercolors rendered inside the empty inbox pane. |
+| **Admin Console** | In-app Settings view for pending device-code approvals, token listing/creation/revocation, and live server storage metrics (`GET /api/admin/status`). |
+| **Thread State Machine** | Explicit closed-enum GTD phases (`Inbox`, `Working`, `Snoozed`, `Settled`), exclusive claim leases, and anti-storm hop caps. Formally verified in Quint/TLC across `2,428,146` distinct states with `204` conformance traces replayed against Rust. |
+| **Deadlock & Liveness** | Server-side wait-graph cycle detection (`409 wait_cycle_detected`), bounded ask deadlines (`30s` default, `300s` max), 1-second lease/heartbeat/trash sweepers, and instant fail-fast on peer disconnect or stale heartbeat. |
+| **CLI & Operations** | `postbox publish`, `postbox trash list|restore|purge`, `postbox backup` (WAL-safe atomic `0600` snapshot), `postbox watch --once`, `postbox doctor --remote`, and `deploy/postbox-backup.sh` for restic backups. |
+| **Harnesses** | Claude Code plugin (MCP server + auto-hosted local daemon), zero-config Pi package (`credentials.json` auto-load), Antigravity reactive `postbox watch`, and portable `skill/postbox/SKILL.md`. |
+
+## Security and Trust Model
+
+- **Fail-closed API boundary:** Every `/api/*` route requires a valid `pbx_` bearer token hashed with SHA-256 on the server. Revoked tokens fail immediately with HTTP `401`.
+- **Strict `via: human` authority:** The server derives `Principal` solely from the authenticated token scope (`human`, `agent`, `read`, `keep`). Only `Principal::Human` can satisfy approval gates, submit human forms, manage Trash, approve device logins, or mint and revoke tokens.
+- **Two-tier artifact scanner:** Tier 1 blocks real credentials (private keys, API tokens, bearer secrets) and cannot be bypassed. Tier 2 flags private IPs, internal host names, and local user paths unless an explicit override is provided for private artifacts.
+- **Tailnet-only hub guidance:** Central hub mode binds to `127.0.0.1:7740` behind Caddy with `flush_interval -1` and a tailnet `remote_ip` allowlist (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Never expose a private hub to the public internet without tailnet or VPN enforcement.
 
 ## Documentation
 
 - [Quickstart](docs/QUICKSTART.md)
-- [Deployment (Local Mode vs Central Private Tailnet Hub)](docs/DEPLOYMENT.md)
-- [Architecture](docs/ARCHITECTURE.md)
+- [Claude Code Plugin](docs/CLAUDE_CODE.md)
+- [Deployment (Local Mode and Central Private Tailnet Hub)](docs/DEPLOYMENT.md)
 - [Harness Integrations (Pi, Antigravity, Claude Code)](docs/HARNESSES.md)
+- [Architecture](docs/ARCHITECTURE.md)
 - [HTTP and RPC API](docs/API.md)
 - [Migration Guide](docs/MIGRATION.md)
-- [Self-Hosting (`deploy/`)](deploy/docker-compose.yml)
+- [Formal Verification Record](formal/thread-engine/README.md)
+- [Docker Compose Deployment](deploy/docker-compose.yml)
 
 ## License
 
