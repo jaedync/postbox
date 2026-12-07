@@ -321,20 +321,23 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         thread_id: String,
         record: ThreadRecord,
         current_phase: String,
-        has_delivery: bool,
     }
 
+    // Only backfill truly unmigrated pre-v0.4.0 threads (those with NO `form_deliveries` row).
+    // Once a thread participates in v0.4.0+ delivery tracking, its live state machine owns approvals.
     let candidates: Vec<Candidate> = {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.id, t.state_json, t.phase, (fd.thread_id IS NOT NULL) AS has_delivery
+            "SELECT DISTINCT t.id, t.state_json, t.phase
              FROM threads t
              JOIN artifacts a ON a.thread_id = t.id
                AND a.kind = 'form'
                AND a.trashed_at IS NULL
              JOIN artifact_form_answers fa ON fa.artifact_id = a.id
                AND fa.via = 'human'
-             LEFT JOIN form_deliveries fd ON fd.thread_id = t.id
              WHERE t.trashed_at IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM form_deliveries fd WHERE fd.thread_id = t.id
+               )
              ORDER BY t.id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -342,24 +345,20 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)? != 0,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (thread_id, state_json, current_phase, has_delivery) = row?;
+            let (thread_id, state_json, current_phase) = row?;
             let Ok(record) = serde_json::from_str::<ThreadRecord>(&state_json) else {
                 continue;
             };
-            if !has_delivery || record.approval.pending {
-                out.push(Candidate {
-                    thread_id,
-                    record,
-                    current_phase,
-                    has_delivery,
-                });
-            }
+            out.push(Candidate {
+                thread_id,
+                record,
+                current_phase,
+            });
         }
         out
     };
@@ -402,6 +401,38 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         };
         let fa_created_at = fa_created_at_raw.max(0) as u64;
 
+        // Verify no newer non-trashed form artifact was published after this answered form.
+        let latest_form_id: Option<String> = conn
+            .query_row(
+                "SELECT id
+                 FROM artifacts
+                 WHERE thread_id = ?1
+                   AND kind = 'form'
+                   AND trashed_at IS NULL
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![cand.thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let is_latest_form = latest_form_id.as_deref() == Some(artifact_id.as_str());
+
+        // Verify no `agent_ask_human` command was issued after this answer.
+        let asked_after_answer: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM audit
+                    WHERE thread_id = ?1
+                      AND action = 'command'
+                      AND detail LIKE '%\"agent_ask_human\"%'
+                      AND at > ?2
+                 )",
+                params![cand.thread_id, fa_created_at_raw],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+
         let payload_raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json
@@ -413,15 +444,22 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
                 |r| r.get(0),
             )
             .optional()?;
-        let payload: serde_json::Value = payload_raw
-            .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let answers: BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(&answers_json).unwrap_or_default();
 
-        let confirm_rejected = form_has_rejected_confirm(&payload, &answers);
-        let thread_update = if !confirm_rejected {
+        // Fail closed on missing or malformed form payload/answers JSON so we never auto-approve
+        // when a `confirm: false` rejection cannot be verified.
+        let parsed_payload = payload_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let parsed_answers =
+            serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&answers_json).ok();
+        let can_approve = match (parsed_payload, parsed_answers) {
+            (Some(payload), Some(answers)) => {
+                is_latest_form && !asked_after_answer && !form_has_rejected_confirm(&payload, &answers)
+            }
+            _ => false,
+        };
+
+        let thread_update = if can_approve {
             let mut changed = false;
             if cand.record.approval.pending || cand.record.approval.approved_by.is_none() {
                 cand.record.approval.pending = false;
@@ -444,7 +482,7 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
             None
         };
 
-        let delivery_insert = if !cand.has_delivery {
+        let delivery_insert = if is_latest_form {
             let earliest_agent_msg: Option<(String, i64)> = conn
                 .query_row(
                     "SELECT author, created_at
@@ -1109,5 +1147,93 @@ mod tests {
         drop(store);
         let reopened = Store::open(&db_path, postbox_core::Config::default()).unwrap();
         assert_eq!(backfill_answered_forms(&reopened.conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn backfill_never_auto_approves_new_forms_pending_ask_human_or_malformed_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("backfill-safety.db");
+
+        {
+            let store = Store::open(&db_path, postbox_core::Config::default()).unwrap();
+            let conn = &store.conn;
+
+            // Case 1 (Critical #1): Thread has answered Form A, then Form B (`waiting_human`)
+            // and `approval.pending = true` on restart -> MUST remain pending in Inbox.
+            seed_legacy_answered_form(
+                conn,
+                "thr-second-form",
+                "art-form-a",
+                r#"{"fields":[{"type":"confirm","id":"ok","label":"OK?"}]}"#,
+                r#"{"ok":true}"#,
+                1000,
+                None,
+            );
+            // Simulate Form B published with `form_deliveries` set to `waiting_human`.
+            conn.execute(
+                "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at)
+                 VALUES('art-form-b', 'form-b', 'Form B', 'form', 1, 1, 1, 'thr-second-form', 'agent-1', 'agent', 1100, 1100)",
+                [],
+            )
+            .unwrap();
+            init_form_delivery_on_conn(conn, "thr-second-form", "art-form-b", 1100).unwrap();
+
+            // Case 2 (High #2): Malformed payload_json with confirm:false answer -> MUST fail closed!
+            seed_legacy_answered_form(
+                conn,
+                "thr-malformed",
+                "art-malformed",
+                "{bad json",
+                r#"{"ship":false}"#,
+                1200,
+                None,
+            );
+
+            // Case 3 (Critical #1 variant): Legacy thread with no form_deliveries row,
+            // answered at t=1300, then agent issued `agent_ask_human` at t=1400 -> MUST stay pending!
+            seed_legacy_answered_form(
+                conn,
+                "thr-reasked",
+                "art-reasked",
+                r#"{"fields":[{"type":"confirm","id":"ok","label":"OK?"}]}"#,
+                r#"{"ok":true}"#,
+                1300,
+                None,
+            );
+            conn.execute(
+                "INSERT INTO audit(at, thread_id, via, actor, action, detail)
+                 VALUES(1400, 'thr-reasked', 'agent', 'worker', 'command', '{\"cmd\":\"agent_ask_human\"}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let reopened = Store::open(&db_path, postbox_core::Config::default()).unwrap();
+
+        let t_second = reopened.get_thread("thr-second-form").unwrap();
+        assert!(
+            t_second.record.approval.pending,
+            "second unanswered form must stay pending across restart"
+        );
+        assert_eq!(t_second.record.approval.approved_by, None);
+        assert_eq!(t_second.record.state, ThreadState::Inbox);
+        assert_eq!(
+            t_second.delivery.unwrap().stage,
+            DeliveryStage::WaitingHuman
+        );
+
+        let t_bad = reopened.get_thread("thr-malformed").unwrap();
+        assert!(
+            t_bad.record.approval.pending,
+            "malformed payload_json must fail closed and stay pending"
+        );
+        assert_eq!(t_bad.record.approval.approved_by, None);
+
+        let t_reasked = reopened.get_thread("thr-reasked").unwrap();
+        assert!(
+            t_reasked.record.approval.pending,
+            "subsequent agent_ask_human after old answer must stay pending"
+        );
+        assert_eq!(t_reasked.record.approval.approved_by, None);
     }
 }

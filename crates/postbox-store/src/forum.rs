@@ -139,7 +139,7 @@ pub fn sanitize_agent_display_name(raw: &str) -> Option<String> {
             break;
         }
     }
-    let trimmed = out.trim_matches('-');
+    let trimmed = out.trim_matches(['-', '_', '.']);
     if trimmed.is_empty()
         || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
         || RESERVED_AGENT_NAMES.contains(&trimmed)

@@ -12,7 +12,19 @@ const DEFAULT_START_TIMEOUT_MS = 10_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const MAX_DISPLAY_NAME_LEN = 36;
-const RESERVED_DISPLAY_NAMES = new Set(["owner", "you", "human", "admin", "system"]);
+const RESERVED_DISPLAY_NAMES = new Set([
+  "owner",
+  "you",
+  "human",
+  "admin",
+  "system",
+  "postbox",
+  "all",
+  "any",
+  "everyone",
+  "anonymous",
+  "unknown",
+]);
 
 /**
  * Create the initial closed daemon lifecycle state.
@@ -462,8 +474,9 @@ export function httpJsonRequest({
   if (typeof peer === "string" && peer.trim().length > 0) {
     headers["X-Postbox-Peer"] = peer.trim();
   }
-  if (typeof displayName === "string" && displayName.trim().length > 0) {
-    headers["X-Postbox-Name"] = displayName.trim();
+  const cleanDisplayName = sanitizeDisplayName(displayName);
+  if (cleanDisplayName) {
+    headers["X-Postbox-Name"] = cleanDisplayName;
   }
   if (payload !== null) {
     headers["Content-Type"] = "application/json";

@@ -19,7 +19,19 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_IDLE_UNIX_SOCKETS = 4;
 const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
 const MAX_DISPLAY_NAME_LEN = 36;
-const RESERVED_DISPLAY_NAMES = new Set(["owner", "you", "human", "admin", "system"]);
+const RESERVED_DISPLAY_NAMES = new Set([
+  "owner",
+  "you",
+  "human",
+  "admin",
+  "system",
+  "postbox",
+  "all",
+  "any",
+  "everyone",
+  "anonymous",
+  "unknown",
+]);
 
 export class PostboxRpcError extends Error {
   /**
@@ -1553,8 +1565,9 @@ export class PostboxClient {
     if (this.peer) {
       headers["X-Postbox-Peer"] = this.peer;
     }
-    if (this.displayName) {
-      headers["X-Postbox-Name"] = this.displayName;
+    const cleanDisplayName = sanitizeDisplayName(this.displayName);
+    if (cleanDisplayName) {
+      headers["X-Postbox-Name"] = cleanDisplayName;
     }
     const clientTimeout = Math.max(waitMs + 5_000, this.requestTimeoutMs);
 
@@ -1630,8 +1643,9 @@ export class PostboxClient {
     if (this.peer) {
       headers["X-Postbox-Peer"] = this.peer;
     }
-    if (this.displayName) {
-      headers["X-Postbox-Name"] = this.displayName;
+    const cleanDisplayName = sanitizeDisplayName(this.displayName);
+    if (cleanDisplayName) {
+      headers["X-Postbox-Name"] = cleanDisplayName;
     }
     if (payload !== null) {
       headers["Content-Type"] = "application/json";
