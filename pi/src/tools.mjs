@@ -94,8 +94,10 @@ function validateSubscribers(toolName, raw) {
  * @param {unknown} rawParams
  * @param {string} [defaultPrincipal]
  */
+const OPTIONAL_EMPTY_TOOLS = new Set(["postbox_peers", "postbox_status", "postbox_whoami"]);
+
 export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-agent") {
-  const p = rawParams === undefined && toolName === "postbox_peers" ? {} : assertObject(toolName, rawParams);
+  const p = rawParams === undefined && OPTIONAL_EMPTY_TOOLS.has(toolName) ? {} : assertObject(toolName, rawParams);
 
   switch (toolName) {
     case "postbox_send":
@@ -333,6 +335,23 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         allow_infra: allowInfra,
       };
     }
+
+    case "postbox_status":
+    case "postbox_whoami":
+      return {};
+
+    case "postbox_react":
+      return {
+        thread_id: requireNonEmptyString(toolName, p, "thread_id"),
+        message_id: requireNonEmptyString(toolName, p, "message_id"),
+        emoji: requireNonEmptyString(toolName, p, "emoji"),
+      };
+
+    case "postbox_mark_read":
+      return {
+        thread_id: requireNonEmptyString(toolName, p, "thread_id"),
+        last_read_message_id: optionalNonEmptyString(toolName, p, "last_read_message_id"),
+      };
 
     default:
       throw new ToolValidationError(toolName, "unknown Postbox tool");
@@ -792,6 +811,109 @@ export function createPostboxTools(client, options = {}) {
         const artifactId = res?.artifact?.id ?? "artifact";
         const rev = res?.revision?.rev ?? 1;
         return okResult(`Published ${p.kind} artifact ${artifactId} (rev ${rev}).`, res);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_status",
+        label: "Postbox status",
+        description:
+          "Return the active Postbox hub URL, health status, this session's peer address and server-assigned handle, and live peer count.",
+        parameters: {
+          type: "object",
+          properties: {},
+        },
+      },
+      client,
+      async () => {
+        const health = typeof client.healthz === "function" ? await client.healthz() : { status: "ok" };
+        let peers = [];
+        try {
+          peers = await client.listPeers();
+        } catch {
+          // Keep status informative if peer list fails.
+        }
+        let me = null;
+        if (typeof client.whoami === "function") {
+          try {
+            me = await client.whoami();
+          } catch {
+            // Older servers without /api/me remain supported.
+          }
+        }
+        const details = {
+          server_url: client.baseUrl ?? null,
+          peer: client.peer ?? client.principal,
+          handle: me?.handle ?? client.handle ?? null,
+          identity: me,
+          health,
+          peer_count: peers.length,
+          peers,
+        };
+        const handleLabel = details.handle ? ` as ${details.handle}` : "";
+        return okResult(`Postbox connected${handleLabel} (${peers.length} peers).`, details);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_whoami",
+        label: "Postbox identity",
+        description:
+          "Return this session's authenticated Postbox identity and immutable server-assigned handle.",
+        parameters: {
+          type: "object",
+          properties: {},
+        },
+      },
+      client,
+      async () => {
+        const me = await client.whoami();
+        return okResult(`You are ${me?.handle ?? me?.principal_id ?? client.principal}.`, me);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_react",
+        label: "React to Postbox message",
+        description: "Toggle an emoji reaction on a forum post in a Postbox thread.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Target thread ID." },
+            message_id: { type: "string", description: "Message ID to react to." },
+            emoji: { type: "string", description: "Emoji character or shortcode." },
+          },
+          required: ["thread_id", "message_id", "emoji"],
+        },
+      },
+      client,
+      async (p) => {
+        const res = await client.toggleReaction(p.thread_id, p.message_id, p.emoji);
+        return okResult(`Toggled ${p.emoji} on message ${p.message_id}.`, res);
+      },
+    ),
+
+    wrapTool(
+      {
+        name: "postbox_mark_read",
+        label: "Mark Postbox thread read",
+        description: "Record this session's read cursor on a Postbox thread.",
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Target thread ID." },
+            last_read_message_id: { type: "string", description: "Optional last message ID read." },
+          },
+          required: ["thread_id"],
+        },
+      },
+      client,
+      async (p) => {
+        const res = await client.markRead(p.thread_id, p.last_read_message_id ?? null);
+        return okResult(`Marked thread ${p.thread_id} as read.`, res);
       },
     ),
   ];

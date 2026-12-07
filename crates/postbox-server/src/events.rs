@@ -636,13 +636,15 @@ fn check_target_access(
             scope: crate::federation::TokenScope::Agent,
             principal_id,
         } => {
-            if let SubscriptionTarget::Peer { peer } = target
-                && !crate::federation::principal_matches_peer(&principal_id, peer)
-            {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "cannot subscribe to another peer's events" })),
-                ));
+            if let SubscriptionTarget::Peer { peer } = target {
+                let allowed = crate::federation::principal_owns_peer(state, &principal_id, peer)
+                    .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                if !allowed {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "cannot subscribe to another peer's events" })),
+                    ));
+                }
             }
         }
         crate::federation::AuthContext::Scoped { .. } => {}

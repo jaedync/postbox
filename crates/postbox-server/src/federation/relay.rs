@@ -21,7 +21,7 @@ use super::http_client::http_request;
 use super::peers::deliver_local_message;
 use super::types::{ForwardEnvelope, RelayMessage};
 use super::validation::{
-    allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_matches_peer,
+    allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
     require_relay_principal, validate_endpoint, validate_text_body,
 };
 
@@ -93,6 +93,7 @@ fn lookup_remote_target(
 }
 
 fn enforce_agent_identity(
+    state: &AppState,
     principal: &Principal,
     claimed: &str,
     field: &str,
@@ -100,7 +101,7 @@ fn enforce_agent_identity(
     match principal {
         Principal::Human { .. } => Ok(()),
         Principal::Agent { id } => {
-            if principal_matches_peer(id, claimed) {
+            if principal_owns_peer(state, id, claimed)? {
                 Ok(())
             } else {
                 Err((
@@ -147,7 +148,7 @@ pub(super) async fn peer_send(
     Json(body): Json<PeerSendBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
-    enforce_agent_identity(&principal, &body.from, "from")?;
+    enforce_agent_identity(&state, &principal, &body.from, "from")?;
     validate_text_body(&body.text, "text")?;
     let correlation_id = body
         .correlation_id
@@ -219,7 +220,7 @@ pub(super) async fn peer_ask(
     Json(body): Json<PeerAskBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let principal = require_relay_principal(&state, &headers).map_err(map_text_err)?;
-    enforce_agent_identity(&principal, &body.from, "from").map_err(map_text_err)?;
+    enforce_agent_identity(&state, &principal, &body.from, "from").map_err(map_text_err)?;
     validate_text_body(&body.text, "text").map_err(map_text_err)?;
     let reply_endpoint = match body.reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
@@ -466,7 +467,7 @@ pub(super) async fn peer_reply(
     Json(body): Json<PeerReplyBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
-    enforce_agent_identity(&principal, &body.from, "from")?;
+    enforce_agent_identity(&state, &principal, &body.from, "from")?;
     validate_text_body(&body.text, "text")?;
     let at = now_secs();
 
@@ -566,7 +567,7 @@ pub(super) async fn peer_inbox(
     AxumPath(peer): AxumPath<String>,
 ) -> Result<Json<Vec<RelayMessage>>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
-    enforce_agent_identity(&principal, &peer, "peer")?;
+    enforce_agent_identity(&state, &principal, &peer, "peer")?;
 
     let mut messages: Vec<RelayMessage> = {
         let mut inner = lock_inner(&state)?;

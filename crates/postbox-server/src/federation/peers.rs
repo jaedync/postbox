@@ -17,8 +17,9 @@ use super::types::{
     RelayMessage,
 };
 use super::validation::{
-    lock_inner, parse_peer_identity, principal_matches_peer, require_relay_principal,
-    resolve_effective_principal_key, validate_endpoint, validate_identifier,
+    lock_inner, parse_peer_identity, principal_matches_peer, principal_owns_peer,
+    require_relay_principal, resolve_effective_principal_key, validate_endpoint,
+    validate_identifier,
 };
 
 pub const PEER_STALE_AFTER_SECS: u64 = 60;
@@ -287,6 +288,7 @@ fn parse_optional_liveness_body(body: &Bytes) -> Result<PeerLivenessBody, (Statu
 }
 
 fn resolve_liveness_peer(
+    state: &AppState,
     principal: &Principal,
     body: &PeerLivenessBody,
 ) -> Result<(String, String, String), (StatusCode, String)> {
@@ -318,7 +320,7 @@ fn resolve_liveness_peer(
         caller_id.to_string()
     };
 
-    if !is_human && !principal_matches_peer(caller_id, &target_raw) {
+    if !is_human && !principal_owns_peer(state, caller_id, &target_raw)? {
         return Err((
             StatusCode::FORBIDDEN,
             format!("agent `{caller_id}` cannot update liveness for peer `{target_raw}`"),
@@ -343,29 +345,49 @@ pub(super) async fn heartbeat_peer(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
     let parsed = parse_optional_liveness_body(&body)?;
-    let (resolved, short_name, machine) = resolve_liveness_peer(&principal, &parsed)?;
+    let (resolved, short_name, machine) = resolve_liveness_peer(&state, &principal, &parsed)?;
     let (is_human, caller_id) = match &principal {
         Principal::Human { id } => (true, id.clone()),
         Principal::Agent { id } => (false, id.clone()),
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
+    let insert_addr = if resolved.contains('@') {
+        resolved.clone()
+    } else {
+        format!("{short_name}@{machine}")
+    };
+    // Resolve handle before taking `federation.inner` lock so we never nest `inner -> store`.
+    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
+    let precomputed_handle = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|st| st.ensure_handle(&insert_handle_key, "agent", now).ok())
+        .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
 
+    let exact_qualified = resolved.contains('@');
+    let mut updated_addrs: Vec<String> = Vec::new();
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
         let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
-            if rec.address == resolved
-                || rec.name == resolved
-                || principal_matches_peer(&resolved, &rec.address)
-            {
+            let matches = if exact_qualified {
+                rec.address == resolved
+            } else {
+                rec.address == resolved
+                    || rec.name == resolved
+                    || principal_matches_peer(&resolved, &rec.address)
+            };
+            if matches {
                 if !is_human && rec.owner_principal_id != caller_id {
                     foreign_match = true;
                     continue;
                 }
                 rec.last_seen_at = now;
                 rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
+                updated_addrs.push(rec.address.clone());
                 updated = true;
             }
         }
@@ -382,25 +404,14 @@ pub(super) async fn heartbeat_peer(
                     format!("peer registry full (max {MAX_TOTAL_PEERS})"),
                 ));
             }
-            let addr = if resolved.contains('@') {
-                resolved.clone()
-            } else {
-                format!("{short_name}@{machine}")
-            };
-            let handle_key = resolve_effective_principal_key(&caller_id, Some(&addr));
-            let handle = state
-                .store
-                .lock()
-                .ok()
-                .and_then(|st| st.ensure_handle(&handle_key, "agent", now).ok())
-                .unwrap_or_else(|| postbox_store::candidate_agent_handle(&handle_key, 0));
+            updated_addrs.push(insert_addr.clone());
             inner.peers.insert(
-                addr.clone(),
+                insert_addr.clone(),
                 FederatedPeerRecord {
-                    address: addr,
+                    address: insert_addr,
                     name: short_name.clone(),
                     machine: machine.clone(),
-                    handle,
+                    handle: precomputed_handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Online,
                     transport: PeerTransport::LocalUnix,
@@ -416,11 +427,9 @@ pub(super) async fn heartbeat_peer(
     {
         let mut b = state.broker.lock().await;
         for info in b.peers.values_mut() {
-            if info.id == resolved
-                || info.name == resolved
-                || info.name == short_name
-                || principal_matches_peer(&resolved, &info.name)
-            {
+            let matches = updated_addrs.contains(&info.id)
+                || (!exact_qualified && (info.id == resolved || (!info.id.contains('@') && info.name == resolved)));
+            if matches {
                 info.last_seen_at = now;
                 info.status = "online".into();
             }
@@ -443,28 +452,47 @@ pub(super) async fn disconnect_peer(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
     let parsed = parse_optional_liveness_body(&body)?;
-    let (resolved, short_name, machine) = resolve_liveness_peer(&principal, &parsed)?;
+    let (resolved, short_name, machine) = resolve_liveness_peer(&state, &principal, &parsed)?;
     let (is_human, caller_id) = match &principal {
         Principal::Human { id } => (true, id.clone()),
         Principal::Agent { id } => (false, id.clone()),
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
+    let insert_addr = if resolved.contains('@') {
+        resolved.clone()
+    } else {
+        format!("{short_name}@{machine}")
+    };
+    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
+    let precomputed_handle = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|st| st.ensure_handle(&insert_handle_key, "agent", now).ok())
+        .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
 
+    let exact_qualified = resolved.contains('@');
+    let mut updated_addrs: Vec<String> = Vec::new();
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
         let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
-            if rec.address == resolved
-                || rec.name == resolved
-                || principal_matches_peer(&resolved, &rec.address)
-            {
+            let matches = if exact_qualified {
+                rec.address == resolved
+            } else {
+                rec.address == resolved
+                    || rec.name == resolved
+                    || principal_matches_peer(&resolved, &rec.address)
+            };
+            if matches {
                 if !is_human && rec.owner_principal_id != caller_id {
                     foreign_match = true;
                     continue;
                 }
                 rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
+                updated_addrs.push(rec.address.clone());
                 updated = true;
             }
         }
@@ -481,25 +509,14 @@ pub(super) async fn disconnect_peer(
                     format!("peer registry full (max {MAX_TOTAL_PEERS})"),
                 ));
             }
-            let addr = if resolved.contains('@') {
-                resolved.clone()
-            } else {
-                format!("{short_name}@{machine}")
-            };
-            let handle_key = resolve_effective_principal_key(&caller_id, Some(&addr));
-            let handle = state
-                .store
-                .lock()
-                .ok()
-                .and_then(|st| st.ensure_handle(&handle_key, "agent", now).ok())
-                .unwrap_or_else(|| postbox_store::candidate_agent_handle(&handle_key, 0));
+            updated_addrs.push(insert_addr.clone());
             inner.peers.insert(
-                addr.clone(),
+                insert_addr.clone(),
                 FederatedPeerRecord {
-                    address: addr,
+                    address: insert_addr,
                     name: short_name.clone(),
                     machine,
-                    handle,
+                    handle: precomputed_handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Offline,
                     transport: PeerTransport::LocalUnix,
@@ -515,11 +532,9 @@ pub(super) async fn disconnect_peer(
     {
         let mut b = state.broker.lock().await;
         for info in b.peers.values_mut() {
-            if info.id == resolved
-                || info.name == resolved
-                || info.name == short_name
-                || principal_matches_peer(&resolved, &info.name)
-            {
+            let matches = updated_addrs.contains(&info.id)
+                || (!exact_qualified && (info.id == resolved || (!info.id.contains('@') && info.name == resolved)));
+            if matches {
                 info.status = "offline".into();
             }
         }

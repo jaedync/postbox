@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
 
-import { checkHealthz, ensurePostboxConnection, httpJsonRequest } from "./daemon.mjs";
+import {
+  checkHealthz,
+  deriveSessionPeerAddress,
+  ensurePostboxConnection,
+  httpJsonRequest,
+} from "./daemon.mjs";
 
 const SERVER_INFO = Object.freeze({
   name: "postbox",
@@ -567,7 +572,7 @@ export function validateToolArgs(name, rawArgs) {
       return {
         to: requireString(args, "to"),
         text: requireString(args, "text"),
-        from: optionalString(args, "from") ?? defaultPeerName(),
+        from: optionalString(args, "from"),
         thread_id: optionalString(args, "thread_id"),
       };
 
@@ -575,7 +580,7 @@ export function validateToolArgs(name, rawArgs) {
       return {
         to: requireString(args, "to"),
         text: requireString(args, "text"),
-        from: optionalString(args, "from") ?? defaultPeerName(),
+        from: optionalString(args, "from"),
         timeout_ms: optionalInt(args, "timeout_ms", {
           min: 100,
           max: MAX_ASK_TIMEOUT_MS,
@@ -588,7 +593,7 @@ export function validateToolArgs(name, rawArgs) {
       return {
         ask_id: requireString(args, "ask_id"),
         text: requireString(args, "text"),
-        from: optionalString(args, "from") ?? defaultPeerName(),
+        from: optionalString(args, "from"),
       };
 
     case "postbox_peers":
@@ -661,12 +666,17 @@ export function validateToolArgs(name, rawArgs) {
   }
 }
 
-function defaultPeerName() {
-  const raw = (process.env.POSTBOX_PEER_NAME || process.env.POSTBOX_CLIENT_NAME || "").trim();
-  return raw || "claude-code";
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+
+function defaultPeerName(sessionPeer = null) {
+  if (typeof sessionPeer === "string" && sessionPeer.trim().length > 0) {
+    return sessionPeer.trim();
+  }
+  const raw = (process.env.POSTBOX_PEER || process.env.POSTBOX_PEER_NAME || process.env.POSTBOX_CLIENT_NAME || "").trim();
+  return raw || deriveSessionPeerAddress();
 }
 
-async function waitSliced(conn, params) {
+async function waitSliced(conn, params, peer = null) {
   let state = Object.freeze({ phase: "Waiting", cursor: params.since ?? null });
   const deadline = Date.now() + params.timeout_ms;
 
@@ -687,6 +697,7 @@ async function waitSliced(conn, params) {
     const resp = await httpJsonRequest({
       baseUrl: conn.serverUrl,
       token: conn.token,
+      peer,
       method: "GET",
       routePath: `/api/wait?${qs.toString()}`,
       timeoutMs: sliceMs + 5_000,
@@ -736,15 +747,22 @@ function toolError(err) {
   };
 }
 
-async function executeTool(name, validated, conn) {
+async function executeTool(name, validated, conn, session = null) {
+  const peer = session?.peer ?? null;
+  const req = (opts) =>
+    httpJsonRequest({
+      baseUrl: conn.serverUrl,
+      token: conn.token,
+      peer,
+      ...opts,
+    });
+
   switch (name) {
     case "postbox_status": {
       const health = await checkHealthz(conn.serverUrl, 3_000);
       let peers = [];
       try {
-        const peerResp = await httpJsonRequest({
-          baseUrl: conn.serverUrl,
-          token: conn.token,
+        const peerResp = await req({
           method: "GET",
           routePath: "/api/peers",
           timeoutMs: 5_000,
@@ -757,9 +775,7 @@ async function executeTool(name, validated, conn) {
       }
       let me = null;
       try {
-        const meResp = await httpJsonRequest({
-          baseUrl: conn.serverUrl,
-          token: conn.token,
+        const meResp = await req({
           method: "GET",
           routePath: "/api/me",
           timeoutMs: 5_000,
@@ -773,8 +789,9 @@ async function executeTool(name, validated, conn) {
         mode: conn.mode,
         web_ui_url: buildWebUiUrl(conn.serverUrl),
         health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
+        peer,
         identity: me,
-        handle: me?.handle ?? null,
+        handle: me?.handle ?? session?.handle ?? null,
         peer_count: peers.length,
         peers,
         spawned_local_daemon: conn.spawned,
@@ -796,9 +813,7 @@ async function executeTool(name, validated, conn) {
         validated.bucket === "all"
           ? "/api/threads"
           : `/api/threads?phase=${encodeURIComponent(validated.bucket)}`;
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "GET",
         routePath,
       });
@@ -824,9 +839,7 @@ async function executeTool(name, validated, conn) {
       if (validated.slug !== undefined) reqBody.slug = validated.slug;
       if (validated.artifact_id !== undefined) reqBody.artifact_id = validated.artifact_id;
 
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: "/api/artifacts",
         body: reqBody,
@@ -842,9 +855,7 @@ async function executeTool(name, validated, conn) {
       let threadId = validated.thread_id;
       if (!threadId) {
         const slug = `${validated.slug ?? slugify(validated.title)}-${Date.now().toString(36)}`;
-        const created = await httpJsonRequest({
-          baseUrl: conn.serverUrl,
-          token: conn.token,
+        const created = await req({
           method: "POST",
           routePath: "/api/threads",
           body: { slug, title: validated.title, target: "any" },
@@ -852,9 +863,7 @@ async function executeTool(name, validated, conn) {
         threadId = created.data?.id;
       }
 
-      const published = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const published = await req({
         method: "POST",
         routePath: "/api/artifacts",
         body: {
@@ -871,16 +880,12 @@ async function executeTool(name, validated, conn) {
 
       if (threadId) {
         try {
-          await httpJsonRequest({
-            baseUrl: conn.serverUrl,
-            token: conn.token,
+          await req({
             method: "POST",
             routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
             body: { action: "claim" },
           });
-          const asked = await httpJsonRequest({
-            baseUrl: conn.serverUrl,
-            token: conn.token,
+          const asked = await req({
             method: "POST",
             routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
             body: { action: "ask_human" },
@@ -909,31 +914,33 @@ async function executeTool(name, validated, conn) {
       };
 
       if (validated.wait && artifactId) {
-        const watched = await waitSliced(conn, {
-          artifact_id: artifactId,
-          since: eventSeq,
-          timeout_ms: validated.timeout_ms,
-        });
+        const watched = await waitSliced(
+          conn,
+          {
+            artifact_id: artifactId,
+            since: eventSeq,
+            timeout_ms: validated.timeout_ms,
+          },
+          peer,
+        );
         return toolJson({ ...baseResult, waited: true, result: watched });
       }
       return toolJson({ ...baseResult, waited: false });
     }
 
     case "postbox_watch": {
-      const result = await waitSliced(conn, validated);
+      const result = await waitSliced(conn, validated, peer);
       return toolJson(result);
     }
 
     case "postbox_send": {
       const body = {
-        from: validated.from,
+        from: validated.from ?? defaultPeerName(peer),
         to: validated.to,
         text: validated.text,
         ...(validated.thread_id ? { thread_id: validated.thread_id } : {}),
       };
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: "/api/peers/send",
         body,
@@ -943,16 +950,14 @@ async function executeTool(name, validated, conn) {
 
     case "postbox_ask": {
       const body = {
-        from: validated.from,
+        from: validated.from ?? defaultPeerName(peer),
         to: validated.to,
         text: validated.text,
         timeout_ms: validated.timeout_ms,
         wait: validated.wait,
       };
       const reqTimeout = validated.wait ? validated.timeout_ms + 5_000 : 15_000;
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: "/api/peers/ask",
         body,
@@ -962,14 +967,12 @@ async function executeTool(name, validated, conn) {
     }
 
     case "postbox_reply": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: "/api/peers/reply",
         body: {
           correlation_id: validated.ask_id,
-          from: validated.from,
+          from: validated.from ?? defaultPeerName(peer),
           text: validated.text,
         },
       });
@@ -977,9 +980,7 @@ async function executeTool(name, validated, conn) {
     }
 
     case "postbox_peers": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "GET",
         routePath: "/api/peers",
       });
@@ -988,9 +989,7 @@ async function executeTool(name, validated, conn) {
 
     case "postbox_post": {
       if (validated.thread_id) {
-        const resp = await httpJsonRequest({
-          baseUrl: conn.serverUrl,
-          token: conn.token,
+        const resp = await req({
           method: "POST",
           routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
           body: { kind: validated.kind, body: validated.body },
@@ -1008,9 +1007,7 @@ async function executeTool(name, validated, conn) {
           .replace(/^-|-$/g, "")
           .slice(0, 48) ||
         "thread";
-      const created = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const created = await req({
         method: "POST",
         routePath: "/api/threads",
         body: { slug, title: validated.title },
@@ -1018,9 +1015,7 @@ async function executeTool(name, validated, conn) {
       const tid = created.data?.id;
       let firstMessage = null;
       if (tid && validated.body) {
-        const msgResp = await httpJsonRequest({
-          baseUrl: conn.serverUrl,
-          token: conn.token,
+        const msgResp = await req({
           method: "POST",
           routePath: `/api/threads/${encodeURIComponent(tid)}/messages`,
           body: { kind: validated.kind, body: validated.body },
@@ -1035,28 +1030,23 @@ async function executeTool(name, validated, conn) {
     }
 
     case "postbox_claim": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
-        body: { action: "claim", lease_secs: validated.lease_secs },
+        body: { action: "claim" },
       });
       return toolJson(resp.data);
     }
 
     case "postbox_handoff": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const nextTarget = validated.to === "any" ? "any" : { agent: validated.to };
+      const resp = await req({
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
-        body: { action: "handoff", target: validated.to },
+        body: { action: "handoff", next_target: nextTarget },
       });
       if (validated.note) {
-        await httpJsonRequest({
-          baseUrl: conn.serverUrl,
-          token: conn.token,
+        await req({
           method: "POST",
           routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
           body: { kind: "handoff", body: validated.note },
@@ -1068,9 +1058,7 @@ async function executeTool(name, validated, conn) {
     case "postbox_snooze": {
       const wakeAt =
         validated.wake_at ?? Math.floor(Date.now() / 1000) + validated.duration_secs;
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
         body: { action: "snooze", wake_at: wakeAt },
@@ -1079,9 +1067,7 @@ async function executeTool(name, validated, conn) {
     }
 
     case "postbox_settle": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
         body: { action: "settle" },
@@ -1094,9 +1080,7 @@ async function executeTool(name, validated, conn) {
         q: validated.query,
         limit: String(validated.limit),
       });
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "GET",
         routePath: `/api/search?${qs.toString()}`,
       });
@@ -1104,9 +1088,7 @@ async function executeTool(name, validated, conn) {
     }
 
     case "postbox_whoami": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "GET",
         routePath: "/api/me",
       });
@@ -1114,9 +1096,7 @@ async function executeTool(name, validated, conn) {
     }
 
     case "postbox_react": {
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages/${encodeURIComponent(validated.message_id)}/reactions`,
         body: { emoji: validated.emoji },
@@ -1128,9 +1108,7 @@ async function executeTool(name, validated, conn) {
       const body = validated.last_read_message_id
         ? { last_read_message_id: validated.last_read_message_id }
         : {};
-      const resp = await httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+      const resp = await req({
         method: "POST",
         routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/read`,
         body,
@@ -1144,9 +1122,151 @@ async function executeTool(name, validated, conn) {
 }
 
 export function createMcpRequestHandler(options = {}) {
-  const ensureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
+  const rawEnsureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
+  let inflightConn = null;
+  const ensureConn = async () => {
+    if (inflightConn) return inflightConn;
+    inflightConn = Promise.resolve().then(() => rawEnsureConn());
+    try {
+      return await inflightConn;
+    } finally {
+      inflightConn = null;
+    }
+  };
+  const autoRegister = options.autoRegister !== false;
+  const heartbeatIntervalMs =
+    typeof options.heartbeatIntervalMs === "number" && options.heartbeatIntervalMs > 0
+      ? options.heartbeatIntervalMs
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
 
-  return async function handleMessage(msg) {
+  const session = {
+    peer:
+      typeof options.peer === "string" && options.peer.trim().length > 0
+        ? options.peer.trim()
+        : null,
+    clientName: null,
+    handle: null,
+    conn: null,
+    registerPromise: null,
+    registered: false,
+    closed: false,
+    heartbeatTimer: null,
+  };
+
+  function ensurePeerName() {
+    if (!session.peer) {
+      session.peer = deriveSessionPeerAddress({
+        cwd: options.cwd ?? process.cwd(),
+        clientName: session.clientName,
+      });
+    }
+    return session.peer;
+  }
+
+  function startHeartbeat(conn) {
+    if (session.heartbeatTimer || !autoRegister || session.closed) return;
+    session.heartbeatTimer = setInterval(() => {
+      if (session.closed || !session.registered || !session.peer) return;
+      void httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer: session.peer,
+        method: "POST",
+        routePath: "/api/peers/heartbeat",
+        body: { peer: session.peer },
+        timeoutMs: 5_000,
+      }).catch((err) => {
+        // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
+        if (err?.status === 403 && !session.closed) {
+          session.registered = false;
+          void ensureRegistered(conn).catch(() => {});
+        }
+      });
+    }, heartbeatIntervalMs);
+    if (typeof session.heartbeatTimer.unref === "function") {
+      session.heartbeatTimer.unref();
+    }
+  }
+
+  async function ensureRegistered(conn) {
+    if (session.closed) return;
+    ensurePeerName();
+    session.conn = conn;
+    if (!autoRegister || session.registered) return;
+    if (session.registerPromise) {
+      await session.registerPromise;
+      return;
+    }
+    session.registerPromise = (async () => {
+      try {
+        const resp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          peer: session.peer,
+          method: "POST",
+          routePath: "/api/peers/register",
+          body: { peer: session.peer, cwd: options.cwd ?? process.cwd() },
+          timeoutMs: 5_000,
+        });
+        if (session.closed) {
+          // Shutdown raced with in-flight registration; immediately disconnect so peer does not linger.
+          const registeredAddr = resp?.data?.address ?? session.peer;
+          await httpJsonRequest({
+            baseUrl: conn.serverUrl,
+            token: conn.token,
+            peer: registeredAddr,
+            method: "POST",
+            routePath: "/api/peers/disconnect",
+            body: { peer: registeredAddr },
+            timeoutMs: 1_500,
+          }).catch(() => {});
+          return;
+        }
+        if (resp?.data?.address) {
+          session.peer = resp.data.address;
+        }
+        if (resp?.data?.handle) {
+          session.handle = resp.data.handle;
+        }
+        session.registered = true;
+        startHeartbeat(conn);
+      } catch {
+        // Keep tool calls usable even when hub is temporarily unreachable or read-scoped.
+      } finally {
+        session.registerPromise = null;
+      }
+    })();
+    await session.registerPromise;
+  }
+
+  async function shutdown() {
+    session.closed = true;
+    if (session.heartbeatTimer) {
+      clearInterval(session.heartbeatTimer);
+      session.heartbeatTimer = null;
+    }
+    if (session.registerPromise) {
+      await session.registerPromise.catch(() => {});
+    }
+    if (session.registered && session.conn && session.peer) {
+      session.registered = false;
+      try {
+        await httpJsonRequest({
+          baseUrl: session.conn.serverUrl,
+          token: session.conn.token,
+          peer: session.peer,
+          method: "POST",
+          routePath: "/api/peers/disconnect",
+          body: { peer: session.peer },
+          timeoutMs: 1_500,
+        });
+      } catch {
+        // Best-effort disconnect on exit.
+      }
+    }
+  }
+
+  async function handleMessage(msg) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
         jsonrpc: "2.0",
@@ -1166,6 +1286,15 @@ export function createMcpRequestHandler(options = {}) {
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
           ? requested
           : DEFAULT_PROTOCOL_VERSION;
+        if (typeof msg.params?.clientInfo?.name === "string" && msg.params.clientInfo.name.trim()) {
+          session.clientName = msg.params.clientInfo.name.trim();
+        }
+        ensurePeerName();
+        if (autoRegister) {
+          void ensureConn()
+            .then((conn) => ensureRegistered(conn))
+            .catch(() => {});
+        }
         return ok({
           protocolVersion,
           capabilities: { tools: {} },
@@ -1196,8 +1325,21 @@ export function createMcpRequestHandler(options = {}) {
         }
         try {
           const conn = await ensureConn();
-          const result = await executeTool(toolName, validated, conn);
-          return ok(result);
+          await ensureRegistered(conn);
+          try {
+            const result = await executeTool(toolName, validated, conn, session);
+            return ok(result);
+          } catch (err) {
+            // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
+            const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);
+            if (err?.status === 403 && autoRegister && !session.closed && peerOps.has(toolName)) {
+              session.registered = false;
+              await ensureRegistered(conn);
+              const retryResult = await executeTool(toolName, validated, conn, session);
+              return ok(retryResult);
+            }
+            throw err;
+          }
         } catch (err) {
           return ok(toolError(err));
         }
@@ -1206,7 +1348,11 @@ export function createMcpRequestHandler(options = {}) {
       default:
         return fail(-32601, `Method not found: ${msg.method}`);
     }
-  };
+  }
+
+  handleMessage.shutdown = shutdown;
+  handleMessage.getSession = () => ({ peer: session.peer, handle: session.handle, registered: session.registered });
+  return handleMessage;
 }
 
 function startStdioServer() {
@@ -1214,12 +1360,26 @@ function startStdioServer() {
   let buffer = "";
   let inFlight = 0;
   let stdinEnded = false;
+  let shuttingDown = false;
 
   const maybeExit = () => {
-    if (stdinEnded && inFlight === 0) {
-      process.exit(0);
+    if (stdinEnded && inFlight === 0 && !shuttingDown) {
+      shuttingDown = true;
+      void handle.shutdown().finally(() => {
+        process.exit(0);
+      });
     }
   };
+
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void handle.shutdown().finally(() => {
+        process.exit(0);
+      });
+    });
+  }
 
   const writeResponse = (resp) => {
     if (resp !== null && resp !== undefined) {

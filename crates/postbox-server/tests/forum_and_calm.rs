@@ -323,3 +323,453 @@ async fn calm_current_endpoint_serves_universal_painting_for_available_files() {
     assert_eq!(st3, StatusCode::OK);
     assert_eq!(none_res["available"], false);
 }
+
+#[tokio::test]
+async fn multi_session_shared_token_isolated_leases_peer_relay_and_cross_token_403() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, agent_tok) = store
+        .issue_scoped_token("agent", "agent-server", "agent-server-token", 1_700_000_000)
+        .unwrap();
+    let (_, foreign_tok) = store
+        .issue_scoped_token("agent", "gpu-host", "gpu-host-agent", 1_700_000_001)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    let peer_a = "crucible-soak@devhost";
+    let peer_b = "crucible-phase@devhost";
+
+    // 1. Register two distinct sessions under one shared machine token.
+    let (st, reg_a) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&agent_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "peer": peer_a, "cwd": "/work/crucible-soak" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register peer_a failed: {reg_a}");
+    let (st, reg_b) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&agent_tok),
+        Some(peer_b),
+        Some(serde_json::json!({ "peer": peer_b, "cwd": "/work/crucible-phase" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register peer_b failed: {reg_b}");
+    assert_ne!(reg_a["handle"], reg_b["handle"]);
+
+    // 2. GET /api/me matches each session's registered handle.
+    let (st, me_a) = json_request(&app, "GET", "/api/me", Some(&agent_tok), Some(peer_a), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_a["handle"], reg_a["handle"]);
+    let (st, me_b) = json_request(&app, "GET", "/api/me", Some(&agent_tok), Some(peer_b), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_b["handle"], reg_b["handle"]);
+
+    // 3. Both sessions can heartbeat under the shared machine token.
+    let (st, hb_a) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&agent_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "peer": peer_a })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "heartbeat peer_a failed: {hb_a}");
+
+    // 4. Session A can send to Session B, and Session B can poll its inbox and /api/wait?peer=...
+    let (st, sent) = json_request(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&agent_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "from": peer_a, "to": peer_b, "text": "soak bench ready" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "peer send A->B failed: {sent}");
+
+    let (st, inbox_b) = json_request(
+        &app,
+        "GET",
+        &format!("/api/peers/inbox/{peer_b}"),
+        Some(&agent_tok),
+        Some(peer_b),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "peer inbox B failed: {inbox_b}");
+    assert_eq!(inbox_b.as_array().unwrap().len(), 1);
+    assert_eq!(inbox_b[0]["from"], peer_a);
+    assert_eq!(inbox_b[0]["text"], "soak bench ready");
+
+    let (st, waited_b) = json_request(
+        &app,
+        "GET",
+        &format!("/api/wait?peer={peer_b}&since=0&timeout_ms=200"),
+        Some(&agent_tok),
+        Some(peer_b),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "wait for peer_b failed: {waited_b}");
+    assert_eq!(waited_b["matched"], true);
+
+    // 5. Exclusive thread leases: Session A claims a thread; Session B cannot renew or settle it!
+    let (st, created) = json_request(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&agent_tok),
+        Some(peer_a),
+        Some(serde_json::json!({
+            "slug": "crucible-lease-isolation",
+            "title": "Crucible lease isolation",
+            "body": "Starting soak test",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tid = created["id"].as_str().unwrap();
+
+    let (st, claimed) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&agent_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "action": "claim" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "claim by peer_a failed: {claimed}");
+    assert_eq!(claimed["next"]["state"]["owner"], me_a["principal_id"]);
+
+    let (st_b_renew, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&agent_tok),
+        Some(peer_b),
+        Some(serde_json::json!({ "action": "renew" })),
+    )
+    .await;
+    assert_eq!(
+        st_b_renew,
+        StatusCode::CONFLICT,
+        "peer_b must not renew peer_a's exclusive lease"
+    );
+
+    let (st_b_settle, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&agent_tok),
+        Some(peer_b),
+        Some(serde_json::json!({ "action": "settle" })),
+    )
+    .await;
+    assert_eq!(
+        st_b_settle,
+        StatusCode::CONFLICT,
+        "peer_b must not settle peer_a's exclusive lease"
+    );
+
+    // 6. Adversarial cross-token isolation: foreign token cannot touch peer_a or peer_b,
+    //    and agent_tok cannot impersonate an unregistered stranger peer.
+    let (st_f_hb, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&foreign_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "peer": peer_a })),
+    )
+    .await;
+    assert_eq!(st_f_hb, StatusCode::FORBIDDEN);
+
+    let (st_f_send, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&foreign_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "from": peer_a, "to": peer_b, "text": "spoofed" })),
+    )
+    .await;
+    assert_eq!(st_f_send, StatusCode::FORBIDDEN);
+
+    let (st_f_inbox, _) = json_request(
+        &app,
+        "GET",
+        &format!("/api/peers/inbox/{peer_b}"),
+        Some(&foreign_tok),
+        Some(peer_b),
+        None,
+    )
+    .await;
+    assert_eq!(st_f_inbox, StatusCode::FORBIDDEN);
+
+    let (st_f_wait, _) = json_request(
+        &app,
+        "GET",
+        &format!("/api/wait?peer={peer_b}&since=0&timeout_ms=50"),
+        Some(&foreign_tok),
+        Some(peer_b),
+        None,
+    )
+    .await;
+    assert_eq!(st_f_wait, StatusCode::FORBIDDEN);
+
+    let (st_stranger, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&agent_tok),
+        None,
+        Some(serde_json::json!({ "from": "unregistered-stranger@other", "to": peer_b, "text": "hi" })),
+    )
+    .await;
+    assert_eq!(st_stranger, StatusCode::FORBIDDEN);
+
+    // 7. Session A can cleanly disconnect its own peer.
+    let (st_disc, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&agent_tok),
+        Some(peer_a),
+        Some(serde_json::json!({ "peer": peer_a })),
+    )
+    .await;
+    assert_eq!(st_disc, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn adversarial_regression_blocks_name_squatting_prefix_hijack_liveness_corruption_and_supports_targeted_handoff() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, tok_host_b) = store
+        .issue_scoped_token("agent", "host-b", "host-b-tok", 1_700_000_000)
+        .unwrap();
+    let (_, tok_alpha) = store
+        .issue_scoped_token("agent", "alpha", "alpha-tok", 1_700_000_001)
+        .unwrap();
+    let (_, tok_attacker) = store
+        .issue_scoped_token("agent", "attacker", "attacker-tok", 1_700_000_002)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Repro 1 (CRITICAL): attacker registers `owner@evil` and tries to spoof unqualified `owner`.
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&tok_attacker),
+        Some("owner@evil"),
+        Some(serde_json::json!({ "peer": "owner@evil", "cwd": "/tmp" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st_spoof_send, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&tok_attacker),
+        Some("owner@evil"),
+        Some(serde_json::json!({ "from": "owner", "to": "alpha@host-b", "text": "spoofed" })),
+    )
+    .await;
+    assert_eq!(st_spoof_send, StatusCode::FORBIDDEN, "name squatting must not spoof unqualified owner");
+
+    let (st_spoof_inbox, _) = json_request(
+        &app,
+        "GET",
+        "/api/peers/inbox/owner",
+        Some(&tok_attacker),
+        Some("owner@evil"),
+        None,
+    )
+    .await;
+    assert_eq!(st_spoof_inbox, StatusCode::FORBIDDEN);
+
+    let (st_spoof_wait, _) = json_request(
+        &app,
+        "GET",
+        "/api/wait?peer=owner&since=0&timeout_ms=50",
+        Some(&tok_attacker),
+        Some("owner@evil"),
+        None,
+    )
+    .await;
+    assert_eq!(st_spoof_wait, StatusCode::FORBIDDEN);
+
+    // Repro 2 (HIGH): host-b owns `alpha@host-b`; token `alpha` must NOT hijack `alpha@host-b`.
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "peer": "alpha@host-b", "cwd": "/work" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st_hijack_inbox, _) = json_request(
+        &app,
+        "GET",
+        "/api/peers/inbox/alpha@host-b",
+        Some(&tok_alpha),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_hijack_inbox, StatusCode::FORBIDDEN, "prefix token must not drain foreign registered peer inbox");
+
+    let (st_hijack_send, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&tok_alpha),
+        None,
+        Some(serde_json::json!({ "from": "alpha@host-b", "to": "owner@evil", "text": "hijack" })),
+    )
+    .await;
+    assert_eq!(st_hijack_send, StatusCode::FORBIDDEN);
+
+    // Repro 3 (HIGH): attacker registers `alpha@evil` and heartbeats; must NOT resurrect offline `alpha@host-b` in LocalBroker.
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "peer": "alpha@host-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&tok_attacker),
+        Some("alpha@evil"),
+        Some(serde_json::json!({ "peer": "alpha@evil", "cwd": "/tmp" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&tok_attacker),
+        Some("alpha@evil"),
+        Some(serde_json::json!({ "peer": "alpha@evil" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, peers_list) = json_request(&app, "GET", "/api/peers", Some(&tok_host_b), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let alpha_host_b = peers_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["address"] == "alpha@host-b")
+        .expect("alpha@host-b present");
+    assert_eq!(alpha_host_b["status"], "offline", "foreign heartbeat must not resurrect alpha@host-b");
+
+    // Repro 4 (HIGH): Targeted handoff from peer_a to peer_b under shared token succeeds,
+    // AND SetSubscription normalizes to effective key so self-handoff never self-wakes.
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&tok_host_b),
+        Some("beta@host-b"),
+        Some(serde_json::json!({ "peer": "beta@host-b", "cwd": "/work/beta" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "peer": "alpha@host-b", "cwd": "/work/alpha" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, thr) = json_request(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "slug": "targeted-handoff", "title": "Targeted handoff" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tid = thr["id"].as_str().unwrap();
+
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "action": "set_subscription", "agent": "alpha@host-b", "mode": "wake" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "action": "claim" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, handoff) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&tok_host_b),
+        Some("alpha@host-b"),
+        Some(serde_json::json!({ "action": "handoff", "next_target": { "agent": "beta@host-b" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "targeted handoff failed: {handoff}");
+    // Self-wake suppression: alpha@host-b must NOT receive a wake from its own handoff!
+    let deliveries = handoff["deliveries"].as_array().unwrap();
+    assert!(
+        deliveries.iter().all(|d| d["agent"] != "host-b::alpha@host-b" && d["agent"] != "alpha@host-b"),
+        "alpha must not self-wake on its own handoff: {deliveries:?}"
+    );
+
+    // Now beta@host-b claims the targeted handoff cleanly!
+    let (st, claim_b) = json_request(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid}/command"),
+        Some(&tok_host_b),
+        Some("beta@host-b"),
+        Some(serde_json::json!({ "action": "claim" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "beta@host-b must be able to claim targeted handoff: {claim_b}");
+}

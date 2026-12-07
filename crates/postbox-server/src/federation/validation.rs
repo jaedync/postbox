@@ -91,6 +91,45 @@ pub fn principal_matches_peer(principal_id: &str, peer_or_from: &str) -> bool {
     }
 }
 
+/// Returns true when agent `caller_id` is authorized to act as `peer_or_from`:
+/// 1. If exact `peer_or_from` is registered in `inner.peers`, its `owner_principal_id`
+///    MUST equal `caller_id` unconditionally (prevents cross-token hijacking even when
+///    another token's `principal_id` matches the short prefix).
+/// 2. Otherwise, only direct identity match (`principal_matches_peer`) is allowed;
+///    an unqualified target is NEVER authorized from a foreign `@machine` registration
+///    (prevents cross-token name squatting).
+pub fn principal_owns_peer(
+    state: &AppState,
+    caller_id: &str,
+    peer_or_from: &str,
+) -> Result<bool, (StatusCode, String)> {
+    let target = peer_or_from.trim();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let inner = lock_inner(state)?;
+    if let Some(rec) = inner.peers.get(target) {
+        return Ok(rec.owner_principal_id == caller_id);
+    }
+    Ok(principal_matches_peer(caller_id, target))
+}
+
+/// Resolve a registered peer address (`name@machine`) to its canonical effective principal key
+/// (`{owner_principal_id}::{address}`) so targeted handoffs match the recipient's `X-Postbox-Peer`
+/// claim identity.
+pub fn resolve_peer_effective_key(state: &AppState, peer_addr: &str) -> Option<String> {
+    let trimmed = peer_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let inner = lock_inner(state).ok()?;
+    let rec = inner.peers.get(trimmed)?;
+    Some(resolve_effective_principal_key(
+        &rec.owner_principal_id,
+        Some(&rec.address),
+    ))
+}
+
 pub fn resolve_effective_principal_key(principal_id: &str, peer: Option<&str>) -> String {
     let base = principal_id.trim();
     let Some(raw_peer) = peer.map(str::trim).filter(|s| !s.is_empty()) else {

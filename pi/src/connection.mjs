@@ -48,29 +48,58 @@ export function computeBackoffDelay(attempt, backoff = DEFAULT_BACKOFF) {
   return Math.min(base * 2 ** exponent, max);
 }
 
+function normalizeSelfSet(selfPrincipal) {
+  const set = new Set();
+  if (typeof selfPrincipal === "string" && selfPrincipal.length > 0) {
+    set.add(selfPrincipal);
+  } else if (Array.isArray(selfPrincipal) || selfPrincipal instanceof Set) {
+    for (const item of selfPrincipal) {
+      if (typeof item === "string" && item.length > 0) set.add(item);
+    }
+  }
+  return set;
+}
+
+export function matchesSelfIdentity(value, selfPrincipal) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  const selfSet = normalizeSelfSet(selfPrincipal);
+  if (selfSet.size === 0) return false;
+  if (selfSet.has(value)) return true;
+  for (const self of selfSet) {
+    if (value.endsWith(`::${self}`) || self.endsWith(`::${value}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Determine whether an incoming event should wake `selfPrincipal`.
- * Hard anti-storm rule: an actor never wakes itself.
+ * Hard anti-storm rule: an actor never wakes itself (across canonical `token::peer`, `peer`, and `principal`).
  *
  * @param {Record<string, unknown> | null | undefined} event
- * @param {string | null | undefined} selfPrincipal
+ * @param {string | string[] | Set<string> | null | undefined} selfPrincipal
  * @returns {{ deliver: boolean, reason: string }}
  */
 export function filterWakeEvent(event, selfPrincipal) {
   if (!event || typeof event !== "object") {
     return { deliver: false, reason: "invalid_event" };
   }
-  const self = typeof selfPrincipal === "string" && selfPrincipal.length > 0 ? selfPrincipal : null;
-  if (self !== null) {
-    if (event.actor === self || event.from === self) {
+  const selfSet = normalizeSelfSet(selfPrincipal);
+  if (selfSet.size > 0) {
+    if (matchesSelfIdentity(event.actor, selfSet) || matchesSelfIdentity(event.from, selfSet)) {
       return { deliver: false, reason: "self_actor" };
     }
   }
 
   if (Array.isArray(event.deliveries)) {
-    if (self !== null) {
+    if (selfSet.size > 0) {
       const matched = event.deliveries.some(
-        (d) => d && typeof d === "object" && d.agent === self && d.kind === "wake",
+        (d) =>
+          d &&
+          typeof d === "object" &&
+          d.kind === "wake" &&
+          matchesSelfIdentity(d.agent, selfSet),
       );
       if (matched) {
         return { deliver: true, reason: "wake_matched" };

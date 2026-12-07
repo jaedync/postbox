@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import registerPostboxExtension from "../src/index.mjs";
+import registerPostboxExtension, { deriveSessionPeerAddress } from "../src/index.mjs";
 import { createPostboxTools, validateToolParams } from "../src/tools.mjs";
 
 const EXPECTED_TOOLS = [
@@ -19,6 +19,10 @@ const EXPECTED_TOOLS = [
   "postbox_ask_human",
   "postbox_subscribe_reply",
   "postbox_publish",
+  "postbox_status",
+  "postbox_whoami",
+  "postbox_react",
+  "postbox_mark_read",
 ];
 
 function createStubClient() {
@@ -74,6 +78,22 @@ function createStubClient() {
       calls.push(["register", info]);
       return { status: "ok" };
     },
+    async healthz() {
+      calls.push(["healthz"]);
+      return { status: "ok", service: "postbox" };
+    },
+    async whoami() {
+      calls.push(["whoami"]);
+      return { principal_id: "agent-test", via: "agent", scope: "agent", handle: "cedar-finch" };
+    },
+    async toggleReaction(threadId, messageId, emoji) {
+      calls.push(["toggleReaction", threadId, messageId, emoji]);
+      return { added: true, emoji, counts: { [emoji]: 1 } };
+    },
+    async markRead(threadId, lastReadMessageId) {
+      calls.push(["markRead", threadId, lastReadMessageId]);
+      return { ok: true, thread_id: threadId };
+    },
     createWatcher() {
       return {
         on() {},
@@ -84,7 +104,7 @@ function createStubClient() {
   };
 }
 
-test("extension registers all 14 tools, /inbox command, and lifecycle hooks", () => {
+test("extension registers all 18 tools, /inbox command, and lifecycle hooks", () => {
   const registeredTools = [];
   const registeredCommands = [];
   const hooks = [];
@@ -380,4 +400,53 @@ test("PostboxClient falls back to POSTBOX_SERVER env var when POSTBOX_URL is uns
     if (prevServer === undefined) delete process.env.POSTBOX_SERVER;
     else process.env.POSTBOX_SERVER = prevServer;
   }
+});
+
+test("deriveSessionPeerAddress isolates concurrent panes/worktrees and forum tools dispatch cleanly", async () => {
+  const peer1 = deriveSessionPeerAddress({
+    env: { HERDR_PANE_ID: "w1:p1" },
+    cwd: "/work/crucible-soak",
+    hostname: "devbox",
+    prefix: "pi",
+  });
+  const peer2 = deriveSessionPeerAddress({
+    env: { HERDR_PANE_ID: "w1:p2" },
+    cwd: "/work/crucible-phase",
+    hostname: "devbox",
+    prefix: "pi",
+  });
+  assert.notEqual(peer1, peer2);
+  assert.match(peer1, /^pi-crucible-soak-w1-p1-[0-9a-f]{4}@devbox$/);
+  assert.match(peer2, /^pi-crucible-phase-w1-p2-[0-9a-f]{4}@devbox$/);
+  // Two processes sharing the exact same Herdr pane and cwd still derive distinct addresses.
+  const peer1b = deriveSessionPeerAddress({
+    env: { HERDR_PANE_ID: "w1:p1" },
+    cwd: "/work/crucible-soak",
+    hostname: "devbox",
+    prefix: "pi",
+  });
+  assert.notEqual(peer1, peer1b);
+
+  const client = createStubClient();
+  const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));
+  const statusRes = await tools.get("postbox_status").execute("s1", {});
+  assert.equal(statusRes.isError, undefined);
+  assert.equal(statusRes.details.handle, "cedar-finch");
+
+  const whoamiRes = await tools.get("postbox_whoami").execute("w1", {});
+  assert.equal(whoamiRes.isError, undefined);
+  assert.equal(whoamiRes.details.handle, "cedar-finch");
+
+  const reactRes = await tools.get("postbox_react").execute("r1", {
+    thread_id: "thr-1",
+    message_id: "msg-1",
+    emoji: "👍",
+  });
+  assert.equal(reactRes.isError, undefined);
+
+  const readRes = await tools.get("postbox_mark_read").execute("rd1", {
+    thread_id: "thr-1",
+    last_read_message_id: "msg-1",
+  });
+  assert.equal(readRes.isError, undefined);
 });

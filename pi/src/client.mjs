@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -6,7 +7,12 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { DEFAULT_BACKOFF, createConnectionState, transition } from "./connection.mjs";
+import {
+  DEFAULT_BACKOFF,
+  createConnectionState,
+  matchesSelfIdentity,
+  transition,
+} from "./connection.mjs";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:7740";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
@@ -212,6 +218,51 @@ export function loadSavedCredentials(opts = {}) {
  * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", credentialsPath?: string | null, env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [options]
  * @param {{ env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [runtime]
  */
+function sanitizePeerSegment(raw, maxLen = 28, fallback = "agent") {
+  const cleaned = String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+/**
+ * Derive a deterministic-where-possible, collision-free per-session peer address (`name@host`)
+ * so concurrent agent sessions sharing one machine token each get a distinct server handle,
+ * independent thread leases, and isolated peer inboxes without manual env vars.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, cwd?: string, hostname?: string, prefix?: string, randomHex?: string }} [opts]
+ */
+export function deriveSessionPeerAddress(opts = {}) {
+  const env = opts.env ?? process.env;
+  const hostSlug = sanitizePeerSegment(opts.hostname ?? os.hostname(), 24, "local");
+  const explicit =
+    nonEmptyTrimmed(env.POSTBOX_PEER) ??
+    nonEmptyTrimmed(env.POSTBOX_PEER_NAME) ??
+    nonEmptyTrimmed(env.POSTBOX_PRINCIPAL);
+  if (explicit) {
+    if (explicit.includes("@")) {
+      const [n, m] = explicit.split("@", 2);
+      return `${sanitizePeerSegment(n, 48, "agent")}@${sanitizePeerSegment(m, 32, hostSlug)}`;
+    }
+    return `${sanitizePeerSegment(explicit, 48, "agent")}@${hostSlug}`;
+  }
+
+  const cwd = nonEmptyTrimmed(opts.cwd) ?? process.cwd();
+  const dirSlug = sanitizePeerSegment(path.basename(cwd), 20, "session");
+  const pane = nonEmptyTrimmed(env.HERDR_PANE_ID);
+  const rand = sanitizePeerSegment(opts.randomHex ?? crypto.randomBytes(2).toString("hex"), 6, "0000");
+  // Always include a per-process random suffix so two sessions or subagents sharing
+  // the same Herdr pane and cwd never collide on peer identity or thread leases.
+  const suffix = pane ? `${sanitizePeerSegment(pane, 12, "p0")}-${rand}` : rand;
+  const prefix = nonEmptyTrimmed(opts.prefix);
+  const namePart = prefix
+    ? `${sanitizePeerSegment(prefix, 10, "pi")}-${dirSlug}-${suffix}`
+    : `${dirSlug}-${suffix}`;
+  return `${namePart.slice(0, 56)}@${hostSlug}`;
+}
+
 export function resolveClientConfig(options = {}, runtime = {}) {
   const env = options.env ?? runtime.env ?? process.env;
   const homedir = options.homedir ?? runtime.homedir ?? os.homedir();
@@ -241,7 +292,19 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     options.socketPath === null
       ? null
       : (nonEmptyTrimmed(options.socketPath) ?? defaultSocketPath({ env, homedir }));
-  const principal = nonEmptyTrimmed(options.principal) ?? nonEmptyTrimmed(env.POSTBOX_PRINCIPAL) ?? "pi-agent";
+  const explicitPrincipal =
+    nonEmptyTrimmed(options.principal) ??
+    nonEmptyTrimmed(env.POSTBOX_PRINCIPAL) ??
+    nonEmptyTrimmed(env.POSTBOX_PEER);
+  const principal =
+    explicitPrincipal ??
+    deriveSessionPeerAddress({
+      env,
+      cwd: options.cwd,
+      hostname: options.hostname,
+      prefix: "pi",
+    });
+  const peer = nonEmptyTrimmed(options.peer) ?? principal;
   const transport = normalizeClientTransport(options.transport ?? env.POSTBOX_TRANSPORT);
 
   return Object.freeze({
@@ -249,6 +312,7 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     token,
     socketPath,
     principal,
+    peer,
     transport,
     credentialsPath: saved?.path ?? null,
   });
@@ -577,7 +641,8 @@ export class PostboxWatcher extends EventEmitter {
     if (!payload || typeof payload !== "object") return 0;
     if (
       this.#selfPrincipal &&
-      (payload.actor === this.#selfPrincipal || payload.from === this.#selfPrincipal)
+      (matchesSelfIdentity(payload.actor, this.#selfPrincipal) ||
+        matchesSelfIdentity(payload.from, this.#selfPrincipal))
     ) {
       return 0;
     }
@@ -825,6 +890,9 @@ export class PostboxClient {
     this.baseUrl = resolved.baseUrl;
     this.token = resolved.token;
     this.principal = resolved.principal;
+    this.peer = resolved.peer;
+    this.handle = null;
+    this.canonicalPrincipal = null;
     this.transport = resolved.transport;
     this.credentialsPath = resolved.credentialsPath;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -1029,9 +1097,53 @@ export class PostboxClient {
         ? { peer: name, cwd }
         : { name, machine: machine || "remote", cwd };
       const peer = await this.httpJson("POST", "/api/peers/register", body);
+      if (peer && typeof peer.address === "string" && peer.address.length > 0) {
+        this.peer = peer.address;
+      }
+      if (peer && typeof peer.handle === "string" && peer.handle.length > 0) {
+        this.handle = peer.handle;
+      }
       return { status: "ok", peer };
     }
     return this.rpc({ op: "register", id, name, machine, cwd });
+  }
+
+  /**
+   * Fetch authenticated identity and server-assigned unique handle (`GET /api/me`).
+   */
+  async whoami() {
+    const me = await this.httpJson("GET", "/api/me");
+    if (me && typeof me.handle === "string" && me.handle.length > 0) {
+      this.handle = me.handle;
+    }
+    if (me && typeof me.principal_id === "string" && me.principal_id.length > 0) {
+      this.canonicalPrincipal = me.principal_id;
+    }
+    return me;
+  }
+
+  /**
+   * Toggle an emoji reaction on a thread message.
+   * @param {string} threadId
+   * @param {string} messageId
+   * @param {string} emoji
+   */
+  async toggleReaction(threadId, messageId, emoji) {
+    return this.httpJson(
+      "POST",
+      `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/reactions`,
+      { emoji },
+    );
+  }
+
+  /**
+   * Mark a thread as read for this session.
+   * @param {string} threadId
+   * @param {string | null} [lastReadMessageId]
+   */
+  async markRead(threadId, lastReadMessageId = null) {
+    const body = lastReadMessageId ? { last_read_message_id: lastReadMessageId } : {};
+    return this.httpJson("POST", `/api/threads/${encodeURIComponent(threadId)}/read`, body);
   }
 
   /**
@@ -1286,6 +1398,9 @@ export class PostboxClient {
     if (this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
+    if (this.peer) {
+      headers["X-Postbox-Peer"] = this.peer;
+    }
     const clientTimeout = Math.max(waitMs + 5_000, this.requestTimeoutMs);
 
     return new Promise((resolve, reject) => {
@@ -1321,10 +1436,13 @@ export class PostboxClient {
    * @param {{ selfPrincipal?: string | null, initialCursor?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, filter?: Record<string, unknown> | null, since?: number | null }} [opts]
    */
   createWatcher(opts = {}) {
+    const defaultSelf = [this.canonicalPrincipal, this.peer, this.principal].filter(
+      (v) => typeof v === "string" && v.length > 0,
+    );
     return new PostboxWatcher({
       baseUrl: this.baseUrl,
       token: this.token,
-      selfPrincipal: opts.selfPrincipal ?? this.principal,
+      selfPrincipal: opts.selfPrincipal ?? (defaultSelf.length > 1 ? defaultSelf : (defaultSelf[0] ?? null)),
       backoff: opts.backoff ?? this.backoff,
       initialCursor: opts.initialCursor ?? null,
       filter: opts.filter ?? null,
@@ -1353,6 +1471,9 @@ export class PostboxClient {
     };
     if (this.token) {
       headers.Authorization = `Bearer ${this.token}`;
+    }
+    if (this.peer) {
+      headers["X-Postbox-Peer"] = this.peer;
     }
     if (payload !== null) {
       headers["Content-Type"] = "application/json";

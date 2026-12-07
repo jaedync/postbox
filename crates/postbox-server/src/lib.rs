@@ -601,32 +601,59 @@ async fn post_command(
     }
 
     // Server stamps the Principal from the authenticated token — clients can never forge `via: human`.
-    let cmd = match (body, &principal) {
+    // When an agent passes `X-Postbox-Peer`, scope leases and audit actors to that session identity.
+    let effective = forum_api::effective_message_principal(&principal, &headers);
+    let raw_agent_id = match &principal {
+        Principal::Agent { id } => Some(id.as_str()),
+        _ => None,
+    };
+    let resolve_handoff_target = |target: Target| -> Target {
+        match target {
+            Target::Agent(ref peer_addr) => {
+                if let Some(canonical) = federation::resolve_peer_effective_key(&state, peer_addr) {
+                    Target::Agent(canonical)
+                } else {
+                    target
+                }
+            }
+            other => other,
+        }
+    };
+    let cmd = match (body, &effective) {
         (ApiCommandBody::SetSubscription { agent, mode }, Principal::Human { .. }) => {
-            Command::SetSubscription { agent, mode }
+            let normalized = federation::resolve_peer_effective_key(&state, &agent).unwrap_or(agent);
+            Command::SetSubscription { agent: normalized, mode }
         }
-        (ApiCommandBody::SetSubscription { agent, mode }, Principal::Agent { id })
-            if *id == agent =>
-        {
-            Command::SetSubscription { agent, mode }
-        }
-        (ApiCommandBody::SetSubscription { .. }, Principal::Agent { .. }) => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "agents may only update their own subscription".into(),
-            ));
+        (ApiCommandBody::SetSubscription { agent, mode }, Principal::Agent { id }) => {
+            let owns = *id == agent
+                || raw_agent_id
+                    .map(|raw| federation::principal_owns_peer(&state, raw, &agent))
+                    .transpose()?
+                    .unwrap_or(false);
+            if !owns {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "agents may only update their own subscription".into(),
+                ));
+            }
+            // Store subscription under the caller's canonical effective key so self-wake
+            // suppression and wake deliveries match `AgentClaim` / `AgentHandoff` exactly.
+            Command::SetSubscription {
+                agent: id.clone(),
+                mode,
+            }
         }
         (ApiCommandBody::Claim, Principal::Agent { id }) => Command::AgentClaim { agent: id.clone() },
         (ApiCommandBody::Renew, Principal::Agent { id }) => Command::AgentRenew { agent: id.clone() },
         (ApiCommandBody::Handoff { next_target }, Principal::Agent { id }) => {
             Command::AgentHandoff {
                 agent: id.clone(),
-                next_target,
+                next_target: resolve_handoff_target(next_target),
             }
         }
         (ApiCommandBody::Handoff { next_target }, p) => Command::HumanHandoff {
             principal: p.clone(),
-            next_target,
+            next_target: resolve_handoff_target(next_target),
         },
         (ApiCommandBody::AskHuman, Principal::Agent { id }) => {
             Command::AgentAskHuman { agent: id.clone() }
@@ -648,7 +675,7 @@ async fn post_command(
         _ => {
             return Err((
                 StatusCode::FORBIDDEN,
-                format!("action not permitted for principal via `{}`", principal.via_label()),
+                format!("action not permitted for principal via `{}`", effective.via_label()),
             ))
         }
     };
@@ -659,7 +686,7 @@ async fn post_command(
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         store
-            .apply_command(&id, &cmd, &principal, now_secs())
+            .apply_command(&id, &cmd, &effective, now_secs())
             .map_err(map_store_err)?
     };
     let phase = serde_json::to_value(&outcome.next.state)
@@ -670,7 +697,7 @@ async fn post_command(
         events::ResponseEventKind::ThreadStateChanged {
             thread_id: id.clone(),
             phase: phase.clone().unwrap_or_else(|| "unknown".into()),
-            actor: principal_actor(&principal),
+            actor: principal_actor(&effective),
             deliveries: outcome.deliveries.clone(),
         },
         at,
@@ -778,7 +805,7 @@ async fn rpc_http(
             RpcRequest::Send { from, .. }
             | RpcRequest::Ask { from, .. }
             | RpcRequest::Reply { from, .. } => {
-                if !federation::principal_matches_peer(id, from) {
+                if !federation::principal_owns_peer(&state, id, from)? {
                     return Err((
                         StatusCode::FORBIDDEN,
                         format!("agent `{id}` cannot send RPC with from `{from}`"),
@@ -786,7 +813,7 @@ async fn rpc_http(
                 }
             }
             RpcRequest::PollInbox { peer } => {
-                if !federation::principal_matches_peer(id, peer) {
+                if !federation::principal_owns_peer(&state, id, peer)? {
                     return Err((
                         StatusCode::FORBIDDEN,
                         format!("agent `{id}` cannot poll inbox for `{peer}`"),
@@ -794,7 +821,7 @@ async fn rpc_http(
                 }
             }
             RpcRequest::Register { name, .. } => {
-                if !federation::principal_matches_peer(id, name) {
+                if !federation::principal_owns_peer(&state, id, name)? {
                     return Err((
                         StatusCode::FORBIDDEN,
                         format!("agent `{id}` cannot register peer `{name}`"),

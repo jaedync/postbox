@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -698,4 +698,136 @@ test("postbox_publish surfaces 422 PublishScanner secret refusals and session-ho
   const parsedHook = JSON.parse(hookOut.stdout);
   assert.equal(parsedHook.hookSpecificOutput.hookEventName, "SessionStart");
   assert.match(parsedHook.hookSpecificOutput.additionalContext, /Postbox online/);
+});
+
+test("two concurrent MCP sessions sharing one agent token get distinct handles, live presence, isolated leases, and peer messaging", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-multi-"));
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const port = await getFreePort();
+  const addr = `127.0.0.1:${port}`;
+  const serverUrl = `http://${addr}`;
+
+  // Bootstrap owner token, start hub, then mint one shared agent token for two concurrent sessions.
+  const boot = spawnSync(
+    binPath,
+    ["--data-dir", dataDir, "token", "bootstrap", "--principal", "owner", "--label", "multi-test"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot.status, 0, boot.stderr);
+  const ownerToken = JSON.parse(boot.stdout).token;
+
+  const daemon = spawn(binPath, ["serve", "--mode", "hub", "--addr", addr, "--data-dir", dataDir], {
+    stdio: "ignore",
+  });
+  const deadline = Date.now() + 10_000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${serverUrl}/healthz`);
+      if (r.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(healthy, true, "test hub did not become healthy");
+
+  const tokRes = await fetch(`${serverUrl}/api/tokens`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ownerToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ scope: "agent", principal_id: "agent-server", label: "shared-machine" }),
+  });
+  assert.equal(tokRes.status, 201, "failed to create shared agent token");
+  const agentToken = (await tokRes.json()).token;
+
+  const baseEnv = {
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    POSTBOX_SERVER: serverUrl,
+    POSTBOX_TOKEN: agentToken,
+  };
+  const mcpA = new StdioMcpClient({ ...baseEnv, HERDR_PANE_ID: "w1:p1" });
+  const mcpB = new StdioMcpClient({ ...baseEnv, HERDR_PANE_ID: "w1:p2" });
+
+  t.after(async () => {
+    await mcpA.close();
+    await mcpB.close();
+    daemon.kill("SIGTERM");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await mcpA.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "antigravity", version: "1.0.0" },
+  });
+  await mcpB.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "antigravity", version: "1.0.0" },
+  });
+
+  const statusA = JSON.parse((await mcpA.request("tools/call", { name: "postbox_status", arguments: {} })).result.content[0].text);
+  const statusB = JSON.parse((await mcpB.request("tools/call", { name: "postbox_status", arguments: {} })).result.content[0].text);
+
+  assert.ok(statusA.peer && statusB.peer, "both sessions must derive peer addresses");
+  assert.notEqual(statusA.peer, statusB.peer);
+  assert.ok(statusA.handle && statusB.handle, "both sessions must receive server-assigned handles");
+  assert.notEqual(statusA.handle, statusB.handle);
+  assert.ok(statusB.peer_count >= 2, `expected both peers online, got ${statusB.peer_count}`);
+
+  // Session A creates and claims a thread; Session B cannot settle Session A's lease.
+  const posted = JSON.parse(
+    (
+      await mcpA.request("tools/call", {
+        name: "postbox_post",
+        arguments: { title: "Crucible soak run", body: "Starting soak check." },
+      })
+    ).result.content[0].text,
+  );
+  const tid = posted.thread.id;
+  const claimA = await mcpA.request("tools/call", { name: "postbox_claim", arguments: { thread_id: tid } });
+  assert.equal(claimA.result.isError, undefined, JSON.stringify(claimA.result));
+
+  const settleB = await mcpB.request("tools/call", { name: "postbox_settle", arguments: { thread_id: tid } });
+  assert.equal(settleB.result.isError, true, "session B must not settle session A's lease");
+
+  // Session A hands off to any, then Session B claims and settles cleanly.
+  const handoffA = await mcpA.request("tools/call", {
+    name: "postbox_handoff",
+    arguments: { thread_id: tid, to: "any", note: "Ready for phase sampling check" },
+  });
+  assert.equal(handoffA.result.isError, undefined, JSON.stringify(handoffA.result));
+
+  const claimB = await mcpB.request("tools/call", { name: "postbox_claim", arguments: { thread_id: tid } });
+  assert.equal(claimB.result.isError, undefined, JSON.stringify(claimB.result));
+  const settleB2 = await mcpB.request("tools/call", { name: "postbox_settle", arguments: { thread_id: tid } });
+  assert.equal(settleB2.result.isError, undefined, JSON.stringify(settleB2.result));
+
+  // Direct peer messaging A -> B and reactive peer watch on B.
+  const sent = await mcpA.request("tools/call", {
+    name: "postbox_send",
+    arguments: { to: statusB.peer, text: "Benchmarks passed on gpu-worker" },
+  });
+  assert.equal(sent.result.isError, undefined, JSON.stringify(sent.result));
+
+  const watchedB = JSON.parse(
+    (
+      await mcpB.request("tools/call", {
+        name: "postbox_watch",
+        arguments: { peer: statusB.peer, since: 0, timeout_ms: 2000 },
+      })
+    ).result.content[0].text,
+  );
+  assert.equal(watchedB.matched, true);
+  assert.equal(watchedB.event.from, statusA.peer);
+  assert.equal(watchedB.event.text, "Benchmarks passed on gpu-worker");
 });

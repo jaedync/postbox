@@ -21,6 +21,7 @@ export {
   PostboxWatcher,
   credentialSearchPaths,
   defaultSocketPath,
+  deriveSessionPeerAddress,
   encodeTarget,
   isRemoteBaseUrl,
   loadSavedCredentials,
@@ -102,6 +103,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       : DEFAULT_HEARTBEAT_INTERVAL_MS;
   let watcher = null;
   let heartbeatTimer = null;
+  let closed = false;
+  let lastRegisterInfo = null;
   const seenFailureSeqs = new Set();
   /** @type {{ target: Record<string, unknown>, since: number | null, once: boolean }[]} */
   const pendingSubscriptions = [];
@@ -110,6 +113,13 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
+    }
+  };
+
+  const stopWatcher = () => {
+    if (watcher) {
+      watcher.stop();
+      watcher = null;
     }
   };
 
@@ -168,14 +178,18 @@ export default function registerPostboxExtension(pi, options = {}) {
   pi.on("session_start", async (_event, ctx) => {
     const live = ctx?.mode !== "print" && ctx?.mode !== "json";
     if (!live) return;
+    closed = false;
+
+    const registerInfo = {
+      id: client.principal,
+      name: client.principal,
+      machine: os.hostname(),
+      cwd: ctx?.cwd ?? process.cwd(),
+    };
+    lastRegisterInfo = registerInfo;
 
     try {
-      await client.register({
-        id: client.principal,
-        name: client.principal,
-        machine: os.hostname(),
-        cwd: ctx?.cwd ?? process.cwd(),
-      });
+      await client.register(registerInfo);
     } catch (err) {
       if (typeof options.onError === "function") {
         options.onError(err);
@@ -185,7 +199,27 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
     }
 
-    watcher = client.createWatcher({ selfPrincipal: client.principal });
+    if (closed) return;
+
+    if (typeof client.whoami === "function") {
+      try {
+        await client.whoami();
+      } catch {
+        // Older local daemons without /api/me remain supported.
+      }
+    }
+
+    if (closed) return;
+
+    const selfIdentities = [...new Set(
+      [client.canonicalPrincipal, client.peer, client.principal].filter(
+        (v) => typeof v === "string" && v.length > 0,
+      ),
+    )];
+    stopWatcher();
+    watcher = client.createWatcher({
+      selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
+    });
     watcher.on("wake", (ev, cursor) => {
       if (typeof options.onWake === "function") {
         options.onWake(ev, cursor);
@@ -195,7 +229,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       handleReply(ev, sub);
     });
     watcher.on("ask_failed", (ev) => {
-      if (askerMatchesPrincipal(ev?.asker, client.principal)) {
+      if (selfIdentities.some((id) => askerMatchesPrincipal(ev?.asker, id))) {
         handleReply(ev, null);
       }
     });
@@ -208,29 +242,35 @@ export default function registerPostboxExtension(pi, options = {}) {
     watcher.start();
 
     clearHeartbeat();
-    heartbeatTimer = setInterval(() => {
-      if (typeof client.heartbeat !== "function") return;
-      void client.heartbeat({ peer: client.principal }).catch((err) => {
-        if (typeof options.onError === "function") {
-          options.onError(err);
-        }
-      });
-    }, heartbeatIntervalMs);
-    if (typeof heartbeatTimer.unref === "function") {
-      heartbeatTimer.unref();
+    const isHttpHub = typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
+    if (isHttpHub) {
+      heartbeatTimer = setInterval(() => {
+        if (closed || typeof client.heartbeat !== "function") return;
+        void client.heartbeat({ peer: client.peer ?? client.principal }).catch((err) => {
+          if (err?.status === 403 && !closed && lastRegisterInfo && typeof client.register === "function") {
+            void client.register(lastRegisterInfo).catch(() => {});
+            return;
+          }
+          if (typeof options.onError === "function") {
+            options.onError(err);
+          }
+        });
+      }, heartbeatIntervalMs);
+      if (typeof heartbeatTimer.unref === "function") {
+        heartbeatTimer.unref();
+      }
     }
   });
 
   pi.on("session_shutdown", async () => {
+    closed = true;
     clearHeartbeat();
     pendingSubscriptions.length = 0;
-    if (watcher) {
-      watcher.stop();
-      watcher = null;
-    }
-    if (typeof client.disconnect === "function") {
+    stopWatcher();
+    const isHttpHub = typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
+    if (isHttpHub && typeof client.disconnect === "function") {
       try {
-        await client.disconnect({ peer: client.principal });
+        await client.disconnect({ peer: client.peer ?? client.principal });
       } catch {
         // Best-effort disconnect when shutting down or when daemon is already stopped.
       }

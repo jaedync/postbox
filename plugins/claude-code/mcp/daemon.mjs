@@ -306,6 +306,51 @@ export function locatePostboxBinary({
   );
 }
 
+function sanitizePeerSegment(raw, maxLen = 24, fallback = "agent") {
+  const cleaned = String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+/**
+ * Derive a unique per-session peer address (`name@host`) so concurrent MCP sessions
+ * sharing one machine token get distinct server handles, independent thread leases,
+ * and live presence in the Peers view with zero manual env config.
+ */
+export function deriveSessionPeerAddress({
+  env = process.env,
+  cwd = process.cwd(),
+  hostname = os.hostname(),
+  clientName = null,
+  randomHex = null,
+} = {}) {
+  const hostSlug = sanitizePeerSegment(hostname, 24, "local");
+  const explicit = nonEmpty(env.POSTBOX_PEER) ?? nonEmpty(env.POSTBOX_PEER_NAME);
+  if (explicit) {
+    if (explicit.includes("@")) {
+      const [n, m] = explicit.split("@", 2);
+      return `${sanitizePeerSegment(n, 48, "mcp")}@${sanitizePeerSegment(m, 32, hostSlug)}`;
+    }
+    return `${sanitizePeerSegment(explicit, 48, "mcp")}@${hostSlug}`;
+  }
+  const rawClient = nonEmpty(clientName) ?? nonEmpty(env.POSTBOX_CLIENT_NAME) ?? "mcp";
+  const shortClient =
+    rawClient.toLowerCase().includes("antigravity")
+      ? "agy"
+      : rawClient.toLowerCase().includes("claude")
+        ? "cc"
+        : sanitizePeerSegment(rawClient, 10, "mcp");
+  const dirSlug = sanitizePeerSegment(path.basename(cwd || "."), 18, "work");
+  const pane = nonEmpty(env.HERDR_PANE_ID);
+  const rand = sanitizePeerSegment(randomHex ?? crypto.randomBytes(2).toString("hex"), 6, "0000");
+  // Always include a per-process random suffix so two MCP processes sharing one Herdr pane never collide.
+  const suffix = pane ? `${sanitizePeerSegment(pane, 12, "p0")}-${rand}` : rand;
+  return `${`${shortClient}-${dirSlug}-${suffix}`.slice(0, 56)}@${hostSlug}`;
+}
+
 /**
  * Perform an HTTP or HTTPS JSON request using Node built-in modules.
  * Never logs bearer tokens.
@@ -313,6 +358,7 @@ export function locatePostboxBinary({
 export function httpJsonRequest({
   baseUrl,
   token = null,
+  peer = null,
   method = "GET",
   routePath,
   body = undefined,
@@ -326,6 +372,9 @@ export function httpJsonRequest({
   const headers = { Accept: "application/json" };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
+  }
+  if (typeof peer === "string" && peer.trim().length > 0) {
+    headers["X-Postbox-Peer"] = peer.trim();
   }
   if (payload !== null) {
     headers["Content-Type"] = "application/json";
