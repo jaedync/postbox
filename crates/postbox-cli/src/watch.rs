@@ -7,7 +7,7 @@ use std::io::Write;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use clap::ValueEnum;
+use clap::{Args, ValueEnum};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
@@ -102,17 +102,68 @@ pub fn transition_watch_loop(
 }
 
 /// Options parsed from `postbox watch`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Args)]
 pub struct WatchOptions {
+    /// Match events for a specific thread ID.
+    #[arg(long)]
     pub thread: Option<String>,
+    /// Match events for a specific artifact ID.
+    #[arg(long)]
     pub artifact: Option<String>,
+    /// Match replies for a specific ask ID.
+    #[arg(long)]
     pub ask: Option<String>,
+    /// Match messages or wake deliveries for a specific peer name.
+    #[arg(long)]
     pub peer: Option<String>,
+    /// Replay events strictly after this monotonic journal sequence number.
+    #[arg(long)]
     pub since: Option<u64>,
+    /// Print the first matching event and exit 0 immediately.
+    #[arg(long)]
     pub once: bool,
+    /// Overall wait timeout (e.g. 500ms, 30s, 5m); exits 124 on timeout.
+    #[arg(long)]
     pub timeout: Option<String>,
+    /// Shell command to invoke on each match with event JSON on stdin and POSTBOX_EVENT_* env vars.
+    #[arg(long)]
     pub exec: Option<String>,
+    /// Output format: json, text, or claude-hook.
+    #[arg(long, value_enum, default_value_t = WatchFormat::Json)]
     pub format: WatchFormat,
+    /// Send a best-effort delivery ack (`stage: delivered`) on matched thread/artifact events (default: enabled).
+    #[arg(long, overrides_with = "no_ack")]
+    pub ack: bool,
+    /// Disable automatic delivery acknowledgement on matched events.
+    #[arg(long, overrides_with = "ack")]
+    pub no_ack: bool,
+    /// Best-effort Herdr target (`<pane-or-agent>`) to nudge via `herdr agent prompt` when an event matches.
+    #[arg(long = "nudge-herdr", value_name = "PANE_OR_AGENT")]
+    pub nudge_herdr: Option<String>,
+}
+
+impl WatchOptions {
+    /// Return true when a matched event should trigger a best-effort `POST /api/threads/{tid}/delivery/ack`.
+    pub fn should_ack(&self, event: &Value) -> bool {
+        if self.no_ack {
+            return false;
+        }
+        let has_thread = event
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_thread {
+            return false;
+        }
+        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
+        if self.ack {
+            return matches!(kind, "form_answered" | "thread_reply" | "artifact_reviewed");
+        }
+        self.artifact.is_some()
+            || self.thread.is_some()
+            || matches!(kind, "form_answered" | "thread_reply")
+    }
 }
 
 /// Outcome returned by [`run_watch`] so `main` can map timeout (`124`) and ask failure (`125`).
@@ -186,87 +237,295 @@ fn validate_single_target(opts: &WatchOptions) -> Result<Option<(&'static str, S
     Ok(selected)
 }
 
-fn summarize_event_text(event: &Value) -> String {
-    let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    let kind = event
-        .get("kind")
+fn non_empty_str<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
+    event
+        .get(key)
         .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    match kind {
-        "form_answered" => {
-            let aid = event
-                .get("artifact_id")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let via = event.get("via").and_then(Value::as_str).unwrap_or("?");
-            let rev = event
-                .get("server_rev")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let answers = event
-                .get("answers")
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "{}".into());
-            format!("[seq={seq}] form_answered artifact={aid} via={via} rev={rev} answers={answers}")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Strip raw principal namespace prefixes such as `agent-server::` from a peer or actor string.
+pub fn short_peer_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".into();
+    }
+    if let Some((_, tail)) = trimmed.rsplit_once("::") {
+        let cleaned = tail.trim();
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
         }
-        "ask_replied" => {
-            let ask_id = event.get("ask_id").and_then(Value::as_str).unwrap_or("?");
-            let from = event.get("from").and_then(Value::as_str).unwrap_or("?");
-            let reply = event.get("reply").and_then(Value::as_str).unwrap_or("");
-            format!("[seq={seq}] ask_replied ask={ask_id} from={from} reply={reply}")
-        }
-        "ask_failed" => {
-            let ask_id = event.get("ask_id").and_then(Value::as_str).unwrap_or("?");
-            let target = event.get("target").and_then(Value::as_str).unwrap_or("?");
-            let reason = event
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            if let Some(cycle) = event.get("cycle").and_then(Value::as_array) {
-                let nodes: Vec<&str> = cycle.iter().filter_map(Value::as_str).collect();
-                format!(
-                    "[seq={seq}] ask_failed ask={ask_id} target={target} reason={reason} cycle={}",
-                    nodes.join("->")
-                )
+    }
+    trimmed.to_string()
+}
+
+fn format_sender_label(event: &Value) -> String {
+    if non_empty_str(event, "via") == Some("human") {
+        return "Owner (via: human)".into();
+    }
+    if let Some(handle) = non_empty_str(event, "actor_handle")
+        .or_else(|| non_empty_str(event, "from_handle"))
+    {
+        return handle.to_string();
+    }
+    non_empty_str(event, "from")
+        .or_else(|| non_empty_str(event, "actor"))
+        .or_else(|| non_empty_str(event, "principal_id"))
+        .map(short_peer_name)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn is_empty_answer_value(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(arr) => arr.is_empty(),
+        _ => false,
+    }
+}
+
+fn format_answer_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr
+                .iter()
+                .filter(|item| !is_empty_answer_value(item))
+                .map(format_answer_value)
+                .collect();
+            if items.is_empty() {
+                "(empty)".into()
             } else {
-                format!("[seq={seq}] ask_failed ask={ask_id} target={target} reason={reason}")
+                items.join(", ")
             }
         }
-        "thread_reply" => {
-            let tid = event
-                .get("thread_id")
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .filter(|(_, val)| !is_empty_answer_value(val))
+                .map(|(k, val)| format!("{k}={}", format_answer_value(val)))
+                .collect();
+            if parts.is_empty() {
+                "(empty)".into()
+            } else {
+                parts.join(", ")
+            }
+        }
+        Value::Null => "(empty)".into(),
+    }
+}
+
+fn format_form_answer_lines(answers: Option<&Value>) -> Vec<String> {
+    let Some(map) = answers.and_then(Value::as_object) else {
+        return vec!["- (empty)".into()];
+    };
+    if map.is_empty() {
+        return vec!["- (empty)".into()];
+    }
+    let non_empty: Vec<String> = map
+        .iter()
+        .filter(|(_, v)| !is_empty_answer_value(v))
+        .map(|(k, v)| format!("- {k}: {}", format_answer_value(v)))
+        .collect();
+    if !non_empty.is_empty() {
+        return non_empty;
+    }
+    map.keys().map(|k| format!("- {k}: (empty)")).collect()
+}
+
+fn summarize_event_text(event: &Value) -> String {
+    let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let kind = non_empty_str(event, "kind").unwrap_or("unknown");
+    match kind {
+        "form_answered" => {
+            let sender = format_sender_label(event);
+            let via = non_empty_str(event, "via");
+            let trust_label = match via {
+                Some("human") | None => sender,
+                Some(v) => format!("{sender} (via: {v})"),
+            };
+            let mut meta = Vec::new();
+            if let Some(aid) = non_empty_str(event, "artifact_id") {
+                meta.push(format!("artifact: {aid}"));
+            }
+            if let Some(tid) = non_empty_str(event, "thread_id") {
+                meta.push(format!("thread: {tid}"));
+            }
+            if let Some(rev) = event.get("server_rev").and_then(Value::as_u64) {
+                meta.push(format!("rev {rev}"));
+            }
+            meta.push(format!("#{seq}"));
+            let header = format!(
+                "Postbox form answered by {trust_label} [{}]",
+                meta.join(", ")
+            );
+            let mut lines = Vec::with_capacity(4);
+            lines.push(header);
+            lines.extend(format_form_answer_lines(event.get("answers")));
+            lines.join("\n")
+        }
+        "ask_replied" => {
+            let ask_id = non_empty_str(event, "ask_id").unwrap_or("?");
+            let sender = non_empty_str(event, "from_handle")
+                .or_else(|| non_empty_str(event, "actor_handle"))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    non_empty_str(event, "from")
+                        .map(short_peer_name)
+                        .unwrap_or_else(|| "unknown".into())
+                });
+            let reply = event
+                .get("reply")
                 .and_then(Value::as_str)
-                .unwrap_or("?");
-            let via = event.get("via").and_then(Value::as_str).unwrap_or("?");
-            let actor = event.get("actor").and_then(Value::as_str).unwrap_or("?");
-            let body = event.get("body").and_then(Value::as_str).unwrap_or("");
-            format!("[seq={seq}] thread_reply thread={tid} via={via} actor={actor}: {body}")
+                .map(str::trim)
+                .unwrap_or("");
+            format!("Ask {ask_id} replied by {sender} [#{seq}]: {reply}")
+        }
+        "ask_failed" => {
+            let ask_id = non_empty_str(event, "ask_id").unwrap_or("?");
+            let target = non_empty_str(event, "target")
+                .map(short_peer_name)
+                .unwrap_or_else(|| "unknown".into());
+            let reason = non_empty_str(event, "reason").unwrap_or("unknown");
+            if let Some(cycle) = event.get("cycle").and_then(Value::as_array) {
+                let nodes: Vec<String> = cycle
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(short_peer_name)
+                    .collect();
+                if !nodes.is_empty() {
+                    return format!(
+                        "Postbox ask {ask_id} to {target} failed: {reason} (cycle: {}) [#{seq}]",
+                        nodes.join(" -> ")
+                    );
+                }
+            }
+            format!("Postbox ask {ask_id} to {target} failed: {reason} [#{seq}]")
+        }
+        "thread_reply" => {
+            let tid = non_empty_str(event, "thread_id").unwrap_or("?");
+            let sender = format_sender_label(event);
+            let body = event
+                .get("body")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if body.is_empty() {
+                format!("Reply from {sender} on thread {tid} [#{seq}]")
+            } else {
+                format!("Reply from {sender} on thread {tid} [#{seq}]:\n{body}")
+            }
         }
         "thread_state_changed" => {
-            let tid = event
-                .get("thread_id")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let phase = event.get("phase").and_then(Value::as_str).unwrap_or("?");
-            format!("[seq={seq}] thread_state_changed thread={tid} phase={phase}")
+            let tid = non_empty_str(event, "thread_id").unwrap_or("?");
+            let phase = non_empty_str(event, "phase").unwrap_or("?");
+            format!("Thread {tid} moved to {phase} [#{seq}]")
         }
         "peer_message" => {
-            let from = event.get("from").and_then(Value::as_str).unwrap_or("?");
-            let to = event.get("to").and_then(Value::as_str).unwrap_or("?");
-            let text = event.get("text").and_then(Value::as_str).unwrap_or("");
-            format!("[seq={seq}] peer_message from={from} to={to}: {text}")
+            let sender = non_empty_str(event, "from_handle")
+                .or_else(|| non_empty_str(event, "actor_handle"))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    non_empty_str(event, "from")
+                        .map(short_peer_name)
+                        .unwrap_or_else(|| "unknown".into())
+                });
+            let text = event
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mut meta = Vec::new();
+            if let Some(tid) = non_empty_str(event, "thread_id") {
+                meta.push(format!("thread: {tid}"));
+            }
+            meta.push(format!("#{seq}"));
+            let first = format!("Message from {sender}: {text} [{}]", meta.join(", "));
+            if let Some(ask_id) = non_empty_str(event, "ask_id") {
+                format!("{first}\nReply with postbox_reply(ask_id: \"{ask_id}\")")
+            } else {
+                first
+            }
         }
         "artifact_reviewed" => {
-            let aid = event
-                .get("artifact_id")
+            let aid = non_empty_str(event, "artifact_id").unwrap_or("?");
+            let action = non_empty_str(event, "action").unwrap_or("reviewed");
+            let sender = format_sender_label(event);
+            let via = non_empty_str(event, "via");
+            let trust_label = match via {
+                Some("human") | None => sender,
+                Some(v) => format!("{sender} (via: {v})"),
+            };
+            let mut meta = vec![format!("#{seq}")];
+            if let Some(tid) = non_empty_str(event, "thread_id") {
+                meta.push(format!("thread: {tid}"));
+            }
+            let summary = event
+                .get("summary")
                 .and_then(Value::as_str)
-                .unwrap_or("?");
-            let action = event.get("action").and_then(Value::as_str).unwrap_or("?");
-            let via = event.get("via").and_then(Value::as_str).unwrap_or("?");
-            let summary = event.get("summary").and_then(Value::as_str).unwrap_or("");
-            format!("[seq={seq}] artifact_reviewed artifact={aid} action={action} via={via}: {summary}")
+                .map(str::trim)
+                .unwrap_or("");
+            let header = format!(
+                "Artifact {aid} {action} by {trust_label} [{}]",
+                meta.join(", ")
+            );
+            if summary.is_empty() {
+                header
+            } else {
+                format!("{header}: {summary}")
+            }
         }
-        _ => format!("[seq={seq}] {kind} {event}"),
+        _ => format!("[Postbox event #{seq}] {kind}"),
+    }
+}
+
+/// Build the exact argv list for `herdr agent prompt <target> <clean summary>` without shell interpolation.
+pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
+    vec![
+        "agent".to_string(),
+        "prompt".to_string(),
+        target.trim().to_string(),
+        summarize_event_text(event),
+    ]
+}
+
+async fn send_delivery_ack(server: &str, bearer: Option<&str>, event: &Value) {
+    let Some(tid) = non_empty_str(event, "thread_id") else {
+        return;
+    };
+    let artifact_id = non_empty_str(event, "artifact_id");
+    let url = format!(
+        "{}/api/threads/{}/delivery/ack",
+        server.trim_end_matches('/'),
+        url_encode(tid)
+    );
+    let body = serde_json::json!({
+        "stage": "delivered",
+        "artifact_id": artifact_id,
+    });
+    let _ = http_or_https_request("POST", &url, bearer, Some(body), Duration::from_secs(3)).await;
+}
+
+async fn run_herdr_nudge(target: &str, event: &Value) {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let args = build_herdr_nudge_args(trimmed, event);
+    let mut cmd = TokioCommand::new("herdr");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = cmd.spawn()
+        && tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+    {
+        let _ = child.kill().await;
     }
 }
 
@@ -380,6 +639,11 @@ pub async fn run_watch(
     opts: WatchOptions,
 ) -> Result<WatchExit, String> {
     let target = validate_single_target(&opts)?;
+    if let Some(ref nudge) = opts.nudge_herdr
+        && nudge.trim().is_empty()
+    {
+        return Err("flag `--nudge-herdr` must not be empty".into());
+    }
     let deadline = resolve_watch_timeout_ms(&opts)?
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
@@ -427,6 +691,12 @@ pub async fn run_watch(
                 .map_err(|e| format!("failed to flush stdout: {e}"))?;
             drop(stdout);
 
+            if opts.should_ack(&event) {
+                send_delivery_ack(server, bearer, &event).await;
+            }
+            if let Some(ref nudge_target) = opts.nudge_herdr {
+                run_herdr_nudge(nudge_target, &event).await;
+            }
             if let Some(ref exec_cmd) = opts.exec {
                 run_exec_hook(exec_cmd, &event).await?;
             }
@@ -490,22 +760,137 @@ mod tests {
             "at": 100,
             "kind": "form_answered",
             "artifact_id": "art-1",
+            "thread_id": "thr-42",
             "via": "human",
             "server_rev": 1,
-            "answers": { "ship": true }
+            "answers": {
+                "ship": true,
+                "env": "production",
+                "optional_note": ""
+            }
         });
 
         let j = format_event(&ev, WatchFormat::Json).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&j).unwrap()["seq"], 7);
+        let raw_json: Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(raw_json["seq"], 7);
+        assert_eq!(raw_json["answers"]["ship"], true);
 
         let t = format_event(&ev, WatchFormat::Text).unwrap();
-        assert!(t.contains("form_answered"));
-        assert!(t.contains("via=human"));
+        assert!(t.contains("Owner (via: human)"), "unexpected text: {t}");
+        assert!(t.contains("artifact: art-1"), "unexpected text: {t}");
+        assert!(t.contains("thread: thr-42"), "unexpected text: {t}");
+        assert!(t.contains("- ship: true"), "unexpected text: {t}");
+        assert!(t.contains("- env: production"), "unexpected text: {t}");
+        assert!(
+            !t.contains("optional_note"),
+            "empty optional fields should be omitted: {t}"
+        );
+        assert!(!t.contains("{\"env\""), "must not dump raw JSON: {t}");
 
         let h = format_event(&ev, WatchFormat::ClaudeHook).unwrap();
         let parsed: Value = serde_json::from_str(&h).unwrap();
         assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PostboxReply");
+        let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("Owner (via: human)"));
+        assert!(ctx.contains("- ship: true"));
         assert_eq!(parsed["event"]["artifact_id"], "art-1");
+    }
+
+    #[test]
+    fn formats_peer_message_and_thread_reply_cleanly() {
+        let peer_ev = serde_json::json!({
+            "seq": 19,
+            "at": 250,
+            "kind": "peer_message",
+            "from": "agent-server::pi-worker@devbox",
+            "to": "agy-lead@devbox",
+            "text": "Benchmarks are green.",
+            "thread_id": "thr-9",
+            "ask_id": "ask-77"
+        });
+        let text = format_event(&peer_ev, WatchFormat::Text).unwrap();
+        assert!(
+            text.starts_with("Message from pi-worker@devbox: Benchmarks are green."),
+            "unexpected peer_message text: {text}"
+        );
+        assert!(!text.contains("agent-server::"));
+        assert!(text.contains("thread: thr-9"));
+        assert!(text.contains("postbox_reply(ask_id: \"ask-77\")"));
+
+        let reply_ev = serde_json::json!({
+            "seq": 20,
+            "at": 260,
+            "kind": "thread_reply",
+            "thread_id": "thr-9",
+            "actor": "agent-server::pi-worker@devbox",
+            "actor_handle": "cedar-finch",
+            "via": "agent",
+            "body": "Looks good to ship."
+        });
+        let reply_text = format_event(&reply_ev, WatchFormat::Text).unwrap();
+        assert!(reply_text.contains("Reply from cedar-finch on thread thr-9 [#20]:"));
+        assert!(reply_text.contains("Looks good to ship."));
+        assert!(!reply_text.contains("agent-server::"));
+    }
+
+    #[test]
+    fn parses_nudge_herdr_and_ack_flags_safely() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            watch: WatchOptions,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "watch",
+            "--artifact",
+            "art-9",
+            "--since",
+            "12",
+            "--once",
+            "--nudge-herdr",
+            "w1:p2",
+        ])
+        .unwrap();
+        assert_eq!(parsed.watch.artifact.as_deref(), Some("art-9"));
+        assert_eq!(parsed.watch.since, Some(12));
+        assert!(parsed.watch.once);
+        assert_eq!(parsed.watch.nudge_herdr.as_deref(), Some("w1:p2"));
+        assert!(!parsed.watch.no_ack);
+
+        let form_ev = serde_json::json!({
+            "seq": 13,
+            "kind": "form_answered",
+            "artifact_id": "art-9",
+            "thread_id": "thr-9",
+            "via": "human",
+            "answers": { "ok": true }
+        });
+        assert!(parsed.watch.should_ack(&form_ev));
+
+        let no_ack_parsed = Wrapper::try_parse_from([
+            "watch",
+            "--artifact",
+            "art-9",
+            "--no-ack",
+        ])
+        .unwrap();
+        assert!(!no_ack_parsed.watch.should_ack(&form_ev));
+
+        let argv = build_herdr_nudge_args("w1:p2", &serde_json::json!({
+            "seq": 14,
+            "kind": "peer_message",
+            "from": "agent-server::peer-a@host",
+            "text": "check $(whoami) & `id`"
+        }));
+        assert_eq!(argv[0], "agent");
+        assert_eq!(argv[1], "prompt");
+        assert_eq!(argv[2], "w1:p2");
+        assert!(argv[3].contains("Message from peer-a@host: check $(whoami) & `id`"));
     }
 
     #[test]
@@ -552,6 +937,9 @@ mod tests {
             timeout: None,
             exec: None,
             format: WatchFormat::Json,
+            ack: false,
+            no_ack: false,
+            nudge_herdr: None,
         };
         assert_eq!(
             resolve_watch_timeout_ms(&ask_opts).unwrap(),
@@ -564,13 +952,46 @@ mod tests {
             "kind": "ask_failed",
             "ask_id": "ask-9",
             "asker": "c",
-            "target": "a",
+            "target": "agent-server::a",
             "reason": "cycle_detected",
-            "cycle": ["c", "a", "b", "c"],
+            "cycle": ["c", "agent-server::a", "b", "c"],
         });
         let text = format_event(&ev, WatchFormat::Text).unwrap();
-        assert!(text.contains("ask_failed"));
-        assert!(text.contains("reason=cycle_detected"));
-        assert!(text.contains("c->a->b->c"));
+        assert!(text.contains("Postbox ask ask-9 to a failed: cycle_detected"));
+        assert!(text.contains("cycle: c -> a -> b -> c"));
+        assert!(!text.contains("agent-server::"));
+    }
+
+    #[tokio::test]
+    async fn send_delivery_ack_posts_delivered_stage_to_thread_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let ev = serde_json::json!({
+            "seq": 31,
+            "kind": "form_answered",
+            "thread_id": "thr-ack-9",
+            "artifact_id": "art-ack-9",
+            "via": "human",
+            "answers": { "ok": true }
+        });
+        send_delivery_ack(&format!("http://{addr}"), Some("tok-test"), &ev).await;
+
+        let raw_req = server_task.await.unwrap();
+        assert!(raw_req.starts_with("POST /api/threads/thr-ack-9/delivery/ack HTTP/1.1"));
+        assert!(raw_req.contains("\"stage\":\"delivered\""));
+        assert!(raw_req.contains("\"artifact_id\":\"art-ack-9\""));
     }
 }

@@ -717,6 +717,183 @@ async function waitSliced(conn, params, peer = null) {
   return { matched: false, timeout: true, last_seq: state.lastSeq ?? 0 };
 }
 
+function nonEmptyText(val) {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+/**
+ * Strip raw principal namespace prefixes such as `agent-server::` from a peer or actor string.
+ * @param {unknown} raw
+ */
+export function shortPeerName(raw) {
+  const text = nonEmptyText(raw);
+  if (!text) return "unknown";
+  const sep = text.lastIndexOf("::");
+  if (sep !== -1) {
+    const tail = text.slice(sep + 2).trim();
+    if (tail.length > 0) return tail;
+  }
+  return text;
+}
+
+function formatSenderLabel(ev) {
+  if (ev?.via === "human") {
+    return "Owner (via: human)";
+  }
+  const handle = nonEmptyText(ev?.actor_handle) ?? nonEmptyText(ev?.from_handle);
+  if (handle) return handle;
+  return shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
+}
+
+function isEmptyAnswerValue(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.trim().length === 0;
+  if (Array.isArray(value)) return value.length === 0;
+  return false;
+}
+
+function formatAnswerValue(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  if (Array.isArray(value)) {
+    const items = value
+      .filter((item) => !isEmptyAnswerValue(item))
+      .map((item) => formatAnswerValue(item));
+    return items.length > 0 ? items.join(", ") : "(empty)";
+  }
+  if (value && typeof value === "object") {
+    const parts = Object.entries(value)
+      .filter(([, v]) => !isEmptyAnswerValue(v))
+      .map(([k, v]) => `${k}=${formatAnswerValue(v)}`);
+    return parts.length > 0 ? parts.join(", ") : "(empty)";
+  }
+  return "(empty)";
+}
+
+function formatFormAnswerLines(answers) {
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+    return ["- (empty)"];
+  }
+  const entries = Object.entries(answers);
+  if (entries.length === 0) {
+    return ["- (empty)"];
+  }
+  const nonEmptyLines = [];
+  for (const [field, value] of entries) {
+    if (isEmptyAnswerValue(value)) continue;
+    nonEmptyLines.push(`- ${field}: ${formatAnswerValue(value)}`);
+  }
+  if (nonEmptyLines.length > 0) {
+    return nonEmptyLines;
+  }
+  return entries.map(([field]) => `- ${field}: (empty)`);
+}
+
+/**
+ * Format a clean, human-readable summary for a matched Postbox event without raw JSON dumps.
+ * @param {Record<string, unknown>} ev
+ */
+export function formatEventSummary(ev) {
+  const kind = nonEmptyText(ev?.kind) ?? "event";
+  const seq = typeof ev?.seq === "number" ? ev.seq : "?";
+  switch (kind) {
+    case "form_answered": {
+      const sender = formatSenderLabel(ev);
+      const via = nonEmptyText(ev?.via);
+      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
+      const meta = [];
+      if (nonEmptyText(ev?.artifact_id)) meta.push(`artifact: ${ev.artifact_id}`);
+      if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      if (typeof ev?.server_rev === "number") meta.push(`rev ${ev.server_rev}`);
+      meta.push(`#${seq}`);
+      const header = `Postbox form answered by ${trustLabel} [${meta.join(", ")}]`;
+      return [header, ...formatFormAnswerLines(ev?.answers)].join("\n");
+    }
+    case "thread_reply": {
+      const sender = formatSenderLabel(ev);
+      const threadId = nonEmptyText(ev?.thread_id) ?? "?";
+      const body = typeof ev?.body === "string" ? ev.body.trim() : "";
+      const header = `Reply from ${sender} on thread ${threadId} [#${seq}]`;
+      return body.length > 0 ? `${header}:\n${body}` : header;
+    }
+    case "peer_message": {
+      const sender = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const text = typeof ev?.text === "string" ? ev.text.trim() : "";
+      const meta = [];
+      if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      meta.push(`#${seq}`);
+      const firstLine = `Message from ${sender}: ${text} [${meta.join(", ")}]`;
+      const askId = nonEmptyText(ev?.ask_id);
+      if (askId) {
+        return `${firstLine}\nReply with postbox_reply(ask_id: "${askId}")`;
+      }
+      return firstLine;
+    }
+    case "ask_replied": {
+      const sender = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const askId = nonEmptyText(ev?.ask_id) ?? "?";
+      const reply = typeof ev?.reply === "string" ? ev.reply.trim() : "";
+      return `Ask ${askId} replied by ${sender} [#${seq}]: ${reply}`;
+    }
+    case "ask_failed": {
+      const askId = nonEmptyText(ev?.ask_id) ?? "?";
+      const target = shortPeerName(ev?.target);
+      const reason = nonEmptyText(ev?.reason) ?? "unknown";
+      const cycleSuffix =
+        Array.isArray(ev?.cycle) && ev.cycle.length > 0
+          ? ` (cycle: ${ev.cycle.map((node) => shortPeerName(node)).join(" -> ")})`
+          : "";
+      return `Postbox ask ${askId} to ${target} failed: ${reason}${cycleSuffix} [#${seq}]`;
+    }
+    case "artifact_reviewed": {
+      const sender = formatSenderLabel(ev);
+      const via = nonEmptyText(ev?.via);
+      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
+      const aid = nonEmptyText(ev?.artifact_id) ?? "?";
+      const action = nonEmptyText(ev?.action) ?? "reviewed";
+      const threadPart = nonEmptyText(ev?.thread_id) ? `, thread: ${ev.thread_id}` : "";
+      const summary = typeof ev?.summary === "string" ? ev.summary.trim() : "";
+      const header = `Artifact ${aid} ${action} by ${trustLabel} [#${seq}${threadPart}]`;
+      return summary.length > 0 ? `${header}: ${summary}` : header;
+    }
+    default:
+      return `[Postbox event #${seq}] ${kind}`;
+  }
+}
+
+async function ackDeliveryBestEffort(conn, peer, event) {
+  if (!event || (event.kind !== "form_answered" && event.kind !== "thread_reply")) {
+    return;
+  }
+  const threadId = nonEmptyText(event.thread_id);
+  if (!threadId) return;
+  const artifactId = nonEmptyText(event.artifact_id);
+  try {
+    await httpJsonRequest({
+      baseUrl: conn.serverUrl,
+      token: conn.token,
+      peer,
+      method: "POST",
+      routePath: `/api/threads/${encodeURIComponent(threadId)}/delivery/ack`,
+      body: { stage: "picked_up", artifact_id: artifactId },
+      timeoutMs: 3_000,
+    });
+  } catch (err) {
+    if (err?.status === 404) {
+      await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(threadId)}/read`,
+        body: {},
+        timeoutMs: 3_000,
+      }).catch(() => {});
+    }
+    // Best-effort delivery acknowledgement; never fail a matched watch result.
+  }
+}
+
 function buildWebUiUrl(baseUrl, { thread_id, artifact_id } = {}) {
   const root = baseUrl.replace(/\/+$/, "");
   if (artifact_id) {
@@ -923,14 +1100,49 @@ async function executeTool(name, validated, conn, session = null) {
           },
           peer,
         );
-        return toolJson({ ...baseResult, waited: true, result: watched });
+        if (watched?.matched && watched?.event) {
+          await ackDeliveryBestEffort(conn, peer, watched.event);
+          return toolJson({
+            summary: formatEventSummary(watched.event),
+            ...baseResult,
+            waited: true,
+            result: watched,
+          });
+        }
+        return toolJson({
+          summary: `No response received before timeout (last_seq: ${watched?.last_seq ?? eventSeq}).`,
+          ...baseResult,
+          waited: true,
+          result: watched,
+        });
       }
-      return toolJson({ ...baseResult, waited: false });
+      const watchCommand = artifactId
+        ? `postbox watch --artifact ${artifactId} --since ${eventSeq} --once`
+        : threadId
+          ? `postbox watch --thread ${threadId} --since ${eventSeq} --once`
+          : null;
+      return toolJson({
+        ...baseResult,
+        waited: false,
+        ...(watchCommand ? { watch_command: watchCommand } : {}),
+        delivery_note:
+          "Start watch_command in a background task immediately so you wake up reactively when the human submits this form.",
+      });
     }
 
     case "postbox_watch": {
       const result = await waitSliced(conn, validated, peer);
-      return toolJson(result);
+      if (result?.matched && result?.event) {
+        await ackDeliveryBestEffort(conn, peer, result.event);
+        return toolJson({
+          summary: formatEventSummary(result.event),
+          ...result,
+        });
+      }
+      return toolJson({
+        summary: `No matching Postbox event arrived before timeout (last_seq: ${result?.last_seq ?? 0}).`,
+        ...result,
+      });
     }
 
     case "postbox_send": {

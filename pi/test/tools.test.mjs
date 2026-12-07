@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import registerPostboxExtension, { deriveSessionPeerAddress } from "../src/index.mjs";
+import registerPostboxExtension, {
+  deriveSessionPeerAddress,
+  formatReplySummary,
+  shortPeerName,
+} from "../src/index.mjs";
 import { createPostboxTools, validateToolParams } from "../src/tools.mjs";
 
 const EXPECTED_TOOLS = [
@@ -449,4 +453,206 @@ test("deriveSessionPeerAddress isolates concurrent panes/worktrees and forum too
     last_read_message_id: "msg-1",
   });
   assert.equal(readRes.isError, undefined);
+});
+
+test("formatReplySummary renders clean human-readable output without raw JSON dumps", () => {
+  assert.equal(shortPeerName("agent-server::pi-worker@devbox"), "pi-worker@devbox");
+  assert.equal(shortPeerName("cedar-finch"), "cedar-finch");
+
+  const formSummary = formatReplySummary({
+    seq: 11,
+    kind: "form_answered",
+    artifact_id: "art-9",
+    thread_id: "thr-9",
+    via: "human",
+    server_rev: 2,
+    answers: {
+      deploy_target: "staging",
+      proceed: true,
+      optional_notes: "",
+    },
+  });
+  assert.match(formSummary, /Owner \(via: human\)/);
+  assert.match(formSummary, /artifact: art-9/);
+  assert.match(formSummary, /thread: thr-9/);
+  assert.match(formSummary, /- deploy_target: staging/);
+  assert.match(formSummary, /- proceed: true/);
+  assert.equal(formSummary.includes("optional_notes"), false);
+  assert.equal(formSummary.includes('{"deploy_target"'), false);
+
+  const replySummary = formatReplySummary({
+    seq: 12,
+    kind: "thread_reply",
+    thread_id: "thr-9",
+    actor: "agent-server::pi-review@devbox",
+    actor_handle: "amber-wren",
+    via: "agent",
+    body: "All checks are green.",
+  });
+  assert.match(replySummary, /Reply from amber-wren on thread thr-9 \[#12\]:/);
+  assert.match(replySummary, /All checks are green\./);
+  assert.equal(replySummary.includes("agent-server::"), false);
+
+  const peerSummary = formatReplySummary({
+    seq: 13,
+    kind: "peer_message",
+    from: "agent-server::pi-alpha@devbox",
+    to: "pi-beta@devbox",
+    text: "Can you verify the benchmark?",
+    thread_id: "thr-22",
+    ask_id: "ask-55",
+  });
+  assert.match(peerSummary, /^Message from pi-alpha@devbox: Can you verify the benchmark\?/);
+  assert.match(peerSummary, /thread: thr-22/);
+  assert.match(peerSummary, /postbox_reply\(ask_id: "ask-55"\)/);
+  assert.equal(peerSummary.includes("agent-server::"), false);
+
+  const askReplySummary = formatReplySummary({
+    seq: 14,
+    kind: "ask_replied",
+    ask_id: "ask-55",
+    from: "agent-server::pi-beta@devbox",
+    reply: "Latency is 1.1ms p50.",
+  });
+  assert.match(askReplySummary, /Ask ask-55 replied by pi-beta@devbox \[#14\]: Latency is 1\.1ms p50\./);
+
+  const askFailSummary = formatReplySummary({
+    seq: 15,
+    kind: "ask_failed",
+    ask_id: "ask-56",
+    target: "agent-server::pi-beta@devbox",
+    reason: "peer_offline",
+  });
+  assert.match(askFailSummary, /Postbox ask ask-56 to pi-beta@devbox failed: peer_offline \[#15\]/);
+});
+
+test("session_start auto-subscribes incoming peer messages, preserves pending subscriptions, and handleReply acks delivery", async () => {
+  const subscriptions = [];
+  let replyHandler = null;
+  const followUps = [];
+  const stub = createStubClient();
+  stub.peer = "pi-worker@devbox";
+  stub.ackDelivery = async (threadId, stage, artifactId) => {
+    stub.calls.push(["ackDelivery", threadId, stage, artifactId]);
+    return { ok: true };
+  };
+  stub.createWatcher = () => ({
+    on(ev, cb) {
+      if (ev === "reply") replyHandler = cb;
+    },
+    subscribe(spec) {
+      subscriptions.push(spec);
+      return { id: `sub-${subscriptions.length}`, ...spec };
+    },
+    start() {},
+    stop() {},
+  });
+
+  const hooks = new Map();
+  const fakePi = {
+    registerTool() {},
+    registerCommand() {},
+    on(event, handler) {
+      hooks.set(event, handler);
+    },
+    sendUserMessage(content, opts) {
+      followUps.push({ content, opts });
+    },
+  };
+
+  const ext = registerPostboxExtension(fakePi, { client: stub });
+  // Queue a pending subscription before session_start to confirm it is still drained.
+  ext.subscribeReply({ target: { kind: "artifact", artifact_id: "art-pending" }, since: 5, once: true });
+
+  await hooks.get("session_start")({}, { mode: "tui", cwd: "/tmp" });
+
+  assert.ok(
+    subscriptions.some(
+      (s) => s.target?.kind === "peer" && s.target?.peer === "pi-worker@devbox" && s.since === null && s.once === false,
+    ),
+    `expected automatic peer subscription, got: ${JSON.stringify(subscriptions)}`,
+  );
+  assert.ok(
+    subscriptions.some((s) => s.target?.kind === "artifact" && s.target?.artifact_id === "art-pending"),
+    "pendingSubscriptions must still be drained at session_start",
+  );
+
+  // Simulate form_answered reply delivery -> verify clean follow-up + automatic picked_up delivery ack.
+  replyHandler(
+    {
+      seq: 21,
+      kind: "form_answered",
+      artifact_id: "art-pending",
+      thread_id: "thr-77",
+      via: "human",
+      server_rev: 1,
+      answers: { ship: true },
+    },
+    null,
+  );
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(followUps.length, 1);
+  assert.match(followUps[0].content, /Owner \(via: human\)/);
+  assert.match(followUps[0].content, /- ship: true/);
+  assert.deepEqual(
+    stub.calls.find((c) => c[0] === "ackDelivery"),
+    ["ackDelivery", "thr-77", "picked_up", "art-pending"],
+  );
+});
+
+test("PostboxClient.ackDelivery posts to /delivery/ack and falls back to /read on HTTP 404", async (t) => {
+  const { default: http } = await import("node:http");
+  const { PostboxClient } = await import("../src/client.mjs");
+
+  const requests = [];
+  let ackStatus = 200;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({ method: req.method, url: req.url, body });
+      if (req.url === "/api/threads/thr-1/delivery/ack" && req.method === "POST") {
+        res.writeHead(ackStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(ackStatus === 200 ? { ok: true, stage: body.stage } : { error: "not found" }));
+        return;
+      }
+      if (req.url === "/api/threads/thr-1/read" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, fallback: "read" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const { port } = server.address();
+  const client = new PostboxClient({
+    baseUrl: `http://127.0.0.1:${port}`,
+    token: "tok-ack-test",
+    principal: "pi-ack",
+  });
+
+  const okAck = await client.ackDelivery("thr-1", "picked_up", "art-1");
+  assert.equal(okAck.ok, true);
+  assert.deepEqual(requests[0], {
+    method: "POST",
+    url: "/api/threads/thr-1/delivery/ack",
+    body: { stage: "picked_up", artifact_id: "art-1" },
+  });
+
+  // Older server without /delivery/ack returns 404 -> falls back gracefully to markRead.
+  ackStatus = 404;
+  const fallbackAck = await client.ackDelivery("thr-1", "picked_up", "art-1");
+  assert.equal(fallbackAck.fallback, "read");
+  assert.equal(requests[1].url, "/api/threads/thr-1/delivery/ack");
+  assert.equal(requests[2].url, "/api/threads/thr-1/read");
 });
