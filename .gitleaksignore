@@ -1,0 +1,3 @@
+# False-positive test fixture strings in historical commit f98467b8 (renamed in c1a896e).
+f98467b8c0a9a3b69b441bff311f9752bfaf76fd:crates/postbox-server/tests/v04_auth_and_delivery.rs:generic-api-key:262
+f98467b8c0a9a3b69b441bff311f9752bfaf76fd:crates/postbox-server/tests/v04_auth_and_delivery.rs:generic-api-key:310
