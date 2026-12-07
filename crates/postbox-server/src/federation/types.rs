@@ -224,6 +224,8 @@ pub struct TokenMetadata {
     pub id: String,
     pub scope: TokenScope,
     pub principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
     pub label: String,
     pub created_at: u64,
     #[serde(flatten)]
@@ -241,6 +243,7 @@ impl TokenMetadata {
             id: rec.id,
             scope,
             principal_id: rec.principal_id,
+            handle: rec.handle,
             label: rec.label,
             created_at: rec.created_at,
             status,
@@ -270,6 +273,7 @@ pub(super) struct FederatedPeerRecord {
     pub(super) address: String,
     pub(super) name: String,
     pub(super) machine: String,
+    pub(super) handle: String,
     pub(super) owner_principal_id: String,
     pub(super) status: PeerStatus,
     pub(super) transport: PeerTransport,
@@ -284,6 +288,8 @@ pub struct PeerView {
     pub address: String,
     pub name: String,
     pub machine: String,
+    #[serde(default)]
+    pub handle: String,
     pub status: PeerStatus,
     pub transport: PeerTransport,
     #[serde(skip_serializing_if = "Option::is_none")]

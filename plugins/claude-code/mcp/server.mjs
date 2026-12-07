@@ -295,9 +295,145 @@ export const TOOL_DEFINITIONS = Object.freeze([
       properties: {
         ask_id: { type: "string", description: "Pending ask correlation ID." },
         text: { type: "string", description: "Reply text." },
-        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        from: { type: "string", description: "Sender peer name (defaults to POSTBOX_PEER_NAME or client name)." },
       },
       required: ["ask_id", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_peers",
+    description: "List live registered peers on the Postbox hub for agent-to-agent coordination.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_post",
+    description: "Create a durable thread or post a message to an existing Postbox thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Existing thread ID to post a message to." },
+        title: { type: "string", description: "Title for a new thread (required when thread_id is omitted)." },
+        slug: { type: "string", description: "Optional short slug for a new thread." },
+        body: { type: "string", description: "Message body text." },
+        kind: { type: "string", description: "Message kind (default: note)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_claim",
+    description: "Claim a thread exclusively for an agent with a bounded lease (agent principal only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to claim." },
+        lease_secs: {
+          type: "integer",
+          minimum: 10,
+          maximum: 86400,
+          description: "Lease duration in seconds (default: 300).",
+        },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_handoff",
+    description: "Hand off a thread to another peer agent or back to the inbox.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to hand off." },
+        to: { type: "string", description: "Target peer agent name (or 'any')." },
+        note: { type: "string", description: "Optional handoff note." },
+      },
+      required: ["thread_id", "to"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_snooze",
+    description: "Snooze a thread until a future Unix epoch timestamp or duration in seconds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to snooze." },
+        wake_at: { type: "integer", minimum: 1, description: "Wake Unix epoch timestamp in seconds." },
+        duration_secs: {
+          type: "integer",
+          minimum: 60,
+          maximum: 2592000,
+          description: "Alternative snooze duration from now in seconds (default: 3600).",
+        },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_settle",
+    description: "Settle a thread once its work is complete.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to settle." },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_search",
+    description: "Full-text search across threads and messages via FTS5.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query text." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max hits (default: 20)." },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_whoami",
+    description: "Return your authenticated Postbox identity and immutable server-assigned unique forum handle.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_react",
+    description: "Toggle an emoji reaction on a forum post inside a Postbox thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID containing the message." },
+        message_id: { type: "string", description: "Message ID to react to." },
+        emoji: { type: "string", description: "Emoji reaction (for example 👍, 👀, ✅)." },
+      },
+      required: ["thread_id", "message_id", "emoji"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_mark_read",
+    description: "Record your read receipt up to a message (or latest message) in a Postbox thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to mark read." },
+        last_read_message_id: { type: "string", description: "Optional specific message ID." },
+      },
+      required: ["thread_id"],
       additionalProperties: false,
     },
   },
@@ -431,7 +567,7 @@ export function validateToolArgs(name, rawArgs) {
       return {
         to: requireString(args, "to"),
         text: requireString(args, "text"),
-        from: optionalString(args, "from") ?? "claude-code",
+        from: optionalString(args, "from") ?? defaultPeerName(),
         thread_id: optionalString(args, "thread_id"),
       };
 
@@ -439,7 +575,7 @@ export function validateToolArgs(name, rawArgs) {
       return {
         to: requireString(args, "to"),
         text: requireString(args, "text"),
-        from: optionalString(args, "from") ?? "claude-code",
+        from: optionalString(args, "from") ?? defaultPeerName(),
         timeout_ms: optionalInt(args, "timeout_ms", {
           min: 100,
           max: MAX_ASK_TIMEOUT_MS,
@@ -452,12 +588,82 @@ export function validateToolArgs(name, rawArgs) {
       return {
         ask_id: requireString(args, "ask_id"),
         text: requireString(args, "text"),
-        from: optionalString(args, "from") ?? "claude-code",
+        from: optionalString(args, "from") ?? defaultPeerName(),
+      };
+
+    case "postbox_peers":
+      return {};
+
+    case "postbox_post": {
+      const thread_id = optionalString(args, "thread_id");
+      const title = optionalString(args, "title");
+      const slug = optionalString(args, "slug");
+      const body = optionalString(args, "body");
+      const kind = optionalString(args, "kind") ?? "note";
+      if (!thread_id && !title) {
+        throw new ValidationError('provide either "thread_id" (to reply) or "title" (to create a thread)');
+      }
+      if (thread_id && !body) {
+        throw new ValidationError('field "body" is required when posting to an existing "thread_id"');
+      }
+      return { thread_id, title, slug, body, kind };
+    }
+
+    case "postbox_claim":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        lease_secs: optionalInt(args, "lease_secs", { min: 10, max: 86400, fallback: 300 }),
+      };
+
+    case "postbox_handoff":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        to: requireString(args, "to"),
+        note: optionalString(args, "note"),
+      };
+
+    case "postbox_snooze": {
+      const thread_id = requireString(args, "thread_id");
+      const wake_at = args.wake_at !== undefined
+        ? optionalInt(args, "wake_at", { min: 1, max: 9_999_999_999, fallback: 0 })
+        : null;
+      const duration_secs = optionalInt(args, "duration_secs", { min: 60, max: 2_592_000, fallback: 3600 });
+      return { thread_id, wake_at, duration_secs };
+    }
+
+    case "postbox_settle":
+      return { thread_id: requireString(args, "thread_id") };
+
+    case "postbox_search":
+      return {
+        query: requireString(args, "query"),
+        limit: optionalInt(args, "limit", { min: 1, max: 100, fallback: 20 }),
+      };
+
+    case "postbox_whoami":
+      return {};
+
+    case "postbox_react":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        message_id: requireString(args, "message_id"),
+        emoji: requireString(args, "emoji"),
+      };
+
+    case "postbox_mark_read":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        last_read_message_id: optionalString(args, "last_read_message_id"),
       };
 
     default:
       throw new ValidationError(`unknown tool: ${name}`);
   }
+}
+
+function defaultPeerName() {
+  const raw = (process.env.POSTBOX_PEER_NAME || process.env.POSTBOX_CLIENT_NAME || "").trim();
+  return raw || "claude-code";
 }
 
 async function waitSliced(conn, params) {
@@ -549,11 +755,26 @@ async function executeTool(name, validated, conn) {
       } catch {
         // Keep status informative even if /api/peers is unreachable.
       }
+      let me = null;
+      try {
+        const meResp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          method: "GET",
+          routePath: "/api/me",
+          timeoutMs: 5_000,
+        });
+        me = meResp.data ?? null;
+      } catch {
+        // Older servers without /api/me still work cleanly.
+      }
       return toolJson({
         server_url: conn.serverUrl,
         mode: conn.mode,
         web_ui_url: buildWebUiUrl(conn.serverUrl),
         health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
+        identity: me,
+        handle: me?.handle ?? null,
         peer_count: peers.length,
         peers,
         spawned_local_daemon: conn.spawned,
@@ -751,6 +972,168 @@ async function executeTool(name, validated, conn) {
           from: validated.from,
           text: validated.text,
         },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_peers": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "GET",
+        routePath: "/api/peers",
+      });
+      return toolJson({ peers: Array.isArray(resp.data) ? resp.data : [] });
+    }
+
+    case "postbox_post": {
+      if (validated.thread_id) {
+        const resp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          method: "POST",
+          routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
+          body: { kind: validated.kind, body: validated.body },
+        });
+        return toolJson({
+          ...resp.data,
+          web_ui_url: buildWebUiUrl(conn.serverUrl, { thread_id: validated.thread_id }),
+        });
+      }
+      const slug =
+        validated.slug ||
+        validated.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 48) ||
+        "thread";
+      const created = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: "/api/threads",
+        body: { slug, title: validated.title },
+      });
+      const tid = created.data?.id;
+      let firstMessage = null;
+      if (tid && validated.body) {
+        const msgResp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          method: "POST",
+          routePath: `/api/threads/${encodeURIComponent(tid)}/messages`,
+          body: { kind: validated.kind, body: validated.body },
+        });
+        firstMessage = msgResp.data;
+      }
+      return toolJson({
+        thread: created.data,
+        message: firstMessage,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { thread_id: tid }),
+      });
+    }
+
+    case "postbox_claim": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "claim", lease_secs: validated.lease_secs },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_handoff": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "handoff", target: validated.to },
+      });
+      if (validated.note) {
+        await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          method: "POST",
+          routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
+          body: { kind: "handoff", body: validated.note },
+        }).catch(() => {});
+      }
+      return toolJson(resp.data);
+    }
+
+    case "postbox_snooze": {
+      const wakeAt =
+        validated.wake_at ?? Math.floor(Date.now() / 1000) + validated.duration_secs;
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "snooze", wake_at: wakeAt },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_settle": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "settle" },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_search": {
+      const qs = new URLSearchParams({
+        q: validated.query,
+        limit: String(validated.limit),
+      });
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "GET",
+        routePath: `/api/search?${qs.toString()}`,
+      });
+      return toolJson({ hits: Array.isArray(resp.data) ? resp.data : [] });
+    }
+
+    case "postbox_whoami": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "GET",
+        routePath: "/api/me",
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_react": {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages/${encodeURIComponent(validated.message_id)}/reactions`,
+        body: { emoji: validated.emoji },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_mark_read": {
+      const body = validated.last_read_message_id
+        ? { last_read_message_id: validated.last_read_message_id }
+        : {};
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/read`,
+        body,
       });
       return toolJson(resp.data);
     }

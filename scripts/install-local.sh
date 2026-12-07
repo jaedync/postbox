@@ -58,9 +58,8 @@ Next steps to enable Postbox in your agent harness:
    claude plugin marketplace add "${REPO_ROOT}"
    claude plugin install postbox@postbox
 
-3. Antigravity / portable agent skill:
-   mkdir -p "\${HOME}/.agents/skills"
-   ln -sfn "${REPO_ROOT}/skill/postbox" "\${HOME}/.agents/skills/postbox"
+3. Antigravity CLI plugin (19 MCP orchestration tools, rules, and skill):
+   agy plugin install "${REPO_ROOT}/plugins/antigravity"
 
 4. Optional manual local daemon start (the Claude Code plugin starts this automatically):
    postbox token bootstrap

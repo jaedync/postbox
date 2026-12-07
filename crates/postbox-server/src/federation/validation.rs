@@ -91,6 +91,23 @@ pub fn principal_matches_peer(principal_id: &str, peer_or_from: &str) -> bool {
     }
 }
 
+pub fn resolve_effective_principal_key(principal_id: &str, peer: Option<&str>) -> String {
+    let base = principal_id.trim();
+    let Some(raw_peer) = peer.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base.to_string();
+    };
+    if raw_peer == base || raw_peer.len() > 128 {
+        return base.to_string();
+    }
+    let clean = raw_peer
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
+    if !clean {
+        return base.to_string();
+    }
+    format!("{base}::{raw_peer}")
+}
+
 pub fn allow_local_federation() -> bool {
     std::env::var(ALLOW_LOCAL_FEDERATION_ENV)
         .ok()

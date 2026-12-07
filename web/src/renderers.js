@@ -181,6 +181,74 @@ export function formatMessageBody(raw) {
   return text;
 }
 
+/**
+ * Render safe Markdown blocks into a DOM fragment for forum posts (zero innerHTML).
+ */
+export function renderMarkdownFragment(markdown) {
+  const frag = document.createDocumentFragment();
+  const blocks = parseMarkdownBlocks(formatMessageBody(markdown));
+  for (const blk of blocks) {
+    const wrap = document.createElement("div");
+    wrap.className = "md-block";
+    if (blk.type === "heading") {
+      const h = document.createElement(`h${Math.min(4, Math.max(2, blk.level + 1))}`);
+      h.className = "md-heading";
+      appendInline(h, blk.text);
+      wrap.append(h);
+    } else if (blk.type === "code") {
+      const pre = document.createElement("pre");
+      pre.className = "md-pre";
+      const code = document.createElement("code");
+      code.textContent = blk.text;
+      pre.append(code);
+      wrap.append(pre);
+    } else if (blk.type === "list") {
+      const ul = document.createElement("ul");
+      ul.className = "md-list";
+      for (const item of blk.items) {
+        const li = document.createElement("li");
+        appendInline(li, item);
+        ul.append(li);
+      }
+      wrap.append(ul);
+    } else if (blk.type === "table") {
+      const scroll = document.createElement("div");
+      scroll.className = "table-scroll";
+      const table = document.createElement("table");
+      table.className = "data-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const cell of blk.headers) {
+        const th = document.createElement("th");
+        appendInline(th, cell);
+        htr.append(th);
+      }
+      thead.append(htr);
+      table.append(thead);
+      const tbody = document.createElement("tbody");
+      for (const row of blk.rows) {
+        const tr = document.createElement("tr");
+        for (const cell of row) {
+          const td = document.createElement("td");
+          appendInline(td, cell);
+          tr.append(td);
+        }
+        tbody.append(tr);
+      }
+      table.append(tbody);
+      scroll.append(table);
+      wrap.append(scroll);
+    } else {
+      const p = document.createElement("p");
+      p.className = "md-p";
+      appendInline(p, blk.text);
+      wrap.append(p);
+    }
+    frag.append(wrap);
+  }
+  return frag;
+}
+
 export function validateFormSubmission(schema, values) {
   const errors = [];
   const fields = Array.isArray(schema?.fields) ? schema.fields : [];

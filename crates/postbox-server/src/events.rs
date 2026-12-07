@@ -85,7 +85,9 @@ impl SubscriptionTarget {
             SubscriptionTarget::All => true,
             SubscriptionTarget::Thread { thread_id } => match &ev.event {
                 ResponseEventKind::ThreadReply { thread_id: tid, .. }
-                | ResponseEventKind::ThreadStateChanged { thread_id: tid, .. } => tid == thread_id,
+                | ResponseEventKind::ThreadStateChanged { thread_id: tid, .. }
+                | ResponseEventKind::MessageReaction { thread_id: tid, .. }
+                | ResponseEventKind::ThreadRead { thread_id: tid, .. } => tid == thread_id,
                 ResponseEventKind::FormAnswered {
                     thread_id: Some(tid),
                     ..
@@ -157,6 +159,8 @@ pub enum ResponseEventKind {
         thread_id: String,
         message_id: String,
         actor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_handle: Option<String>,
         via: String,
         body: String,
         message_kind: String,
@@ -200,6 +204,25 @@ pub enum ResponseEventKind {
         actor: String,
         summary: String,
     },
+    MessageReaction {
+        thread_id: String,
+        message_id: String,
+        actor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_handle: Option<String>,
+        via: String,
+        emoji: String,
+        toggled: bool,
+    },
+    ThreadRead {
+        thread_id: String,
+        actor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_handle: Option<String>,
+        via: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_read_message_id: Option<String>,
+    },
 }
 
 impl ResponseEventKind {
@@ -212,6 +235,8 @@ impl ResponseEventKind {
             ResponseEventKind::AskFailed { .. } => "ask_failed",
             ResponseEventKind::PeerMessage { .. } => "peer_message",
             ResponseEventKind::ArtifactReviewed { .. } => "artifact_reviewed",
+            ResponseEventKind::MessageReaction { .. } => "message_reaction",
+            ResponseEventKind::ThreadRead { .. } => "thread_read",
         }
     }
 }

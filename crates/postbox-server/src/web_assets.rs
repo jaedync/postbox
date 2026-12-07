@@ -15,6 +15,8 @@ const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const MANIFEST_JSON: &str = include_str!("../../../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../../../web/icon.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("../../../web/favicon.ico");
+const FAVICON_32_PNG: &[u8] = include_bytes!("../../../web/favicon-32.png");
 const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../../../web/apple-touch-icon.png");
 const ICON_192_PNG: &[u8] = include_bytes!("../../../web/icon-192.png");
 const ICON_512_PNG: &[u8] = include_bytes!("../../../web/icon-512.png");
@@ -31,6 +33,7 @@ const SRC_PAINTINGS_JS: &str = include_str!("../../../web/src/paintings.js");
 const SRC_PALETTE_JS: &str = include_str!("../../../web/src/palette.js");
 const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
 const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
+const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
 
 fn static_response(body: &'static str, content_type: &'static str) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
@@ -84,6 +87,14 @@ async fn icon_svg() -> Response {
     static_response(ICON_SVG, "image/svg+xml; charset=utf-8")
 }
 
+async fn favicon_ico() -> Response {
+    static_bytes_response(FAVICON_ICO, "image/x-icon")
+}
+
+async fn favicon_32_png() -> Response {
+    static_bytes_response(FAVICON_32_PNG, "image/png")
+}
+
 async fn apple_touch_icon_png() -> Response {
     static_bytes_response(APPLE_TOUCH_ICON_PNG, "image/png")
 }
@@ -116,6 +127,7 @@ async fn src_js(AxumPath(name): AxumPath<String>) -> Response {
         "palette.js" => SRC_PALETTE_JS,
         "diff.js" => SRC_DIFF_JS,
         "tap-guard.js" => SRC_TAP_GUARD_JS,
+        "avatars.js" => SRC_AVATARS_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     static_response(body, "application/javascript; charset=utf-8")
@@ -215,6 +227,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/styles.css", get(styles_css))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/icon.svg", get(icon_svg))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/favicon-32.png", get(favicon_32_png))
         .route("/apple-touch-icon.png", get(apple_touch_icon_png))
         .route("/icon-192.png", get(icon_192_png))
         .route("/icon-512.png", get(icon_512_png))
@@ -310,6 +324,7 @@ mod tests {
 
         const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
         let expected = [
+            ("/favicon-32.png", 32u32, 32u32),
             ("/apple-touch-icon.png", 180u32, 180u32),
             ("/icon-192.png", 192u32, 192u32),
             ("/icon-512.png", 512u32, 512u32),

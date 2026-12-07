@@ -35,17 +35,19 @@ test("seedOf produces YYYY-MM-DD deterministic date key", () => {
   assert.equal(seedOf(new Date(2026, 11, 29)), "2026-12-29");
 });
 
-test("pickPainting is deterministic for a date and period, and skips recent picks", () => {
+test("pickPainting is universal and deterministic regardless of per-browser recent history", () => {
   const when = { seed: "2026-12-06", period: "dusk", season: "winter" };
   const first = pickPainting(PAINTINGS, when, []);
   const repeat = pickPainting(PAINTINGS, when, []);
+  const withClientHistory = pickPainting(PAINTINGS, when, [first.id, "other-id"]);
   assert.ok(first);
   assert.equal(first.id, repeat.id);
+  assert.equal(first.id, withClientHistory.id);
 
-  const recent = remember([], first.id, 10);
-  const next = pickPainting(PAINTINGS, when, recent);
-  assert.ok(next);
-  assert.notEqual(next.id, first.id);
+  // Consecutive days pick distinct paintings without repeating.
+  const nextDay = pickPainting(PAINTINGS, { seed: "2026-12-07", period: "dusk", season: "winter" });
+  assert.ok(nextDay);
+  assert.notEqual(nextDay.id, first.id);
 });
 
 test("pickPainting prefers exact period and season tier when enough fresh items exist", () => {
@@ -61,14 +63,20 @@ test("pickPainting prefers exact period and season tier when enough fresh items 
   assert.equal(pick.season, "winter");
 });
 
-test("pickPainting returns null on empty list and falls back to oldest recent when exhausted", () => {
+test("pickPainting returns null on empty list and picks deterministically from small lists", () => {
   assert.equal(pickPainting([], { seed: "2026-12-06", period: "day", season: "summer" }, []), null);
   const tiny = [
     { id: "a", period: "day", season: "any" },
     { id: "b", period: "day", season: "any" },
+    { id: "c", period: "day", season: "any" },
   ];
-  const oldest = pickPainting(tiny, { seed: "2026-12-06", period: "day", season: "summer" }, ["b", "a"]);
-  assert.equal(oldest.id, "a");
+  const seen = new Set();
+  for (const day of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"]) {
+    const p = pickPainting(tiny, { seed: day, period: "day", season: "summer" });
+    assert.ok(p);
+    seen.add(p.id);
+  }
+  assert.equal(seen.size, 3);
 });
 
 test("remember keeps newest first, deduplicates, and caps length", () => {

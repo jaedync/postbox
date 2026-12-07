@@ -93,7 +93,7 @@ node --test web/test/*.test.mjs
 step "6/8 Pi package tests"
 node --test pi/test/*.test.mjs
 
-step "7/8 Claude Code plugin tests"
+step "7/8 Claude Code and Antigravity plugin tests"
 shopt -s nullglob
 plugin_tests=(plugins/claude-code/test/*.test.mjs)
 shopt -u nullglob
@@ -101,6 +101,10 @@ if [[ "${#plugin_tests[@]}" -gt 0 ]]; then
   node --test "${plugin_tests[@]}"
 else
   echo "Notice: plugins/claude-code/test/*.test.mjs not present in this checkout; skipping."
+fi
+if command -v agy >/dev/null 2>&1 && [[ -d plugins/antigravity ]]; then
+  agy plugin validate plugins/antigravity --strict --json >/dev/null
+  echo "Antigravity plugin strict validation: ok"
 fi
 
 step "8/8 Shell syntax and gitleaks secret scan"

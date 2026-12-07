@@ -50,7 +50,7 @@ fn is_public_api_route(method: &Method, path: &str) -> bool {
         return matches!(path, "/api/auth/device/start" | "/api/auth/device/poll");
     }
     if matches!(*method, Method::GET | Method::HEAD) {
-        return is_public_artifact_get(path);
+        return path == "/api/calm/current" || is_public_artifact_get(path);
     }
     false
 }

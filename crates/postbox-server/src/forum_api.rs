@@ -1,0 +1,278 @@
+//! Forum API endpoints:
+//! - `GET /api/me` — returns authenticated caller identity + server-assigned unique `handle`
+//! - `POST /api/threads/{id}/messages/{msg_id}/reactions` — toggles emoji reaction on a post
+//! - `POST /api/threads/{id}/read` — updates read cursor for authenticated caller
+//! - `GET /api/threads/{id}/timeline` — returns enriched messages, chronological audit events, reads, and participants
+
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use postbox_core::Principal;
+use serde::{Deserialize, Serialize};
+
+use crate::events::ResponseEventKind;
+use crate::federation::{resolve_effective_principal_key, AuthContext, TokenScope};
+use crate::{map_store_err, now_secs, AppState};
+
+#[derive(Debug, Serialize)]
+struct MeResponse {
+    principal_id: String,
+    via: String,
+    scope: String,
+    handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReactionBody {
+    emoji: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct MarkReadBody {
+    #[serde(default)]
+    last_read_message_id: Option<String>,
+}
+
+struct ForumActor {
+    principal_key: String,
+    via: String,
+    scope: String,
+    peer: Option<String>,
+}
+
+fn require_forum_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ForumActor, (StatusCode, String)> {
+    let ctx = state
+        .federation
+        .resolve_auth(&state.store, headers)
+        .map_err(|s| (s, "unauthorized".into()))?;
+    match ctx {
+        AuthContext::Scoped {
+            scope,
+            principal_id,
+        } => {
+            let scope_name = match scope {
+                TokenScope::Human => "human",
+                TokenScope::Agent => "agent",
+                TokenScope::Read => "read",
+                TokenScope::Keep => "keep",
+            };
+            let via = if matches!(scope, TokenScope::Human) {
+                "human".to_string()
+            } else {
+                "agent".to_string()
+            };
+            let peer_header = headers
+                .get("x-postbox-peer")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let effective_key = if via == "agent" {
+                resolve_effective_principal_key(&principal_id, peer_header.as_deref())
+            } else {
+                principal_id.clone()
+            };
+            Ok(ForumActor {
+                principal_key: effective_key,
+                via,
+                scope: scope_name.to_string(),
+                peer: peer_header,
+            })
+        }
+        AuthContext::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
+    }
+}
+
+async fn get_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<MeResponse>, (StatusCode, String)> {
+    let actor = require_forum_actor(&state, &headers)?;
+    let now = now_secs();
+    let handle = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .ensure_handle(&actor.principal_key, &actor.via, now)
+            .map_err(map_store_err)?
+    };
+    Ok(Json(MeResponse {
+        principal_id: actor.principal_key,
+        via: actor.via,
+        scope: actor.scope,
+        handle,
+        peer: actor.peer,
+    }))
+}
+
+async fn toggle_reaction(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((thread_id, message_id)): AxumPath<(String, String)>,
+    Json(body): Json<ReactionBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let actor = require_forum_actor(&state, &headers)?;
+    if actor.scope == "read" {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "read-only token cannot add message reactions".into(),
+        ));
+    }
+    let at = now_secs();
+    let outcome = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .toggle_reaction(
+                &thread_id,
+                &message_id,
+                &actor.principal_key,
+                &actor.via,
+                &body.emoji,
+                at,
+            )
+            .map_err(map_store_err)?
+    };
+
+    let ev = state.event_journal.publish(
+        ResponseEventKind::MessageReaction {
+            thread_id: thread_id.clone(),
+            message_id: message_id.clone(),
+            actor: actor.principal_key,
+            actor_handle: Some(outcome.handle.clone()),
+            via: actor.via,
+            emoji: body.emoji.trim().to_string(),
+            toggled: outcome.toggled,
+        },
+        at,
+    );
+
+    let mut out = serde_json::to_value(&outcome).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+    }
+    Ok(Json(out))
+}
+
+async fn mark_thread_read(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(thread_id): AxumPath<String>,
+    body: Option<Json<MarkReadBody>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let actor = require_forum_actor(&state, &headers)?;
+    let last_read_id = body.and_then(|Json(b)| b.last_read_message_id);
+    let at = now_secs();
+    let (handle, reads) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .mark_thread_read(
+                &thread_id,
+                &actor.principal_key,
+                &actor.via,
+                last_read_id.as_deref(),
+                at,
+            )
+            .map_err(map_store_err)?
+    };
+
+    let ev = state.event_journal.publish(
+        ResponseEventKind::ThreadRead {
+            thread_id: thread_id.clone(),
+            actor: actor.principal_key.clone(),
+            actor_handle: Some(handle.clone()),
+            via: actor.via,
+            last_read_message_id: reads
+                .iter()
+                .find(|r| r.principal_id == actor.principal_key)
+                .and_then(|r| r.last_read_message_id.clone()),
+        },
+        at,
+    );
+
+    Ok(Json(serde_json::json!({
+        "thread_id": thread_id,
+        "handle": handle,
+        "reads": reads,
+        "event_seq": ev.seq,
+    })))
+}
+
+async fn get_thread_timeline(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let viewer = require_forum_actor(&state, &headers).ok();
+    let viewer_pid = viewer.as_ref().map(|a| a.principal_key.as_str());
+    let now = now_secs();
+
+    let (messages, events, reads, participants, viewer_handle) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let messages = store
+            .list_messages_enriched(&thread_id, viewer_pid)
+            .map_err(map_store_err)?;
+        let events = store.list_thread_audit(&thread_id).map_err(map_store_err)?;
+        let reads = store.list_thread_reads(&thread_id).map_err(map_store_err)?;
+        let participants = store.thread_participants(&messages, &events, &reads);
+        let viewer_handle = match &viewer {
+            Some(a) => store.ensure_handle(&a.principal_key, &a.via, now).ok(),
+            None => None,
+        };
+        (messages, events, reads, participants, viewer_handle)
+    };
+
+    Ok(Json(serde_json::json!({
+        "thread_id": thread_id,
+        "viewer_handle": viewer_handle,
+        "messages": messages,
+        "events": events,
+        "reads": reads,
+        "participants": participants,
+    })))
+}
+
+/// Helper for `post_message` to resolve the effective principal when an agent passes `X-Postbox-Peer`.
+pub fn effective_message_principal(principal: &Principal, headers: &HeaderMap) -> Principal {
+    match principal {
+        Principal::Agent { id } => {
+            let peer = headers
+                .get("x-postbox-peer")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            Principal::Agent {
+                id: resolve_effective_principal_key(id, peer),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/me", get(get_me))
+        .route(
+            "/api/threads/{id}/messages/{msg_id}/reactions",
+            post(toggle_reaction),
+        )
+        .route("/api/threads/{id}/read", post(mark_thread_read))
+        .route("/api/threads/{id}/timeline", get(get_thread_timeline))
+}

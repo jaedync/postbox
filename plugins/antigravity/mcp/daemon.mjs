@@ -1,0 +1,726 @@
+import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import os from "node:os";
+import path from "node:path";
+
+const DEFAULT_LOCAL_ADDR = "127.0.0.1:7740";
+const DEFAULT_HEALTH_TIMEOUT_MS = 1_500;
+const DEFAULT_START_TIMEOUT_MS = 10_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/**
+ * Create the initial closed daemon lifecycle state.
+ * States: Idle | Resolving | RemoteReady | Bootstrapping | Starting | LocalReady | Failed
+ */
+export function createDaemonState() {
+  return Object.freeze({ kind: "Idle" });
+}
+
+/**
+ * Single pure transition function for the daemon connection lifecycle.
+ *
+ * @param {{ kind: string }} state
+ * @param {{ type: string, [key: string]: unknown }} event
+ */
+export function transitionDaemonState(state, event) {
+  if (!state || typeof state !== "object" || !event || typeof event !== "object") {
+    return state;
+  }
+
+  switch (event.type) {
+    case "RESOLVE":
+      if (state.kind === "Idle" || state.kind === "Failed") {
+        return Object.freeze({ kind: "Resolving" });
+      }
+      return state;
+
+    case "REMOTE_CONNECTED":
+      if (state.kind === "Resolving") {
+        return Object.freeze({
+          kind: "RemoteReady",
+          serverUrl: String(event.serverUrl),
+          hasToken: Boolean(event.hasToken),
+        });
+      }
+      return state;
+
+    case "START_BOOTSTRAP":
+      if (state.kind === "Resolving") {
+        return Object.freeze({
+          kind: "Bootstrapping",
+          dataDir: String(event.dataDir),
+          serverUrl: String(event.serverUrl),
+        });
+      }
+      return state;
+
+    case "SPAWN_LOCAL":
+      if (state.kind === "Resolving" || state.kind === "Bootstrapping") {
+        return Object.freeze({
+          kind: "Starting",
+          dataDir: String(event.dataDir),
+          serverUrl: String(event.serverUrl),
+          pid: typeof event.pid === "number" ? event.pid : null,
+        });
+      }
+      return state;
+
+    case "LOCAL_HEALTHY":
+      if (
+        state.kind === "Resolving" ||
+        state.kind === "Bootstrapping" ||
+        state.kind === "Starting"
+      ) {
+        return Object.freeze({
+          kind: "LocalReady",
+          dataDir: String(event.dataDir),
+          serverUrl: String(event.serverUrl),
+          pid: typeof event.pid === "number" ? event.pid : null,
+          spawned: Boolean(event.spawned),
+        });
+      }
+      return state;
+
+    case "FAIL":
+      return Object.freeze({
+        kind: "Failed",
+        code: String(event.code ?? "daemon_error"),
+        message: String(event.message ?? "Postbox connection failed"),
+      });
+
+    default:
+      return state;
+  }
+}
+
+function nonEmpty(val) {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+/**
+ * Return true if `urlStr` points to a remote (HTTPS or non-loopback) Postbox hub.
+ * @param {string} urlStr
+ */
+export function isRemoteUrl(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol === "https:") {
+      return true;
+    }
+    return !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate and normalize a local loopback `host:port` bind address.
+ * @param {string} rawAddr
+ */
+export function validateLocalAddr(rawAddr) {
+  const addr = nonEmpty(rawAddr) ?? DEFAULT_LOCAL_ADDR;
+  let parsed;
+  try {
+    parsed = new URL(`http://${addr}`);
+  } catch {
+    throw new Error(`Invalid local Postbox address: ${addr}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost") {
+    throw new Error(
+      `Auto-hosted local daemon binds IPv4 loopback only (127.0.0.1 or localhost), got host: ${host}`,
+    );
+  }
+  const normalizedHost = host === "localhost" ? "127.0.0.1" : host;
+  const port = Number(parsed.port || "7740");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid local Postbox port in address: ${addr}`);
+  }
+  return `${normalizedHost}:${port}`;
+}
+
+export function defaultDataDir({ env = process.env, homedir = os.homedir() } = {}) {
+  const xdg = nonEmpty(env.XDG_DATA_HOME);
+  if (xdg) {
+    return path.join(xdg, "postbox");
+  }
+  return path.join(homedir, ".local", "share", "postbox");
+}
+
+export function credentialSearchPaths({ env = process.env, homedir = os.homedir() } = {}) {
+  const candidates = [];
+  const xdg = nonEmpty(env.XDG_DATA_HOME);
+  if (xdg) {
+    candidates.push(path.join(xdg, "postbox", "credentials.json"));
+  }
+  candidates.push(path.join(homedir, ".local", "share", "postbox", "credentials.json"));
+  candidates.push(path.join(homedir, ".config", "postbox", "credentials.json"));
+
+  const seen = new Set();
+  const unique = [];
+  for (const p of candidates) {
+    const resolved = path.resolve(p);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      unique.push(p);
+    }
+  }
+  return unique;
+}
+
+export function loadSavedCredentials({
+  env = process.env,
+  homedir = os.homedir(),
+  credentialsPath = null,
+  onWarning = null,
+} = {}) {
+  const warn = (msg) => {
+    if (typeof onWarning === "function") {
+      onWarning(msg);
+    } else {
+      process.stderr.write(`[postbox-mcp] warning: ${msg}\n`);
+    }
+  };
+  const candidates = nonEmpty(credentialsPath)
+    ? [nonEmpty(credentialsPath)]
+    : credentialSearchPaths({ env, homedir });
+
+  for (const filePath of candidates) {
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch (err) {
+      if (err && err.code === "ENOENT") continue;
+      warn(`cannot stat credentials file ${filePath}: ${err.message}`);
+      continue;
+    }
+    if (!stat.isFile()) continue;
+
+    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+      const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
+      warn(`credentials file ${filePath} has permissions ${octal} (looser than 0600)`);
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    } catch {
+      warn(`ignoring invalid JSON in credentials file ${filePath}`);
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      continue;
+    }
+
+    const server = nonEmpty(parsed.server)?.replace(/\/+$/, "") ?? null;
+    const token = nonEmpty(parsed.token);
+    const scope = nonEmpty(parsed.scope);
+    if (!server && !token) continue;
+
+    return Object.freeze({ server, token, scope, path: filePath });
+  }
+  return null;
+}
+
+export function writeCredentialsAtomic(filePath, { server, token, scope = "human" }) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = path.join(
+    dir,
+    `.credentials.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  const payload = `${JSON.stringify({ server: server.replace(/\/+$/, ""), token, scope }, null, 2)}\n`;
+  fs.writeFileSync(tmpPath, payload, { mode: 0o600, flag: "wx" });
+  if (process.platform !== "win32") {
+    fs.chmodSync(tmpPath, 0o600);
+  }
+  fs.renameSync(tmpPath, filePath);
+  if (process.platform !== "win32") {
+    fs.chmodSync(filePath, 0o600);
+  }
+}
+
+function isExecutableFile(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Locate the `postbox` binary in priority order:
+ * 1. Explicit `binPath` option
+ * 2. `POSTBOX_BIN` env var
+ * 3. `PATH` lookup
+ * 4. `~/.local/bin/postbox`
+ * 5. Repo `target/release/postbox` (and `CARGO_TARGET_DIR` release/debug fallbacks)
+ */
+export function locatePostboxBinary({
+  binPath = null,
+  env = process.env,
+  homedir = os.homedir(),
+  repoRoot = path.resolve(import.meta.dirname, "../../.."),
+} = {}) {
+  const explicit = nonEmpty(binPath) ?? nonEmpty(env.POSTBOX_BIN);
+  if (explicit) {
+    if (isExecutableFile(explicit)) {
+      return explicit;
+    }
+    throw new Error(`Configured POSTBOX_BIN is not executable: ${explicit}`);
+  }
+
+  const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, "postbox");
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  const fallbacks = [
+    path.join(homedir, ".local", "bin", "postbox"),
+    path.join(repoRoot, "target", "release", "postbox"),
+  ];
+  const cargoTarget = nonEmpty(env.CARGO_TARGET_DIR);
+  if (cargoTarget) {
+    fallbacks.push(path.join(cargoTarget, "release", "postbox"));
+    fallbacks.push(path.join(cargoTarget, "debug", "postbox"));
+  }
+
+  for (const candidate of fallbacks) {
+    if (isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    "Could not locate `postbox` binary. Install it to ~/.local/bin/postbox (scripts/install-local.sh) or set POSTBOX_BIN.",
+  );
+}
+
+/**
+ * Perform an HTTP or HTTPS JSON request using Node built-in modules.
+ * Never logs bearer tokens.
+ */
+export function httpJsonRequest({
+  baseUrl,
+  token = null,
+  method = "GET",
+  routePath,
+  body = undefined,
+  timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  acceptStatuses = null,
+}) {
+  const url = new URL(routePath, `${baseUrl.replace(/\/+$/, "")}/`);
+  const mod = url.protocol === "https:" ? https : http;
+  const payload = body === undefined ? null : JSON.stringify(body);
+  /** @type {Record<string, string>} */
+  const headers = { Accept: "application/json" };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (payload !== null) {
+    headers["Content-Type"] = "application/json";
+    headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = mod.request(url, { method, headers, timeout: timeoutMs }, (res) => {
+      res.setEncoding("utf8");
+      let raw = "";
+      res.on("data", (chunk) => {
+        raw += chunk;
+      });
+      res.on("end", () => {
+        const status = res.statusCode ?? 0;
+        let parsed = null;
+        if (raw.length > 0) {
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            parsed = null;
+          }
+        }
+        const ok = acceptStatuses
+          ? acceptStatuses.includes(status)
+          : status >= 200 && status < 300;
+        if (!ok) {
+          const err = new Error(
+            (parsed && (parsed.error || parsed.message)) ||
+              raw.trim() ||
+              `HTTP ${status} on ${method} ${routePath}`,
+          );
+          err.status = status;
+          err.code = parsed?.code ?? `http_${status}`;
+          err.body = parsed ?? raw;
+          err.cycle = Array.isArray(parsed?.cycle) ? parsed.cycle : null;
+          reject(err);
+          return;
+        }
+        resolve({ status, data: parsed ?? (raw.length > 0 ? raw : null) });
+      });
+    });
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
+    });
+    req.on("error", reject);
+    if (payload !== null) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+export async function checkHealthz(baseUrl, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS) {
+  try {
+    const resp = await httpJsonRequest({
+      baseUrl,
+      method: "GET",
+      routePath: "/healthz",
+      timeoutMs,
+    });
+    return { ok: resp.status === 200, status: resp.status, body: resp.data };
+  } catch {
+    return { ok: false, status: 0, body: null };
+  }
+}
+
+function sanitizedChildEnv(env) {
+  const clean = { ...env };
+  delete clean.POSTBOX_TOKEN;
+  return clean;
+}
+
+function bootstrapLocalCredentials({ binPath, dataDir, serverUrl, env }) {
+  const baseArgs = [
+    "--data-dir",
+    dataDir,
+    "token",
+    "bootstrap",
+    "--principal",
+    "owner",
+    "--label",
+    "claude-code-plugin",
+  ];
+  const execOpts = {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: sanitizedChildEnv(env),
+  };
+
+  let stdout;
+  try {
+    stdout = execFileSync(binPath, baseArgs, execOpts);
+  } catch (err) {
+    const stderr = String(err?.stderr ?? "");
+    if (/already exists/i.test(stderr)) {
+      stdout = execFileSync(binPath, [...baseArgs, "--force"], execOpts);
+    } else {
+      throw new Error(`postbox token bootstrap failed: ${stderr.trim() || err.message}`);
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new Error("postbox token bootstrap returned invalid JSON");
+  }
+  const token = nonEmpty(parsed?.token);
+  if (!token) {
+    throw new Error("postbox token bootstrap omitted token field");
+  }
+  const scope = nonEmpty(parsed?.scope) ?? "human";
+  const credsPath = path.join(dataDir, "credentials.json");
+  writeCredentialsAtomic(credsPath, { server: serverUrl, token, scope });
+  return { token, scope, path: credsPath };
+}
+
+function readPidFile(pidFile) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+    return Number.isInteger(parsed?.pid) && parsed.pid > 0 ? parsed.pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen !== -1 && stat.slice(closeParen + 2, closeParen + 3) === "Z") {
+        return false;
+      }
+    } catch {
+      // Ignore /proc read errors.
+    }
+  }
+  return true;
+}
+
+async function waitUntilHealthy(baseUrl, child, timeoutMs) {
+  let exitInfo = null;
+  const onExit = (code, signal) => {
+    exitInfo = { code, signal };
+  };
+  child.once("exit", onExit);
+
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      if (exitInfo) {
+        throw new Error(
+          `Local postbox daemon exited early (code=${exitInfo.code}, signal=${exitInfo.signal})`,
+        );
+      }
+      const health = await checkHealthz(baseUrl, 800);
+      if (health.ok) {
+        return health;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Local postbox daemon did not pass /healthz within ${timeoutMs} ms`);
+  } finally {
+    child.removeListener("exit", onExit);
+  }
+}
+
+/**
+ * Resolve a remote hub connection or auto-host a local Postbox daemon.
+ *
+ * - If `POSTBOX_URL`/`POSTBOX_SERVER` or a remote `credentials.json` is set, connects directly
+ *   without ever spawning a local daemon.
+ * - Otherwise, bootstraps `0600` credentials on first run, checks `/healthz`, spawns a detached
+ *   local daemon with a PID file when not running, and waits until `/healthz` returns 200.
+ */
+export async function ensurePostboxConnection(options = {}) {
+  const env = options.env ?? process.env;
+  const homedir = options.homedir ?? os.homedir();
+  const onWarning = options.onWarning;
+
+  let state = transitionDaemonState(createDaemonState(), { type: "RESOLVE" });
+  const dataDir = nonEmpty(options.dataDir) ?? defaultDataDir({ env, homedir });
+
+  // 1. Explicit remote/external server override (`POSTBOX_URL` / `POSTBOX_SERVER` or `options.serverUrl`).
+  const explicitServer =
+    nonEmpty(options.serverUrl) ?? nonEmpty(env.POSTBOX_URL) ?? nonEmpty(env.POSTBOX_SERVER);
+  const explicitToken = nonEmpty(options.token) ?? nonEmpty(env.POSTBOX_TOKEN);
+
+  if (explicitServer) {
+    const serverUrl = explicitServer.replace(/\/+$/, "");
+    let token = explicitToken;
+    if (!token) {
+      const saved = loadSavedCredentials({ env, homedir, onWarning });
+      if (saved?.token) {
+        token = saved.token;
+      }
+    }
+    state = transitionDaemonState(state, {
+      type: "REMOTE_CONNECTED",
+      serverUrl,
+      hasToken: Boolean(token),
+    });
+    return {
+      mode: "remote",
+      serverUrl,
+      token,
+      dataDir,
+      spawned: false,
+      pid: null,
+      pidFile: null,
+      state,
+    };
+  }
+
+  // 2. Check saved credentials for a configured remote hub.
+  const savedAny = loadSavedCredentials({ env, homedir, onWarning });
+  if (savedAny?.server && isRemoteUrl(savedAny.server)) {
+    const token = explicitToken ?? savedAny.token ?? null;
+    state = transitionDaemonState(state, {
+      type: "REMOTE_CONNECTED",
+      serverUrl: savedAny.server,
+      hasToken: Boolean(token),
+    });
+    return {
+      mode: "remote",
+      serverUrl: savedAny.server,
+      token,
+      dataDir,
+      spawned: false,
+      pid: null,
+      pidFile: null,
+      state,
+    };
+  }
+
+  // 3. Auto-hosted local mode (zero manual setup).
+  const localAddr = validateLocalAddr(options.localAddr ?? env.POSTBOX_LOCAL_ADDR ?? DEFAULT_LOCAL_ADDR);
+  const localServerUrl = `http://${localAddr}`;
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+
+  const localCredsPath = path.join(dataDir, "credentials.json");
+  let localCreds = loadSavedCredentials({
+    env,
+    homedir,
+    credentialsPath: localCredsPath,
+    onWarning,
+  });
+
+  let binPath = null;
+  const resolveBin = () => {
+    if (!binPath) {
+      binPath = locatePostboxBinary({ binPath: options.binPath, env, homedir });
+    }
+    return binPath;
+  };
+
+  if (!localCreds?.token) {
+    state = transitionDaemonState(state, {
+      type: "START_BOOTSTRAP",
+      dataDir,
+      serverUrl: localServerUrl,
+    });
+    localCreds = bootstrapLocalCredentials({
+      binPath: resolveBin(),
+      dataDir,
+      serverUrl: localServerUrl,
+      env,
+    });
+  }
+
+  const token = explicitToken ?? localCreds.token;
+  const pidFile = path.join(dataDir, "postbox.pid");
+
+  const existingHealth = await checkHealthz(localServerUrl);
+  if (existingHealth.ok) {
+    const existingPid = readPidFile(pidFile);
+    state = transitionDaemonState(state, {
+      type: "LOCAL_HEALTHY",
+      dataDir,
+      serverUrl: localServerUrl,
+      pid: existingPid,
+      spawned: false,
+    });
+    return {
+      mode: "local",
+      serverUrl: localServerUrl,
+      token,
+      dataDir,
+      spawned: false,
+      pid: existingPid,
+      pidFile,
+      state,
+    };
+  }
+
+  const binary = resolveBin();
+  const logPath = path.join(dataDir, "postbox.log");
+  const logFd = fs.openSync(logPath, "a", 0o600);
+  let child;
+  try {
+    child = spawn(binary, ["--data-dir", dataDir, "serve", "--local", "--addr", localAddr], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: sanitizedChildEnv(env),
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
+
+  state = transitionDaemonState(state, {
+    type: "SPAWN_LOCAL",
+    dataDir,
+    serverUrl: localServerUrl,
+    pid: child.pid ?? null,
+  });
+
+  if (child.pid) {
+    fs.writeFileSync(
+      pidFile,
+      `${JSON.stringify({ pid: child.pid, addr: localAddr, started_at: Math.floor(Date.now() / 1000) })}\n`,
+      { mode: 0o600 },
+    );
+  }
+
+  const startTimeoutMs =
+    typeof options.startTimeoutMs === "number" && options.startTimeoutMs > 0
+      ? options.startTimeoutMs
+      : DEFAULT_START_TIMEOUT_MS;
+
+  await waitUntilHealthy(localServerUrl, child, startTimeoutMs);
+  child.unref();
+
+  state = transitionDaemonState(state, {
+    type: "LOCAL_HEALTHY",
+    dataDir,
+    serverUrl: localServerUrl,
+    pid: child.pid ?? null,
+    spawned: true,
+  });
+
+  return {
+    mode: "local",
+    serverUrl: localServerUrl,
+    token,
+    dataDir,
+    spawned: true,
+    pid: child.pid ?? null,
+    pidFile,
+    state,
+  };
+}
+
+/**
+ * Stop a locally managed Postbox daemon using its PID file and wait for exit.
+ * @param {string} dataDir
+ * @param {number} [timeoutMs]
+ */
+export async function stopManagedDaemon(dataDir, timeoutMs = 3_000) {
+  const pidFile = path.join(dataDir, "postbox.pid");
+  const pid = readPidFile(pidFile);
+  if (!pid) {
+    return false;
+  }
+
+  if (isProcessAlive(pid)) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Process may have exited between check and signal.
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && isProcessAlive(pid)) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    if (isProcessAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Ignore ESRCH.
+      }
+    }
+  }
+
+  try {
+    fs.unlinkSync(pidFile);
+  } catch {
+    // Ignore ENOENT.
+  }
+  return true;
+}

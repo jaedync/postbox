@@ -17,8 +17,13 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod artifacts;
+pub mod forum;
 pub mod trash;
 
+pub use forum::{
+    candidate_agent_handle, validate_reaction_emoji, HandleRecord, ReactionSummary,
+    ThreadAuditEvent, ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome,
+};
 pub use trash::{
     transition_trash_state, TrashCommand, TrashListing, TrashReceipt, TrashState, TrashSweepReport,
     TrashTransitionError, TrashedArtifact, TrashedThread, DEFAULT_TRASH_TTL_SECS,
@@ -99,6 +104,10 @@ pub enum StoreError {
     Transition(#[from] TransitionError),
     #[error("thread `{0}` not found")]
     ThreadNotFound(String),
+    #[error("message `{0}` not found")]
+    MessageNotFound(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("token `{0}` not found")]
     TokenNotFound(String),
     #[error("token `{0}` is already revoked")]
@@ -134,6 +143,8 @@ pub struct StoredToken {
     pub id: String,
     pub scope: String,
     pub principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
     pub label: String,
     pub created_at: u64,
     pub revoked_at: Option<u64>,
@@ -147,6 +158,14 @@ pub struct ThreadSummary {
     pub record: ThreadRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_handle: Option<String>,
+    #[serde(default)]
+    pub message_count: u64,
+    #[serde(default)]
+    pub unread_for_human: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -157,9 +176,15 @@ pub struct StoredMessage {
     pub thread_id: String,
     pub via: String,
     pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_handle: String,
     pub kind: String,
     pub body: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_by: Vec<ThreadReadReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +282,7 @@ impl Store {
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
+        forum::init_forum_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -266,6 +292,7 @@ impl Store {
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
+        forum::init_forum_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -289,11 +316,13 @@ impl Store {
             "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![id, hash, via, principal_id, canonical_scope, label, now as i64],
         )?;
+        let handle = forum::ensure_handle_on_conn(&self.conn, principal_id, via, now)?;
         Ok((
             StoredToken {
                 id,
                 scope: canonical_scope.to_string(),
                 principal_id: principal_id.to_string(),
+                handle: Some(handle),
                 label: label.to_string(),
                 created_at: now,
                 revoked_at: None,
@@ -328,17 +357,20 @@ impl Store {
         let row: Option<StoredToken> = self
             .conn
             .query_row(
-                "SELECT id, CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END, principal_id, label, created_at, revoked_at
-                 FROM tokens WHERE hash = ?1",
+                "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+                 FROM tokens t
+                 LEFT JOIN handles h ON h.principal_id = t.principal_id
+                 WHERE t.hash = ?1",
                 params![hash],
                 |r| {
                     Ok(StoredToken {
                         id: r.get(0)?,
                         scope: r.get(1)?,
                         principal_id: r.get(2)?,
-                        label: r.get(3)?,
-                        created_at: r.get::<_, i64>(4)? as u64,
-                        revoked_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        handle: r.get(3)?,
+                        label: r.get(4)?,
+                        created_at: r.get::<_, i64>(5)? as u64,
+                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                     })
                 },
             )
@@ -366,8 +398,10 @@ impl Store {
     /// List all token metadata stored in SQLite (never returns hashes or plaintext secrets).
     pub fn list_tokens(&self) -> Result<Vec<StoredToken>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END, principal_id, label, created_at, revoked_at
-             FROM tokens ORDER BY created_at ASC, id ASC",
+            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+             FROM tokens t
+             LEFT JOIN handles h ON h.principal_id = t.principal_id
+             ORDER BY t.created_at ASC, t.id ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -375,9 +409,10 @@ impl Store {
                     id: r.get(0)?,
                     scope: r.get(1)?,
                     principal_id: r.get(2)?,
-                    label: r.get(3)?,
-                    created_at: r.get::<_, i64>(4)? as u64,
-                    revoked_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                    handle: r.get(3)?,
+                    label: r.get(4)?,
+                    created_at: r.get::<_, i64>(5)? as u64,
+                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -391,17 +426,20 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<StoredToken> = tx
             .query_row(
-                "SELECT id, CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END, principal_id, label, created_at, revoked_at
-                 FROM tokens WHERE id = ?1",
+                "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+                 FROM tokens t
+                 LEFT JOIN handles h ON h.principal_id = t.principal_id
+                 WHERE t.id = ?1",
                 params![id],
                 |r| {
                     Ok(StoredToken {
                         id: r.get(0)?,
                         scope: r.get(1)?,
                         principal_id: r.get(2)?,
-                        label: r.get(3)?,
-                        created_at: r.get::<_, i64>(4)? as u64,
-                        revoked_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        handle: r.get(3)?,
+                        label: r.get(4)?,
+                        created_at: r.get::<_, i64>(5)? as u64,
+                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
                     })
                 },
             )
@@ -457,12 +495,14 @@ impl Store {
             "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at) VALUES(?1,?2,'human',?3,'human',?4,?5)",
             params![id, hash, principal_id, label, now as i64],
         )?;
+        let handle = forum::ensure_handle_on_conn(&tx, principal_id, "human", now)?;
         tx.commit()?;
         Ok((
             StoredToken {
                 id,
                 scope: "human".to_string(),
                 principal_id: principal_id.to_string(),
+                handle: Some(handle),
                 label: label.to_string(),
                 created_at: now,
                 revoked_at: None,
@@ -509,6 +549,10 @@ impl Store {
             title: title.to_string(),
             record: rec,
             artifact_id: None,
+            owner_handle: None,
+            message_count: 0,
+            unread_for_human: false,
+            last_message_preview: None,
             created_at: now,
             updated_at: now,
         })
@@ -586,9 +630,24 @@ impl Store {
             )
             .optional()?;
         let title = title.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
+        let author_handle = forum::ensure_handle_on_conn(&tx, &author, &via, now)?;
         tx.execute(
             "INSERT INTO messages(id, thread_id, via, author, kind, body, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![id, thread_id, via, author, kind, body, now as i64],
+        )?;
+        tx.execute(
+            "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+            params![now as i64, thread_id],
+        )?;
+        tx.execute(
+            "INSERT INTO thread_reads(thread_id, principal_id, handle, via, last_read_message_id, read_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(thread_id, principal_id) DO UPDATE SET
+               handle = excluded.handle,
+               via = excluded.via,
+               last_read_message_id = excluded.last_read_message_id,
+               read_at = excluded.read_at",
+            params![thread_id, author, author_handle, via, id, now as i64],
         )?;
         tx.execute(
             "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, ?3)",
@@ -601,9 +660,12 @@ impl Store {
             thread_id: thread_id.to_string(),
             via,
             author,
+            author_handle,
             kind: kind.to_string(),
             body: body.to_string(),
             created_at: now,
+            reactions: Vec::new(),
+            read_by: Vec::new(),
         })
     }
 
@@ -631,9 +693,12 @@ impl Store {
                 thread_id: r.get(1)?,
                 via: r.get(2)?,
                 author: r.get(3)?,
+                author_handle: String::new(),
                 kind: r.get(4)?,
                 body: r.get(5)?,
                 created_at: r.get::<_, i64>(6)?.max(0) as u64,
+                reactions: Vec::new(),
+                read_by: Vec::new(),
             })
         })?;
         let mut out = Vec::new();
@@ -679,17 +744,77 @@ impl Store {
         };
 
         for (id, slug, title, raw, artifact_id, created_at, updated_at) in rows {
-            out.push(ThreadSummary {
+            let record: ThreadRecord = serde_json::from_str(&raw)?;
+            let summary = self.build_thread_summary(ThreadSummary {
                 id,
                 slug,
                 title,
-                record: serde_json::from_str(&raw)?,
+                record,
                 artifact_id,
+                owner_handle: None,
+                message_count: 0,
+                unread_for_human: false,
+                last_message_preview: None,
                 created_at,
                 updated_at,
-            });
+            })?;
+            out.push(summary);
         }
         Ok(out)
+    }
+
+    fn build_thread_summary(&self, mut base: ThreadSummary) -> Result<ThreadSummary, StoreError> {
+        base.owner_handle = match &base.record.state {
+            ThreadState::Working { owner, .. } => Some(
+                self.lookup_handle(owner)?
+                    .unwrap_or_else(|| forum::candidate_agent_handle(owner, 0)),
+            ),
+            _ => None,
+        };
+        base.message_count = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+                params![base.id],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        let last_msg: Option<(String, String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, via, body, created_at FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![base.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let human_last_read: Option<(Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT last_read_message_id, read_at FROM thread_reads WHERE thread_id = ?1 AND via = 'human' ORDER BY read_at DESC LIMIT 1",
+                params![base.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (unread_for_human, last_message_preview) = match last_msg {
+            Some((msg_id, msg_via, body, msg_at)) => {
+                let unread = if msg_via == "human" {
+                    false
+                } else {
+                    match human_last_read {
+                        Some((Some(ref read_id), read_at)) => read_id != &msg_id && msg_at >= read_at,
+                        Some((None, read_at)) => msg_at >= read_at,
+                        None => true,
+                    }
+                };
+                let trimmed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview: String = trimmed.chars().take(140).collect();
+                (unread, if preview.is_empty() { None } else { Some(preview) })
+            }
+            None => (false, None),
+        };
+        base.unread_for_human = unread_for_human;
+        base.last_message_preview = last_message_preview;
+        Ok(base)
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
@@ -715,12 +840,17 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
-        Ok(ThreadSummary {
+        let record: ThreadRecord = serde_json::from_str(&row.3)?;
+        self.build_thread_summary(ThreadSummary {
             id: row.0,
             slug: row.1,
             title: row.2,
-            record: serde_json::from_str(&row.3)?,
+            record,
             artifact_id: row.4,
+            owner_handle: None,
+            message_count: 0,
+            unread_for_human: false,
+            last_message_preview: None,
             created_at: row.5,
             updated_at: row.6,
         })

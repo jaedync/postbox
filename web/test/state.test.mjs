@@ -88,7 +88,7 @@ test("initial state has closed view, calm, sync, palette, bulk, and split-pane d
   assert.deepEqual(s.trashedThreads, []);
   assert.equal(s.listWidth, DEFAULT_LIST_WIDTH);
   assert.deepEqual(THEMES, ["system", "light", "dark"]);
-  assert.deepEqual(BUCKETS, ["inbox", "working", "snoozed", "settled", "trash"]);
+  assert.deepEqual(BUCKETS, ["inbox", "all", "working", "waiting_agent", "snoozed", "settled", "trash"]);
 });
 
 test("clampListWidth constrains split-pane width to [260, 520]", () => {
@@ -120,15 +120,15 @@ test("reducer switches theme cleanly and ignores invalid values", () => {
 test("bucketOfThread maps every closed ThreadState phase and trashed threads to a bucket", () => {
   assert.equal(bucketOfThread({ record: { state: { phase: "inbox" } } }), "inbox");
   assert.equal(bucketOfThread({ record: { state: { phase: "working" } } }), "working");
-  assert.equal(bucketOfThread({ record: { state: { phase: "waiting_agent" } } }), "working");
+  assert.equal(bucketOfThread({ record: { state: { phase: "waiting_agent" } } }), "waiting_agent");
   assert.equal(bucketOfThread({ record: { state: { phase: "snoozed" } } }), "snoozed");
   assert.equal(bucketOfThread({ record: { state: { phase: "settled" } } }), "settled");
   assert.equal(bucketOfThread({ trashed_at: 1234, record: { state: { phase: "inbox" } } }), "trash");
 });
 
-test("bucketCounts computes exact GTD and Trash bucket totals", () => {
+test("bucketCounts computes exact Human/Agent split and Trash bucket totals", () => {
   const counts = bucketCounts(sampleThreads(), sampleTrash());
-  assert.deepEqual(counts, { inbox: 2, working: 1, snoozed: 1, settled: 1, trash: 1 });
+  assert.deepEqual(counts, { inbox: 2, all: 5, working: 1, waiting_agent: 0, snoozed: 1, settled: 1, trash: 1 });
 });
 
 test("split-pane activeThreadId tracks selection on load, j/k navigation, and bucket switch", () => {
@@ -355,7 +355,7 @@ test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s/e///Escape
   assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Backspace" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
-  assert.equal(mapKeyToAction(s, { key: "c" }), null);
+  assert.deepEqual(mapKeyToAction(s, { key: "c" }), { type: "COMPOSER_OPEN" });
   assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
   assert.deepEqual(mapKeyToAction(s, { key: "e" }), { type: "COMMAND_THREAD", id: "t-1", action: "settle" });
   assert.deepEqual(mapKeyToAction(s, { key: "/" }), { type: "OPEN_SEARCH", query: "" });

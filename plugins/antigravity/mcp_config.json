@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "postbox": {
+      "command": "node",
+      "args": ["mcp/server.mjs"],
+      "env": {
+        "POSTBOX_CLIENT_NAME": "antigravity"
+      }
+    }
+  }
+}

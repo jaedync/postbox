@@ -21,8 +21,10 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 pub mod artifacts_api;
+pub mod calm_api;
 pub mod events;
 pub mod federation;
+pub mod forum_api;
 pub mod liveness;
 pub mod trash_api;
 pub mod web_assets;
@@ -436,6 +438,10 @@ struct CreateThreadBody {
     subscribers: Vec<(String, SubMode)>,
     #[serde(default)]
     target: Option<Target>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    initial_phase: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -472,10 +478,12 @@ enum ApiCommandBody {
 pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
     match err {
         StoreError::Unauthorized => (StatusCode::UNAUTHORIZED, err.to_string()),
-        StoreError::ThreadNotFound(_) | StoreError::TokenNotFound(_) => {
-            (StatusCode::NOT_FOUND, err.to_string())
+        StoreError::ThreadNotFound(_)
+        | StoreError::MessageNotFound(_)
+        | StoreError::TokenNotFound(_) => (StatusCode::NOT_FOUND, err.to_string()),
+        StoreError::InvalidScope(_) | StoreError::InvalidInput(_) => {
+            (StatusCode::BAD_REQUEST, err.to_string())
         }
-        StoreError::InvalidScope(_) => (StatusCode::BAD_REQUEST, err.to_string()),
         StoreError::InvalidSearchQuery(_) => {
             (StatusCode::BAD_REQUEST, "invalid search query".into())
         }
@@ -528,24 +536,39 @@ async fn create_thread(
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
-    let init = ThreadState::WaitingAgent {
-        target: body.target.unwrap_or(Target::Any),
+    let init = match body.initial_phase.as_deref() {
+        Some("inbox") => ThreadState::Inbox,
+        _ => ThreadState::WaitingAgent {
+            target: body.target.unwrap_or(Target::Any),
+        },
+    };
+    let phase_name = match &init {
+        ThreadState::Inbox => "inbox",
+        _ => "waiting_agent",
     };
     let at = now_secs();
+    let msg_principal = forum_api::effective_message_principal(&principal, &headers);
     let summary = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
+        let mut created = store
             .create_thread(&body.slug, &body.title, init, body.subscribers, at)
-            .map_err(map_store_err)?
+            .map_err(map_store_err)?;
+        if let Some(opening_body) = body.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = store
+                .append_message(&created.id, &msg_principal, "comment", opening_body, at)
+                .map_err(map_store_err)?;
+            created = store.get_thread(&created.id).map_err(map_store_err)?;
+        }
+        created
     };
     let ev = state.event_journal.publish(
         events::ResponseEventKind::ThreadStateChanged {
             thread_id: summary.id.clone(),
-            phase: "waiting_agent".into(),
-            actor: principal_actor(&principal),
+            phase: phase_name.into(),
+            actor: principal_actor(&msg_principal),
             deliveries: Vec::new(),
         },
         at,
@@ -553,7 +576,7 @@ async fn create_thread(
     let _ = state.events.send(HubEvent {
         kind: "thread_created".into(),
         thread_id: Some(summary.id.clone()),
-        phase: Some("waiting_agent".into()),
+        phase: Some(phase_name.into()),
         deliveries: Vec::new(),
         at,
     });
@@ -679,13 +702,14 @@ async fn post_message(
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
     let at = now_secs();
+    let effective = forum_api::effective_message_principal(&principal, &headers);
     let msg = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         store
-            .append_message(&id, &principal, &body.kind, &body.body, at)
+            .append_message(&id, &effective, &body.kind, &body.body, at)
             .map_err(map_store_err)?
     };
     let ev = state.event_journal.publish(
@@ -693,6 +717,7 @@ async fn post_message(
             thread_id: msg.thread_id.clone(),
             message_id: msg.id.clone(),
             actor: msg.author.clone(),
+            actor_handle: Some(msg.author_handle.clone()),
             via: msg.via.clone(),
             body: msg.body.clone(),
             message_kind: msg.kind.clone(),
@@ -708,13 +733,24 @@ async fn post_message(
 
 async fn list_messages(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Vec<postbox_store::StoredMessage>>, (StatusCode, String)> {
+    let viewer_pid = state
+        .authenticate_headers(&headers)
+        .ok()
+        .and_then(|p| match forum_api::effective_message_principal(&p, &headers) {
+            Principal::Human { id } | Principal::Agent { id } => Some(id),
+            Principal::Public => None,
+        });
     let store = state
         .store
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store.list_messages(&id).map(Json).map_err(map_store_err)
+    store
+        .list_messages_enriched(&id, viewer_pid.as_deref())
+        .map(Json)
+        .map_err(map_store_err)
 }
 
 async fn search_threads(
@@ -786,6 +822,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))
         .route("/api/wait", get(events::wait_handler))
+        .merge(calm_api::router())
+        .merge(forum_api::router())
         .merge(trash_api::router())
         .merge(artifacts_api::router())
         .merge(web_assets::router())

@@ -18,7 +18,7 @@ use super::types::{
 };
 use super::validation::{
     lock_inner, parse_peer_identity, principal_matches_peer, require_relay_principal,
-    validate_endpoint, validate_identifier,
+    resolve_effective_principal_key, validate_endpoint, validate_identifier,
 };
 
 pub const PEER_STALE_AFTER_SECS: u64 = 60;
@@ -118,6 +118,16 @@ pub(super) async fn register_peer(
     };
     let cwd = body.cwd.unwrap_or_else(|| ".".to_string());
     let now = now_secs();
+    let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
+    let assigned_handle = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .ensure_handle(&handle_key, "agent", now)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
 
     let view = {
         let mut inner = lock_inner(&state)?;
@@ -143,6 +153,7 @@ pub(super) async fn register_peer(
             address: address.clone(),
             name: name.clone(),
             machine: machine.clone(),
+            handle: assigned_handle.clone(),
             owner_principal_id: caller_id,
             status: next_status,
             transport,
@@ -156,6 +167,7 @@ pub(super) async fn register_peer(
             address: address.clone(),
             name: name.clone(),
             machine: machine.clone(),
+            handle: assigned_handle,
             status: next_status,
             transport,
             endpoint,
@@ -209,6 +221,7 @@ pub(super) async fn list_peers(
                     address: rec.address.clone(),
                     name: rec.name.clone(),
                     machine: rec.machine.clone(),
+                    handle: rec.handle.clone(),
                     status: rec.status,
                     transport: rec.transport,
                     endpoint: rec.endpoint.clone(),
@@ -240,10 +253,17 @@ pub(super) async fn list_peers(
                 },
                 now,
             );
+            let handle = state
+                .store
+                .lock()
+                .ok()
+                .and_then(|st| st.ensure_handle(&addr, "agent", now).ok())
+                .unwrap_or_else(|| postbox_store::candidate_agent_handle(&addr, 0));
             PeerView {
                 address: addr,
                 name: p.name,
                 machine: p.machine,
+                handle,
                 status,
                 transport: PeerTransport::LocalUnix,
                 endpoint: None,
@@ -367,12 +387,20 @@ pub(super) async fn heartbeat_peer(
             } else {
                 format!("{short_name}@{machine}")
             };
+            let handle_key = resolve_effective_principal_key(&caller_id, Some(&addr));
+            let handle = state
+                .store
+                .lock()
+                .ok()
+                .and_then(|st| st.ensure_handle(&handle_key, "agent", now).ok())
+                .unwrap_or_else(|| postbox_store::candidate_agent_handle(&handle_key, 0));
             inner.peers.insert(
                 addr.clone(),
                 FederatedPeerRecord {
                     address: addr,
                     name: short_name.clone(),
                     machine: machine.clone(),
+                    handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Online,
                     transport: PeerTransport::LocalUnix,
@@ -458,12 +486,20 @@ pub(super) async fn disconnect_peer(
             } else {
                 format!("{short_name}@{machine}")
             };
+            let handle_key = resolve_effective_principal_key(&caller_id, Some(&addr));
+            let handle = state
+                .store
+                .lock()
+                .ok()
+                .and_then(|st| st.ensure_handle(&handle_key, "agent", now).ok())
+                .unwrap_or_else(|| postbox_store::candidate_agent_handle(&handle_key, 0));
             inner.peers.insert(
                 addr.clone(),
                 FederatedPeerRecord {
                     address: addr,
                     name: short_name.clone(),
                     machine,
+                    handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Offline,
                     transport: PeerTransport::LocalUnix,

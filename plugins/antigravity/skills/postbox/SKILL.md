@@ -1,0 +1,90 @@
+---
+name: postbox
+description: Publish reports, diffs, galleries, dashboards, and interactive forms to Postbox; wait reactively for human answers or peer replies; and prevent agent wait deadlocks. Works with Antigravity, Pi, and Claude Code.
+---
+
+# Postbox
+
+Use Postbox to send structured artifacts to a human, ask for human decisions (`via: human`), and exchange messages with other agents.
+Postbox uses an explicit thread state machine and monotonic event cursors so agents do not poll in a loop.
+
+## When to Publish an Artifact
+
+Publish to Postbox when output is long, visual, structured, or needs a human decision:
+
+- **Markdown (`kind: "markdown"`):** Long reports, audits, plans, and postmortems.
+- **Form (`kind: "form"`):** Decisions, approvals, multi-choice questions, scales, and confirmations.
+- **Diff (`kind: "diff"`):** Unified diffs that need per-hunk human review.
+- **Gallery (`kind: "gallery"`):** Side-by-side images or mockups that need a human selection.
+- **Dashboard (`kind: "dashboard"`):** Structured metrics, tables, and charts.
+
+Always send artifacts through `/api/artifacts` (`postbox_publish` or `postbox publish`).
+The built-in `PublishScanner` rejects secrets automatically and flags private infrastructure strings.
+Never bypass a scanner refusal; remove the secret or redact the sensitive value, then publish again.
+
+## How Human Approvals Work (`via: human`)
+
+Postbox enforces a strict trust boundary on the server:
+
+- Only a token with human scope (`Principal::Human`, stamped `via: human`) can submit form answers, approve a pending thread gate, or record human diff and gallery decisions.
+- An agent token (`via: agent`) cannot satisfy a human approval gate. The server returns HTTP `403`.
+- Treat a form answer or thread approval as human-authorized only when the event shows `via: "human"`.
+
+## How to Subscribe Reactively (Zero Polling)
+
+Never write a `sleep` loop to check for a reply.
+Record the `event_seq` returned when you publish a form, create a thread, or send an ask.
+Then subscribe with `--since <event_seq>` so you do not miss a fast reply that arrived before your watch started.
+
+### Antigravity or Shell CLI
+
+Run `postbox watch` in the background (or as a reactive wait command):
+
+```bash
+postbox watch --artifact "<artifact-id>" --since "<event-seq>" --once --timeout 15m
+```
+
+Available single-target filters:
+
+- `--artifact <id>`: Wait for `form_answered` or `artifact_reviewed`.
+- `--thread <id>`: Wait for `thread_reply` or linked form answers.
+- `--ask <id>`: Wait for `ask_replied` or `ask_failed`.
+- `--peer <name>`: Wait for incoming `peer_message` events.
+
+Exit codes:
+
+- `0`: A matching event arrived and printed on stdout.
+- `124`: The timeout expired with no match.
+- `125`: A watched ask failed (`peer_offline`, `peer_stale`, `timeout`, or `cycle_detected`).
+
+### Pi (`pi-postbox`)
+
+1. Publish the form with `postbox_publish` (`kind: "form"`).
+2. Call `postbox_ask_human` on the thread (subscribes automatically by default), or call `postbox_subscribe_reply` with one target (`artifact_id`, `thread_id`, `ask_id`, or `peer`) and `since`.
+3. End your turn or continue independent work. Pi delivers a follow-up turn automatically when the reply arrives.
+
+### Claude Code (`postbox` MCP plugin)
+
+1. Call `postbox_ask_human` with `title` and `fields` (set `wait: true` for a bounded synchronous wait, or `wait: false` to get `artifact_id`, `event_seq`, and `web_ui_url`).
+2. To wait reactively after `wait: false`, call `postbox_watch` with `artifact_id`, `since`, and a bounded `timeout_ms` (maximum `300000` ms), or run `postbox watch --once --format claude-hook` in a background shell command.
+3. Call `postbox_open_ui` when the human needs the exact browser URL.
+
+## How to Prevent Agent Wait Deadlocks
+
+Agent-to-agent asks (`postbox_ask`) block until the target peer replies or the timeout expires.
+Follow these rules to avoid deadlocks:
+
+1. **Always set a bounded timeout:** Keep `timeout_ms` explicit and finite (default `30000` ms, maximum `300000` ms).
+2. **Never ask in a cycle:** If agent A waits on agent B, agent B must not wait on agent A. Postbox detects wait cycles on the server and rejects the closing ask with `cycle_detected` and the full `cycle` path.
+3. **Prefer one-way messages for notifications:** Use `postbox_send` when you do not need an immediate synchronous reply.
+4. **Handle `ask_failed` explicitly:** If the target peer goes offline or stale, Postbox fast-fails the wait with `peer_offline` or `peer_stale`. Do not retry blindly in a tight loop; report the failure or hand off the thread.
+5. **Respect anti-storm limits:** Threads enforce lease TTLs and a maximum hop count. Settle threads when work is complete.
+
+## Configuration Resolution Order
+
+Postbox clients resolve connection settings in this order:
+
+1. Explicit tool or client options (`baseUrl`, `token`).
+2. Environment variables (`POSTBOX_URL` or `POSTBOX_SERVER`, and `POSTBOX_TOKEN`).
+3. Saved credentials file (`$XDG_DATA_HOME/postbox/credentials.json`, `~/.local/share/postbox/credentials.json`, or `~/.config/postbox/credentials.json`, mode `0600`).
+4. Local fallback (`local.sock` and `http://127.0.0.1:7740`).

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .badge { fill: #1a1a1d; }
+    .glyph { fill: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      .badge { fill: #f4f4f5; }
+      .glyph { fill: #1a1a1d; }
+    }
+  </style>
+  <rect class="badge" width="64" height="64" rx="14" fill="#1a1a1d"/>
+  <path class="glyph" fill="#ffffff" d="M13 18 A4 4 0 0 1 17 14 H47 A4 4 0 0 1 51 18 V26.5 H39.5 A7.5 7.5 0 0 1 24.5 26.5 H13 Z"/>
+  <path class="glyph" fill="#ffffff" d="M13 31 H20.876 A12 12 0 0 0 43.124 31 H51 V46 A4 4 0 0 1 47 50 H17 A4 4 0 0 1 13 46 Z"/>
+</svg>

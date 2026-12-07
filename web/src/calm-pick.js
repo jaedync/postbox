@@ -1,5 +1,5 @@
-// Pure time-of-day and season museum watercolor selection for Inbox Zero.
-// No DOM dependencies; directly unit-testable in Node.
+// Pure deterministic time-of-day and season museum watercolor selection for Inbox Zero.
+// Universal across all users for a given date/period/season with zero per-browser state.
 
 export const PERIODS = Object.freeze(["dawn", "day", "dusk", "night"]);
 export const SEASONS = Object.freeze(["winter", "spring", "summer", "autumn"]);
@@ -11,7 +11,7 @@ export const MUSEUMS = Object.freeze({
   ycba: "Yale Center for British Art",
 });
 
-const MIN_FRESH = 8;
+const MIN_POOL = 24;
 
 export function periodOf(date) {
   const h = date.getHours() + date.getMinutes() / 60;
@@ -37,20 +37,27 @@ export function seedOf(date) {
 
 export function fnv1a(text) {
   let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length; i += 1) {
     h ^= text.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
   return h >>> 0;
 }
 
-function choose(pool, when) {
-  return pool[fnv1a(`${when.seed}|${when.period}`) % pool.length];
+function daysFromSeed(seed) {
+  const match = String(seed || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return Math.floor(Date.now() / 86_400_000);
+  const utcMs = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return Math.max(0, Math.floor(utcMs / 86_400_000));
 }
 
-export function pickPainting(list, when, recent, min = MIN_FRESH) {
-  if (!list.length) return null;
-  const { period, season } = when;
+/**
+ * Deterministic universal calendar-cycle selection.
+ * Never depends on per-browser `recent` history so every user sees the same painting.
+ */
+export function pickPainting(list, when, _recent = [], min = MIN_POOL) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const { period, season, seed } = when;
   const tiers = [
     [period, season],
     [period, "any"],
@@ -63,7 +70,6 @@ export function pickPainting(list, when, recent, min = MIN_FRESH) {
     (wantPeriod === null || p.period === wantPeriod) &&
     (wantSeason === null || p.season === wantSeason);
 
-  const shown = new Set(recent);
   const taken = new Set();
   const pool = [];
   for (const want of tiers) {
@@ -73,17 +79,28 @@ export function pickPainting(list, when, recent, min = MIN_FRESH) {
         pool.push(p);
       }
     }
-    const fresh = pool.filter((p) => !shown.has(p.id));
-    if (fresh.length >= min) return choose(fresh, when);
+    if (pool.length >= min) break;
   }
+  const activePool = pool.length > 0 ? pool : list;
+  const slot = daysFromSeed(seed);
+  const len = activePool.length;
+  const cycle = Math.floor(slot / len);
+  const pos = slot % len;
 
-  const fresh = list.filter((p) => !shown.has(p.id));
-  if (fresh.length) return choose(fresh, when);
-  return list.reduce((best, p) => (recent.indexOf(p.id) > recent.indexOf(best.id) ? p : best));
+  const order = activePool.map((_, i) => i);
+  let rng = fnv1a(`postbox-calm-v1|${period}|${season}|cycle-${cycle}`) || 1;
+  for (let i = order.length - 1; i > 0; i -= 1) {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const j = rng % (i + 1);
+    const tmp = order[i];
+    order[i] = order[j];
+    order[j] = tmp;
+  }
+  return activePool[order[pos]] || activePool[0];
 }
 
 export function remember(recent, id, max) {
-  return [id, ...recent.filter((other) => other !== id)].slice(0, max);
+  return [id, ...(recent || []).filter((other) => other !== id)].slice(0, max);
 }
 
 export function captionOf(p) {
@@ -91,7 +108,7 @@ export function captionOf(p) {
   return {
     title: p.title || "Untitled",
     by: p.date ? `${artist}, ${p.date}` : artist,
-    museum: MUSEUMS[p.museum] || "",
-    page: p.page,
+    museum: p.museum_name || MUSEUMS[p.museum] || "",
+    page: p.page || "",
   };
 }

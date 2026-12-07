@@ -7,6 +7,7 @@ import {
   normalizeArtifact,
   saveStoredToken,
 } from "./api.js";
+import { createAvatarNode } from "./avatars.js";
 import { createCalmController } from "./calm.js";
 import { createPaletteController } from "./palette.js";
 import {
@@ -16,15 +17,19 @@ import {
   renderFormArtifact,
   renderGalleryArtifact,
   renderMarkdownArtifact,
+  renderMarkdownFragment,
 } from "./renderers.js";
 import {
+  AGENT_BUCKETS,
   BUCKETS,
   DEFAULT_LIST_WIDTH,
+  HUMAN_BUCKETS,
   MAX_LIST_WIDTH,
   MIN_LIST_WIDTH,
   THEMES,
   activeThreadOf,
   bucketCounts,
+  bucketOfThread,
   clampListWidth,
   createInitialState,
   mapKeyToAction,
@@ -40,12 +45,16 @@ const WIDE_BREAKPOINT = 1024;
 const RESIZE_KEY_STEP = 24;
 
 const BUCKET_LABELS = {
-  inbox: "Inbox",
-  working: "Working",
+  inbox: "Needs you",
+  all: "All threads",
+  working: "Active work",
+  waiting_agent: "Waiting on agent",
   snoozed: "Snoozed",
   settled: "Settled",
   trash: "Trash",
 };
+
+const QUICK_REACTIONS = ["👍", "👀", "✅", "🎉", "🤔", "❤️"];
 
 const COMMAND_NOTICE_LABELS = {
   snooze: "Snoozed thread.",
@@ -213,12 +222,7 @@ async function applyPendingDeepLink() {
   }
   if (!thread) return;
   pendingDeepLink = null;
-  const bucket =
-    thread.trashed_at != null
-      ? "trash"
-      : thread.record?.state?.phase === "working" || thread.record?.state?.phase === "waiting_agent"
-        ? "working"
-        : thread.record?.state?.phase || "inbox";
+  const bucket = bucketOfThread(thread);
   dispatch({ type: "NAVIGATE_BUCKET", bucket });
   if (isWideViewport()) {
     dispatch({ type: "SELECT_THREAD", id: thread.id });
@@ -241,15 +245,21 @@ let adminState = {
   statusUnsupported: false,
 };
 
+let openPickerMsgId = null;
+const readMarkedFor = new Set();
+
 const dom = {
   sidebar: document.getElementById("sidebar"),
   sidebarFoot: document.getElementById("sidebar-foot"),
   backdrop: document.getElementById("drawer-backdrop"),
+  mobileBackBtn: document.getElementById("mobile-back-btn"),
   menuBtn: document.getElementById("menu-btn"),
   drawerCloseBtn: document.getElementById("drawer-close-btn"),
-  navList: document.getElementById("bucket-nav"),
+  humanNav: document.getElementById("human-nav"),
+  agentNav: document.getElementById("agent-nav"),
   searchNavBtn: document.getElementById("nav-search-btn"),
   settingsNavBtn: document.getElementById("nav-settings-btn"),
+  newThreadBtn: document.getElementById("new-thread-btn"),
   headerPaletteBtn: document.getElementById("header-palette-btn"),
   headerSearchBtn: document.getElementById("header-search-btn"),
   syncBadge: document.getElementById("sync-status"),
@@ -268,6 +278,13 @@ const dom = {
   paletteInput: document.getElementById("palette-input"),
   paletteList: document.getElementById("palette-list"),
   paletteCloseBtn: document.getElementById("palette-close-btn"),
+  composerBackdrop: document.getElementById("new-thread-modal"),
+  composerForm: document.getElementById("new-thread-form"),
+  composerTitle: document.getElementById("new-thread-title"),
+  composerRoute: document.getElementById("new-thread-route"),
+  composerBody: document.getElementById("new-thread-body"),
+  composerCloseBtn: document.getElementById("new-thread-close-btn"),
+  composerCancelBtn: document.getElementById("new-thread-cancel-btn"),
 };
 
 function isDarkActive() {
@@ -278,7 +295,7 @@ function applyThemeAttribute() {
   document.documentElement.dataset.theme = state.theme;
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute("content", isDarkActive() ? "#1a1a1d" : "#ffffff");
+    metaTheme.setAttribute("content", isDarkActive() ? "#141312" : "#faf8f5");
   }
 }
 
@@ -291,20 +308,39 @@ const calm = createCalmController({
   dispatch: (action) => dispatch(action),
   isDark: isDarkActive,
   paintingBaseUrl: "/paintings",
+  demoMode,
 });
 
 function buildPaletteCommands() {
-  const cmds = [];
+  const cmds = [
+    {
+      id: "act-new-thread",
+      group: "Actions",
+      title: "New thread",
+      subtitle: "Start a forum thread or assign work to an agent",
+      shortcut: "c",
+      keywords: "compose create post topic",
+      run: () => dispatch({ type: "COMPOSER_OPEN" }),
+    },
+  ];
   for (const bucket of BUCKETS) {
     cmds.push({
       id: `bucket-${bucket}`,
-      group: "Queues",
+      group: HUMAN_BUCKETS.includes(bucket) ? "You" : "Agents",
       title: BUCKET_LABELS[bucket],
-      subtitle: `Open ${BUCKET_LABELS[bucket]} queue`,
+      subtitle: `Open ${BUCKET_LABELS[bucket]}`,
       keywords: `bucket queue ${bucket}`,
       run: () => dispatch({ type: "NAVIGATE_BUCKET", bucket }),
     });
   }
+  cmds.push({
+    id: "view-peers",
+    group: "Agents",
+    title: "Peers",
+    subtitle: "Online agents and assigned handles",
+    keywords: "agents fleet peers handles",
+    run: () => dispatch({ type: "OPEN_PEERS" }),
+  });
 
   const active = activeThreadOf(state);
   if (active && active.trashed_at == null) {
@@ -340,21 +376,6 @@ function buildPaletteCommands() {
   }
 
   cmds.push(
-    {
-      id: "act-painting",
-      group: "Actions",
-      title: "New painting",
-      subtitle: "Show another watercolor at Inbox Zero",
-      keywords: "calm art watercolor refresh",
-      run: () => {
-        if (state.calm.tag !== "Hidden") {
-          calm.nextPainting();
-        } else {
-          dispatch({ type: "NAVIGATE_BUCKET", bucket: "inbox" });
-          calm.nextPainting();
-        }
-      },
-    },
     {
       id: "act-search",
       group: "Actions",
@@ -398,7 +419,7 @@ const palette = createPaletteController({
   }),
   onSelectThread: (thread) => {
     if (isWideViewport()) {
-      const bucket = thread.trashed_at != null ? "trash" : thread.record?.state?.phase === "working" || thread.record?.state?.phase === "waiting_agent" ? "working" : thread.record?.state?.phase || "inbox";
+      const bucket = bucketOfThread(thread);
       dispatch({ type: "NAVIGATE_BUCKET", bucket });
       dispatch({ type: "SELECT_THREAD", id: thread.id });
     } else {
@@ -411,6 +432,35 @@ const palette = createPaletteController({
     }
   },
 });
+
+function syncComposerModal() {
+  if (!dom.composerBackdrop) return;
+  const wasHidden = dom.composerBackdrop.hidden;
+  dom.composerBackdrop.hidden = !state.composerOpen;
+  if (state.composerOpen && wasHidden) {
+    // Populate route select with live peers.
+    const opts = [
+      { value: "waiting_agent:any", label: "Assign to any available agent" },
+      { value: "inbox:human", label: "Keep in Needs you" },
+    ];
+    for (const p of state.peers || []) {
+      const handle = p.handle || p.name || p.address;
+      opts.push({
+        value: `waiting_agent:${p.address}`,
+        label: `Assign to ${handle} (${p.status})`,
+      });
+    }
+    dom.composerRoute.replaceChildren(
+      ...opts.map((o) => {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = o.label;
+        return opt;
+      }),
+    );
+    dom.composerTitle.focus();
+  }
+}
 
 function dispatch(action) {
   const prev = state;
@@ -426,6 +476,7 @@ function dispatch(action) {
   }
   if (prev.view.tag !== state.view.tag || prev.lastBucket !== state.lastBucket) {
     pendingPurgeId = null;
+    openPickerMsgId = null;
   }
 
   if (state.palette.tag === "Open" && !palette.isOpen()) {
@@ -434,16 +485,21 @@ function dispatch(action) {
     palette.close();
   }
 
+  syncComposerModal();
   render();
   syncCalm();
 
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
     void loadAdminConsoleData();
   }
+  if (state.view.tag === "Peers" && prev.view.tag !== "Peers") {
+    void refreshPeers();
+  }
 
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Queue" && isWideViewport()))) {
     void ensureThreadArtifact(active.id);
+    void markActiveThreadRead(active);
   }
 }
 
@@ -495,6 +551,32 @@ async function loadNormalizedArtifact(artifactId) {
   return normalized;
 }
 
+async function markActiveThreadRead(thread) {
+  if (!thread || thread.trashed_at != null) return;
+  const msgs = Array.isArray(thread.messages) ? thread.messages : [];
+  const lastId = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
+  const key = `${thread.id}:${lastId || "empty"}`;
+  if (!thread.unread_for_human && readMarkedFor.has(key)) return;
+  readMarkedFor.add(key);
+  try {
+    const res = await api.markThreadRead(thread.id, lastId);
+    const latest = state.threads.find((t) => t.id === thread.id);
+    if (!latest) return;
+    if (latest.unread_for_human || (Array.isArray(res?.reads) && res.reads.length > 0)) {
+      dispatch({
+        type: "THREAD_UPSERT",
+        thread: {
+          ...latest,
+          unread_for_human: false,
+          reads: Array.isArray(res?.reads) ? res.reads : latest.reads,
+        },
+      });
+    }
+  } catch {
+    // Non-fatal if server version lacks read receipts.
+  }
+}
+
 async function ensureThreadArtifact(threadId) {
   if (demoMode || !threadId || artifactLoadsInFlight.has(threadId)) return;
   const current =
@@ -507,12 +589,12 @@ async function ensureThreadArtifact(threadId) {
 
   artifactLoadsInFlight.add(threadId);
   try {
-    const messagesPromise = needsMessages
+    const timelinePromise = needsMessages
       ? api
-          .listMessages(threadId)
-          .then((msgs) => {
+          .getThreadTimeline(threadId)
+          .then((tl) => {
             messagesLoadedFor.add(threadId);
-            return msgs;
+            return tl;
           })
           .catch(() => null)
       : Promise.resolve(null);
@@ -530,18 +612,25 @@ async function ensureThreadArtifact(threadId) {
       }
     }
 
-    const hydratedMessages = await messagesPromise;
+    const timeline = await timelinePromise;
     const latest =
       state.threads.find((t) => t.id === threadId) ||
       state.trashedThreads.find((t) => t.id === threadId) ||
       current;
+    const hydratedMessages = Array.isArray(timeline?.messages) ? timeline.messages : null;
+    const hydratedEvents = Array.isArray(timeline?.events) ? timeline.events : null;
+    const hydratedReads = Array.isArray(timeline?.reads) ? timeline.reads : null;
+    const hydratedParticipants = Array.isArray(timeline?.participants) ? timeline.participants : null;
     const prevMsgs = Array.isArray(latest.messages) ? latest.messages : [];
     const messagesChanged =
       Array.isArray(hydratedMessages) &&
       (hydratedMessages.length !== prevMsgs.length ||
-        hydratedMessages.some((m, i) => m.id !== prevMsgs[i]?.id || m.body !== prevMsgs[i]?.body));
+        JSON.stringify(hydratedMessages) !== JSON.stringify(prevMsgs));
+    const eventsChanged =
+      Array.isArray(hydratedEvents) &&
+      JSON.stringify(hydratedEvents) !== JSON.stringify(latest.events || []);
     const artifactChanged = Boolean(needsArtifact && loaded);
-    if (!artifactChanged && !messagesChanged) return;
+    if (!artifactChanged && !messagesChanged && !eventsChanged) return;
 
     dispatch({
       type: "THREAD_UPSERT",
@@ -550,7 +639,10 @@ async function ensureThreadArtifact(threadId) {
         artifact_id: artifactId ?? latest.artifact_id,
         artifact_kind: latest.artifact_kind ?? loaded?.kind,
         artifact: loaded ?? latest.artifact,
-        messages: messagesChanged ? hydratedMessages : latest.messages,
+        messages: hydratedMessages ?? latest.messages,
+        events: hydratedEvents ?? latest.events,
+        reads: hydratedReads ?? latest.reads,
+        participants: hydratedParticipants ?? latest.participants,
       },
     });
   } catch (err) {
@@ -700,12 +792,32 @@ async function refreshTrash() {
   }
 }
 
+async function refreshPeers() {
+  try {
+    const peers = await api.listPeers();
+    dispatch({ type: "PEERS_LOADED", peers });
+  } catch {
+    // Non-fatal if peers endpoint is unavailable.
+  }
+}
+
+async function refreshViewer() {
+  try {
+    const viewer = await api.getMe();
+    if (viewer) dispatch({ type: "VIEWER_LOADED", viewer });
+  } catch {
+    // Non-fatal on older servers.
+  }
+}
+
 async function refreshThreads() {
   try {
     const threads = await api.listThreads();
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
     void refreshTrash();
+    void refreshPeers();
+    void refreshViewer();
     void applyPendingDeepLink();
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
@@ -776,23 +888,35 @@ function reconnectEvents() {
   });
 }
 
+function renderNavButton(bucket, counts) {
+  const active =
+    (state.view.tag === "Queue" && state.view.bucket === bucket) ||
+    (state.view.tag === "Thread" && isWideViewport() && state.lastBucket === bucket);
+  const btn = el("button", `nav-item ${active ? "is-active" : ""}`);
+  btn.type = "button";
+  btn.dataset.bucket = bucket;
+  btn.setAttribute("aria-current", active ? "page" : "false");
+
+  btn.append(el("span", "nav-label", BUCKET_LABELS[bucket]), el("span", "nav-count", String(counts[bucket] ?? 0)));
+  btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_BUCKET", bucket }));
+  return btn;
+}
+
 function renderSidebar() {
   const counts = bucketCounts(state.threads, state.trashedThreads);
-  dom.navList.replaceChildren();
+  dom.humanNav.replaceChildren(...HUMAN_BUCKETS.map((bucket) => renderNavButton(bucket, counts)));
 
-  for (const bucket of BUCKETS) {
-    const active =
-      (state.view.tag === "Queue" && state.view.bucket === bucket) ||
-      (state.view.tag === "Thread" && isWideViewport() && state.lastBucket === bucket);
-    const btn = el("button", `nav-item ${active ? "is-active" : ""}`);
-    btn.type = "button";
-    btn.dataset.bucket = bucket;
-    btn.setAttribute("aria-current", active ? "page" : "false");
-
-    btn.append(el("span", "nav-label", BUCKET_LABELS[bucket]), el("span", "nav-count", String(counts[bucket])));
-    btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_BUCKET", bucket }));
-    dom.navList.append(btn);
-  }
+  const agentItems = AGENT_BUCKETS.map((bucket) => renderNavButton(bucket, counts));
+  const onlinePeers = (state.peers || []).filter((p) => p.status === "online").length;
+  const peersActive = state.view.tag === "Peers";
+  const peersBtn = el("button", `nav-item ${peersActive ? "is-active" : ""}`);
+  peersBtn.type = "button";
+  peersBtn.id = "nav-peers-btn";
+  peersBtn.setAttribute("aria-current", peersActive ? "page" : "false");
+  peersBtn.append(el("span", "nav-label", "Peers"), el("span", "nav-count", String(onlinePeers)));
+  peersBtn.addEventListener("click", () => dispatch({ type: "OPEN_PEERS" }));
+  agentItems.push(peersBtn);
+  dom.agentNav.replaceChildren(...agentItems);
 
   dom.searchNavBtn.classList.toggle("is-active", state.view.tag === "Search");
   dom.settingsNavBtn.classList.toggle("is-active", state.view.tag === "Settings");
@@ -814,19 +938,35 @@ function renderSidebar() {
 function renderHeader() {
   const counts = bucketCounts(state.threads, state.trashedThreads);
   const activeBucket = state.view.tag === "Queue" ? state.view.bucket : state.lastBucket;
+  const mobileThread = state.view.tag === "Thread" && !isWideViewport();
+
+  if (dom.mobileBackBtn) {
+    dom.mobileBackBtn.hidden = !mobileThread;
+  }
+  if (dom.menuBtn) {
+    dom.menuBtn.hidden = mobileThread;
+  }
+  if (dom.newThreadBtn) {
+    dom.newThreadBtn.hidden = mobileThread;
+  }
 
   if (state.view.tag === "Queue" || (state.view.tag === "Thread" && isWideViewport())) {
-    dom.pageTitle.textContent = BUCKET_LABELS[activeBucket] || "Inbox";
-    if (activeBucket === "inbox") {
+    dom.pageTitle.textContent = BUCKET_LABELS[activeBucket] || "Needs you";
+    if (activeBucket === "inbox" && counts.inbox > 0) {
       dom.toZeroCounter.hidden = false;
-      dom.toZeroCounter.textContent = `${counts.inbox} to zero`;
+      dom.toZeroCounter.textContent = `${counts.inbox} waiting`;
     } else {
       dom.toZeroCounter.hidden = true;
     }
   } else if (state.view.tag === "Thread") {
-    const t = activeThreadOf(state);
-    dom.pageTitle.textContent = t ? t.title : "Thread";
+    dom.pageTitle.textContent = BUCKET_LABELS[activeBucket] || "Thread";
     dom.toZeroCounter.hidden = true;
+  } else if (state.view.tag === "Peers") {
+    const total = (state.peers || []).length;
+    const online = (state.peers || []).filter((p) => p.status === "online").length;
+    dom.pageTitle.textContent = "Peers";
+    dom.toZeroCounter.hidden = total === 0;
+    dom.toZeroCounter.textContent = `${online} online · ${total} total`;
   } else if (state.view.tag === "Search") {
     dom.pageTitle.textContent = "Search";
     dom.toZeroCounter.hidden = true;
@@ -950,10 +1090,14 @@ function renderThreadList(bucket) {
     });
 
     const top = el("div", "thread-row-top");
-    top.append(
-      el("span", "thread-title", thread.title),
-      el("span", "meta-text", formatAge(bucket === "trash" ? thread.trashed_at : thread.updated_at)),
-    );
+    const ageWrap = el("div", "thread-age-wrap");
+    if (thread.unread_for_human && bucket !== "trash") {
+      const dot = el("span", "unread-dot");
+      dot.setAttribute("aria-label", "Unread");
+      ageWrap.append(dot);
+    }
+    ageWrap.append(el("span", "meta-text", formatAge(bucket === "trash" ? thread.trashed_at : thread.updated_at)));
+    top.append(el("span", "thread-title", thread.title), ageWrap);
 
     const meta = el("div", "thread-row-meta");
     if (bucket === "trash") {
@@ -961,16 +1105,26 @@ function renderThreadList(bucket) {
     } else {
       if (thread.record?.approval?.pending) {
         meta.append(el("span", "meta-status meta-status-approval", "Needs approval"));
+      } else if (thread.record?.state?.phase === "waiting_agent") {
+        const tgt = thread.record.state.target;
+        const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+        meta.append(el("span", "meta-status meta-status-agent", `Waiting: ${tgtLabel}`));
       }
-      if (thread.record?.state?.owner) {
-        meta.append(el("span", "meta-text", thread.record.state.owner));
+      const ownerLabel = thread.owner_handle || thread.record?.state?.owner;
+      if (ownerLabel) {
+        meta.append(el("span", "meta-status meta-status-agent", ownerLabel));
+      }
+      const msgCount = thread.message_count ?? (thread.messages?.length || 0);
+      if (msgCount > 0) {
+        meta.append(el("span", "meta-text", `${msgCount} ${msgCount === 1 ? "post" : "posts"}`));
       }
     }
 
     mainBtn.append(top);
     if (meta.childNodes.length > 0) mainBtn.append(meta);
-    if (thread.summary) {
-      mainBtn.append(el("p", "thread-summary", thread.summary));
+    const previewText = thread.summary || thread.last_message_preview;
+    if (previewText) {
+      mainBtn.append(el("p", "thread-summary", previewText));
     }
     topWrap.append(mainBtn);
 
@@ -1207,10 +1361,53 @@ function renderArtifactForThread(thread) {
   return null;
 }
 
+function buildAuditEventNodes(ev) {
+  const actor = ev.actor_handle || ev.actor || "system";
+  const isAgent = ev.via !== "human";
+  const actorNode = el("span", isAgent ? "forum-author-agent" : "forum-author-inline", actor);
+  let verb = `${ev.action || "updated thread"}`;
+  try {
+    const parsed = JSON.parse(ev.detail || "{}");
+    switch (parsed.cmd) {
+      case "agent_claim":
+        verb = "claimed this thread";
+        break;
+      case "agent_renew":
+        verb = "renewed lease";
+        break;
+      case "agent_ask_human":
+        verb = "requested human input";
+        break;
+      case "agent_handoff":
+      case "human_handoff": {
+        const tgt = parsed.next_target;
+        const label = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+        verb = `handed off to ${label}`;
+        break;
+      }
+      case "human_approve":
+        verb = "approved";
+        break;
+      case "human_snooze":
+        verb = "snoozed this thread";
+        break;
+      case "agent_settle":
+      case "human_settle":
+        verb = "settled this thread";
+        break;
+      default:
+        verb = "updated thread";
+    }
+  } catch {
+    // Keep fallback verb.
+  }
+  return [actorNode, document.createTextNode(` ${verb}`)];
+}
+
 function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (!thread) {
     const missing = el("div", "empty-state");
-    missing.append(el("p", null, "Select a thread to preview."));
+    missing.append(el("p", null, "Select a thread to read."));
     if (showBackButton) {
       const back = el("button", "btn btn-secondary", "Back to queue");
       back.type = "button";
@@ -1224,15 +1421,10 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   const wrap = el("div", "thread-detail");
   const isTrashed = thread.trashed_at != null;
 
+  // Forum Header
+  const header = el("header", "forum-header");
   const toolbar = el("div", "thread-toolbar");
-  if (showBackButton) {
-    const backBtn = el("button", "btn btn-quiet", "Back");
-    backBtn.type = "button";
-    backBtn.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
-    toolbar.append(backBtn);
-  } else {
-    toolbar.append(el("h2", "thread-detail-title", thread.title));
-  }
+  toolbar.append(el("h2", "thread-detail-title", thread.title));
 
   const cmdGroup = el("div", "thread-commands");
   if (isTrashed) {
@@ -1268,7 +1460,9 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     snoozeBtn.type = "button";
     snoozeBtn.addEventListener("click", () => void runThreadCommand(thread.id, "snooze"));
 
-    const settleBtn = el("button", "btn btn-primary", "Settle");
+    // Keep terracotta focal accent on pending approval submit; use secondary for Settle until approved.
+    const settleCls = thread.record?.approval?.pending ? "btn btn-secondary" : "btn btn-primary";
+    const settleBtn = el("button", settleCls, "Settle");
     settleBtn.type = "button";
     settleBtn.addEventListener("click", () => void runThreadCommand(thread.id, "settle"));
 
@@ -1279,74 +1473,314 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     cmdGroup.append(snoozeBtn, settleBtn, trashBtn);
   }
   toolbar.append(cmdGroup);
-  wrap.append(toolbar);
+  header.append(toolbar);
 
+  // Forum Phase & Participant Strip
+  const metaRow = el("div", "forum-header-meta");
+  const phaseStrip = el("div", "forum-phase-strip");
+  const phase = thread.record?.state?.phase || "inbox";
   if (isTrashed) {
-    const meta = el("div", "thread-meta-bar");
-    meta.append(el("span", "meta-status meta-status-danger", formatPurgeCountdown(thread.purge_at)));
-    wrap.append(meta);
-  } else if (thread.record?.approval?.approved_by === "human") {
-    const meta = el("div", "thread-meta-bar");
-    meta.append(el("span", "meta-status meta-status-approved", "Approved"));
-    wrap.append(meta);
-  } else if (thread.record?.approval?.pending) {
-    const meta = el("div", "thread-meta-bar");
-    meta.append(el("span", "meta-status meta-status-approval", "Needs approval"));
-    wrap.append(meta);
+    phaseStrip.append(el("span", "phase-tag phase-tag-danger", formatPurgeCountdown(thread.purge_at)));
+  } else {
+    if (thread.record?.approval?.approved_by === "human") {
+      phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Approved"));
+    } else if (thread.record?.approval?.pending) {
+      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Needs your approval"));
+    } else if (phase === "inbox") {
+      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Needs you"));
+    } else if (phase === "working") {
+      const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
+      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Working · ${ownerLabel}`));
+    } else if (phase === "waiting_agent") {
+      const tgt = thread.record?.state?.target;
+      const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Waiting · ${tgtLabel}`));
+    } else if (phase === "snoozed") {
+      phaseStrip.append(el("span", "phase-tag", "Snoozed"));
+    } else if (phase === "settled") {
+      phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Settled"));
+    }
   }
+  const postCount = (thread.messages || []).length;
+  if (thread.artifact && postCount > 0) {
+    const jumpLink = el("a", "meta-text forum-jump-link", `${postCount} ${postCount === 1 ? "post" : "posts"} ↓`);
+    jumpLink.href = "#forum-stream";
+    phaseStrip.append(jumpLink);
+  }
+  metaRow.append(phaseStrip);
+
+  const participants = Array.isArray(thread.participants) && thread.participants.length > 0
+    ? thread.participants
+    : (() => {
+        const map = new Map();
+        for (const m of thread.messages || []) {
+          const h = m.author_handle || m.author || "unknown";
+          if (!map.has(h)) map.set(h, m.via || "agent");
+        }
+        return [...map.entries()].map(([handle, via]) => ({ handle, via }));
+      })();
+  if (participants.length > 0) {
+    const pStrip = el("div", "participant-strip");
+    const avatars = el("div", "participant-avatars");
+    for (const p of participants.slice(0, 6)) {
+      const av = createAvatarNode(p.handle, p.via, 20);
+      av.setAttribute("title", `${p.handle} (${p.via === "human" ? "Human" : "Agent"})`);
+      avatars.append(av);
+    }
+    pStrip.append(avatars, el("span", "meta-text", `${participants.length} ${participants.length === 1 ? "participant" : "participants"}`));
+    metaRow.append(pStrip);
+  }
+  header.append(metaRow);
+  wrap.append(header);
 
   const artifactNode = renderArtifactForThread(thread);
   if (artifactNode) {
     wrap.append(artifactNode);
   }
 
-  const msgSection = el("section", "messages-section");
-  msgSection.append(el("h3", "section-heading", "Messages"));
+  // Chronological Forum Stream (messages interleaved with quiet audit events)
+  const stream = el("section", "forum-stream");
+  stream.id = "forum-stream";
+  stream.setAttribute("aria-label", "Discussion");
 
-  const msgList = el("div", "message-list");
+  const timelineItems = [];
   for (const m of thread.messages || []) {
-    const item = el("article", "message-card");
-    const mHead = el("div", "message-head");
-    mHead.append(
-      el("strong", "message-author", m.author || "unknown"),
-      el("span", "meta-text", formatAge(m.created_at)),
-    );
-    item.append(mHead, el("p", "message-body", formatMessageBody(m.body)));
-    msgList.append(item);
+    timelineItems.push({ kind: "message", at: m.created_at || 0, data: m });
   }
-  if ((thread.messages || []).length === 0) {
-    msgList.append(el("p", "meta-text", "No messages yet."));
+  for (const ev of thread.events || []) {
+    timelineItems.push({ kind: "event", at: ev.at || 0, data: ev });
   }
-  msgSection.append(msgList);
+  timelineItems.sort((a, b) => a.at - b.at);
 
+  const handleToggleReaction = async (msgId, emoji) => {
+    try {
+      const res = await api.toggleReaction(thread.id, msgId, emoji);
+      openPickerMsgId = null;
+      const latest = state.threads.find((t) => t.id === thread.id) || thread;
+      const nextMsgs = (latest.messages || []).map((m) =>
+        m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
+      );
+      lastDetailSig = null;
+      dispatch({
+        type: "THREAD_UPSERT",
+        thread: { ...latest, messages: nextMsgs },
+      });
+    } catch (err) {
+      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
+    }
+  };
+
+  for (const item of timelineItems) {
+    if (item.kind === "event") {
+      const divider = el("div", "forum-event-divider");
+      const text = el("span", "forum-event-text");
+      text.append(...buildAuditEventNodes(item.data), el("span", "mono-meta", formatAge(item.data.at)));
+      divider.append(text);
+      stream.append(divider);
+      continue;
+    }
+
+    const m = item.data;
+    const isHuman = m.via === "human";
+    const handle = m.author_handle || m.author || "unknown";
+    const post = el("article", `forum-post ${isHuman ? "forum-post-human" : "forum-post-agent"}`);
+    post.dataset.messageId = m.id;
+
+    const gutter = el("div", "forum-post-gutter");
+    const av = createAvatarNode(handle, m.via, 32);
+    av.setAttribute("title", `${handle} (${isHuman ? "Human" : "Agent"})`);
+    gutter.append(av);
+
+    const main = el("div", "forum-post-main");
+    const head = el("div", "forum-post-head");
+    head.append(
+      el("span", `forum-author ${isHuman ? "" : "forum-author-agent"}`, handle),
+      el("span", "mono-meta", formatAge(m.created_at)),
+    );
+
+    const bodyNode = el("div", "forum-post-body");
+    bodyNode.append(renderMarkdownFragment(m.body));
+
+    const foot = el("div", "forum-post-foot");
+    const reactBar = el("div", "forum-reactions");
+
+    for (const rx of m.reactions || []) {
+      const pill = el("button", `reaction-pill ${rx.reacted_by_me ? "is-mine" : ""}`);
+      pill.type = "button";
+      pill.title = (rx.handles || []).join(", ");
+      pill.setAttribute("aria-pressed", rx.reacted_by_me ? "true" : "false");
+      pill.append(document.createTextNode(`${rx.emoji} ${rx.count}`));
+      pill.addEventListener("click", () => void handleToggleReaction(m.id, rx.emoji));
+      reactBar.append(pill);
+    }
+
+    if (!isTrashed) {
+      const addBtn = el("button", "reaction-add-btn", "+");
+      addBtn.type = "button";
+      addBtn.setAttribute("aria-label", "Add reaction");
+      addBtn.addEventListener("click", () => {
+        openPickerMsgId = openPickerMsgId === m.id ? null : m.id;
+        lastDetailSig = null;
+        render();
+      });
+      reactBar.append(addBtn);
+
+      if (openPickerMsgId === m.id) {
+        const picker = el("div", "reaction-picker");
+        picker.setAttribute("role", "group");
+        picker.setAttribute("aria-label", "Choose reaction");
+        for (const em of QUICK_REACTIONS) {
+          const choice = el("button", "reaction-choice", em);
+          choice.type = "button";
+          choice.setAttribute("aria-label", `React with ${em}`);
+          choice.addEventListener("click", () => void handleToggleReaction(m.id, em));
+          picker.append(choice);
+        }
+        reactBar.append(picker);
+      }
+    }
+
+    foot.append(reactBar);
+
+    const readers = Array.isArray(m.read_by) ? m.read_by : [];
+    if (readers.length > 0) {
+      const readBox = el("div", "forum-read-receipts");
+      const miniAvatars = el("span", "participant-avatars");
+      const nameNodes = [document.createTextNode("Read by ")];
+      readers.forEach((r, idx) => {
+        const rHandle = r.handle || r.principal_id;
+        if (idx < 4) {
+          const mini = createAvatarNode(rHandle, r.via, 16);
+          mini.setAttribute("title", rHandle);
+          miniAvatars.append(mini);
+        }
+        if (idx > 0) nameNodes.push(document.createTextNode(", "));
+        nameNodes.push(el("span", r.via === "human" ? null : "forum-author-agent", rHandle));
+      });
+      const labelSpan = el("span", null);
+      labelSpan.append(...nameNodes);
+      readBox.append(miniAvatars, labelSpan);
+      foot.append(readBox);
+    }
+
+    main.append(head, bodyNode, foot);
+    post.append(gutter, main);
+    stream.append(post);
+  }
+
+  if (timelineItems.length === 0) {
+    stream.append(el("p", "meta-text", "No posts yet."));
+  }
+  wrap.append(stream);
+
+  // Multi-line Markdown Forum Composer
   if (!isTrashed) {
-    const replyForm = el("form", "reply-form");
-    const replyInput = el("input", "text-input");
-    replyInput.type = "text";
-    replyInput.placeholder = "Write a reply";
+    const composer = el("form", "forum-composer");
+    const viewerHandle = state.viewer?.handle || "owner";
+    const viewerVia = state.viewer?.via || "human";
+    composer.append(createAvatarNode(viewerHandle, viewerVia, 32));
+
+    const box = el("div", "forum-composer-box");
+    const replyInput = el("textarea", "text-area");
+    replyInput.rows = 3;
+    replyInput.placeholder = "Write a reply (Markdown supported)";
     replyInput.setAttribute("aria-label", "Reply to thread");
-    const replyBtn = el("button", "btn btn-secondary", "Send");
-    replyBtn.type = "submit";
-    replyForm.append(replyInput, replyBtn);
-    replyForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
+
+    const submitReply = async () => {
       const text = replyInput.value.trim();
       if (!text) return;
       try {
-        const msg = await api.postMessage(thread.id, text);
+        const msg = await api.postMessage(thread.id, text, "comment");
+        const latest = state.threads.find((t) => t.id === thread.id) || thread;
+        lastDetailSig = null;
         dispatch({
           type: "THREAD_UPSERT",
-          thread: { ...thread, messages: [...(thread.messages || []), msg] },
+          thread: {
+            ...latest,
+            messages: [...(latest.messages || []), msg],
+            message_count: (latest.messages?.length || 0) + 1,
+            unread_for_human: false,
+          },
         });
         replyInput.value = "";
       } catch (err) {
         dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reply failed." });
       }
+    };
+
+    replyInput.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        void submitReply();
+      }
     });
-    msgSection.append(replyForm);
+
+    const composerFoot = el("div", "forum-composer-foot");
+    composerFoot.append(el("span", "mono-meta", "⌘Enter to send"));
+    const replyBtn = el("button", "btn btn-primary", "Reply");
+    replyBtn.type = "submit";
+    composerFoot.append(replyBtn);
+
+    box.append(replyInput, composerFoot);
+    composer.append(box);
+    composer.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void submitReply();
+    });
+    wrap.append(composer);
   }
 
-  wrap.append(msgSection);
+  dom.mainContent.replaceChildren(wrap);
+}
+
+function renderPeersView() {
+  dom.workspacePane.classList.remove("is-split");
+  dom.listPane.hidden = true;
+  dom.detailPane.hidden = false;
+  dom.calmMount.hidden = true;
+  dom.calmMount.replaceChildren();
+  dom.mainContent.hidden = false;
+  lastDetailSig = "peers";
+
+  const wrap = el("div", "peers-view");
+  const peers = Array.isArray(state.peers) ? state.peers : [];
+
+  if (peers.length === 0) {
+    wrap.append(el("div", "empty-state", "No agent peers are registered."));
+    dom.mainContent.replaceChildren(wrap);
+    return;
+  }
+
+  const list = el("div", "peers-list");
+  for (const p of peers) {
+    const row = el("div", "peer-row");
+    const idCol = el("div", "peer-identity");
+    const handle = p.handle || p.name || p.address;
+    idCol.append(createAvatarNode(handle, "agent", 32));
+
+    const metaCol = el("div", "peer-meta-col");
+    metaCol.append(
+      el("span", "peer-handle", handle),
+      el("span", "meta-text", `${p.address} · ${p.cwd || "."}`),
+    );
+    idCol.append(metaCol);
+
+    const right = el("div", "forum-phase-strip");
+    const statusCls =
+      p.status === "online"
+        ? "peer-status-online"
+        : p.status === "stale"
+          ? "peer-status-stale"
+          : "peer-status-offline";
+    right.append(
+      el("span", `peer-status-pill ${statusCls}`, p.status || "offline"),
+      el("span", "mono-meta", formatAge(p.last_seen_at)),
+    );
+
+    row.append(idCol, right);
+    list.append(row);
+  }
+  wrap.append(list);
   dom.mainContent.replaceChildren(wrap);
 }
 
@@ -1398,21 +1832,25 @@ function renderWorkspaceQueueOrThread() {
   const list = visibleThreads(state);
   const inboxZero = bucket === "inbox" && list.length === 0;
 
+  // Full-bleed quiet calm watercolor when Needs you has zero items (desktop AND mobile).
+  if (inboxZero) {
+    dom.workspacePane.classList.remove("is-split");
+    dom.listPane.hidden = true;
+    dom.listContent.replaceChildren();
+    dom.bulkBar.hidden = true;
+    dom.detailPane.hidden = false;
+    dom.mainContent.replaceChildren();
+    dom.mainContent.hidden = true;
+    lastDetailSig = "calm";
+    calm.renderInto(dom.calmMount, state.calm);
+    return;
+  }
+
   if (wide) {
     dom.workspacePane.classList.add("is-split");
     dom.listPane.hidden = false;
     dom.detailPane.hidden = false;
     renderThreadList(bucket);
-
-    if (inboxZero) {
-      lastDetailSig = "calm";
-      dom.mainContent.replaceChildren();
-      dom.mainContent.hidden = true;
-      calm.renderInto(dom.calmMount, state.calm, {
-        onNextPainting: () => calm.nextPainting(),
-      });
-      return;
-    }
 
     dom.calmMount.hidden = true;
     dom.calmMount.replaceChildren();
@@ -1424,9 +1862,11 @@ function renderWorkspaceQueueOrThread() {
       id: thread?.id || null,
       artifact: thread?.artifact || null,
       messages: thread?.messages || null,
+      events: thread?.events || null,
       record: thread?.record || null,
       trashed_at: thread?.trashed_at || null,
       purge: pendingPurgeId,
+      picker: openPickerMsgId,
       wide: true,
     };
     const unchanged =
@@ -1436,9 +1876,11 @@ function renderWorkspaceQueueOrThread() {
       lastDetailSig.id === sig.id &&
       lastDetailSig.artifact === sig.artifact &&
       lastDetailSig.messages === sig.messages &&
+      lastDetailSig.events === sig.events &&
       lastDetailSig.record === sig.record &&
       lastDetailSig.trashed_at === sig.trashed_at &&
       lastDetailSig.purge === sig.purge &&
+      lastDetailSig.picker === sig.picker &&
       lastDetailSig.wide === sig.wide;
     if (!unchanged) {
       lastDetailSig = sig;
@@ -1457,18 +1899,6 @@ function renderWorkspaceQueueOrThread() {
     dom.mainContent.hidden = false;
     lastDetailSig = null;
     renderThreadDetailIntoMain(activeThreadOf(state), { showBackButton: true });
-    return;
-  }
-
-  if (inboxZero) {
-    dom.listPane.hidden = true;
-    dom.detailPane.hidden = false;
-    dom.mainContent.replaceChildren();
-    dom.mainContent.hidden = true;
-    lastDetailSig = "calm";
-    calm.renderInto(dom.calmMount, state.calm, {
-      onNextPainting: () => calm.nextPainting(),
-    });
     return;
   }
 
@@ -1938,6 +2368,8 @@ function render() {
 
   if (state.view.tag === "Queue" || state.view.tag === "Thread") {
     renderWorkspaceQueueOrThread();
+  } else if (state.view.tag === "Peers") {
+    renderPeersView();
   } else if (state.view.tag === "Search") {
     renderSearchView();
   } else if (state.view.tag === "Settings") {
@@ -1994,6 +2426,7 @@ function attachPaneResizer() {
 }
 
 // Event bindings
+dom.mobileBackBtn?.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
 dom.menuBtn.addEventListener("click", () => dispatch({ type: "DRAWER_TOGGLE" }));
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
@@ -2001,6 +2434,45 @@ dom.searchNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH",
 dom.headerSearchBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.headerPaletteBtn.addEventListener("click", () => dispatch({ type: "PALETTE_OPEN" }));
 dom.paletteCloseBtn.addEventListener("click", () => dispatch({ type: "PALETTE_CLOSE" }));
+dom.newThreadBtn?.addEventListener("click", () => dispatch({ type: "COMPOSER_OPEN" }));
+dom.composerCloseBtn?.addEventListener("click", () => dispatch({ type: "COMPOSER_CLOSE" }));
+dom.composerCancelBtn?.addEventListener("click", () => dispatch({ type: "COMPOSER_CLOSE" }));
+dom.composerBackdrop?.addEventListener("click", (e) => {
+  if (e.target === dom.composerBackdrop) dispatch({ type: "COMPOSER_CLOSE" });
+});
+dom.composerForm?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = dom.composerTitle.value.trim();
+  const body = dom.composerBody.value.trim();
+  const route = dom.composerRoute.value || "waiting_agent:any";
+  if (!title) return;
+  const [phasePart, targetPart] = route.split(":");
+  const initial_phase = phasePart === "inbox" ? "inbox" : "waiting_agent";
+  const target =
+    initial_phase === "waiting_agent"
+      ? targetPart && targetPart !== "any"
+        ? { agent: targetPart }
+        : "any"
+      : null;
+  try {
+    const created = await api.createThread({ title, body, target, initial_phase });
+    dom.composerTitle.value = "";
+    dom.composerBody.value = "";
+    dispatch({ type: "COMPOSER_CLOSE" });
+    dispatch({ type: "THREAD_UPSERT", thread: created });
+    const nextBucket = bucketOfThread(created);
+    dispatch({ type: "NAVIGATE_BUCKET", bucket: nextBucket });
+    if (isWideViewport()) {
+      dispatch({ type: "SELECT_THREAD", id: created.id });
+    } else {
+      dispatch({ type: "OPEN_THREAD", id: created.id });
+    }
+    dispatch({ type: "NOTICE_INFO", text: "Created thread." });
+  } catch (err) {
+    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to create thread." });
+  }
+});
+
 dom.settingsNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SETTINGS" }));
 dom.syncBadge.addEventListener("click", () => {
   if (state.sync.tag === "AuthRequired") {

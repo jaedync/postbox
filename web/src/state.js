@@ -1,11 +1,21 @@
-// Explicit closed UI state machine for Postbox Web PWA.
+// Explicit closed UI state machine for Postbox Web PWA (Human + Agent Forum).
 // All view, calm watercolor, sync, palette, and notice lifecycles use tagged unions.
 
-export const BUCKETS = Object.freeze(["inbox", "working", "snoozed", "settled", "trash"]);
+export const HUMAN_BUCKETS = Object.freeze(["inbox", "all", "snoozed", "settled", "trash"]);
+export const AGENT_BUCKETS = Object.freeze(["working", "waiting_agent"]);
+export const BUCKETS = Object.freeze([
+  "inbox",
+  "all",
+  "working",
+  "waiting_agent",
+  "snoozed",
+  "settled",
+  "trash",
+]);
 export const THEMES = Object.freeze(["system", "light", "dark"]);
 export const MIN_LIST_WIDTH = 260;
 export const MAX_LIST_WIDTH = 520;
-export const DEFAULT_LIST_WIDTH = 340;
+export const DEFAULT_LIST_WIDTH = 360;
 
 const BUCKET_SET = new Set(BUCKETS);
 const THEME_SET = new Set(THEMES);
@@ -25,9 +35,12 @@ export function createInitialState(overrides = {}) {
     sync: { tag: "Idle" },
     notice: { tag: "None" },
     palette: { tag: "Closed" },
+    composerOpen: false,
     drawerOpen: false,
     theme,
     listWidth: clampListWidth(overrides.listWidth),
+    viewer: null,
+    peers: [],
     threads: [],
     trashedThreads: [],
     selectedIndex: 0,
@@ -70,8 +83,9 @@ export function bucketOfThread(thread) {
     case "inbox":
       return "inbox";
     case "working":
-    case "waiting_agent":
       return "working";
+    case "waiting_agent":
+      return "waiting_agent";
     case "snoozed":
       return "snoozed";
     case "settled":
@@ -81,10 +95,37 @@ export function bucketOfThread(thread) {
   }
 }
 
+export function needsHumanAttention(thread) {
+  if (!thread || thread.trashed_at != null) return false;
+  const phase = thread.record?.state?.phase;
+  if (phase === "settled" || phase === "snoozed") return false;
+  if (phase === "inbox") return true;
+  if (thread.record?.approval?.pending === true) return true;
+  return false;
+}
+
 export function bucketCounts(threads, trashedThreads = []) {
-  const counts = { inbox: 0, working: 0, snoozed: 0, settled: 0, trash: 0 };
+  const counts = {
+    inbox: 0,
+    all: 0,
+    working: 0,
+    waiting_agent: 0,
+    snoozed: 0,
+    settled: 0,
+    trash: 0,
+  };
   for (const thread of threads || []) {
-    counts[bucketOfThread(thread)] += 1;
+    if (!thread || thread.trashed_at != null) continue;
+    counts.all += 1;
+    const b = bucketOfThread(thread);
+    if (b === "inbox") {
+      counts.inbox += 1;
+    } else {
+      if (b in counts) counts[b] += 1;
+      if (needsHumanAttention(thread)) {
+        counts.inbox += 1;
+      }
+    }
   }
   for (const trashed of trashedThreads || []) {
     if (trashed) counts.trash += 1;
@@ -99,9 +140,16 @@ export function visibleThreads(state) {
       (a, b) => (b.trashed_at || b.updated_at || 0) - (a.trashed_at || a.updated_at || 0),
     );
   }
-  return (state.threads || [])
-    .filter((t) => bucketOfThread(t) === bucket)
-    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+  const active = (state.threads || []).filter((t) => t && t.trashed_at == null);
+  let filtered;
+  if (bucket === "all") {
+    filtered = active;
+  } else if (bucket === "inbox") {
+    filtered = active.filter((t) => needsHumanAttention(t));
+  } else {
+    filtered = active.filter((t) => bucketOfThread(t) === bucket);
+  }
+  return [...filtered].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
 }
 
 export function activeThreadOf(state) {
@@ -172,6 +220,12 @@ export function reduce(state, action) {
   if (!action || typeof action.type !== "string") return state;
 
   switch (action.type) {
+    case "VIEWER_LOADED":
+      return { ...state, viewer: action.viewer || null };
+
+    case "PEERS_LOADED":
+      return { ...state, peers: Array.isArray(action.peers) ? [...action.peers] : [] };
+
     case "THREADS_LOADED": {
       const prevById = new Map(state.threads.map((t) => [t.id, t]));
       const threads = Array.isArray(action.threads)
@@ -183,6 +237,9 @@ export function reduce(state, action) {
               artifact_id: incoming.artifact_id ?? prev.artifact_id,
               artifact: incoming.artifact ?? prev.artifact,
               messages: incoming.messages ?? prev.messages,
+              events: incoming.events ?? prev.events,
+              reads: incoming.reads ?? prev.reads,
+              participants: incoming.participants ?? prev.participants,
             };
           })
         : [];
@@ -307,11 +364,22 @@ export function reduce(state, action) {
         lastBucket: action.bucket,
         drawerOpen: false,
         palette: { tag: "Closed" },
+        composerOpen: false,
         selectedIndex: 0,
         activeThreadId: null,
         selectedIds: [],
       };
       return syncQueueSelection(next, false);
+    }
+
+    case "OPEN_PEERS": {
+      return {
+        ...state,
+        view: { tag: "Peers" },
+        drawerOpen: false,
+        palette: { tag: "Closed" },
+        composerOpen: false,
+      };
     }
 
     case "SELECT_THREAD": {
@@ -333,7 +401,12 @@ export function reduce(state, action) {
         state.threads.find((t) => t.id === action.id) ||
         state.trashedThreads.find((t) => t.id === action.id) ||
         null;
-      const nextBucket = found ? bucketOfThread(found) : state.lastBucket;
+      const nextBucket =
+        state.lastBucket === "all" && found && found.trashed_at == null
+          ? "all"
+          : found
+            ? bucketOfThread(found)
+            : state.lastBucket;
       const next = {
         ...state,
         view: { tag: "Thread", id: action.id },
@@ -341,6 +414,7 @@ export function reduce(state, action) {
         activeThreadId: action.id,
         drawerOpen: false,
         palette: { tag: "Closed" },
+        composerOpen: false,
       };
       const list = visibleThreads(next);
       const idx = list.findIndex((t) => t.id === action.id);
@@ -356,6 +430,7 @@ export function reduce(state, action) {
         view: { tag: "Search", query: typeof action.query === "string" ? action.query : "" },
         drawerOpen: false,
         palette: { tag: "Closed" },
+        composerOpen: false,
       };
     }
 
@@ -380,10 +455,20 @@ export function reduce(state, action) {
         view: { tag: "Settings" },
         drawerOpen: false,
         palette: { tag: "Closed" },
+        composerOpen: false,
       };
     }
 
+    case "COMPOSER_OPEN":
+      return { ...state, composerOpen: true, drawerOpen: false, palette: { tag: "Closed" } };
+
+    case "COMPOSER_CLOSE":
+      return state.composerOpen ? { ...state, composerOpen: false } : state;
+
     case "CLOSE_OR_BACK": {
+      if (state.composerOpen) {
+        return { ...state, composerOpen: false };
+      }
       if (state.palette.tag === "Open") {
         return { ...state, palette: { tag: "Closed" } };
       }
@@ -449,7 +534,9 @@ export function reduce(state, action) {
     }
 
     case "PALETTE_OPEN":
-      return state.palette.tag === "Open" ? state : { ...state, palette: { tag: "Open" }, drawerOpen: false };
+      return state.palette.tag === "Open"
+        ? state
+        : { ...state, palette: { tag: "Open" }, drawerOpen: false, composerOpen: false };
 
     case "PALETTE_CLOSE":
       return state.palette.tag === "Closed" ? state : { ...state, palette: { tag: "Closed" } };
@@ -459,6 +546,7 @@ export function reduce(state, action) {
         ...state,
         palette: state.palette.tag === "Open" ? { tag: "Closed" } : { tag: "Open" },
         drawerOpen: false,
+        composerOpen: false,
       };
 
     case "DRAWER_TOGGLE":
@@ -541,6 +629,11 @@ export function mapKeyToAction(state, keyEvent) {
     return { type: "PALETTE_TOGGLE" };
   }
 
+  if (state.composerOpen) {
+    if (key === "Escape") return { type: "COMPOSER_CLOSE" };
+    return null;
+  }
+
   if (state.palette?.tag === "Open") {
     if (key === "Escape") return { type: "PALETTE_CLOSE" };
     return null;
@@ -561,6 +654,9 @@ export function mapKeyToAction(state, keyEvent) {
   }
   if (key === "/") {
     return { type: "OPEN_SEARCH", query: "" };
+  }
+  if (key === "c") {
+    return { type: "COMPOSER_OPEN" };
   }
 
   if (state.view.tag === "Queue") {

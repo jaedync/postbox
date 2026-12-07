@@ -227,6 +227,7 @@ test("MCP stdio JSON-RPC handles initialize, tools/list, invalid tool, and parse
 
   const list = await mcp.request("tools/list");
   const names = list.result.tools.map((tool) => tool.name);
+  assert.equal(names.length, 19);
   for (const expected of [
     "postbox_status",
     "postbox_open_ui",
@@ -237,6 +238,16 @@ test("MCP stdio JSON-RPC handles initialize, tools/list, invalid tool, and parse
     "postbox_send",
     "postbox_ask",
     "postbox_reply",
+    "postbox_peers",
+    "postbox_post",
+    "postbox_claim",
+    "postbox_handoff",
+    "postbox_snooze",
+    "postbox_settle",
+    "postbox_search",
+    "postbox_whoami",
+    "postbox_react",
+    "postbox_mark_read",
   ]) {
     assert.ok(names.includes(expected), `missing tool ${expected}`);
   }
@@ -461,10 +472,73 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
   const askDoneData = JSON.parse(askDone.result.content[0].text);
   assert.equal(askDoneData.reply, "all green");
 
+  // 7. Forum & identity MCP tools: whoami, post, react, mark_read, search, peers, settle.
+  const whoamiResp = await mcp.request("tools/call", { name: "postbox_whoami", arguments: {} });
+  assert.equal(whoamiResp.result.isError, undefined, JSON.stringify(whoamiResp.result));
+  const whoami = JSON.parse(whoamiResp.result.content[0].text);
+  assert.ok(whoami.handle && whoami.handle.length > 0);
+
+  const postResp = await mcp.request("tools/call", {
+    name: "postbox_post",
+    arguments: { title: "Forum MCP Thread", body: "Checking forum reactions and read receipts." },
+  });
+  assert.equal(postResp.result.isError, undefined, JSON.stringify(postResp.result));
+  const posted = JSON.parse(postResp.result.content[0].text);
+  assert.ok(posted.thread?.id && posted.message?.id);
+
+  const reactResp = await mcp.request("tools/call", {
+    name: "postbox_react",
+    arguments: { thread_id: posted.thread.id, message_id: posted.message.id, emoji: "👍" },
+  });
+  assert.equal(reactResp.result.isError, undefined, JSON.stringify(reactResp.result));
+  const reactData = JSON.parse(reactResp.result.content[0].text);
+  assert.equal(reactData.toggled, true);
+  assert.equal(reactData.reactions[0].emoji, "👍");
+
+  const readResp = await mcp.request("tools/call", {
+    name: "postbox_mark_read",
+    arguments: { thread_id: posted.thread.id, last_read_message_id: posted.message.id },
+  });
+  assert.equal(readResp.result.isError, undefined, JSON.stringify(readResp.result));
+
+  const searchResp = await mcp.request("tools/call", {
+    name: "postbox_search",
+    arguments: { query: "reactions" },
+  });
+  assert.equal(searchResp.result.isError, undefined, JSON.stringify(searchResp.result));
+  const searchData = JSON.parse(searchResp.result.content[0].text);
+  assert.ok(searchData.hits.some((h) => h.thread_id === posted.thread.id));
+
+  const peersResp = await mcp.request("tools/call", { name: "postbox_peers", arguments: {} });
+  assert.equal(peersResp.result.isError, undefined, JSON.stringify(peersResp.result));
+
+  const settleResp = await mcp.request("tools/call", {
+    name: "postbox_settle",
+    arguments: { thread_id: posted.thread.id },
+  });
+  assert.equal(settleResp.result.isError, undefined, JSON.stringify(settleResp.result));
+
   // Clean teardown stops managed daemon and removes PID file.
   const stopped = await stopManagedDaemon(dataDir);
   assert.equal(stopped, true);
   assert.equal(fs.existsSync(path.join(dataDir, "postbox.pid")), false);
+});
+
+test("Antigravity plugin bundles exact synced MCP server, daemon, skill, and brand logo", () => {
+  const repoRoot = path.resolve(import.meta.dirname, "../../..");
+  const pairs = [
+    ["plugins/claude-code/mcp/server.mjs", "plugins/antigravity/mcp/server.mjs"],
+    ["plugins/claude-code/mcp/daemon.mjs", "plugins/antigravity/mcp/daemon.mjs"],
+    ["skill/postbox/SKILL.md", "plugins/antigravity/skills/postbox/SKILL.md"],
+    ["web/icon.svg", "plugins/antigravity/assets/logo.svg"],
+  ];
+  for (const [src, dst] of pairs) {
+    assert.equal(
+      fs.readFileSync(path.join(repoRoot, dst), "utf8"),
+      fs.readFileSync(path.join(repoRoot, src), "utf8"),
+      `${dst} must stay byte-identical to ${src}`,
+    );
+  }
 });
 
 test("remote hub mode: POSTBOX_SERVER never spawns a local daemon", async (t) => {

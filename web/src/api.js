@@ -7,6 +7,8 @@ const SSE_EVENT_NAMES = [
   "thread_created",
   "thread_state_changed",
   "thread_reply",
+  "message_reaction",
+  "thread_read",
   "form_answered",
   "artifact_reviewed",
   "peer_message",
@@ -244,15 +246,62 @@ function buildDemoFixtures() {
         },
         created_at: now - 3600,
         updated_at: now - 180,
+        message_count: 2,
+        unread_for_human: true,
+        last_message_preview: "All 142 unit and conformance tests passed. Awaiting human sign-off.",
         messages: [
+          {
+            id: "m-0",
+            via: "human",
+            author: "owner",
+            author_handle: "owner",
+            kind: "comment",
+            body: "Run the full verification suite and attach the promotion checklist once every check is green.",
+            created_at: now - 1800,
+            reactions: [{ emoji: "👀", count: 1, handles: ["cedar-finch"], reacted_by_me: false }],
+            read_by: [{ principal_id: "release-bot", handle: "cedar-finch", via: "agent", read_at: now - 1700 }],
+          },
           {
             id: "m-1",
             via: "agent",
             author: "release-bot",
+            author_handle: "cedar-finch",
             kind: "note",
-            body: "All 142 unit and conformance tests passed. Awaiting human sign-off.",
+            body: "All **142** unit and conformance tests passed across Rust, Web, and MCP.\n\n- Formal model TLC check: `2,428,146` states verified\n- Secret scan: `0` leaks\n\nAwaiting human sign-off in the form above.",
             created_at: now - 200,
+            reactions: [
+              { emoji: "👍", count: 1, handles: ["cobalt-wren"], reacted_by_me: false },
+            ],
+            read_by: [
+              { principal_id: "owner", handle: "owner", via: "human", read_at: now - 90 },
+              { principal_id: "agent-ci", handle: "cobalt-wren", via: "agent", read_at: now - 120 },
+            ],
           },
+        ],
+        events: [
+          {
+            id: 1,
+            at: now - 1600,
+            via: "agent",
+            actor: "release-bot",
+            actor_handle: "cedar-finch",
+            action: "command",
+            detail: '{"cmd":"agent_claim","agent":"cedar-finch"}',
+          },
+          {
+            id: 2,
+            at: now - 210,
+            via: "agent",
+            actor: "release-bot",
+            actor_handle: "cedar-finch",
+            action: "command",
+            detail: '{"cmd":"agent_ask_human","agent":"cedar-finch"}',
+          },
+        ],
+        participants: [
+          { handle: "owner", via: "human" },
+          { handle: "cedar-finch", via: "agent" },
+          { handle: "cobalt-wren", via: "agent" },
         ],
         artifact: {
           id: "art-form-1",
@@ -590,6 +639,38 @@ function buildDemoFixtures() {
         },
       },
     ],
+    peers: [
+      {
+        address: "release@agent-server",
+        name: "release",
+        machine: "agent-server",
+        handle: "cedar-finch",
+        status: "online",
+        transport: "local_unix",
+        cwd: "~/dev/postbox",
+        last_seen_at: now - 8,
+      },
+      {
+        address: "reviewer@agent-server",
+        name: "reviewer",
+        machine: "agent-server",
+        handle: "cobalt-wren",
+        status: "online",
+        transport: "local_unix",
+        cwd: "~/dev/postbox",
+        last_seen_at: now - 19,
+      },
+      {
+        address: "docs@workstation",
+        name: "docs",
+        machine: "workstation",
+        handle: "moss-kestrel",
+        status: "stale",
+        transport: "remote_http",
+        cwd: "~/dev/postbox",
+        last_seen_at: now - 95,
+      },
+    ],
     devices: [
       {
         user_code: "PB42-K9",
@@ -859,9 +940,123 @@ export function createApiClient({
             : [],
         };
       },
+      async getMe() {
+        return { principal_id: "owner", via: "human", scope: "human", handle: "owner" };
+      },
+      async listPeers() {
+        return structuredClone(db.peers || []);
+      },
+      async createThread({ title, slug, body = "", target = null, initial_phase = "waiting_agent" } = {}) {
+        const now = Math.floor(Date.now() / 1000);
+        const cleanTitle = String(title || "").trim();
+        if (!cleanTitle) throw new Error("Title is required");
+        const cleanSlug =
+          String(slug || "").trim() ||
+          cleanTitle
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "")
+            .slice(0, 48) ||
+          `thread-${now}`;
+        const id = `t-demo-${now}-${Math.floor(Math.random() * 1000)}`;
+        const state =
+          initial_phase === "inbox"
+            ? { phase: "inbox" }
+            : { phase: "waiting_agent", target: target || "any" };
+        const messages = body.trim()
+          ? [
+              {
+                id: `m-${now}`,
+                thread_id: id,
+                via: "human",
+                author: "owner",
+                author_handle: "owner",
+                kind: "comment",
+                body: body.trim(),
+                created_at: now,
+                reactions: [],
+                read_by: [{ principal_id: "owner", handle: "owner", via: "human", read_at: now }],
+              },
+            ]
+          : [];
+        const thread = {
+          id,
+          slug: cleanSlug,
+          title: cleanTitle,
+          record: { state, approval: { pending: false, approved_by: null } },
+          message_count: messages.length,
+          unread_for_human: false,
+          last_message_preview: body.trim() ? body.trim().slice(0, 140) : null,
+          created_at: now,
+          updated_at: now,
+          messages,
+          events: [],
+          participants: [{ handle: "owner", via: "human" }],
+        };
+        db.threads.unshift(thread);
+        return structuredClone(thread);
+      },
       async listMessages(threadId) {
-        const t = db.threads.find((x) => x.id === threadId) || db.trash.find((x) => x.id === threadId);
+        const t =
+          db.threads.find((x) => x.id === threadId) ||
+          db.trashedThreads.find((x) => x.id === threadId);
         return structuredClone(t?.messages || []);
+      },
+      async getThreadTimeline(threadId) {
+        const t =
+          db.threads.find((x) => x.id === threadId) ||
+          db.trashedThreads.find((x) => x.id === threadId);
+        return {
+          thread_id: threadId,
+          viewer_handle: "owner",
+          messages: structuredClone(t?.messages || []),
+          events: structuredClone(t?.events || []),
+          reads: structuredClone(t?.reads || []),
+          participants: structuredClone(t?.participants || []),
+        };
+      },
+      async toggleReaction(threadId, messageId, emoji) {
+        const t = db.threads.find((x) => x.id === threadId);
+        if (!t) throw new Error(`Thread ${threadId} not found`);
+        const msg = (t.messages || []).find((m) => m.id === messageId);
+        if (!msg) throw new Error(`Message ${messageId} not found`);
+        msg.reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
+        const existing = msg.reactions.find((r) => r.emoji === emoji);
+        let toggled = true;
+        if (existing) {
+          if (existing.reacted_by_me) {
+            existing.reacted_by_me = false;
+            existing.handles = existing.handles.filter((h) => h !== "owner");
+            existing.count = existing.handles.length;
+            toggled = false;
+            if (existing.count === 0) {
+              msg.reactions = msg.reactions.filter((r) => r.emoji !== emoji);
+            }
+          } else {
+            existing.reacted_by_me = true;
+            existing.handles = [...existing.handles, "owner"];
+            existing.count = existing.handles.length;
+          }
+        } else {
+          msg.reactions.push({ emoji, count: 1, handles: ["owner"], reacted_by_me: true });
+        }
+        return { message_id: messageId, toggled, handle: "owner", reactions: structuredClone(msg.reactions) };
+      },
+      async markThreadRead(threadId, lastReadMessageId = null) {
+        const t = db.threads.find((x) => x.id === threadId);
+        if (!t) return { thread_id: threadId, handle: "owner", reads: [] };
+        t.unread_for_human = false;
+        const now = Math.floor(Date.now() / 1000);
+        const lastId = lastReadMessageId || (t.messages?.length ? t.messages[t.messages.length - 1].id : null);
+        if (lastId) {
+          for (const m of t.messages || []) {
+            m.read_by = (m.read_by || []).filter((r) => r.handle !== "owner");
+            if (m.id === lastId) {
+              m.read_by.push({ principal_id: "owner", handle: "owner", via: "human", last_read_message_id: lastId, read_at: now });
+            }
+          }
+        }
+        return { thread_id: threadId, handle: "owner", reads: [{ principal_id: "owner", handle: "owner", via: "human", last_read_message_id: lastId, read_at: now }] };
       },
       async sendCommand(threadId, action) {
         const t = db.threads.find((x) => x.id === threadId);
@@ -881,29 +1076,27 @@ export function createApiClient({
         t.updated_at = now;
         return { next: structuredClone(t.record) };
       },
-      async listMessages(threadId) {
-      try {
-        const data = await requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`);
-        return Array.isArray(data) ? data : [];
-      } catch (err) {
-        if (err?.status === 404 || err?.status === 405) return [];
-        throw err;
-      }
-    },
-    async postMessage(threadId, body, kind = "note") {
+      async postMessage(threadId, body, kind = "comment") {
         const t = db.threads.find((x) => x.id === threadId);
         if (!t) throw new Error(`Thread ${threadId} not found`);
+        const now = Math.floor(Date.now() / 1000);
         const msg = {
           id: `m-${Date.now()}`,
+          thread_id: threadId,
           via: "human",
-          author: "you",
+          author: "owner",
+          author_handle: "owner",
           kind,
           body,
-          created_at: Math.floor(Date.now() / 1000),
+          created_at: now,
+          reactions: [],
+          read_by: [{ principal_id: "owner", handle: "owner", via: "human", read_at: now }],
         };
         t.messages = [...(t.messages || []), msg];
-        t.updated_at = msg.created_at;
-        return msg;
+        t.message_count = t.messages.length;
+        t.unread_for_human = false;
+        t.updated_at = now;
+        return structuredClone(msg);
       },
       async reviewHunk(artifactId, hunkId, action, artifactRev) {
         const t = findThreadByArtifact(artifactId);
@@ -1186,6 +1379,45 @@ export function createApiClient({
         body: JSON.stringify(body),
       });
     },
+    async getMe() {
+      try {
+        return await requestJson("/api/me");
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) return null;
+        throw err;
+      }
+    },
+    async listPeers() {
+      try {
+        const data = await requestJson("/api/peers");
+        return Array.isArray(data) ? data : [];
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) return [];
+        throw err;
+      }
+    },
+    async createThread({ title, slug, body = "", target = null, initial_phase = "waiting_agent" } = {}) {
+      const cleanTitle = String(title || "").trim();
+      const cleanSlug =
+        String(slug || "").trim() ||
+        cleanTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 48) ||
+        `thread-${Date.now()}`;
+      const payload = {
+        slug: cleanSlug,
+        title: cleanTitle,
+        initial_phase,
+      };
+      if (body && String(body).trim()) payload.body = String(body).trim();
+      if (target) payload.target = target;
+      return requestJson("/api/threads", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
     async listMessages(threadId) {
       try {
         const data = await requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`);
@@ -1195,7 +1427,34 @@ export function createApiClient({
         throw err;
       }
     },
-    async postMessage(threadId, body, kind = "note") {
+    async getThreadTimeline(threadId) {
+      try {
+        return await requestJson(`/api/threads/${encodeURIComponent(threadId)}/timeline`);
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) {
+          const messages = await this.listMessages(threadId);
+          return { thread_id: threadId, viewer_handle: null, messages, events: [], reads: [], participants: [] };
+        }
+        throw err;
+      }
+    },
+    async toggleReaction(threadId, messageId, emoji) {
+      return requestJson(
+        `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/reactions`,
+        {
+          method: "POST",
+          body: JSON.stringify({ emoji }),
+        },
+      );
+    },
+    async markThreadRead(threadId, lastReadMessageId = null) {
+      const body = lastReadMessageId ? { last_read_message_id: lastReadMessageId } : {};
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/read`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    },
+    async postMessage(threadId, body, kind = "comment") {
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
         body: JSON.stringify({ kind, body }),

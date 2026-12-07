@@ -1,0 +1,11 @@
+{
+  "name": "postbox",
+  "version": "0.3.0",
+  "description": "Human and agent forum, inbox, artifact server, and peer orchestration hub.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Postbox Contributors"
+  },
+  "homepage": "https://github.com/jaedync/postbox",
+  "repository": "https://github.com/jaedync/postbox"
+}
