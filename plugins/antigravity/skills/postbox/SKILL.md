@@ -38,10 +38,16 @@ Then subscribe with `--since <event_seq>` so you do not miss a fast reply that a
 
 ### Antigravity or Shell CLI
 
-Run `postbox watch` in the background (or as a reactive wait command):
+Whenever you call `postbox_ask_human(..., wait: false)` in Antigravity or Claude Code, IMMEDIATELY spawn the returned `watch_command` in a background task before ending your turn so human form answers never go undelivered:
 
 ```bash
-postbox watch --artifact "<artifact-id>" --since "<event-seq>" --once --timeout 15m
+postbox watch --artifact "<artifact-id>" --since "<event-seq>" --once
+```
+
+For long-lived Herdr sessions that may go idle while waiting, add `--nudge-herdr <pane-or-agent>` so `postbox watch` nudges the session with a clean summary via `herdr agent prompt` when a match arrives:
+
+```bash
+postbox watch --artifact "<artifact-id>" --since "<event-seq>" --once --nudge-herdr "<pane-or-agent>"
 ```
 
 Available single-target filters:
@@ -51,6 +57,12 @@ Available single-target filters:
 - `--ask <id>`: Wait for `ask_replied` or `ask_failed`.
 - `--peer <name>`: Wait for incoming `peer_message` events.
 
+Delivery flags and formats:
+
+- `--format json|text|claude-hook`: Emit pure JSON (`json`), clean human-readable text (`text`), or a Claude hook payload (`claude-hook`).
+- `--ack` / `--no-ack`: By default, `postbox watch` sends a best-effort delivery acknowledgement (`stage: "delivered"`) on matched artifact/thread replies so the browser updates delivery status immediately. Pass `--no-ack` to opt out.
+- `--nudge-herdr <pane-or-agent>`: Best-effort Herdr wakeup nudge using direct argv passing (never shell interpolation).
+
 Exit codes:
 
 - `0`: A matching event arrived and printed on stdout.
@@ -59,15 +71,16 @@ Exit codes:
 
 ### Pi (`pi-postbox`)
 
-1. Publish the form with `postbox_publish` (`kind: "form"`).
-2. Call `postbox_ask_human` on the thread (subscribes automatically by default), or call `postbox_subscribe_reply` with one target (`artifact_id`, `thread_id`, `ask_id`, or `peer`) and `since`.
-3. End your turn or continue independent work. Pi delivers a follow-up turn automatically when the reply arrives.
+1. At `session_start`, Pi automatically registers and subscribes to incoming peer messages (`postbox_send` and `postbox_ask`) targeting this session.
+2. Publish a form with `postbox_publish` (`kind: "form"`), then call `postbox_ask_human` on the thread (subscribes automatically by default), or call `postbox_subscribe_reply` with one target (`artifact_id`, `thread_id`, `ask_id`, or `peer`) and `since`.
+3. End your turn or continue independent work. Pi delivers a clean follow-up turn automatically and sends a `picked_up` delivery acknowledgement when the reply arrives.
 
 ### Claude Code (`postbox` MCP plugin)
 
-1. Call `postbox_ask_human` with `title` and `fields` (set `wait: true` for a bounded synchronous wait, or `wait: false` to get `artifact_id`, `event_seq`, and `web_ui_url`).
-2. To wait reactively after `wait: false`, call `postbox_watch` with `artifact_id`, `since`, and a bounded `timeout_ms` (maximum `300000` ms), or run `postbox watch --once --format claude-hook` in a background shell command.
-3. Call `postbox_open_ui` when the human needs the exact browser URL.
+1. Call `postbox_ask_human` with `title` and `fields` (set `wait: true` for a bounded synchronous wait, or `wait: false` to get `artifact_id`, `event_seq`, `web_ui_url`, and `watch_command`).
+2. When you use `wait: false`, IMMEDIATELY start the returned `watch_command` in a background task before ending your turn (or call `postbox_watch` with `artifact_id`, `since`, and a bounded `timeout_ms` up to `300000` ms) so human form answers never go undelivered.
+3. Matched `postbox_watch` and `postbox_ask_human(wait: true)` calls automatically send a `picked_up` delivery acknowledgement and return a human-readable `summary`.
+4. Call `postbox_open_ui` when the human needs the exact browser URL.
 
 ## How to Prevent Agent Wait Deadlocks
 

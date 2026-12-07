@@ -1147,6 +1147,33 @@ export class PostboxClient {
   }
 
   /**
+   * Record a delivery or pickup acknowledgement for a thread (`POST /api/threads/{threadId}/delivery/ack`).
+   * Falls back to `markRead(threadId)` when an older server returns HTTP 404.
+   *
+   * @param {string} threadId
+   * @param {string} stage
+   * @param {string | null} [artifactId]
+   */
+  async ackDelivery(threadId, stage, artifactId = null) {
+    const body = {
+      stage,
+      artifact_id: typeof artifactId === "string" && artifactId.trim().length > 0 ? artifactId.trim() : null,
+    };
+    try {
+      return await this.httpJson(
+        "POST",
+        `/api/threads/${encodeURIComponent(threadId)}/delivery/ack`,
+        body,
+      );
+    } catch (err) {
+      if (err instanceof PostboxHttpError && err.status === 404) {
+        return this.markRead(threadId);
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Send an authenticated peer liveness heartbeat (`POST /api/peers/heartbeat`).
    * @param {{ peer?: string, name?: string, machine?: string }} [params]
    */

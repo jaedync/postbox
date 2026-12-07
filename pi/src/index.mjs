@@ -43,34 +43,151 @@ export {
 } from "./inbox_tui.mjs";
 export { ToolValidationError, createPostboxTools, validateToolParams } from "./tools.mjs";
 
+function nonEmptyString(val) {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
 /**
- * Format a concise factual follow-up summary for a matched Postbox reply event.
+ * Strip raw principal namespace prefixes such as `agent-server::` from a peer or actor string.
+ * @param {unknown} raw
+ */
+export function shortPeerName(raw) {
+  const text = nonEmptyString(raw);
+  if (!text) return "unknown";
+  const sep = text.lastIndexOf("::");
+  if (sep !== -1) {
+    const tail = text.slice(sep + 2).trim();
+    if (tail.length > 0) return tail;
+  }
+  return text;
+}
+
+function formatSenderLabel(ev) {
+  if (ev?.via === "human") {
+    return "Owner (via: human)";
+  }
+  const handle = nonEmptyString(ev?.actor_handle) ?? nonEmptyString(ev?.from_handle);
+  if (handle) {
+    return handle;
+  }
+  return shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
+}
+
+function isEmptyAnswerValue(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.trim().length === 0;
+  if (Array.isArray(value)) return value.length === 0;
+  return false;
+}
+
+function formatAnswerValue(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  if (Array.isArray(value)) {
+    const items = value
+      .filter((item) => !isEmptyAnswerValue(item))
+      .map((item) => formatAnswerValue(item));
+    return items.length > 0 ? items.join(", ") : "(empty)";
+  }
+  if (value && typeof value === "object") {
+    const parts = Object.entries(value)
+      .filter(([, v]) => !isEmptyAnswerValue(v))
+      .map(([k, v]) => `${k}=${formatAnswerValue(v)}`);
+    return parts.length > 0 ? parts.join(", ") : "(empty)";
+  }
+  return "(empty)";
+}
+
+function formatFormAnswerLines(answers) {
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+    return ["- (empty)"];
+  }
+  const entries = Object.entries(answers);
+  if (entries.length === 0) {
+    return ["- (empty)"];
+  }
+  const nonEmptyLines = [];
+  for (const [field, value] of entries) {
+    if (isEmptyAnswerValue(value)) continue;
+    nonEmptyLines.push(`- ${field}: ${formatAnswerValue(value)}`);
+  }
+  if (nonEmptyLines.length > 0) {
+    return nonEmptyLines;
+  }
+  return entries.map(([field]) => `- ${field}: (empty)`);
+}
+
+/**
+ * Format a clean, human-readable follow-up summary for a matched Postbox reply event.
  *
  * @param {Record<string, unknown>} ev
  */
 export function formatReplySummary(ev) {
-  const kind = typeof ev?.kind === "string" ? ev.kind : "event";
+  const kind = nonEmptyString(ev?.kind) ?? "event";
   const seq = typeof ev?.seq === "number" ? ev.seq : "?";
   switch (kind) {
-    case "form_answered":
-      return `[Postbox reply #${seq}] Form ${ev.artifact_id} answered (via: ${ev.via}, rev ${ev.server_rev}): ${JSON.stringify(ev.answers ?? {})}`;
-    case "thread_reply":
-      return `[Postbox reply #${seq}] Thread ${ev.thread_id} reply from ${ev.actor} (via: ${ev.via}): ${ev.body}`;
-    case "ask_replied":
-      return `[Postbox reply #${seq}] Ask ${ev.ask_id} replied by ${ev.from}: ${ev.reply}`;
-    case "ask_failed": {
-      const cycleSuffix =
-        Array.isArray(ev.cycle) && ev.cycle.length > 0
-          ? ` (cycle: ${ev.cycle.join(" -> ")})`
-          : "";
-      return `Postbox ask ${ev.ask_id} to ${ev.target} failed: ${ev.reason}${cycleSuffix} [seq #${seq}]`;
+    case "form_answered": {
+      const sender = formatSenderLabel(ev);
+      const via = nonEmptyString(ev?.via);
+      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
+      const meta = [];
+      if (nonEmptyString(ev?.artifact_id)) meta.push(`artifact: ${ev.artifact_id}`);
+      if (nonEmptyString(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      if (typeof ev?.server_rev === "number") meta.push(`rev ${ev.server_rev}`);
+      meta.push(`#${seq}`);
+      const header = `Postbox form answered by ${trustLabel} [${meta.join(", ")}]`;
+      const lines = formatFormAnswerLines(ev?.answers);
+      return [header, ...lines].join("\n");
     }
-    case "artifact_reviewed":
-      return `[Postbox reply #${seq}] Artifact ${ev.artifact_id} ${ev.action} (via: ${ev.via}): ${ev.summary}`;
-    case "peer_message":
-      return `[Postbox reply #${seq}] Message from ${ev.from} to ${ev.to}: ${ev.text}`;
+    case "thread_reply": {
+      const sender = formatSenderLabel(ev);
+      const threadId = nonEmptyString(ev?.thread_id) ?? "?";
+      const body = typeof ev?.body === "string" ? ev.body.trim() : "";
+      const header = `Reply from ${sender} on thread ${threadId} [#${seq}]`;
+      return body.length > 0 ? `${header}:\n${body}` : header;
+    }
+    case "ask_replied": {
+      const sender = nonEmptyString(ev?.from_handle) ?? nonEmptyString(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const askId = nonEmptyString(ev?.ask_id) ?? "?";
+      const reply = typeof ev?.reply === "string" ? ev.reply.trim() : "";
+      return `Ask ${askId} replied by ${sender} [#${seq}]: ${reply}`;
+    }
+    case "ask_failed": {
+      const askId = nonEmptyString(ev?.ask_id) ?? "?";
+      const target = shortPeerName(ev?.target);
+      const reason = nonEmptyString(ev?.reason) ?? "unknown";
+      const cycleSuffix =
+        Array.isArray(ev?.cycle) && ev.cycle.length > 0
+          ? ` (cycle: ${ev.cycle.map((node) => shortPeerName(node)).join(" -> ")})`
+          : "";
+      return `Postbox ask ${askId} to ${target} failed: ${reason}${cycleSuffix} [#${seq}]`;
+    }
+    case "artifact_reviewed": {
+      const sender = formatSenderLabel(ev);
+      const via = nonEmptyString(ev?.via);
+      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
+      const aid = nonEmptyString(ev?.artifact_id) ?? "?";
+      const action = nonEmptyString(ev?.action) ?? "reviewed";
+      const threadPart = nonEmptyString(ev?.thread_id) ? `, thread: ${ev.thread_id}` : "";
+      const summary = typeof ev?.summary === "string" ? ev.summary.trim() : "";
+      const header = `Artifact ${aid} ${action} by ${trustLabel} [#${seq}${threadPart}]`;
+      return summary.length > 0 ? `${header}: ${summary}` : header;
+    }
+    case "peer_message": {
+      const sender = nonEmptyString(ev?.from_handle) ?? nonEmptyString(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const text = typeof ev?.text === "string" ? ev.text.trim() : "";
+      const meta = [];
+      if (nonEmptyString(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      meta.push(`#${seq}`);
+      const firstLine = `Message from ${sender}: ${text} [${meta.join(", ")}]`;
+      const askId = nonEmptyString(ev?.ask_id);
+      if (askId) {
+        return `${firstLine}\nReply with postbox_reply(ask_id: "${askId}")`;
+      }
+      return firstLine;
+    }
     default:
-      return `[Postbox reply #${seq}] ${kind}: ${JSON.stringify(ev)}`;
+      return `[Postbox event #${seq}] ${kind}`;
   }
 }
 
@@ -140,6 +257,22 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (typeof pi.sendUserMessage === "function") {
       const summary = formatReplySummary(ev);
       pi.sendUserMessage(summary, { deliverAs: "followUp" });
+    }
+    if (
+      (ev?.kind === "form_answered" || ev?.kind === "thread_reply") &&
+      typeof ev.thread_id === "string" &&
+      ev.thread_id.trim().length > 0 &&
+      typeof client.ackDelivery === "function"
+    ) {
+      void Promise.resolve(
+        client.ackDelivery(
+          ev.thread_id,
+          "picked_up",
+          typeof ev.artifact_id === "string" ? ev.artifact_id : null,
+        ),
+      ).catch(() => {
+        // Best-effort delivery acknowledgement; never disrupt follow-up delivery.
+      });
     }
   };
 
@@ -233,6 +366,14 @@ export default function registerPostboxExtension(pi, options = {}) {
         handleReply(ev, null);
       }
     });
+    const autoPeerTarget = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    if (autoPeerTarget && typeof watcher.subscribe === "function") {
+      watcher.subscribe({
+        target: { kind: "peer", peer: autoPeerTarget },
+        since: null,
+        once: false,
+      });
+    }
     while (pendingSubscriptions.length > 0) {
       const next = pendingSubscriptions.shift();
       if (next && typeof watcher.subscribe === "function") {

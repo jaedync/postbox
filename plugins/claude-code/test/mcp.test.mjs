@@ -13,6 +13,7 @@ import {
   stopManagedDaemon,
   transitionDaemonState,
 } from "../mcp/daemon.mjs";
+import { formatEventSummary } from "../mcp/server.mjs";
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
 
@@ -362,6 +363,11 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
   const askHumanData = JSON.parse(askHumanResp.result.content[0].text);
   assert.ok(askHumanData.artifact_id);
   assert.ok(askHumanData.thread_id);
+  assert.equal(
+    askHumanData.watch_command,
+    `postbox watch --artifact ${askHumanData.artifact_id} --since ${askHumanData.event_seq} --once`,
+  );
+  assert.match(askHumanData.delivery_note, /Start watch_command in a background task immediately/);
   const watchPromise = mcp.request("tools/call", {
     name: "postbox_watch",
     arguments: {
@@ -392,6 +398,8 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
   assert.equal(watchData.event.kind, "form_answered");
   assert.equal(watchData.event.via, "human");
   assert.equal(watchData.event.answers.ship, true);
+  assert.match(watchData.summary, /Owner \(via: human\)/);
+  assert.match(watchData.summary, /- ship: true/);
 
   // 5. postbox_threads returns the thread created above.
   const threadsResp = await mcp.request("tools/call", {
@@ -830,4 +838,148 @@ test("two concurrent MCP sessions sharing one agent token get distinct handles, 
   assert.equal(watchedB.matched, true);
   assert.equal(watchedB.event.from, statusA.peer);
   assert.equal(watchedB.event.text, "Benchmarks passed on gpu-worker");
+  assert.match(watchedB.summary, /^Message from .*: Benchmarks passed on gpu-worker/);
+});
+
+test("formatEventSummary formats events cleanly and MCP watch/ask_human automatically ack delivery", async (t) => {
+  const peerSummary = formatEventSummary({
+    seq: 8,
+    kind: "peer_message",
+    from: "agent-server::pi-worker@host",
+    text: "Please check build #4",
+    thread_id: "thr-4",
+    ask_id: "ask-4",
+  });
+  assert.match(peerSummary, /^Message from pi-worker@host: Please check build #4/);
+  assert.match(peerSummary, /thread: thr-4/);
+  assert.match(peerSummary, /postbox_reply\(ask_id: "ask-4"\)/);
+  assert.equal(peerSummary.includes("agent-server::"), false);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-ack-"));
+  const ackRequests = [];
+  const mockHub = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      if (req.url === "/api/peers/register" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ address: body?.peer ?? "mcp@local", handle: "sage-lark" }));
+        return;
+      }
+      if (req.url === "/api/peers/disconnect" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/api/threads" && req.method === "POST") {
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "thr-ack-1", slug: body?.slug ?? "form" }));
+        return;
+      }
+      if (req.url === "/api/artifacts" && req.method === "POST") {
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ artifact: { id: "art-ack-1" }, event_seq: 42 }));
+        return;
+      }
+      if (req.url === "/api/threads/thr-ack-1/command" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, event_seq: 43 }));
+        return;
+      }
+      if (req.url?.startsWith("/api/wait?") && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            matched: true,
+            event: {
+              seq: 44,
+              kind: "form_answered",
+              artifact_id: "art-ack-1",
+              thread_id: "thr-ack-1",
+              via: "human",
+              server_rev: 1,
+              answers: { approve: true, notes: "" },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/threads/thr-ack-1/delivery/ack" && req.method === "POST") {
+        ackRequests.push(body);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, stage: body?.stage }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+
+  await new Promise((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+  const serverUrl = `http://127.0.0.1:${mockHub.address().port}`;
+  const mcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: path.join(root, "xdg"),
+    POSTBOX_SERVER: serverUrl,
+    POSTBOX_TOKEN: "pbx_mock_ack_token",
+  });
+  t.after(async () => {
+    await mcp.close();
+    mockHub.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+
+  // 1. postbox_ask_human(wait: false) returns exact watch_command and delivery_note.
+  const noWaitResp = await mcp.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      title: "Approve rollout",
+      fields: [{ type: "confirm", id: "approve", label: "Approve?", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(noWaitResp.result.isError, undefined, JSON.stringify(noWaitResp.result));
+  const noWaitData = JSON.parse(noWaitResp.result.content[0].text);
+  assert.equal(noWaitData.watch_command, "postbox watch --artifact art-ack-1 --since 43 --once");
+  assert.equal(
+    noWaitData.delivery_note,
+    "Start watch_command in a background task immediately so you wake up reactively when the human submits this form.",
+  );
+
+  // 2. postbox_watch fires POST /api/threads/thr-ack-1/delivery/ack (stage: picked_up) and formats summary cleanly.
+  const watchResp = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { artifact_id: "art-ack-1", since: 43, timeout_ms: 2000 },
+  });
+  assert.equal(watchResp.result.isError, undefined, JSON.stringify(watchResp.result));
+  const watchData = JSON.parse(watchResp.result.content[0].text);
+  assert.match(watchData.summary, /Owner \(via: human\)/);
+  assert.match(watchData.summary, /- approve: true/);
+  assert.equal(watchData.summary.includes("notes"), false);
+  assert.equal(ackRequests.length, 1);
+  assert.deepEqual(ackRequests[0], { stage: "picked_up", artifact_id: "art-ack-1" });
+
+  // 3. postbox_ask_human(wait: true) also fires picked_up delivery ack and returns clean summary.
+  const waitResp = await mcp.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      title: "Approve rollout sync",
+      fields: [{ type: "confirm", id: "approve", label: "Approve?", required: true }],
+      wait: true,
+      timeout_ms: 2000,
+    },
+  });
+  assert.equal(waitResp.result.isError, undefined, JSON.stringify(waitResp.result));
+  const waitData = JSON.parse(waitResp.result.content[0].text);
+  assert.match(waitData.summary, /Owner \(via: human\)/);
+  assert.match(waitData.summary, /- approve: true/);
+  assert.equal(ackRequests.length, 2);
+  assert.deepEqual(ackRequests[1], { stage: "picked_up", artifact_id: "art-ack-1" });
 });

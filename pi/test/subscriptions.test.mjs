@@ -450,13 +450,16 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   };
 
   const betaHooks = new Map();
+  const betaFollowUps = [];
   const betaPi = {
     registerTool() {},
     registerCommand() {},
     on(event, handler) {
       betaHooks.set(event, handler);
     },
-    sendUserMessage() {},
+    sendUserMessage(content, opts) {
+      betaFollowUps.push({ content, opts });
+    },
   };
 
   const alphaExt = registerPostboxExtension(alphaPi, {
@@ -487,6 +490,12 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.equal(hb.status, "online");
 
   await alphaClient.send({ to: "pi-beta", text: "hello over central hub" });
+  // Auto-subscribed peer watcher on pi-beta wakes immediately with zero manual subscription!
+  await waitUntil(() => betaFollowUps.some((f) => f.content.includes("hello over central hub")));
+  const betaPeerWake = betaFollowUps.find((f) => f.content.includes("hello over central hub"));
+  assert.deepEqual(betaPeerWake.opts, { deliverAs: "followUp" });
+  assert.match(betaPeerWake.content, /^Message from .*hello over central hub/);
+
   const betaInbox = await betaClient.pollInbox("pi-beta");
   assert.equal(betaInbox.length, 1);
   assert.equal(betaInbox[0].text, "hello over central hub");

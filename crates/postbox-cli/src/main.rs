@@ -198,35 +198,7 @@ enum Cmd {
         dest_path: PathBuf,
     },
     /// Wait reactively for a matching thread, artifact, ask, or peer response without polling.
-    Watch {
-        /// Match events for a specific thread ID.
-        #[arg(long)]
-        thread: Option<String>,
-        /// Match events for a specific artifact ID.
-        #[arg(long)]
-        artifact: Option<String>,
-        /// Match replies for a specific ask ID.
-        #[arg(long)]
-        ask: Option<String>,
-        /// Match messages or wake deliveries for a specific peer name.
-        #[arg(long)]
-        peer: Option<String>,
-        /// Replay events strictly after this monotonic journal sequence number.
-        #[arg(long)]
-        since: Option<u64>,
-        /// Print the first matching event and exit 0 immediately.
-        #[arg(long)]
-        once: bool,
-        /// Overall wait timeout (e.g. 500ms, 30s, 5m); exits 124 on timeout.
-        #[arg(long)]
-        timeout: Option<String>,
-        /// Shell command to invoke on each match with event JSON on stdin and POSTBOX_EVENT_* env vars.
-        #[arg(long)]
-        exec: Option<String>,
-        /// Output format: json, text, or claude-hook.
-        #[arg(long, value_enum, default_value_t = watch::WatchFormat::Json)]
-        format: watch::WatchFormat,
-    },
+    Watch(watch::WatchOptions),
     /// Verify local daemon or remote central hub health and authentication.
     Doctor {
         /// Emit machine-readable JSON output.
@@ -516,28 +488,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Backup { dest_path } => {
             run_backup(&data_dir, &dest_path)?;
         }
-        Cmd::Watch {
-            thread,
-            artifact,
-            ask,
-            peer,
-            since,
-            once,
-            timeout,
-            exec,
-            format,
-        } => {
-            let opts = watch::WatchOptions {
-                thread,
-                artifact,
-                ask,
-                peer,
-                since,
-                once,
-                timeout,
-                exec,
-                format,
-            };
+        Cmd::Watch(opts) => {
             match watch::run_watch(&server_url, bearer.as_deref(), opts).await {
                 Ok(watch::WatchExit::Matched) => {}
                 Ok(watch::WatchExit::AskFailed) => {
