@@ -16,10 +16,17 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod activity;
 pub mod artifacts;
 pub mod forum;
 pub mod trash;
 
+pub use activity::{
+    canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
+    ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
+    ActivityItem, ActivityKind, ActivityStatus, ConversationSummary, NewActivity,
+    ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
+};
 pub use forum::{
     candidate_agent_handle, validate_reaction_emoji, HandleRecord, ReactionSummary,
     ThreadAuditEvent, ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome,
@@ -283,6 +290,7 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        activity::init_activity_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -293,6 +301,7 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        activity::init_activity_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 

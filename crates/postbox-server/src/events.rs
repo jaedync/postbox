@@ -704,7 +704,7 @@ fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
     ev.kind.starts_with("federation_")
         || matches!(
             ev.kind.as_str(),
-            "peer_send" | "peer_ask" | "peer_reply" | "thread_updated"
+            "peer_send" | "peer_ask" | "peer_reply" | "peer_activity" | "thread_updated"
         )
 }
 

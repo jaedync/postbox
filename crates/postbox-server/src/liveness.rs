@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -281,6 +282,7 @@ pub struct PeerPresenceSnapshot {
 struct AskRecord {
     lifecycle: AskLifecycle,
     responder: Option<oneshot::Sender<AskResolution>>,
+    started_at: Instant,
 }
 
 struct LivenessInner {
@@ -372,6 +374,7 @@ impl LivenessEngine {
                         at: created_at,
                     },
                     responder: None,
+                    started_at: Instant::now(),
                 },
             );
             inner.record_terminal(&ask_id);
@@ -391,6 +394,7 @@ impl LivenessEngine {
                     deadline_at,
                 },
                 responder: Some(tx),
+                started_at: Instant::now(),
             },
         );
         Ok(rx)
@@ -410,31 +414,35 @@ impl LivenessEngine {
             AskRecord {
                 lifecycle: AskLifecycle::Failed { reason, at },
                 responder: None,
+                started_at: Instant::now(),
             },
         );
         inner.record_terminal(&ask_id);
     }
 
-    /// Complete a pending ask with a reply, removing its wait-graph edge and waking the waiter.
-    /// Returns `true` if `ask_id` was `Pending` and transitioned to `Replied`.
-    pub fn complete_reply(&self, ask_id: &str, from: String, text: String, at: u64) -> bool {
+    /// Complete a pending ask with a reply, returning elapsed milliseconds when `ask_id` was `Pending`.
+    pub fn complete_reply_with_latency(
+        &self,
+        ask_id: &str,
+        from: String,
+        text: String,
+        at: u64,
+    ) -> Option<u64> {
         let mut inner = self.inner.lock().expect("liveness mutex poisoned");
-        let Some(rec) = inner.asks.get_mut(ask_id) else {
-            return false;
-        };
+        let rec = inner.asks.get_mut(ask_id)?;
         if !matches!(rec.lifecycle, AskLifecycle::Pending { .. }) {
-            return false;
+            return None;
         }
+        let latency_ms = rec.started_at.elapsed().as_millis() as u64;
         let current = rec.lifecycle.clone();
-        let Ok(next) = transition_ask_lifecycle(
+        let next = transition_ask_lifecycle(
             current,
             AskEvent::Reply {
                 reply: text.clone(),
                 at,
             },
-        ) else {
-            return false;
-        };
+        )
+        .ok()?;
         rec.lifecycle = next;
         let tx = rec.responder.take();
         inner.wait_graph.remove_edge(ask_id);
@@ -444,7 +452,14 @@ impl LivenessEngine {
         if let Some(sender) = tx {
             let _ = sender.send(AskResolution::Replied { from, text });
         }
-        true
+        Some(latency_ms)
+    }
+
+    /// Complete a pending ask with a reply, removing its wait-graph edge and waking the waiter.
+    /// Returns `true` if `ask_id` was `Pending` and transitioned to `Replied`.
+    pub fn complete_reply(&self, ask_id: &str, from: String, text: String, at: u64) -> bool {
+        self.complete_reply_with_latency(ask_id, from, text, at)
+            .is_some()
     }
 
     /// Transition a single pending ask to `Failed(reason)`, removing its edge and waking any waiter.
@@ -666,7 +681,8 @@ impl AppState {
         }
     }
 
-    /// Publish an [`ResponseEventKind::AskFailed`] event into the monotonic event journal.
+    /// Publish an [`ResponseEventKind::AskFailed`] event into the monotonic event journal,
+    /// persist the failure in `peer_traffic`, and broadcast a live `peer_activity` event.
     pub fn publish_ask_failed(
         &self,
         ask_id: String,
@@ -675,16 +691,28 @@ impl AppState {
         reason: &AskFailureReason,
         at: u64,
     ) {
+        let reason_code = reason.code().to_string();
+        let asker_handle = self.resolve_peer_handle(&asker, "agent", at);
+        let target_handle = self.resolve_peer_handle(&target, "agent", at);
+        if let Ok(mut store) = self.store.lock() {
+            let _ = store.fail_ask_activity_with_fallback(
+                &ask_id,
+                &reason_code,
+                at,
+                Some((&asker, &asker_handle, &target, &target_handle)),
+            );
+        }
         self.event_journal.publish(
             ResponseEventKind::AskFailed {
                 ask_id,
                 asker,
                 target,
-                reason: reason.code().to_string(),
+                reason: reason_code,
                 cycle: reason.cycle(),
             },
             at,
         );
+        self.broadcast_peer_activity(None, at);
     }
 
     /// Sweep all pending asks for hard deadline expiry and offline/stale targets.

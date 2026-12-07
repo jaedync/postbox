@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use postbox_core::rpc::PeerMessage;
 use postbox_core::Principal;
+use postbox_store::{ActivityKind, ActivityStatus, NewActivity};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -77,6 +78,7 @@ pub(super) struct PeerReplyBody {
 struct RemoteTarget {
     endpoint: String,
     bearer_token: Option<String>,
+    created_at: Option<u64>,
 }
 
 fn lookup_remote_target(
@@ -88,8 +90,68 @@ fn lookup_remote_target(
         p.endpoint.as_ref().map(|endpoint| RemoteTarget {
             endpoint: endpoint.clone(),
             bearer_token: p.bearer_token.clone(),
+            created_at: None,
         })
     }))
+}
+
+struct PeerTrafficRecord<'a> {
+    kind: ActivityKind,
+    correlation_id: Option<String>,
+    from_peer: &'a str,
+    to_peer: &'a str,
+    thread_id: Option<String>,
+    body: &'a str,
+    status: ActivityStatus,
+    at: u64,
+}
+
+fn record_peer_traffic_event(state: &AppState, rec: PeerTrafficRecord<'_>) {
+    let from_handle = state.resolve_peer_handle(rec.from_peer, "agent", rec.at);
+    let to_handle = state.resolve_peer_handle(rec.to_peer, "agent", rec.at);
+    if let Ok(mut store) = state.store.lock() {
+        let thread_title = rec
+            .thread_id
+            .as_deref()
+            .and_then(|tid| store.get_thread(tid).ok().map(|t| t.title));
+        let _ = store.record_activity(NewActivity {
+            kind: rec.kind,
+            correlation_id: rec.correlation_id,
+            from_peer: rec.from_peer.to_string(),
+            from_handle,
+            to_peer: Some(rec.to_peer.to_string()),
+            to_handle: Some(to_handle),
+            thread_id: rec.thread_id.clone(),
+            thread_title,
+            body: rec.body.to_string(),
+            status: rec.status,
+            latency_ms: None,
+            created_at: rec.at,
+        });
+    }
+    state.broadcast_peer_activity(rec.thread_id, rec.at);
+}
+
+fn record_reply_activity(
+    state: &AppState,
+    correlation_id: &str,
+    from_peer: &str,
+    reply_body: &str,
+    latency_ms: u64,
+    at: u64,
+) {
+    let from_handle = state.resolve_peer_handle(from_peer, "agent", at);
+    if let Ok(mut store) = state.store.lock() {
+        let _ = store.complete_ask_activity(
+            correlation_id,
+            from_peer,
+            &from_handle,
+            reply_body,
+            latency_ms,
+            at,
+        );
+    }
+    state.broadcast_peer_activity(None, at);
 }
 
 fn enforce_agent_identity(
@@ -155,12 +217,13 @@ pub(super) async fn peer_send(
         .unwrap_or_else(|| Uuid::now_v7().to_string());
 
     if let Some(target) = lookup_remote_target(&state, &body.to)? {
+        let at = now_secs();
         let envelope = ForwardEnvelope::PeerSend {
             correlation_id: correlation_id.clone(),
-            from: body.from,
+            from: body.from.clone(),
             to: body.to.clone(),
-            text: body.text,
-            thread_id: body.thread_id,
+            text: body.text.clone(),
+            thread_id: body.thread_id.clone(),
         };
         post_forward_envelope(
             &target.endpoint,
@@ -169,6 +232,19 @@ pub(super) async fn peer_send(
             "forward",
         )
         .await?;
+        record_peer_traffic_event(
+            &state,
+            PeerTrafficRecord {
+                kind: ActivityKind::Send,
+                correlation_id: Some(correlation_id.clone()),
+                from_peer: &body.from,
+                to_peer: &body.to,
+                thread_id: body.thread_id,
+                body: &body.text,
+                status: ActivityStatus::Sent,
+                at,
+            },
+        );
         return Ok(Json(serde_json::json!({
             "status": "forwarded",
             "correlation_id": correlation_id,
@@ -189,6 +265,19 @@ pub(super) async fn peer_send(
         at,
     };
     deliver_local_message(&state, msg).await?;
+    record_peer_traffic_event(
+        &state,
+        PeerTrafficRecord {
+            kind: ActivityKind::Send,
+            correlation_id: Some(correlation_id.clone()),
+            from_peer: &body.from,
+            to_peer: &body.to,
+            thread_id: body.thread_id.clone(),
+            body: &body.text,
+            status: ActivityStatus::Sent,
+            at,
+        },
+    );
     state.event_journal.publish(
         ResponseEventKind::PeerMessage {
             message_id: msg_id,
@@ -311,7 +400,7 @@ pub(super) async fn peer_ask(
             correlation_id: correlation_id.clone(),
             from: body.from.clone(),
             to: body.to.clone(),
-            text: body.text,
+            text: body.text.clone(),
             reply_endpoint,
             reply_token: None,
         };
@@ -328,6 +417,19 @@ pub(super) async fn peer_ask(
                 .fail_ask(&correlation_id, AskFailureReason::Cancelled, now_secs());
             return Err(map_text_err(err));
         }
+        record_peer_traffic_event(
+            &state,
+            PeerTrafficRecord {
+                kind: ActivityKind::Ask,
+                correlation_id: Some(correlation_id.clone()),
+                from_peer: &body.from,
+                to_peer: &body.to,
+                thread_id: None,
+                body: &body.text,
+                status: ActivityStatus::Pending,
+                at,
+            },
+        );
     } else {
         let msg_id = Uuid::now_v7().to_string();
         let msg = RelayMessage {
@@ -346,6 +448,19 @@ pub(super) async fn peer_ask(
                 .fail_ask(&correlation_id, AskFailureReason::Cancelled, now_secs());
             return Err(map_text_err(err));
         }
+        record_peer_traffic_event(
+            &state,
+            PeerTrafficRecord {
+                kind: ActivityKind::Ask,
+                correlation_id: Some(correlation_id.clone()),
+                from_peer: &body.from,
+                to_peer: &body.to,
+                thread_id: None,
+                body: &body.text,
+                status: ActivityStatus::Pending,
+                at,
+            },
+        );
         state.event_journal.publish(
             ResponseEventKind::PeerMessage {
                 message_id: msg_id,
@@ -472,10 +587,20 @@ pub(super) async fn peer_reply(
     let at = now_secs();
 
     // 1. Check unified liveness registry (covers both HTTP `/api/peers/ask` and Unix/HTTP `RpcRequest::Ask`).
-    if state
-        .liveness
-        .complete_reply(&body.correlation_id, body.from.clone(), body.text.clone(), at)
-    {
+    if let Some(latency_ms) = state.liveness.complete_reply_with_latency(
+        &body.correlation_id,
+        body.from.clone(),
+        body.text.clone(),
+        at,
+    ) {
+        record_reply_activity(
+            &state,
+            &body.correlation_id,
+            &body.from,
+            &body.text,
+            latency_ms,
+            at,
+        );
         state.event_journal.publish(
             ResponseEventKind::AskReplied {
                 ask_id: body.correlation_id.clone(),
@@ -501,8 +626,8 @@ pub(super) async fn peer_reply(
     if let Some(target) = resolve_remote_reply_route(&state, &body.correlation_id)? {
         let envelope = ForwardEnvelope::PeerReply {
             correlation_id: body.correlation_id.clone(),
-            from: body.from,
-            text: body.text,
+            from: body.from.clone(),
+            text: body.text.clone(),
         };
         post_forward_envelope(
             &target.endpoint,
@@ -511,6 +636,18 @@ pub(super) async fn peer_reply(
             "reply",
         )
         .await?;
+        let latency_ms = target
+            .created_at
+            .map(|c| at.saturating_sub(c).saturating_mul(1000))
+            .unwrap_or(0);
+        record_reply_activity(
+            &state,
+            &body.correlation_id,
+            &body.from,
+            &body.text,
+            latency_ms,
+            at,
+        );
         return Ok(Json(serde_json::json!({
             "status": "forwarded",
             "correlation_id": body.correlation_id,
@@ -519,6 +656,22 @@ pub(super) async fn peer_reply(
 
     // 3. Deliver directly if a live `postbox watch --ask` / `/api/wait` subscriber is waiting.
     if state.event_journal.has_ask_watcher(&body.correlation_id) {
+        let ask_created_at = state
+            .store
+            .lock()
+            .ok()
+            .and_then(|st| st.lookup_ask_created_at(&body.correlation_id).ok().flatten());
+        let latency_ms = ask_created_at
+            .map(|c| at.saturating_sub(c).saturating_mul(1000))
+            .unwrap_or(0);
+        record_reply_activity(
+            &state,
+            &body.correlation_id,
+            &body.from,
+            &body.text,
+            latency_ms,
+            at,
+        );
         state.event_journal.publish(
             ResponseEventKind::AskReplied {
                 ask_id: body.correlation_id.clone(),
@@ -551,12 +704,14 @@ fn resolve_remote_reply_route(
         return Ok(Some(RemoteTarget {
             endpoint,
             bearer_token: route.reply_token,
+            created_at: Some(route.created_at),
         }));
     }
     Ok(inner.peers.get(&route.reply_to_peer).and_then(|p| {
         p.endpoint.as_ref().map(|endpoint| RemoteTarget {
             endpoint: endpoint.clone(),
             bearer_token: p.bearer_token.clone(),
+            created_at: Some(route.created_at),
         })
     }))
 }
