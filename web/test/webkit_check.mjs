@@ -503,15 +503,42 @@ async function runDesktopSuite(browser, baseUrl) {
   const lastSeenTexts = await page.locator('[data-carousel-primary] .agent-chip-last-seen').allTextContents();
   assert.equal(lastSeenTexts.length, 3, "Every live agent chip must display a Last seen stat");
   for (const txt of lastSeenTexts) {
-    assert.match(txt, /^Last seen (just now|\d+[smhd] ago)$/, `Unexpected last seen stat: ${txt}`);
+    assert.match(txt, /^Last seen (now|\d+[smhd])$/, `Unexpected last seen stat: ${txt}`);
   }
   await page.waitForSelector(".fleet-strip-wrap.is-carousel-active");
-  const scrollBefore = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
-  await page.waitForTimeout(450);
-  const scrollAfter = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
+  const layoutBefore = await page.evaluate(() => ({
+    scrollLeft: document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0,
+    groupWidth: document.querySelector("[data-carousel-primary]")?.getBoundingClientRect().width ?? 0,
+    chipWidths: [...document.querySelectorAll("[data-carousel-primary] .agent-chip")].map(
+      (n) => Math.round(n.getBoundingClientRect().width * 10) / 10,
+    ),
+  }));
+  await page.waitForTimeout(1150);
+  const layoutAfter = await page.evaluate(() => ({
+    scrollLeft: document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0,
+    groupWidth: document.querySelector("[data-carousel-primary]")?.getBoundingClientRect().width ?? 0,
+    chipWidths: [...document.querySelectorAll("[data-carousel-primary] .agent-chip")].map(
+      (n) => Math.round(n.getBoundingClientRect().width * 10) / 10,
+    ),
+  }));
   assert.ok(
-    scrollAfter !== scrollBefore,
-    `Live agents carousel must auto-scroll gently (before=${scrollBefore}, after=${scrollAfter})`,
+    layoutAfter.scrollLeft !== layoutBefore.scrollLeft,
+    `Live agents carousel must auto-scroll gently (before=${layoutBefore.scrollLeft}, after=${layoutAfter.scrollLeft})`,
+  );
+  assert.deepEqual(
+    layoutAfter.chipWidths,
+    layoutBefore.chipWidths,
+    "Live Last seen counter tick must cause zero card width reflow",
+  );
+  assert.equal(
+    new Set(layoutAfter.chipWidths).size,
+    1,
+    `All live session cards must share one uniform width, got: ${JSON.stringify(layoutAfter.chipWidths)}`,
+  );
+  assert.equal(
+    Math.round(layoutAfter.groupWidth),
+    Math.round(layoutBefore.groupWidth),
+    "Carousel group width must not reflow during live Last seen ticks",
   );
   assert.ok((await page.locator(".convo-row").count()) >= 3, "Must group peer conversations");
   assert.ok((await page.locator(".agent-thread-row").count()) >= 2, "Must list active agent threads");

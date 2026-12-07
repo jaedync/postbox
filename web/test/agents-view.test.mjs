@@ -8,6 +8,7 @@ import {
   filterAgentThreads,
   filterLivePeers,
   formatLastSeen,
+  formatPeerLocation,
   groupPeerConversations,
   normalizeActivityPayload,
   transitionCarouselState,
@@ -252,14 +253,34 @@ test("filterLivePeers keeps only online agents sorted by last_seen_at descending
 
 test("formatLastSeen renders concise relative stats across all time ranges", () => {
   const now = 1_700_000_000;
-  assert.equal(formatLastSeen(now - 2, now), "Last seen just now");
-  assert.equal(formatLastSeen(now + 10, now), "Last seen just now");
-  assert.equal(formatLastSeen(now - 14, now), "Last seen 14s ago");
-  assert.equal(formatLastSeen(now - 125, now), "Last seen 2m ago");
-  assert.equal(formatLastSeen(now - 7200, now), "Last seen 2h ago");
-  assert.equal(formatLastSeen(now - 172_800, now), "Last seen 2d ago");
+  assert.equal(formatLastSeen(now - 2, now), "Last seen now");
+  assert.equal(formatLastSeen(now + 10, now), "Last seen now");
+  assert.equal(formatLastSeen(now - 14, now), "Last seen 14s");
+  assert.equal(formatLastSeen(now - 125, now), "Last seen 2m");
+  assert.equal(formatLastSeen(now - 7200, now), "Last seen 2h");
+  assert.equal(formatLastSeen(now - 172_800, now), "Last seen 2d");
   assert.equal(formatLastSeen(0, now), "Last seen unknown");
   assert.equal(formatLastSeen(null, now), "Last seen unknown");
+});
+
+test("formatPeerLocation shortens home directories and hides internal plugin install paths", () => {
+  assert.equal(
+    formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/dev/crucible" }),
+    "agent-server · ~/dev/crucible",
+  );
+  assert.equal(
+    formatPeerLocation({ machine: "workstation", cwd: "/Users/tester/dev/postbox" }),
+    "workstation · ~/dev/postbox",
+  );
+  assert.equal(
+    formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/.gemini/config/plugins/postbox" }),
+    "agent-server",
+  );
+  assert.equal(
+    formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/.claude/plugins/postbox" }),
+    "agent-server",
+  );
+  assert.equal(formatPeerLocation({ address: "worker@host" }), "worker@host");
 });
 
 test("carousel state machine enforces closed transitions, multi-reason pauses, and terminal disposal", () => {

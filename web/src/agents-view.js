@@ -28,17 +28,39 @@ function formatAge(epochSecs) {
 }
 
 /**
- * Format a peer's `last_seen_at` Unix timestamp as a concise "Last seen ..." stat.
+ * Format a peer's `last_seen_at` Unix timestamp as a concise, stable-width "Last seen ..." stat.
  */
 export function formatLastSeen(epochSecs, nowSecs = Math.floor(Date.now() / 1000)) {
   const ts = Number(epochSecs);
   if (!Number.isFinite(ts) || ts <= 0) return "Last seen unknown";
   const delta = Math.max(0, Math.floor(Number(nowSecs) - ts));
-  if (delta < 5) return "Last seen just now";
-  if (delta < 60) return `Last seen ${delta}s ago`;
-  if (delta < 3600) return `Last seen ${Math.floor(delta / 60)}m ago`;
-  if (delta < 86400) return `Last seen ${Math.floor(delta / 3600)}h ago`;
-  return `Last seen ${Math.floor(delta / 86400)}d ago`;
+  if (delta < 5) return "Last seen now";
+  if (delta < 60) return `Last seen ${delta}s`;
+  if (delta < 3600) return `Last seen ${Math.floor(delta / 60)}m`;
+  if (delta < 86400) return `Last seen ${Math.floor(delta / 3600)}h`;
+  return `Last seen ${Math.floor(delta / 86400)}d`;
+}
+
+/**
+ * Format a peer's location cleanly for a fixed-width session card:
+ * abbreviates home paths to `~/...` and hides internal plugin install directories.
+ */
+export function formatPeerLocation(peer = {}) {
+  const machine = typeof peer?.machine === "string" ? peer.machine.trim() : "";
+  const rawCwd = typeof peer?.cwd === "string" ? peer.cwd.trim() : "";
+  const norm = rawCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  const lower = norm.toLowerCase();
+  const isPluginDir =
+    lower.includes("/.gemini/config/plugins/") ||
+    lower.includes("/.claude/plugins/") ||
+    lower.endsWith("/plugins/postbox");
+  let cleanCwd = "";
+  if (norm && !isPluginDir) {
+    cleanCwd = norm.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~");
+  }
+  const parts = [machine, cleanCwd].filter(Boolean);
+  if (parts.length > 0) return parts.join(" · ");
+  return typeof peer?.address === "string" ? peer.address.trim() : "";
 }
 
 /**
@@ -571,30 +593,35 @@ function buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone =
     chip.tabIndex = -1;
   }
 
-  chip.append(createAvatarNode(handle, "agent", 28));
+  const mainRow = el("span", "agent-chip-main");
+  mainRow.append(createAvatarNode(handle, "agent", 32));
 
   const body = el("span", "agent-chip-body");
-  const top = el("span", "agent-chip-top");
+  const idGroup = el("span", "agent-chip-id");
   const dot = el("span", `agent-status-dot is-${status}`);
   dot.setAttribute("aria-label", status);
-  top.append(dot, el("span", "agent-chip-handle", handle));
-  if (leases > 0) {
-    top.append(el("span", "agent-lease-pill", leases === 1 ? "1 lease" : `${leases} leases`));
-  }
+  const handleSpan = el("span", "agent-chip-handle", handle);
+  handleSpan.title = handle;
+  idGroup.append(dot, handleSpan);
 
-  const meta = el("span", "agent-chip-meta");
-  const loc = [peer.machine, peer.cwd].filter(Boolean).join(" · ") || peer.address || "";
-  if (loc) {
-    meta.append(el("span", "agent-chip-sub", loc), el("span", "agent-chip-sep", "·"));
-  }
+  const loc = formatPeerLocation(peer);
+  const locSpan = el("span", "agent-chip-sub", loc || "Active session");
+  if (loc) locSpan.title = loc;
+
+  body.append(idGroup, locSpan);
+  mainRow.append(body);
+
+  const footer = el("span", "agent-chip-footer");
   const lastSeenSpan = el("span", "agent-chip-last-seen", formatLastSeen(peer.last_seen_at));
   if (peer.last_seen_at) {
     lastSeenSpan.dataset.lastSeenAt = String(peer.last_seen_at);
   }
-  meta.append(lastSeenSpan);
+  footer.append(lastSeenSpan);
+  if (leases > 0) {
+    footer.append(el("span", "agent-lease-pill", leases === 1 ? "1 lease" : `${leases} leases`));
+  }
 
-  body.append(top, meta);
-  chip.append(body);
+  chip.append(mainRow, footer);
 
   chip.addEventListener("click", () => onToggleAgent?.(handle));
   return chip;
