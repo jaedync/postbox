@@ -1,7 +1,35 @@
 // XSS-safe artifact renderers for Postbox Web PWA.
 // Never uses innerHTML on untrusted input; all DOM is built with createElement and textContent.
 
+import { earlierRevision, lineDiff, revisionText } from "./diff.js";
+
 const SAFE_URL_RE = /^(https?:\/\/|\/(?!\/))/i;
+
+export function splitMatchSegments(text, query) {
+  const source = String(text ?? "");
+  const needle = String(query || "").trim();
+  if (!needle) return [{ text: source, match: false }];
+
+  const lower = source.toLowerCase();
+  const qLower = needle.toLowerCase();
+  const segments = [];
+  let cursor = 0;
+
+  while (cursor < source.length) {
+    const idx = lower.indexOf(qLower, cursor);
+    if (idx < 0) {
+      segments.push({ text: source.slice(cursor), match: false });
+      break;
+    }
+    if (idx > cursor) {
+      segments.push({ text: source.slice(cursor, idx), match: false });
+    }
+    segments.push({ text: source.slice(idx, idx + needle.length), match: true });
+    cursor = idx + needle.length;
+  }
+
+  return segments.length > 0 ? segments : [{ text: source, match: false }];
+}
 
 export function safeHref(raw) {
   if (typeof raw !== "string") return null;
@@ -236,10 +264,223 @@ function makeEl(tag, cls, text) {
   return node;
 }
 
-// 1. Markdown report with anchored inline comments
+function clearFindMarks(container) {
+  const marks = [...container.querySelectorAll("mark.find-mark")];
+  for (const mark of marks) {
+    mark.replaceWith(document.createTextNode(mark.textContent || ""));
+  }
+  container.normalize();
+}
+
+function applyFindMarks(container, query) {
+  clearFindMarks(container);
+  const trimmed = String(query || "").trim();
+  if (!trimmed) return [];
+
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest(".md-comments, .artifact-find-bar, .revision-bar, button, input, textarea, select")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (!node.nodeValue || !node.nodeValue.toLowerCase().includes(trimmed.toLowerCase())) {
+        return NodeFilter.FILTER_SKIP;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+
+  const targets = [];
+  let cur = walker.nextNode();
+  while (cur) {
+    targets.push(cur);
+    cur = walker.nextNode();
+  }
+
+  const marks = [];
+  for (const textNode of targets) {
+    const segs = splitMatchSegments(textNode.nodeValue, trimmed);
+    const frag = document.createDocumentFragment();
+    for (const seg of segs) {
+      if (seg.match) {
+        const mark = makeEl("mark", "find-mark", seg.text);
+        marks.push(mark);
+        frag.append(mark);
+      } else if (seg.text) {
+        frag.append(document.createTextNode(seg.text));
+      }
+    }
+    textNode.replaceWith(frag);
+  }
+  return marks;
+}
+
+function createFindBar(contentRoot) {
+  const bar = makeEl("div", "artifact-find-bar");
+  const input = makeEl("input", "text-input artifact-find-input");
+  input.type = "search";
+  input.placeholder = "Find in document";
+  input.setAttribute("aria-label", "Find in document");
+
+  const status = makeEl("span", "meta-text find-status", "");
+  status.hidden = true;
+
+  const prevBtn = makeEl("button", "btn btn-quiet find-nav-btn", "Prev");
+  prevBtn.type = "button";
+  prevBtn.hidden = true;
+
+  const nextBtn = makeEl("button", "btn btn-quiet find-nav-btn", "Next");
+  nextBtn.type = "button";
+  nextBtn.hidden = true;
+
+  let marks = [];
+  let active = 0;
+
+  function setCurrent(idx) {
+    if (marks.length === 0) return;
+    active = (idx + marks.length) % marks.length;
+    marks.forEach((m, i) => m.classList.toggle("is-current", i === active));
+    status.textContent = `${active + 1} of ${marks.length}`;
+    if (typeof marks[active].scrollIntoView === "function") {
+      marks[active].scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function runFind() {
+    const q = input.value.trim();
+    marks = applyFindMarks(contentRoot, q);
+    if (!q) {
+      status.hidden = true;
+      prevBtn.hidden = true;
+      nextBtn.hidden = true;
+      return;
+    }
+    status.hidden = false;
+    prevBtn.hidden = marks.length < 2;
+    nextBtn.hidden = marks.length < 2;
+    if (marks.length === 0) {
+      status.textContent = "0 matches";
+    } else {
+      setCurrent(0);
+    }
+  }
+
+  input.addEventListener("input", runFind);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && marks.length > 0) {
+      e.preventDefault();
+      setCurrent(active + (e.shiftKey ? -1 : 1));
+    }
+  });
+  prevBtn.addEventListener("click", () => setCurrent(active - 1));
+  nextBtn.addEventListener("click", () => setCurrent(active + 1));
+
+  bar.append(input, status, prevBtn, nextBtn);
+  return { bar, rerun: runFind };
+}
+
+function renderRevisionDiffPanel(revisions, selectedRev) {
+  const panel = makeEl("div", "revision-diff-panel");
+  const current = revisions.find((r) => r.rev === selectedRev);
+  const prev = earlierRevision(revisions, selectedRev);
+  if (!current || !prev) {
+    panel.append(makeEl("p", "meta-text", "No earlier revision available to compare."));
+    return panel;
+  }
+
+  const diff = lineDiff(revisionText(prev), revisionText(current));
+  const summaryText =
+    diff.added === 0 && diff.removed === 0
+      ? `No text changes from Rev ${prev.rev} to Rev ${current.rev}.`
+      : `Comparing Rev ${prev.rev} to Rev ${current.rev}: +${diff.added} / -${diff.removed} lines${
+          diff.rough ? " (large change shown whole)" : ""
+        }.`;
+  panel.append(makeEl("p", "meta-text revision-diff-summary", summaryText));
+
+  const linesBox = makeEl("div", "diff-lines revision-diff-lines");
+  for (const row of diff.rows) {
+    if (row.kind === "gap") {
+      linesBox.append(makeEl("div", "diff-line diff-line-gap", `${row.count} unchanged lines`));
+      continue;
+    }
+    const kindCls = row.kind === "add" ? "add" : row.kind === "del" ? "del" : "ctx";
+    const lineEl = makeEl("div", `diff-line diff-line-${kindCls}`);
+    const prefix = row.kind === "add" ? "+" : row.kind === "del" ? "-" : " ";
+    lineEl.append(makeEl("span", "diff-gutter", prefix), makeEl("code", null, row.text));
+    linesBox.append(lineEl);
+  }
+  panel.append(linesBox);
+  return panel;
+}
+
+function attachRevisionBar(root, artifact, { onRenderContent, onAfterChange }) {
+  const revisions = Array.isArray(artifact?.revisions)
+    ? [...artifact.revisions].sort((a, b) => (a.rev || 0) - (b.rev || 0))
+    : [];
+  if (revisions.length <= 1) {
+    return null;
+  }
+
+  const latestRev = revisions[revisions.length - 1].rev;
+  let selectedRev = latestRev;
+  let comparing = false;
+
+  const bar = makeEl("div", "revision-bar");
+  const label = makeEl("span", "meta-text revision-label");
+
+  const select = makeEl("select", "rev-select");
+  select.setAttribute("aria-label", "Select artifact revision");
+  for (const item of [...revisions].reverse()) {
+    const opt = document.createElement("option");
+    opt.value = String(item.rev);
+    opt.textContent = item.rev === latestRev ? `Rev ${item.rev} (latest)` : `Rev ${item.rev}`;
+    select.append(opt);
+  }
+  select.value = String(selectedRev);
+
+  const compareBtn = makeEl("button", "btn btn-secondary revision-compare-btn", "Compare");
+  compareBtn.type = "button";
+  compareBtn.setAttribute("aria-pressed", "false");
+
+  function syncBar() {
+    const prev = earlierRevision(revisions, selectedRev);
+    label.textContent = `Rev ${selectedRev} of ${revisions.length}`;
+    compareBtn.disabled = !prev;
+    if (!prev) comparing = false;
+    compareBtn.setAttribute("aria-pressed", comparing ? "true" : "false");
+    compareBtn.classList.toggle("is-active", comparing);
+
+    if (comparing) {
+      onRenderContent(null, renderRevisionDiffPanel(revisions, selectedRev));
+    } else {
+      const chosen = revisions.find((r) => r.rev === selectedRev) || null;
+      onRenderContent(chosen, null);
+    }
+    onAfterChange?.();
+  }
+
+  select.addEventListener("change", () => {
+    selectedRev = Number(select.value) || latestRev;
+    syncBar();
+  });
+  compareBtn.addEventListener("click", () => {
+    comparing = !comparing;
+    syncBar();
+  });
+
+  bar.append(label, select, compareBtn);
+  root.append(bar);
+  syncBar();
+  return bar;
+}
+
+// 1. Markdown report with anchored inline comments, revision history, and in-page find
 export function renderMarkdownArtifact(artifact, { onAddComment }) {
   const root = makeEl("section", "artifact artifact-markdown");
-  const blocks = parseMarkdownBlocks(artifact.markdown || "");
+  const bodyHost = makeEl("div", "artifact-body-host");
+  const findCtrl = createFindBar(bodyHost);
+
   const commentsByAnchor = new Map();
   for (const c of artifact.comments || []) {
     const anchorKey = c.anchor ?? c.anchor_target ?? "blk-0";
@@ -248,103 +489,126 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
     commentsByAnchor.set(anchorKey, list);
   }
 
-  for (const blk of blocks) {
-    const wrap = makeEl("div", "md-block");
-    wrap.dataset.anchor = blk.id;
+  function drawMarkdown(markdownSource) {
+    bodyHost.replaceChildren();
+    const blocks = parseMarkdownBlocks(markdownSource || "");
 
-    let contentNode;
-    if (blk.type === "heading") {
-      const level = Math.min(4, Math.max(2, blk.level + 1));
-      contentNode = document.createElement(`h${level}`);
-      contentNode.className = "md-heading";
-      appendInline(contentNode, blk.text);
-    } else if (blk.type === "paragraph") {
-      contentNode = makeEl("p", "md-p");
-      appendInline(contentNode, blk.text);
-    } else if (blk.type === "list") {
-      contentNode = makeEl("ul", "md-list");
-      for (const item of blk.items) {
-        const li = document.createElement("li");
-        appendInline(li, item);
-        contentNode.append(li);
-      }
-    } else if (blk.type === "code") {
-      contentNode = makeEl("pre", "md-pre");
-      const code = makeEl("code", null, blk.text);
-      contentNode.append(code);
-    } else if (blk.type === "table") {
-      const tableWrap = makeEl("div", "table-scroll");
-      const table = makeEl("table", "data-table");
-      const thead = document.createElement("thead");
-      const htr = document.createElement("tr");
-      for (const h of blk.headers) htr.append(makeEl("th", null, h));
-      thead.append(htr);
-      const tbody = document.createElement("tbody");
-      for (const row of blk.rows) {
-        const tr = document.createElement("tr");
-        for (const cell of row) tr.append(makeEl("td", null, cell));
-        tbody.append(tr);
-      }
-      table.append(thead, tbody);
-      tableWrap.append(table);
-      contentNode = tableWrap;
-    }
+    for (const blk of blocks) {
+      const wrap = makeEl("div", "md-block");
+      wrap.dataset.anchor = blk.id;
 
-    const row = makeEl("div", "md-block-row");
-    row.append(contentNode);
-
-    const anchorComments = commentsByAnchor.get(blk.id) || [];
-    const noteBtn = makeEl(
-      "button",
-      "btn btn-quiet md-comment-btn",
-      anchorComments.length ? `Notes (${anchorComments.length})` : "Note",
-    );
-    noteBtn.type = "button";
-    row.append(noteBtn);
-    wrap.append(row);
-
-    const drawer = makeEl("div", "md-comments");
-    drawer.hidden = anchorComments.length === 0;
-    for (const c of anchorComments) {
-      const item = makeEl("div", "md-comment-item");
-      item.append(makeEl("span", "md-comment-author", c.author || "you"), makeEl("p", null, c.body));
-      drawer.append(item);
-    }
-
-    const form = makeEl("form", "md-comment-form");
-    const input = makeEl("input", "text-input");
-    input.type = "text";
-    input.placeholder = "Add inline note";
-    input.setAttribute("aria-label", "Inline note");
-    const sendBtn = makeEl("button", "btn btn-secondary", "Post");
-    sendBtn.type = "submit";
-    form.append(input, sendBtn);
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const body = input.value.trim();
-      if (!body) return;
-      const anchorKind = blk.type === "heading" ? "heading" : "selection";
-      sendBtn.disabled = true;
-      try {
-        const ok = await onAddComment?.(blk.id, body, anchorKind);
-        if (ok !== false) {
-          input.value = "";
+      let contentNode;
+      if (blk.type === "heading") {
+        const level = Math.min(4, Math.max(2, blk.level + 1));
+        contentNode = document.createElement(`h${level}`);
+        contentNode.className = "md-heading";
+        appendInline(contentNode, blk.text);
+      } else if (blk.type === "paragraph") {
+        contentNode = makeEl("p", "md-p");
+        appendInline(contentNode, blk.text);
+      } else if (blk.type === "list") {
+        contentNode = makeEl("ul", "md-list");
+        for (const item of blk.items) {
+          const li = document.createElement("li");
+          appendInline(li, item);
+          contentNode.append(li);
         }
-      } finally {
-        sendBtn.disabled = false;
+      } else if (blk.type === "code") {
+        contentNode = makeEl("pre", "md-pre");
+        const code = makeEl("code", null, blk.text);
+        contentNode.append(code);
+      } else if (blk.type === "table") {
+        const tableWrap = makeEl("div", "table-scroll");
+        const table = makeEl("table", "data-table");
+        const thead = document.createElement("thead");
+        const htr = document.createElement("tr");
+        for (const h of blk.headers) htr.append(makeEl("th", null, h));
+        thead.append(htr);
+        const tbody = document.createElement("tbody");
+        for (const row of blk.rows) {
+          const tr = document.createElement("tr");
+          for (const cell of row) tr.append(makeEl("td", null, cell));
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        tableWrap.append(table);
+        contentNode = tableWrap;
       }
-    });
-    drawer.append(form);
 
-    noteBtn.addEventListener("click", () => {
-      drawer.hidden = !drawer.hidden;
-      if (!drawer.hidden) input.focus();
-    });
+      const row = makeEl("div", "md-block-row");
+      row.append(contentNode);
 
-    wrap.append(drawer);
-    root.append(wrap);
+      const anchorComments = commentsByAnchor.get(blk.id) || [];
+      const noteBtn = makeEl(
+        "button",
+        "btn btn-quiet md-comment-btn",
+        anchorComments.length ? `Notes (${anchorComments.length})` : "Note",
+      );
+      noteBtn.type = "button";
+      row.append(noteBtn);
+      wrap.append(row);
+
+      const drawer = makeEl("div", "md-comments");
+      drawer.hidden = anchorComments.length === 0;
+      for (const c of anchorComments) {
+        const item = makeEl("div", "md-comment-item");
+        item.append(makeEl("span", "md-comment-author", c.author || "you"), makeEl("p", null, c.body));
+        drawer.append(item);
+      }
+
+      const form = makeEl("form", "md-comment-form");
+      const input = makeEl("input", "text-input");
+      input.type = "text";
+      input.placeholder = "Add inline note";
+      input.setAttribute("aria-label", "Inline note");
+      const sendBtn = makeEl("button", "btn btn-secondary", "Post");
+      sendBtn.type = "submit";
+      form.append(input, sendBtn);
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const body = input.value.trim();
+        if (!body) return;
+        const anchorKind = blk.type === "heading" ? "heading" : "selection";
+        sendBtn.disabled = true;
+        try {
+          const ok = await onAddComment?.(blk.id, body, anchorKind);
+          if (ok !== false) {
+            input.value = "";
+          }
+        } finally {
+          sendBtn.disabled = false;
+        }
+      });
+      drawer.append(form);
+
+      noteBtn.addEventListener("click", () => {
+        drawer.hidden = !drawer.hidden;
+        if (!drawer.hidden) input.focus();
+      });
+
+      wrap.append(drawer);
+      bodyHost.append(wrap);
+    }
   }
 
+  const hasRevBar = attachRevisionBar(root, artifact, {
+    onRenderContent: (chosenRev, diffPanel) => {
+      if (diffPanel) {
+        bodyHost.replaceChildren(diffPanel);
+      } else if (chosenRev) {
+        drawMarkdown(revisionText(chosenRev));
+      } else {
+        drawMarkdown(artifact.markdown || "");
+      }
+    },
+    onAfterChange: () => findCtrl.rerun(),
+  });
+
+  if (!hasRevBar) {
+    drawMarkdown(artifact.markdown || "");
+  }
+
+  root.append(findCtrl.bar, bodyHost);
   return root;
 }
 
@@ -513,7 +777,7 @@ export function renderFormArtifact(artifact, { onSubmit, onReload }) {
   return root;
 }
 
-// 3. Unified / Side-by-Side Diff viewer with per-hunk Accept / Reject
+// 3. Unified / Side-by-Side Diff viewer with per-hunk Accept / Reject, revision history, and find
 export function renderDiffArtifact(artifact, { onHunkDecision }) {
   const root = makeEl("section", "artifact artifact-diff");
   let mode = "unified";
@@ -528,10 +792,9 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
   splitBtn.type = "button";
   modeGroup.append(unifiedBtn, splitBtn);
   toolbar.append(fileLabel, modeGroup);
-  root.append(toolbar);
 
   const hunksContainer = makeEl("div", "diff-hunks");
-  root.append(hunksContainer);
+  const findCtrl = createFindBar(hunksContainer);
 
   function drawHunks() {
     hunksContainer.replaceChildren();
@@ -609,6 +872,7 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
 
       hunksContainer.append(card);
     }
+    findCtrl.rerun();
   }
 
   unifiedBtn.addEventListener("click", () => {
@@ -620,7 +884,21 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
     drawHunks();
   });
 
-  drawHunks();
+  const hasRevBar = attachRevisionBar(root, artifact, {
+    onRenderContent: (_chosenRev, diffPanel) => {
+      if (diffPanel) {
+        hunksContainer.replaceChildren(diffPanel);
+      } else {
+        drawHunks();
+      }
+    },
+    onAfterChange: () => findCtrl.rerun(),
+  });
+
+  root.append(toolbar, findCtrl.bar, hunksContainer);
+  if (!hasRevBar) {
+    drawHunks();
+  }
   return root;
 }
 
