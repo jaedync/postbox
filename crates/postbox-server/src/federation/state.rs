@@ -9,7 +9,7 @@ use postbox_store::Store;
 use super::crypto::generate_event_ticket;
 use super::types::{
     transition_peer_status, AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord,
-    PeerEvent, RelayMessage, RemoteReplyRoute, TokenScope,
+    PeerEvent, PeerView, RelayMessage, RemoteReplyRoute, TokenScope,
 };
 use crate::liveness::PeerPresenceSnapshot;
 
@@ -115,6 +115,65 @@ impl FederationState {
                 address: rec.address.clone(),
                 name: rec.name.clone(),
                 status: rec.status,
+            });
+        }
+        out
+    }
+
+    /// Look up the cached handle for a registered peer without touching `Store`.
+    pub(crate) fn lookup_peer_handle(&self, peer: &str) -> Option<String> {
+        let trimmed = peer.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let inner = self.inner.lock().ok()?;
+        if let Some(rec) = inner.peers.get(trimmed)
+            && !rec.handle.is_empty()
+        {
+            return Some(rec.handle.clone());
+        }
+        inner
+            .peers
+            .values()
+            .find(|rec| {
+                !rec.handle.is_empty()
+                    && (rec.name == trimmed
+                        || super::validation::principal_matches_peer(trimmed, &rec.address))
+            })
+            .map(|rec| rec.handle.clone())
+    }
+
+    /// Tick peer presence TTLs and snapshot `PeerView` metadata, dropping `inner` before returning.
+    pub(crate) fn snapshot_peer_views(
+        &self,
+        now: u64,
+        stale_after: u64,
+        offline_after: u64,
+    ) -> Vec<PeerView> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(inner.peers.len());
+        for rec in inner.peers.values_mut() {
+            rec.status = transition_peer_status(
+                rec.status,
+                PeerEvent::Tick {
+                    last_seen_at: rec.last_seen_at,
+                    stale_after,
+                    offline_after,
+                },
+                now,
+            );
+            out.push(PeerView {
+                address: rec.address.clone(),
+                name: rec.name.clone(),
+                machine: rec.machine.clone(),
+                handle: rec.handle.clone(),
+                status: rec.status,
+                transport: rec.transport,
+                endpoint: rec.endpoint.clone(),
+                cwd: rec.cwd.clone(),
+                last_seen_at: rec.last_seen_at,
             });
         }
         out

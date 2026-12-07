@@ -13,13 +13,17 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_core::rpc::{PeerInfo, PeerMessage, RpcRequest, RpcResponse};
 use postbox_core::{Command, DeliveryEvent, Principal, SubMode, Target, ThreadState};
-use postbox_store::{SearchHit, Store, StoreError, ThreadSummary};
+use postbox_store::{
+    candidate_agent_handle, ActivityKind, ActivityStatus, NewActivity, SearchHit, Store,
+    StoreError, ThreadSummary,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use uuid::Uuid;
 
+pub mod activity_api;
 pub mod artifacts_api;
 pub mod calm_api;
 pub mod events;
@@ -153,6 +157,30 @@ impl AppState {
         self.events.subscribe()
     }
 
+    /// Resolve a peer's handle without ever holding `federation.inner` while locking `store`.
+    pub fn resolve_peer_handle(&self, peer: &str, via: &str, now: u64) -> String {
+        if let Some(handle) = self.federation.lookup_peer_handle(peer) {
+            return handle;
+        }
+        if let Ok(store) = self.store.lock()
+            && let Ok(handle) = store.ensure_handle(peer, via, now)
+        {
+            return handle;
+        }
+        candidate_agent_handle(peer, 0)
+    }
+
+    /// Broadcast a lightweight `peer_activity` event on `state.events` for live SSE updates.
+    pub fn broadcast_peer_activity(&self, thread_id: Option<String>, at: u64) {
+        let _ = self.events.send(HubEvent {
+            kind: "peer_activity".into(),
+            thread_id,
+            phase: None,
+            deliveries: Vec::new(),
+            at,
+        });
+    }
+
     fn authenticate_headers(&self, headers: &HeaderMap) -> Result<Principal, StatusCode> {
         self.federation
             .authenticate_write_principal(&self.store, headers)
@@ -229,6 +257,28 @@ impl AppState {
                 let mut b = self.broker.lock().await;
                 b.push_inbox(to.clone(), msg);
                 drop(b);
+                let from_handle = self.resolve_peer_handle(&from, "agent", at);
+                let to_handle = self.resolve_peer_handle(&to, "agent", at);
+                if let Ok(mut store) = self.store.lock() {
+                    let thread_title = thread_id
+                        .as_deref()
+                        .and_then(|tid| store.get_thread(tid).ok().map(|t| t.title));
+                    let _ = store.record_activity(NewActivity {
+                        kind: ActivityKind::Send,
+                        correlation_id: Some(msg_id.clone()),
+                        from_peer: from.clone(),
+                        from_handle,
+                        to_peer: Some(to.clone()),
+                        to_handle: Some(to_handle),
+                        thread_id: thread_id.clone(),
+                        thread_title,
+                        body: text.clone(),
+                        status: ActivityStatus::Sent,
+                        latency_ms: None,
+                        created_at: at,
+                    });
+                }
+                self.broadcast_peer_activity(thread_id.clone(), at);
                 self.event_journal.publish(
                     events::ResponseEventKind::PeerMessage {
                         message_id: msg_id.clone(),
@@ -333,6 +383,25 @@ impl AppState {
                         },
                     );
                 }
+                let from_handle = self.resolve_peer_handle(&from, "agent", at);
+                let to_handle = self.resolve_peer_handle(&to, "agent", at);
+                if let Ok(mut store) = self.store.lock() {
+                    let _ = store.record_activity(NewActivity {
+                        kind: ActivityKind::Ask,
+                        correlation_id: Some(ask_id.clone()),
+                        from_peer: from.clone(),
+                        from_handle,
+                        to_peer: Some(to.clone()),
+                        to_handle: Some(to_handle),
+                        thread_id: None,
+                        thread_title: None,
+                        body: text.clone(),
+                        status: ActivityStatus::Pending,
+                        latency_ms: None,
+                        created_at: at,
+                    });
+                }
+                self.broadcast_peer_activity(None, at);
                 self.event_journal.publish(
                     events::ResponseEventKind::PeerMessage {
                         message_id: ask_id.clone(),
@@ -402,11 +471,30 @@ impl AppState {
             }
             RpcRequest::Reply { ask_id, from, text } => {
                 let at = now_secs();
-                if self
+                let maybe_latency = self
                     .liveness
-                    .complete_reply(&ask_id, from.clone(), text.clone(), at)
-                    || self.event_journal.has_ask_watcher(&ask_id)
-                {
+                    .complete_reply_with_latency(&ask_id, from.clone(), text.clone(), at);
+                if maybe_latency.is_some() || self.event_journal.has_ask_watcher(&ask_id) {
+                    let from_handle = self.resolve_peer_handle(&from, "agent", at);
+                    if let Ok(mut store) = self.store.lock() {
+                        let latency_ms = maybe_latency.unwrap_or_else(|| {
+                            store
+                                .lookup_ask_created_at(&ask_id)
+                                .ok()
+                                .flatten()
+                                .map(|c| at.saturating_sub(c).saturating_mul(1000))
+                                .unwrap_or(0)
+                        });
+                        let _ = store.complete_ask_activity(
+                            &ask_id,
+                            &from,
+                            &from_handle,
+                            &text,
+                            latency_ms,
+                            at,
+                        );
+                    }
+                    self.broadcast_peer_activity(None, at);
                     self.event_journal.publish(
                         events::ResponseEventKind::AskReplied {
                             ask_id: ask_id.clone(),
@@ -590,6 +678,94 @@ async fn create_thread(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
+fn record_thread_command_activity(
+    state: &AppState,
+    thread_id: &str,
+    cmd: &Command,
+    thread_title: Option<String>,
+    at: u64,
+) -> bool {
+    match cmd {
+        Command::AgentClaim { agent } => {
+            let from_peer = agent
+                .split_once("::")
+                .map(|(_, peer)| peer)
+                .unwrap_or(agent.as_str())
+                .to_string();
+            let from_handle = state
+                .federation
+                .lookup_peer_handle(&from_peer)
+                .unwrap_or_else(|| state.resolve_peer_handle(agent, "agent", at));
+            let body = format!(
+                "claimed thread `{}`",
+                thread_title.as_deref().unwrap_or(thread_id)
+            );
+            if let Ok(mut store) = state.store.lock() {
+                let _ = store.record_activity(NewActivity {
+                    kind: ActivityKind::Claim,
+                    correlation_id: None,
+                    from_peer,
+                    from_handle,
+                    to_peer: None,
+                    to_handle: None,
+                    thread_id: Some(thread_id.to_string()),
+                    thread_title,
+                    body,
+                    status: ActivityStatus::Sent,
+                    latency_ms: None,
+                    created_at: at,
+                });
+            }
+            true
+        }
+        Command::AgentHandoff { agent, next_target } => {
+            let from_peer = agent
+                .split_once("::")
+                .map(|(_, peer)| peer)
+                .unwrap_or(agent.as_str())
+                .to_string();
+            let from_handle = state
+                .federation
+                .lookup_peer_handle(&from_peer)
+                .unwrap_or_else(|| state.resolve_peer_handle(agent, "agent", at));
+            let (to_peer, to_handle, body) = match next_target {
+                Target::Agent(target_key) => {
+                    let target_peer = target_key
+                        .split_once("::")
+                        .map(|(_, peer)| peer)
+                        .unwrap_or(target_key.as_str())
+                        .to_string();
+                    let target_handle = state
+                        .federation
+                        .lookup_peer_handle(&target_peer)
+                        .unwrap_or_else(|| state.resolve_peer_handle(target_key, "agent", at));
+                    let body = format!("handed off thread to `{target_peer}`");
+                    (Some(target_peer), Some(target_handle), body)
+                }
+                Target::Any => (None, None, "handed off thread to any agent".to_string()),
+            };
+            if let Ok(mut store) = state.store.lock() {
+                let _ = store.record_activity(NewActivity {
+                    kind: ActivityKind::Handoff,
+                    correlation_id: None,
+                    from_peer,
+                    from_handle,
+                    to_peer,
+                    to_handle,
+                    thread_id: Some(thread_id.to_string()),
+                    thread_title,
+                    body,
+                    status: ActivityStatus::Sent,
+                    latency_ms: None,
+                    created_at: at,
+                });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 async fn post_command(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -684,7 +860,7 @@ async fn post_command(
     };
 
     let at = now_secs();
-    let (outcome, delivery_update) = {
+    let (outcome, delivery_update, thread_title) = {
         let mut store = state
             .store
             .lock()
@@ -702,11 +878,18 @@ async fn post_command(
         } else {
             None
         };
-        (outcome, delivery_update)
+        let title = if matches!(cmd, Command::AgentClaim { .. } | Command::AgentHandoff { .. }) {
+            store.get_thread(&id).ok().map(|t| t.title)
+        } else {
+            None
+        };
+        (outcome, delivery_update, title)
     };
     let phase = serde_json::to_value(&outcome.next.state)
         .ok()
         .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from));
+    let recorded_activity =
+        record_thread_command_activity(&state, &id, &cmd, thread_title, at);
     let ev = state.event_journal.publish(
         events::ResponseEventKind::ThreadStateChanged {
             thread_id: id.clone(),
@@ -728,11 +911,14 @@ async fn post_command(
     }
     let _ = state.events.send(HubEvent {
         kind: "thread_updated".into(),
-        thread_id: Some(id),
+        thread_id: Some(id.clone()),
         phase,
         deliveries: outcome.deliveries.clone(),
         at,
     });
+    if recorded_activity {
+        state.broadcast_peer_activity(Some(id), at);
+    }
     let mut out = serde_json::to_value(&outcome).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert("event_seq".into(), serde_json::json!(ev.seq));
@@ -898,6 +1084,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))
         .route("/api/wait", get(events::wait_handler))
+        .merge(activity_api::router())
         .merge(calm_api::router())
         .merge(forum_api::router())
         .merge(password_auth::router())

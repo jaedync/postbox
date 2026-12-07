@@ -16,12 +16,19 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod activity;
 pub mod artifacts;
 pub mod auth_settings;
 pub mod delivery;
 pub mod forum;
 pub mod trash;
 
+pub use activity::{
+    canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
+    ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
+    ActivityItem, ActivityKind, ActivityStatus, ConversationSummary, NewActivity,
+    ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
+};
 pub use auth_settings::{
     hash_password, pbkdf2_hmac_sha256, verify_password_against, verify_stored_hash, PasswordStatus,
     PBKDF2_ITERATIONS,
@@ -296,6 +303,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
+        activity::init_activity_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -308,6 +316,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
+        activity::init_activity_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
