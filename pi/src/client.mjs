@@ -18,6 +18,8 @@ const DEFAULT_BASE_URL = "http://127.0.0.1:7740";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_IDLE_UNIX_SOCKETS = 4;
 const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
+const MAX_DISPLAY_NAME_LEN = 36;
+const RESERVED_DISPLAY_NAMES = new Set(["owner", "you", "human", "admin", "system"]);
 
 export class PostboxRpcError extends Error {
   /**
@@ -228,6 +230,77 @@ function sanitizePeerSegment(raw, maxLen = 28, fallback = "agent") {
 }
 
 /**
+ * Sanitize a candidate session display name to a readable lowercase ASCII slug (`1..=36` chars).
+ * Rejects empty, generic (`.`, `..`, `~`), punctuation-only, and reserved names.
+ * @param {unknown} raw
+ */
+export function sanitizeDisplayName(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || trimmed === "~") {
+    return null;
+  }
+  const slug = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, MAX_DISPLAY_NAME_LEN)
+    .replace(/[-._]+$/g, "");
+  if (slug.length === 0 || !/[a-z0-9]/.test(slug)) {
+    return null;
+  }
+  if (RESERVED_DISPLAY_NAMES.has(slug)) {
+    return null;
+  }
+  return slug;
+}
+
+/**
+ * Derive a human-readable session display name in priority order:
+ * 1. `env.POSTBOX_NAME`
+ * 2. `sessionName` (Pi `ctx.sessionManager?.getSessionName?.()`)
+ * 3. `env.HERDR_TAB_NAME` / `env.HERDR_SESSION_NAME`
+ * 4. Worktree / project folder basename (`path.basename(cwd)` when `cwd !== homedir`)
+ * 5. `null` (server derives from peer address)
+ *
+ * @param {{ sessionName?: string | null, cwd?: string | null, env?: NodeJS.ProcessEnv, homedir?: string }} [opts]
+ */
+export function deriveSessionDisplayName({
+  sessionName = null,
+  cwd = undefined,
+  env = process.env,
+  homedir = os.homedir(),
+} = {}) {
+  const safeEnv = env ?? {};
+  const candidates = [
+    safeEnv.POSTBOX_NAME,
+    sessionName,
+    safeEnv.HERDR_TAB_NAME,
+    safeEnv.HERDR_SESSION_NAME,
+  ];
+  for (const candidate of candidates) {
+    const clean = sanitizeDisplayName(candidate);
+    if (clean) return clean;
+  }
+
+  const rawCwd = cwd === undefined ? process.cwd() : nonEmptyTrimmed(cwd);
+  if (rawCwd && rawCwd !== "." && rawCwd !== ".." && rawCwd !== "~") {
+    const normalizedHome = nonEmptyTrimmed(homedir) ? path.resolve(homedir) : null;
+    const resolvedCwd = path.resolve(rawCwd);
+    if (!normalizedHome || resolvedCwd !== normalizedHome) {
+      const baseSlug = sanitizeDisplayName(path.basename(resolvedCwd));
+      const homeBaseSlug = normalizedHome ? sanitizeDisplayName(path.basename(normalizedHome)) : null;
+      if (baseSlug && baseSlug !== homeBaseSlug) {
+        return baseSlug;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Derive a deterministic-where-possible, collision-free per-session peer address (`name@host`)
  * so concurrent agent sessions sharing one machine token each get a distinct server handle,
  * independent thread leases, and isolated peer inboxes without manual env vars.
@@ -305,6 +378,16 @@ export function resolveClientConfig(options = {}, runtime = {}) {
       prefix: "pi",
     });
   const peer = nonEmptyTrimmed(options.peer) ?? principal;
+  const displayName =
+    options.displayName === null
+      ? null
+      : (sanitizeDisplayName(options.displayName) ??
+        deriveSessionDisplayName({
+          sessionName: options.sessionName,
+          cwd: options.cwd,
+          env,
+          homedir,
+        }));
   const transport = normalizeClientTransport(options.transport ?? env.POSTBOX_TRANSPORT);
 
   return Object.freeze({
@@ -313,6 +396,7 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     socketPath,
     principal,
     peer,
+    displayName,
     transport,
     credentialsPath: saved?.path ?? null,
   });
@@ -891,12 +975,28 @@ export class PostboxClient {
     this.token = resolved.token;
     this.principal = resolved.principal;
     this.peer = resolved.peer;
+    this.displayName = resolved.displayName;
     this.handle = null;
     this.canonicalPrincipal = null;
     this.transport = resolved.transport;
     this.credentialsPath = resolved.credentialsPath;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.backoff = options.backoff ?? DEFAULT_BACKOFF;
+  }
+
+  /**
+   * Update the self-reported session display name sent on `X-Postbox-Name` and peer heartbeats.
+   * Returns `true` when the sanitized value changed.
+   * @param {string | null | undefined} nextName
+   */
+  setDisplayName(nextName) {
+    const normalized =
+      nextName === null || nextName === undefined ? null : sanitizeDisplayName(nextName);
+    if (normalized === this.displayName) {
+      return false;
+    }
+    this.displayName = normalized;
+    return true;
   }
 
   /**
@@ -1089,13 +1189,17 @@ export class PostboxClient {
   }
 
   /**
-   * @param {{ id: string, name: string, machine: string, cwd: string }} info
+   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null }} info
    */
-  async register({ id, name, machine, cwd }) {
+  async register({ id, name, machine, cwd, displayName } = {}) {
+    const resolvedDisplayName = sanitizeDisplayName(displayName) ?? this.displayName;
     if (this.usesHttpTransport()) {
       const body = name.includes("@")
         ? { peer: name, cwd }
         : { name, machine: machine || "remote", cwd };
+      if (resolvedDisplayName) {
+        body.display_name = resolvedDisplayName;
+      }
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
         this.peer = peer.address;
@@ -1106,6 +1210,14 @@ export class PostboxClient {
       return { status: "ok", peer };
     }
     return this.rpc({ op: "register", id, name, machine, cwd });
+  }
+
+  /**
+   * Alias for `register(info)` for peer registration callers.
+   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null }} info
+   */
+  registerPeer(info) {
+    return this.register(info);
   }
 
   /**
@@ -1175,13 +1287,26 @@ export class PostboxClient {
 
   /**
    * Send an authenticated peer liveness heartbeat (`POST /api/peers/heartbeat`).
-   * @param {{ peer?: string, name?: string, machine?: string }} [params]
+   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null }} [params]
    */
   async heartbeat(params = {}) {
     const body = params.name
       ? { name: params.name, ...(params.machine ? { machine: params.machine } : {}) }
-      : { peer: params.peer ?? this.principal };
+      : { peer: params.peer ?? this.peer ?? this.principal };
+    const resolvedDisplayName =
+      sanitizeDisplayName(params.displayName ?? params.display_name) ?? this.displayName;
+    if (resolvedDisplayName) {
+      body.display_name = resolvedDisplayName;
+    }
     return this.httpJson("POST", "/api/peers/heartbeat", body);
+  }
+
+  /**
+   * Alias for `heartbeat(params)` for peer heartbeat callers.
+   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null }} [params]
+   */
+  heartbeatPeer(params = {}) {
+    return this.heartbeat(params);
   }
 
   /**
@@ -1428,6 +1553,9 @@ export class PostboxClient {
     if (this.peer) {
       headers["X-Postbox-Peer"] = this.peer;
     }
+    if (this.displayName) {
+      headers["X-Postbox-Name"] = this.displayName;
+    }
     const clientTimeout = Math.max(waitMs + 5_000, this.requestTimeoutMs);
 
     return new Promise((resolve, reject) => {
@@ -1501,6 +1629,9 @@ export class PostboxClient {
     }
     if (this.peer) {
       headers["X-Postbox-Peer"] = this.peer;
+    }
+    if (this.displayName) {
+      headers["X-Postbox-Name"] = this.displayName;
     }
     if (payload !== null) {
       headers["Content-Type"] = "application/json";
