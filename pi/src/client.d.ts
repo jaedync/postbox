@@ -161,7 +161,34 @@ export class PostboxHttpError extends Error {
   constructor(status: number, body: string);
 }
 
-export function defaultSocketPath(): string;
+export interface SavedCredentials {
+  readonly server: string | null;
+  readonly token: string | null;
+  readonly scope: string | null;
+  readonly path: string;
+}
+
+export interface ResolvedClientConfig {
+  readonly baseUrl: string;
+  readonly token: string | null;
+  readonly socketPath: string | null;
+  readonly principal: string;
+  readonly transport: ClientTransportMode;
+  readonly credentialsPath: string | null;
+}
+
+export function defaultSocketPath(opts?: { env?: NodeJS.ProcessEnv; homedir?: string }): string;
+export function credentialSearchPaths(opts?: { env?: NodeJS.ProcessEnv; homedir?: string }): string[];
+export function loadSavedCredentials(opts?: {
+  env?: NodeJS.ProcessEnv;
+  homedir?: string;
+  credentialsPath?: string | null;
+  onWarning?: (msg: string) => void;
+}): SavedCredentials | null;
+export function resolveClientConfig(
+  options?: PostboxClientOptions,
+  runtime?: { env?: NodeJS.ProcessEnv; homedir?: string; onWarning?: (msg: string) => void },
+): ResolvedClientConfig;
 export function encodeTarget(target: string | { agent: string } | null | undefined): ThreadTarget;
 
 export type SubscriptionTarget =
@@ -253,6 +280,10 @@ export interface PostboxClientOptions {
   readonly transport?: ClientTransportMode;
   readonly requestTimeoutMs?: number;
   readonly backoff?: Partial<BackoffConfig>;
+  readonly credentialsPath?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homedir?: string;
+  readonly onWarning?: (msg: string) => void;
 }
 
 export declare class PostboxClient {
@@ -261,6 +292,7 @@ export declare class PostboxClient {
   readonly token: string | null;
   readonly principal: string;
   readonly transport: ClientTransportMode;
+  readonly credentialsPath: string | null;
   readonly requestTimeoutMs: number;
   readonly backoff: Partial<BackoffConfig>;
 
