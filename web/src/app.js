@@ -48,7 +48,6 @@ const BUCKET_LABELS = {
 };
 
 const COMMAND_NOTICE_LABELS = {
-  claim: "Claimed thread.",
   snooze: "Snoozed thread.",
   settle: "Settled thread.",
 };
@@ -171,7 +170,62 @@ let state = createInitialState({
 });
 
 const artifactLoadsInFlight = new Set();
+const messagesLoadedFor = new Set();
+let pendingDeepLink = parseDeepLink();
 let unsubscribeEvents = null;
+
+function parseDeepLink() {
+  const qs = new URLSearchParams(window.location.search);
+  const qArt = (qs.get("artifact") || "").trim();
+  if (qArt) return { kind: "artifact", id: qArt };
+  const hash = (window.location.hash || "").trim();
+  const mThread = hash.match(/^#\/?thread\/([A-Za-z0-9_-]{1,128})$/);
+  if (mThread) return { kind: "thread", id: mThread[1] };
+  const mArt = hash.match(/^#\/?artifact\/([A-Za-z0-9_-]{1,128})$/);
+  if (mArt) return { kind: "artifact", id: mArt[1] };
+  return null;
+}
+
+async function applyPendingDeepLink() {
+  if (!pendingDeepLink || state.sync.tag === "AuthRequired") return;
+  const target = pendingDeepLink;
+  let thread = null;
+  if (target.kind === "thread") {
+    thread =
+      state.threads.find((t) => t.id === target.id) ||
+      state.trashedThreads.find((t) => t.id === target.id) ||
+      null;
+  } else if (target.kind === "artifact") {
+    thread =
+      state.threads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
+      state.trashedThreads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
+      null;
+    if (!thread && !demoMode) {
+      const raw = await api.getArtifact(target.id).catch(() => null);
+      const tid = raw?.artifact?.thread_id ?? raw?.thread_id ?? null;
+      if (tid) {
+        thread =
+          state.threads.find((t) => t.id === tid) ||
+          state.trashedThreads.find((t) => t.id === tid) ||
+          null;
+      }
+    }
+  }
+  if (!thread) return;
+  pendingDeepLink = null;
+  const bucket =
+    thread.trashed_at != null
+      ? "trash"
+      : thread.record?.state?.phase === "working" || thread.record?.state?.phase === "waiting_agent"
+        ? "working"
+        : thread.record?.state?.phase || "inbox";
+  dispatch({ type: "NAVIGATE_BUCKET", bucket });
+  if (isWideViewport()) {
+    dispatch({ type: "SELECT_THREAD", id: thread.id });
+  } else {
+    dispatch({ type: "OPEN_THREAD", id: thread.id });
+  }
+}
 let pendingPurgeId = null;
 let mintedSecret = null;
 let lastDetailSig = null;
@@ -255,15 +309,6 @@ function buildPaletteCommands() {
   const active = activeThreadOf(state);
   if (active && active.trashed_at == null) {
     cmds.push(
-      {
-        id: "act-claim",
-        group: "Actions",
-        title: "Claim",
-        subtitle: active.title,
-        shortcut: "c",
-        keywords: "work take assign",
-        run: () => void runThreadCommand(active.id, "claim"),
-      },
       {
         id: "act-snooze",
         group: "Actions",
@@ -455,36 +500,61 @@ async function ensureThreadArtifact(threadId) {
   const current =
     state.threads.find((t) => t.id === threadId) ||
     state.trashedThreads.find((t) => t.id === threadId);
-  if (!current || current.artifact) return;
+  if (!current) return;
+  const needsArtifact = !current.artifact;
+  const needsMessages = !messagesLoadedFor.has(threadId);
+  if (!needsArtifact && !needsMessages) return;
 
   artifactLoadsInFlight.add(threadId);
   try {
+    const messagesPromise = needsMessages
+      ? api
+          .listMessages(threadId)
+          .then((msgs) => {
+            messagesLoadedFor.add(threadId);
+            return msgs;
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
     let artifactId = current.artifact_id || null;
-    if (!artifactId) {
-      const listed = await api.listArtifacts({ limit: 100 }).catch(() => null);
-      const match = (listed?.artifacts || []).find((a) => a.thread_id === threadId);
-      artifactId = match?.id || null;
+    let loaded = current.artifact || null;
+    if (needsArtifact) {
+      if (!artifactId) {
+        const listed = await api.listArtifacts({ limit: 100 }).catch(() => null);
+        const match = (listed?.artifacts || []).find((a) => a.thread_id === threadId);
+        artifactId = match?.id || null;
+      }
+      if (artifactId) {
+        loaded = await loadNormalizedArtifact(artifactId);
+      }
     }
-    if (!artifactId) return;
 
-    const loaded = await loadNormalizedArtifact(artifactId);
-    if (!loaded) return;
-
+    const hydratedMessages = await messagesPromise;
     const latest =
       state.threads.find((t) => t.id === threadId) ||
       state.trashedThreads.find((t) => t.id === threadId) ||
       current;
+    const prevMsgs = Array.isArray(latest.messages) ? latest.messages : [];
+    const messagesChanged =
+      Array.isArray(hydratedMessages) &&
+      (hydratedMessages.length !== prevMsgs.length ||
+        hydratedMessages.some((m, i) => m.id !== prevMsgs[i]?.id || m.body !== prevMsgs[i]?.body));
+    const artifactChanged = Boolean(needsArtifact && loaded);
+    if (!artifactChanged && !messagesChanged) return;
+
     dispatch({
       type: "THREAD_UPSERT",
       thread: {
         ...latest,
-        artifact_id: artifactId,
-        artifact_kind: latest.artifact_kind ?? loaded.kind,
-        artifact: loaded,
+        artifact_id: artifactId ?? latest.artifact_id,
+        artifact_kind: latest.artifact_kind ?? loaded?.kind,
+        artifact: loaded ?? latest.artifact,
+        messages: messagesChanged ? hydratedMessages : latest.messages,
       },
     });
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to load artifact." });
+    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to load thread details." });
   } finally {
     artifactLoadsInFlight.delete(threadId);
   }
@@ -544,7 +614,7 @@ async function runBulkCommand(ids, action) {
   if (lastError && okCount === 0) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
   } else if (okCount > 0) {
-    const verb = action === "claim" ? "Claimed" : action === "snooze" ? "Snoozed" : "Settled";
+    const verb = action === "snooze" ? "Snoozed" : "Settled";
     dispatch({ type: "NOTICE_INFO", text: `${verb} ${okCount} ${okCount === 1 ? "thread" : "threads"}.` });
   }
 }
@@ -633,8 +703,10 @@ async function refreshTrash() {
 async function refreshThreads() {
   try {
     const threads = await api.listThreads();
+    messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
     void refreshTrash();
+    void applyPendingDeepLink();
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
       dispatch({ type: "SYNC_AUTH_REQUIRED" });
@@ -805,7 +877,6 @@ function renderBulkBar(bucket) {
   };
 
   actions.append(
-    makeBtn("Claim", "btn-secondary", () => void runBulkCommand(ids, "claim")),
     makeBtn("Snooze", "btn-secondary", () => void runBulkCommand(ids, "snooze")),
     makeBtn("Settle", "btn-primary", () => void runBulkCommand(ids, "settle")),
     makeBtn("Trash", "btn-danger", () => void runBulkCommand(ids, "trash")),
@@ -1193,10 +1264,6 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       cmdGroup.append(purgeBtn);
     }
   } else {
-    const claimBtn = el("button", "btn btn-secondary", "Claim");
-    claimBtn.type = "button";
-    claimBtn.addEventListener("click", () => void runThreadCommand(thread.id, "claim"));
-
     const snoozeBtn = el("button", "btn btn-secondary", "Snooze");
     snoozeBtn.type = "button";
     snoozeBtn.addEventListener("click", () => void runThreadCommand(thread.id, "snooze"));
@@ -1209,7 +1276,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     trashBtn.type = "button";
     trashBtn.addEventListener("click", () => void runTrashThreads([thread.id]));
 
-    cmdGroup.append(claimBtn, snoozeBtn, settleBtn, trashBtn);
+    cmdGroup.append(snoozeBtn, settleBtn, trashBtn);
   }
   toolbar.append(cmdGroup);
   wrap.append(toolbar);
@@ -1841,7 +1908,6 @@ function renderSettingsView() {
     ["j / k", "Move selection"],
     ["x", "Toggle bulk select"],
     ["Enter", "Open thread"],
-    ["c", "Claim thread"],
     ["s", "Snooze thread"],
     ["e", "Settle thread"],
     ["Delete", "Move to Trash"],
@@ -1991,6 +2057,11 @@ window.addEventListener("resize", () => {
 darkMedia.addEventListener("change", () => {
   applyThemeAttribute();
   if (state.calm.tag !== "Hidden") render();
+});
+
+window.addEventListener("hashchange", () => {
+  pendingDeepLink = parseDeepLink();
+  void applyPendingDeepLink();
 });
 
 guardScrollTaps(dom.listContent);

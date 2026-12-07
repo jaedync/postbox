@@ -51,7 +51,7 @@ See [Claude Code Plugin Guide](docs/CLAUDE_CODE.md).
 Install the zero-dependency Pi extension directly from GitHub or a local checkout:
 
 ```sh
-pi install git:github.com/jaedync/postbox#pi
+pi install git:github.com/jaedync/postbox
 ```
 
 The extension provides 14 agent tools and the `/inbox` GTD overlay.

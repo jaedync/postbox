@@ -1,0 +1,15 @@
+{
+  "name": "postbox-pi",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Postbox Pi extension and portable agent skill for human-and-agent inbox, artifacts, and IPC.",
+  "license": "Apache-2.0",
+  "pi": {
+    "extensions": [
+      "./pi/src/index.mjs"
+    ],
+    "skills": [
+      "./skill/postbox"
+    ]
+  }
+}

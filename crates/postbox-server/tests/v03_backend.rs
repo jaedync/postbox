@@ -285,9 +285,14 @@ async fn trash_lifecycle_threads_and_artifacts_with_sse_and_search_exclusion() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(purged_t2, json!({ "ok": true, "id": t2_id, "purged": true }));
 
-    // DELETE artifact permanently purges it.
-    let (st, purged_a1) = h
+    // DELETE active artifact requires ?now=1 (matches DELETE /api/threads/{id} safe trash guard).
+    let (st, _) = h
         .req("DELETE", &format!("/api/artifacts/{a1_id}"), Some(&h.human), None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, purged_a1) = h
+        .req("DELETE", &format!("/api/artifacts/{a1_id}?now=1"), Some(&h.human), None)
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(purged_a1, json!({ "ok": true, "id": a1_id, "purged": true }));
@@ -613,4 +618,78 @@ async fn admin_status_and_devices_listing_endpoints() {
     assert_eq!(status["trash_total"], 2);
     assert_eq!(status["paintings_count"], 2);
     assert!(status["push_enabled"].is_boolean());
+}
+
+#[tokio::test]
+async fn adversarial_regressions_artifact_purge_guard_deep_link_messages_and_paintings_manifest() {
+    let h = Harness::new(ServerMode::Hub, None);
+
+    // H3 regression: active artifact DELETE without ?now=1 must return 409 Conflict.
+    let (st, art) = h
+        .req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.human),
+            Some(json!({ "title": "Protected art", "kind": "markdown", "body": "keep me safe" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let art_id = art["artifact"]["id"].as_str().unwrap().to_string();
+
+    let (st, body) = h
+        .req("DELETE", &format!("/api/artifacts/{art_id}"), Some(&h.human), None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "active artifact purge must fail without ?now=1: {body}");
+
+    let (st, body) = h
+        .req("DELETE", &format!("/api/artifacts/{art_id}?now=1"), Some(&h.human), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "force artifact purge with ?now=1 should succeed: {body}");
+
+    // H1 regression: /a/{id} redirects cleanly to /?artifact={id}.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/a/01a24df2-419b-73dd-b0a9-e872440df12e")
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/?artifact=01a24df2-419b-73dd-b0a9-e872440df12e"
+    );
+
+    // M2 regression: /paintings/manifest.json reports count without 404 console errors.
+    let (st, manifest) = h.req("GET", "/paintings/manifest.json", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(manifest["count"], 0);
+
+    // M1 regression: GET /api/threads/{id}/messages returns persisted thread messages.
+    let (st, t) = h
+        .req(
+            "POST",
+            "/api/threads",
+            Some(&h.human),
+            Some(json!({ "slug": "msg-test", "title": "Message hydration" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tid = t["id"].as_str().unwrap().to_string();
+
+    let (st, _) = h
+        .req(
+            "POST",
+            &format!("/api/threads/{tid}/messages"),
+            Some(&h.human),
+            Some(json!({ "kind": "note", "body": "Persisted hello" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, msgs) = h
+        .req("GET", &format!("/api/threads/{tid}/messages"), Some(&h.human), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert_eq!(msgs[0]["body"], "Persisted hello");
 }

@@ -202,12 +202,15 @@ async fn restore_artifact(
 }
 
 /// `DELETE /api/artifacts/{id}` (human-only): permanently purge an artifact.
+/// Requires prior trash unless `?now=1` is supplied, matching `DELETE /api/threads/{id}`.
 pub(crate) async fn purge_artifact(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<PurgeQuery>,
 ) -> Result<Json<serde_json::Value>, JsonErr> {
     let actor = require_human(&state, &headers).map_err(wrap_err)?;
+    let force = is_truthy_now(q.now.as_deref());
     let at = now_secs();
     {
         let mut store = state
@@ -215,7 +218,7 @@ pub(crate) async fn purge_artifact(
             .lock()
             .map_err(|_| wrap_err((StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into())))?;
         store
-            .purge_artifact(&id, true, &actor, at)
+            .purge_artifact(&id, force, &actor, at)
             .map_err(map_artifact_err)?;
     }
     Ok(Json(serde_json::json!({

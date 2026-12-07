@@ -234,7 +234,7 @@ function buildDemoFixtures() {
       {
         id: "t-form",
         slug: "release-v0-2-checklist",
-        title: "Release v0.2 deployment checklist",
+        title: "Release v0.3 deployment checklist",
         artifact_kind: "form",
         artifact_id: "art-form-1",
         summary: "Human approval gate before promoting release candidate.",
@@ -859,12 +859,18 @@ export function createApiClient({
             : [],
         };
       },
+      async listMessages(threadId) {
+        const t = db.threads.find((x) => x.id === threadId) || db.trash.find((x) => x.id === threadId);
+        return structuredClone(t?.messages || []);
+      },
       async sendCommand(threadId, action) {
         const t = db.threads.find((x) => x.id === threadId);
         if (!t) throw new Error(`Thread ${threadId} not found`);
         const now = Math.floor(Date.now() / 1000);
         if (action === "claim") {
-          t.record.state = { phase: "working", owner: "human-session", lease_until: now + 300 };
+          const err = new Error("action not permitted for principal via `human`");
+          err.status = 403;
+          throw err;
         } else if (action === "snooze") {
           t.record.state = { phase: "snoozed", wake_at: now + 3600 };
         } else if (action === "settle") {
@@ -875,7 +881,16 @@ export function createApiClient({
         t.updated_at = now;
         return { next: structuredClone(t.record) };
       },
-      async postMessage(threadId, body, kind = "note") {
+      async listMessages(threadId) {
+      try {
+        const data = await requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`);
+        return Array.isArray(data) ? data : [];
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) return [];
+        throw err;
+      }
+    },
+    async postMessage(threadId, body, kind = "note") {
         const t = db.threads.find((x) => x.id === threadId);
         if (!t) throw new Error(`Thread ${threadId} not found`);
         const msg = {
@@ -1170,6 +1185,15 @@ export function createApiClient({
         method: "POST",
         body: JSON.stringify(body),
       });
+    },
+    async listMessages(threadId) {
+      try {
+        const data = await requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`);
+        return Array.isArray(data) ? data : [];
+      } catch (err) {
+        if (err?.status === 404 || err?.status === 405) return [];
+        throw err;
+      }
     },
     async postMessage(threadId, body, kind = "note") {
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {

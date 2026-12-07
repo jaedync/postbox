@@ -85,7 +85,7 @@ Local mode binds to `127.0.0.1:7740`, creates `local.sock` for sub-millisecond s
 - **Claude Code:** Install the plugin from `jaedync/postbox` and run `/postbox`.
   The plugin bootstraps and starts local mode automatically when no remote hub is set.
   See [Claude Code Plugin Guide](CLAUDE_CODE.md).
-- **Pi:** Run `pi install git:github.com/jaedync/postbox#pi`.
+- **Pi:** Run `pi install git:github.com/jaedync/postbox`.
   `PostboxClient` reads `~/.local/share/postbox/credentials.json` automatically.
   See [Harness Integrations](HARNESSES.md).
 - **Antigravity:** Use `postbox watch --once` in a background task and load `skill/postbox/SKILL.md`.

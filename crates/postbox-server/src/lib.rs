@@ -706,6 +706,17 @@ async fn post_message(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
+async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<postbox_store::StoredMessage>>, (StatusCode, String)> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store.list_messages(&id).map(Json).map_err(map_store_err)
+}
+
 async fn search_threads(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
@@ -767,7 +778,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}/command", post(post_command))
-        .route("/api/threads/{id}/messages", post(post_message))
+        .route(
+            "/api/threads/{id}/messages",
+            get(list_messages).post(post_message),
+        )
         .route("/api/search", get(search_threads))
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))

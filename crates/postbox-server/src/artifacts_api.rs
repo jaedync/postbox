@@ -166,6 +166,9 @@ struct PublishArtifactBody {
     allow_infra: bool,
     #[serde(default)]
     custom_infra_patterns: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    expires_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]

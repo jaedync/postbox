@@ -44,7 +44,7 @@ Accepts the same target filters (`thread_id`, `artifact_id`, `ask_id`, `peer`), 
 Install the zero-dependency Pi package from GitHub or a local checkout:
 
 ```sh
-pi install git:github.com/jaedync/postbox#pi
+pi install git:github.com/jaedync/postbox
 ```
 
 ### Zero-Config Credential Resolution

@@ -130,14 +130,17 @@ export function validateLocalAddr(rawAddr) {
     throw new Error(`Invalid local Postbox address: ${addr}`);
   }
   const host = parsed.hostname.toLowerCase();
-  if (!LOOPBACK_HOSTS.has(host)) {
-    throw new Error(`Auto-hosted local daemon must bind to loopback only, got host: ${host}`);
+  if (host !== "127.0.0.1" && host !== "localhost") {
+    throw new Error(
+      `Auto-hosted local daemon binds IPv4 loopback only (127.0.0.1 or localhost), got host: ${host}`,
+    );
   }
+  const normalizedHost = host === "localhost" ? "127.0.0.1" : host;
   const port = Number(parsed.port || "7740");
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid local Postbox port in address: ${addr}`);
   }
-  return `${host}:${port}`;
+  return `${normalizedHost}:${port}`;
 }
 
 export function defaultDataDir({ env = process.env, homedir = os.homedir() } = {}) {

@@ -572,7 +572,6 @@ export function mapKeyToAction(state, keyEvent) {
     if (key === "Enter" && active) return { type: "OPEN_THREAD", id: active.id };
     if (!isTrash && active) {
       if (key === "x") return { type: "BULK_TOGGLE", id: active.id };
-      if (key === "c") return { type: "COMMAND_THREAD", id: active.id, action: "claim" };
       if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
       if (key === "e") return { type: "COMMAND_THREAD", id: active.id, action: "settle" };
       if (key === "Delete" || key === "Backspace" || key === "#") {
@@ -585,7 +584,6 @@ export function mapKeyToAction(state, keyEvent) {
   if (state.view.tag === "Thread") {
     const isTrashed = state.trashedThreads?.some((t) => t.id === state.view.id);
     if (!isTrashed) {
-      if (key === "c") return { type: "COMMAND_THREAD", id: state.view.id, action: "claim" };
       if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
       if (key === "e") return { type: "COMMAND_THREAD", id: state.view.id, action: "settle" };
       if (key === "Delete" || key === "Backspace" || key === "#") {

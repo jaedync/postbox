@@ -151,10 +151,67 @@ async fn painting_webp(
     }
 }
 
+async fn paintings_manifest(State(state): State<Arc<AppState>>) -> Response {
+    let count = state
+        .paintings_dir
+        .as_deref()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .map(is_valid_painting_filename)
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let body = serde_json::json!({ "count": count }).to_string();
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn artifact_deep_link(AxumPath(id): AxumPath<String>) -> Response {
+    let clean = id.trim();
+    if clean.is_empty()
+        || clean.len() > 128
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let location = format!("/?artifact={clean}");
+    let mut resp = (StatusCode::FOUND, "").into_response();
+    if let Ok(val) = HeaderValue::from_str(&location) {
+        resp.headers_mut().insert(header::LOCATION, val);
+    }
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(index_html))
         .route("/index.html", get(index_html))
+        .route("/a/{id}", get(artifact_deep_link))
         .route("/styles.css", get(styles_css))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/icon.svg", get(icon_svg))
@@ -164,6 +221,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/icon-maskable-512.png", get(icon_maskable_512_png))
         .route("/sw.js", get(sw_js))
         .route("/src/{name}", get(src_js))
+        .route("/paintings/manifest.json", get(paintings_manifest))
         .route("/paintings/{filename}", get(painting_webp))
 }
 

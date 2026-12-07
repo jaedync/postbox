@@ -47,6 +47,11 @@ function startStaticServer(rootDir) {
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
       let relPath = decodeURIComponent(reqUrl.pathname);
+      if (relPath === "/paintings/manifest.json") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end('{"count":1}');
+        return;
+      }
       if (/^\/paintings\/(?:aic|cma|met|nga|ycba)-[0-9]{1,10}\.webp$/.test(relPath)) {
         res.writeHead(200, { "Content-Type": "image/webp" });
         res.end(FIXTURE_PAINTING_WEBP);

@@ -12,6 +12,7 @@ const STORAGE_RECENT = "postbox_calm_recent";
 const STORAGE_NOW = "postbox_calm_now";
 
 let catalogPromise = null;
+let manifestAvailablePromise = null;
 function loadCatalog() {
   if (!catalogPromise) {
     catalogPromise = import("./paintings.js").then(
@@ -23,6 +24,20 @@ function loadCatalog() {
     );
   }
   return catalogPromise;
+}
+
+function checkPaintingsAvailable(baseUrl) {
+  if (!baseUrl) return Promise.resolve(false);
+  if (!manifestAvailablePromise) {
+    manifestAvailablePromise = fetch(`${baseUrl}/manifest.json`, { cache: "no-cache" })
+      .then(async (res) => {
+        if (!res.ok) return true; // Older server or test static server without manifest: try loading.
+        const data = await res.json().catch(() => null);
+        return typeof data?.count === "number" ? data.count > 0 : true;
+      })
+      .catch(() => true);
+  }
+  return manifestAvailablePromise;
 }
 
 function readStorage(key) {
@@ -81,6 +96,13 @@ export function createCalmController({ dispatch, isDark, paintingBaseUrl = "/pai
     const list = await loadCatalog();
     if (mine !== activeTurn) return;
     if (!list.length || !paintingBaseUrl) {
+      dispatch({ type: "CALM_FALLBACK", painting: null });
+      return;
+    }
+
+    const available = await checkPaintingsAvailable(paintingBaseUrl);
+    if (mine !== activeTurn) return;
+    if (!available) {
       dispatch({ type: "CALM_FALLBACK", painting: null });
       return;
     }

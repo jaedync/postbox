@@ -727,7 +727,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "postbox-artifacts"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hex",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "postbox-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "postbox-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "rand",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "postbox-server"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "futures",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "postbox-store"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "postbox-artifacts",

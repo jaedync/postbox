@@ -355,7 +355,7 @@ test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s/e///Escape
   assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Backspace" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
-  assert.deepEqual(mapKeyToAction(s, { key: "c" }), { type: "COMMAND_THREAD", id: "t-1", action: "claim" });
+  assert.equal(mapKeyToAction(s, { key: "c" }), null);
   assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
   assert.deepEqual(mapKeyToAction(s, { key: "e" }), { type: "COMMAND_THREAD", id: "t-1", action: "settle" });
   assert.deepEqual(mapKeyToAction(s, { key: "/" }), { type: "OPEN_SEARCH", query: "" });

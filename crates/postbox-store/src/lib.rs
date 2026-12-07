@@ -607,6 +607,42 @@ impl Store {
         })
     }
 
+    pub fn list_messages(&self, thread_id: &str) -> Result<Vec<StoredMessage>, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::ThreadNotFound(thread_id.to_string()));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_id, via, author, kind, body, created_at
+             FROM messages
+             WHERE thread_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok(StoredMessage {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                via: r.get(2)?,
+                author: r.get(3)?,
+                kind: r.get(4)?,
+                body: r.get(5)?,
+                created_at: r.get::<_, i64>(6)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_threads(&self, phase_filter: Option<&str>) -> Result<Vec<ThreadSummary>, StoreError> {
         let mut out = Vec::new();
         let mut stmt = match phase_filter {

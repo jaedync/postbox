@@ -139,7 +139,7 @@ pub async fn run_publish(
     bearer: Option<&str>,
     args: PublishArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _expires_secs = parse_duration_secs(&args.expires)?;
+    let expires_secs = parse_duration_secs(&args.expires)?;
     let (content, default_title, ext) = read_publish_source(args.path, args.file)?;
     let kind = args
         .kind
@@ -154,6 +154,7 @@ pub async fn run_publish(
         "title": title,
         "kind": kind.as_str(),
         "private": args.private,
+        "expires_secs": expires_secs,
     });
     if let Some(tid) = args.thread.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         payload["thread_id"] = serde_json::Value::String(tid);
@@ -244,7 +245,13 @@ pub async fn run_trash_cmd(
                         format!("/api/threads/{}", url_encode(&id))
                     }
                 }
-                TrashKind::Artifact => format!("/api/artifacts/{}", url_encode(&id)),
+                TrashKind::Artifact => {
+                    if now {
+                        format!("/api/artifacts/{}?now=1", url_encode(&id))
+                    } else {
+                        format!("/api/artifacts/{}", url_encode(&id))
+                    }
+                }
             };
             let out = api_json("DELETE", server, &path, bearer, None).await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
