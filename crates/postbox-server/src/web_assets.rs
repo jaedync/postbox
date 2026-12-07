@@ -15,6 +15,10 @@ const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const MANIFEST_JSON: &str = include_str!("../../../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../../../web/icon.svg");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../../../web/apple-touch-icon.png");
+const ICON_192_PNG: &[u8] = include_bytes!("../../../web/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("../../../web/icon-512.png");
+const ICON_MASKABLE_512_PNG: &[u8] = include_bytes!("../../../web/icon-maskable-512.png");
 const SW_JS: &str = include_str!("../../../web/sw.js");
 
 const SRC_APP_JS: &str = include_str!("../../../web/src/app.js");
@@ -26,6 +30,17 @@ const SRC_CALM_PICK_JS: &str = include_str!("../../../web/src/calm-pick.js");
 const SRC_PAINTINGS_JS: &str = include_str!("../../../web/src/paintings.js");
 
 fn static_response(body: &'static str, content_type: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn static_bytes_response(body: &'static [u8], content_type: &'static str) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -64,6 +79,22 @@ async fn manifest_webmanifest() -> Response {
 
 async fn icon_svg() -> Response {
     static_response(ICON_SVG, "image/svg+xml; charset=utf-8")
+}
+
+async fn apple_touch_icon_png() -> Response {
+    static_bytes_response(APPLE_TOUCH_ICON_PNG, "image/png")
+}
+
+async fn icon_192_png() -> Response {
+    static_bytes_response(ICON_192_PNG, "image/png")
+}
+
+async fn icon_512_png() -> Response {
+    static_bytes_response(ICON_512_PNG, "image/png")
+}
+
+async fn icon_maskable_512_png() -> Response {
+    static_bytes_response(ICON_MASKABLE_512_PNG, "image/png")
 }
 
 async fn sw_js() -> Response {
@@ -121,6 +152,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/styles.css", get(styles_css))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/icon.svg", get(icon_svg))
+        .route("/apple-touch-icon.png", get(apple_touch_icon_png))
+        .route("/icon-192.png", get(icon_192_png))
+        .route("/icon-512.png", get(icon_512_png))
+        .route("/icon-maskable-512.png", get(icon_maskable_512_png))
         .route("/sw.js", get(sw_js))
         .route("/src/{name}", get(src_js))
         .route("/paintings/{filename}", get(painting_webp))
@@ -201,5 +236,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn png_icon_routes_serve_valid_pngs_with_expected_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let app = crate::router(AppState::new(store));
+
+        const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        let expected = [
+            ("/apple-touch-icon.png", 180u32, 180u32),
+            ("/icon-192.png", 192u32, 192u32),
+            ("/icon-512.png", 512u32, 512u32),
+            ("/icon-maskable-512.png", 512u32, 512u32),
+        ];
+
+        for (uri, expected_w, expected_h) in expected {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "status for {uri}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/png",
+                "content-type for {uri}"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff",
+                "nosniff for {uri}"
+            );
+
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(bytes.len() >= 24, "PNG too short for {uri}");
+            assert_eq!(&bytes[..8], PNG_SIG, "PNG signature for {uri}");
+            assert_eq!(&bytes[12..16], b"IHDR", "IHDR chunk for {uri}");
+            let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+            assert_eq!((width, height), (expected_w, expected_h), "dims for {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_and_svg_icon_expose_monochrome_pwa_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let app = crate::router(AppState::new(store));
+
+        let svg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/icon.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        let svg_bytes = axum::body::to_bytes(svg_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let svg_text = std::str::from_utf8(&svg_bytes).unwrap();
+        assert!(svg_text.contains("prefers-color-scheme: dark"));
+        assert!(!svg_text.contains("#c45a2d"));
+
+        let manifest_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest_bytes = axum::body::to_bytes(manifest_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(manifest["background_color"], "#ffffff");
+        assert_eq!(manifest["theme_color"], "#ffffff");
+        let icons = manifest["icons"].as_array().unwrap();
+        assert_eq!(icons.len(), 4);
+        assert!(icons
+            .iter()
+            .any(|i| i["src"] == "./icon-maskable-512.png" && i["purpose"] == "maskable"));
     }
 }
