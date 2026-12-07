@@ -773,3 +773,51 @@ async fn adversarial_regression_blocks_name_squatting_prefix_hijack_liveness_cor
     .await;
     assert_eq!(st, StatusCode::OK, "beta@host-b must be able to claim targeted handoff: {claim_b}");
 }
+
+#[tokio::test]
+async fn offline_peers_evict_under_capacity_and_never_trigger_429_when_slots_are_offline() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, agent_tok) = store
+        .issue_scoped_token("agent", "agent-server", "agent-server-token", 1_700_000_000)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Register and disconnect 1024 transient peers (filling the full MAX_TOTAL_PEERS table with offline peers).
+    for i in 0..1024 {
+        let peer = format!("transient-{i}@devhost");
+        let (st_reg, _) = json_request(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(&agent_tok),
+            Some(&peer),
+            Some(serde_json::json!({ "peer": peer, "cwd": "/tmp" })),
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::OK, "register #{i} failed");
+        let (st_disc, _) = json_request(
+            &app,
+            "POST",
+            "/api/peers/disconnect",
+            Some(&agent_tok),
+            Some(&peer),
+            Some(serde_json::json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st_disc, StatusCode::OK, "disconnect #{i} failed");
+    }
+
+    // Registering peer #1025 MUST evict an offline peer instead of returning 429 Too Many Requests!
+    let (st_next, reg_next) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&agent_tok),
+        Some("live-worker@devhost"),
+        Some(serde_json::json!({ "peer": "live-worker@devhost", "cwd": "/work/crucible" })),
+    )
+    .await;
+    assert_eq!(st_next, StatusCode::OK, "expected offline eviction instead of 429: {reg_next}");
+    assert_eq!(reg_next["status"], "online");
+}

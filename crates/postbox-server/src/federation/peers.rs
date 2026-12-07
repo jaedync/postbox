@@ -24,6 +24,52 @@ use super::validation::{
 
 pub const PEER_STALE_AFTER_SECS: u64 = 60;
 pub const PEER_OFFLINE_AFTER_SECS: u64 = 180;
+/// Offline peers older than this TTL are pruned automatically so transient sessions never exhaust MAX_TOTAL_PEERS.
+pub const PEER_PRUNE_AFTER_SECS: u64 = 300;
+
+fn prune_expired_offline_peers(
+    inner: &mut super::state::FederationInner,
+    now: u64,
+) -> Vec<String> {
+    let mut expired = Vec::new();
+    for rec in inner.peers.values_mut() {
+        rec.status = transition_peer_status(
+            rec.status,
+            PeerEvent::Tick {
+                last_seen_at: rec.last_seen_at,
+                stale_after: PEER_STALE_AFTER_SECS,
+                offline_after: PEER_OFFLINE_AFTER_SECS,
+            },
+            now,
+        );
+        if rec.status == PeerStatus::Offline
+            && now.saturating_sub(rec.last_seen_at) >= PEER_PRUNE_AFTER_SECS
+        {
+            expired.push(rec.address.clone());
+        }
+    }
+    for addr in &expired {
+        inner.peers.remove(addr);
+        if inner.inboxes.get(addr).is_some_and(|q| q.is_empty()) {
+            inner.inboxes.remove(addr);
+        }
+    }
+    expired
+}
+
+fn evict_oldest_offline_peer(inner: &mut super::state::FederationInner) -> Option<String> {
+    let victim = inner
+        .peers
+        .values()
+        .filter(|rec| rec.status == PeerStatus::Offline)
+        .min_by(|a, b| a.last_seen_at.cmp(&b.last_seen_at).then_with(|| a.address.cmp(&b.address)))
+        .map(|rec| rec.address.clone())?;
+    inner.peers.remove(&victim);
+    if inner.inboxes.get(&victim).is_some_and(|q| q.is_empty()) {
+        inner.inboxes.remove(&victim);
+    }
+    Some(victim)
+}
 
 #[derive(Default, Deserialize)]
 struct PeerLivenessBody {
@@ -130,8 +176,10 @@ pub(super) async fn register_peer(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
 
+    let mut evicted: Vec<String> = Vec::new();
     let view = {
         let mut inner = lock_inner(&state)?;
+        evicted.extend(prune_expired_offline_peers(&mut inner, now));
         if let Some(existing) = inner.peers.get(&address) {
             if !is_human && existing.owner_principal_id != caller_id {
                 return Err((
@@ -140,10 +188,14 @@ pub(super) async fn register_peer(
                 ));
             }
         } else if inner.peers.len() >= MAX_TOTAL_PEERS {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("peer registry full (max {MAX_TOTAL_PEERS})"),
-            ));
+            if let Some(victim) = evict_oldest_offline_peer(&mut inner) {
+                evicted.push(victim);
+            } else {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                ));
+            }
         }
         let next_status = inner
             .peers
@@ -177,21 +229,36 @@ pub(super) async fn register_peer(
         }
     };
 
-    // Bridge local peers into the Unix-socket broker registry.
-    if transport == PeerTransport::LocalUnix {
+    // Bridge local peers into the Unix-socket broker registry and mirror evictions.
+    if transport == PeerTransport::LocalUnix || !evicted.is_empty() {
         let mut b = state.broker.lock().await;
-        if b.peers.contains_key(&address) || b.peers.len() < crate::MAX_TOTAL_PEERS {
-            b.peers.insert(
-                address.clone(),
-                PeerInfo {
-                    id: address,
-                    name,
-                    machine,
-                    status: "online".into(),
-                    cwd,
-                    last_seen_at: now,
-                },
-            );
+        for addr in &evicted {
+            b.peers.remove(addr);
+        }
+        if transport == PeerTransport::LocalUnix {
+            if !b.peers.contains_key(&address) && b.peers.len() >= crate::MAX_TOTAL_PEERS
+                && let Some(victim) = b
+                    .peers
+                    .values()
+                    .filter(|p| p.status == "offline")
+                    .min_by_key(|p| p.last_seen_at)
+                    .map(|p| p.id.clone())
+            {
+                b.peers.remove(&victim);
+            }
+            if b.peers.contains_key(&address) || b.peers.len() < crate::MAX_TOTAL_PEERS {
+                b.peers.insert(
+                    address.clone(),
+                    PeerInfo {
+                        id: address,
+                        name,
+                        machine,
+                        status: "online".into(),
+                        cwd,
+                        last_seen_at: now,
+                    },
+                );
+            }
         }
     }
 
@@ -204,18 +271,10 @@ pub(super) async fn list_peers(
     let now = now_secs();
     let mut views_by_addr: HashMap<String, PeerView> = HashMap::new();
 
-    {
+    let expired_addrs = {
         let mut inner = lock_inner(&state)?;
-        for rec in inner.peers.values_mut() {
-            rec.status = transition_peer_status(
-                rec.status,
-                PeerEvent::Tick {
-                    last_seen_at: rec.last_seen_at,
-                    stale_after: PEER_STALE_AFTER_SECS,
-                    offline_after: PEER_OFFLINE_AFTER_SECS,
-                },
-                now,
-            );
+        let expired = prune_expired_offline_peers(&mut inner, now);
+        for rec in inner.peers.values() {
             views_by_addr.insert(
                 rec.address.clone(),
                 PeerView {
@@ -231,11 +290,18 @@ pub(super) async fn list_peers(
                 },
             );
         }
-    }
+        expired
+    };
 
-    // Merge any peers registered directly on the local Unix-socket broker.
+    // Merge any peers registered directly on the local Unix-socket broker (pruning expired offline peers).
     let broker_peers: Vec<PeerInfo> = {
-        let b = state.broker.lock().await;
+        let mut b = state.broker.lock().await;
+        for addr in &expired_addrs {
+            b.peers.remove(addr);
+        }
+        b.peers.retain(|_, p| {
+            !(p.status == "offline" && now.saturating_sub(p.last_seen_at) >= PEER_PRUNE_AFTER_SECS)
+        });
         b.peers.values().cloned().collect()
     };
     for p in broker_peers {
