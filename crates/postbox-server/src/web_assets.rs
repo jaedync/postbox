@@ -35,14 +35,30 @@ const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
 const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
 const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
 const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js");
+const FONT_INSTRUMENT_SANS: &[u8] = include_bytes!("../../../web/fonts/instrument-sans-latin.woff2");
+const FONT_IBM_PLEX_MONO_400: &[u8] =
+    include_bytes!("../../../web/fonts/ibm-plex-mono-400-latin.woff2");
+const FONT_IBM_PLEX_MONO_500: &[u8] =
+    include_bytes!("../../../web/fonts/ibm-plex-mono-500-latin.woff2");
 
 fn static_response(body: &'static str, content_type: &'static str) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn immutable_bytes_response(body: &'static [u8], content_type: &'static str) -> Response {
+    let mut resp = static_bytes_response(body, content_type);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     resp
 }
@@ -114,6 +130,16 @@ async fn icon_maskable_512_png() -> Response {
 
 async fn sw_js() -> Response {
     static_response(SW_JS, "application/javascript; charset=utf-8")
+}
+
+async fn font_woff2(AxumPath(name): AxumPath<String>) -> Response {
+    let bytes = match name.as_str() {
+        "instrument-sans-latin.woff2" => FONT_INSTRUMENT_SANS,
+        "ibm-plex-mono-400-latin.woff2" => FONT_IBM_PLEX_MONO_400,
+        "ibm-plex-mono-500-latin.woff2" => FONT_IBM_PLEX_MONO_500,
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    immutable_bytes_response(bytes, "font/woff2")
 }
 
 async fn src_js(AxumPath(name): AxumPath<String>) -> Response {
@@ -236,6 +262,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/icon-512.png", get(icon_512_png))
         .route("/icon-maskable-512.png", get(icon_maskable_512_png))
         .route("/sw.js", get(sw_js))
+        .route("/fonts/{name}", get(font_woff2))
         .route("/src/{name}", get(src_js))
         .route("/paintings/manifest.json", get(paintings_manifest))
         .route("/paintings/{filename}", get(painting_webp))
@@ -408,5 +435,47 @@ mod tests {
         assert!(icons
             .iter()
             .any(|i| i["src"] == "./icon-maskable-512.png" && i["purpose"] == "maskable"));
+    }
+
+    #[tokio::test]
+    async fn embedded_fonts_and_shell_cache_headers_are_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let app = crate::router(AppState::new(store));
+
+        let idx = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(idx.status(), StatusCode::OK);
+        assert_eq!(
+            idx.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+
+        for uri in [
+            "/fonts/instrument-sans-latin.woff2",
+            "/fonts/ibm-plex-mono-400-latin.woff2",
+            "/fonts/ibm-plex-mono-500-latin.woff2",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "status for {uri}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "font/woff2"
+            );
+            assert!(resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("immutable"));
+        }
     }
 }

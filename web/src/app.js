@@ -389,7 +389,6 @@ function buildPaletteCommands() {
       group: "Actions",
       title: "Search",
       subtitle: "Search threads and artifacts",
-      shortcut: "/",
       keywords: "find query",
       run: () => dispatch({ type: "OPEN_SEARCH", query: "" }),
     },
@@ -2371,7 +2370,7 @@ function renderSettingsView() {
     // Update theme button active states, password warning banner, and admin slots without losing focus.
     document.querySelectorAll(".theme-options button").forEach((btn) => {
       const active = btn.dataset.themeOption === state.theme;
-      btn.className = `btn ${active ? "btn-primary" : "btn-secondary"}`;
+      btn.className = `btn btn-quiet theme-option-btn ${active ? "is-active" : ""}`;
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     const pwBanner = document.getElementById("settings-default-pw-banner");
@@ -2488,7 +2487,7 @@ function renderSettingsView() {
   const themeGroup = el("div", "theme-options");
   for (const t of THEMES) {
     const labelText = t.charAt(0).toUpperCase() + t.slice(1);
-    const btn = el("button", `btn ${state.theme === t ? "btn-primary" : "btn-secondary"}`, labelText);
+    const btn = el("button", `btn btn-quiet theme-option-btn ${state.theme === t ? "is-active" : ""}`, labelText);
     btn.type = "button";
     btn.dataset.themeOption = t;
     btn.setAttribute("aria-pressed", state.theme === t ? "true" : "false");

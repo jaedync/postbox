@@ -1,8 +1,32 @@
 /* Postbox Web PWA: Warm Paper & Quiet Console Design System
    Light: #faf8f5 rag paper / #f3f0ea sidebar / #1c1917 walnut ink / #a6461f terracotta accent
    Dark:  #141312 warm charcoal / #1c1b19 sidebar / #ece9e2 warm ink / #e08256 terracotta accent
-   Strict 4px spacing grid, 6-step type scale (12, 13, 14, 16, 18, 24), zero colored left borders,
-   WCAG AA contrast (>= 4.5:1), >= 44px touch targets. */
+   Self-hosted Instrument Sans + IBM Plex Mono, strict 4px spacing grid, crisp desktop sizing,
+   WCAG AA contrast (>= 4.5:1), >= 44px touch targets on coarse/touch screens. */
+
+@font-face {
+  font-family: "Instrument Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("./fonts/instrument-sans-latin.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/ibm-plex-mono-400-latin.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("./fonts/ibm-plex-mono-500-latin.woff2") format("woff2");
+}
 
 :root {
   color-scheme: light;
@@ -30,12 +54,27 @@
   --del-bg: #faecea;
   --mark-bg: #f6e29c;
   --mark-fg: #1c1917;
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Newsreader", Georgia, "Iowan Old Style", "Times New Roman", serif;
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: var(--font-sans);
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ctrl-h: 32px;
+  --ctrl-h-sm: 28px;
+  --ctrl-h-lg: 36px;
+  --nav-h: 34px;
+  --input-h: 36px;
   --radius-sm: 6px;
   --radius-md: 10px;
   --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (pointer: coarse), (max-width: 1024px) {
+  :root {
+    --ctrl-h: 44px;
+    --ctrl-h-sm: 44px;
+    --ctrl-h-lg: 44px;
+    --nav-h: 44px;
+    --input-h: 44px;
+  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -110,9 +149,11 @@ body {
   background: var(--bg);
   color: var(--fg);
   font-family: var(--font-sans);
-  font-size: 16px;
+  font-size: 15px;
   line-height: 1.5;
+  font-synthesis-weight: none;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 body.resizing {
@@ -170,9 +211,9 @@ select {
 
 .brand-name {
   font-family: var(--font-sans);
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
 }
 
 .nav-section {
@@ -204,8 +245,8 @@ select {
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: var(--nav-h);
+  padding: 6px 10px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -343,6 +384,7 @@ select {
 
 .auth-submit-btn {
   width: 100%;
+  min-height: var(--ctrl-h-lg);
 }
 
 .auth-default-hint {
@@ -360,7 +402,7 @@ select {
 .auth-token-summary {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
+  min-height: var(--ctrl-h);
   font-size: 13px;
   font-weight: 500;
   color: var(--fg-2);
@@ -386,8 +428,8 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 60px;
-  padding: 8px 24px;
+  min-height: 52px;
+  padding: 8px 20px;
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
@@ -402,22 +444,23 @@ select {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex: none;
 }
 
 .palette-trigger-btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 6px;
+  padding: 0 10px;
 }
 
 .page-title {
   margin: 0;
   font-family: var(--font-sans);
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 600;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -465,7 +508,7 @@ select {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 8px 24px;
+  padding: 6px 20px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   overflow-x: auto;
@@ -481,15 +524,15 @@ select {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 8px 12px;
+  gap: 6px;
+  min-width: var(--ctrl-h-sm);
+  min-height: var(--ctrl-h-sm);
+  padding: 0 10px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg-2);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -685,15 +728,16 @@ body.resizing .pane-resizer::after {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-width: var(--ctrl-h);
+  min-height: var(--ctrl-h);
+  padding: 0 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
   background: var(--bg);
   color: var(--fg);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
@@ -753,17 +797,19 @@ body.resizing .pane-resizer::after {
 }
 
 .icon-btn {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 8px;
+  min-width: var(--ctrl-h);
+  min-height: var(--ctrl-h);
+  width: var(--ctrl-h);
+  height: var(--ctrl-h);
+  padding: 0;
 }
 
 .text-input,
 .text-area,
 .select-input,
 .rev-select {
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: var(--input-h);
+  padding: 6px 12px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background-color: var(--bg);
@@ -849,9 +895,9 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  min-width: 44px;
-  min-height: 44px;
+  width: var(--ctrl-h);
+  min-width: var(--ctrl-h);
+  min-height: var(--ctrl-h);
   padding: 0;
   border: 0;
   background: transparent;
@@ -983,11 +1029,11 @@ a {
 
 .thread-detail-title {
   margin: 0;
-  font-family: var(--font-serif);
-  font-size: 24px;
+  font-family: var(--font-sans);
+  font-size: 22px;
   font-weight: 600;
   line-height: 1.25;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.024em;
   color: var(--fg);
 }
 
@@ -1236,13 +1282,14 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 44px;
-  padding: 8px 12px;
+  min-width: var(--ctrl-h-sm);
+  min-height: var(--ctrl-h-sm);
+  padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   color: var(--fg);
-  font-size: 13px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
@@ -1262,14 +1309,14 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 8px;
+  min-width: var(--ctrl-h-sm);
+  min-height: var(--ctrl-h-sm);
+  padding: 0 6px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--fg-2);
-  font-size: 14px;
+  font-size: 13px;
   cursor: pointer;
 }
 
@@ -1292,12 +1339,12 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 44px;
-  min-height: 44px;
+  min-width: var(--ctrl-h-sm);
+  min-height: var(--ctrl-h-sm);
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  font-size: 16px;
+  font-size: 15px;
   cursor: pointer;
 }
 
@@ -1332,7 +1379,7 @@ a {
 .forum-jump-link {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
+  min-height: var(--ctrl-h-sm);
   padding: 0 4px;
   text-decoration: none;
   margin-left: 4px;
@@ -1483,16 +1530,17 @@ a {
 
 .agents-mode-toggle {
   display: inline-flex;
-  gap: 4px;
+  gap: 2px;
   padding: 4px;
   border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   background: var(--bg-subtle);
 }
 
 .agents-mode-btn {
-  min-height: 44px;
-  padding: 8px 16px;
+  min-height: var(--ctrl-h-sm);
+  padding: 0 12px;
+  font-size: 13px;
 }
 
 .agents-mode-btn.is-active {
@@ -1870,8 +1918,8 @@ a {
 }
 
 .activity-thread-link {
-  min-height: 44px;
-  padding: 8px 12px;
+  min-height: var(--ctrl-h-sm);
+  padding: 0 6px;
   font-size: 13px;
   font-weight: 500;
   color: var(--accent-ink);
@@ -1971,9 +2019,10 @@ mark.find-mark.is-current {
 
 .md-heading {
   margin: 0;
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-weight: 600;
-  font-size: 18px;
+  font-size: 17px;
+  letter-spacing: -0.015em;
 }
 
 .md-p,
@@ -2128,9 +2177,9 @@ mark.find-mark.is-current {
 .choice-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: 44px;
-  padding: 8px 12px;
+  gap: 10px;
+  min-height: var(--input-h);
+  padding: 6px 10px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -2159,7 +2208,7 @@ mark.find-mark.is-current {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   padding: 12px 16px;
-  min-height: 48px;
+  min-height: var(--ctrl-h-lg);
 }
 
 .confirm-item.is-checked {
@@ -2497,9 +2546,27 @@ mark.find-mark.is-current {
 }
 
 .theme-options {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 2px;
+  padding: 4px;
+  width: fit-content;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.theme-option-btn {
+  min-height: var(--ctrl-h-sm);
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.theme-option-btn.is-active {
+  background: var(--bg);
+  color: var(--fg);
+  border-color: var(--line-strong);
+  font-weight: 600;
 }
 
 .admin-list {
@@ -2886,7 +2953,7 @@ mark.find-mark.is-current {
 .calm-cap a {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
+  min-height: var(--ctrl-h-sm);
   padding: 0 4px;
   color: inherit;
   text-decoration: underline;
@@ -2895,8 +2962,8 @@ mark.find-mark.is-current {
 
 .calm-quiet-note {
   margin: 0;
-  font-family: var(--font-serif);
-  font-size: 18px;
+  font-family: var(--font-sans);
+  font-size: 16px;
   color: var(--fg-2);
 }
 

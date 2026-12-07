@@ -30,6 +30,7 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".webp": "image/webp",
   ".png": "image/png",
+  ".woff2": "font/woff2",
 };
 
 async function loadPlaywright() {
@@ -344,8 +345,9 @@ function startLiveMockServer(rootDir) {
   });
 }
 
-async function auditLayoutAndTouch(page, label) {
-  const report = await page.evaluate(() => {
+async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {}) {
+  const minTarget = requireTouchSize ? 43.5 : 27.5;
+  const report = await page.evaluate((minPx) => {
     const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
     const selectors =
       "button, a[href], select, summary, input[type='checkbox'], input[type='radio'], input[type='range'], input[type='text'], input[type='password'], input[type='search']";
@@ -358,7 +360,7 @@ async function auditLayoutAndTouch(page, label) {
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
       if (rect.right <= 0 || rect.left >= window.innerWidth) continue;
-      if (rect.height < 43.5 || rect.width < 43.5) {
+      if (rect.height < minPx || rect.width < minPx) {
         smallTargets.push({
           tag: el.tagName.toLowerCase(),
           cls: el.className,
@@ -387,7 +389,7 @@ async function auditLayoutAndTouch(page, label) {
       brokenImages,
       zeroBadges,
     };
-  });
+  }, minTarget);
 
   assert.ok(
     report.overflow <= 0,
@@ -398,7 +400,7 @@ async function auditLayoutAndTouch(page, label) {
   assert.deepEqual(
     report.smallTargets,
     [],
-    `${label}: touch targets smaller than 44x44px: ${JSON.stringify(report.smallTargets)}`,
+    `${label}: targets smaller than ${minTarget}px: ${JSON.stringify(report.smallTargets)}`,
   );
   return report;
 }
@@ -554,7 +556,7 @@ async function runIpadSuite(browser, baseUrl) {
   const page = await context.newPage();
   await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".thread-row");
-  await auditLayoutAndTouch(page, "ipad-mail-touch");
+  await auditLayoutAndTouch(page, "ipad-mail-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "08-mail-ipad-touch.png") });
 
   await page.locator("#menu-btn").tap();
@@ -562,7 +564,7 @@ async function runIpadSuite(browser, baseUrl) {
   await page.locator("#nav-agents-btn").tap();
   await page.waitForSelector(".agents-workspace");
   await page.waitForTimeout(260);
-  await auditLayoutAndTouch(page, "ipad-agents-touch");
+  await auditLayoutAndTouch(page, "ipad-agents-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "09-agents-ipad-touch.png") });
   await context.close();
 }
@@ -577,7 +579,7 @@ async function runIphoneSuite(browser, baseUrl) {
   const page = await context.newPage();
   await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".thread-row");
-  await auditLayoutAndTouch(page, "iphone-mail-touch");
+  await auditLayoutAndTouch(page, "iphone-mail-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "10-mail-iphone-touch.png") });
 
   await page.locator("#menu-btn").tap();
@@ -585,12 +587,12 @@ async function runIphoneSuite(browser, baseUrl) {
   await page.locator("#nav-agents-btn").tap();
   await page.waitForSelector(".convo-row");
   await page.waitForTimeout(260);
-  await auditLayoutAndTouch(page, "iphone-agents-list-touch");
+  await auditLayoutAndTouch(page, "iphone-agents-list-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "11-agents-iphone-touch.png") });
 
   await page.locator(".convo-row").first().tap();
   await page.waitForSelector(".agents-back-btn");
-  await auditLayoutAndTouch(page, "iphone-agents-convo-touch");
+  await auditLayoutAndTouch(page, "iphone-agents-convo-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "12-agents-convo-iphone-touch.png") });
 
   await page.locator(".agents-back-btn").tap();
