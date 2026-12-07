@@ -673,9 +673,12 @@ pub async fn wait_handler(
     }
 }
 
-fn is_federation_only_hub_event(ev: &HubEvent) -> bool {
+fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
     ev.kind.starts_with("federation_")
-        || matches!(ev.kind.as_str(), "peer_send" | "peer_ask" | "peer_reply")
+        || matches!(
+            ev.kind.as_str(),
+            "peer_send" | "peer_ask" | "peer_reply" | "thread_updated"
+        )
 }
 
 /// `GET /api/events`: filtered SSE stream with monotonic `id: <seq>` and `since` / `Last-Event-ID` replay.
@@ -697,6 +700,9 @@ pub async fn sse_events_handler(
     let mut hub_rx = state.subscribe_events();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    // Flush an immediate SSE comment so Safari/WebKit fires EventSource.onopen in <50 ms
+    // instead of waiting 15 s for KeepAlive::default().
+    let _ = tx.try_send(Ok(Event::default().comment("connected")));
     tokio::spawn(async move {
         // First flush any replayed matches in strict seq order.
         while let Some(ev) = journal_sub.replayed.pop_front() {
@@ -732,7 +738,7 @@ pub async fn sse_events_handler(
                 hub_res = hub_rx.recv() => {
                     match hub_res {
                         Ok(hub_ev) => {
-                            if is_federation_only_hub_event(&hub_ev)
+                            if is_forwarded_hub_event(&hub_ev)
                                 && target.matches_federation_hub_event(&hub_ev)
                             {
                                 let data = serde_json::to_string(&hub_ev).unwrap_or_default();

@@ -1,6 +1,7 @@
 //! Single-binary Postbox CLI and daemon (`postbox`).
 
 mod client;
+mod commands;
 mod doctor;
 mod watch;
 
@@ -12,11 +13,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use postbox_core::rpc::RpcRequest;
 use postbox_core::{Config, Target};
 use postbox_server::federation::TokenScope;
-use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState};
+use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState, ServerMode};
 use postbox_store::Store;
 
 use crate::client::{
     api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
+};
+use crate::commands::{
+    run_backup, run_publish, run_trash_cmd, PublishArgs, PublishKind, TrashCmd,
 };
 
 #[derive(Parser)]
@@ -157,19 +161,41 @@ enum Cmd {
         #[arg(long)]
         body: Option<String>,
     },
-    /// Publish a file as a Postbox artifact.
+    /// Publish a file or stdin as a Postbox artifact over HTTP/HTTPS.
     Publish {
-        /// Path to the HTML, Markdown, or text file to publish.
-        path: PathBuf,
+        /// Optional positional path to the file to publish (alternative to --file or stdin).
+        path: Option<PathBuf>,
+        /// Path to the file to publish (omit or pass '-' to read from stdin).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Artifact kind: markdown, form, diff, gallery, dashboard, or html.
+        #[arg(long, value_enum)]
+        kind: Option<PublishKind>,
+        /// Optional artifact title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional thread ID to link the published artifact to.
+        #[arg(long)]
+        thread: Option<String>,
         /// Mark the artifact as private (unlisted / token-gated).
         #[arg(long)]
         private: bool,
         /// Retention duration such as 24h or 7d.
         #[arg(long, default_value = "7d")]
         expires: String,
-        /// Optional artifact title.
+        /// Emit machine-readable JSON output.
         #[arg(long)]
-        title: Option<String>,
+        json: bool,
+    },
+    /// Inspect, restore, or permanently purge trashed threads and artifacts (human-only).
+    Trash {
+        #[command(subcommand)]
+        action: TrashCmd,
+    },
+    /// Create an atomic, WAL-safe SQLite database backup with 0600 permissions.
+    Backup {
+        /// Destination file path for the SQLite backup.
+        dest_path: PathBuf,
     },
     /// Wait reactively for a matching thread, artifact, ask, or peer response without polling.
     Watch {
@@ -460,19 +486,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Publish {
             path,
+            file,
+            kind,
+            title,
+            thread,
             private,
             expires,
-            title,
+            json,
         } => {
             run_publish(
                 &server_url,
                 bearer.as_deref(),
-                &path,
-                private,
-                &expires,
-                title,
+                PublishArgs {
+                    path,
+                    file,
+                    kind,
+                    title,
+                    thread,
+                    private,
+                    expires,
+                    json,
+                },
             )
             .await?;
+        }
+        Cmd::Trash { action } => {
+            run_trash_cmd(action, &server_url, bearer.as_deref()).await?;
+        }
+        Cmd::Backup { dest_path } => {
+            run_backup(&data_dir, &dest_path)?;
         }
         Cmd::Watch {
             thread,
@@ -538,7 +580,11 @@ async fn run_serve(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("paintings"));
-    let state = AppState::new_with_paintings_dir(store, paintings_dir);
+    let server_mode = match mode {
+        ServeMode::Local => ServerMode::Local,
+        ServeMode::Hub => ServerMode::Hub,
+    };
+    let state = AppState::new_with_config(store, server_mode, Some(paintings_dir));
 
     let sweep_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -547,16 +593,34 @@ async fn run_serve(
             tick.tick().await;
             let now = now_secs();
             match sweep_state.store.lock() {
-                Ok(mut s) => match s.sweep_due_detailed(now) {
-                    Ok(report) => {
-                        for (thread_id, err) in report.errors {
-                            tracing::warn!(thread_id = %thread_id, error = %err, "lease sweep skipped failing thread");
+                Ok(mut s) => {
+                    match s.sweep_due_detailed(now) {
+                        Ok(report) => {
+                            for (thread_id, err) in report.errors {
+                                tracing::warn!(thread_id = %thread_id, error = %err, "lease sweep skipped failing thread");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("lease sweep query failed: {e}");
                         }
                     }
-                    Err(e) => {
-                        tracing::error!("lease sweep query failed: {e}");
+                    match s.sweep_expired_trash(now) {
+                        Ok(trash_report) => {
+                            if !trash_report.purged_threads.is_empty()
+                                || !trash_report.purged_artifacts.is_empty()
+                            {
+                                tracing::info!(
+                                    threads = trash_report.purged_threads.len(),
+                                    artifacts = trash_report.purged_artifacts.len(),
+                                    "expired trash sweep purged items"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("expired trash sweep failed: {e}");
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     tracing::error!("lease sweeper failed to lock store mutex: {e}");
                 }
@@ -972,67 +1036,5 @@ async fn run_ask_human(
         "title": title,
         "state": asked["next"]["state"],
     }))?;
-    Ok(())
-}
-
-async fn run_publish(
-    server: &str,
-    bearer: Option<&str>,
-    path: &Path,
-    private: bool,
-    expires: &str,
-    title: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let content = std::fs::read_to_string(path)?;
-    let _expires_in_secs = parse_duration_secs(expires)?;
-    let filename = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("artifact.md")
-        .to_string();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let (kind, body, payload_field) = match ext.as_str() {
-        "html" | "htm" => ("html", Some(content), None),
-        "diff" | "patch" => ("diff", Some(content), None),
-        "json" => {
-            let parsed: serde_json::Value = serde_json::from_str(&content)?;
-            let k = parsed
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("form")
-                .to_string();
-            let p = parsed.get("payload").cloned().unwrap_or(parsed);
-            (
-                match k.as_str() {
-                    "form" => "form",
-                    "gallery" => "gallery",
-                    "dashboard" => "dashboard",
-                    "motion" => "motion",
-                    "card" => "card",
-                    _ => "form",
-                },
-                None,
-                Some(p),
-            )
-        }
-        _ => ("markdown", Some(content), None),
-    };
-    let mut payload = serde_json::json!({
-        "title": title.unwrap_or_else(|| filename.clone()),
-        "kind": kind,
-        "private": private,
-    });
-    if let Some(b) = body {
-        payload["body"] = serde_json::Value::String(b);
-    }
-    if let Some(p) = payload_field {
-        payload["payload"] = p;
-    }
-    let out = api_json("POST", server, "/api/artifacts", bearer, Some(payload)).await?;
-    print_json(&out)?;
     Ok(())
 }

@@ -35,6 +35,8 @@ pub enum ArtifactStoreError {
     Forbidden(String),
     #[error("artifact revision conflict: expected {expected}, current {actual}")]
     ArtifactRevConflict { expected: u64, actual: u64 },
+    #[error("trash error: {0}")]
+    Trash(#[from] crate::TrashTransitionError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

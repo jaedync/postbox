@@ -24,7 +24,24 @@ pub mod artifacts_api;
 pub mod events;
 pub mod federation;
 pub mod liveness;
+pub mod trash_api;
 pub mod web_assets;
+
+/// Closed server operating mode exposed in `AppState` and `/api/admin/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerMode {
+    Local,
+    Hub,
+}
+
+/// Optional Web Push VAPID public key read from `POSTBOX_VAPID_PUBLIC_KEY`.
+pub fn vapid_public_key_from_env() -> Option<String> {
+    std::env::var("POSTBOX_VAPID_PUBLIC_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -84,21 +101,35 @@ pub struct AppState {
     pub federation: federation::FederationState,
     pub liveness: liveness::LivenessEngine,
     pub paintings_dir: Option<std::path::PathBuf>,
+    pub mode: ServerMode,
+    pub started_at: u64,
 }
 
 impl AppState {
     pub fn new(store: Store) -> Arc<Self> {
-        Self::build(store, None)
+        Self::build(store, ServerMode::Local, None)
     }
 
     pub fn new_with_paintings_dir(
         store: Store,
         paintings_dir: std::path::PathBuf,
     ) -> Arc<Self> {
-        Self::build(store, Some(paintings_dir))
+        Self::build(store, ServerMode::Local, Some(paintings_dir))
     }
 
-    fn build(store: Store, paintings_dir: Option<std::path::PathBuf>) -> Arc<Self> {
+    pub fn new_with_config(
+        store: Store,
+        mode: ServerMode,
+        paintings_dir: Option<std::path::PathBuf>,
+    ) -> Arc<Self> {
+        Self::build(store, mode, paintings_dir)
+    }
+
+    fn build(
+        store: Store,
+        mode: ServerMode,
+        paintings_dir: Option<std::path::PathBuf>,
+    ) -> Arc<Self> {
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store: Mutex::new(store),
@@ -108,6 +139,8 @@ impl AppState {
             federation: federation::FederationState::new(),
             liveness: liveness::LivenessEngine::new(),
             paintings_dir,
+            mode,
+            started_at: now_secs(),
         })
     }
 
@@ -436,7 +469,7 @@ enum ApiCommandBody {
     Snooze { wake_at: u64 },
 }
 
-fn map_store_err(err: StoreError) -> (StatusCode, String) {
+pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
     match err {
         StoreError::Unauthorized => (StatusCode::UNAUTHORIZED, err.to_string()),
         StoreError::ThreadNotFound(_) | StoreError::TokenNotFound(_) => {
@@ -451,7 +484,8 @@ fn map_store_err(err: StoreError) -> (StatusCode, String) {
         }
         StoreError::Transition(_)
         | StoreError::TokenAlreadyRevoked(_)
-        | StoreError::HumanTokenAlreadyExists => (StatusCode::CONFLICT, err.to_string()),
+        | StoreError::HumanTokenAlreadyExists
+        | StoreError::Trash(_) => (StatusCode::CONFLICT, err.to_string()),
         StoreError::Sql(_) | StoreError::Json(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
         }
@@ -738,6 +772,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))
         .route("/api/wait", get(events::wait_handler))
+        .merge(trash_api::router())
         .merge(artifacts_api::router())
         .merge(web_assets::router())
         .with_state(state)

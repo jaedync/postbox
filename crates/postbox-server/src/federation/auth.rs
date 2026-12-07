@@ -294,6 +294,42 @@ pub(super) async fn device_start(
     })))
 }
 
+/// `GET /api/auth/devices` (human-only): list pending unexpired device-code requests without exposing `device_code`.
+pub(super) async fn list_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let _caller = require_human(&state, &headers)?;
+    let now = now_secs();
+    let mut inner = lock_inner(&state)?;
+    sweep_expired_devices(&mut inner, now);
+
+    let mut devices: Vec<(u64, String, serde_json::Value)> = Vec::new();
+    for (user_code, dev_code) in &inner.device_code_by_user {
+        if let Some(rec) = inner.device_by_code.get(dev_code)
+            && matches!(rec.state, DeviceAuthState::Pending { expires_at } if now < expires_at)
+            && now < rec.expires_at
+        {
+            let default_principal = format!("{}-{}", rec.requested_scope, rec.label);
+            devices.push((
+                rec.created_at,
+                user_code.clone(),
+                serde_json::json!({
+                    "user_code": user_code,
+                    "label": rec.label,
+                    "scope": rec.requested_scope,
+                    "principal_id": default_principal,
+                    "created_at": rec.created_at,
+                    "expires_at": rec.expires_at,
+                }),
+            ));
+        }
+    }
+    devices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let items: Vec<serde_json::Value> = devices.into_iter().map(|(_, _, v)| v).collect();
+    Ok(Json(serde_json::json!({ "devices": items })))
+}
+
 /// `GET /api/auth/device/pending/{user_code}` (human-only): inspect pending device login before approving.
 pub(super) async fn device_pending(
     State(state): State<Arc<AppState>>,

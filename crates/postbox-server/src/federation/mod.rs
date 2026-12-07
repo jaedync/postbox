@@ -38,10 +38,12 @@ pub use types::{
     TokenTransitionError,
 };
 pub use validation::{allow_local_federation, principal_matches_peer, require_relay_principal};
+pub(crate) use validation::require_human;
 
 /// Mount device-code auth, scoped token lifecycle, peer relay, and federation routes.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/api/auth/devices", get(auth::list_devices))
         .route("/api/auth/device/start", post(auth::device_start))
         .route(
             "/api/auth/device/pending/{user_code}",

@@ -31,7 +31,7 @@ fn err_json(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": msg.into() })))
 }
 
-fn map_artifact_err(err: ArtifactStoreError) -> ApiError {
+pub(crate) fn map_artifact_err(err: ArtifactStoreError) -> ApiError {
     match err {
         ArtifactStoreError::Unauthorized => err_json(StatusCode::UNAUTHORIZED, err.to_string()),
         ArtifactStoreError::Forbidden(msg) => err_json(StatusCode::FORBIDDEN, msg),
@@ -63,6 +63,7 @@ fn map_artifact_err(err: ArtifactStoreError) -> ApiError {
                 "artifact_rev": actual,
             })),
         ),
+        ArtifactStoreError::Trash(err) => err_json(StatusCode::CONFLICT, err.to_string()),
         ArtifactStoreError::ScanRefused {
             secret_blocked,
             findings,
@@ -381,6 +382,7 @@ async fn list_revisions(
     }
     Ok(Json(serde_json::json!({
         "artifact_id": id,
+        "current_rev": meta.artifact.current_rev,
         "revisions": revisions,
     })))
 }
@@ -708,6 +710,21 @@ async fn get_card(
     }
 }
 
+async fn get_vapid_public_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    if matches!(principal, Principal::Public) {
+        return Err(err_json(StatusCode::UNAUTHORIZED, "authentication required"));
+    }
+    let public_key = crate::vapid_public_key_from_env();
+    Ok(Json(serde_json::json!({
+        "enabled": public_key.is_some(),
+        "public_key": public_key,
+    })))
+}
+
 async fn post_push_subscription(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -747,7 +764,10 @@ async fn delete_push_subscription(
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/artifacts", get(list_artifacts).post(publish_artifact))
-        .route("/api/artifacts/{id}", get(get_artifact))
+        .route(
+            "/api/artifacts/{id}",
+            get(get_artifact).delete(crate::trash_api::purge_artifact),
+        )
         .route("/api/artifacts/{id}/revisions", get(list_revisions))
         .route("/api/artifacts/{id}/export", get(export_artifact))
         .route(
@@ -767,6 +787,7 @@ pub fn router() -> Router<Arc<AppState>> {
             post(post_gallery_decide),
         )
         .route("/api/artifacts/{id}/card", get(get_card))
+        .route("/api/push/vapid-public-key", get(get_vapid_public_key))
         .route("/api/push/subscriptions", post(post_push_subscription))
         .route(
             "/api/push/subscriptions/{id}",

@@ -95,7 +95,7 @@ fn resolve_target_revision(
     let row: Option<ExistingRow> = tx
         .query_row(
             "SELECT kind, slug, thread_id, private, current_rev, created_at, server_rev, author, via
-             FROM artifacts WHERE id = ?1",
+             FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
             params![existing_id],
             |r| {
                 Ok((
@@ -331,19 +331,19 @@ impl Store {
         let sql = match (kind, include_private) {
             (Some(_), true) => {
                 "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE kind = ?1 ORDER BY updated_at DESC LIMIT ?2"
+                 FROM artifacts WHERE trashed_at IS NULL AND kind = ?1 ORDER BY updated_at DESC LIMIT ?2"
             }
             (Some(_), false) => {
                 "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE kind = ?1 AND private = 0 ORDER BY updated_at DESC LIMIT ?2"
+                 FROM artifacts WHERE trashed_at IS NULL AND kind = ?1 AND private = 0 ORDER BY updated_at DESC LIMIT ?2"
             }
             (None, true) => {
                 "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts ORDER BY updated_at DESC LIMIT ?1"
+                 FROM artifacts WHERE trashed_at IS NULL ORDER BY updated_at DESC LIMIT ?1"
             }
             (None, false) => {
                 "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE private = 0 ORDER BY updated_at DESC LIMIT ?1"
+                 FROM artifacts WHERE trashed_at IS NULL AND private = 0 ORDER BY updated_at DESC LIMIT ?1"
             }
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -369,13 +369,15 @@ impl Store {
             "SELECT f.artifact_id, a.title, a.kind, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
              FROM fts_artifacts f
              JOIN artifacts a ON a.id = f.artifact_id
-             WHERE fts_artifacts MATCH ?1
+             WHERE a.trashed_at IS NULL
+               AND fts_artifacts MATCH ?1
              LIMIT ?2"
         } else {
             "SELECT f.artifact_id, a.title, a.kind, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
              FROM fts_artifacts f
              JOIN artifacts a ON a.id = f.artifact_id
-             WHERE a.private = 0
+             WHERE a.trashed_at IS NULL
+               AND a.private = 0
                AND NOT EXISTS (
                    SELECT 1 FROM fts_artifact_revs fr
                    JOIN artifact_revisions r
@@ -412,7 +414,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE id = ?1",
+                 FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
                 params![artifact_id],
                 row_to_artifact,
             )

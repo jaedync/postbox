@@ -17,6 +17,12 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod artifacts;
+pub mod trash;
+
+pub use trash::{
+    transition_trash_state, TrashCommand, TrashListing, TrashReceipt, TrashState, TrashSweepReport,
+    TrashTransitionError, TrashedArtifact, TrashedThread, DEFAULT_TRASH_TTL_SECS,
+};
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -105,6 +111,16 @@ pub enum StoreError {
     InvalidSearchQuery(String),
     #[error("invalid token")]
     Unauthorized,
+    #[error("trash error: {0}")]
+    Trash(#[from] TrashTransitionError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminStats {
+    pub db_bytes: u64,
+    pub threads_total: u64,
+    pub artifacts_total: u64,
+    pub trash_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -240,6 +256,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
+        trash::migrate(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -248,6 +265,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
+        trash::migrate(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -509,7 +527,7 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let raw: Option<String> = tx
             .query_row(
-                "SELECT state_json FROM threads WHERE id = ?1",
+                "SELECT state_json FROM threads WHERE id = ?1 AND trashed_at IS NULL",
                 params![thread_id],
                 |r| r.get(0),
             )
@@ -562,7 +580,7 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let title: Option<String> = tx
             .query_row(
-                "SELECT title FROM threads WHERE id = ?1",
+                "SELECT title FROM threads WHERE id = ?1 AND trashed_at IS NULL",
                 params![thread_id],
                 |r| r.get(0),
             )
@@ -594,15 +612,15 @@ impl Store {
         let mut stmt = match phase_filter {
             Some(_) => self.conn.prepare(
                 "SELECT t.id, t.slug, t.title, t.state_json,
-                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
+                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id AND a.trashed_at IS NULL ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
                         t.created_at, t.updated_at
-                 FROM threads t WHERE t.phase = ?1 ORDER BY t.updated_at DESC",
+                 FROM threads t WHERE t.trashed_at IS NULL AND t.phase = ?1 ORDER BY t.updated_at DESC",
             )?,
             None => self.conn.prepare(
                 "SELECT t.id, t.slug, t.title, t.state_json,
-                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
+                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id AND a.trashed_at IS NULL ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
                         t.created_at, t.updated_at
-                 FROM threads t ORDER BY t.updated_at DESC",
+                 FROM threads t WHERE t.trashed_at IS NULL ORDER BY t.updated_at DESC",
             )?,
         };
         let map_row = |r: &rusqlite::Row<'_>| {
@@ -643,9 +661,9 @@ impl Store {
             .conn
             .query_row(
                 "SELECT t.id, t.slug, t.title, t.state_json,
-                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
+                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id AND a.trashed_at IS NULL ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
                         t.created_at, t.updated_at
-                 FROM threads t WHERE t.id = ?1",
+                 FROM threads t WHERE t.id = ?1 AND t.trashed_at IS NULL",
                 params![thread_id],
                 |r| {
                     Ok((
@@ -680,8 +698,11 @@ impl Store {
             ));
         }
         let mut stmt = self.conn.prepare(
-            "SELECT thread_id, title, snippet(fts_search, 2, '[', ']', '...', 16)
-             FROM fts_search WHERE fts_search MATCH ?1 LIMIT ?2",
+            "SELECT fts_search.thread_id, fts_search.title, snippet(fts_search, 2, '[', ']', '...', 16)
+             FROM fts_search
+             JOIN threads t ON t.id = fts_search.thread_id
+             WHERE t.trashed_at IS NULL AND fts_search MATCH ?1
+             LIMIT ?2",
         )?;
         let rows = stmt
             .query_map(params![trimmed, limit as i64], |r| {
@@ -703,9 +724,9 @@ impl Store {
     /// isolating per-thread failures and clamping `now` against backward clock steps.
     pub fn sweep_due_detailed(&mut self, now: u64) -> Result<SweepReport, StoreError> {
         let ids: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id FROM threads WHERE phase IN ('working', 'snoozed')")?;
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM threads WHERE trashed_at IS NULL AND phase IN ('working', 'snoozed')",
+            )?;
             stmt.query_map([], |r| r.get(0))?
                 .collect::<Result<Vec<_>, _>>()?
         };
@@ -749,6 +770,58 @@ impl Store {
 
     pub fn target_any() -> ThreadState {
         ThreadState::WaitingAgent { target: Target::Any }
+    }
+
+    /// Return aggregate database byte size and active/trashed item counts for admin status.
+    pub fn admin_stats(&self) -> Result<AdminStats, StoreError> {
+        let page_count: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let db_bytes = (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
+
+        let threads_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM threads WHERE trashed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let artifacts_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE trashed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let trashed_threads: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM threads WHERE trashed_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let trashed_artifacts: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE trashed_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+
+        Ok(AdminStats {
+            db_bytes,
+            threads_total: threads_total.max(0) as u64,
+            artifacts_total: artifacts_total.max(0) as u64,
+            trash_total: (trashed_threads.max(0) as u64)
+                .saturating_add(trashed_artifacts.max(0) as u64),
+        })
+    }
+
+    /// Perform a WAL-safe, transactionally consistent SQLite snapshot using `VACUUM INTO`.
+    /// The caller must provide a non-existent destination file path.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
+        let dest_str = dest.to_str().ok_or_else(|| {
+            StoreError::Sql(rusqlite::Error::InvalidParameterName(
+                "backup destination path must be valid UTF-8".into(),
+            ))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
     }
 }
 

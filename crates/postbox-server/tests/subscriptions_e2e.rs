@@ -748,3 +748,78 @@ async fn test_5_watch_exec_claude_hook_artifact_reviews_and_private_auth() {
 
     srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_6_sse_flushes_initial_connected_comment_under_200ms_on_empty_journal() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let state = AppState::new(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+    });
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {human_tok}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    let started = Instant::now();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_ok = false;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_millis(200), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for SSE HTTP headers")
+            .unwrap();
+        assert!(n > 0, "SSE connection closed before headers");
+        if line.starts_with("HTTP/1.1 200") {
+            status_ok = true;
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(status_ok, "expected 200 OK from /api/events");
+
+    // Read the very first body chunk on an empty journal; it must arrive in <200 ms.
+    let mut first_comment = String::new();
+    let got_comment = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break false;
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with(':') {
+                first_comment = trimmed.to_string();
+                break true;
+            }
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+
+    srv.abort();
+
+    assert!(
+        matches!(got_comment, Ok(true)),
+        "expected initial SSE comment chunk within 200 ms on empty journal, elapsed={elapsed:?}, res={got_comment:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "first SSE chunk arrived too slowly: {elapsed:?}"
+    );
+    assert!(
+        first_comment.contains("connected"),
+        "expected `:connected` comment, got `{first_comment}`"
+    );
+}

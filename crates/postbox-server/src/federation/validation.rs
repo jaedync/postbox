@@ -22,7 +22,7 @@ pub(super) fn lock_inner(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))
 }
 
-pub(super) fn require_human(
+pub(crate) fn require_human(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, String)> {
