@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   BUILTIN_THEMES,
   BUILTIN_THEME_BY_ID,
+  BUILTIN_THEME_LICENSES,
   CUSTOM_THEME_STORAGE_KEY,
   MAX_THEME_BYTES,
   THEME_MODES,
@@ -509,4 +510,80 @@ test("applyThemeTokens enforces strict CSS property allowlist and hex value vali
       }),
     ThemeValidationError,
   );
+});
+
+const ALLOWED_OSI_SPDX = new Set(["MIT", "Apache-2.0", "MIT AND Apache-2.0"]);
+const HTTPS_UPSTREAM_RE = /^https:\/\/[a-z0-9.-]+\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=-]+$/;
+
+test("every built-in theme declares frozen OSI-approved permissive license metadata", () => {
+  for (const scheme of BUILTIN_THEMES) {
+    assert.ok(scheme.license && typeof scheme.license === "object", `${scheme.id} missing license`);
+    assert.equal(Object.isFrozen(scheme.license), true, `${scheme.id} license must be frozen`);
+    assert.ok(
+      ALLOWED_OSI_SPDX.has(scheme.license.spdx),
+      `${scheme.id} has non-approved SPDX: ${scheme.license.spdx}`,
+    );
+    assert.ok(
+      typeof scheme.license.author === "string" && scheme.license.author.trim().length > 0,
+      `${scheme.id} missing author`,
+    );
+    assert.ok(
+      typeof scheme.license.copyright === "string" && scheme.license.copyright.trim().length > 0,
+      `${scheme.id} missing copyright`,
+    );
+    assert.ok(
+      typeof scheme.license.upstream === "string" && scheme.license.upstream.trim().length > 0,
+      `${scheme.id} missing upstream`,
+    );
+    if (scheme.id.startsWith("warm-paper-")) {
+      assert.ok(
+        scheme.license.upstream.includes("Postbox"),
+        `${scheme.id} must declare Postbox origin`,
+      );
+      assert.equal(scheme.license.spdx, "MIT");
+    } else {
+      assert.match(
+        scheme.license.upstream,
+        HTTPS_UPSTREAM_RE,
+        `${scheme.id} upstream must be a valid HTTPS URL`,
+      );
+    }
+  }
+
+  // Verify Tokyo Night dual-attribution specifics
+  assert.equal(BUILTIN_THEME_BY_ID["tokyo-night"].license.spdx, "MIT");
+  assert.equal(BUILTIN_THEME_BY_ID["tokyo-night-day"].license.spdx, "MIT AND Apache-2.0");
+  assert.equal(
+    BUILTIN_THEME_BY_ID["tokyo-night-day"].license.upstream,
+    "https://github.com/folke/tokyonight.nvim",
+  );
+});
+
+test("BUILTIN_THEME_LICENSES exports frozen summary entries covering every built-in theme once", () => {
+  assert.ok(Array.isArray(BUILTIN_THEME_LICENSES));
+  assert.equal(Object.isFrozen(BUILTIN_THEME_LICENSES), true);
+  assert.ok(BUILTIN_THEME_LICENSES.length >= 8);
+
+  const coveredIds = new Set();
+  for (const entry of BUILTIN_THEME_LICENSES) {
+    assert.equal(Object.isFrozen(entry), true);
+    assert.equal(Object.isFrozen(entry.themeIds), true);
+    assert.ok(typeof entry.name === "string" && entry.name.trim().length > 0);
+    assert.ok(ALLOWED_OSI_SPDX.has(entry.spdx));
+    assert.ok(typeof entry.author === "string" && entry.author.trim().length > 0);
+    assert.ok(typeof entry.copyright === "string" && entry.copyright.trim().length > 0);
+    assert.ok(typeof entry.upstream === "string" && entry.upstream.trim().length > 0);
+    assert.ok(entry.themeIds.length > 0);
+
+    for (const id of entry.themeIds) {
+      assert.ok(BUILTIN_THEME_BY_ID[id], `unknown theme id in BUILTIN_THEME_LICENSES: ${id}`);
+      assert.equal(coveredIds.has(id), false, `duplicate theme id in BUILTIN_THEME_LICENSES: ${id}`);
+      coveredIds.add(id);
+      assert.equal(BUILTIN_THEME_BY_ID[id].license.spdx, entry.spdx);
+      assert.equal(BUILTIN_THEME_BY_ID[id].license.copyright, entry.copyright);
+      assert.equal(BUILTIN_THEME_BY_ID[id].license.upstream, entry.upstream);
+    }
+  }
+
+  assert.equal(coveredIds.size, BUILTIN_THEMES.length);
 });
