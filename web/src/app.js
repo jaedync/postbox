@@ -1043,12 +1043,10 @@ async function refreshThreads() {
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
       dispatch({ type: "SYNC_AUTH_REQUIRED" });
-    } else if (state.sync.tag === "Live" || state.sync.tag === "Connecting") {
-      dispatch({ type: "SYNC_RECONNECTING" });
-      if (typeof unsubscribeEvents?.retryNow === "function") {
-        unsubscribeEvents.retryNow();
-      }
-    } else {
+    } else if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
+      // Keep the healthy SSE stream intact; surface a clickable sync error without triggering a reconnect loop.
+      dispatch({ type: "SYNC_ERROR", error: err?.message || "Failed to load threads" });
+    } else if (state.sync.tag !== "Reconnecting" && state.sync.tag !== "Connecting") {
       dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
     }
   }
@@ -3278,10 +3276,12 @@ dom.syncBadge.addEventListener("click", () => {
     state.sync.tag === "Reconnecting"
   ) {
     dispatch({ type: "SYNC_RECONNECTING" });
-    if (typeof unsubscribeEvents?.retryNow === "function") {
-      unsubscribeEvents.retryNow();
-    } else {
-      reconnectEvents();
+    if (!(typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen())) {
+      if (typeof unsubscribeEvents?.retryNow === "function") {
+        unsubscribeEvents.retryNow();
+      } else {
+        reconnectEvents();
+      }
     }
     void refreshThreads();
   }
