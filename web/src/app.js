@@ -1020,9 +1020,15 @@ async function refreshThreads() {
     const threads = await api.listThreads();
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
-    // If HTTP succeeded while the sync indicator was stuck offline/error, wake the SSE stream now.
-    if (state.sync.tag === "Offline" || state.sync.tag === "Error") {
-      if (typeof unsubscribeEvents?.retryNow === "function") {
+    // If HTTP succeeded while the sync indicator was Offline/Error/Reconnecting, heal it immediately.
+    if (
+      state.sync.tag === "Offline" ||
+      state.sync.tag === "Error" ||
+      state.sync.tag === "Reconnecting"
+    ) {
+      if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
+        dispatch({ type: "SYNC_LIVE", cursor: state.sync.cursor || 1 });
+      } else if (typeof unsubscribeEvents?.retryNow === "function") {
         unsubscribeEvents.retryNow();
       } else {
         reconnectEvents();
@@ -1037,10 +1043,11 @@ async function refreshThreads() {
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
       dispatch({ type: "SYNC_AUTH_REQUIRED" });
-    } else if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      dispatch({ type: "SYNC_OFFLINE", error: "Browser offline" });
     } else if (state.sync.tag === "Live" || state.sync.tag === "Connecting") {
       dispatch({ type: "SYNC_RECONNECTING" });
+      if (typeof unsubscribeEvents?.retryNow === "function") {
+        unsubscribeEvents.retryNow();
+      }
     } else {
       dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
     }
@@ -2414,6 +2421,8 @@ function renderWorkspaceQueueOrThread() {
   renderThreadList(filter);
 }
 
+let searchSeq = 0;
+
 function renderSearchView() {
   dom.workspacePane.classList.remove("is-split");
   dom.listPane.hidden = true;
@@ -2434,7 +2443,6 @@ function renderSearchView() {
   submit.type = "submit";
   form.append(input, submit);
 
-  let searchSeq = 0;
   const runSearch = async (query) => {
     const seq = ++searchSeq;
     dispatch({ type: "SEARCH_QUERY_CHANGED", query });
@@ -3264,7 +3272,11 @@ dom.settingsNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SETTIN
 dom.syncBadge.addEventListener("click", () => {
   if (state.sync.tag === "AuthRequired") {
     dispatch({ type: "OPEN_SETTINGS" });
-  } else if (state.sync.tag === "Offline" || state.sync.tag === "Error") {
+  } else if (
+    state.sync.tag === "Offline" ||
+    state.sync.tag === "Error" ||
+    state.sync.tag === "Reconnecting"
+  ) {
     dispatch({ type: "SYNC_RECONNECTING" });
     if (typeof unsubscribeEvents?.retryNow === "function") {
       unsubscribeEvents.retryNow();
@@ -3278,9 +3290,11 @@ dom.syncBadge.addEventListener("click", () => {
 if (!demoMode) {
   let hiddenAtMs = 0;
   window.addEventListener("offline", () => {
+    if (state.sync.tag === "AuthRequired") return;
     dispatch({ type: "SYNC_OFFLINE", error: "Browser offline" });
   });
   window.addEventListener("online", () => {
+    if (state.sync.tag === "AuthRequired") return;
     dispatch({ type: "SYNC_RECONNECTING" });
     if (typeof unsubscribeEvents?.retryNow === "function") {
       unsubscribeEvents.retryNow();

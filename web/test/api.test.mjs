@@ -290,6 +290,7 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
     retryBaseMs: 15,
     retryMaxMs: 40,
     offlineAfterFailures: 3,
+    stableAfterMs: 30,
     onConnecting: () => events.push(["connecting"]),
     onReconnecting: (_msg, count) => events.push(["reconnecting", count]),
     onLive: (cursor, meta) => events.push(["live", cursor, Boolean(meta?.reconnected)]),
@@ -302,6 +303,8 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   assert.equal(sources[0].url, "/api/events?ticket=tkt-1");
   sources[0].onopen();
   assert.deepEqual(events.at(-1), ["live", 1, false]);
+  // Let stability dwell finish
+  await new Promise((r) => setTimeout(r, 40));
 
   // 1. Transient drop #1: closes broken source, stays quiet (zero false Offline flash!), re-mints fresh tkt-2!
   sources[0].onerror();
@@ -313,15 +316,22 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   assert.equal(sources[1].url, "/api/events?ticket=tkt-2", "must mint fresh ticket instead of reusing expired tkt-1");
   sources[1].onopen();
   assert.deepEqual(events.at(-1), ["live", 2, true]);
+  await new Promise((r) => setTimeout(r, 40));
 
-  // 2. Sustained outage (3 consecutive failures): 1st quiet, 2nd Reconnecting, 3rd Offline.
-  failTicketsWithStatus = 503;
-  sources[1].onerror(); // failure 1 (quiet)
-  await new Promise((r) => setTimeout(r, 120));
-  assert.ok(events.some((e) => e[0] === "reconnecting"), "must emit reconnecting before offline");
-  assert.ok(events.some((e) => e[0] === "offline"), "must escalate to offline after 3 consecutive failures");
+  // 2. Open-then-immediately-drop flap escalates backoff & reaches Offline instead of pinning at 600ms storm.
+  sources[1].onerror(); // fail 1
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(sources.length, 3);
+  sources[2].onopen(); // opens briefly then drops before stableAfterMs
+  sources[2].onerror(); // fail 2 -> reconnecting
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(sources.length, 4);
+  sources[3].onopen(); // opens briefly then drops before stableAfterMs
+  sources[3].onerror(); // fail 3 -> offline!
+  assert.ok(events.some((e) => e[0] === "reconnecting"), "must emit reconnecting on 2nd consecutive flap");
+  assert.ok(events.some((e) => e[0] === "offline"), "must escalate to offline on 3rd consecutive flap");
 
-  // 3. Server comes back and retryNow() recovers immediately with fresh ticket + reconnected=true.
+  // 3. Server stabilizes and retryNow() recovers cleanly with fresh ticket + reconnected=true.
   failTicketsWithStatus = null;
   unsub.retryNow();
   await new Promise((r) => setTimeout(r, 15));

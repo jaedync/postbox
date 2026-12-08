@@ -1858,6 +1858,7 @@ export function createApiClient({
       retryBaseMs = 600,
       retryMaxMs = 15000,
       offlineAfterFailures = 3,
+      stableAfterMs = 4000,
     }) {
       const EventSourceCtor = EventSourceImpl ?? globalThis.EventSource;
       if (typeof EventSourceCtor !== "function") {
@@ -1870,18 +1871,18 @@ export function createApiClient({
       const safeBaseMs = Math.max(10, Number(retryBaseMs) || 600);
       const safeMaxMs = Math.max(safeBaseMs, Number(retryMaxMs) || 15000);
       const safeOfflineThreshold = Math.max(1, Number(offlineAfterFailures) || 3);
+      const safeStableMs = Math.max(0, Number(stableAfterMs ?? 4000));
 
       onConnecting?.();
       let closed = false;
       let es = null;
       let retryTimer = null;
+      let stabilityTimer = null;
       let cursor = 0;
       let hasConnectedOnce = false;
       let consecutiveFailures = 0;
       let connectSeq = 0;
-
-      const isNavigatorOffline = () =>
-        typeof navigator !== "undefined" && navigator.onLine === false;
+      let openNow = false;
 
       const clearRetryTimer = () => {
         if (retryTimer !== null) {
@@ -1890,7 +1891,16 @@ export function createApiClient({
         }
       };
 
+      const clearStabilityTimer = () => {
+        if (stabilityTimer !== null) {
+          clearTimeout(stabilityTimer);
+          stabilityTimer = null;
+        }
+      };
+
       const closeActiveSource = () => {
+        clearStabilityTimer();
+        openNow = false;
         if (es) {
           try {
             es.close();
@@ -1904,11 +1914,6 @@ export function createApiClient({
       const scheduleRetry = (reason) => {
         if (closed) return;
         consecutiveFailures += 1;
-        if (isNavigatorOffline()) {
-          clearRetryTimer();
-          onOffline?.("Browser offline");
-          return;
-        }
         if (consecutiveFailures >= safeOfflineThreshold) {
           onOffline?.(reason || "Stream disconnected");
         } else if (consecutiveFailures >= 2) {
@@ -1926,7 +1931,9 @@ export function createApiClient({
       const handleEvent = (ev) => {
         if (closed) return;
         cursor += 1;
+        openNow = true;
         consecutiveFailures = 0;
+        clearStabilityTimer();
         hasConnectedOnce = true;
         onLive?.(cursor, { reconnected: false });
         try {
@@ -1941,11 +1948,6 @@ export function createApiClient({
         clearRetryTimer();
         closeActiveSource();
         if (closed) return;
-
-        if (isNavigatorOffline()) {
-          onOffline?.("Browser offline");
-          return;
-        }
 
         let ticket = null;
         try {
@@ -1976,11 +1978,46 @@ export function createApiClient({
             }
             return;
           }
+          openNow = true;
           const wasReconnect = hasConnectedOnce || consecutiveFailures > 0;
+          const hadSustainedFailure = consecutiveFailures >= 2;
           hasConnectedOnce = true;
-          consecutiveFailures = 0;
           cursor += 1;
-          onLive?.(cursor, { reconnected: wasReconnect });
+          clearStabilityTimer();
+          if (safeStableMs === 0) {
+            consecutiveFailures = 0;
+          } else {
+            stabilityTimer = setTimeout(() => {
+              stabilityTimer = null;
+              if (!closed && es === source && openNow) {
+                consecutiveFailures = 0;
+              }
+            }, safeStableMs);
+          }
+          // Avoid flapping back to Live + triggering full HTTP refresh storm if the stream
+          // is repeatedly opening and dropping immediately; wait for stability dwell or domain event.
+          if (!hadSustainedFailure) {
+            onLive?.(cursor, { reconnected: wasReconnect });
+          } else {
+            const onStableLive = () => {
+              if (!closed && es === source && openNow) {
+                onLive?.(cursor, { reconnected: true });
+              }
+            };
+            if (safeStableMs === 0) {
+              onStableLive();
+            } else {
+              const prevTimer = stabilityTimer;
+              clearTimeout(prevTimer);
+              stabilityTimer = setTimeout(() => {
+                stabilityTimer = null;
+                if (!closed && es === source && openNow) {
+                  consecutiveFailures = 0;
+                  onStableLive();
+                }
+              }, safeStableMs);
+            }
+          }
         };
         source.onmessage = handleEvent;
         source.addEventListener("hello", (ev) => {
@@ -2018,6 +2055,7 @@ export function createApiClient({
         consecutiveFailures = 0;
         void connect();
       };
+      unsubscribe.isOpen = () => openNow && !closed;
       return unsubscribe;
     },
   };
