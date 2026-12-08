@@ -93,14 +93,37 @@ node --test web/test/*.test.mjs
 step "6/8 Pi package tests"
 node --test pi/test/*.test.mjs
 
-step "7/8 Claude Code and Antigravity plugin tests"
+step "7/8 Claude Code, Antigravity, and Codex plugin tests"
+cmp -s plugins/claude-code/mcp/server.mjs plugins/antigravity/mcp/server.mjs || {
+  echo "verify-all error: plugins/antigravity/mcp/server.mjs differs from plugins/claude-code/mcp/server.mjs" >&2
+  exit 1
+}
+cmp -s plugins/claude-code/mcp/daemon.mjs plugins/antigravity/mcp/daemon.mjs || {
+  echo "verify-all error: plugins/antigravity/mcp/daemon.mjs differs from plugins/claude-code/mcp/daemon.mjs" >&2
+  exit 1
+}
+cmp -s plugins/claude-code/mcp/server.mjs plugins/codex/mcp/server.mjs || {
+  echo "verify-all error: plugins/codex/mcp/server.mjs differs from plugins/claude-code/mcp/server.mjs" >&2
+  exit 1
+}
+cmp -s plugins/claude-code/mcp/daemon.mjs plugins/codex/mcp/daemon.mjs || {
+  echo "verify-all error: plugins/codex/mcp/daemon.mjs differs from plugins/claude-code/mcp/daemon.mjs" >&2
+  exit 1
+}
+echo "MCP server/daemon byte-identity across claude-code, antigravity, and codex: ok"
 shopt -s nullglob
 plugin_tests=(plugins/claude-code/test/*.test.mjs)
+codex_tests=(plugins/codex/test/*.test.mjs)
 shopt -u nullglob
 if [[ "${#plugin_tests[@]}" -gt 0 ]]; then
   node --test "${plugin_tests[@]}"
 else
   echo "Notice: plugins/claude-code/test/*.test.mjs not present in this checkout; skipping."
+fi
+if [[ "${#codex_tests[@]}" -gt 0 ]]; then
+  node --test "${codex_tests[@]}"
+else
+  echo "Notice: plugins/codex/test/*.test.mjs not present in this checkout; skipping."
 fi
 if command -v agy >/dev/null 2>&1 && [[ -d plugins/antigravity ]]; then
   agy plugin validate plugins/antigravity --strict --json >/dev/null
@@ -109,7 +132,7 @@ fi
 
 step "8/8 Shell syntax and gitleaks secret scan"
 sh -n scripts/install.sh
-bash -n scripts/verify-all.sh deploy/postbox-backup.sh
+bash -n scripts/verify-all.sh deploy/postbox-backup.sh plugins/codex/install.sh
 
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks detect --no-git --source . --redact

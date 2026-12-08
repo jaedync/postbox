@@ -230,6 +230,10 @@ pub struct ActivityGraphNode {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     #[serde(default)]
     pub message_count: u64,
     #[serde(default)]
@@ -529,6 +533,8 @@ fn build_graph(items: &[ActivityItem]) -> ActivityGraph {
                 handle: item.from_handle.clone(),
                 status: "offline".to_string(),
                 cwd: None,
+                model: None,
+                harness: None,
                 message_count: 0,
                 active_leases: Vec::new(),
                 last_seen_at: Some(item.created_at),
@@ -554,6 +560,8 @@ fn build_graph(items: &[ActivityItem]) -> ActivityGraph {
                     handle: to_handle.clone(),
                     status: "offline".to_string(),
                     cwd: None,
+                    model: None,
+                    harness: None,
                     message_count: 0,
                     active_leases: Vec::new(),
                     last_seen_at: Some(item.created_at),

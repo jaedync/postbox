@@ -1,0 +1,9 @@
+# Postbox MCP server configuration for OpenAI Codex CLI (~/.codex/config.toml)
+# Replace the path in `args` with your installed `server.mjs` path, or run `./plugins/codex/install.sh`.
+
+[mcp_servers.postbox]
+command = "node"
+args = ["/path/to/postbox/plugins/codex/mcp/server.mjs"]
+
+[mcp_servers.postbox.env]
+POSTBOX_HARNESS = "codex"

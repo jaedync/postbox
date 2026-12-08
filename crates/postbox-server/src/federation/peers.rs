@@ -17,9 +17,9 @@ use super::types::{
     RelayMessage,
 };
 use super::validation::{
-    lock_inner, parse_peer_identity, principal_matches_peer, principal_owns_peer,
-    require_relay_principal, resolve_effective_principal_key, validate_endpoint,
-    validate_identifier,
+    extract_peer_harness, extract_peer_model, lock_inner, parse_peer_identity,
+    principal_matches_peer, principal_owns_peer, require_relay_principal,
+    resolve_effective_principal_key, validate_endpoint, validate_identifier,
 };
 
 pub const PEER_STALE_AFTER_SECS: u64 = 60;
@@ -83,6 +83,10 @@ struct PeerLivenessBody {
     display_name: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +101,10 @@ pub(super) struct PeerRegisterBody {
     display_name: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -193,6 +201,8 @@ pub(super) async fn register_peer(
         PeerTransport::LocalUnix
     };
     let cwd = body.cwd.unwrap_or_else(|| ".".to_string());
+    let incoming_model = extract_peer_model(&headers, body.model.as_deref());
+    let incoming_harness = extract_peer_harness(&headers, body.harness.as_deref());
     let now = now_secs();
     let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
@@ -211,10 +221,11 @@ pub(super) async fn register_peer(
 
     let mut evicted: Vec<String> = Vec::new();
     let mut handle_changed = false;
+    let mut metadata_changed = false;
     let view = {
         let mut inner = lock_inner(&state)?;
         evicted.extend(prune_expired_offline_peers(&mut inner, now));
-        if let Some(existing) = inner.peers.get(&address) {
+        let (next_model, next_harness) = if let Some(existing) = inner.peers.get(&address) {
             if !is_human && existing.owner_principal_id != caller_id {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -224,16 +235,28 @@ pub(super) async fn register_peer(
             if existing.handle != assigned_handle {
                 handle_changed = true;
             }
-        } else if inner.peers.len() >= MAX_TOTAL_PEERS {
-            if let Some(victim) = evict_oldest_offline_peer(&mut inner) {
-                evicted.push(victim);
-            } else {
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    format!("peer registry full (max {MAX_TOTAL_PEERS})"),
-                ));
+            let m = incoming_model.or_else(|| existing.model.clone());
+            let h = incoming_harness.or_else(|| existing.harness.clone());
+            if existing.model != m || existing.harness != h {
+                metadata_changed = true;
             }
-        }
+            (m, h)
+        } else {
+            if inner.peers.len() >= MAX_TOTAL_PEERS {
+                if let Some(victim) = evict_oldest_offline_peer(&mut inner) {
+                    evicted.push(victim);
+                } else {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                    ));
+                }
+            }
+            if incoming_model.is_some() || incoming_harness.is_some() {
+                metadata_changed = true;
+            }
+            (incoming_model, incoming_harness)
+        };
         let next_status = inner
             .peers
             .get(&address)
@@ -250,6 +273,8 @@ pub(super) async fn register_peer(
             endpoint: endpoint.clone(),
             bearer_token: body.bearer_token,
             cwd: cwd.clone(),
+            model: next_model.clone(),
+            harness: next_harness.clone(),
             last_seen_at: now,
         };
         inner.peers.insert(address.clone(), rec);
@@ -262,6 +287,8 @@ pub(super) async fn register_peer(
             transport,
             endpoint,
             cwd: cwd.clone(),
+            model: next_model,
+            harness: next_harness,
             last_seen_at: now,
             last_activity_at: existing_last_activity,
         }
@@ -300,7 +327,7 @@ pub(super) async fn register_peer(
         }
     }
 
-    if handle_changed {
+    if handle_changed || metadata_changed {
         let _ = state.events.send(crate::HubEvent {
             kind: "peer_updated".into(),
             thread_id: None,
@@ -338,6 +365,8 @@ pub(super) async fn list_peers(
                     transport: rec.transport,
                     endpoint: rec.endpoint.clone(),
                     cwd: rec.cwd.clone(),
+                    model: rec.model.clone(),
+                    harness: rec.harness.clone(),
                     last_seen_at: rec.last_seen_at,
                     last_activity_at: None,
                 },
@@ -392,6 +421,8 @@ pub(super) async fn list_peers(
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     cwd: p.cwd,
+                    model: None,
+                    harness: None,
                     last_seen_at: p.last_seen_at,
                     last_activity_at: None,
                 }
@@ -484,6 +515,8 @@ pub(super) async fn heartbeat_peer(
     };
     let now = now_secs();
     let preferred_name = crate::extract_preferred_name(&headers, parsed.display_name.as_deref());
+    let incoming_model = extract_peer_model(&headers, parsed.model.as_deref());
+    let incoming_harness = extract_peer_harness(&headers, parsed.harness.as_deref());
     let insert_addr = if resolved.contains('@') {
         resolved.clone()
     } else {
@@ -541,7 +574,10 @@ pub(super) async fn heartbeat_peer(
 
     let mut updated_addrs: Vec<String> = Vec::new();
     let mut handle_changed = false;
+    let mut metadata_changed = false;
     let mut response_handle = precomputed_handle.clone();
+    let mut response_model: Option<String> = incoming_model.clone();
+    let mut response_harness: Option<String> = incoming_harness.clone();
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
@@ -569,6 +605,20 @@ pub(super) async fn heartbeat_peer(
                 {
                     rec.cwd = new_cwd.to_string();
                 }
+                if let Some(ref m) = incoming_model
+                    && rec.model.as_deref() != Some(m.as_str())
+                {
+                    rec.model = Some(m.clone());
+                    metadata_changed = true;
+                }
+                if let Some(ref h) = incoming_harness
+                    && rec.harness.as_deref() != Some(h.as_str())
+                {
+                    rec.harness = Some(h.clone());
+                    metadata_changed = true;
+                }
+                response_model = rec.model.clone();
+                response_harness = rec.harness.clone();
                 if let Some(new_h) = resolved_handles.get(&rec.address) {
                     if rec.handle != *new_h {
                         rec.handle = new_h.clone();
@@ -597,6 +647,11 @@ pub(super) async fn heartbeat_peer(
             }
             updated_addrs.push(insert_addr.clone());
             response_handle = precomputed_handle.clone();
+            if incoming_model.is_some() || incoming_harness.is_some() {
+                metadata_changed = true;
+            }
+            response_model = incoming_model.clone();
+            response_harness = incoming_harness.clone();
             inner.peers.insert(
                 insert_addr.clone(),
                 FederatedPeerRecord {
@@ -610,13 +665,15 @@ pub(super) async fn heartbeat_peer(
                     endpoint: None,
                     bearer_token: None,
                     cwd: ".".to_string(),
+                    model: incoming_model,
+                    harness: incoming_harness,
                     last_seen_at: now,
                 },
             );
         }
     }
 
-    if handle_changed {
+    if handle_changed || metadata_changed {
         let _ = state.events.send(crate::HubEvent {
             kind: "peer_updated".into(),
             thread_id: None,
@@ -639,12 +696,19 @@ pub(super) async fn heartbeat_peer(
         }
     }
 
-    Ok(Json(serde_json::json!({
+    let mut resp_obj = serde_json::json!({
         "status": "online",
         "peer": resolved,
         "handle": response_handle,
         "last_seen_at": now,
-    })))
+    });
+    if let Some(m) = response_model {
+        resp_obj["model"] = serde_json::Value::String(m);
+    }
+    if let Some(h) = response_harness {
+        resp_obj["harness"] = serde_json::Value::String(h);
+    }
+    Ok(Json(resp_obj))
 }
 
 /// `POST /api/peers/disconnect` (authenticated): marks caller's peer `Offline` immediately
@@ -727,6 +791,8 @@ pub(super) async fn disconnect_peer(
                     endpoint: None,
                     bearer_token: None,
                     cwd: ".".to_string(),
+                    model: None,
+                    harness: None,
                     last_seen_at: now,
                 },
             );

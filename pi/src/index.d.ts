@@ -47,5 +47,9 @@ export default function registerPostboxExtension(
     ctx?: { cwd?: string; sessionManager?: { getSessionName?: () => string | null | undefined } },
     opts?: { sendHeartbeat?: boolean },
   ) => boolean;
+  syncSessionModel: (
+    ctxOrModel?: unknown,
+    opts?: { sendHeartbeat?: boolean },
+  ) => boolean;
   getWatcher: () => PostboxWatcher | null;
 };

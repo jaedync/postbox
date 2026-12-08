@@ -280,6 +280,8 @@ pub(super) struct FederatedPeerRecord {
     pub(super) endpoint: Option<String>,
     pub(super) bearer_token: Option<String>,
     pub(super) cwd: String,
+    pub(super) model: Option<String>,
+    pub(super) harness: Option<String>,
     pub(super) last_seen_at: u64,
 }
 
@@ -295,6 +297,10 @@ pub struct PeerView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     pub last_seen_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<u64>,

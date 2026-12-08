@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -7,10 +8,14 @@ import {
   checkHealthz,
   deriveSessionDisplayName,
   deriveSessionPeerAddress,
+  detectHarness,
+  detectModel,
   ensurePostboxConnection,
   httpJsonRequest,
   isPluginInstallDir,
   sanitizeDisplayName,
+  sanitizeHarnessName,
+  sanitizeModelName,
 } from "./daemon.mjs";
 
 const SERVER_INFO = Object.freeze({
@@ -727,6 +732,90 @@ function nonEmptyText(val) {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
 }
 
+function readAncestorCmdlines(startPid = process.ppid, maxDepth = 6) {
+  if (process.platform !== "linux") return [];
+  const cmdlines = [];
+  let pid = startPid;
+  for (let depth = 0; depth < maxDepth && Number.isInteger(pid) && pid > 1; depth += 1) {
+    try {
+      const rawCmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      const cmdline = rawCmd.replace(/\0+/g, " ").trim();
+      if (cmdline.length > 0) {
+        cmdlines.push(cmdline);
+      }
+    } catch {
+      break;
+    }
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) break;
+      const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+      const nextPpid = Number.parseInt(fields[1] ?? "", 10);
+      if (!Number.isInteger(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
+      pid = nextPpid;
+    } catch {
+      break;
+    }
+  }
+  return cmdlines;
+}
+
+/**
+ * Detect whether this MCP server is running inside a parent agent session via ACP
+ * (for example, `agy acp` spawned by Pi's thin-client wrapper) and must suppress
+ * duplicate peer registration while attributing outbound calls to the parent peer.
+ *
+ * Pure and deterministic when `env` and `parentCmdlines` are supplied.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, parentCmdlines?: readonly string[] | null }} [opts]
+ */
+export function detectAcpParentDeduplication({
+  env = process.env,
+  parentCmdlines = null,
+} = {}) {
+  const safeEnv = env ?? {};
+  const parentPeer = nonEmptyText(safeEnv.POSTBOX_PARENT_PEER);
+  const parentHarness = sanitizeHarnessName(safeEnv.POSTBOX_PARENT_HARNESS);
+  if (parentPeer) {
+    return Object.freeze({
+      deduplicated: true,
+      parentPeer,
+      parentHarness: parentHarness ?? null,
+    });
+  }
+  if (String(safeEnv.POSTBOX_DEDUP_ACP ?? "").trim() === "1") {
+    return Object.freeze({
+      deduplicated: true,
+      parentPeer: null,
+      parentHarness: parentHarness ?? null,
+    });
+  }
+  if (String(safeEnv.AGY_CLI_DISABLE_AUTO_UPDATE ?? "").trim().toLowerCase() === "true") {
+    const cmdlines = Array.isArray(parentCmdlines) ? parentCmdlines : readAncestorCmdlines();
+    const hasAgyAcp = cmdlines.some((cmd) => {
+      if (typeof cmd !== "string") return false;
+      const tokens = cmd
+        .toLowerCase()
+        .split(/[\s\0/\\]+/)
+        .filter(Boolean);
+      return tokens.includes("agy") && tokens.includes("acp");
+    });
+    if (hasAgyAcp) {
+      return Object.freeze({
+        deduplicated: true,
+        parentPeer: null,
+        parentHarness: parentHarness ?? "pi",
+      });
+    }
+  }
+  return Object.freeze({
+    deduplicated: false,
+    parentPeer: null,
+    parentHarness: null,
+  });
+}
+
 /**
  * Strip raw principal namespace prefixes such as `agent-server::` from a peer or actor string.
  * @param {unknown} raw
@@ -935,12 +1024,16 @@ function toolError(err) {
 async function executeTool(name, validated, conn, session = null) {
   const peer = session?.peer ?? null;
   const displayName = session?.displayName ?? null;
+  const model = session?.model ?? null;
+  const harness = session?.harness ?? null;
   const req = (opts) =>
     httpJsonRequest({
       baseUrl: conn.serverUrl,
       token: conn.token,
       peer,
       displayName,
+      model,
+      harness,
       ...opts,
     });
 
@@ -978,6 +1071,15 @@ async function executeTool(name, validated, conn, session = null) {
         health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
         peer,
         display_name: displayName,
+        model,
+        harness,
+        ...(session?.deduplicated
+          ? {
+              deduplicated: true,
+              ...(session.parentPeer ? { parent_peer: session.parentPeer } : {}),
+              ...(session.parentHarness ? { parent_harness: session.parentHarness } : {}),
+            }
+          : {}),
         identity: me,
         handle: me?.handle ?? session?.handle ?? null,
         peer_count: peers.length,
@@ -1368,17 +1470,29 @@ export function createMcpRequestHandler(options = {}) {
     typeof options.heartbeatIntervalMs === "number" && options.heartbeatIntervalMs > 0
       ? options.heartbeatIntervalMs
       : DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const acpDedup = detectAcpParentDeduplication({
+    env: options.env ?? process.env,
+    parentCmdlines: options.parentCmdlines ?? null,
+  });
 
   const session = {
     peer:
-      typeof options.peer === "string" && options.peer.trim().length > 0
-        ? options.peer.trim()
-        : null,
+      acpDedup.deduplicated && acpDedup.parentPeer
+        ? acpDedup.parentPeer
+        : typeof options.peer === "string" && options.peer.trim().length > 0
+          ? options.peer.trim()
+          : null,
     displayName:
       typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null,
+    model: typeof options.model === "string" ? sanitizeModelName(options.model) : null,
+    harness: typeof options.harness === "string" ? sanitizeHarnessName(options.harness) : null,
+    deduplicated: acpDedup.deduplicated,
+    parentPeer: acpDedup.parentPeer,
+    parentHarness: acpDedup.parentHarness,
     workspaceCwd: null,
     clientSupportsRoots: false,
     clientName: null,
+    clientInfo: null,
     handle: null,
     conn: null,
     registerPromise: null,
@@ -1389,6 +1503,30 @@ export function createMcpRequestHandler(options = {}) {
 
   function effectiveCwd() {
     return session.workspaceCwd ?? options.cwd ?? process.cwd();
+  }
+
+  function resolveSessionMetadata() {
+    const explicitHarness =
+      typeof options.harness === "string" ? sanitizeHarnessName(options.harness) : null;
+    const nextHarness =
+      explicitHarness ??
+      detectHarness({
+        env: options.env ?? process.env,
+        clientName: session.clientName,
+      });
+    const explicitModel =
+      typeof options.model === "string" ? sanitizeModelName(options.model) : null;
+    const nextModel =
+      explicitModel ??
+      detectModel({
+        env: options.env ?? process.env,
+        homedir: options.homedir,
+        clientInfo: session.clientInfo,
+        harness: nextHarness,
+      });
+    session.harness = nextHarness;
+    session.model = nextModel;
+    return { harness: nextHarness, model: nextModel };
   }
 
   function resolveSessionDisplayName() {
@@ -1407,6 +1545,14 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   function ensurePeerName() {
+    if (session.deduplicated) {
+      if (session.parentPeer) {
+        session.peer = session.parentPeer;
+      }
+      resolveSessionDisplayName();
+      resolveSessionMetadata();
+      return session.peer;
+    }
     if (!session.peer) {
       session.peer = deriveSessionPeerAddress({
         env: options.env ?? process.env,
@@ -1415,6 +1561,7 @@ export function createMcpRequestHandler(options = {}) {
       });
     }
     resolveSessionDisplayName();
+    resolveSessionMetadata();
     return session.peer;
   }
 
@@ -1439,7 +1586,9 @@ export function createMcpRequestHandler(options = {}) {
         const prevName = session.displayName;
         session.workspaceCwd = rootPath;
         const nextName = resolveSessionDisplayName();
+        const { harness, model } = resolveSessionMetadata();
         if (
+          !session.deduplicated &&
           session.registered &&
           session.conn &&
           session.peer &&
@@ -1449,12 +1598,16 @@ export function createMcpRequestHandler(options = {}) {
             peer: session.peer,
             cwd: rootPath,
             ...(nextName ? { display_name: nextName } : {}),
+            ...(model ? { model } : {}),
+            ...(harness ? { harness } : {}),
           };
           await httpJsonRequest({
             baseUrl: session.conn.serverUrl,
             token: session.conn.token,
             peer: session.peer,
             displayName: nextName,
+            model,
+            harness,
             method: "POST",
             routePath: "/api/peers/heartbeat",
             body: hbBody,
@@ -1469,19 +1622,28 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   function startHeartbeat(conn) {
-    if (session.heartbeatTimer || !autoRegister || session.closed) return;
+    if (session.heartbeatTimer || !autoRegister || session.deduplicated || session.closed) return;
     session.heartbeatTimer = setInterval(() => {
-      if (session.closed || !session.registered || !session.peer) return;
+      if (session.closed || session.deduplicated || !session.registered || !session.peer) return;
       const displayName = resolveSessionDisplayName();
+      const { harness, model } = resolveSessionMetadata();
       const body = { peer: session.peer };
       if (displayName) {
         body.display_name = displayName;
+      }
+      if (model) {
+        body.model = model;
+      }
+      if (harness) {
+        body.harness = harness;
       }
       void httpJsonRequest({
         baseUrl: conn.serverUrl,
         token: conn.token,
         peer: session.peer,
         displayName,
+        model,
+        harness,
         method: "POST",
         routePath: "/api/peers/heartbeat",
         body,
@@ -1503,8 +1665,9 @@ export function createMcpRequestHandler(options = {}) {
     if (session.closed) return;
     ensurePeerName();
     const displayName = resolveSessionDisplayName();
+    const { harness, model } = resolveSessionMetadata();
     session.conn = conn;
-    if (!autoRegister || session.registered) return;
+    if (!autoRegister || session.deduplicated || session.registered) return;
     if (session.registerPromise) {
       await session.registerPromise;
       return;
@@ -1515,12 +1678,16 @@ export function createMcpRequestHandler(options = {}) {
           peer: session.peer,
           cwd: effectiveCwd(),
           ...(displayName ? { display_name: displayName } : {}),
+          ...(model ? { model } : {}),
+          ...(harness ? { harness } : {}),
         };
         const resp = await httpJsonRequest({
           baseUrl: conn.serverUrl,
           token: conn.token,
           peer: session.peer,
           displayName,
+          model,
+          harness,
           method: "POST",
           routePath: "/api/peers/register",
           body: regBody,
@@ -1534,6 +1701,8 @@ export function createMcpRequestHandler(options = {}) {
             token: conn.token,
             peer: registeredAddr,
             displayName,
+            model,
+            harness,
             method: "POST",
             routePath: "/api/peers/disconnect",
             body: { peer: registeredAddr },
@@ -1567,7 +1736,7 @@ export function createMcpRequestHandler(options = {}) {
     if (session.registerPromise) {
       await session.registerPromise.catch(() => {});
     }
-    if (session.registered && session.conn && session.peer) {
+    if (!session.deduplicated && session.registered && session.conn && session.peer) {
       session.registered = false;
       try {
         await httpJsonRequest({
@@ -1575,6 +1744,8 @@ export function createMcpRequestHandler(options = {}) {
           token: session.conn.token,
           peer: session.peer,
           displayName: session.displayName,
+          model: session.model,
+          harness: session.harness,
           method: "POST",
           routePath: "/api/peers/disconnect",
           body: { peer: session.peer },
@@ -1606,6 +1777,11 @@ export function createMcpRequestHandler(options = {}) {
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
           ? requested
           : DEFAULT_PROTOCOL_VERSION;
+        const prevHarness = session.harness;
+        const prevModel = session.model;
+        if (msg.params?.clientInfo && typeof msg.params.clientInfo === "object") {
+          session.clientInfo = msg.params.clientInfo;
+        }
         if (typeof msg.params?.clientInfo?.name === "string" && msg.params.clientInfo.name.trim()) {
           session.clientName = msg.params.clientInfo.name.trim();
         }
@@ -1613,10 +1789,36 @@ export function createMcpRequestHandler(options = {}) {
           session.clientSupportsRoots = true;
         }
         ensurePeerName();
-        if (autoRegister) {
-          void ensureConn()
-            .then((conn) => ensureRegistered(conn))
-            .catch(() => {});
+        const { harness, model } = resolveSessionMetadata();
+        if (autoRegister && !session.deduplicated) {
+          if (
+            session.registered &&
+            session.conn &&
+            session.peer &&
+            (harness !== prevHarness || model !== prevModel)
+          ) {
+            void httpJsonRequest({
+              baseUrl: session.conn.serverUrl,
+              token: session.conn.token,
+              peer: session.peer,
+              displayName: session.displayName,
+              model,
+              harness,
+              method: "POST",
+              routePath: "/api/peers/heartbeat",
+              body: {
+                peer: session.peer,
+                ...(session.displayName ? { display_name: session.displayName } : {}),
+                ...(model ? { model } : {}),
+                ...(harness ? { harness } : {}),
+              },
+              timeoutMs: 5_000,
+            }).catch(() => {});
+          } else {
+            void ensureConn()
+              .then((conn) => ensureRegistered(conn))
+              .catch(() => {});
+          }
         }
         return ok({
           protocolVersion,
@@ -1655,18 +1857,32 @@ export function createMcpRequestHandler(options = {}) {
         try {
           const conn = await ensureConn();
           const prevDisplayName = session.displayName;
+          const prevModel = session.model;
+          const prevHarness = session.harness;
           const nextDisplayName = resolveSessionDisplayName();
+          const { harness: nextHarness, model: nextModel } = resolveSessionMetadata();
           const wasRegistered = session.registered;
           await ensureRegistered(conn);
-          if (wasRegistered && nextDisplayName && nextDisplayName !== prevDisplayName && session.peer) {
+          const metaChanged =
+            (nextDisplayName && nextDisplayName !== prevDisplayName) ||
+            (nextModel && nextModel !== prevModel) ||
+            (nextHarness && nextHarness !== prevHarness);
+          if (!session.deduplicated && wasRegistered && metaChanged && session.peer) {
             void httpJsonRequest({
               baseUrl: conn.serverUrl,
               token: conn.token,
               peer: session.peer,
               displayName: nextDisplayName,
+              model: nextModel,
+              harness: nextHarness,
               method: "POST",
               routePath: "/api/peers/heartbeat",
-              body: { peer: session.peer, display_name: nextDisplayName },
+              body: {
+                peer: session.peer,
+                ...(nextDisplayName ? { display_name: nextDisplayName } : {}),
+                ...(nextModel ? { model: nextModel } : {}),
+                ...(nextHarness ? { harness: nextHarness } : {}),
+              },
               timeoutMs: 5_000,
             }).catch(() => {});
           }
@@ -1676,7 +1892,7 @@ export function createMcpRequestHandler(options = {}) {
           } catch (err) {
             // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
             const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);
-            if (err?.status === 403 && autoRegister && !session.closed && peerOps.has(toolName)) {
+            if (err?.status === 403 && autoRegister && !session.deduplicated && !session.closed && peerOps.has(toolName)) {
               session.registered = false;
               await ensureRegistered(conn);
               const retryResult = await executeTool(toolName, validated, conn, session);
@@ -1698,6 +1914,11 @@ export function createMcpRequestHandler(options = {}) {
   handleMessage.getSession = () => ({
     peer: session.peer,
     displayName: session.displayName,
+    model: session.model,
+    harness: session.harness,
+    deduplicated: session.deduplicated,
+    parentPeer: session.parentPeer,
+    parentHarness: session.parentHarness,
     handle: session.handle,
     registered: session.registered,
   });

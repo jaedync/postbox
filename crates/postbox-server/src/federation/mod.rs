@@ -42,8 +42,9 @@ pub use types::{
     TokenTransitionError,
 };
 pub use validation::{
-    allow_local_federation, principal_matches_peer, principal_owns_peer, require_relay_principal,
-    resolve_effective_principal_key, resolve_peer_effective_key,
+    allow_local_federation, extract_peer_harness, extract_peer_model, principal_matches_peer,
+    principal_owns_peer, require_relay_principal, resolve_effective_principal_key,
+    resolve_peer_effective_key, sanitize_harness, sanitize_model, MAX_HARNESS_LEN, MAX_MODEL_LEN,
 };
 pub(crate) use validation::require_human;
 

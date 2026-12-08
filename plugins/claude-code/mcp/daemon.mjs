@@ -12,6 +12,8 @@ const DEFAULT_START_TIMEOUT_MS = 10_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const MAX_DISPLAY_NAME_LEN = 36;
+const MAX_MODEL_LEN = 128;
+const MAX_HARNESS_LEN = 32;
 const RESERVED_DISPLAY_NAMES = new Set([
   "owner",
   "you",
@@ -339,8 +341,199 @@ export function isPluginInstallDir(rawPath) {
   return (
     norm.includes("/.gemini/config/plugins/") ||
     norm.includes("/.claude/plugins/") ||
+    norm.includes("/.codex/postbox-mcp") ||
     norm.endsWith("/plugins/postbox")
   );
+}
+
+/**
+ * Sanitize a model identifier string: strips control characters, trims whitespace, max 128 chars.
+ * @param {unknown} raw
+ */
+export function sanitizeModelName(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, "").trim();
+  if (cleaned.length === 0) return null;
+  const bounded = cleaned.slice(0, MAX_MODEL_LEN).trimEnd();
+  return bounded.length > 0 ? bounded : null;
+}
+
+/**
+ * Sanitize a harness name into a lowercase slug (e.g. `pi`, `claude-code`, `antigravity`, `codex`), max 32 chars.
+ * @param {unknown} raw
+ */
+export function sanitizeHarnessName(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, MAX_HARNESS_LEN)
+    .replace(/[-_]+$/g, "");
+  if (cleaned.length === 0 || !/[a-z0-9]/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function mapClientNameToHarness(rawClient) {
+  const text = nonEmpty(rawClient);
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (
+    lower.includes("antigravity") ||
+    lower === "agy" ||
+    lower.startsWith("agy-") ||
+    lower.startsWith("agy_")
+  ) {
+    return "antigravity";
+  }
+  if (lower.includes("claude")) {
+    return "claude-code";
+  }
+  if (lower.includes("codex")) {
+    return "codex";
+  }
+  return sanitizeHarnessName(text);
+}
+
+/**
+ * Detect the active agent harness slug in priority order:
+ * 1. Explicit `POSTBOX_HARNESS` env
+ * 2. MCP `initialize` `clientInfo.name` mapped cleanly (`antigravity`, `claude-code`, `codex`, ...)
+ * 3. `POSTBOX_CLIENT_NAME` env
+ * 4. Runtime env markers (`CLAUDE_CODE`, `CODEX_HOME`, `ANTIGRAVITY`, ...)
+ * 5. Fallback `"mcp"`
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, clientName?: string | null }} [opts]
+ */
+export function detectHarness({ env = process.env, clientName = null } = {}) {
+  const safeEnv = env ?? {};
+  const explicit = sanitizeHarnessName(safeEnv.POSTBOX_HARNESS);
+  if (explicit) return explicit;
+
+  const fromClient = mapClientNameToHarness(clientName);
+  if (fromClient) return fromClient;
+
+  const fromClientEnv = mapClientNameToHarness(safeEnv.POSTBOX_CLIENT_NAME);
+  if (fromClientEnv) return fromClientEnv;
+
+  if (
+    nonEmpty(safeEnv.CLAUDE_CODE) ||
+    nonEmpty(safeEnv.CLAUDECODE) ||
+    nonEmpty(safeEnv.CLAUDE_CODE_ENTRYPOINT) ||
+    nonEmpty(safeEnv.CLAUDE_SESSION_NAME)
+  ) {
+    return "claude-code";
+  }
+  if (
+    nonEmpty(safeEnv.CODEX_HOME) ||
+    nonEmpty(safeEnv.CODEX_MODEL) ||
+    nonEmpty(safeEnv.CODEX_SANDBOX) ||
+    nonEmpty(safeEnv.CODEX_CI)
+  ) {
+    return "codex";
+  }
+  if (
+    nonEmpty(safeEnv.ANTIGRAVITY) ||
+    nonEmpty(safeEnv.AGY_CONVERSATION_TITLE) ||
+    nonEmpty(safeEnv.AGY_SESSION_NAME) ||
+    nonEmpty(safeEnv.AGY_CLI_DISABLE_AUTO_UPDATE)
+  ) {
+    return "antigravity";
+  }
+  return "mcp";
+}
+
+function readClaudeSettingsModel(homedir) {
+  if (!nonEmpty(homedir)) return null;
+  const filePath = path.join(homedir, ".claude", "settings.json");
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
+      return sanitizeModelName(parsed.model);
+    }
+  } catch {
+    // Missing or unreadable settings file is ignored safely.
+  }
+  return null;
+}
+
+function readCodexConfigModel({ env, homedir }) {
+  const codexHome = nonEmpty(env?.CODEX_HOME) ?? (nonEmpty(homedir) ? path.join(homedir, ".codex") : null);
+  if (!codexHome) return null;
+  const filePath = path.join(codexHome, "config.toml");
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break;
+      const match = trimmed.match(/^model\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')\s*(?:#.*)?$/);
+      if (match) {
+        return sanitizeModelName(match[1] ?? match[2]);
+      }
+    }
+  } catch {
+    // Missing or unreadable config.toml is ignored safely.
+  }
+  return null;
+}
+
+/**
+ * Detect the active model identifier without ever reading secret/token/auth files.
+ * Priority:
+ * 1. Env vars: `POSTBOX_MODEL`, `ANTHROPIC_MODEL`, `CLAUDE_MODEL`, `GEMINI_MODEL`, `CODEX_MODEL`, `OPENAI_MODEL`
+ * 2. Harness-scoped user config (`~/.claude/settings.json` `.model` or `~/.codex/config.toml` `model = "..."`)
+ * 3. MCP `initialize` `clientInfo` metadata (`clientInfo.model` / `clientInfo.metadata.model`)
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, homedir?: string, clientInfo?: Record<string, unknown> | null, harness?: string | null }} [opts]
+ */
+export function detectModel({
+  env = process.env,
+  homedir = os.homedir(),
+  clientInfo = null,
+  harness = null,
+} = {}) {
+  const safeEnv = env ?? {};
+  for (const key of [
+    "POSTBOX_MODEL",
+    "ANTHROPIC_MODEL",
+    "CLAUDE_MODEL",
+    "GEMINI_MODEL",
+    "CODEX_MODEL",
+    "OPENAI_MODEL",
+  ]) {
+    const clean = sanitizeModelName(safeEnv[key]);
+    if (clean) return clean;
+  }
+
+  const resolvedHarness =
+    sanitizeHarnessName(harness) ??
+    detectHarness({ env: safeEnv, clientName: typeof clientInfo?.name === "string" ? clientInfo.name : null });
+
+  if (resolvedHarness === "claude-code") {
+    const fromClaude = readClaudeSettingsModel(homedir);
+    if (fromClaude) return fromClaude;
+  } else if (resolvedHarness === "codex") {
+    const fromCodex = readCodexConfigModel({ env: safeEnv, homedir });
+    if (fromCodex) return fromCodex;
+  }
+
+  if (clientInfo && typeof clientInfo === "object") {
+    const direct = sanitizeModelName(clientInfo.model);
+    if (direct) return direct;
+    if (clientInfo.metadata && typeof clientInfo.metadata === "object") {
+      const metaModel = sanitizeModelName(clientInfo.metadata.model);
+      if (metaModel) return metaModel;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -378,6 +571,9 @@ function shortClientDisplayName(rawClient) {
   }
   if (lower.includes("claude")) {
     return "claude-code";
+  }
+  if (lower.includes("codex")) {
+    return "codex";
   }
   return sanitizeDisplayName(text);
 }
@@ -453,7 +649,9 @@ export function deriveSessionPeerAddress({
       ? "agy"
       : rawClient.toLowerCase().includes("claude")
         ? "cc"
-        : sanitizePeerSegment(rawClient, 10, "mcp");
+        : rawClient.toLowerCase().includes("codex")
+          ? "codex"
+          : sanitizePeerSegment(rawClient, 10, "mcp");
   const dirSlug = isPluginInstallDir(cwd)
     ? null
     : sanitizePeerSegment(path.basename(cwd || "."), 18, "work");
@@ -474,6 +672,8 @@ export function httpJsonRequest({
   token = null,
   peer = null,
   displayName = null,
+  model = null,
+  harness = null,
   method = "GET",
   routePath,
   body = undefined,
@@ -494,6 +694,14 @@ export function httpJsonRequest({
   const cleanDisplayName = sanitizeDisplayName(displayName);
   if (cleanDisplayName) {
     headers["X-Postbox-Name"] = cleanDisplayName;
+  }
+  const cleanModel = sanitizeModelName(model);
+  if (cleanModel) {
+    headers["X-Postbox-Model"] = cleanModel;
+  }
+  const cleanHarness = sanitizeHarnessName(harness);
+  if (cleanHarness) {
+    headers["X-Postbox-Harness"] = cleanHarness;
   }
   if (payload !== null) {
     headers["Content-Type"] = "application/json";

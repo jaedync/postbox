@@ -239,6 +239,8 @@ impl FederationState {
                     transport: rec.transport,
                     endpoint: rec.endpoint.clone(),
                     cwd: rec.cwd.clone(),
+                    model: rec.model.clone(),
+                    harness: rec.harness.clone(),
                     last_seen_at: rec.last_seen_at,
                     last_activity_at: None,
                 },

@@ -1,0 +1,2068 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  checkHealthz,
+  deriveSessionDisplayName,
+  deriveSessionPeerAddress,
+  detectHarness,
+  detectModel,
+  ensurePostboxConnection,
+  httpJsonRequest,
+  isPluginInstallDir,
+  sanitizeDisplayName,
+  sanitizeHarnessName,
+  sanitizeModelName,
+} from "./daemon.mjs";
+
+const SERVER_INFO = Object.freeze({
+  name: "postbox",
+  version: "0.5.0",
+});
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26"]);
+const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+
+const VALID_BUCKETS = new Set(["all", "inbox", "working", "waiting_agent", "snoozed", "settled"]);
+const VALID_ARTIFACT_KINDS = new Set([
+  "markdown",
+  "html",
+  "form",
+  "diff",
+  "gallery",
+  "dashboard",
+  "motion",
+  "card",
+]);
+const MAX_WAIT_TIMEOUT_MS = 300_000;
+const MAX_SLICE_TIMEOUT_MS = 25_000;
+const MAX_ASK_TIMEOUT_MS = 300_000;
+
+class ValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ValidationError";
+    this.code = "validation_error";
+  }
+}
+
+function assertObject(val, label = "arguments") {
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    throw new ValidationError(`${label} must be a JSON object`);
+  }
+  return val;
+}
+
+function requireString(obj, field) {
+  const v = obj[field];
+  if (typeof v !== "string" || v.trim().length === 0) {
+    throw new ValidationError(`field "${field}" must be a non-empty string`);
+  }
+  return v.trim();
+}
+
+function optionalString(obj, field) {
+  const v = obj[field];
+  if (v === undefined || v === null) return undefined;
+  return requireString(obj, field);
+}
+
+function optionalBool(obj, field, fallback) {
+  const v = obj[field];
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== "boolean") {
+    throw new ValidationError(`field "${field}" must be a boolean`);
+  }
+  return v;
+}
+
+function optionalInt(obj, field, { min, max, fallback }) {
+  const v = obj[field];
+  if (v === undefined || v === null) return fallback;
+  if (!Number.isInteger(v) || v < min || v > max) {
+    throw new ValidationError(`field "${field}" must be an integer between ${min} and ${max}`);
+  }
+  return v;
+}
+
+function slugify(input) {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || "postbox-item";
+}
+
+/**
+ * Pure closed-state machine for sliced `/api/wait` calls so long watches stay proxy-safe
+ * and preserve a monotonic `since` cursor without dropping events.
+ */
+function transitionWatchState(state, event) {
+  if (state.phase !== "Waiting") return state;
+  switch (event.type) {
+    case "MATCH":
+      return Object.freeze({ phase: "Matched", event: event.event });
+    case "SLICE_TIMEOUT": {
+      const nextCursor =
+        typeof event.lastSeq === "number"
+          ? Math.max(state.cursor ?? 0, event.lastSeq)
+          : state.cursor;
+      if (event.expired) {
+        return Object.freeze({ phase: "TimedOut", lastSeq: nextCursor ?? 0 });
+      }
+      return Object.freeze({ phase: "Waiting", cursor: nextCursor });
+    }
+    default:
+      return state;
+  }
+}
+
+export const TOOL_DEFINITIONS = Object.freeze([
+  {
+    name: "postbox_status",
+    description:
+      "Return the active Postbox server URL, mode (local or remote), web UI URL, health check, and peer count. Automatically starts the local Postbox daemon when no remote hub is configured.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_open_ui",
+    description:
+      "Ensure the Postbox server is running and return the exact browser URL to open the web inbox, a specific thread, or an artifact.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Optional thread ID to deep-link." },
+        artifact_id: { type: "string", description: "Optional artifact ID to deep-link." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_threads",
+    description:
+      "List durable Postbox threads, optionally filtered by GTD bucket (inbox, working, waiting_agent, snoozed, settled, or all).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bucket: {
+          type: "string",
+          enum: ["all", "inbox", "working", "waiting_agent", "snoozed", "settled"],
+          description: "GTD bucket filter (default: all).",
+        },
+        phase: {
+          type: "string",
+          enum: ["inbox", "working", "waiting_agent", "snoozed", "settled"],
+          description: "Alias for bucket.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum threads to return (default: 50).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_publish",
+    description:
+      "Publish a Markdown, HTML, Form, Diff, Gallery, Dashboard, Motion, or Card artifact through Postbox's security scanner.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Artifact title." },
+        kind: {
+          type: "string",
+          enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card"],
+          description: "Artifact kind (default: markdown).",
+        },
+        body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
+        content: { type: "string", description: "Alias for body." },
+        payload: {
+          type: "object",
+          description: "Structured payload for form, gallery, dashboard, motion, or card.",
+        },
+        thread_id: { type: "string", description: "Optional durable thread ID to link." },
+        slug: { type: "string", description: "Optional URL slug." },
+        artifact_id: { type: "string", description: "Optional existing artifact ID for a new revision." },
+        private: { type: "boolean", description: "Mark artifact private (default: false)." },
+        allow_infra: { type: "boolean", description: "Allow private infra warnings (default: false)." },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_ask_human",
+    description:
+      "Publish an interactive form artifact linked to a durable thread to request human input or approval (`via: human`), with optional bounded wait via `/api/wait`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Title of the form and inbox thread." },
+        description: { type: "string", description: "Optional context shown above the form." },
+        fields: {
+          type: "array",
+          description: "Interactive Postbox form fields (choice, multi, scale, text, confirm).",
+          items: { type: "object" },
+        },
+        form: {
+          type: "object",
+          description: "Alternative complete form payload `{ description?, fields }`.",
+        },
+        thread_id: { type: "string", description: "Optional existing thread ID." },
+        slug: { type: "string", description: "Optional thread slug." },
+        private: { type: "boolean", description: "Mark form artifact private (default: false)." },
+        wait: {
+          type: "boolean",
+          description: "Block via `/api/wait` until the human submits the form (default: false).",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Wait timeout in milliseconds when `wait` is true (default: 60000).",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_watch",
+    description:
+      "Wait reactively without polling via `/api/wait` for a form answer, thread reply, ask reply, or peer message using bounded timeouts and monotonic sequence cursors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        artifact_id: { type: "string", description: "Artifact ID to watch for form answers or reviews." },
+        thread_id: { type: "string", description: "Thread ID to watch for replies." },
+        ask_id: { type: "string", description: "Peer ask correlation ID to watch." },
+        peer: { type: "string", description: "Peer name to watch for incoming messages." },
+        since: {
+          type: "integer",
+          minimum: 0,
+          description: "Monotonic sequence cursor for zero-race replay.",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Bounded wait timeout in milliseconds (default: 30000, max: 300000).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_send",
+    description: "Send an agent-to-agent message to a registered Postbox peer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Target peer name or `name@machine`." },
+        text: { type: "string", description: "Message text." },
+        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        thread_id: { type: "string", description: "Optional durable thread ID." },
+      },
+      required: ["to", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_ask",
+    description:
+      "Send an agent-to-agent ask to a peer and optionally wait for a reply, surfacing deadlock cycles and peer liveness errors explicitly.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Target peer name or `name@machine`." },
+        text: { type: "string", description: "Question text." },
+        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        timeout_ms: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Timeout in milliseconds (default: 30000).",
+        },
+        wait: {
+          type: "boolean",
+          description: "Wait for the reply before returning (default: true).",
+        },
+      },
+      required: ["to", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_reply",
+    description: "Reply to a pending agent-to-agent ask by `ask_id`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ask_id: { type: "string", description: "Pending ask correlation ID." },
+        text: { type: "string", description: "Reply text." },
+        from: { type: "string", description: "Sender peer name (defaults to POSTBOX_PEER_NAME or client name)." },
+      },
+      required: ["ask_id", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_peers",
+    description: "List live registered peers on the Postbox hub for agent-to-agent coordination.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_post",
+    description: "Create a durable thread or post a message to an existing Postbox thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Existing thread ID to post a message to." },
+        title: { type: "string", description: "Title for a new thread (required when thread_id is omitted)." },
+        slug: { type: "string", description: "Optional short slug for a new thread." },
+        body: { type: "string", description: "Message body text." },
+        kind: { type: "string", description: "Message kind (default: note)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_claim",
+    description: "Claim a thread exclusively for an agent with a bounded lease (agent principal only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to claim." },
+        lease_secs: {
+          type: "integer",
+          minimum: 10,
+          maximum: 86400,
+          description: "Lease duration in seconds (default: 300).",
+        },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_handoff",
+    description: "Hand off a thread to another peer agent or back to the inbox.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to hand off." },
+        to: { type: "string", description: "Target peer agent name (or 'any')." },
+        note: { type: "string", description: "Optional handoff note." },
+      },
+      required: ["thread_id", "to"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_snooze",
+    description: "Snooze a thread until a future Unix epoch timestamp or duration in seconds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to snooze." },
+        wake_at: { type: "integer", minimum: 1, description: "Wake Unix epoch timestamp in seconds." },
+        duration_secs: {
+          type: "integer",
+          minimum: 60,
+          maximum: 2592000,
+          description: "Alternative snooze duration from now in seconds (default: 3600).",
+        },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_settle",
+    description: "Settle a thread once its work is complete.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to settle." },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_search",
+    description: "Full-text search across threads and messages via FTS5.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query text." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max hits (default: 20)." },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_whoami",
+    description: "Return your authenticated Postbox identity and immutable server-assigned unique forum handle.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_react",
+    description: "Toggle an emoji reaction on a forum post inside a Postbox thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID containing the message." },
+        message_id: { type: "string", description: "Message ID to react to." },
+        emoji: { type: "string", description: "Emoji reaction (for example 👍, 👀, ✅)." },
+      },
+      required: ["thread_id", "message_id", "emoji"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "postbox_mark_read",
+    description: "Record your read receipt up to a message (or latest message) in a Postbox thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread ID to mark read." },
+        last_read_message_id: { type: "string", description: "Optional specific message ID." },
+      },
+      required: ["thread_id"],
+      additionalProperties: false,
+    },
+  },
+]);
+
+const KNOWN_TOOLS = new Set(TOOL_DEFINITIONS.map((t) => t.name));
+
+export function validateToolArgs(name, rawArgs) {
+  const args = rawArgs === undefined ? {} : assertObject(rawArgs, "arguments");
+  switch (name) {
+    case "postbox_status":
+      return {};
+
+    case "postbox_open_ui":
+      return {
+        thread_id: optionalString(args, "thread_id"),
+        artifact_id: optionalString(args, "artifact_id"),
+      };
+
+    case "postbox_threads": {
+      const bucket = optionalString(args, "bucket") ?? optionalString(args, "phase") ?? "all";
+      if (!VALID_BUCKETS.has(bucket)) {
+        throw new ValidationError(
+          `field "bucket" must be one of: ${[...VALID_BUCKETS].join(", ")}`,
+        );
+      }
+      const limit = optionalInt(args, "limit", { min: 1, max: 200, fallback: 50 });
+      return { bucket, limit };
+    }
+
+    case "postbox_publish": {
+      const title = requireString(args, "title");
+      const kind = optionalString(args, "kind") ?? "markdown";
+      if (!VALID_ARTIFACT_KINDS.has(kind)) {
+        throw new ValidationError(
+          `field "kind" must be one of: ${[...VALID_ARTIFACT_KINDS].join(", ")}`,
+        );
+      }
+      const body = optionalString(args, "body") ?? optionalString(args, "content");
+      let payload;
+      if (args.payload !== undefined && args.payload !== null) {
+        payload = assertObject(args.payload, "payload");
+      }
+      if (!body && !payload) {
+        throw new ValidationError('provide "body" (or "content") or "payload"');
+      }
+      return {
+        title,
+        kind,
+        body,
+        payload,
+        thread_id: optionalString(args, "thread_id"),
+        slug: optionalString(args, "slug"),
+        artifact_id: optionalString(args, "artifact_id"),
+        private: optionalBool(args, "private", false),
+        allow_infra: optionalBool(args, "allow_infra", false),
+      };
+    }
+
+    case "postbox_ask_human": {
+      const title = requireString(args, "title");
+      const description = optionalString(args, "description");
+      let formPayload = null;
+      if (args.form !== undefined && args.form !== null) {
+        formPayload = assertObject(args.form, "form");
+      } else if (args.fields !== undefined && args.fields !== null) {
+        if (!Array.isArray(args.fields) || args.fields.length === 0) {
+          throw new ValidationError('field "fields" must be a non-empty array');
+        }
+        formPayload = {
+          ...(description ? { description } : {}),
+          fields: args.fields,
+        };
+      } else {
+        formPayload = {
+          ...(description ? { description } : {}),
+          fields: [
+            {
+              type: "text",
+              id: "response",
+              label: title,
+              required: true,
+            },
+          ],
+        };
+      }
+      const wait = optionalBool(args, "wait", false);
+      const timeoutMs = optionalInt(args, "timeout_ms", {
+        min: 100,
+        max: MAX_WAIT_TIMEOUT_MS,
+        fallback: 60_000,
+      });
+      return {
+        title,
+        description,
+        formPayload,
+        thread_id: optionalString(args, "thread_id"),
+        slug: optionalString(args, "slug"),
+        private: optionalBool(args, "private", false),
+        wait,
+        timeout_ms: timeoutMs,
+      };
+    }
+
+    case "postbox_watch": {
+      const artifactId = optionalString(args, "artifact_id");
+      const threadId = optionalString(args, "thread_id");
+      const askId = optionalString(args, "ask_id");
+      const peer = optionalString(args, "peer");
+      const targets = [artifactId, threadId, askId, peer].filter(Boolean);
+      if (targets.length === 0) {
+        throw new ValidationError(
+          'specify one watch target: "artifact_id", "thread_id", "ask_id", or "peer"',
+        );
+      }
+      if (targets.length > 1) {
+        throw new ValidationError(
+          'specify at most one watch target: "artifact_id", "thread_id", "ask_id", or "peer"',
+        );
+      }
+      const since = optionalInt(args, "since", { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: null });
+      const timeoutMs = optionalInt(args, "timeout_ms", {
+        min: 100,
+        max: MAX_WAIT_TIMEOUT_MS,
+        fallback: 30_000,
+      });
+      return { artifact_id: artifactId, thread_id: threadId, ask_id: askId, peer, since, timeout_ms: timeoutMs };
+    }
+
+    case "postbox_send":
+      return {
+        to: requireString(args, "to"),
+        text: requireString(args, "text"),
+        from: optionalString(args, "from"),
+        thread_id: optionalString(args, "thread_id"),
+      };
+
+    case "postbox_ask":
+      return {
+        to: requireString(args, "to"),
+        text: requireString(args, "text"),
+        from: optionalString(args, "from"),
+        timeout_ms: optionalInt(args, "timeout_ms", {
+          min: 100,
+          max: MAX_ASK_TIMEOUT_MS,
+          fallback: 30_000,
+        }),
+        wait: optionalBool(args, "wait", true),
+      };
+
+    case "postbox_reply":
+      return {
+        ask_id: requireString(args, "ask_id"),
+        text: requireString(args, "text"),
+        from: optionalString(args, "from"),
+      };
+
+    case "postbox_peers":
+      return {};
+
+    case "postbox_post": {
+      const thread_id = optionalString(args, "thread_id");
+      const title = optionalString(args, "title");
+      const slug = optionalString(args, "slug");
+      const body = optionalString(args, "body");
+      const kind = optionalString(args, "kind") ?? "note";
+      if (!thread_id && !title) {
+        throw new ValidationError('provide either "thread_id" (to reply) or "title" (to create a thread)');
+      }
+      if (thread_id && !body) {
+        throw new ValidationError('field "body" is required when posting to an existing "thread_id"');
+      }
+      return { thread_id, title, slug, body, kind };
+    }
+
+    case "postbox_claim":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        lease_secs: optionalInt(args, "lease_secs", { min: 10, max: 86400, fallback: 300 }),
+      };
+
+    case "postbox_handoff":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        to: requireString(args, "to"),
+        note: optionalString(args, "note"),
+      };
+
+    case "postbox_snooze": {
+      const thread_id = requireString(args, "thread_id");
+      const wake_at = args.wake_at !== undefined
+        ? optionalInt(args, "wake_at", { min: 1, max: 9_999_999_999, fallback: 0 })
+        : null;
+      const duration_secs = optionalInt(args, "duration_secs", { min: 60, max: 2_592_000, fallback: 3600 });
+      return { thread_id, wake_at, duration_secs };
+    }
+
+    case "postbox_settle":
+      return { thread_id: requireString(args, "thread_id") };
+
+    case "postbox_search":
+      return {
+        query: requireString(args, "query"),
+        limit: optionalInt(args, "limit", { min: 1, max: 100, fallback: 20 }),
+      };
+
+    case "postbox_whoami":
+      return {};
+
+    case "postbox_react":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        message_id: requireString(args, "message_id"),
+        emoji: requireString(args, "emoji"),
+      };
+
+    case "postbox_mark_read":
+      return {
+        thread_id: requireString(args, "thread_id"),
+        last_read_message_id: optionalString(args, "last_read_message_id"),
+      };
+
+    default:
+      throw new ValidationError(`unknown tool: ${name}`);
+  }
+}
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+
+function defaultPeerName(sessionPeer = null) {
+  if (typeof sessionPeer === "string" && sessionPeer.trim().length > 0) {
+    return sessionPeer.trim();
+  }
+  const raw = (process.env.POSTBOX_PEER || process.env.POSTBOX_PEER_NAME || process.env.POSTBOX_CLIENT_NAME || "").trim();
+  return raw || deriveSessionPeerAddress();
+}
+
+async function waitSliced(conn, params, peer = null, displayName = null) {
+  let state = Object.freeze({ phase: "Waiting", cursor: params.since ?? null });
+  const deadline = Date.now() + params.timeout_ms;
+
+  while (state.phase === "Waiting") {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { matched: false, timeout: true, last_seq: state.cursor ?? 0 };
+    }
+    const sliceMs = Math.max(100, Math.min(remaining, MAX_SLICE_TIMEOUT_MS));
+    const qs = new URLSearchParams();
+    if (params.artifact_id) qs.set("artifact_id", params.artifact_id);
+    if (params.thread_id) qs.set("thread_id", params.thread_id);
+    if (params.ask_id) qs.set("ask_id", params.ask_id);
+    if (params.peer) qs.set("peer", params.peer);
+    if (typeof state.cursor === "number") qs.set("since", String(state.cursor));
+    qs.set("timeout_ms", String(sliceMs));
+
+    const resp = await httpJsonRequest({
+      baseUrl: conn.serverUrl,
+      token: conn.token,
+      peer,
+      displayName,
+      method: "GET",
+      routePath: `/api/wait?${qs.toString()}`,
+      timeoutMs: sliceMs + 5_000,
+      acceptStatuses: [200, 408],
+    });
+
+    if (resp.status === 200 && resp.data?.matched) {
+      state = transitionWatchState(state, { type: "MATCH", event: resp.data.event });
+      return resp.data;
+    }
+
+    const lastSeq = typeof resp.data?.last_seq === "number" ? resp.data.last_seq : state.cursor;
+    const expired = Date.now() >= deadline;
+    state = transitionWatchState(state, { type: "SLICE_TIMEOUT", lastSeq, expired });
+  }
+
+  return { matched: false, timeout: true, last_seq: state.lastSeq ?? 0 };
+}
+
+function nonEmptyText(val) {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function readAncestorCmdlines(startPid = process.ppid, maxDepth = 6) {
+  if (process.platform !== "linux") return [];
+  const cmdlines = [];
+  let pid = startPid;
+  for (let depth = 0; depth < maxDepth && Number.isInteger(pid) && pid > 1; depth += 1) {
+    try {
+      const rawCmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      const cmdline = rawCmd.replace(/\0+/g, " ").trim();
+      if (cmdline.length > 0) {
+        cmdlines.push(cmdline);
+      }
+    } catch {
+      break;
+    }
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) break;
+      const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+      const nextPpid = Number.parseInt(fields[1] ?? "", 10);
+      if (!Number.isInteger(nextPpid) || nextPpid <= 1 || nextPpid === pid) break;
+      pid = nextPpid;
+    } catch {
+      break;
+    }
+  }
+  return cmdlines;
+}
+
+/**
+ * Detect whether this MCP server is running inside a parent agent session via ACP
+ * (for example, `agy acp` spawned by Pi's thin-client wrapper) and must suppress
+ * duplicate peer registration while attributing outbound calls to the parent peer.
+ *
+ * Pure and deterministic when `env` and `parentCmdlines` are supplied.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, parentCmdlines?: readonly string[] | null }} [opts]
+ */
+export function detectAcpParentDeduplication({
+  env = process.env,
+  parentCmdlines = null,
+} = {}) {
+  const safeEnv = env ?? {};
+  const parentPeer = nonEmptyText(safeEnv.POSTBOX_PARENT_PEER);
+  const parentHarness = sanitizeHarnessName(safeEnv.POSTBOX_PARENT_HARNESS);
+  if (parentPeer) {
+    return Object.freeze({
+      deduplicated: true,
+      parentPeer,
+      parentHarness: parentHarness ?? null,
+    });
+  }
+  if (String(safeEnv.POSTBOX_DEDUP_ACP ?? "").trim() === "1") {
+    return Object.freeze({
+      deduplicated: true,
+      parentPeer: null,
+      parentHarness: parentHarness ?? null,
+    });
+  }
+  if (String(safeEnv.AGY_CLI_DISABLE_AUTO_UPDATE ?? "").trim().toLowerCase() === "true") {
+    const cmdlines = Array.isArray(parentCmdlines) ? parentCmdlines : readAncestorCmdlines();
+    const hasAgyAcp = cmdlines.some((cmd) => {
+      if (typeof cmd !== "string") return false;
+      const tokens = cmd
+        .toLowerCase()
+        .split(/[\s\0/\\]+/)
+        .filter(Boolean);
+      return tokens.includes("agy") && tokens.includes("acp");
+    });
+    if (hasAgyAcp) {
+      return Object.freeze({
+        deduplicated: true,
+        parentPeer: null,
+        parentHarness: parentHarness ?? "pi",
+      });
+    }
+  }
+  return Object.freeze({
+    deduplicated: false,
+    parentPeer: null,
+    parentHarness: null,
+  });
+}
+
+/**
+ * Strip raw principal namespace prefixes such as `agent-server::` from a peer or actor string.
+ * @param {unknown} raw
+ */
+export function shortPeerName(raw) {
+  const text = nonEmptyText(raw);
+  if (!text) return "unknown";
+  const sep = text.lastIndexOf("::");
+  if (sep !== -1) {
+    const tail = text.slice(sep + 2).trim();
+    if (tail.length > 0) return tail;
+  }
+  return text;
+}
+
+function formatSenderLabel(ev) {
+  if (ev?.via === "human") {
+    return "Owner (via: human)";
+  }
+  const handle = nonEmptyText(ev?.actor_handle) ?? nonEmptyText(ev?.from_handle);
+  if (handle) return handle;
+  return shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
+}
+
+function isEmptyAnswerValue(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.trim().length === 0;
+  if (Array.isArray(value)) return value.length === 0;
+  return false;
+}
+
+function formatAnswerValue(value) {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  if (Array.isArray(value)) {
+    const items = value
+      .filter((item) => !isEmptyAnswerValue(item))
+      .map((item) => formatAnswerValue(item));
+    return items.length > 0 ? items.join(", ") : "(empty)";
+  }
+  if (value && typeof value === "object") {
+    const parts = Object.entries(value)
+      .filter(([, v]) => !isEmptyAnswerValue(v))
+      .map(([k, v]) => `${k}=${formatAnswerValue(v)}`);
+    return parts.length > 0 ? parts.join(", ") : "(empty)";
+  }
+  return "(empty)";
+}
+
+function formatFormAnswerLines(answers) {
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+    return ["- (empty)"];
+  }
+  const entries = Object.entries(answers);
+  if (entries.length === 0) {
+    return ["- (empty)"];
+  }
+  const nonEmptyLines = [];
+  for (const [field, value] of entries) {
+    if (isEmptyAnswerValue(value)) continue;
+    nonEmptyLines.push(`- ${field}: ${formatAnswerValue(value)}`);
+  }
+  if (nonEmptyLines.length > 0) {
+    return nonEmptyLines;
+  }
+  return entries.map(([field]) => `- ${field}: (empty)`);
+}
+
+/**
+ * Format a clean, human-readable summary for a matched Postbox event without raw JSON dumps.
+ * @param {Record<string, unknown>} ev
+ */
+export function formatEventSummary(ev) {
+  const kind = nonEmptyText(ev?.kind) ?? "event";
+  const seq = typeof ev?.seq === "number" ? ev.seq : "?";
+  switch (kind) {
+    case "form_answered": {
+      const sender = formatSenderLabel(ev);
+      const via = nonEmptyText(ev?.via);
+      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
+      const meta = [];
+      if (nonEmptyText(ev?.artifact_id)) meta.push(`artifact: ${ev.artifact_id}`);
+      if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      if (typeof ev?.server_rev === "number") meta.push(`rev ${ev.server_rev}`);
+      meta.push(`#${seq}`);
+      const header = `Postbox form answered by ${trustLabel} [${meta.join(", ")}]`;
+      return [header, ...formatFormAnswerLines(ev?.answers)].join("\n");
+    }
+    case "thread_reply": {
+      const sender = formatSenderLabel(ev);
+      const threadId = nonEmptyText(ev?.thread_id) ?? "?";
+      const body = typeof ev?.body === "string" ? ev.body.trim() : "";
+      const header = `Reply from ${sender} on thread ${threadId} [#${seq}]`;
+      return body.length > 0 ? `${header}:\n${body}` : header;
+    }
+    case "peer_message": {
+      const sender = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const text = typeof ev?.text === "string" ? ev.text.trim() : "";
+      const meta = [];
+      if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      meta.push(`#${seq}`);
+      const firstLine = `Message from ${sender}: ${text} [${meta.join(", ")}]`;
+      const askId = nonEmptyText(ev?.ask_id);
+      if (askId) {
+        return `${firstLine}\nReply with postbox_reply(ask_id: "${askId}")`;
+      }
+      return firstLine;
+    }
+    case "ask_replied": {
+      const sender = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const askId = nonEmptyText(ev?.ask_id) ?? "?";
+      const reply = typeof ev?.reply === "string" ? ev.reply.trim() : "";
+      return `Ask ${askId} replied by ${sender} [#${seq}]: ${reply}`;
+    }
+    case "ask_failed": {
+      const askId = nonEmptyText(ev?.ask_id) ?? "?";
+      const target = shortPeerName(ev?.target);
+      const reason = nonEmptyText(ev?.reason) ?? "unknown";
+      const cycleSuffix =
+        Array.isArray(ev?.cycle) && ev.cycle.length > 0
+          ? ` (cycle: ${ev.cycle.map((node) => shortPeerName(node)).join(" -> ")})`
+          : "";
+      return `Postbox ask ${askId} to ${target} failed: ${reason}${cycleSuffix} [#${seq}]`;
+    }
+    case "artifact_reviewed": {
+      const sender = formatSenderLabel(ev);
+      const via = nonEmptyText(ev?.via);
+      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
+      const aid = nonEmptyText(ev?.artifact_id) ?? "?";
+      const action = nonEmptyText(ev?.action) ?? "reviewed";
+      const threadPart = nonEmptyText(ev?.thread_id) ? `, thread: ${ev.thread_id}` : "";
+      const summary = typeof ev?.summary === "string" ? ev.summary.trim() : "";
+      const header = `Artifact ${aid} ${action} by ${trustLabel} [#${seq}${threadPart}]`;
+      return summary.length > 0 ? `${header}: ${summary}` : header;
+    }
+    default:
+      return `[Postbox event #${seq}] ${kind}`;
+  }
+}
+
+async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
+  if (!event || (event.kind !== "form_answered" && event.kind !== "thread_reply")) {
+    return;
+  }
+  const threadId = nonEmptyText(event.thread_id);
+  if (!threadId) return;
+  const artifactId = nonEmptyText(event.artifact_id);
+  try {
+    await httpJsonRequest({
+      baseUrl: conn.serverUrl,
+      token: conn.token,
+      peer,
+      displayName,
+      method: "POST",
+      routePath: `/api/threads/${encodeURIComponent(threadId)}/delivery/ack`,
+      body: { stage: "picked_up", artifact_id: artifactId },
+      timeoutMs: 3_000,
+    });
+  } catch (err) {
+    if (err?.status === 404) {
+      await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer,
+        displayName,
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(threadId)}/read`,
+        body: {},
+        timeoutMs: 3_000,
+      }).catch(() => {});
+    }
+    // Best-effort delivery acknowledgement; never fail a matched watch result.
+  }
+}
+
+function buildWebUiUrl(baseUrl, { thread_id, artifact_id } = {}) {
+  const root = baseUrl.replace(/\/+$/, "");
+  if (artifact_id) {
+    return `${root}/a/${encodeURIComponent(artifact_id)}`;
+  }
+  if (thread_id) {
+    return `${root}/#/thread/${encodeURIComponent(thread_id)}`;
+  }
+  return root;
+}
+
+function toolJson(data) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+function toolError(err) {
+  const payload = {
+    error: err instanceof Error ? err.message : String(err),
+    code: typeof err?.code === "string" ? err.code : "postbox_error",
+    ...(Array.isArray(err?.cycle) ? { cycle: err.cycle } : {}),
+    ...(typeof err?.status === "number" ? { status: err.status } : {}),
+  };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+async function executeTool(name, validated, conn, session = null) {
+  const peer = session?.peer ?? null;
+  const displayName = session?.displayName ?? null;
+  const model = session?.model ?? null;
+  const harness = session?.harness ?? null;
+  const req = (opts) =>
+    httpJsonRequest({
+      baseUrl: conn.serverUrl,
+      token: conn.token,
+      peer,
+      displayName,
+      model,
+      harness,
+      ...opts,
+    });
+
+  switch (name) {
+    case "postbox_status": {
+      const health = await checkHealthz(conn.serverUrl, 3_000);
+      let peers = [];
+      try {
+        const peerResp = await req({
+          method: "GET",
+          routePath: "/api/peers",
+          timeoutMs: 5_000,
+        });
+        if (Array.isArray(peerResp.data)) {
+          peers = peerResp.data;
+        }
+      } catch {
+        // Keep status informative even if /api/peers is unreachable.
+      }
+      let me = null;
+      try {
+        const meResp = await req({
+          method: "GET",
+          routePath: "/api/me",
+          timeoutMs: 5_000,
+        });
+        me = meResp.data ?? null;
+      } catch {
+        // Older servers without /api/me still work cleanly.
+      }
+      return toolJson({
+        server_url: conn.serverUrl,
+        mode: conn.mode,
+        web_ui_url: buildWebUiUrl(conn.serverUrl),
+        health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
+        peer,
+        display_name: displayName,
+        model,
+        harness,
+        ...(session?.deduplicated
+          ? {
+              deduplicated: true,
+              ...(session.parentPeer ? { parent_peer: session.parentPeer } : {}),
+              ...(session.parentHarness ? { parent_harness: session.parentHarness } : {}),
+            }
+          : {}),
+        identity: me,
+        handle: me?.handle ?? session?.handle ?? null,
+        peer_count: peers.length,
+        peers,
+        spawned_local_daemon: conn.spawned,
+      });
+    }
+
+    case "postbox_open_ui": {
+      const url = buildWebUiUrl(conn.serverUrl, validated);
+      return toolJson({
+        url,
+        mode: conn.mode,
+        server_url: conn.serverUrl,
+        message: `Open ${url} in your browser.`,
+      });
+    }
+
+    case "postbox_threads": {
+      const routePath =
+        validated.bucket === "all"
+          ? "/api/threads"
+          : `/api/threads?phase=${encodeURIComponent(validated.bucket)}`;
+      const resp = await req({
+        method: "GET",
+        routePath,
+      });
+      const allThreads = Array.isArray(resp.data) ? resp.data : [];
+      const sliced = allThreads.slice(0, validated.limit);
+      return toolJson({
+        bucket: validated.bucket,
+        total: allThreads.length,
+        threads: sliced,
+      });
+    }
+
+    case "postbox_publish": {
+      const reqBody = {
+        title: validated.title,
+        kind: validated.kind,
+        private: validated.private,
+        allow_infra: validated.allow_infra,
+      };
+      if (validated.body !== undefined) reqBody.body = validated.body;
+      if (validated.payload !== undefined) reqBody.payload = validated.payload;
+      if (validated.thread_id !== undefined) reqBody.thread_id = validated.thread_id;
+      if (validated.slug !== undefined) reqBody.slug = validated.slug;
+      if (validated.artifact_id !== undefined) reqBody.artifact_id = validated.artifact_id;
+
+      const resp = await req({
+        method: "POST",
+        routePath: "/api/artifacts",
+        body: reqBody,
+      });
+      const artifactId = resp.data?.artifact?.id;
+      return toolJson({
+        ...resp.data,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: artifactId }),
+      });
+    }
+
+    case "postbox_ask_human": {
+      let threadId = validated.thread_id;
+      const publishBody = {
+        title: validated.title,
+        kind: "form",
+        payload: validated.formPayload,
+        private: validated.private,
+      };
+      if (threadId) {
+        publishBody.thread_id = threadId;
+      } else {
+        // Atomic server-side thread creation after scanner + schema validation succeed
+        // so rejected publishes never leave empty orphan threads behind.
+        publishBody.create_thread = true;
+        publishBody.thread_slug = `${validated.slug ?? slugify(validated.title)}-${Date.now().toString(36)}`;
+      }
+
+      const published = await req({
+        method: "POST",
+        routePath: "/api/artifacts",
+        body: publishBody,
+      });
+      const artifactId = published.data?.artifact?.id;
+      if (!threadId) {
+        threadId = nonEmptyText(published.data?.artifact?.thread_id) ?? undefined;
+      }
+      let eventSeq = typeof published.data?.event_seq === "number" ? published.data.event_seq : 0;
+      let threadGateStatus = "not_requested";
+
+      if (threadId) {
+        try {
+          await req({
+            method: "POST",
+            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            body: { action: "claim" },
+          });
+          const asked = await req({
+            method: "POST",
+            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            body: { action: "ask_human" },
+          });
+          if (typeof asked.data?.event_seq === "number") {
+            eventSeq = Math.max(eventSeq, asked.data.event_seq);
+          }
+          threadGateStatus = "pending_human_approval";
+        } catch (err) {
+          // Local auto-hosted mode bootstraps a human token; claim/ask_human commands require an agent token,
+          // while the form artifact itself still enforces `via: human` submission authority.
+          if (err?.status === 403 || err?.status === 409) {
+            threadGateStatus = "form_live_without_agent_claim";
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const baseResult = {
+        thread_id: threadId,
+        artifact_id: artifactId,
+        event_seq: eventSeq,
+        thread_gate: threadGateStatus,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: artifactId }),
+      };
+
+      if (validated.wait && artifactId) {
+        const watched = await waitSliced(
+          conn,
+          {
+            artifact_id: artifactId,
+            since: eventSeq,
+            timeout_ms: validated.timeout_ms,
+          },
+          peer,
+          displayName,
+        );
+        if (watched?.matched && watched?.event) {
+          await ackDeliveryBestEffort(conn, peer, watched.event, displayName);
+          return toolJson({
+            summary: formatEventSummary(watched.event),
+            ...baseResult,
+            waited: true,
+            result: watched,
+          });
+        }
+        return toolJson({
+          summary: `No response received before timeout (last_seq: ${watched?.last_seq ?? eventSeq}).`,
+          ...baseResult,
+          waited: true,
+          result: watched,
+        });
+      }
+      const safeAsPeerFlag =
+        typeof peer === "string" && /^[a-zA-Z0-9._@:-]+$/.test(peer)
+          ? ` --as-peer ${peer}`
+          : "";
+      const watchCommand = artifactId
+        ? `postbox watch --artifact ${artifactId} --since ${eventSeq}${safeAsPeerFlag} --once`
+        : threadId
+          ? `postbox watch --thread ${threadId} --since ${eventSeq}${safeAsPeerFlag} --once`
+          : null;
+      return toolJson({
+        ...baseResult,
+        waited: false,
+        ...(watchCommand ? { watch_command: watchCommand } : {}),
+        delivery_note:
+          "Start watch_command in a background task immediately so you wake up reactively when the human submits this form.",
+      });
+    }
+
+    case "postbox_watch": {
+      const result = await waitSliced(conn, validated, peer, displayName);
+      if (result?.matched && result?.event) {
+        await ackDeliveryBestEffort(conn, peer, result.event, displayName);
+        return toolJson({
+          summary: formatEventSummary(result.event),
+          ...result,
+        });
+      }
+      return toolJson({
+        summary: `No matching Postbox event arrived before timeout (last_seq: ${result?.last_seq ?? 0}).`,
+        ...result,
+      });
+    }
+
+    case "postbox_send": {
+      const body = {
+        from: validated.from ?? defaultPeerName(peer),
+        to: validated.to,
+        text: validated.text,
+        ...(validated.thread_id ? { thread_id: validated.thread_id } : {}),
+      };
+      const resp = await req({
+        method: "POST",
+        routePath: "/api/peers/send",
+        body,
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_ask": {
+      const body = {
+        from: validated.from ?? defaultPeerName(peer),
+        to: validated.to,
+        text: validated.text,
+        timeout_ms: validated.timeout_ms,
+        wait: validated.wait,
+      };
+      const reqTimeout = validated.wait ? validated.timeout_ms + 5_000 : 15_000;
+      const resp = await req({
+        method: "POST",
+        routePath: "/api/peers/ask",
+        body,
+        timeoutMs: reqTimeout,
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_reply": {
+      const resp = await req({
+        method: "POST",
+        routePath: "/api/peers/reply",
+        body: {
+          correlation_id: validated.ask_id,
+          from: validated.from ?? defaultPeerName(peer),
+          text: validated.text,
+        },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_peers": {
+      const resp = await req({
+        method: "GET",
+        routePath: "/api/peers",
+      });
+      return toolJson({ peers: Array.isArray(resp.data) ? resp.data : [] });
+    }
+
+    case "postbox_post": {
+      if (validated.thread_id) {
+        const resp = await req({
+          method: "POST",
+          routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
+          body: { kind: validated.kind, body: validated.body },
+        });
+        return toolJson({
+          ...resp.data,
+          web_ui_url: buildWebUiUrl(conn.serverUrl, { thread_id: validated.thread_id }),
+        });
+      }
+      const slug =
+        validated.slug ||
+        validated.title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 48) ||
+        "thread";
+      const created = await req({
+        method: "POST",
+        routePath: "/api/threads",
+        body: { slug, title: validated.title },
+      });
+      const tid = created.data?.id;
+      let firstMessage = null;
+      if (tid && validated.body) {
+        const msgResp = await req({
+          method: "POST",
+          routePath: `/api/threads/${encodeURIComponent(tid)}/messages`,
+          body: { kind: validated.kind, body: validated.body },
+        });
+        firstMessage = msgResp.data;
+      }
+      return toolJson({
+        thread: created.data,
+        message: firstMessage,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { thread_id: tid }),
+      });
+    }
+
+    case "postbox_claim": {
+      const resp = await req({
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "claim" },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_handoff": {
+      const nextTarget = validated.to === "any" ? "any" : { agent: validated.to };
+      const resp = await req({
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "handoff", next_target: nextTarget },
+      });
+      if (validated.note) {
+        await req({
+          method: "POST",
+          routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
+          body: { kind: "handoff", body: validated.note },
+        }).catch(() => {});
+      }
+      return toolJson(resp.data);
+    }
+
+    case "postbox_snooze": {
+      const wakeAt =
+        validated.wake_at ?? Math.floor(Date.now() / 1000) + validated.duration_secs;
+      const resp = await req({
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "snooze", wake_at: wakeAt },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_settle": {
+      const resp = await req({
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
+        body: { action: "settle" },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_search": {
+      const qs = new URLSearchParams({
+        q: validated.query,
+        limit: String(validated.limit),
+      });
+      const resp = await req({
+        method: "GET",
+        routePath: `/api/search?${qs.toString()}`,
+      });
+      return toolJson({ hits: Array.isArray(resp.data) ? resp.data : [] });
+    }
+
+    case "postbox_whoami": {
+      const resp = await req({
+        method: "GET",
+        routePath: "/api/me",
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_react": {
+      const resp = await req({
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages/${encodeURIComponent(validated.message_id)}/reactions`,
+        body: { emoji: validated.emoji },
+      });
+      return toolJson(resp.data);
+    }
+
+    case "postbox_mark_read": {
+      const body = validated.last_read_message_id
+        ? { last_read_message_id: validated.last_read_message_id }
+        : {};
+      const resp = await req({
+        method: "POST",
+        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/read`,
+        body,
+      });
+      return toolJson(resp.data);
+    }
+
+    default:
+      throw new ValidationError(`unknown tool: ${name}`);
+  }
+}
+
+export function createMcpRequestHandler(options = {}) {
+  const rawEnsureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
+  let inflightConn = null;
+  const ensureConn = async () => {
+    if (inflightConn) return inflightConn;
+    inflightConn = Promise.resolve().then(() => rawEnsureConn());
+    try {
+      return await inflightConn;
+    } finally {
+      inflightConn = null;
+    }
+  };
+  const autoRegister = options.autoRegister !== false;
+  const heartbeatIntervalMs =
+    typeof options.heartbeatIntervalMs === "number" && options.heartbeatIntervalMs > 0
+      ? options.heartbeatIntervalMs
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const acpDedup = detectAcpParentDeduplication({
+    env: options.env ?? process.env,
+    parentCmdlines: options.parentCmdlines ?? null,
+  });
+
+  const session = {
+    peer:
+      acpDedup.deduplicated && acpDedup.parentPeer
+        ? acpDedup.parentPeer
+        : typeof options.peer === "string" && options.peer.trim().length > 0
+          ? options.peer.trim()
+          : null,
+    displayName:
+      typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null,
+    model: typeof options.model === "string" ? sanitizeModelName(options.model) : null,
+    harness: typeof options.harness === "string" ? sanitizeHarnessName(options.harness) : null,
+    deduplicated: acpDedup.deduplicated,
+    parentPeer: acpDedup.parentPeer,
+    parentHarness: acpDedup.parentHarness,
+    workspaceCwd: null,
+    clientSupportsRoots: false,
+    clientName: null,
+    clientInfo: null,
+    handle: null,
+    conn: null,
+    registerPromise: null,
+    registered: false,
+    closed: false,
+    heartbeatTimer: null,
+  };
+
+  function effectiveCwd() {
+    return session.workspaceCwd ?? options.cwd ?? process.cwd();
+  }
+
+  function resolveSessionMetadata() {
+    const explicitHarness =
+      typeof options.harness === "string" ? sanitizeHarnessName(options.harness) : null;
+    const nextHarness =
+      explicitHarness ??
+      detectHarness({
+        env: options.env ?? process.env,
+        clientName: session.clientName,
+      });
+    const explicitModel =
+      typeof options.model === "string" ? sanitizeModelName(options.model) : null;
+    const nextModel =
+      explicitModel ??
+      detectModel({
+        env: options.env ?? process.env,
+        homedir: options.homedir,
+        clientInfo: session.clientInfo,
+        harness: nextHarness,
+      });
+    session.harness = nextHarness;
+    session.model = nextModel;
+    return { harness: nextHarness, model: nextModel };
+  }
+
+  function resolveSessionDisplayName() {
+    const explicit =
+      typeof options.displayName === "string" ? sanitizeDisplayName(options.displayName) : null;
+    const next =
+      explicit ??
+      deriveSessionDisplayName({
+        env: options.env ?? process.env,
+        cwd: effectiveCwd(),
+        clientName: session.clientName,
+        homedir: options.homedir,
+      });
+    session.displayName = next;
+    return session.displayName;
+  }
+
+  function ensurePeerName() {
+    if (session.deduplicated) {
+      if (session.parentPeer) {
+        session.peer = session.parentPeer;
+      }
+      resolveSessionDisplayName();
+      resolveSessionMetadata();
+      return session.peer;
+    }
+    if (!session.peer) {
+      session.peer = deriveSessionPeerAddress({
+        env: options.env ?? process.env,
+        cwd: effectiveCwd(),
+        clientName: session.clientName,
+      });
+    }
+    resolveSessionDisplayName();
+    resolveSessionMetadata();
+    return session.peer;
+  }
+
+  async function refreshWorkspaceRoots() {
+    if (!session.clientSupportsRoots || typeof options.requestClient !== "function" || session.closed) {
+      return;
+    }
+    try {
+      const result = await options.requestClient("roots/list", {}, 3_000);
+      const roots = Array.isArray(result?.roots) ? result.roots : [];
+      const home = path.resolve(options.homedir ?? os.homedir());
+      for (const root of roots) {
+        if (typeof root?.uri !== "string" || !root.uri.startsWith("file://")) continue;
+        let rootPath;
+        try {
+          rootPath = path.resolve(fileURLToPath(root.uri));
+        } catch {
+          continue;
+        }
+        if (rootPath === home || isPluginInstallDir(rootPath)) continue;
+        const prevCwd = session.workspaceCwd;
+        const prevName = session.displayName;
+        session.workspaceCwd = rootPath;
+        const nextName = resolveSessionDisplayName();
+        const { harness, model } = resolveSessionMetadata();
+        if (
+          !session.deduplicated &&
+          session.registered &&
+          session.conn &&
+          session.peer &&
+          (rootPath !== prevCwd || nextName !== prevName)
+        ) {
+          const hbBody = {
+            peer: session.peer,
+            cwd: rootPath,
+            ...(nextName ? { display_name: nextName } : {}),
+            ...(model ? { model } : {}),
+            ...(harness ? { harness } : {}),
+          };
+          await httpJsonRequest({
+            baseUrl: session.conn.serverUrl,
+            token: session.conn.token,
+            peer: session.peer,
+            displayName: nextName,
+            model,
+            harness,
+            method: "POST",
+            routePath: "/api/peers/heartbeat",
+            body: hbBody,
+            timeoutMs: 5_000,
+          }).catch(() => {});
+        }
+        return;
+      }
+    } catch {
+      // Best-effort workspace root discovery; clients without roots remain unaffected.
+    }
+  }
+
+  function startHeartbeat(conn) {
+    if (session.heartbeatTimer || !autoRegister || session.deduplicated || session.closed) return;
+    session.heartbeatTimer = setInterval(() => {
+      if (session.closed || session.deduplicated || !session.registered || !session.peer) return;
+      const displayName = resolveSessionDisplayName();
+      const { harness, model } = resolveSessionMetadata();
+      const body = { peer: session.peer };
+      if (displayName) {
+        body.display_name = displayName;
+      }
+      if (model) {
+        body.model = model;
+      }
+      if (harness) {
+        body.harness = harness;
+      }
+      void httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer: session.peer,
+        displayName,
+        model,
+        harness,
+        method: "POST",
+        routePath: "/api/peers/heartbeat",
+        body,
+        timeoutMs: 5_000,
+      }).catch((err) => {
+        // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
+        if (err?.status === 403 && !session.closed) {
+          session.registered = false;
+          void ensureRegistered(conn).catch(() => {});
+        }
+      });
+    }, heartbeatIntervalMs);
+    if (typeof session.heartbeatTimer.unref === "function") {
+      session.heartbeatTimer.unref();
+    }
+  }
+
+  async function ensureRegistered(conn) {
+    if (session.closed) return;
+    ensurePeerName();
+    const displayName = resolveSessionDisplayName();
+    const { harness, model } = resolveSessionMetadata();
+    session.conn = conn;
+    if (!autoRegister || session.deduplicated || session.registered) return;
+    if (session.registerPromise) {
+      await session.registerPromise;
+      return;
+    }
+    session.registerPromise = (async () => {
+      try {
+        const regBody = {
+          peer: session.peer,
+          cwd: effectiveCwd(),
+          ...(displayName ? { display_name: displayName } : {}),
+          ...(model ? { model } : {}),
+          ...(harness ? { harness } : {}),
+        };
+        const resp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          peer: session.peer,
+          displayName,
+          model,
+          harness,
+          method: "POST",
+          routePath: "/api/peers/register",
+          body: regBody,
+          timeoutMs: 5_000,
+        });
+        if (session.closed) {
+          // Shutdown raced with in-flight registration; immediately disconnect so peer does not linger.
+          const registeredAddr = resp?.data?.address ?? session.peer;
+          await httpJsonRequest({
+            baseUrl: conn.serverUrl,
+            token: conn.token,
+            peer: registeredAddr,
+            displayName,
+            model,
+            harness,
+            method: "POST",
+            routePath: "/api/peers/disconnect",
+            body: { peer: registeredAddr },
+            timeoutMs: 1_500,
+          }).catch(() => {});
+          return;
+        }
+        if (resp?.data?.address) {
+          session.peer = resp.data.address;
+        }
+        if (resp?.data?.handle) {
+          session.handle = resp.data.handle;
+        }
+        session.registered = true;
+        startHeartbeat(conn);
+      } catch {
+        // Keep tool calls usable even when hub is temporarily unreachable or read-scoped.
+      } finally {
+        session.registerPromise = null;
+      }
+    })();
+    await session.registerPromise;
+  }
+
+  async function shutdown() {
+    session.closed = true;
+    if (session.heartbeatTimer) {
+      clearInterval(session.heartbeatTimer);
+      session.heartbeatTimer = null;
+    }
+    if (session.registerPromise) {
+      await session.registerPromise.catch(() => {});
+    }
+    if (!session.deduplicated && session.registered && session.conn && session.peer) {
+      session.registered = false;
+      try {
+        await httpJsonRequest({
+          baseUrl: session.conn.serverUrl,
+          token: session.conn.token,
+          peer: session.peer,
+          displayName: session.displayName,
+          model: session.model,
+          harness: session.harness,
+          method: "POST",
+          routePath: "/api/peers/disconnect",
+          body: { peer: session.peer },
+          timeoutMs: 1_500,
+        });
+      } catch {
+        // Best-effort disconnect on exit.
+      }
+    }
+  }
+
+  async function handleMessage(msg) {
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      return {
+        jsonrpc: "2.0",
+        id: msg?.id ?? null,
+        error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
+      };
+    }
+
+    const isNotification = msg.id === undefined;
+    const ok = (result) => (isNotification ? null : { jsonrpc: "2.0", id: msg.id, result });
+    const fail = (code, message) =>
+      isNotification ? null : { jsonrpc: "2.0", id: msg.id, error: { code, message } };
+
+    switch (msg.method) {
+      case "initialize": {
+        const requested = msg.params?.protocolVersion;
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
+          ? requested
+          : DEFAULT_PROTOCOL_VERSION;
+        const prevHarness = session.harness;
+        const prevModel = session.model;
+        if (msg.params?.clientInfo && typeof msg.params.clientInfo === "object") {
+          session.clientInfo = msg.params.clientInfo;
+        }
+        if (typeof msg.params?.clientInfo?.name === "string" && msg.params.clientInfo.name.trim()) {
+          session.clientName = msg.params.clientInfo.name.trim();
+        }
+        if (msg.params?.capabilities?.roots && typeof msg.params.capabilities.roots === "object") {
+          session.clientSupportsRoots = true;
+        }
+        ensurePeerName();
+        const { harness, model } = resolveSessionMetadata();
+        if (autoRegister && !session.deduplicated) {
+          if (
+            session.registered &&
+            session.conn &&
+            session.peer &&
+            (harness !== prevHarness || model !== prevModel)
+          ) {
+            void httpJsonRequest({
+              baseUrl: session.conn.serverUrl,
+              token: session.conn.token,
+              peer: session.peer,
+              displayName: session.displayName,
+              model,
+              harness,
+              method: "POST",
+              routePath: "/api/peers/heartbeat",
+              body: {
+                peer: session.peer,
+                ...(session.displayName ? { display_name: session.displayName } : {}),
+                ...(model ? { model } : {}),
+                ...(harness ? { harness } : {}),
+              },
+              timeoutMs: 5_000,
+            }).catch(() => {});
+          } else {
+            void ensureConn()
+              .then((conn) => ensureRegistered(conn))
+              .catch(() => {});
+          }
+        }
+        return ok({
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: SERVER_INFO,
+        });
+      }
+
+      case "notifications/initialized":
+      case "notifications/roots/list_changed":
+        if (session.clientSupportsRoots) {
+          void refreshWorkspaceRoots();
+        }
+        return null;
+
+      case "notifications/cancelled":
+        return null;
+
+      case "ping":
+        return ok({});
+
+      case "tools/list":
+        return ok({ tools: TOOL_DEFINITIONS });
+
+      case "tools/call": {
+        const toolName = msg.params?.name;
+        if (typeof toolName !== "string" || !KNOWN_TOOLS.has(toolName)) {
+          return fail(-32602, `Unknown tool: ${String(toolName)}`);
+        }
+        let validated;
+        try {
+          validated = validateToolArgs(toolName, msg.params?.arguments);
+        } catch (err) {
+          return ok(toolError(err));
+        }
+        try {
+          const conn = await ensureConn();
+          const prevDisplayName = session.displayName;
+          const prevModel = session.model;
+          const prevHarness = session.harness;
+          const nextDisplayName = resolveSessionDisplayName();
+          const { harness: nextHarness, model: nextModel } = resolveSessionMetadata();
+          const wasRegistered = session.registered;
+          await ensureRegistered(conn);
+          const metaChanged =
+            (nextDisplayName && nextDisplayName !== prevDisplayName) ||
+            (nextModel && nextModel !== prevModel) ||
+            (nextHarness && nextHarness !== prevHarness);
+          if (!session.deduplicated && wasRegistered && metaChanged && session.peer) {
+            void httpJsonRequest({
+              baseUrl: conn.serverUrl,
+              token: conn.token,
+              peer: session.peer,
+              displayName: nextDisplayName,
+              model: nextModel,
+              harness: nextHarness,
+              method: "POST",
+              routePath: "/api/peers/heartbeat",
+              body: {
+                peer: session.peer,
+                ...(nextDisplayName ? { display_name: nextDisplayName } : {}),
+                ...(nextModel ? { model: nextModel } : {}),
+                ...(nextHarness ? { harness: nextHarness } : {}),
+              },
+              timeoutMs: 5_000,
+            }).catch(() => {});
+          }
+          try {
+            const result = await executeTool(toolName, validated, conn, session);
+            return ok(result);
+          } catch (err) {
+            // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
+            const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);
+            if (err?.status === 403 && autoRegister && !session.deduplicated && !session.closed && peerOps.has(toolName)) {
+              session.registered = false;
+              await ensureRegistered(conn);
+              const retryResult = await executeTool(toolName, validated, conn, session);
+              return ok(retryResult);
+            }
+            throw err;
+          }
+        } catch (err) {
+          return ok(toolError(err));
+        }
+      }
+
+      default:
+        return fail(-32601, `Method not found: ${msg.method}`);
+    }
+  }
+
+  handleMessage.shutdown = shutdown;
+  handleMessage.getSession = () => ({
+    peer: session.peer,
+    displayName: session.displayName,
+    model: session.model,
+    harness: session.harness,
+    deduplicated: session.deduplicated,
+    parentPeer: session.parentPeer,
+    parentHarness: session.parentHarness,
+    handle: session.handle,
+    registered: session.registered,
+  });
+  return handleMessage;
+}
+
+function startStdioServer() {
+  let buffer = "";
+  let inFlight = 0;
+  let stdinEnded = false;
+  let shuttingDown = false;
+  let nextServerReqId = 1;
+  const pendingClientRequests = new Map();
+
+  const writeResponse = (resp) => {
+    if (resp !== null && resp !== undefined) {
+      process.stdout.write(`${JSON.stringify(resp)}\n`);
+    }
+  };
+
+  const requestClient = (method, params = {}, timeoutMs = 3_000) =>
+    new Promise((resolve, reject) => {
+      if (shuttingDown || stdinEnded) {
+        reject(new Error("stdio server is shutting down"));
+        return;
+      }
+      const id = `postbox-srv-${nextServerReqId++}`;
+      const timer = setTimeout(() => {
+        pendingClientRequests.delete(id);
+        reject(new Error(`client request ${method} timed out`));
+      }, timeoutMs);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+      pendingClientRequests.set(id, { resolve, reject, timer });
+      writeResponse({ jsonrpc: "2.0", id, method, params });
+    });
+
+  const handle = createMcpRequestHandler({ requestClient });
+
+  const maybeExit = () => {
+    if (stdinEnded && inFlight === 0 && !shuttingDown) {
+      shuttingDown = true;
+      for (const pending of pendingClientRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error("stdio server shutting down"));
+      }
+      pendingClientRequests.clear();
+      void handle.shutdown().finally(() => {
+        process.exit(0);
+      });
+    }
+  };
+
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      for (const pending of pendingClientRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error("stdio server shutting down"));
+      }
+      pendingClientRequests.clear();
+      void handle.shutdown().finally(() => {
+        process.exit(0);
+      });
+    });
+  }
+
+  const processLine = async (line) => {
+    inFlight += 1;
+    try {
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        writeResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON" },
+        });
+        return;
+      }
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.method !== "string" &&
+        parsed.id !== undefined &&
+        pendingClientRequests.has(parsed.id)
+      ) {
+        const pending = pendingClientRequests.get(parsed.id);
+        pendingClientRequests.delete(parsed.id);
+        clearTimeout(pending.timer);
+        if (parsed.error) {
+          pending.reject(new Error(parsed.error.message || "client JSON-RPC error"));
+        } else {
+          pending.resolve(parsed.result);
+        }
+        return;
+      }
+      try {
+        const resp = await handle(parsed);
+        writeResponse(resp);
+      } catch (err) {
+        writeResponse({
+          jsonrpc: "2.0",
+          id: parsed?.id ?? null,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? err.message : "Internal MCP error",
+          },
+        });
+      }
+    } finally {
+      inFlight -= 1;
+      maybeExit();
+    }
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let nl = buffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line.length > 0) {
+        void processLine(line);
+      }
+      nl = buffer.indexOf("\n");
+    }
+  });
+
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    const trailing = buffer.trim();
+    if (trailing.length > 0) {
+      void processLine(trailing);
+    } else {
+      maybeExit();
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startStdioServer();
+}

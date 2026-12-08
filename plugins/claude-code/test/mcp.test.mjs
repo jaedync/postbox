@@ -10,11 +10,17 @@ import path from "node:path";
 import {
   createDaemonState,
   deriveSessionDisplayName,
+  detectHarness,
+  detectModel,
   ensurePostboxConnection,
   stopManagedDaemon,
   transitionDaemonState,
 } from "../mcp/daemon.mjs";
-import { createMcpRequestHandler, formatEventSummary } from "../mcp/server.mjs";
+import {
+  createMcpRequestHandler,
+  detectAcpParentDeduplication,
+  formatEventSummary,
+} from "../mcp/server.mjs";
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
 
@@ -1325,4 +1331,288 @@ test("postbox_ask_human uses atomic create_thread (zero orphan threads on failur
   const artReq = requests.find((r) => r.url === "/api/artifacts");
   assert.equal(artReq?.body?.create_thread, true);
   assert.equal(artReq?.nameHeader, "kiln");
+});
+
+test("detectHarness, detectModel, and detectAcpParentDeduplication cover all harnesses, config fallbacks, and ACP dedup rules", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-detect-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // Harness detection priority: POSTBOX_HARNESS -> clientInfo.name -> env markers -> "mcp".
+  assert.equal(detectHarness({ env: { POSTBOX_HARNESS: "Codex" }, clientName: "claude-code" }), "codex");
+  assert.equal(detectHarness({ env: {}, clientName: "antigravity" }), "antigravity");
+  assert.equal(detectHarness({ env: {}, clientName: "agy-cli" }), "antigravity");
+  assert.equal(detectHarness({ env: {}, clientName: "claude-code" }), "claude-code");
+  assert.equal(detectHarness({ env: {}, clientName: "codex-cli" }), "codex");
+  assert.equal(detectHarness({ env: { CLAUDE_CODE: "1" } }), "claude-code");
+  assert.equal(detectHarness({ env: { CODEX_HOME: "/tmp/codex" } }), "codex");
+  assert.equal(detectHarness({ env: { ANTIGRAVITY: "1" } }), "antigravity");
+  assert.equal(detectHarness({ env: {} }), "mcp");
+
+  // Model detection priority + safe config file fallback (never reading secrets).
+  fs.mkdirSync(path.join(root, ".claude"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".claude", "settings.json"),
+    JSON.stringify({ model: "claude-opus-4-6" }),
+    "utf8",
+  );
+  fs.mkdirSync(path.join(root, ".codex"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".codex", "config.toml"),
+    'model = "gpt-5.4"\n[mcp_servers.postbox]\nmodel = "ignored-in-table"\n',
+    "utf8",
+  );
+
+  assert.equal(
+    detectModel({ env: { POSTBOX_MODEL: "custom/m1", ANTHROPIC_MODEL: "claude-sonnet-4-6" }, homedir: root }),
+    "custom/m1",
+  );
+  assert.equal(
+    detectModel({ env: { GEMINI_MODEL: "gemini-2.5-pro" }, homedir: root, harness: "antigravity" }),
+    "gemini-2.5-pro",
+  );
+  assert.equal(
+    detectModel({ env: {}, homedir: root, harness: "claude-code" }),
+    "claude-opus-4-6",
+  );
+  assert.equal(
+    detectModel({ env: {}, homedir: root, harness: "codex" }),
+    "gpt-5.4",
+  );
+  assert.equal(
+    detectModel({
+      env: {},
+      homedir: root,
+      harness: "antigravity",
+      clientInfo: { name: "antigravity", model: "gemini-2.5-flash" },
+    }),
+    "gemini-2.5-flash",
+  );
+
+  // ACP deduplication pure unit checks.
+  assert.deepEqual(
+    detectAcpParentDeduplication({
+      env: { POSTBOX_PARENT_PEER: "pi-main@host", POSTBOX_PARENT_HARNESS: "pi" },
+      parentCmdlines: [],
+    }),
+    { deduplicated: true, parentPeer: "pi-main@host", parentHarness: "pi" },
+  );
+  assert.deepEqual(
+    detectAcpParentDeduplication({
+      env: { POSTBOX_DEDUP_ACP: "1" },
+      parentCmdlines: [],
+    }),
+    { deduplicated: true, parentPeer: null, parentHarness: null },
+  );
+  assert.deepEqual(
+    detectAcpParentDeduplication({
+      env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+      parentCmdlines: ["/usr/local/bin/agy acp --stdio", "node pi"],
+    }),
+    { deduplicated: true, parentPeer: null, parentHarness: "pi" },
+  );
+  assert.deepEqual(
+    detectAcpParentDeduplication({
+      env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+      parentCmdlines: ["/usr/local/bin/agy chat"],
+    }),
+    { deduplicated: false, parentPeer: null, parentHarness: null },
+  );
+  assert.deepEqual(
+    detectAcpParentDeduplication({ env: {}, parentCmdlines: [] }),
+    { deduplicated: false, parentPeer: null, parentHarness: null },
+  );
+});
+
+test("MCP server broadcasts harness and model for codex, claude-code, and antigravity", async (t) => {
+  const requests = [];
+  const mockHub = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({
+        method: req.method,
+        url: req.url,
+        modelHeader: req.headers["x-postbox-model"] ?? null,
+        harnessHeader: req.headers["x-postbox-harness"] ?? null,
+        body,
+      });
+      if (req.url === "/api/peers/register" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            address: body?.peer ?? "peer@local",
+            handle: "peer-handle",
+            model: body?.model,
+            harness: body?.harness,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/peers/heartbeat" || req.url === "/api/peers/disconnect") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+    });
+  });
+
+  await new Promise((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+  t.after(() => mockHub.close());
+  const serverUrl = `http://127.0.0.1:${mockHub.address().port}`;
+
+  const cases = [
+    { clientName: "codex-cli", env: { CODEX_MODEL: "gpt-5.4" }, expectedHarness: "codex", expectedModel: "gpt-5.4" },
+    { clientName: "claude-code", env: { ANTHROPIC_MODEL: "claude-opus-4-6" }, expectedHarness: "claude-code", expectedModel: "claude-opus-4-6" },
+    { clientName: "antigravity", env: { GEMINI_MODEL: "gemini-2.5-pro" }, expectedHarness: "antigravity", expectedModel: "gemini-2.5-pro" },
+  ];
+
+  for (const tc of cases) {
+    const startIdx = requests.length;
+    const handle = createMcpRequestHandler({
+      env: tc.env,
+      cwd: "/work/repo",
+      homedir: "/home/developer",
+      heartbeatIntervalMs: 60_000,
+      ensureConnection: async () => ({
+        mode: "remote",
+        serverUrl,
+        token: "pbx_mock_harness_token",
+        spawned: false,
+      }),
+    });
+    await handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: tc.clientName, version: "1.0.0" },
+      },
+    });
+    await handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "postbox_status", arguments: {} },
+    });
+    const regReq = requests.slice(startIdx).find((r) => r.url === "/api/peers/register");
+    assert.ok(regReq, `expected register for ${tc.clientName}`);
+    assert.equal(regReq.body.harness, tc.expectedHarness);
+    assert.equal(regReq.body.model, tc.expectedModel);
+    assert.equal(regReq.harnessHeader, tc.expectedHarness);
+    assert.equal(regReq.modelHeader, tc.expectedModel);
+    await handle.shutdown();
+  }
+});
+
+test("ACP deduplication suppresses duplicate peer registration and attributes outbound headers to POSTBOX_PARENT_PEER", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-acp-dedup-"));
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const port = await getFreePort();
+  const addr = `127.0.0.1:${port}`;
+  const serverUrl = `http://${addr}`;
+
+  const boot = spawnSync(
+    binPath,
+    ["--data-dir", dataDir, "token", "bootstrap", "--principal", "owner", "--label", "dedup-test"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot.status, 0, boot.stderr);
+  const ownerToken = JSON.parse(boot.stdout).token;
+
+  const daemon = spawn(binPath, ["serve", "--mode", "hub", "--addr", addr, "--data-dir", dataDir], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    daemon.kill("SIGTERM");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const deadline = Date.now() + 10_000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${serverUrl}/healthz`);
+      if (r.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(healthy, true, "test hub did not become healthy");
+
+  // Register the parent Pi peer first.
+  const parentPeer = "pi-parent@local";
+  const regParent = await fetch(`${serverUrl}/api/peers/register`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ownerToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      peer: parentPeer,
+      cwd: root,
+      harness: "pi",
+      model: "anthropic/claude-opus-4-6",
+    }),
+  });
+  assert.equal(regParent.status, 200);
+
+  // Launch child MCP server with POSTBOX_PARENT_PEER set (simulating `agy acp` under Pi).
+  const childMcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: path.join(root, "xdg"),
+    POSTBOX_SERVER: serverUrl,
+    POSTBOX_TOKEN: ownerToken,
+    POSTBOX_PARENT_PEER: parentPeer,
+    POSTBOX_PARENT_HARNESS: "pi",
+  });
+  t.after(() => childMcp.close());
+
+  await childMcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "antigravity", version: "1.0.0" },
+  });
+  childMcp.notify("notifications/initialized");
+
+  const statusResp = await childMcp.request("tools/call", {
+    name: "postbox_status",
+    arguments: {},
+  });
+  assert.equal(statusResp.result.isError, undefined, JSON.stringify(statusResp.result));
+  const statusData = JSON.parse(statusResp.result.content[0].text);
+  assert.equal(statusData.deduplicated, true);
+  assert.equal(statusData.parent_peer, parentPeer);
+  assert.equal(statusData.peer, parentPeer);
+  assert.equal(statusData.peer_count, 1, "zero duplicate second peer must be registered");
+
+  const peersBeforeClose = await (
+    await fetch(`${serverUrl}/api/peers`, { headers: { Authorization: `Bearer ${ownerToken}` } })
+  ).json();
+  assert.equal(peersBeforeClose.length, 1);
+  assert.equal(peersBeforeClose[0].address, parentPeer);
+  assert.equal(peersBeforeClose[0].status, "online");
+
+  // Closing the deduplicated child must NOT disconnect the parent Pi peer!
+  await childMcp.close();
+  const peersAfterClose = await (
+    await fetch(`${serverUrl}/api/peers`, { headers: { Authorization: `Bearer ${ownerToken}` } })
+  ).json();
+  assert.equal(peersAfterClose.length, 1);
+  assert.equal(peersAfterClose[0].address, parentPeer);
+  assert.equal(peersAfterClose[0].status, "online");
 });

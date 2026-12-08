@@ -19,6 +19,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_IDLE_UNIX_SOCKETS = 4;
 const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
 const MAX_DISPLAY_NAME_LEN = 36;
+const MAX_MODEL_LEN = 128;
+const MAX_HARNESS_LEN = 32;
 const RESERVED_DISPLAY_NAMES = new Set([
   "owner",
   "you",
@@ -269,6 +271,65 @@ export function sanitizeDisplayName(raw) {
 }
 
 /**
+ * Sanitize a model identifier string: strip control characters, trim whitespace, max 128 chars.
+ * @param {unknown} raw
+ */
+export function sanitizeModelName(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, "").trim();
+  if (cleaned.length === 0) return null;
+  const bounded = cleaned.slice(0, MAX_MODEL_LEN).trimEnd();
+  return bounded.length > 0 ? bounded : null;
+}
+
+/**
+ * Sanitize a harness name into a lowercase slug (e.g. `pi`, `claude-code`, `antigravity`, `codex`), max 32 chars.
+ * @param {unknown} raw
+ */
+export function sanitizeHarnessName(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, MAX_HARNESS_LEN)
+    .replace(/[-_]+$/g, "");
+  if (cleaned.length === 0 || !/[a-z0-9]/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Extract a normalized model string (`provider/id` or `id`) from a Pi context, model object, or string.
+ * @param {unknown} source
+ */
+export function extractModelName(source) {
+  if (source === null || source === undefined) return null;
+  if (typeof source === "string") {
+    return sanitizeModelName(source);
+  }
+  if (typeof source !== "object") return null;
+  const obj = /** @type {Record<string, unknown>} */ (source);
+  if ("model" in obj && obj.model !== undefined && !("id" in obj)) {
+    return extractModelName(obj.model);
+  }
+  const id = nonEmptyTrimmed(obj.id) ?? nonEmptyTrimmed(obj.name);
+  if (!id) return null;
+  if (id.includes("/")) {
+    return sanitizeModelName(id);
+  }
+  const provider = nonEmptyTrimmed(obj.provider);
+  if (provider && !id.toLowerCase().startsWith(`${provider.toLowerCase()}/`)) {
+    return sanitizeModelName(`${provider}/${id}`);
+  }
+  return sanitizeModelName(id);
+}
+
+/**
  * Derive a human-readable session display name in priority order:
  * 1. `env.POSTBOX_NAME`
  * 2. `sessionName` (Pi `ctx.sessionManager?.getSessionName?.()`)
@@ -401,6 +462,14 @@ export function resolveClientConfig(options = {}, runtime = {}) {
           homedir,
         }));
   const transport = normalizeClientTransport(options.transport ?? env.POSTBOX_TRANSPORT);
+  const model =
+    options.model === null
+      ? null
+      : (extractModelName(options.model) ?? sanitizeModelName(env.POSTBOX_MODEL));
+  const harness =
+    options.harness === null
+      ? null
+      : (sanitizeHarnessName(options.harness) ?? sanitizeHarnessName(env.POSTBOX_HARNESS) ?? "pi");
 
   return Object.freeze({
     baseUrl,
@@ -409,6 +478,8 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     principal,
     peer,
     displayName,
+    model,
+    harness,
     transport,
     credentialsPath: saved?.path ?? null,
   });
@@ -988,6 +1059,8 @@ export class PostboxClient {
     this.principal = resolved.principal;
     this.peer = resolved.peer;
     this.displayName = resolved.displayName;
+    this.model = resolved.model;
+    this.harness = resolved.harness;
     this.handle = null;
     this.canonicalPrincipal = null;
     this.transport = resolved.transport;
@@ -1008,6 +1081,36 @@ export class PostboxClient {
       return false;
     }
     this.displayName = normalized;
+    return true;
+  }
+
+  /**
+   * Update the active model identifier broadcast on peer register, heartbeats, and `X-Postbox-Model`.
+   * Returns `true` when the normalized value changed.
+   * @param {unknown} nextModel
+   */
+  setModel(nextModel) {
+    const normalized =
+      nextModel === null || nextModel === undefined ? null : extractModelName(nextModel);
+    if (normalized === this.model) {
+      return false;
+    }
+    this.model = normalized;
+    return true;
+  }
+
+  /**
+   * Update the harness slug broadcast on peer register, heartbeats, and `X-Postbox-Harness`.
+   * Returns `true` when the sanitized value changed.
+   * @param {string | null | undefined} nextHarness
+   */
+  setHarness(nextHarness) {
+    const normalized =
+      nextHarness === null || nextHarness === undefined ? null : sanitizeHarnessName(nextHarness);
+    if (normalized === this.harness) {
+      return false;
+    }
+    this.harness = normalized;
     return true;
   }
 
@@ -1201,16 +1304,24 @@ export class PostboxClient {
   }
 
   /**
-   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null }} info
+   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null, model?: unknown, harness?: string | null }} info
    */
-  async register({ id, name, machine, cwd, displayName } = {}) {
+  async register({ id, name, machine, cwd, displayName, model, harness } = {}) {
     const resolvedDisplayName = sanitizeDisplayName(displayName) ?? this.displayName;
+    const resolvedModel = extractModelName(model) ?? this.model;
+    const resolvedHarness = sanitizeHarnessName(harness) ?? this.harness;
     if (this.usesHttpTransport()) {
       const body = name.includes("@")
         ? { peer: name, cwd }
         : { name, machine: machine || "remote", cwd };
       if (resolvedDisplayName) {
         body.display_name = resolvedDisplayName;
+      }
+      if (resolvedModel) {
+        body.model = resolvedModel;
+      }
+      if (resolvedHarness) {
+        body.harness = resolvedHarness;
       }
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
@@ -1299,7 +1410,7 @@ export class PostboxClient {
 
   /**
    * Send an authenticated peer liveness heartbeat (`POST /api/peers/heartbeat`).
-   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null }} [params]
+   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null, model?: unknown, harness?: string | null }} [params]
    */
   async heartbeat(params = {}) {
     const body = params.name
@@ -1309,6 +1420,14 @@ export class PostboxClient {
       sanitizeDisplayName(params.displayName ?? params.display_name) ?? this.displayName;
     if (resolvedDisplayName) {
       body.display_name = resolvedDisplayName;
+    }
+    const resolvedModel = extractModelName(params.model) ?? this.model;
+    if (resolvedModel) {
+      body.model = resolvedModel;
+    }
+    const resolvedHarness = sanitizeHarnessName(params.harness) ?? this.harness;
+    if (resolvedHarness) {
+      body.harness = resolvedHarness;
     }
     return this.httpJson("POST", "/api/peers/heartbeat", body);
   }
@@ -1569,6 +1688,14 @@ export class PostboxClient {
     if (cleanDisplayName) {
       headers["X-Postbox-Name"] = cleanDisplayName;
     }
+    const cleanModel = sanitizeModelName(this.model);
+    if (cleanModel) {
+      headers["X-Postbox-Model"] = cleanModel;
+    }
+    const cleanHarness = sanitizeHarnessName(this.harness);
+    if (cleanHarness) {
+      headers["X-Postbox-Harness"] = cleanHarness;
+    }
     const clientTimeout = Math.max(waitMs + 5_000, this.requestTimeoutMs);
 
     return new Promise((resolve, reject) => {
@@ -1646,6 +1773,14 @@ export class PostboxClient {
     const cleanDisplayName = sanitizeDisplayName(this.displayName);
     if (cleanDisplayName) {
       headers["X-Postbox-Name"] = cleanDisplayName;
+    }
+    const cleanModel = sanitizeModelName(this.model);
+    if (cleanModel) {
+      headers["X-Postbox-Model"] = cleanModel;
+    }
+    const cleanHarness = sanitizeHarnessName(this.harness);
+    if (cleanHarness) {
+      headers["X-Postbox-Harness"] = cleanHarness;
     }
     if (payload !== null) {
       headers["Content-Type"] = "application/json";

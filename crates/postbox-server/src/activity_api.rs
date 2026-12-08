@@ -115,6 +115,12 @@ fn enrich_graph_nodes(
         {
             node.status = peer_status_label(peer.status).to_string();
             node.cwd = Some(peer.cwd.clone());
+            if peer.model.is_some() {
+                node.model = peer.model.clone();
+            }
+            if peer.harness.is_some() {
+                node.harness = peer.harness.clone();
+            }
             if node.handle.is_empty() && !peer.handle.is_empty() {
                 node.handle = peer.handle.clone();
             }
@@ -134,6 +140,8 @@ fn enrich_graph_nodes(
                     handle: peer.handle.clone(),
                     status: peer_status_label(peer.status).to_string(),
                     cwd: Some(peer.cwd.clone()),
+                    model: peer.model.clone(),
+                    harness: peer.harness.clone(),
                     message_count: 0,
                     active_leases: Vec::new(),
                     last_seen_at: Some(peer.last_seen_at),
@@ -174,6 +182,8 @@ fn enrich_graph_nodes(
                     handle: candidate_agent_handle(&owner, 0),
                     status: "offline".to_string(),
                     cwd: None,
+                    model: None,
+                    harness: None,
                     message_count: 0,
                     active_leases: vec![lease],
                     last_seen_at: None,
@@ -266,6 +276,8 @@ async fn get_activity(
                 transport: PeerTransport::LocalUnix,
                 endpoint: None,
                 cwd: p.cwd,
+                model: None,
+                harness: None,
                 last_seen_at: p.last_seen_at,
                 last_activity_at,
             });

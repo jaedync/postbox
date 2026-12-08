@@ -175,11 +175,16 @@ export interface ResolvedClientConfig {
   readonly principal: string;
   readonly peer: string;
   readonly displayName: string | null;
+  readonly model: string | null;
+  readonly harness: string | null;
   readonly transport: ClientTransportMode;
   readonly credentialsPath: string | null;
 }
 
 export function sanitizeDisplayName(raw: unknown): string | null;
+export function sanitizeModelName(raw: unknown): string | null;
+export function sanitizeHarnessName(raw: unknown): string | null;
+export function extractModelName(source: unknown): string | null;
 export function deriveSessionDisplayName(opts?: {
   sessionName?: string | null;
   cwd?: string | null;
@@ -296,6 +301,8 @@ export interface PostboxClientOptions {
   readonly principal?: string;
   readonly peer?: string;
   readonly displayName?: string | null;
+  readonly model?: unknown;
+  readonly harness?: string | null;
   readonly sessionName?: string | null;
   readonly cwd?: string;
   readonly transport?: ClientTransportMode;
@@ -314,6 +321,8 @@ export declare class PostboxClient {
   readonly principal: string;
   peer: string;
   displayName: string | null;
+  model: string | null;
+  harness: string | null;
   readonly transport: ClientTransportMode;
   readonly credentialsPath: string | null;
   readonly requestTimeoutMs: number;
@@ -321,16 +330,18 @@ export declare class PostboxClient {
 
   constructor(options?: PostboxClientOptions);
   setDisplayName(nextName: string | null | undefined): boolean;
+  setModel(nextModel: unknown): boolean;
+  setHarness(nextHarness: string | null | undefined): boolean;
   usesHttpTransport(): boolean;
   close(): void;
   unixRpc(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
   rpcHttp(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
   rpc(req: Record<string, unknown>, opts?: { timeoutMs?: number; fallbackToHttp?: boolean }): Promise<RpcOkResponse>;
   ping(): Promise<RpcOkResponse>;
-  register(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null }): Promise<RpcOkResponse>;
-  registerPeer(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null }): Promise<RpcOkResponse>;
-  heartbeat(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number }>;
-  heartbeatPeer(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number }>;
+  register(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<RpcOkResponse>;
+  registerPeer(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<RpcOkResponse>;
+  heartbeat(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
+  heartbeatPeer(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
   disconnect(params?: { peer?: string; name?: string; machine?: string }): Promise<{ status: string; peer: string; failed_asks: number; at: number }>;
   listPeers(): Promise<PeerInfo[]>;
   send(params: { from?: string; to: string; text: string; threadId?: string }): Promise<RpcOkResponse>;

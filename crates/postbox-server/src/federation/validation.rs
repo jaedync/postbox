@@ -11,6 +11,8 @@ use super::types::{AuthContext, TokenScope};
 
 pub(super) const MAX_RELAY_BODY_BYTES: usize = 64 * 1024;
 pub(super) const ALLOW_LOCAL_FEDERATION_ENV: &str = "POSTBOX_ALLOW_LOCAL_FEDERATION";
+pub const MAX_MODEL_LEN: usize = 128;
+pub const MAX_HARNESS_LEN: usize = 32;
 
 pub(super) fn lock_inner(
     state: &AppState,
@@ -366,4 +368,83 @@ pub(super) fn validate_text_body(text: &str, field: &str) -> Result<(), (StatusC
         ));
     }
     Ok(())
+}
+
+/// Sanitize a peer's self-reported model identifier: strips control characters, trims whitespace,
+/// and enforces a maximum length of [`MAX_MODEL_LEN`] characters.
+pub fn sanitize_model(raw: &str) -> Option<String> {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(MAX_MODEL_LEN).collect();
+    let final_val = bounded.trim_end();
+    if final_val.is_empty() {
+        None
+    } else {
+        Some(final_val.to_string())
+    }
+}
+
+/// Sanitize a peer's self-reported harness name into a lowercase slug (e.g. `pi`, `claude-code`,
+/// `antigravity`, `codex`) of at most [`MAX_HARNESS_LEN`] ASCII characters.
+pub fn sanitize_harness(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut slug = String::with_capacity(trimmed.len().min(MAX_HARNESS_LEN));
+    let mut prev_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+            prev_sep = false;
+        } else if matches!(lower, '-' | '_') {
+            if !slug.is_empty() && !prev_sep {
+                slug.push(lower);
+                prev_sep = true;
+            }
+        } else if !slug.is_empty() && !prev_sep {
+            slug.push('-');
+            prev_sep = true;
+        }
+        if slug.len() >= MAX_HARNESS_LEN {
+            break;
+        }
+    }
+    let clean = slug.trim_matches(|c| matches!(c, '-' | '_'));
+    if clean.is_empty() || !clean.chars().any(|c| c.is_ascii_alphanumeric()) {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+/// Resolve a sanitized peer model from a JSON body field first, falling back to `X-Postbox-Model`.
+pub fn extract_peer_model(headers: &HeaderMap, body_model: Option<&str>) -> Option<String> {
+    body_model
+        .and_then(sanitize_model)
+        .or_else(|| {
+            headers
+                .get("x-postbox-model")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_model)
+        })
+}
+
+/// Resolve a sanitized peer harness slug from a JSON body field first, falling back to `X-Postbox-Harness`.
+pub fn extract_peer_harness(headers: &HeaderMap, body_harness: Option<&str>) -> Option<String> {
+    body_harness
+        .and_then(sanitize_harness)
+        .or_else(|| {
+            headers
+                .get("x-postbox-harness")
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_harness)
+        })
 }

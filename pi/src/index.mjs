@@ -3,6 +3,7 @@ import os from "node:os";
 import {
   PostboxClient,
   deriveSessionDisplayName,
+  extractModelName,
   normalizeSubscriptionTarget,
 } from "./client.mjs";
 import { openInboxOverlay } from "./inbox_tui.mjs";
@@ -25,12 +26,15 @@ export {
   deriveSessionDisplayName,
   deriveSessionPeerAddress,
   encodeTarget,
+  extractModelName,
   isRemoteBaseUrl,
   loadSavedCredentials,
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
   resolveClientConfig,
   sanitizeDisplayName,
+  sanitizeHarnessName,
+  sanitizeModelName,
   transitionReplySubscription,
 } from "./client.mjs";
 export {
@@ -227,11 +231,41 @@ export default function registerPostboxExtension(pi, options = {}) {
   let sessionStarted = false;
   let lastCtx = null;
   let lastRegisterInfo = null;
+  let savedParentEnv = null;
   const seenFailureSeqs = new Set();
   /** @type {{ target: Record<string, unknown>, since: number | null, once: boolean }[]} */
   const pendingSubscriptions = [];
 
-  const sendPeerHeartbeat = (displayNameOverride = undefined) => {
+  const exportParentPeerEnv = () => {
+    if (savedParentEnv === null) {
+      savedParentEnv = {
+        peer: process.env.POSTBOX_PARENT_PEER,
+        harness: process.env.POSTBOX_PARENT_HARNESS,
+      };
+    }
+    const parentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    if (parentPeer) {
+      process.env.POSTBOX_PARENT_PEER = parentPeer;
+    }
+    process.env.POSTBOX_PARENT_HARNESS = nonEmptyString(client.harness) ?? "pi";
+  };
+
+  const restoreParentPeerEnv = () => {
+    if (savedParentEnv === null) return;
+    if (savedParentEnv.peer === undefined) {
+      delete process.env.POSTBOX_PARENT_PEER;
+    } else {
+      process.env.POSTBOX_PARENT_PEER = savedParentEnv.peer;
+    }
+    if (savedParentEnv.harness === undefined) {
+      delete process.env.POSTBOX_PARENT_HARNESS;
+    } else {
+      process.env.POSTBOX_PARENT_HARNESS = savedParentEnv.harness;
+    }
+    savedParentEnv = null;
+  };
+
+  const sendPeerHeartbeat = (displayNameOverride = undefined, modelOverride = undefined) => {
     const hbFn =
       typeof client.heartbeatPeer === "function"
         ? client.heartbeatPeer.bind(client)
@@ -239,10 +273,17 @@ export default function registerPostboxExtension(pi, options = {}) {
           ? client.heartbeat.bind(client)
           : null;
     if (!hbFn) return;
-    const payload = { peer: client.peer ?? client.principal };
+    const payload = {
+      peer: client.peer ?? client.principal,
+      harness: nonEmptyString(client.harness) ?? "pi",
+    };
     const activeName = displayNameOverride ?? client.displayName;
     if (activeName) {
       payload.displayName = activeName;
+    }
+    const activeModel = modelOverride ?? client.model;
+    if (activeModel) {
+      payload.model = activeModel;
     }
     void Promise.resolve(hbFn(payload)).catch((err) => {
       if (err?.status === 403 && !closed && lastRegisterInfo && typeof client.register === "function") {
@@ -253,6 +294,30 @@ export default function registerPostboxExtension(pi, options = {}) {
         options.onError(err);
       }
     });
+  };
+
+  const syncSessionModel = (ctxOrModel, { sendHeartbeat = true } = {}) => {
+    const next = extractModelName(ctxOrModel);
+    if (!next) {
+      return false;
+    }
+    const changed =
+      typeof client.setModel === "function"
+        ? client.setModel(next)
+        : client.model !== next
+          ? ((client.model = next), true)
+          : false;
+    if (changed && lastRegisterInfo) {
+      lastRegisterInfo = { ...lastRegisterInfo, model: next };
+    }
+    if (changed && sendHeartbeat && !closed && sessionStarted) {
+      const isHttpHub =
+        typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
+      if (isHttpHub) {
+        sendPeerHeartbeat(undefined, next);
+      }
+    }
+    return changed;
   };
 
   const syncSessionDisplayName = (ctx, { sendHeartbeat = true } = {}) => {
@@ -378,14 +443,21 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (!live) return;
     closed = false;
     lastCtx = ctx ?? null;
+    if (typeof client.setHarness === "function" && !client.harness) {
+      client.setHarness("pi");
+    }
+    exportParentPeerEnv();
     syncSessionDisplayName(ctx, { sendHeartbeat: false });
+    syncSessionModel(ctx, { sendHeartbeat: false });
 
     const registerInfo = {
       id: client.principal,
       name: client.principal,
       machine: os.hostname(),
       cwd: ctx?.cwd ?? process.cwd(),
+      harness: nonEmptyString(client.harness) ?? "pi",
       ...(client.displayName ? { displayName: client.displayName } : {}),
+      ...(client.model ? { model: client.model } : {}),
     };
     lastRegisterInfo = registerInfo;
 
@@ -401,6 +473,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
 
     if (closed) return;
+    exportParentPeerEnv();
     sessionStarted = true;
 
     if (typeof client.whoami === "function") {
@@ -457,6 +530,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       heartbeatTimer = setInterval(() => {
         if (closed) return;
         syncSessionDisplayName(lastCtx, { sendHeartbeat: false });
+        syncSessionModel(lastCtx, { sendHeartbeat: false });
         sendPeerHeartbeat();
       }, heartbeatIntervalMs);
       if (typeof heartbeatTimer.unref === "function") {
@@ -465,10 +539,29 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
   });
 
+  try {
+    pi.on("model_select", (event, ctx) => {
+      if (ctx) {
+        lastCtx = ctx;
+      }
+      syncSessionModel(event?.model ?? ctx?.model ?? event, { sendHeartbeat: true });
+    });
+  } catch {
+    // Guard safely for minimal Pi hosts that do not expose model_select.
+  }
+
   for (const hookName of ["before_agent_start", "turn_start"]) {
     try {
       pi.on(hookName, (_event, ctx) => {
-        syncSessionDisplayName(ctx, { sendHeartbeat: true });
+        const nameChanged = syncSessionDisplayName(ctx, { sendHeartbeat: false });
+        const modelChanged = syncSessionModel(ctx, { sendHeartbeat: false });
+        if ((nameChanged || modelChanged) && !closed && sessionStarted) {
+          const isHttpHub =
+            typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
+          if (isHttpHub) {
+            sendPeerHeartbeat();
+          }
+        }
       });
     } catch {
       // Guard safely for minimal Pi hosts that only expose session_start/session_shutdown.
@@ -479,6 +572,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     closed = true;
     sessionStarted = false;
     lastCtx = null;
+    restoreParentPeerEnv();
     clearHeartbeat();
     pendingSubscriptions.length = 0;
     stopWatcher();
@@ -497,6 +591,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     client,
     subscribeReply,
     syncSessionDisplayName,
+    syncSessionModel,
     getWatcher: () => watcher,
   };
 }
