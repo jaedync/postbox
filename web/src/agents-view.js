@@ -994,6 +994,42 @@ function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
   return post;
 }
 
+function formatAuditSummary(ev, fallbackKind) {
+  if (ev?.summary) return String(ev.summary);
+  const raw = typeof ev?.detail === "string" ? ev.detail.trim() : "";
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      switch (parsed.cmd) {
+        case "agent_claim":
+          return "claimed this thread";
+        case "agent_renew":
+          return "renewed lease";
+        case "agent_ask_human":
+          return "requested human input";
+        case "agent_handoff":
+        case "human_handoff": {
+          const tgt = parsed.next_target;
+          const label = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+          return `handed off to ${label}`;
+        }
+        case "human_approve":
+          return "approved";
+        case "human_snooze":
+          return "snoozed this thread";
+        case "agent_settle":
+        case "human_settle":
+          return "marked this thread done";
+        default:
+          return "updated thread";
+      }
+    } catch {
+      // Fall through to plain fallback label.
+    }
+  }
+  return String(raw || ev?.body || fallbackKind.replace(/_/g, " "));
+}
+
 function renderAuditDivider(ev) {
   const row = el("div", "activity-event-row agent-forum-audit");
   const main = el("div", "activity-event-main");
@@ -1001,7 +1037,7 @@ function renderAuditDivider(ev) {
   main.append(makeEventIcon(kind));
   const actor = String(ev?.actor_handle || ev?.actor || ev?.from_handle || "agent");
   main.append(el("span", "exchange-handle", actor));
-  const summary = String(ev?.summary || ev?.detail || ev?.body || kind.replace(/_/g, " "));
+  const summary = formatAuditSummary(ev, kind);
   main.append(el("span", "meta-text", summary));
   row.append(main, el("span", "mono-meta", formatAge(ev?.at || ev?.created_at)));
   return row;
@@ -1556,13 +1592,32 @@ function renderForumTopicStage(
     }
 
     const timeline = [];
+    const auditEventKinds = new Set();
     for (const m of messages) {
       timeline.push({ kind: "message", at: Number(m?.created_at || 0) || 0, data: m });
     }
     for (const ev of events) {
+      const evKind = String(ev?.kind || "");
+      if (evKind) auditEventKinds.add(evKind);
+      if (typeof ev?.detail === "string" && ev.detail.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(ev.detail);
+          if (parsed && typeof parsed.cmd === "string" && parsed.cmd) {
+            auditEventKinds.add(parsed.cmd);
+          }
+        } catch {
+          // Ignore non-JSON audit details.
+        }
+      }
       timeline.push({ kind: "audit", at: Number(ev?.at || ev?.created_at || 0) || 0, data: ev });
     }
     for (const item of topic.items || []) {
+      const k = String(item?.kind || "");
+      const coveredByAudit =
+        (k === "claim" && (auditEventKinds.has("agent_claim") || auditEventKinds.has("claim"))) ||
+        (k === "handoff" && (auditEventKinds.has("agent_handoff") || auditEventKinds.has("handoff"))) ||
+        (k === "form_answered" && auditEventKinds.has("form_answered"));
+      if (coveredByAudit) continue;
       timeline.push({ kind: "activity", at: Number(item?.at || 0) || 0, data: item });
     }
     timeline.sort((a, b) => a.at - b.at);

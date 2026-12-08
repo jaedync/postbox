@@ -161,6 +161,13 @@ function startLiveMockServer(rootDir) {
     if (auth.startsWith("Bearer ")) {
       return state.validTokens.has(auth.slice(7));
     }
+    const cookieHeader = String(req.headers.cookie || "");
+    for (const part of cookieHeader.split(";")) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === "postbox_session" && state.validTokens.has(rest.join("="))) {
+        return true;
+      }
+    }
     const ticket = reqUrl.searchParams.get("ticket");
     return ticket === "live-ticket";
   }
@@ -179,7 +186,10 @@ function startLiveMockServer(rootDir) {
         }
         const tok = "pb_live_session_tok";
         state.validTokens.add(tok);
-        res.writeHead(200, { "Content-Type": "application/json" });
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Set-Cookie": `postbox_session=${tok}; HttpOnly; SameSite=Lax; Path=/`,
+        });
         res.end(
           JSON.stringify({
             token: tok,
@@ -490,24 +500,41 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.ok(!/Settled/i.test(await page.evaluate(() => document.querySelector(".forum-phase-strip")?.textContent || "")));
   await page.locator('[data-mail-filter="inbox"]').click();
 
-  // 3. Interactive Agents view (Live-only auto-scrolling carousel + Last seen + Conversations + Live feed)
+  // 3. Interactive Agents view (Unified Private Forum + Overflow-only strip + Contrast tiers + Code path chips + Zero green dots)
   await page.locator("#nav-agents-btn").click();
   await page.waitForSelector(".agents-workspace");
   assert.equal(
     await page.locator('[data-carousel-primary] .agent-chip').count(),
     3,
-    "Live Fleet Carousel must show only the 3 online demo agents (excluding stale/offline)",
+    "Live Fleet Strip must show only the 3 online demo agents (excluding stale/offline)",
+  );
+  assert.equal(
+    await page.locator('[data-carousel-clone="true"]').count(),
+    0,
+    "Overflow-only carousel must NOT render fake clones when all 3 live agents fit on desktop",
+  );
+  assert.equal(
+    await page.locator(".agents-workspace .agent-status-dot").count(),
+    0,
+    "Agent cards must use contrast attenuation, zero sloppy green status dots",
   );
   const agentHandles = await page.locator('[data-carousel-primary] .agent-chip-handle').allTextContents();
   assert.deepEqual(agentHandles, ["release-bot", "crucible-soak", "postbox-ui"]);
-  const lastSeenTexts = await page.locator('[data-carousel-primary] .agent-chip-last-seen').allTextContents();
-  assert.equal(lastSeenTexts.length, 3, "Every live agent chip must display a Last seen stat");
-  for (const txt of lastSeenTexts) {
-    assert.match(txt, /^Last seen (now|\d+[smhd])$/, `Unexpected last seen stat: ${txt}`);
+  const activityTiers = await page.evaluate(() =>
+    [...document.querySelectorAll('[data-carousel-primary] .agent-chip')].map((n) => n.dataset.activityTier),
+  );
+  assert.deepEqual(activityTiers, ["active", "quiet", "idle"]);
+  const pathChips = await page.locator('[data-carousel-primary] .agent-path-chip').allTextContents();
+  assert.deepEqual(pathChips, ["~/dev/postbox", "~/dev/crucible", "~/dev/kiln"]);
+  const statTexts = await page.locator('[data-carousel-primary] .agent-chip-last-seen').allTextContents();
+  assert.equal(statTexts.length, 3, "Every live agent chip must display an activity stat");
+  for (const txt of statTexts) {
+    assert.match(txt, /^(Active (just now|\d+[smhd] ago)|Idle)$/, `Unexpected activity stat: ${txt}`);
   }
-  await page.waitForSelector(".fleet-strip-wrap.is-carousel-active");
+  const agentsHeaderText = await page.locator(".agents-mode-bar").textContent();
+  assert.ok(!agentsHeaderText.includes("·"), `Agents summary bar must not use middle dot: ${agentsHeaderText}`);
+
   const layoutBefore = await page.evaluate(() => ({
-    scrollLeft: document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0,
     groupWidth: document.querySelector("[data-carousel-primary]")?.getBoundingClientRect().width ?? 0,
     chipWidths: [...document.querySelectorAll("[data-carousel-primary] .agent-chip")].map(
       (n) => Math.round(n.getBoundingClientRect().width * 10) / 10,
@@ -515,20 +542,15 @@ async function runDesktopSuite(browser, baseUrl) {
   }));
   await page.waitForTimeout(1150);
   const layoutAfter = await page.evaluate(() => ({
-    scrollLeft: document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0,
     groupWidth: document.querySelector("[data-carousel-primary]")?.getBoundingClientRect().width ?? 0,
     chipWidths: [...document.querySelectorAll("[data-carousel-primary] .agent-chip")].map(
       (n) => Math.round(n.getBoundingClientRect().width * 10) / 10,
     ),
   }));
-  assert.ok(
-    layoutAfter.scrollLeft !== layoutBefore.scrollLeft,
-    `Live agents carousel must auto-scroll gently (before=${layoutBefore.scrollLeft}, after=${layoutAfter.scrollLeft})`,
-  );
   assert.deepEqual(
     layoutAfter.chipWidths,
     layoutBefore.chipWidths,
-    "Live Last seen counter tick must cause zero card width reflow",
+    "Live activity counter tick must cause zero card width reflow",
   );
   assert.equal(
     new Set(layoutAfter.chipWidths).size,
@@ -538,19 +560,13 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(
     Math.round(layoutAfter.groupWidth),
     Math.round(layoutBefore.groupWidth),
-    "Carousel group width must not reflow during live Last seen ticks",
+    "Roster group width must not reflow during live activity ticks",
   );
-  assert.ok((await page.locator(".convo-row").count()) >= 3, "Must group peer conversations");
-  assert.ok((await page.locator(".agent-thread-row").count()) >= 2, "Must list active agent threads");
-  await auditLayoutAndTouch(page, "desktop-agents-conversations-light");
+  assert.ok((await page.locator(".forum-topic-row").count()) >= 5, "Unified forum rail must combine peer pairs and active threads");
+  await auditLayoutAndTouch(page, "desktop-agents-forum-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "02-agents-desktop-light.png") });
 
-  // Hover pauses auto-scroll so clicking an agent chip is effortless; then toggle Live feed
-  await page.locator(".fleet-strip-wrap").hover();
-  const pausedBefore = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
-  await page.waitForTimeout(180);
-  const pausedAfter = await page.evaluate(() => document.querySelector(".fleet-strip-wrap")?.scrollLeft ?? 0);
-  assert.equal(pausedAfter, pausedBefore, "Hovering over the live agents carousel must pause auto-scroll");
+  // Click agent chip to filter, then toggle Stream view
   await page.locator('[data-carousel-primary] [data-agent-handle="crucible-soak"]').click();
   await page.waitForSelector(".agents-clear-filter-btn");
   assert.equal(await page.locator('[data-carousel-primary] .agent-chip.is-active').count(), 1);
@@ -559,6 +575,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "desktop-agents-feed-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "03-agents-feed-desktop-light.png") });
   await page.locator(".agents-clear-filter-btn").click();
+  await page.locator('[data-agents-mode="conversations"]').click();
 
   // 4. Settings Password change clears warning banner & notification dot; verify shortcut list removes e & /
   await page.locator("#nav-settings-btn").click();
@@ -583,6 +600,21 @@ async function runDesktopSuite(browser, baseUrl) {
   );
   await auditLayoutAndTouch(page, "desktop-settings-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
+
+  // Verify terminal color scheme switcher (Catppuccin Mocha live token application + return to Warm Paper Light)
+  assert.ok((await page.locator(".theme-preset-card").count()) >= 15, "Settings must list all built-in terminal color schemes");
+  await page.locator('[data-theme-preset="catppuccin-mocha"]').click();
+  const mochaCheck = await page.evaluate(() => ({
+    id: document.documentElement.getAttribute("data-theme-id"),
+    bg: document.documentElement.style.getPropertyValue("--bg").trim(),
+  }));
+  assert.equal(mochaCheck.id, "catppuccin-mocha");
+  assert.equal(mochaCheck.bg, "#1e1e2e");
+  await page.locator("#nav-agents-btn").click();
+  await page.waitForSelector(".agents-workspace");
+  await page.screenshot({ path: path.join(SHOTS_DIR, "04b-agents-catppuccin-mocha.png") });
+  await page.locator("#nav-settings-btn").click();
+  await page.locator('[data-theme-preset="warm-paper-light"]').click();
 
   // 5. Clear all Inbox threads via Snooze -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
   await page.locator("#nav-mail-btn").click();
@@ -610,6 +642,23 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.screenshot({ path: path.join(SHOTS_DIR, "05-calm-desktop-light.png") });
 
   assert.deepEqual(errors, [], `Desktop light errors: ${JSON.stringify(errors)}`);
+  // Verify opaque landing page layout and PWA metadata directly in WebKit
+  await page.goto(`${baseUrl}/landing.html`, { waitUntil: "networkidle" });
+  const landingAudit = await page.evaluate(() => {
+    const html = document.documentElement.innerHTML;
+    return {
+      hasPasswordInput: Boolean(document.querySelector('input[type="password"][autocomplete="current-password"]')),
+      hasManifest: Boolean(document.querySelector('link[rel="manifest"]')),
+      hasAppleIcon: Boolean(document.querySelector('link[rel="apple-touch-icon"]')),
+      leaksInternal: /app\.js|agents-view|command-palette|new-thread-modal/.test(html),
+    };
+  });
+  assert.equal(landingAudit.hasPasswordInput, true);
+  assert.equal(landingAudit.hasManifest, true);
+  assert.equal(landingAudit.hasAppleIcon, true);
+  assert.equal(landingAudit.leaksInternal, false, "Opaque landing page must not leak internal workspace structure");
+  await page.screenshot({ path: path.join(SHOTS_DIR, "14-opaque-landing-desktop.png") });
+
   await context.close();
 }
 
@@ -630,6 +679,8 @@ async function runDesktopDarkSuite(browser, baseUrl) {
   await page.waitForSelector(".agents-workspace");
   await auditLayoutAndTouch(page, "desktop-agents-dark");
   await page.screenshot({ path: path.join(SHOTS_DIR, "07-agents-desktop-dark.png") });
+  await page.goto(`${baseUrl}/landing.html`, { waitUntil: "networkidle" });
+  await page.screenshot({ path: path.join(SHOTS_DIR, "14b-opaque-landing-desktop-dark.png") });
   await context.close();
 }
 
@@ -653,6 +704,9 @@ async function runIpadSuite(browser, baseUrl) {
   await page.waitForTimeout(260);
   await auditLayoutAndTouch(page, "ipad-agents-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "09-agents-ipad-touch.png") });
+  await page.goto(`${baseUrl}/landing.html`, { waitUntil: "networkidle" });
+  await auditLayoutAndTouch(page, "ipad-opaque-landing-touch", { requireTouchSize: true });
+  await page.screenshot({ path: path.join(SHOTS_DIR, "14c-opaque-landing-ipad.png") });
   await context.close();
 }
 
@@ -684,6 +738,9 @@ async function runIphoneSuite(browser, baseUrl) {
 
   await page.locator(".agents-back-btn").tap();
   await page.waitForSelector(".convo-row");
+  await page.goto(`${baseUrl}/landing.html`, { waitUntil: "networkidle" });
+  await auditLayoutAndTouch(page, "iphone-opaque-landing-touch", { requireTouchSize: true });
+  await page.screenshot({ path: path.join(SHOTS_DIR, "15-opaque-landing-iphone.png") });
   await context.close();
 }
 
@@ -709,10 +766,11 @@ async function runLiveAuthAndDeliverySuite(browser) {
     await page.locator(".auth-submit-btn").click();
     await page.waitForSelector(".auth-gate-error:not([hidden])");
 
-    // Valid default password signs in and shows Settings notification dot
+    // Valid default password signs in via HttpOnly cookie (never writing bearer token to localStorage)
     await page.fill("#auth-password-input", "postbox");
     await page.locator(".auth-submit-btn").click();
     await page.waitForSelector(".artifact-form");
+    assert.equal(await page.evaluate(() => window.localStorage.getItem("postbox_api_token")), null);
     assert.equal(await page.evaluate(() => document.getElementById("settings-default-pw-dot").hidden), false);
 
     // Submit form -> Sent · waiting for agent

@@ -37,6 +37,7 @@ const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
 const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
 const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
 const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js");
+const SRC_THEMES_JS: &str = include_str!("../../../web/src/themes.js");
 const FONT_INSTRUMENT_SANS: &[u8] = include_bytes!("../../../web/fonts/instrument-sans-latin.woff2");
 const FONT_IBM_PLEX_MONO_400: &[u8] =
     include_bytes!("../../../web/fonts/ibm-plex-mono-400-latin.woff2");
@@ -96,6 +97,12 @@ fn is_web_auth_enforced(state: &AppState) -> bool {
     if state.mode == ServerMode::Hub {
         return true;
     }
+    if std::env::var(postbox_store::auth_settings::ADMIN_PASSWORD_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
     state
         .store
         .lock()
@@ -113,10 +120,18 @@ fn is_web_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
     )
 }
 
+fn apply_private_auth_cache_headers(resp: &mut Response, cache_control: &'static str) {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+}
+
 fn unauthorized_asset_response() -> Response {
     let mut resp = (StatusCode::UNAUTHORIZED, "authentication required").into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_private_auth_cache_headers(&mut resp, "no-store");
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -130,8 +145,7 @@ fn landing_html_response() -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_private_auth_cache_headers(&mut resp, "no-store");
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -155,8 +169,7 @@ async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             return landing_html_response();
         }
         let mut resp = static_response(INDEX_HTML, "text/html; charset=utf-8");
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        apply_private_auth_cache_headers(&mut resp, "no-store");
         return resp;
     }
     static_response(INDEX_HTML, "text/html; charset=utf-8")
@@ -166,7 +179,9 @@ async fn styles_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
         return unauthorized_asset_response();
     }
-    static_response(STYLES_CSS, "text/css; charset=utf-8")
+    let mut resp = static_response(STYLES_CSS, "text/css; charset=utf-8");
+    apply_private_auth_cache_headers(&mut resp, "private, no-cache");
+    resp
 }
 
 async fn manifest_webmanifest() -> Response {
@@ -236,9 +251,12 @@ async fn src_js(
         "tap-guard.js" => SRC_TAP_GUARD_JS,
         "avatars.js" => SRC_AVATARS_JS,
         "agents-view.js" => SRC_AGENTS_VIEW_JS,
+        "themes.js" => SRC_THEMES_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
-    static_response(body, "application/javascript; charset=utf-8")
+    let mut resp = static_response(body, "application/javascript; charset=utf-8");
+    apply_private_auth_cache_headers(&mut resp, "private, no-cache");
+    resp
 }
 
 async fn painting_webp(
@@ -261,10 +279,7 @@ async fn painting_webp(
             let mut resp = (StatusCode::OK, bytes).into_response();
             resp.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
-            );
+            apply_private_auth_cache_headers(&mut resp, "private, max-age=31536000, immutable");
             resp.headers_mut().insert(
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
@@ -301,10 +316,7 @@ async fn paintings_manifest(State(state): State<Arc<AppState>>, headers: HeaderM
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache"),
-    );
+    apply_private_auth_cache_headers(&mut resp, "private, no-cache");
     resp.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -515,8 +527,8 @@ mod tests {
             .await
             .unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
-        assert_eq!(manifest["background_color"], "#ffffff");
-        assert_eq!(manifest["theme_color"], "#ffffff");
+        assert_eq!(manifest["background_color"], "#faf8f5");
+        assert_eq!(manifest["theme_color"], "#faf8f5");
         let icons = manifest["icons"].as_array().unwrap();
         assert_eq!(icons.len(), 4);
         assert!(icons

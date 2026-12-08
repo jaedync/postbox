@@ -702,26 +702,35 @@ impl Store {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let updated = self.conn.execute(
-            "UPDATE handles
-             SET last_activity_at = CASE
-                 WHEN last_activity_at IS NULL OR last_activity_at < ?2 THEN ?2
-                 ELSE last_activity_at
-             END
-             WHERE principal_id = ?1",
-            params![trimmed, at as i64],
-        )?;
-        if updated == 0 {
-            let _ = ensure_handle_on_conn(&self.conn, trimmed, "agent", at)?;
-            self.conn.execute(
-                "UPDATE handles
-                 SET last_activity_at = CASE
-                     WHEN last_activity_at IS NULL OR last_activity_at < ?2 THEN ?2
-                     ELSE last_activity_at
-                 END
-                 WHERE principal_id = ?1",
-                params![trimmed, at as i64],
-            )?;
+        let target = at as i64;
+        // Fast read-only short-circuit: skip SQLite write transaction when already recorded at >= `at`.
+        let existing: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT last_activity_at FROM handles WHERE principal_id = ?1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(Some(cur)) if cur >= target => return Ok(()),
+            Some(_) => {
+                self.conn.execute(
+                    "UPDATE handles
+                     SET last_activity_at = ?2
+                     WHERE principal_id = ?1 AND (last_activity_at IS NULL OR last_activity_at < ?2)",
+                    params![trimmed, target],
+                )?;
+            }
+            None => {
+                let _ = ensure_handle_on_conn(&self.conn, trimmed, "agent", at)?;
+                self.conn.execute(
+                    "UPDATE handles
+                     SET last_activity_at = ?2
+                     WHERE principal_id = ?1 AND (last_activity_at IS NULL OR last_activity_at < ?2)",
+                    params![trimmed, target],
+                )?;
+            }
         }
         Ok(())
     }

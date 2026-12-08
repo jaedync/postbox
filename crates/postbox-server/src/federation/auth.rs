@@ -53,9 +53,105 @@ fn is_public_api_route(method: &Method, path: &str) -> bool {
         );
     }
     if matches!(*method, Method::GET | Method::HEAD) {
-        return path == "/api/calm/current" || is_public_artifact_get(path);
+        return is_public_artifact_get(path);
     }
     false
+}
+
+fn extract_url_authority(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(authority)
+}
+
+fn request_host_matches(headers: &HeaderMap, candidate_authority: &str) -> bool {
+    let host_matches = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| h.eq_ignore_ascii_case(candidate_authority));
+    if host_matches == Some(true) {
+        return true;
+    }
+    let forwarded_matches = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+        .map(|h| h.eq_ignore_ascii_case(candidate_authority));
+    forwarded_matches == Some(true)
+}
+
+/// Reject cross-site/cross-origin state-changing requests authenticated via the `postbox_session` cookie.
+fn verify_cookie_csrf(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let mut saw_same_origin_proof = false;
+
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let val = sfs.trim();
+        if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cross-site cookie request rejected".into(),
+            ));
+        }
+        saw_same_origin_proof = true;
+    }
+
+    if let Some(origin_raw) = headers.get(axum::http::header::ORIGIN) {
+        let origin_str = origin_raw.to_str().map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "invalid Origin header on cookie request".into(),
+            )
+        })?;
+        let Some(authority) = extract_url_authority(origin_str) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "invalid or null Origin on cookie request".into(),
+            ));
+        };
+        if !request_host_matches(headers, authority) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cross-origin cookie request rejected".into(),
+            ));
+        }
+        saw_same_origin_proof = true;
+    } else if let Some(referer_raw) = headers.get(axum::http::header::REFERER) {
+        let referer_str = referer_raw.to_str().map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "invalid Referer header on cookie request".into(),
+            )
+        })?;
+        let Some(authority) = extract_url_authority(referer_str) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "invalid Referer on cookie request".into(),
+            ));
+        };
+        if !request_host_matches(headers, authority) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cross-origin Referer on cookie request rejected".into(),
+            ));
+        }
+        saw_same_origin_proof = true;
+    }
+
+    if !saw_same_origin_proof {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "missing same-origin proof on cookie-authenticated write".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_exact_keep_route(method: &Method, path: &str) -> bool {
@@ -131,10 +227,26 @@ pub async fn auth_scope_middleware(
         return Ok(next.run(req).await);
     }
 
+    let used_cookie_auth = !req.headers().contains_key(axum::http::header::AUTHORIZATION)
+        && super::state::extract_session_cookie(req.headers()).is_some();
+
     let is_write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     let is_event_ticket_route = method == Method::POST && path == "/api/events/ticket";
     let is_logout_route = method == Method::POST && path == "/api/auth/logout";
     let is_keep_route = is_exact_keep_route(&method, &path);
+
+    if used_cookie_auth {
+        if method == Method::GET && path.starts_with("/api/peers/inbox/") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cookie auth cannot drain peer inbox via GET; use POST or Authorization header"
+                    .into(),
+            ));
+        }
+        if is_write && !is_public_auth_route {
+            verify_cookie_csrf(req.headers())?;
+        }
+    }
 
     if is_write
         && !is_public_auth_route

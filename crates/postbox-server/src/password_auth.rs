@@ -302,24 +302,32 @@ fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String
     "default".to_string()
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+fn extract_auth_header_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    raw.strip_prefix("Bearer ")
+    let tok = raw
+        .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+        .unwrap_or(raw)
+        .trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
 }
 
-fn should_set_secure_cookie(headers: &HeaderMap) -> bool {
+fn should_set_secure_cookie(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> bool {
     if std::env::var(SECURE_COOKIES_ENV).ok().as_deref() == Some("1") {
         return true;
+    }
+    if !should_trust_proxy_headers(peer_ip) {
+        return false;
     }
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(|proto| proto.trim().eq_ignore_ascii_case("https"))
+        .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+        .map(|proto| proto.eq_ignore_ascii_case("https"))
         .unwrap_or(false)
 }
 
@@ -462,7 +470,7 @@ async fn login(
         tok_res.and_then(|(_, raw)| default_res.map(|is_default| (raw, is_default)))
     };
 
-    let secure_cookie = should_set_secure_cookie(&headers);
+    let secure_cookie = should_set_secure_cookie(&headers, peer_ip);
     match issued {
         Ok((raw_token, is_default_password)) => {
             let cookie_val = build_session_cookie(&raw_token, secure_cookie);
@@ -489,7 +497,11 @@ async fn login(
 }
 
 /// `POST /api/auth/logout` (authenticated): revoke the caller's bearer/cookie token and clear `postbox_session`.
-async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn logout(
+    State(state): State<Arc<AppState>>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
     let auth = match state.federation.resolve_auth(&state.store, &headers) {
         Ok(ctx) => ctx,
         Err(s) => return json_err(s, "unauthorized"),
@@ -499,26 +511,29 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     }
 
     let now = now_secs();
-    let bearer_tok = extract_bearer_token(&headers);
+    let auth_tok = extract_auth_header_token(&headers);
     let cookie_tok = extract_session_cookie(&headers);
     {
         let Ok(mut store) = state.store.lock() else {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned");
         };
-        if let Some(ref tok) = bearer_tok
+        if let Some(ref tok) = auth_tok
             && let Err(e) = store.revoke_token_by_secret(tok, now)
         {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         if let Some(ref tok) = cookie_tok
-            && cookie_tok.as_deref() != bearer_tok.as_deref()
+            && cookie_tok.as_deref() != auth_tok.as_deref()
             && let Err(e) = store.revoke_token_by_secret(tok, now)
         {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     }
 
-    let clear_cookie = build_clear_session_cookie(should_set_secure_cookie(&headers));
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let clear_cookie = build_clear_session_cookie(should_set_secure_cookie(&headers, peer_ip));
     let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);

@@ -146,8 +146,8 @@
 
     .field-input:focus-visible {
       border-color: var(--focus);
-      outline: 2px solid var(--focus);
-      outline-offset: 2px;
+      box-shadow: 0 0 0 1px var(--focus);
+      outline: none;
     }
 
     .submit-btn {
@@ -234,7 +234,6 @@
       var input = document.getElementById("password-input");
       var btn = document.getElementById("signin-btn");
       var errEl = document.getElementById("signin-error");
-      var TOKEN_KEY = "postbox_api_token";
 
       function setError(msg) {
         errEl.textContent = msg || "";
@@ -266,13 +265,7 @@
           })
           .then(function (res) {
             if (res.ok) {
-              if (res.data && typeof res.data.token === "string" && res.data.token) {
-                try {
-                  window.localStorage.setItem(TOKEN_KEY, res.data.token);
-                } catch (_e) {
-                  // Ignore storage restrictions; HttpOnly session cookie stays active.
-                }
-              }
+              // Rely strictly on the HttpOnly session cookie set by /api/auth/login.
               window.location.replace(
                 window.location.pathname + window.location.search + window.location.hash
               );

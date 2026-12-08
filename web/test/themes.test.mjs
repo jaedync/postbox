@@ -448,3 +448,65 @@ test("saveCustomTheme and loadCustomTheme validate, persist, recover from corrup
   assert.equal(saveCustomTheme(null, fakeStorage), true);
   assert.equal(backing.has(CUSTOM_THEME_STORAGE_KEY), false);
 });
+
+test("parseItermColorsXml rejects pathological ReDoS payloads in linear time (<50ms)", () => {
+  const payloads = [
+    "<plist><dict>" + "<a ".repeat(40000),
+    "<?xml".repeat(24000),
+    "<!--".repeat(30000),
+    "<!DOCTYPE".repeat(12000),
+  ];
+  for (const payload of payloads) {
+    const t0 = performance.now();
+    assert.throws(() => parseTerminalThemeText(payload), ThemeValidationError);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `parser took ${elapsedMs.toFixed(1)}ms on adversarial input`);
+  }
+});
+
+test("resolveActiveTheme is immune to Object.prototype property names", () => {
+  for (const dangerous of ["toString", "constructor", "__proto__", "valueOf", "hasOwnProperty"]) {
+    const resolved = resolveActiveTheme({
+      mode: "light",
+      presetId: dangerous,
+      systemPrefersDark: false,
+    });
+    assert.equal(resolved.presetId, "warm-paper-light");
+    assert.equal(resolved.appearance, "light");
+  }
+});
+
+test("applyThemeTokens enforces strict CSS property allowlist and hex value validation", () => {
+  const props = new Map();
+  const attrs = new Map();
+  const fakeRoot = {
+    style: { setProperty: (k, v) => props.set(k, v) },
+    setAttribute: (k, v) => attrs.set(k, v),
+  };
+
+  const compiled = {
+    ...compileTerminalTheme(BUILTIN_THEME_BY_ID["warm-paper-light"]),
+    "--evil-injected": "url(https://evil.example/leak)",
+  };
+  applyThemeTokens(fakeRoot, compiled);
+  assert.equal(props.has("--evil-injected"), false);
+  assert.equal(props.get("--bg"), "#faf8f5");
+
+  assert.throws(
+    () =>
+      applyThemeTokens(fakeRoot, {
+        ...compileTerminalTheme(BUILTIN_THEME_BY_ID["warm-paper-light"]),
+        "--bg": "red; background:url(https://evil.example)",
+      }),
+    ThemeValidationError,
+  );
+
+  assert.throws(
+    () =>
+      applyThemeTokens(fakeRoot, {
+        ...compileTerminalTheme(BUILTIN_THEME_BY_ID["warm-paper-light"]),
+        colorScheme: "invalid-scheme",
+      }),
+    ThemeValidationError,
+  );
+});

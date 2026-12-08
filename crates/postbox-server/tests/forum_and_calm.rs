@@ -299,12 +299,21 @@ async fn calm_current_endpoint_serves_universal_painting_for_available_files() {
     for id in ["ycba-20131", "aic-113100", "cma-101501"] {
         std::fs::write(tmp.path().join(format!("{id}.webp")), b"RIFF....WEBP").unwrap();
     }
-    let store = Store::open_in_memory(Config::default()).unwrap();
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, tok) = store
+        .issue_scoped_token("human", "owner", "web-test", 1_700_000_000)
+        .unwrap();
     let state = AppState::new_with_paintings_dir(store, tmp.path().to_path_buf());
     let app = router(Arc::clone(&state));
 
-    let (st1, first) = json_request(&app, "GET", "/api/calm/current", None, None, None).await;
-    let (st2, second) = json_request(&app, "GET", "/api/calm/current", None, None, None).await;
+    // Unauthenticated access to /api/calm/current must fail closed (401).
+    let (st_unauth, _) = json_request(&app, "GET", "/api/calm/current", None, None, None).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st1, first) =
+        json_request(&app, "GET", "/api/calm/current", Some(&tok), None, None).await;
+    let (st2, second) =
+        json_request(&app, "GET", "/api/calm/current", Some(&tok), None, None).await;
     assert_eq!(st1, StatusCode::OK);
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(first["available"], true);
@@ -316,10 +325,21 @@ async fn calm_current_endpoint_serves_universal_painting_for_available_files() {
 
     // Empty paintings dir returns available: false cleanly.
     let empty = tempfile::tempdir().unwrap();
-    let empty_store = Store::open_in_memory(Config::default()).unwrap();
+    let mut empty_store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, empty_tok) = empty_store
+        .issue_scoped_token("human", "owner", "web-test", 1_700_000_000)
+        .unwrap();
     let empty_state = AppState::new_with_paintings_dir(empty_store, empty.path().to_path_buf());
     let empty_app = router(Arc::clone(&empty_state));
-    let (st3, none_res) = json_request(&empty_app, "GET", "/api/calm/current", None, None, None).await;
+    let (st3, none_res) = json_request(
+        &empty_app,
+        "GET",
+        "/api/calm/current",
+        Some(&empty_tok),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st3, StatusCode::OK);
     assert_eq!(none_res["available"], false);
 }

@@ -708,6 +708,7 @@ function buildDemoFixtures() {
         cwd: "~/dev/postbox",
         active_leases: 1,
         last_seen_at: now - 8,
+        last_activity_at: now - 45,
       },
       {
         address: "reviewer@agent-server",
@@ -716,9 +717,10 @@ function buildDemoFixtures() {
         handle: "crucible-soak",
         status: "online",
         transport: "local_unix",
-        cwd: "~/dev/postbox",
+        cwd: "~/dev/crucible",
         active_leases: 1,
-        last_seen_at: now - 19,
+        last_seen_at: now - 14,
+        last_activity_at: now - 420,
       },
       {
         address: "qa@agent-server",
@@ -727,9 +729,10 @@ function buildDemoFixtures() {
         handle: "postbox-ui",
         status: "online",
         transport: "local_unix",
-        cwd: "~/dev/postbox",
+        cwd: "~/dev/kiln",
         active_leases: 1,
-        last_seen_at: now - 27,
+        last_seen_at: now - 18,
+        last_activity_at: now - 2400,
       },
       {
         address: "docs@workstation",
@@ -741,6 +744,7 @@ function buildDemoFixtures() {
         cwd: "~/dev/postbox",
         active_leases: 0,
         last_seen_at: now - 95,
+        last_activity_at: now - 3900,
       },
     ],
     activity: [
@@ -1149,6 +1153,9 @@ export function createApiClient({
           is_default_password: db.isDefaultPassword,
         };
       },
+      async logout() {
+        return { ok: true };
+      },
       async getPasswordStatus() {
         return { is_default_password: db.isDefaultPassword };
       },
@@ -1455,6 +1462,7 @@ export function createApiClient({
 
   async function requestJson(path, options = {}) {
     const res = await doFetch(`${baseUrl}${path}`, {
+      credentials: "same-origin",
       ...options,
       headers: { ...authHeaders(), ...(options.headers || {}) },
     });
@@ -1467,6 +1475,7 @@ export function createApiClient({
   async function requestEventTicket() {
     const res = await doFetch(`${baseUrl}/api/events/ticket`, {
       method: "POST",
+      credentials: "same-origin",
       headers: authHeaders(),
       body: JSON.stringify({}),
     });
@@ -1628,6 +1637,7 @@ export function createApiClient({
     async loginWithPassword(password, label = "web-browser") {
       const res = await doFetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: String(password || ""), label }),
       });
@@ -1635,6 +1645,15 @@ export function createApiClient({
         throw await parseErrorResponse(res);
       }
       return res.json();
+    },
+    async logout() {
+      try {
+        await requestJson("/api/auth/logout", { method: "POST" });
+      } catch (err) {
+        if (err?.status === 401 || err?.status === 404 || err?.status === 405) return { ok: true };
+        throw err;
+      }
+      return { ok: true };
     },
     async getPasswordStatus() {
       try {
@@ -1781,6 +1800,7 @@ export function createApiClient({
       }
       const res = await doFetch(`${baseUrl}/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
         method: "POST",
+        credentials: "same-origin",
         headers: authHeaders(),
         body: JSON.stringify(body),
       });

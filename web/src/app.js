@@ -38,8 +38,17 @@ import {
   visibleThreads,
 } from "./state.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
+import {
+  BUILTIN_THEMES,
+  applyThemeTokens,
+  loadCustomTheme,
+  parseTerminalThemeText,
+  resolveActiveTheme,
+  saveCustomTheme,
+} from "./themes.js";
 
 const THEME_STORAGE_KEY = "postbox_theme";
+const THEME_PRESET_STORAGE_KEY = "postbox_theme_preset";
 const LIST_WIDTH_STORAGE_KEY = "postbox_list_width";
 const WIDE_BREAKPOINT = 1024;
 const RESIZE_KEY_STEP = 24;
@@ -76,6 +85,23 @@ function readStoredTheme() {
 function writeStoredTheme(theme) {
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function readStoredThemePreset() {
+  try {
+    const val = window.localStorage.getItem(THEME_PRESET_STORAGE_KEY);
+    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "warm-paper";
+  } catch {
+    return "warm-paper";
+  }
+}
+
+function writeStoredThemePreset(presetId) {
+  try {
+    window.localStorage.setItem(THEME_PRESET_STORAGE_KEY, presetId);
   } catch {
     // Ignore storage errors.
   }
@@ -177,12 +203,16 @@ const keyGuard = createKeyGuard();
 
 let state = createInitialState({
   theme: readStoredTheme(),
+  themePreset: readStoredThemePreset(),
+  customTheme: loadCustomTheme(),
   listWidth: readStoredListWidth(),
   demoMode,
 });
 
 const artifactLoadsInFlight = new Set();
 const messagesLoadedFor = new Set();
+const forumThreadLoadsInFlight = new Set();
+let highlightAgentTimer = null;
 let pendingDeepLink = parseDeepLink();
 let unsubscribeEvents = null;
 
@@ -293,15 +323,38 @@ const dom = {
   composerCancelBtn: document.getElementById("new-thread-cancel-btn"),
 };
 
+function currentResolvedTheme() {
+  return resolveActiveTheme({
+    mode: state.theme,
+    presetId: state.themePreset,
+    customScheme: state.customTheme,
+    systemPrefersDark: darkMedia.matches,
+  });
+}
+
 function isDarkActive() {
-  return state.theme === "dark" || (state.theme === "system" && darkMedia.matches);
+  return currentResolvedTheme().appearance === "dark";
 }
 
 function applyThemeAttribute() {
-  document.documentElement.dataset.theme = state.theme;
+  let resolved;
+  try {
+    resolved = currentResolvedTheme();
+    document.documentElement.dataset.theme = state.theme;
+    applyThemeTokens(document.documentElement, resolved.compiled);
+  } catch {
+    resolved = resolveActiveTheme({
+      mode: "system",
+      presetId: "warm-paper",
+      customScheme: null,
+      systemPrefersDark: darkMedia.matches,
+    });
+    document.documentElement.dataset.theme = "system";
+    applyThemeTokens(document.documentElement, resolved.compiled);
+  }
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute("content", isDarkActive() ? "#141312" : "#faf8f5");
+    metaTheme.setAttribute("content", resolved.compiled["--bg"]);
   }
 }
 
@@ -315,6 +368,7 @@ const calm = createCalmController({
   isDark: isDarkActive,
   paintingBaseUrl: "/paintings",
   demoMode,
+  getToken: loadStoredToken,
 });
 
 function buildPaletteCommands() {
@@ -461,6 +515,18 @@ function dispatch(action) {
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);
+  }
+  if (state.themePreset !== prev.themePreset) {
+    writeStoredThemePreset(state.themePreset);
+  }
+  if (state.customTheme !== prev.customTheme) {
+    saveCustomTheme(state.customTheme);
+  }
+  if (
+    state.theme !== prev.theme ||
+    state.themePreset !== prev.themePreset ||
+    state.customTheme !== prev.customTheme
+  ) {
     applyThemeAttribute();
   }
   if (state.listWidth !== prev.listWidth) {
@@ -932,8 +998,19 @@ function reconnectEvents() {
       ) {
         lastDetailSig = null;
       }
-      if (eventName === "peer_updated") {
+      if (eventName === "peer_updated" || eventName === "peer_activity") {
         void refreshPeers();
+      }
+      if (eventName === "peer_activity") {
+        const activeHandle = _payload?.actor_handle || _payload?.phase || null;
+        if (typeof activeHandle === "string" && activeHandle.trim()) {
+          dispatch({ type: "HIGHLIGHT_AGENT", handle: activeHandle.trim() });
+          if (highlightAgentTimer) clearTimeout(highlightAgentTimer);
+          highlightAgentTimer = setTimeout(() => {
+            highlightAgentTimer = null;
+            dispatch({ type: "HIGHLIGHT_AGENT", handle: null });
+          }, 3500);
+        }
       }
       const needsActivity =
         eventName === "peer_activity" ||
@@ -1876,10 +1953,31 @@ function renderAgentsView() {
     mode: state.agentsMode,
     selectedAgent: state.agentsFilterHandle,
     selectedConversation: state.agentsSelectedConversation,
+    highlightedAgent: state.highlightedAgent,
+    threadMessagesById: state.threadMessagesById,
     wide: isWideViewport(),
     onToggleAgent: (handle) => dispatch({ type: "TOGGLE_AGENT_FILTER", handle }),
     onSetMode: (mode) => dispatch({ type: "SET_AGENTS_MODE", mode }),
     onSelectConversation: (key) => dispatch({ type: "SELECT_AGENT_CONVERSATION", key }),
+    onLoadThread: async (threadId) => {
+      if (!threadId || forumThreadLoadsInFlight.has(threadId)) return;
+      if (Array.isArray(state.threadMessagesById?.[threadId])) return;
+      forumThreadLoadsInFlight.add(threadId);
+      try {
+        const msgs = await api.listMessages(threadId);
+        dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: Array.isArray(msgs) ? msgs : [] });
+      } catch {
+        // Non-fatal: thread summary remains readable even if messages fail to load.
+      } finally {
+        forumThreadLoadsInFlight.delete(threadId);
+      }
+    },
+    onPostForumReply: async (threadId, body) => {
+      await api.postMessage(threadId, body, "comment");
+      const msgs = await api.listMessages(threadId);
+      dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: Array.isArray(msgs) ? msgs : [] });
+      void refreshThreads();
+    },
     onOpenThread: (threadId) => {
       const thread = state.threads.find((t) => t.id === threadId);
       if (isWideViewport() && thread) {
@@ -1936,8 +2034,11 @@ function renderAuthGate() {
     pwSubmit.disabled = true;
     try {
       const res = await api.loginWithPassword(password, "web-browser");
-      if (res?.token) {
+      if (demoMode && res?.token) {
         saveStoredToken(res.token);
+      } else {
+        // Rely strictly on the HttpOnly session cookie set by /api/auth/login.
+        saveStoredToken("");
       }
       dispatch({
         type: "PASSWORD_STATUS_UPDATED",
@@ -2340,10 +2441,20 @@ function renderSettingsView() {
   dom.mainContent.hidden = false;
 
   if (lastDetailSig === "settings" && document.querySelector(".settings-view")) {
-    // Update theme button active states, password warning banner, and admin slots without losing focus.
+    // Update theme button active states, preset cards, password warning banner, and admin slots without losing focus.
+    const activeResolved = currentResolvedTheme();
     document.querySelectorAll(".theme-options button").forEach((btn) => {
       const active = btn.dataset.themeOption === state.theme;
       btn.className = `btn btn-quiet theme-option-btn ${active ? "is-active" : ""}`;
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    document.querySelectorAll(".theme-preset-card").forEach((btn) => {
+      const pid = btn.dataset.themePreset;
+      const active =
+        pid === "custom"
+          ? activeResolved.source === "custom"
+          : activeResolved.source === "builtin" && activeResolved.presetId === pid;
+      btn.className = `theme-preset-card ${active ? "is-active" : ""}`;
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     const pwBanner = document.getElementById("settings-default-pw-banner");
@@ -2452,11 +2563,11 @@ function renderSettingsView() {
   pwSection.append(pwForm);
   wrap.append(pwSection);
 
-  // 2. Appearance
+  // 2. Appearance & Terminal Color Schemes
   const themeSection = el("section", "settings-card");
   themeSection.append(el("h3", "section-heading", "Appearance"));
   const themeSub = el("div", "settings-sub");
-  themeSub.append(el("span", "settings-sub-label", "Theme"));
+  themeSub.append(el("span", "settings-sub-label", "Mode"));
   const themeGroup = el("div", "theme-options");
   for (const t of THEMES) {
     const labelText = t.charAt(0).toUpperCase() + t.slice(1);
@@ -2464,11 +2575,107 @@ function renderSettingsView() {
     btn.type = "button";
     btn.dataset.themeOption = t;
     btn.setAttribute("aria-pressed", state.theme === t ? "true" : "false");
-    btn.addEventListener("click", () => dispatch({ type: "SET_THEME", theme: t }));
+    btn.addEventListener("click", () => {
+      // Switch mode cleanly and align paired terminal themes when user chooses Light/Dark/System.
+      if (state.themePreset !== "custom") {
+        const cur = BUILTIN_THEMES.find((b) => b.id === state.themePreset);
+        if (cur) {
+          const familyBase = cur.id.replace(/-(light|dark|latte|mocha|day|dawn|lotus|wave)$/, "");
+          const PAIR_FAMILY_BY_PREFIX = {
+            "warm-paper": "warm-paper",
+            catppuccin: "catppuccin",
+            "tokyo-night": "tokyo-night-pair",
+            "rose-pine": "rose-pine-pair",
+            gruvbox: "gruvbox",
+            kanagawa: "kanagawa",
+            solarized: "solarized",
+          };
+          if (Object.hasOwn(PAIR_FAMILY_BY_PREFIX, familyBase)) {
+            dispatch({ type: "SET_THEME_PRESET", presetId: PAIR_FAMILY_BY_PREFIX[familyBase] });
+          }
+        }
+      }
+      dispatch({ type: "SET_THEME", theme: t });
+    });
     themeGroup.append(btn);
   }
   themeSub.append(themeGroup);
   themeSection.append(themeSub);
+
+  const presetSub = el("div", "settings-sub");
+  presetSub.append(el("span", "settings-sub-label", "Terminal color scheme"));
+  const activeResolved = currentResolvedTheme();
+  const presetGrid = el("div", "theme-preset-grid");
+  const allSchemes = state.customTheme ? [state.customTheme, ...BUILTIN_THEMES] : BUILTIN_THEMES;
+  for (const scheme of allSchemes) {
+    const isCustomCard = state.customTheme && scheme === state.customTheme;
+    const pid = isCustomCard ? "custom" : scheme.id;
+    const isActive = isCustomCard
+      ? activeResolved.source === "custom"
+      : activeResolved.source === "builtin" && activeResolved.presetId === scheme.id;
+    const card = el("button", `theme-preset-card ${isActive ? "is-active" : ""}`);
+    card.type = "button";
+    card.dataset.themePreset = pid;
+    card.setAttribute("aria-pressed", isActive ? "true" : "false");
+
+    const swatches = el("span", "theme-swatches");
+    const swatchColors = [
+      scheme.background,
+      scheme.foreground,
+      scheme.ansi?.[4] || scheme.cursor || scheme.foreground,
+      scheme.ansi?.[2] || scheme.ansi?.[5] || scheme.foreground,
+    ];
+    for (const hex of swatchColors) {
+      const dot = el("span", "theme-swatch");
+      dot.style.backgroundColor = hex;
+      swatches.append(dot);
+    }
+    card.append(el("span", "theme-preset-name", scheme.name), swatches);
+    card.addEventListener("click", () => {
+      dispatch({ type: "SET_THEME_PRESET", presetId: pid });
+    });
+    presetGrid.append(card);
+  }
+  presetSub.append(presetGrid);
+
+  const importRow = el("div", "theme-import-row");
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.id = "theme-import-input";
+  fileInput.accept = ".itermcolors,.conf,.txt,.theme,.toml";
+  fileInput.hidden = true;
+  const importBtn = el("button", "btn btn-secondary", "Import .itermcolors or Rex theme");
+  importBtn.type = "button";
+  importBtn.id = "theme-import-btn";
+  importBtn.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const baseName = file.name.replace(/\.[^.]+$/, "") || "Imported Theme";
+      const parsed = parseTerminalThemeText(text, baseName);
+      lastDetailSig = null;
+      dispatch({ type: "SET_CUSTOM_THEME", scheme: parsed });
+      dispatch({ type: "NOTICE_INFO", text: `Applied terminal theme: ${parsed.name}.` });
+    } catch (err) {
+      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Invalid terminal theme file." });
+    }
+  });
+  importRow.append(fileInput, importBtn);
+  if (state.customTheme) {
+    const resetCustomBtn = el("button", "btn btn-quiet", "Remove custom theme");
+    resetCustomBtn.type = "button";
+    resetCustomBtn.addEventListener("click", () => {
+      lastDetailSig = null;
+      dispatch({ type: "SET_CUSTOM_THEME", scheme: null });
+      dispatch({ type: "NOTICE_INFO", text: "Removed custom terminal theme." });
+    });
+    importRow.append(resetCustomBtn);
+  }
+  presetSub.append(importRow);
+  themeSection.append(presetSub);
   wrap.append(themeSection);
 
   // 2. Pending Device Logins
@@ -2561,7 +2768,15 @@ function renderSettingsView() {
   const tokenSection = el("section", "settings-card");
   tokenSection.append(el("h3", "section-heading", "Browser session token"));
   tokenSection.append(
-    el("p", "meta-text", storedToken ? "Saved in this browser." : "Not set."),
+    el(
+      "p",
+      "meta-text",
+      storedToken
+        ? "Manual bearer token saved in this browser."
+        : demoMode
+          ? "Not set."
+          : "Signed in with HttpOnly session cookie.",
+    ),
   );
   const tokenForm = el("form", "token-form");
   const tokenInput = el("input", "text-input");
@@ -2602,6 +2817,30 @@ function renderSettingsView() {
     }
   });
   tokenSection.append(tokenForm);
+
+  const signOutRow = el("div", "settings-signout-row");
+  signOutRow.append(el("span", "meta-text", "End this browser session and return to the sign-in screen."));
+  const signOutBtn = el("button", "btn btn-secondary", "Sign out");
+  signOutBtn.type = "button";
+  signOutBtn.id = "settings-signout-btn";
+  signOutBtn.addEventListener("click", async () => {
+    signOutBtn.disabled = true;
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session even if server logout fails.
+    }
+    saveStoredToken("");
+    if (demoMode) {
+      dispatch({ type: "SYNC_AUTH_REQUIRED" });
+      dispatch({ type: "NOTICE_INFO", text: "Signed out." });
+      signOutBtn.disabled = false;
+    } else {
+      window.location.replace("/");
+    }
+  });
+  signOutRow.append(signOutBtn);
+  tokenSection.append(signOutRow);
   wrap.append(tokenSection);
 
   // 6. Keyboard shortcuts

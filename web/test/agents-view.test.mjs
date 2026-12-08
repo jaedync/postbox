@@ -983,6 +983,74 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(posted, [{ threadId: "t-mob", text: "Looks good to ship." }]);
     assert.equal(textarea.value, "");
+
+    // 3. Durable thread with matching audit event + peer_traffic claim deduplicates the claim row
+    // while keeping genuine peer_send cards in the stream.
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 10 }],
+      threads: [
+        {
+          id: "t-dedup",
+          title: "Release checklist",
+          owner_handle: "release-bot",
+          record: { state: { phase: "working", owner: "release-bot" } },
+          message_count: 1,
+          updated_at: now - 15,
+          messages: [
+            {
+              id: "msg-d1",
+              author_handle: "release-bot",
+              via: "agent",
+              body: "Starting checklist.",
+              created_at: now - 30,
+            },
+          ],
+          events: [
+            {
+              kind: "state_changed",
+              actor_handle: "release-bot",
+              detail: '{"cmd":"agent_claim","agent":"release-bot"}',
+              created_at: now - 20,
+            },
+          ],
+        },
+      ],
+      activity: [
+        {
+          id: "act-dup-claim",
+          kind: "claim",
+          from_handle: "release-bot",
+          thread_id: "t-dedup",
+          body: "claimed thread",
+          at: now - 20,
+        },
+        {
+          id: "act-real-send",
+          kind: "send",
+          from_handle: "release-bot",
+          to_handle: "qa-bot",
+          thread_id: "t-dedup",
+          body: "Can you verify smoke tests?",
+          at: now - 10,
+        },
+      ],
+      wide: true,
+      selectedConversation: "thread:t-dedup",
+    });
+
+    nodes = walk(container);
+    const auditDividers = nodes.filter((n) => (n.className || "").includes("agent-forum-audit"));
+    const activityEventRows = nodes.filter((n) => (n.className || "").includes("activity-event-row"));
+    const dupClaimRows = nodes.filter((n) => n.dataset && n.dataset.activityId === "act-dup-claim");
+    const sendCards = nodes.filter((n) => (n.className || "").includes("send-card"));
+    assert.equal(auditDividers.length, 1, "audit divider for agent_claim must appear once");
+    assert.equal(activityEventRows.length, 1, "only the single canonical audit row must appear");
+    assert.equal(dupClaimRows.length, 0, "duplicate claim activity row must be skipped");
+    assert.equal(sendCards.length, 1, "genuine peer send card must remain in thread stream");
+    assert.ok(
+      nodes.some((n) => (n.textContent || "").includes("Can you verify smoke tests?")),
+      "genuine send card body must remain in thread stream",
+    );
   } finally {
     globalThis.document = prevDoc;
   }

@@ -33,7 +33,13 @@ function loadPaintingImage(url, w, h) {
   });
 }
 
-export function createCalmController({ dispatch, isDark, paintingBaseUrl = "/paintings", demoMode = false }) {
+export function createCalmController({
+  dispatch,
+  isDark,
+  paintingBaseUrl = "/paintings",
+  demoMode = false,
+  getToken = null,
+}) {
   let activeTurn = 0;
   let activeSlotKey = "";
   let renderedSignature = "";
@@ -46,7 +52,16 @@ export function createCalmController({ dispatch, isDark, paintingBaseUrl = "/pai
   async function resolveUniversalPainting() {
     if (!demoMode) {
       try {
-        const res = await fetch("/api/calm/current", { cache: "no-cache" });
+        const headers = {};
+        const token = typeof getToken === "function" ? getToken() : "";
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+        const res = await fetch("/api/calm/current", {
+          cache: "no-cache",
+          credentials: "same-origin",
+          headers,
+        });
         if (res.ok) {
           const data = await res.json();
           if (data && data.available && data.painting) {

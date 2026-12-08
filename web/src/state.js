@@ -69,6 +69,8 @@ export function createInitialState(overrides = {}) {
     agentsMode: "conversations",
     agentsFilterHandle: null,
     agentsSelectedConversation: null,
+    highlightedAgent: null,
+    threadMessagesById: {},
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
     notice: { tag: "None" },
@@ -76,6 +78,10 @@ export function createInitialState(overrides = {}) {
     composerOpen: false,
     drawerOpen: false,
     theme,
+    themePreset: typeof overrides.themePreset === "string" && overrides.themePreset.trim()
+      ? overrides.themePreset.trim()
+      : "warm-paper",
+    customTheme: overrides.customTheme || null,
     listWidth: clampListWidth(overrides.listWidth),
     viewer: null,
     isDefaultPassword: false,
@@ -693,6 +699,38 @@ export function reduce(state, action) {
     case "SET_THEME": {
       if (!THEME_SET.has(action.theme)) return state;
       return { ...state, theme: action.theme };
+    }
+
+    case "SET_THEME_PRESET": {
+      const next = typeof action.presetId === "string" ? action.presetId.trim() : "";
+      if (!next) return state;
+      return { ...state, themePreset: next };
+    }
+
+    case "SET_CUSTOM_THEME": {
+      const scheme = action.scheme || null;
+      return {
+        ...state,
+        customTheme: scheme,
+        themePreset: scheme ? "custom" : state.themePreset === "custom" ? "warm-paper" : state.themePreset,
+      };
+    }
+
+    case "HIGHLIGHT_AGENT": {
+      const handle = typeof action.handle === "string" && action.handle.trim() ? action.handle.trim() : null;
+      return state.highlightedAgent === handle ? state : { ...state, highlightedAgent: handle };
+    }
+
+    case "THREAD_MESSAGES_LOADED": {
+      const tid = typeof action.threadId === "string" ? action.threadId : "";
+      if (!tid || !Array.isArray(action.messages)) return state;
+      return {
+        ...state,
+        threadMessagesById: {
+          ...state.threadMessagesById,
+          [tid]: [...action.messages],
+        },
+      };
     }
 
     case "CALM_LOADING":

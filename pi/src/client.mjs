@@ -1363,7 +1363,7 @@ export class PostboxClient {
    */
   async pollInbox(peer = this.principal) {
     if (this.usesHttpTransport()) {
-      const msgs = await this.httpJson("GET", `/api/peers/inbox/${encodeURIComponent(peer)}`);
+      const msgs = await this.httpJson("POST", `/api/peers/inbox/${encodeURIComponent(peer)}`, {});
       if (!Array.isArray(msgs)) return [];
       return msgs.map((m) => ({
         ...m,

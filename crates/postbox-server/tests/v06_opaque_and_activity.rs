@@ -108,12 +108,13 @@ async fn opaque_landing_page_and_asset_auth_gates_in_hub_mode() {
         assert!(csp.contains("default-src 'none'"));
         assert!(csp.contains("frame-ancestors 'none'"));
 
-        // Verify opaque landing page essentials.
+        // Verify opaque landing page essentials and HttpOnly-only cookie flow (no localStorage token write).
         assert!(html.contains("<title>Postbox</title>"));
         assert!(html.contains("type=\"password\""));
         assert!(html.contains("autocomplete=\"current-password\""));
         assert!(html.contains("/api/auth/login"));
-        assert!(html.contains("postbox_api_token"));
+        assert!(!html.contains("postbox_api_token"));
+        assert!(!html.contains("localStorage.setItem"));
         assert!(html.contains("/manifest.webmanifest"));
         assert!(html.contains("/apple-touch-icon.png"));
 
@@ -134,13 +135,14 @@ async fn opaque_landing_page_and_asset_auth_gates_in_hub_mode() {
         }
     }
 
-    // 2. Unauthenticated internal JS/CSS/paintings return 401 Unauthorized.
+    // 2. Unauthenticated internal JS/CSS/paintings and /api/calm/current return 401 Unauthorized.
     for gated in [
         "/src/app.js",
         "/src/agents-view.js",
         "/styles.css",
         "/paintings/manifest.json",
         "/paintings/aic-113100.webp",
+        "/api/calm/current",
     ] {
         let (st, _, _) = raw_req(&app, "GET", gated, &[], None).await;
         assert_eq!(
@@ -250,28 +252,52 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
     assert!(html.contains("command-palette"));
     assert!(html.contains("Mail"));
 
-    // 4. Authenticated GET /src/app.js, /paintings/manifest.json, /paintings/aic-113100.webp, and /api/threads succeed with cookie.
-    for path in [
-        "/src/app.js",
-        "/styles.css",
-        "/paintings/manifest.json",
-        "/paintings/aic-113100.webp",
-        "/api/threads",
+    // 4. Authenticated GET /src/app.js, /styles.css, /paintings/*, /api/calm/current, and /api/threads succeed with cookie.
+    for (path, expected_cc) in [
+        ("/src/app.js", Some("private, no-cache")),
+        ("/styles.css", Some("private, no-cache")),
+        ("/paintings/manifest.json", Some("private, no-cache")),
+        (
+            "/paintings/aic-113100.webp",
+            Some("private, max-age=31536000, immutable"),
+        ),
+        ("/api/calm/current", None),
+        ("/api/threads", None),
     ] {
-        let (st, _, _) = raw_req(&app, "GET", path, &[("cookie", &cookie_header)], None).await;
+        let (st, resp_hdrs, _) =
+            raw_req(&app, "GET", path, &[("cookie", &cookie_header)], None).await;
         assert_eq!(
             st,
             StatusCode::OK,
             "expected 200 with session cookie for {path}"
         );
+        if let Some(cc) = expected_cc {
+            assert_eq!(
+                resp_hdrs
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some(cc),
+                "unexpected Cache-Control for {path}"
+            );
+            assert_eq!(
+                resp_hdrs.get(header::VARY).and_then(|v| v.to_str().ok()),
+                Some("Cookie, Authorization"),
+                "missing Vary header for {path}"
+            );
+        }
     }
 
-    // 5. POST /api/auth/logout revokes the token and clears the cookie.
+    // 5. POST /api/auth/logout with same-origin proof revokes the token and clears the cookie.
     let (st, logout_hdrs, logout_body) = json_req(
         &app,
         "POST",
         "/api/auth/logout",
-        &[("cookie", &cookie_header)],
+        &[
+            ("cookie", &cookie_header),
+            ("host", "postbox.test"),
+            ("origin", "https://postbox.test"),
+            ("sec-fetch-site", "same-origin"),
+        ],
         None,
     )
     .await;
@@ -658,5 +684,152 @@ async fn real_agent_activity_ignores_heartbeats_and_tracks_reads_and_writes() {
             .get("last_activity_at")
             .is_none(),
         "disconnect must not record last_activity_at"
+    );
+}
+
+#[tokio::test]
+async fn cookie_csrf_protection_destructive_get_block_raw_logout_and_rightmost_proto() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+
+    // 1. Login and verify rightmost X-Forwarded-Proto precedence (`https, http` -> NOT Secure; `http, https` -> Secure).
+    let (st_http_last, hdrs_http_last, _) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("x-forwarded-for", "198.51.100.41"),
+            ("x-forwarded-proto", "https, http"),
+        ],
+        Some(json!({ "password": "postbox" })),
+    )
+    .await;
+    assert_eq!(st_http_last, StatusCode::OK);
+    let sc_http = hdrs_http_last
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(
+        !sc_http.contains("Secure"),
+        "rightmost http must not mark cookie Secure: {sc_http}"
+    );
+
+    let (st_https_last, hdrs_https_last, login_body) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("x-forwarded-for", "198.51.100.42"),
+            ("x-forwarded-proto", "http, https"),
+        ],
+        Some(json!({ "password": "postbox" })),
+    )
+    .await;
+    assert_eq!(st_https_last, StatusCode::OK);
+    let sc_https = hdrs_https_last
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(
+        sc_https.contains("Secure"),
+        "rightmost https must mark cookie Secure: {sc_https}"
+    );
+
+    let cookie_header = extract_cookie_pair(&hdrs_https_last, "postbox_session").unwrap();
+    let raw_token = login_body["token"].as_str().unwrap().to_string();
+
+    // 2. Cookie-authenticated writes reject cross-site, cross-origin, null-origin, and missing-proof requests with 403.
+    let thread_body = json!({ "slug": "csrf-test", "title": "CSRF test" });
+    for (label, extra) in [
+        (
+            "cross-site Sec-Fetch-Site",
+            vec![
+                ("cookie", cookie_header.as_str()),
+                ("host", "postbox.test"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        ),
+        (
+            "cross-origin Origin",
+            vec![
+                ("cookie", cookie_header.as_str()),
+                ("host", "postbox.test"),
+                ("origin", "https://evil.example"),
+            ],
+        ),
+        (
+            "null Origin",
+            vec![
+                ("cookie", cookie_header.as_str()),
+                ("host", "postbox.test"),
+                ("origin", "null"),
+            ],
+        ),
+        (
+            "missing same-origin proof",
+            vec![("cookie", cookie_header.as_str()), ("host", "postbox.test")],
+        ),
+    ] {
+        let (st, _, body) =
+            json_req(&app, "POST", "/api/threads", &extra, Some(thread_body.clone())).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected 403 for {label}, got {st}: {body}"
+        );
+    }
+
+    // 3. Same-origin cookie-authenticated write succeeds.
+    let (st_ok, _, _) = json_req(
+        &app,
+        "POST",
+        "/api/threads",
+        &[
+            ("cookie", cookie_header.as_str()),
+            ("host", "postbox.test"),
+            ("origin", "https://postbox.test"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        Some(thread_body),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED);
+
+    // 4. Cookie-authenticated GET /api/peers/inbox/{peer} is blocked with 403 (preventing destructive-GET CSRF).
+    let (st_inbox_cookie, _, _) = json_req(
+        &app,
+        "GET",
+        "/api/peers/inbox/owner",
+        &[("cookie", cookie_header.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st_inbox_cookie, StatusCode::FORBIDDEN);
+
+    // 5. Raw `Authorization: <tok>` (without `Bearer ` prefix) revokes cleanly on POST /api/auth/logout.
+    let (st_logout, _, _) = json_req(
+        &app,
+        "POST",
+        "/api/auth/logout",
+        &[("authorization", raw_token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st_logout, StatusCode::OK);
+
+    let (st_after, _, _) = json_req(
+        &app,
+        "GET",
+        "/api/threads",
+        &[("authorization", raw_token.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_after,
+        StatusCode::UNAUTHORIZED,
+        "raw Authorization token must be revoked by logout"
     );
 }

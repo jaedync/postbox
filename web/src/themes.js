@@ -432,18 +432,23 @@ export const BUILTIN_THEMES = Object.freeze([
 ]);
 
 export const BUILTIN_THEME_BY_ID = Object.freeze(
-  Object.fromEntries(BUILTIN_THEMES.map((theme) => [theme.id, theme])),
+  Object.assign(
+    Object.create(null),
+    Object.fromEntries(BUILTIN_THEMES.map((theme) => [theme.id, theme])),
+  ),
 );
 
-export const THEME_PAIRS = Object.freeze({
-  "warm-paper": Object.freeze({ light: "warm-paper-light", dark: "warm-paper-dark" }),
-  catppuccin: Object.freeze({ light: "catppuccin-latte", dark: "catppuccin-mocha" }),
-  "tokyo-night-pair": Object.freeze({ light: "tokyo-night-day", dark: "tokyo-night" }),
-  "rose-pine-pair": Object.freeze({ light: "rose-pine-dawn", dark: "rose-pine" }),
-  gruvbox: Object.freeze({ light: "gruvbox-light", dark: "gruvbox-dark" }),
-  kanagawa: Object.freeze({ light: "kanagawa-lotus", dark: "kanagawa-wave" }),
-  solarized: Object.freeze({ light: "solarized-light", dark: "solarized-dark" }),
-});
+export const THEME_PAIRS = Object.freeze(
+  Object.assign(Object.create(null), {
+    "warm-paper": Object.freeze({ light: "warm-paper-light", dark: "warm-paper-dark" }),
+    catppuccin: Object.freeze({ light: "catppuccin-latte", dark: "catppuccin-mocha" }),
+    "tokyo-night-pair": Object.freeze({ light: "tokyo-night-day", dark: "tokyo-night" }),
+    "rose-pine-pair": Object.freeze({ light: "rose-pine-dawn", dark: "rose-pine" }),
+    gruvbox: Object.freeze({ light: "gruvbox-light", dark: "gruvbox-dark" }),
+    kanagawa: Object.freeze({ light: "kanagawa-lotus", dark: "kanagawa-wave" }),
+    solarized: Object.freeze({ light: "solarized-light", dark: "solarized-dark" }),
+  }),
+);
 
 // ---------------------------------------------------------------------------
 // Scheme Validation & Normalization
@@ -715,30 +720,59 @@ function buildSchemeFromParsed(colors, name) {
   });
 }
 
-const ITERM_COLOR_KEY_MAP = Object.freeze({
-  "Background Color": "background",
-  "Foreground Color": "foreground",
-  "Cursor Color": "cursor",
-  "Selection Color": "selectionBackground",
-});
+const ITERM_COLOR_KEY_MAP = Object.freeze(
+  Object.assign(Object.create(null), {
+    "Background Color": "background",
+    "Foreground Color": "foreground",
+    "Cursor Color": "cursor",
+    "Selection Color": "selectionBackground",
+  }),
+);
 
 /**
- * Parse a macOS .itermcolors XML plist without DOMParser or eval.
+ * Strip delimited XML sections (comments, processing instructions, DOCTYPE) in linear O(n) time
+ * with zero regex backtracking. Rejects unterminated delimiters immediately.
+ */
+function stripXmlDelimited(source, openToken, closeToken, caseInsensitive = false) {
+  const haystack = caseInsensitive ? source.toLowerCase() : source;
+  const openNeedle = caseInsensitive ? openToken.toLowerCase() : openToken;
+  const closeNeedle = caseInsensitive ? closeToken.toLowerCase() : closeToken;
+  const parts = [];
+  let pos = 0;
+  while (pos < source.length) {
+    const start = haystack.indexOf(openNeedle, pos);
+    if (start === -1) {
+      parts.push(source.slice(pos));
+      break;
+    }
+    if (start > pos) {
+      parts.push(source.slice(pos, start));
+    }
+    const end = haystack.indexOf(closeNeedle, start + openNeedle.length);
+    if (end === -1) {
+      throw new ThemeValidationError(`Unterminated XML section starting with ${openToken}`);
+    }
+    pos = end + closeNeedle.length;
+  }
+  return parts.join("");
+}
+
+/**
+ * Parse a macOS .itermcolors XML plist without DOMParser, eval, or backtracking regexes.
  */
 export function parseItermColorsXml(xmlText, fallbackName = "Imported iTerm Theme") {
   checkUntrustedInput(xmlText);
-  const cleaned = xmlText
-    .replace(/^\uFEFF/, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<\?xml[\s\S]*?\?>/gi, "")
-    .replace(/<!DOCTYPE[\s\S]*?>/gi, "")
-    .trim();
+  let cleaned = xmlText.startsWith("\uFEFF") ? xmlText.slice(1) : xmlText;
+  cleaned = stripXmlDelimited(cleaned, "<!--", "-->", false);
+  cleaned = stripXmlDelimited(cleaned, "<?xml", "?>", true);
+  cleaned = stripXmlDelimited(cleaned, "<!DOCTYPE", ">", true);
+  cleaned = cleaned.trim();
 
-  if (!/<plist\b/i.test(cleaned) || !/<dict\b/i.test(cleaned)) {
+  const lowerCleaned = cleaned.toLowerCase();
+  if (!lowerCleaned.includes("<plist") || !lowerCleaned.includes("<dict")) {
     throw new ThemeValidationError("Invalid .itermcolors XML: missing <plist> or <dict>");
   }
 
-  const tagRe = /<\s*(\/?)\s*([a-zA-Z0-9_-]+)(?:\s+[^>]*)?(\/?)\s*>/g;
   const colors = {
     background: null,
     foreground: null,
@@ -754,11 +788,46 @@ export function parseItermColorsXml(xmlText, fallbackName = "Imported iTerm Them
   let openLeafTag = null;
   let openLeafStart = -1;
 
-  for (let match = tagRe.exec(cleaned); match !== null; match = tagRe.exec(cleaned)) {
-    const isClose = match[1] === "/";
-    const tag = match[2].toLowerCase();
-    const isSelfClose = match[3] === "/";
+  let pos = 0;
+  while (pos < cleaned.length) {
+    const lt = cleaned.indexOf("<", pos);
+    if (lt === -1) break;
+    const gt = cleaned.indexOf(">", lt + 1);
+    if (gt === -1) {
+      throw new ThemeValidationError("Unterminated XML tag in .itermcolors file");
+    }
+    pos = gt + 1;
 
+    const rawInside = cleaned.slice(lt + 1, gt).trim();
+    if (!rawInside || rawInside.startsWith("!") || rawInside.startsWith("?")) {
+      continue;
+    }
+
+    let cursor = rawInside;
+    const isClose = cursor.startsWith("/");
+    if (isClose) {
+      cursor = cursor.slice(1).trimStart();
+    }
+    const isSelfClose = !isClose && cursor.endsWith("/");
+    if (isSelfClose) {
+      cursor = cursor.slice(0, -1).trimEnd();
+    }
+
+    let nameEnd = 0;
+    while (nameEnd < cursor.length) {
+      const code = cursor.charCodeAt(nameEnd);
+      const isNameChar =
+        (code >= 48 && code <= 57) || // 0-9
+        (code >= 65 && code <= 90) || // A-Z
+        (code >= 97 && code <= 122) || // a-z
+        code === 45 || // -
+        code === 95; // _
+      if (!isNameChar) break;
+      nameEnd += 1;
+    }
+    if (nameEnd === 0) continue;
+
+    const tag = cursor.slice(0, nameEnd).toLowerCase();
     if (isSelfClose) continue;
 
     if (!isClose) {
@@ -773,7 +842,7 @@ export function parseItermColorsXml(xmlText, fallbackName = "Imported iTerm Them
         }
       } else if (tag === "key" || tag === "real" || tag === "integer" || tag === "string") {
         openLeafTag = tag;
-        openLeafStart = match.index + match[0].length;
+        openLeafStart = gt + 1;
       }
       continue;
     }
@@ -787,7 +856,9 @@ export function parseItermColorsXml(xmlText, fallbackName = "Imported iTerm Them
             clampUnit(entryRgb.g) * 255,
             clampUnit(entryRgb.b) * 255,
           );
-          const mappedField = ITERM_COLOR_KEY_MAP[currentTopKey];
+          const mappedField = Object.hasOwn(ITERM_COLOR_KEY_MAP, currentTopKey)
+            ? ITERM_COLOR_KEY_MAP[currentTopKey]
+            : null;
           if (mappedField) {
             colors[mappedField] = hex;
           } else {
@@ -809,7 +880,7 @@ export function parseItermColorsXml(xmlText, fallbackName = "Imported iTerm Them
     }
 
     if (openLeafTag === tag && openLeafStart >= 0) {
-      const rawContent = decodeXmlEntities(cleaned.slice(openLeafStart, match.index)).trim();
+      const rawContent = decodeXmlEntities(cleaned.slice(openLeafStart, lt)).trim();
       openLeafTag = null;
       openLeafStart = -1;
 
@@ -959,6 +1030,37 @@ export function parseTerminalThemeText(text, fallbackName = "Imported Theme") {
 // Closed Active Theme Resolution, DOM Application & Safe Persistence
 // ---------------------------------------------------------------------------
 
+const ALLOWED_THEME_TOKEN_KEYS = Object.freeze([
+  "--bg",
+  "--bg-subtle",
+  "--bg-hover",
+  "--bg-active",
+  "--fg",
+  "--fg-2",
+  "--fg-3",
+  "--line",
+  "--line-strong",
+  "--accent",
+  "--accent-ink",
+  "--accent-fill",
+  "--accent-on-fill",
+  "--accent-tint",
+  "--agent-tint",
+  "--agent-fg",
+  "--ok-bg",
+  "--ok-fg",
+  "--err-bg",
+  "--err-fg",
+  "--add-bg",
+  "--del-bg",
+  "--mark-bg",
+  "--mark-fg",
+  "--code-bg",
+  "--code-border",
+  "--code-fg",
+]);
+const STRICT_HEX6_RE = /^#[0-9a-fA-F]{6}$/;
+
 export function resolveActiveTheme({
   mode = "system",
   presetId = "warm-paper",
@@ -987,15 +1089,17 @@ export function resolveActiveTheme({
     }
   }
 
-  if (!scheme && typeof presetId === "string" && BUILTIN_THEME_BY_ID[presetId]) {
+  if (!scheme && typeof presetId === "string" && Object.hasOwn(BUILTIN_THEME_BY_ID, presetId)) {
     scheme = BUILTIN_THEME_BY_ID[presetId];
     source = "builtin";
   }
 
-  if (!scheme && typeof presetId === "string" && THEME_PAIRS[presetId]) {
+  if (!scheme && typeof presetId === "string" && Object.hasOwn(THEME_PAIRS, presetId)) {
     const targetId = THEME_PAIRS[presetId][effectiveAppearance];
-    scheme = BUILTIN_THEME_BY_ID[targetId];
-    source = "builtin";
+    if (Object.hasOwn(BUILTIN_THEME_BY_ID, targetId)) {
+      scheme = BUILTIN_THEME_BY_ID[targetId];
+      source = "builtin";
+    }
   }
 
   if (!scheme) {
@@ -1023,16 +1127,23 @@ export function applyThemeTokens(rootEl, compiled) {
     throw new ThemeValidationError("applyThemeTokens requires a compiled theme object");
   }
 
-  if (compiled.colorScheme) {
+  if (compiled.colorScheme !== undefined && compiled.colorScheme !== null) {
+    if (!THEME_APPEARANCE_SET.has(compiled.colorScheme)) {
+      throw new ThemeValidationError("Invalid colorScheme in compiled theme");
+    }
     rootEl.style.setProperty("color-scheme", compiled.colorScheme);
   }
-  for (const [key, value] of Object.entries(compiled)) {
-    if (key.startsWith("--") && typeof value === "string") {
-      rootEl.style.setProperty(key, value);
+  for (const key of ALLOWED_THEME_TOKEN_KEYS) {
+    if (!Object.hasOwn(compiled, key)) continue;
+    const value = compiled[key];
+    if (typeof value !== "string" || !STRICT_HEX6_RE.test(value)) {
+      throw new ThemeValidationError(`Invalid hex token value for ${key}`);
     }
+    rootEl.style.setProperty(key, value);
   }
   if (typeof rootEl.setAttribute === "function") {
-    rootEl.setAttribute("data-theme-id", String(compiled.id || ""));
+    const safeId = slugifyId(typeof compiled.id === "string" ? compiled.id : "");
+    rootEl.setAttribute("data-theme-id", safeId);
   }
   return compiled;
 }
