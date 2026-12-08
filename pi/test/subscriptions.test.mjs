@@ -530,12 +530,17 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   // 3. When pi-beta shuts down cleanly (`session_shutdown` -> POST /api/peers/disconnect),
   //    pi-alpha receives a reactive `ask_failed` follow-up turn immediately!
   const failAskId = "pi-hub-disconnect-ask";
-  const pendingAsk = alphaClient.ask({
-    to: "pi-beta",
-    text: "will you reply before shutdown?",
-    correlationId: failAskId,
-    timeoutMs: 15_000,
-  });
+  const pendingAskOutcome = alphaClient
+    .ask({
+      to: "pi-beta",
+      text: "will you reply before shutdown?",
+      correlationId: failAskId,
+      timeoutMs: 15_000,
+    })
+    .then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
   await alphaTools.get("postbox_subscribe_reply").execute("call-sub-fail", {
     ask_id: failAskId,
   });
@@ -544,13 +549,9 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   await new Promise((r) => setTimeout(r, 50));
   await betaHooks.get("session_shutdown")();
 
-  await assert.rejects(
-    () => pendingAsk,
-    (err) => {
-      assert.equal(err.code, "peer_offline");
-      return true;
-    },
-  );
+  const askOutcome = await pendingAskOutcome;
+  assert.equal(askOutcome.ok, false, "pending ask must fail when target disconnects");
+  assert.equal(askOutcome.error?.code, "peer_offline");
 
   await waitUntil(() =>
     alphaFollowUps.some(
