@@ -56,6 +56,7 @@ import {
   resolveActiveTheme,
   saveCustomTheme,
 } from "./themes.js";
+import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 
 const THEME_STORAGE_KEY = "postbox_theme";
 const THEME_PRESET_STORAGE_KEY = "postbox_theme_preset";
@@ -206,7 +207,22 @@ const params = new URLSearchParams(window.location.search);
 const demoMode = params.get("demo") === "1";
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
-const api = createApiClient({ demoMode });
+const uiVersion = createUiVersionController({
+  demoMode,
+  hasDraft: () => state.composerOpen || hasUnsavedFormDraft(document),
+  onUpdatePending: () => {
+    dispatch({
+      type: "NOTICE_INFO",
+      text: "A newer Postbox UI is ready.",
+      undo: { kind: "reload_ui" },
+    });
+  },
+});
+
+const api = createApiClient({
+  demoMode,
+  onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
+});
 const keyGuard = createKeyGuard();
 
 let state = createInitialState({
@@ -1081,6 +1097,8 @@ function scheduleSseRefresh(needsActivity) {
   }, 120);
 }
 
+let offlineVersionCheckTimer = null;
+
 function reconnectEvents() {
   if (typeof unsubscribeEvents === "function") {
     unsubscribeEvents();
@@ -1088,9 +1106,23 @@ function reconnectEvents() {
   }
   unsubscribeEvents = api.subscribeEvents({
     onConnecting: () => dispatch({ type: "SYNC_CONNECTING" }),
-    onLive: (cursor) => dispatch({ type: "SYNC_LIVE", cursor }),
+    onLive: (cursor) => {
+      if (offlineVersionCheckTimer !== null) {
+        window.clearTimeout(offlineVersionCheckTimer);
+        offlineVersionCheckTimer = null;
+      }
+      dispatch({ type: "SYNC_LIVE", cursor });
+    },
     onAuthRequired: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
-    onOffline: (error) => dispatch({ type: "SYNC_OFFLINE", error }),
+    onOffline: (error) => {
+      dispatch({ type: "SYNC_OFFLINE", error });
+      if (!demoMode && offlineVersionCheckTimer === null) {
+        offlineVersionCheckTimer = window.setTimeout(() => {
+          offlineVersionCheckTimer = null;
+          void uiVersion.checkServerVersionNow({ force: true });
+        }, 1800);
+      }
+    },
     onEvent: (_payload, eventName) => {
       if (
         eventName === "form_answered" ||
@@ -1297,6 +1329,11 @@ function renderHeader() {
       undoBtn.type = "button";
       undoBtn.addEventListener("click", () => void runRestoreThreads(undoIds));
       actions.append(undoBtn);
+    } else if (state.notice.tag === "Info" && state.notice.undo?.kind === "reload_ui") {
+      const reloadBtn = el("button", "btn btn-primary notice-undo-btn", "Refresh now");
+      reloadBtn.type = "button";
+      reloadBtn.addEventListener("click", () => uiVersion.reloadNow());
+      actions.append(reloadBtn);
     }
     const dismiss = el("button", "btn btn-quiet notice-dismiss", "Dismiss");
     dismiss.type = "button";
@@ -2033,6 +2070,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
           },
         });
         replyInput.value = "";
+        uiVersion.flushPendingIfIdle();
       } catch (err) {
         dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reply failed." });
       }

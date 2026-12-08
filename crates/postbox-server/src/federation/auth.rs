@@ -224,7 +224,9 @@ pub async fn auth_scope_middleware(
         if !is_public_api_route(&method, &path) {
             return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
         }
-        return Ok(next.run(req).await);
+        let mut resp = next.run(req).await;
+        crate::web_assets::attach_ui_version_header(&mut resp);
+        return Ok(resp);
     }
 
     let used_cookie_auth = !req.headers().contains_key(axum::http::header::AUTHORIZATION)
@@ -271,7 +273,9 @@ pub async fn auth_scope_middleware(
         }
     }
 
-    Ok(next.run(req).await)
+    let mut resp = next.run(req).await;
+    crate::web_assets::attach_ui_version_header(&mut resp);
+    Ok(resp)
 }
 
 /// `POST /api/events/ticket`: mint a short-lived ticket for browser `EventSource` on `/api/events` and `/api/wait`.

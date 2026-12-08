@@ -657,8 +657,16 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
     }
 }
 
-async fn healthz() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "service": "postbox" }))
+async fn healthz() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut resp = Json(serde_json::json!({
+        "status": "ok",
+        "service": "postbox",
+        "ui_version": web_assets::ui_version(),
+    }))
+    .into_response();
+    web_assets::attach_ui_version_header(&mut resp);
+    resp
 }
 
 async fn list_threads(

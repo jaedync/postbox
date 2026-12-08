@@ -1,0 +1,135 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  RELOAD_GUARD_COOLDOWN_MS,
+  UI_VERSION_HEADER,
+  UI_VERSION_PLACEHOLDER,
+  createUiVersionController,
+  isValidUiVersion,
+  shouldAllowAutoReload,
+} from "../src/ui-version.js";
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  };
+}
+
+test("isValidUiVersion rejects placeholder, empty, and malformed values", () => {
+  assert.equal(isValidUiVersion(UI_VERSION_PLACEHOLDER), false);
+  assert.equal(isValidUiVersion(""), false);
+  assert.equal(isValidUiVersion("short"), false);
+  assert.equal(isValidUiVersion("bad version with spaces"), false);
+  assert.equal(isValidUiVersion("0123456789abcdef"), true);
+  assert.equal(isValidUiVersion("v0.7.1-a1b2c3d4"), true);
+});
+
+test("createUiVersionController ignores matching version and auto-reloads once on newer server version", () => {
+  const storage = createMemoryStorage();
+  let reloads = 0;
+  let nowMs = 1_700_000_000_000;
+
+  const ctrl = createUiVersionController({
+    bootedVersion: "aaaaaaaa11111111",
+    storage,
+    hasDraft: () => false,
+    reload: () => {
+      reloads += 1;
+    },
+    now: () => nowMs,
+  });
+
+  assert.deepEqual(ctrl.observeServerVersion("aaaaaaaa11111111"), { action: "up_to_date" });
+  assert.equal(reloads, 0);
+
+  const res = ctrl.observeServerVersion("bbbbbbbb22222222");
+  assert.equal(res.action, "reloading");
+  assert.equal(reloads, 1);
+
+  // Simulate a stale cached page booting back with the old version within the 30s cooldown:
+  // the reload loop guard must defer instead of looping infinitely.
+  const pendingCalls = [];
+  const secondBoot = createUiVersionController({
+    bootedVersion: "aaaaaaaa11111111",
+    storage,
+    hasDraft: () => false,
+    onUpdatePending: (ver, info) => pendingCalls.push({ ver, info }),
+    reload: () => {
+      reloads += 1;
+    },
+    now: () => nowMs + 5_000,
+  });
+
+  const guarded = secondBoot.observeServerVersion("bbbbbbbb22222222");
+  assert.equal(guarded.action, "deferred");
+  assert.equal(guarded.reason, "loop_guarded");
+  assert.equal(reloads, 1);
+  assert.deepEqual(pendingCalls, [{ ver: "bbbbbbbb22222222", info: { loopGuarded: true } }]);
+
+  // Once the cooldown expires, auto-reload is allowed again.
+  const decisionAfter = shouldAllowAutoReload({
+    bootedVersion: "aaaaaaaa11111111",
+    serverVersion: "bbbbbbbb22222222",
+    guard: { targetVersion: "bbbbbbbb22222222", at: nowMs },
+    nowMs: nowMs + RELOAD_GUARD_COOLDOWN_MS + 1,
+  });
+  assert.equal(decisionAfter.reload, true);
+});
+
+test("createUiVersionController defers reload while user has unsaved draft and flushes once idle", () => {
+  const storage = createMemoryStorage();
+  let draftActive = true;
+  let reloads = 0;
+  const notices = [];
+
+  const ctrl = createUiVersionController({
+    bootedVersion: "11111111aaaaaaaa",
+    storage,
+    hasDraft: () => draftActive,
+    onUpdatePending: (ver, info) => notices.push({ ver, info }),
+    reload: () => {
+      reloads += 1;
+    },
+  });
+
+  const deferred = ctrl.observeServerVersion("22222222bbbbbbbb");
+  assert.equal(deferred.action, "deferred");
+  assert.equal(deferred.reason, "unsaved_draft");
+  assert.equal(reloads, 0);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].info.loopGuarded, false);
+  assert.equal(ctrl.flushPendingIfIdle(), false);
+
+  draftActive = false;
+  assert.equal(ctrl.flushPendingIfIdle(), true);
+  assert.equal(reloads, 1);
+});
+
+test("checkServerVersionNow polls /healthz header and triggers reload when newer", async () => {
+  const storage = createMemoryStorage();
+  let reloads = 0;
+  const ctrl = createUiVersionController({
+    bootedVersion: "aaaa000011112222",
+    storage,
+    hasDraft: () => false,
+    reload: () => {
+      reloads += 1;
+    },
+    fetchImpl: async (url) => {
+      assert.equal(url, "/healthz");
+      return {
+        ok: true,
+        headers: new Headers({ [UI_VERSION_HEADER]: "ffff999988887777" }),
+        json: async () => ({ status: "ok", ui_version: "ffff999988887777" }),
+      };
+    },
+  });
+
+  const seen = await ctrl.checkServerVersionNow({ force: true });
+  assert.equal(seen, "ffff999988887777");
+  assert.equal(reloads, 1);
+});

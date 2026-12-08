@@ -833,3 +833,73 @@ async fn cookie_csrf_protection_destructive_get_block_raw_logout_and_rightmost_p
         "raw Authorization token must be revoked by logout"
     );
 }
+
+#[tokio::test]
+async fn ui_version_fingerprint_propagates_across_index_healthz_api_and_sse_hello() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    let (_, human_tok) = store
+        .issue_scoped_token("human", "owner", "web-ver", 1_700_000_000)
+        .unwrap();
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(state);
+
+    // 1. /healthz exposes ui_version in JSON and X-Postbox-UI-Version header.
+    let (st_h, hdrs_h, body_h) = json_req(&app, "GET", "/healthz", &[], None).await;
+    assert_eq!(st_h, StatusCode::OK);
+    let ui_ver = body_h["ui_version"]
+        .as_str()
+        .expect("healthz must include ui_version")
+        .to_string();
+    assert_eq!(ui_ver.len(), 16);
+    assert!(ui_ver.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        hdrs_h
+            .get("x-postbox-ui-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(ui_ver.as_str())
+    );
+
+    // 2. Authenticated GET / injects the exact ui_version into <meta name="postbox-ui-version"> and header.
+    let cookie = format!("postbox_session={human_tok}");
+    let (st_idx, hdrs_idx, html) = raw_req(&app, "GET", "/", &[("cookie", &cookie)], None).await;
+    assert_eq!(st_idx, StatusCode::OK);
+    assert!(html.contains(&format!(
+        "<meta name=\"postbox-ui-version\" content=\"{ui_ver}\">"
+    )));
+    assert!(!html.contains("__POSTBOX_UI_VERSION__"));
+    assert_eq!(
+        hdrs_idx
+            .get("x-postbox-ui-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(ui_ver.as_str())
+    );
+
+    // 3. Authenticated API responses carry X-Postbox-UI-Version.
+    let auth = format!("Bearer {human_tok}");
+    let (st_api, hdrs_api, _) =
+        json_req(&app, "GET", "/api/threads", &[("authorization", &auth)], None).await;
+    assert_eq!(st_api, StatusCode::OK);
+    assert_eq!(
+        hdrs_api
+            .get("x-postbox-ui-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(ui_ver.as_str())
+    );
+
+    // 4. SSE stream response carries X-Postbox-UI-Version header without injecting synthetic events.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/events")
+        .header(header::AUTHORIZATION, &auth)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-postbox-ui-version")
+            .and_then(|v| v.to_str().ok()),
+        Some(ui_ver.as_str())
+    );
+}

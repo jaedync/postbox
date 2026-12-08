@@ -734,6 +734,24 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(landingAudit.hasManifest, true);
   assert.equal(landingAudit.hasAppleIcon, true);
   assert.equal(landingAudit.leaksInternal, false, "Opaque landing page must not leak internal workspace structure");
+  const gateBefore = await page.locator(".gate").boundingBox();
+  await page.locator("#signin-btn").click();
+  await page.waitForFunction(() => document.getElementById("signin-error")?.textContent?.trim().length > 0);
+  const gateAfter = await page.locator(".gate").boundingBox();
+  assert.equal(
+    Math.round(gateBefore.height),
+    Math.round(gateAfter.height),
+    `Landing card must not reflow when error appears (${gateBefore.height} vs ${gateAfter.height})`,
+  );
+  assert.equal(
+    Math.round(gateBefore.y),
+    Math.round(gateAfter.y),
+    `Landing card must not jump vertically when error appears (${gateBefore.y} vs ${gateAfter.y})`,
+  );
+  await page.evaluate(() => {
+    const el = document.getElementById("signin-error");
+    if (el) el.textContent = "";
+  });
   await page.screenshot({ path: path.join(SHOTS_DIR, "14-opaque-landing-desktop.png") });
 
   await context.close();

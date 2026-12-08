@@ -1,16 +1,19 @@
 //! Embedded static Web PWA assets served directly from the single `postbox` binary,
 //! plus validated public-domain museum watercolor images from `<data_dir>/paintings`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
-use crate::federation::AuthContext;
+use crate::federation::{sha256_hex, AuthContext};
 use crate::{AppState, ServerMode};
+
+pub const UI_VERSION_HEADER: HeaderName = HeaderName::from_static("x-postbox-ui-version");
+const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const LANDING_HTML: &str = include_str!("../../../web/landing.html");
@@ -40,6 +43,52 @@ const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js")
 const SRC_THEMES_JS: &str = include_str!("../../../web/src/themes.js");
 const SRC_MOTION_JS: &str = include_str!("../../../web/src/motion.js");
 const SRC_PROFILE_POPOVER_JS: &str = include_str!("../../../web/src/profile-popover.js");
+const SRC_UI_VERSION_JS: &str = include_str!("../../../web/src/ui-version.js");
+
+/// Deterministic 16-hex fingerprint over all embedded Web UI assets.
+/// Changes automatically whenever any HTML, CSS, or JS file in `web/` changes.
+pub fn ui_version() -> &'static str {
+    static UI_VER: OnceLock<String> = OnceLock::new();
+    UI_VER.get_or_init(|| {
+        let mut combined = Vec::with_capacity(256 * 1024);
+        for chunk in [
+            INDEX_HTML,
+            STYLES_CSS,
+            SRC_APP_JS,
+            SRC_API_JS,
+            SRC_STATE_JS,
+            SRC_RENDERERS_JS,
+            SRC_CALM_JS,
+            SRC_CALM_PICK_JS,
+            SRC_PAINTINGS_JS,
+            SRC_PALETTE_JS,
+            SRC_DIFF_JS,
+            SRC_TAP_GUARD_JS,
+            SRC_AVATARS_JS,
+            SRC_AGENTS_VIEW_JS,
+            SRC_THEMES_JS,
+            SRC_MOTION_JS,
+            SRC_PROFILE_POPOVER_JS,
+            SRC_UI_VERSION_JS,
+        ] {
+            combined.extend_from_slice(chunk.as_bytes());
+            combined.push(0);
+        }
+        let digest = sha256_hex(&combined);
+        digest[..16].to_string()
+    })
+}
+
+fn rendered_index_html() -> &'static str {
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    RENDERED.get_or_init(|| INDEX_HTML.replace(UI_VERSION_PLACEHOLDER, ui_version()))
+}
+
+pub fn attach_ui_version_header(resp: &mut Response) {
+    if let Ok(val) = HeaderValue::from_str(ui_version()) {
+        resp.headers_mut().insert(UI_VERSION_HEADER, val);
+    }
+}
 const FONT_INSTRUMENT_SANS: &[u8] = include_bytes!("../../../web/fonts/instrument-sans-latin.woff2");
 const FONT_IBM_PLEX_MONO_400: &[u8] =
     include_bytes!("../../../web/fonts/ibm-plex-mono-400-latin.woff2");
@@ -170,11 +219,14 @@ async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         if !is_web_authenticated(&state, &headers) {
             return landing_html_response();
         }
-        let mut resp = static_response(INDEX_HTML, "text/html; charset=utf-8");
+        let mut resp = static_response(rendered_index_html(), "text/html; charset=utf-8");
         apply_private_auth_cache_headers(&mut resp, "no-store");
+        attach_ui_version_header(&mut resp);
         return resp;
     }
-    static_response(INDEX_HTML, "text/html; charset=utf-8")
+    let mut resp = static_response(rendered_index_html(), "text/html; charset=utf-8");
+    attach_ui_version_header(&mut resp);
+    resp
 }
 
 async fn styles_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -256,6 +308,7 @@ async fn src_js(
         "themes.js" => SRC_THEMES_JS,
         "motion.js" => SRC_MOTION_JS,
         "profile-popover.js" => SRC_PROFILE_POPOVER_JS,
+        "ui-version.js" => SRC_UI_VERSION_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     let mut resp = static_response(body, "application/javascript; charset=utf-8");

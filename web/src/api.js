@@ -944,6 +944,7 @@ export function createApiClient({
   getToken = loadStoredToken,
   fetchImpl = null,
   EventSourceImpl = null,
+  onServerUiVersion = null,
 } = {}) {
   if (demoMode) {
     const db = buildDemoFixtures();
@@ -1468,12 +1469,21 @@ export function createApiClient({
     return headers;
   }
 
+  function notifyUiVersionFromResponse(res) {
+    if (typeof onServerUiVersion !== "function") return;
+    const ver = res?.headers?.get?.("x-postbox-ui-version");
+    if (ver) {
+      onServerUiVersion(ver);
+    }
+  }
+
   async function requestJson(path, options = {}) {
     const res = await doFetch(`${baseUrl}${path}`, {
       credentials: "same-origin",
       ...options,
       headers: { ...authHeaders(), ...(options.headers || {}) },
     });
+    notifyUiVersionFromResponse(res);
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
@@ -1487,6 +1497,7 @@ export function createApiClient({
       headers: authHeaders(),
       body: JSON.stringify({}),
     });
+    notifyUiVersionFromResponse(res);
     if (res.status === 404 || res.status === 405) {
       return null;
     }
@@ -1883,6 +1894,16 @@ export function createApiClient({
           onLive?.(cursor);
         };
         es.onmessage = handleEvent;
+        es.addEventListener("hello", (ev) => {
+          try {
+            const payload = JSON.parse(ev.data);
+            if (typeof payload?.ui_version === "string" && typeof onServerUiVersion === "function") {
+              onServerUiVersion(payload.ui_version);
+            }
+          } catch {
+            // Ignore malformed hello payloads.
+          }
+        });
         for (const name of SSE_EVENT_NAMES) {
           es.addEventListener(name, handleEvent);
         }

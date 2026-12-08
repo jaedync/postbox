@@ -1,7 +1,7 @@
 // Postbox Web PWA service worker: caches only public fonts and brand icons.
 // Authenticated HTML, JS bundles, styles, paintings, and API routes remain strictly network-only.
 
-const CACHE_NAME = "postbox-pwa-v10";
+const CACHE_NAME = "postbox-pwa-v11";
 const PUBLIC_ASSETS = [
   "./manifest.webmanifest",
   "./favicon.ico",
