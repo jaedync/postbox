@@ -369,6 +369,94 @@ fn is_numbered_variant(handle: &str, base: &str) -> bool {
     numbered_variant_index(handle, base).is_some()
 }
 
+/// Grace period before an unreferenced handle absent from active/offline memory maps may be reclaimed.
+/// Prevents concurrent `register_peer` TOCTOU races and protects stateless `/api/me` callers.
+pub const HANDLE_RECLAIM_GRACE_SECS: u64 = 15;
+
+fn extract_peer_suffix(principal_id: &str) -> &str {
+    principal_id
+        .rsplit_once("::")
+        .map(|(_, peer)| peer)
+        .unwrap_or(principal_id)
+}
+
+fn extract_peer_short_name(peer_suffix: &str) -> &str {
+    peer_suffix
+        .split_once('@')
+        .map(|(short, _)| short)
+        .unwrap_or(peer_suffix)
+}
+
+fn collect_json_strings(val: &serde_json::Value, out: &mut HashSet<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if !s.is_empty() {
+                out.insert(s.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for value in map.values() {
+                collect_json_strings(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Load all durable principal/handle/peer identifiers referenced across SQLite in one linear pass
+/// so batch pruning runs in `O(tables + candidates)` instead of `O(candidates * tables)`.
+fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>, StoreError> {
+    let mut tokens = HashSet::new();
+    let direct_queries = [
+        "SELECT DISTINCT principal_id FROM tokens",
+        "SELECT DISTINCT author FROM messages",
+        "SELECT DISTINCT principal_id FROM message_reactions",
+        "SELECT DISTINCT handle FROM message_reactions",
+        "SELECT DISTINCT principal_id FROM thread_reads",
+        "SELECT DISTINCT handle FROM thread_reads",
+        "SELECT DISTINCT delivered_to FROM form_deliveries WHERE delivered_to IS NOT NULL",
+        "SELECT DISTINCT picked_up_by FROM form_deliveries WHERE picked_up_by IS NOT NULL",
+        "SELECT DISTINCT delivered_to_handle FROM form_deliveries WHERE delivered_to_handle IS NOT NULL",
+        "SELECT DISTINCT picked_up_by_handle FROM form_deliveries WHERE picked_up_by_handle IS NOT NULL",
+        "SELECT DISTINCT from_peer FROM peer_traffic WHERE from_peer IS NOT NULL",
+        "SELECT DISTINCT to_peer FROM peer_traffic WHERE to_peer IS NOT NULL",
+        "SELECT DISTINCT from_handle FROM peer_traffic WHERE from_handle IS NOT NULL",
+        "SELECT DISTINCT to_handle FROM peer_traffic WHERE to_handle IS NOT NULL",
+        "SELECT DISTINCT actor FROM audit",
+        "SELECT DISTINCT author FROM artifacts",
+        "SELECT DISTINCT author FROM artifact_revisions",
+        "SELECT DISTINCT author FROM artifact_comments",
+        "SELECT DISTINCT principal_id FROM answers",
+        "SELECT DISTINCT principal_id FROM push_subscriptions",
+    ];
+    for sql in direct_queries {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let val = row?;
+            if !val.is_empty() {
+                tokens.insert(val);
+            }
+        }
+    }
+
+    let mut thread_stmt = conn.prepare_cached("SELECT state_json FROM threads")?;
+    let thread_rows = thread_stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in thread_rows {
+        let raw = row?;
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            collect_json_strings(&parsed, &mut tokens);
+        }
+    }
+
+    Ok(tokens)
+}
+
 /// Return `true` only when `principal_id` is an `agent` handle with zero durable references
 /// across every table in SQLite. Human handles and issued token principals always return `false`.
 pub fn is_handle_unreferenced_on_conn(
@@ -387,22 +475,21 @@ pub fn is_handle_unreferenced_on_conn(
         return Ok(false);
     }
 
-    let peer_suffix = principal_id
-        .rsplit_once("::")
-        .map(|(_, peer)| peer)
-        .unwrap_or(principal_id);
+    let peer_suffix = extract_peer_suffix(principal_id);
+    let peer_short = extract_peer_short_name(peer_suffix);
     // Quote values so JSON string matching in `threads.state_json` never false-matches
     // unrelated identifiers that share a prefix (for example `agy` inside `agy-9c50@host-a`).
     let quoted_pid = format!("\"{principal_id}\"");
     let quoted_handle = format!("\"{handle}\"");
     let quoted_peer = format!("\"{peer_suffix}\"");
+    let quoted_short = format!("\"{peer_short}\"");
 
-    let referenced: i64 = conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT
             EXISTS(SELECT 1 FROM tokens WHERE principal_id = ?1)
          OR EXISTS(SELECT 1 FROM messages WHERE author = ?1 OR author = ?2)
-         OR EXISTS(SELECT 1 FROM message_reactions WHERE principal_id = ?1)
-         OR EXISTS(SELECT 1 FROM thread_reads WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM message_reactions WHERE principal_id = ?1 OR handle = ?2)
+         OR EXISTS(SELECT 1 FROM thread_reads WHERE principal_id = ?1 OR handle = ?2)
          OR EXISTS(SELECT 1 FROM form_deliveries WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
          OR EXISTS(SELECT 1 FROM peer_traffic WHERE from_peer = ?1 OR to_peer = ?1 OR from_peer = ?3 OR to_peer = ?3 OR from_handle = ?2 OR to_handle = ?2)
          OR EXISTS(SELECT 1 FROM audit WHERE actor = ?1)
@@ -411,7 +498,9 @@ pub fn is_handle_unreferenced_on_conn(
          OR EXISTS(SELECT 1 FROM artifact_comments WHERE author = ?1)
          OR EXISTS(SELECT 1 FROM answers WHERE principal_id = ?1)
          OR EXISTS(SELECT 1 FROM push_subscriptions WHERE principal_id = ?1)
-         OR EXISTS(SELECT 1 FROM threads WHERE instr(state_json, ?4) > 0 OR instr(state_json, ?5) > 0 OR instr(state_json, ?6) > 0)",
+         OR EXISTS(SELECT 1 FROM threads WHERE instr(state_json, ?4) > 0 OR instr(state_json, ?5) > 0 OR instr(state_json, ?6) > 0 OR instr(state_json, ?7) > 0)",
+    )?;
+    let referenced: i64 = stmt.query_row(
         params![
             principal_id,
             handle,
@@ -419,10 +508,23 @@ pub fn is_handle_unreferenced_on_conn(
             quoted_pid,
             quoted_handle,
             quoted_peer,
+            quoted_short,
         ],
         |r| r.get(0),
     )?;
     Ok(referenced == 0)
+}
+
+fn touch_agent_handle_created_at(
+    conn: &Connection,
+    principal_id: &str,
+    now: u64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE handles SET created_at = MAX(created_at, ?2) WHERE principal_id = ?1 AND via = 'agent'",
+        params![principal_id, now as i64],
+    )?;
+    Ok(())
 }
 
 fn try_claim_or_reclaim_candidate(
@@ -430,21 +532,27 @@ fn try_claim_or_reclaim_candidate(
     principal_id: &str,
     candidate: &str,
     active_principals: &HashSet<String>,
+    offline_principals: &HashSet<String>,
     now: u64,
 ) -> Result<Option<String>, StoreError> {
-    let owner: Option<(String, String)> = conn
+    let owner: Option<(String, String, i64)> = conn
         .query_row(
-            "SELECT principal_id, via FROM handles WHERE handle = ?1",
+            "SELECT principal_id, via, created_at FROM handles WHERE handle = ?1",
             params![candidate],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((other, other_via)) = owner {
+    if let Some((other, other_via, other_created_at)) = owner {
         if other == principal_id {
+            touch_agent_handle_created_at(conn, principal_id, now)?;
             return Ok(Some(candidate.to_string()));
         }
+        let explicitly_offline = offline_principals.contains(&other);
+        let past_grace = (other_created_at.max(0) as u64)
+            <= now.saturating_sub(HANDLE_RECLAIM_GRACE_SECS);
         if other_via != "agent"
             || active_principals.contains(&other)
+            || (!explicitly_offline && !past_grace)
             || !is_handle_unreferenced_on_conn(conn, &other, candidate)?
         {
             return Ok(None);
@@ -460,7 +568,7 @@ fn try_claim_or_reclaim_candidate(
     match conn.execute(
         "INSERT INTO handles(principal_id, handle, via, created_at)
          VALUES(?1, ?2, 'agent', ?3)
-         ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle",
+         ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle, created_at = MAX(handles.created_at, excluded.created_at)",
         params![principal_id, candidate, now as i64],
     ) {
         Ok(_) => Ok(Some(candidate.to_string())),
@@ -478,6 +586,7 @@ fn ensure_agent_handle_reclaiming_on_conn(
     principal_id: &str,
     preferred_name: Option<&str>,
     active_principals: &HashSet<String>,
+    offline_principals: &HashSet<String>,
     now: u64,
 ) -> Result<String, StoreError> {
     let existing: Option<(String, String)> = conn
@@ -498,10 +607,12 @@ fn ensure_agent_handle_reclaiming_on_conn(
     let try_upgrade_numbered =
         |cur: &str, base: &str, use_candidate_fn: bool| -> Result<String, StoreError> {
             let Some(cur_num) = numbered_variant_index(cur, base) else {
+                touch_agent_handle_created_at(conn, principal_id, now)?;
                 return Ok(cur.to_string());
             };
             // Preserve historical handle immutability once this principal has durable activity.
             if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
+                touch_agent_handle_created_at(conn, principal_id, now)?;
                 return Ok(cur.to_string());
             }
             let upper = cur_num.saturating_sub(1).max(1);
@@ -518,22 +629,30 @@ fn ensure_agent_handle_reclaiming_on_conn(
                     principal_id,
                     &candidate,
                     active_principals,
+                    offline_principals,
                     now,
                 )? {
                     return Ok(claimed);
                 }
             }
+            touch_agent_handle_created_at(conn, principal_id, now)?;
             Ok(cur.to_string())
         };
 
     if let Some(base) = preferred_name.and_then(sanitize_agent_display_name) {
         if existing_handle.as_deref() == Some(base.as_str()) {
+            touch_agent_handle_created_at(conn, principal_id, now)?;
             return Ok(base);
         }
-        if let Some(ref cur) = existing_handle
-            && is_numbered_variant(cur, &base)
-        {
-            return try_upgrade_numbered(cur, &base, false);
+        if let Some(ref cur) = existing_handle {
+            if is_numbered_variant(cur, &base) {
+                return try_upgrade_numbered(cur, &base, false);
+            }
+            // Preserve historical handle immutability once this principal has durable activity.
+            if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
+                touch_agent_handle_created_at(conn, principal_id, now)?;
+                return Ok(cur.clone());
+            }
         }
         for attempt in 0u32..4096 {
             let candidate = if attempt == 0 {
@@ -546,6 +665,7 @@ fn ensure_agent_handle_reclaiming_on_conn(
                 principal_id,
                 &candidate,
                 active_principals,
+                offline_principals,
                 now,
             )? {
                 return Ok(claimed);
@@ -563,6 +683,7 @@ fn ensure_agent_handle_reclaiming_on_conn(
         if is_numbered_variant(cur, &derived_base) {
             return try_upgrade_numbered(cur, &derived_base, true);
         }
+        touch_agent_handle_created_at(conn, principal_id, now)?;
         return Ok(cur.clone());
     }
 
@@ -573,6 +694,7 @@ fn ensure_agent_handle_reclaiming_on_conn(
             principal_id,
             &candidate,
             active_principals,
+            offline_principals,
             now,
         )? {
             return Ok(claimed);
@@ -886,6 +1008,27 @@ impl Store {
         active_principals: &HashSet<String>,
         now: u64,
     ) -> Result<String, StoreError> {
+        let empty = HashSet::new();
+        self.upsert_agent_handle_reclaiming_with_offline(
+            principal_id,
+            preferred_name,
+            active_principals,
+            &empty,
+            now,
+        )
+    }
+
+    /// Variant of [`Store::upsert_agent_handle_reclaiming`] that also accepts `offline_principals`
+    /// (explicitly disconnected or timed-out offline peers in memory that may be reclaimed
+    /// immediately, while principals absent from memory wait for [`HANDLE_RECLAIM_GRACE_SECS`]).
+    pub fn upsert_agent_handle_reclaiming_with_offline(
+        &self,
+        principal_id: &str,
+        preferred_name: Option<&str>,
+        active_principals: &HashSet<String>,
+        offline_principals: &HashSet<String>,
+        now: u64,
+    ) -> Result<String, StoreError> {
         self.conn
             .execute_batch("SAVEPOINT upsert_agent_handle_reclaiming")?;
         let res = ensure_agent_handle_reclaiming_on_conn(
@@ -893,6 +1036,7 @@ impl Store {
             principal_id,
             preferred_name,
             active_principals,
+            offline_principals,
             now,
         );
         match res {
@@ -911,7 +1055,8 @@ impl Store {
     }
 
     /// Delete stale unreferenced `via = 'agent'` rows older than `min_age_secs` whose `principal_id`
-    /// is not in `active_principals`. Executes atomically in one `SAVEPOINT` and returns deleted count.
+    /// is not in `active_principals`. Executes in one linear pass over referenced tables inside a
+    /// `SAVEPOINT` and returns deleted count.
     pub fn prune_unreferenced_ephemeral_handles(
         &self,
         active_principals: &HashSet<String>,
@@ -923,7 +1068,7 @@ impl Store {
             .execute_batch("SAVEPOINT prune_unreferenced_ephemeral_handles")?;
         let res: Result<usize, StoreError> = (|| {
             let candidates: Vec<(String, String)> = {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = self.conn.prepare_cached(
                     "SELECT principal_id, handle
                      FROM handles
                      WHERE via = 'agent' AND created_at <= ?1
@@ -935,17 +1080,29 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?
             };
 
+            if candidates.is_empty() {
+                return Ok(0);
+            }
+
+            let referenced_tokens = collect_referenced_agent_tokens(&self.conn)?;
+            let mut del_stmt = self.conn.prepare_cached(
+                "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
+            )?;
             let mut deleted = 0usize;
             for (pid, handle) in candidates {
                 if active_principals.contains(&pid) {
                     continue;
                 }
-                if is_handle_unreferenced_on_conn(&self.conn, &pid, &handle)? {
-                    deleted += self.conn.execute(
-                        "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
-                        params![pid],
-                    )?;
+                let peer_suffix = extract_peer_suffix(&pid);
+                let peer_short = extract_peer_short_name(peer_suffix);
+                if referenced_tokens.contains(&pid)
+                    || referenced_tokens.contains(&handle)
+                    || referenced_tokens.contains(peer_suffix)
+                    || referenced_tokens.contains(peer_short)
+                {
+                    continue;
                 }
+                deleted += del_stmt.execute(params![pid])?;
             }
             Ok(deleted)
         })();
@@ -1841,11 +1998,23 @@ mod tests {
             "agy-2"
         );
 
-        // Once s1 drops out of active set, unreferenced s2 upgrades back to `agy` and deletes s1's ghost.
+        // Within HANDLE_RECLAIM_GRACE_SECS (102 - 100 < 15), an absent principal not marked offline is protected.
         let active_s2 = HashSet::from([s2.to_string()]);
         assert_eq!(
             store
                 .upsert_agent_handle_reclaiming(s2, None, &active_s2, 102)
+                .unwrap(),
+            "agy-2"
+        );
+        // Once s1 is past the grace window (or explicitly offline), unreferenced s2 upgrades back to `agy`.
+        assert_eq!(
+            store
+                .upsert_agent_handle_reclaiming(
+                    s2,
+                    None,
+                    &active_s2,
+                    100 + HANDLE_RECLAIM_GRACE_SECS,
+                )
                 .unwrap(),
             "agy"
         );
@@ -1855,12 +2024,12 @@ mod tests {
         let active_s2_s3 = HashSet::from([s2.to_string(), s3.to_string()]);
         assert_eq!(
             store
-                .upsert_agent_handle_reclaiming(s3, None, &active_s2_s3, 103)
+                .upsert_agent_handle_reclaiming(s3, None, &active_s2_s3, 120)
                 .unwrap(),
             "agy-2"
         );
         let tid = store
-            .create_thread("t", "T", postbox_core::ThreadState::Inbox, Vec::new(), 104)
+            .create_thread("t", "T", postbox_core::ThreadState::Inbox, Vec::new(), 121)
             .unwrap()
             .id;
         store
@@ -1869,7 +2038,7 @@ mod tests {
                 &postbox_core::Principal::Agent { id: s3.to_string() },
                 "comment",
                 "immutable",
-                105,
+                122,
             )
             .unwrap();
 
@@ -1877,12 +2046,12 @@ mod tests {
         let active_s3 = HashSet::from([s3.to_string()]);
         assert_eq!(
             store
-                .upsert_agent_handle_reclaiming(s3, None, &active_s3, 106)
+                .upsert_agent_handle_reclaiming(s3, None, &active_s3, 150)
                 .unwrap(),
             "agy-2"
         );
 
-        // Prune with min_age_secs=300 at now=200 -> s2 (created at 101) is too young -> 0 deleted.
+        // Prune with min_age_secs=300 at now=200 -> s2 (touched at 115) is too young -> 0 deleted.
         assert_eq!(
             store
                 .prune_unreferenced_ephemeral_handles(&active_s3, 300, 200)

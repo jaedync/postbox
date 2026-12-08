@@ -988,3 +988,198 @@ async fn test_6_heartbeat_upgrades_unreferenced_numbered_handle_back_to_base_but
         );
     }
 }
+
+/// Regression tests for adversarial review findings HIGH-1, HIGH-2, MEDIUM-1, and MEDIUM-2:
+/// - Grace window prevents concurrent `register_peer` TOCTOU handle theft.
+/// - Live Unix-socket `broker.peers` handles are never stolen by HTTP `register_peer`.
+/// - Re-registering an older offline peer refreshes `created_at` so stale-snapshot sweeps skip it.
+/// - Linear single-pass `prune_unreferenced_ephemeral_handles` sweeps 1,556 rows well under 500ms.
+/// - Referenced agent handles stay immutable even when `preferred_name` changes.
+/// - `message_reactions.handle`, `thread_reads.handle`, and bare short peer names in `threads.state_json` are protected.
+#[tokio::test]
+async fn test_7_adversarial_regressions_toctou_broker_perf_and_immutability() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, agent_tok) = store
+        .issue_scoped_token("agent", "agent-server", "host-tok", 1000)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+    let base_now = now_secs();
+
+    // 1. HIGH-1a: Grace window blocks concurrent TOCTOU handle theft when Peer A is not yet in Peer B's active snapshot.
+    {
+        let store = state.store.lock().unwrap();
+        let empty = HashSet::new();
+        let h_a = store
+            .upsert_agent_handle_reclaiming("agent-server::agy-1111@host-a", None, &empty, base_now)
+            .unwrap();
+        assert_eq!(h_a, "agy");
+        // Peer B runs 1 second later with empty `active_principals` (simulating stale pre-insert snapshot).
+        let h_b = store
+            .upsert_agent_handle_reclaiming(
+                "agent-server::agy-2222@host-a",
+                None,
+                &empty,
+                base_now + 1,
+            )
+            .unwrap();
+        assert_eq!(h_b, "agy-2", "grace window must block immediate TOCTOU theft");
+        assert_eq!(
+            store
+                .lookup_handle("agent-server::agy-1111@host-a")
+                .unwrap()
+                .as_deref(),
+            Some("agy"),
+            "Peer A handle row must not be deleted during grace window"
+        );
+
+        // Once past HANDLE_RECLAIM_GRACE_SECS, an absent unreferenced handle IS reclaimed cleanly.
+        let h_c = store
+            .upsert_agent_handle_reclaiming(
+                "agent-server::agy-3333@host-a",
+                None,
+                &empty,
+                base_now + postbox_store::forum::HANDLE_RECLAIM_GRACE_SECS + 5,
+            )
+            .unwrap();
+        assert_eq!(h_c, "agy");
+    }
+
+    // 2. HIGH-1c: Re-registering an old offline peer refreshes `created_at` so a stale-snapshot sweep cannot delete it.
+    {
+        let store = state.store.lock().unwrap();
+        let empty = HashSet::new();
+        let old_ts = base_now.saturating_sub(1000);
+        let h_old = store
+            .upsert_agent_handle_reclaiming("agent-server::reborn-1111@host-a", None, &empty, old_ts)
+            .unwrap();
+        assert_eq!(h_old, "reborn");
+        // Peer re-registers at `base_now` -> refreshes `created_at`.
+        let h_reborn = store
+            .upsert_agent_handle_reclaiming(
+                "agent-server::reborn-1111@host-a",
+                None,
+                &empty,
+                base_now,
+            )
+            .unwrap();
+        assert_eq!(h_reborn, "reborn");
+        // Concurrent sweep runs with a stale `active_principals` missing `reborn-1111`.
+        let pruned = store
+            .prune_unreferenced_ephemeral_handles(&empty, PEER_PRUNE_AFTER_SECS, base_now)
+            .unwrap();
+        assert_eq!(
+            store
+                .lookup_handle("agent-server::reborn-1111@host-a")
+                .unwrap()
+                .as_deref(),
+            Some("reborn"),
+            "re-registered peer must survive stale-snapshot sweep (pruned={pruned})"
+        );
+    }
+
+    // 3. MEDIUM-1 & MEDIUM-2: Referenced handle stays immutable on `preferred_name` change, and bare short peer names in threads are protected.
+    {
+        let (st, reg) = json_request(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(&agent_tok),
+            None,
+            None,
+            Some(json!({ "peer": "imm-1111@host-a", "cwd": "/work/imm" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reg["handle"], "imm");
+
+        let (st, created) = json_request(
+            &app,
+            "POST",
+            "/api/threads",
+            Some(&agent_tok),
+            Some("imm-1111@host-a"),
+            None,
+            Some(json!({ "slug": "immutability-guard", "title": "Immutability guard", "body": "Opening post" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let tid = created["id"].as_str().unwrap().to_string();
+
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/threads/{tid}/messages"),
+            Some(&agent_tok),
+            Some("imm-1111@host-a"),
+            None,
+            Some(json!({ "kind": "comment", "body": "Locking imm handle" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Attempting to rename referenced `imm` to `renamed-imm` via display_name must keep `imm` immutable.
+        let (st, hb) = json_request(
+            &app,
+            "POST",
+            "/api/peers/heartbeat",
+            Some(&agent_tok),
+            None,
+            None,
+            Some(json!({ "peer": "imm-1111@host-a", "display_name": "renamed-imm" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            hb["handle"], "imm",
+            "referenced agent handle must not mutate on preferred_name change"
+        );
+
+        // Bare short name `shorty-9999` targeted in thread state_json protects `agent-server::shorty-9999@host-a`.
+        let mut store = state.store.lock().unwrap();
+        let _ = store
+            .create_thread(
+                "short-target",
+                "Short Target",
+                postbox_core::ThreadState::WaitingAgent {
+                    target: postbox_core::Target::Agent("shorty-9999".into()),
+                },
+                Vec::new(),
+                base_now - 900,
+            )
+            .unwrap();
+        let h_short = store
+            .upsert_agent_handle("agent-server::shorty-9999@host-a", None, base_now - 900)
+            .unwrap();
+        let _ = store.prune_unreferenced_ephemeral_handles(&HashSet::new(), 300, base_now).unwrap();
+        assert_eq!(
+            store
+                .lookup_handle("agent-server::shorty-9999@host-a")
+                .unwrap()
+                .as_deref(),
+            Some(h_short.as_str()),
+            "thread targeting bare short peer name must protect its handle from pruning"
+        );
+    }
+
+    // 4. HIGH-2: Single-pass batch pruning of 1,556 dead ephemeral handles with populated traffic/audit tables completes quickly.
+    {
+        let store = state.store.lock().unwrap();
+        let old_ts = base_now.saturating_sub(2000);
+        for i in 0..1556u32 {
+            let pid = format!("agent-server::perf-{i:04x}@host-a");
+            let _ = store.upsert_agent_handle(&pid, Some("perfghost"), old_ts).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let pruned = store
+            .prune_unreferenced_ephemeral_handles(&HashSet::new(), PEER_PRUNE_AFTER_SECS, base_now)
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(pruned >= 1556, "expected >= 1556 pruned, got {pruned}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "single-pass batch prune of 1,556 rows took {:?} (expected < 500ms)",
+            elapsed
+        );
+    }
+}

@@ -35,6 +35,10 @@ test("formatHarnessLabel, formatModelLabel, formatPeerStatus, and formatWorkspac
   assert.equal(formatShortModelLabel("antigravity/gemini-4-neon"), "gemini-4-neon");
   assert.equal(formatShortModelLabel("opencode-go/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
   assert.equal(formatShortModelLabel("openai/gpt-5.4"), "gpt-5.4");
+  assert.equal(formatShortModelLabel("openrouter/anthropic/claude-opus-4-6"), "claude-opus-4-6");
+  assert.equal(formatShortModelLabel("accounts/fireworks/models/deepseek-v3"), "deepseek-v3");
+  assert.equal(formatShortModelLabel("/leading"), "/leading");
+  assert.equal(formatShortModelLabel("trailing/"), "trailing/");
   assert.equal(formatShortModelLabel("claude-opus-4-6"), "claude-opus-4-6");
   assert.equal(formatShortModelLabel("  anthropic/claude-opus-4-6 "), "claude-opus-4-6");
   assert.equal(formatShortModelLabel(""), "");

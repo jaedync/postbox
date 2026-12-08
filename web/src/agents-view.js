@@ -2247,7 +2247,6 @@ export function renderAgentsWorkspace(
     } else {
       renderForumTopicStage(stage, activeTopic, {
         wide,
-        activity,
         peerIndex,
         threadMessagesById,
         onSelectConversation,

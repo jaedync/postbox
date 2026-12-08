@@ -57,11 +57,12 @@ pub(super) fn prune_expired_offline_peers(
     expired
 }
 
-pub(super) fn collect_active_principals(
+pub(super) fn collect_active_and_offline_principals(
     inner: &super::state::FederationInner,
     now: u64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let mut active = HashSet::new();
+    let mut offline = HashSet::new();
     for rec in inner.peers.values() {
         let status = transition_peer_status(
             rec.status,
@@ -72,14 +73,37 @@ pub(super) fn collect_active_principals(
             },
             now,
         );
-        if status != PeerStatus::Offline {
-            active.insert(resolve_effective_principal_key(
-                &rec.owner_principal_id,
-                Some(&rec.address),
-            ));
+        let key = resolve_effective_principal_key(&rec.owner_principal_id, Some(&rec.address));
+        if status == PeerStatus::Offline {
+            offline.insert(key);
+        } else {
+            active.insert(key);
         }
     }
-    active
+    (active, offline)
+}
+
+pub(super) fn collect_active_principals(
+    inner: &super::state::FederationInner,
+    now: u64,
+) -> HashSet<String> {
+    collect_active_and_offline_principals(inner, now).0
+}
+
+/// Append all non-offline local Unix-socket broker peers to `active_principals`.
+/// Caller must NOT hold `federation.inner` or `state.store`.
+async fn append_active_broker_principals(state: &AppState, active: &mut HashSet<String>) {
+    let b = state.broker.lock().await;
+    for p in b.peers.values() {
+        if p.status != "offline" {
+            let addr = if p.name.contains('@') {
+                p.name.clone()
+            } else {
+                format!("{}@{}", p.name, p.machine)
+            };
+            active.insert(addr);
+        }
+    }
 }
 
 fn evict_oldest_offline_peer(inner: &mut super::state::FederationInner) -> Option<String> {
@@ -231,8 +255,8 @@ pub(super) async fn register_peer(
     let now = now_secs();
     let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
-    // Snapshot active non-Offline peers under `federation.inner` and drop before acquiring `store`.
-    let active_principals = {
+    // Snapshot active & explicitly offline peers under `federation.inner`, drop, then include live broker peers before locking `store`.
+    let (mut active_principals, offline_principals) = {
         let inner = lock_inner(&state)?;
         if let Some(existing) = inner.peers.get(&address)
             && !is_human
@@ -243,20 +267,23 @@ pub(super) async fn register_peer(
                 format!("peer `{address}` is owned by another principal"),
             ));
         }
-        let mut active = collect_active_principals(&inner, now);
+        let (mut active, mut offline) = collect_active_and_offline_principals(&inner, now);
         active.insert(handle_key.clone());
-        active
+        offline.remove(&handle_key);
+        (active, offline)
     };
+    append_active_broker_principals(&state, &mut active_principals).await;
     let (assigned_handle, existing_last_activity) = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         let h = store
-            .upsert_agent_handle_reclaiming(
+            .upsert_agent_handle_reclaiming_with_offline(
                 &handle_key,
                 preferred_name.as_deref(),
                 &active_principals,
+                &offline_principals,
                 now,
             )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -344,15 +371,17 @@ pub(super) async fn register_peer(
         }
     };
 
-    if !evicted.is_empty()
-        && let Ok(store) = state.store.lock()
-        && let Err(e) = store.prune_unreferenced_ephemeral_handles(
-            &post_evict_active,
-            PEER_PRUNE_AFTER_SECS,
-            now,
-        )
-    {
-        tracing::warn!("ephemeral handle prune in register_peer failed: {e}");
+    if !evicted.is_empty() {
+        append_active_broker_principals(&state, &mut post_evict_active).await;
+        if let Ok(store) = state.store.lock()
+            && let Err(e) = store.prune_unreferenced_ephemeral_handles(
+                &post_evict_active,
+                PEER_PRUNE_AFTER_SECS,
+                now,
+            )
+        {
+            tracing::warn!("ephemeral handle prune in register_peer failed: {e}");
+        }
     }
 
     // Bridge local peers into the Unix-socket broker registry and mirror evictions.
@@ -611,12 +640,17 @@ pub(super) async fn heartbeat_peer(
     };
     let exact_qualified = resolved.contains('@');
 
-    // Collect matching registered peers and active principals first, then drop `federation.inner` before locking `store`.
+    // Collect matching registered peers, active principals, and offline principals first, then drop `federation.inner` before locking `broker`/`store`.
     let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
-    let (matched_targets, active_principals): (Vec<(String, String)>, HashSet<String>) = {
+    let (matched_targets, mut active_principals, offline_principals): (
+        Vec<(String, String)>,
+        HashSet<String>,
+        HashSet<String>,
+    ) = {
         let inner = lock_inner(&state)?;
-        let mut active = collect_active_principals(&inner, now);
+        let (mut active, mut offline) = collect_active_and_offline_principals(&inner, now);
         active.insert(insert_handle_key.clone());
+        offline.remove(&insert_handle_key);
         let mut out = Vec::new();
         for rec in inner.peers.values() {
             let matches = if exact_qualified {
@@ -627,17 +661,20 @@ pub(super) async fn heartbeat_peer(
                     || principal_matches_peer(&resolved, &rec.address)
             };
             if matches && (is_human || rec.owner_principal_id == caller_id) {
-                active.insert(resolve_effective_principal_key(
+                let eff = resolve_effective_principal_key(
                     &rec.owner_principal_id,
                     Some(&rec.address),
-                ));
+                );
+                offline.remove(&eff);
+                active.insert(eff);
                 out.push((rec.address.clone(), rec.owner_principal_id.clone()));
             }
         }
-        (out, active)
+        (out, active, offline)
     };
+    append_active_broker_principals(&state, &mut active_principals).await;
 
-    // Upsert handle(s) in SQLite while `federation.inner` is NOT held.
+    // Upsert handle(s) in SQLite while `federation.inner` and `broker` are NOT held.
     let (resolved_handles, precomputed_handle): (HashMap<String, String>, String) = {
         let store = state
             .store
@@ -647,10 +684,11 @@ pub(super) async fn heartbeat_peer(
         for (addr, owner) in &matched_targets {
             let key = resolve_effective_principal_key(owner, Some(addr));
             let h = store
-                .upsert_agent_handle_reclaiming(
+                .upsert_agent_handle_reclaiming_with_offline(
                     &key,
                     preferred_name.as_deref(),
                     &active_principals,
+                    &offline_principals,
                     now,
                 )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -660,10 +698,11 @@ pub(super) async fn heartbeat_peer(
             existing.clone()
         } else if matched_targets.is_empty() {
             store
-                .upsert_agent_handle_reclaiming(
+                .upsert_agent_handle_reclaiming_with_offline(
                     &insert_handle_key,
                     preferred_name.as_deref(),
                     &active_principals,
+                    &offline_principals,
                     now,
                 )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

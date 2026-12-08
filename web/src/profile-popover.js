@@ -126,7 +126,7 @@ export function formatModelLabel(raw) {
 export function formatShortModelLabel(raw) {
   const clean = formatModelLabel(raw);
   if (!clean) return "";
-  const slashIdx = clean.indexOf("/");
+  const slashIdx = clean.lastIndexOf("/");
   if (slashIdx > 0 && slashIdx < clean.length - 1) {
     return clean.slice(slashIdx + 1).trim() || clean;
   }
