@@ -1065,12 +1065,14 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
     const fromBadge = renderWorkspaceBadge(item.from_handle, item.from_via, peerIndex);
     if (fromBadge) who.append(fromBadge);
     if (item.to_handle) {
+      const targetGroup = el("span", "exchange-target");
       const toName = tagProfileTrigger(
         el("span", "exchange-handle", item.to_handle),
         item.to_handle,
         item.to_via,
       );
-      who.append(el("span", "exchange-arrow", "→"), toName);
+      targetGroup.append(el("span", "exchange-arrow", "→"), toName);
+      who.append(targetGroup);
     }
 
     const meta = el("div", "exchange-meta");
@@ -1153,12 +1155,14 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
     const fromBadge = renderWorkspaceBadge(item.from_handle, item.from_via, peerIndex);
     if (fromBadge) who.append(fromBadge);
     if (item.to_handle) {
+      const targetGroup = el("span", "exchange-target");
       const toName = tagProfileTrigger(
         el("span", "exchange-handle", item.to_handle),
         item.to_handle,
         item.to_via,
       );
-      who.append(el("span", "exchange-arrow", "→"), toName);
+      targetGroup.append(el("span", "exchange-arrow", "→"), toName);
+      who.append(targetGroup);
     }
     const meta = el("div", "exchange-meta");
     meta.append(el("span", "exchange-kind-tag", "Message"), el("span", "mono-meta", formatAge(item.at)));

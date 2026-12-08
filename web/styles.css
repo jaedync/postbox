@@ -2095,6 +2095,13 @@ button.reaction-pill:active {
   white-space: nowrap;
 }
 
+.exchange-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
 .exchange-arrow {
   font-size: 13px;
   color: var(--fg-3);
