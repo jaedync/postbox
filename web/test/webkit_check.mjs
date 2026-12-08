@@ -474,16 +474,16 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(await page.locator(".avatar text").count(), 0);
   assert.ok(!/Needs you/i.test(await page.evaluate(() => document.body.innerText)), "No Needs you copy in Mail");
 
-  // Check bulk bar has ONLY Snooze, Trash, Select all, Clear (no Settle)
-  await page.locator(".thread-row").first().hover();
-  await page.waitForTimeout(160);
+  // Opt-in Select button toggles checkboxes cleanly (no on-hover checkbox animation)
+  assert.equal(await page.locator(".row-check-btn").count(), 0, "Checkboxes must not appear before opting into Select mode");
+  await page.locator(".mail-select-toggle-btn").click();
+  await page.waitForSelector(".row-check-btn");
   await page.locator(".row-check-btn").first().click();
   await page.waitForSelector("#bulk-bar:not([hidden])");
   const bulkButtons = await page.locator("#bulk-bar button").allTextContents();
   assert.deepEqual(bulkButtons, ["Snooze", "Trash", "Select all", "Clear"]);
   await page.locator("#bulk-bar button", { hasText: "Clear" }).click();
-  await page.mouse.move(10, 10);
-  await page.waitForTimeout(160);
+  assert.equal(await page.locator(".row-check-btn").count(), 0, "Checkboxes must disappear after exiting Select mode");
 
   await auditLayoutAndTouch(page, "desktop-mail-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "01-mail-desktop-light.png") });
@@ -662,38 +662,25 @@ async function runDesktopSuite(browser, baseUrl) {
   // 5. Clear all Inbox threads via Snooze -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
   await page.locator("#nav-mail-btn").click();
   await page.waitForSelector(".thread-row");
-  // Verify checkboxes are hidden at rest on Mail rows (zero permanent left checkbox clutter & no click hijacking)
-  const mailRowCheck = await page.evaluate(() => {
-    const btn = document.querySelector(".thread-row .row-check-btn");
+  // Verify checkboxes stay absent at rest AND on hover (opt-in Select button only)
+  const padBeforeHover = await page.evaluate(() => {
+    const main = document.querySelector(".thread-row .thread-row-main");
+    return main ? getComputedStyle(main).paddingLeft : "";
+  });
+  await page.locator(".thread-row").first().hover();
+  await page.waitForTimeout(140);
+  const hoverState = await page.evaluate(() => {
+    const main = document.querySelector(".thread-row .thread-row-main");
     const selectToggle = document.querySelector(".mail-select-toggle-btn");
     return {
-      opacity: btn ? Number(getComputedStyle(btn).opacity) : 0,
-      pointerEvents: btn ? getComputedStyle(btn).pointerEvents : "none",
-      selectToggleDisplay: selectToggle ? getComputedStyle(selectToggle).display : "none",
+      checkboxCount: document.querySelectorAll(".row-check-btn").length,
+      paddingLeft: main ? getComputedStyle(main).paddingLeft : "",
+      selectVisible: selectToggle ? getComputedStyle(selectToggle).display !== "none" : false,
     };
   });
-  assert.equal(mailRowCheck.opacity, 0, "Mail row checkboxes must stay hidden at rest");
-  assert.equal(mailRowCheck.pointerEvents, "none", "Hidden Mail row checkbox must not intercept clicks");
-  assert.equal(mailRowCheck.selectToggleDisplay, "none", "Touch Select toggle must stay hidden on desktop");
-  // Verify hovering a Mail row reveals checkbox cleanly without overlapping row text
-  await page.locator(".thread-row").first().hover();
-  await page.waitForTimeout(160);
-  const hoverCheck = await page.evaluate(() => {
-    const btn = document.querySelector(".thread-row .row-check-btn");
-    const main = document.querySelector(".thread-row .thread-row-main");
-    return {
-      opacity: btn ? Number(getComputedStyle(btn).opacity) : 0,
-      pointerEvents: btn ? getComputedStyle(btn).pointerEvents : "none",
-      btnRight: btn ? btn.getBoundingClientRect().right : 0,
-      textLeft: main ? main.getBoundingClientRect().left + parseFloat(getComputedStyle(main).paddingLeft) : 0,
-    };
-  });
-  assert.equal(hoverCheck.opacity, 1, "Hovered Mail row checkbox must become visible");
-  assert.equal(hoverCheck.pointerEvents, "auto", "Hovered Mail row checkbox must be clickable");
-  assert.ok(
-    hoverCheck.textLeft >= hoverCheck.btnRight,
-    `Hovered checkbox right (${hoverCheck.btnRight}) must not overlap row text left (${hoverCheck.textLeft})`,
-  );
+  assert.equal(hoverState.checkboxCount, 0, "Hovering a Mail row must not reveal checkboxes");
+  assert.equal(hoverState.paddingLeft, padBeforeHover, "Hovering a Mail row must not shift padding");
+  assert.equal(hoverState.selectVisible, true, "Opt-in Select button must be visible in Mail filter bar");
   while ((await page.locator(".thread-row").count()) > 0) {
     await page.locator(".thread-commands button", { hasText: "Snooze" }).click();
     await page.waitForTimeout(260);

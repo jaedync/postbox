@@ -1422,7 +1422,7 @@ function renderThreadList(filter) {
 
     const topWrap = el("div", "thread-row-top-wrap");
 
-    if (filter !== "trash") {
+    if (isSelecting) {
       const checkBtn = el("button", "row-check-btn");
       checkBtn.type = "button";
       checkBtn.setAttribute("role", "checkbox");
