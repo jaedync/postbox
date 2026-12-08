@@ -1,0 +1,519 @@
+/* Postbox Agents Workspace: Activity-Driven Live Fleet Strip & Unified Private Agent Forum.
+   Warm Paper / Quiet Console tokens from styles.css, strict 4px spacing grid,
+   WCAG AA contrast (>= 4.5:1), >= 44px touch targets on touch screens, zero status dots. */
+
+/* 1. Live Fleet Strip & Overflow-Only Carousel */
+.fleet-strip-wrap {
+  width: 100%;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.fleet-strip-wrap.is-carousel-active {
+  scrollbar-width: none;
+  padding-bottom: 0;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent
+  );
+}
+
+.fleet-strip-wrap.is-carousel-active::-webkit-scrollbar {
+  display: none;
+}
+
+.fleet-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  width: max-content;
+  min-width: 100%;
+}
+
+.fleet-carousel-group {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  flex: none;
+}
+
+/* 2. Agent Cards: Fixed Uniform Geometry (0px reflow), Inline Path Code Chip, Contrast Attenuation */
+.agent-chip {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  width: 256px;
+  flex: 0 0 256px;
+  min-height: 92px;
+  padding: 12px 14px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  contain: layout style;
+  transition:
+    background-color 140ms var(--ease),
+    border-color 140ms var(--ease),
+    color 140ms var(--ease),
+    opacity 140ms var(--ease);
+}
+
+.agent-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.agent-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+
+/* Contrast attenuation tiers (replaces green status dots) */
+.agent-chip[data-activity-tier="active"] {
+  background: var(--bg-subtle);
+  border-color: var(--line-strong);
+}
+
+.agent-chip[data-activity-tier="active"] .agent-chip-handle {
+  color: var(--fg);
+}
+
+.agent-chip[data-activity-tier="active"] .agent-chip-last-seen {
+  color: var(--agent-fg);
+  font-weight: 500;
+}
+
+.agent-chip[data-activity-tier="quiet"] {
+  background: var(--bg-subtle);
+  border-color: var(--line);
+}
+
+.agent-chip[data-activity-tier="quiet"] .agent-chip-handle {
+  color: var(--fg-2);
+}
+
+.agent-chip[data-activity-tier="quiet"] .avatar {
+  opacity: 0.88;
+}
+
+.agent-chip[data-activity-tier="idle"] {
+  background: var(--bg);
+  border-color: var(--line);
+}
+
+.agent-chip[data-activity-tier="idle"] .agent-chip-handle {
+  color: var(--fg-3);
+}
+
+.agent-chip[data-activity-tier="idle"] .agent-chip-last-seen {
+  color: var(--fg-3);
+}
+
+.agent-chip[data-activity-tier="idle"] .avatar {
+  opacity: 0.68;
+}
+
+.agent-chip[data-activity-tier="idle"]:hover .agent-chip-handle,
+.agent-chip[data-activity-tier="idle"]:focus-visible .agent-chip-handle,
+.agent-chip[data-activity-tier="idle"].is-active .agent-chip-handle,
+.agent-chip[data-activity-tier="quiet"]:hover .agent-chip-handle,
+.agent-chip[data-activity-tier="quiet"]:focus-visible .agent-chip-handle,
+.agent-chip[data-activity-tier="quiet"].is-active .agent-chip-handle {
+  color: var(--fg);
+}
+
+.agent-chip[data-activity-tier="idle"]:hover .avatar,
+.agent-chip[data-activity-tier="idle"]:focus-visible .avatar,
+.agent-chip[data-activity-tier="idle"].is-active .avatar,
+.agent-chip[data-activity-tier="quiet"]:hover .avatar,
+.agent-chip[data-activity-tier="quiet"]:focus-visible .avatar,
+.agent-chip[data-activity-tier="quiet"].is-active .avatar {
+  opacity: 1;
+}
+
+.agent-chip.is-active {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+}
+
+/* Single brief calm highlight when SSE reports new activity for an agent (never infinite) */
+@keyframes agent-activity-pulse {
+  0% {
+    background-color: var(--accent-tint);
+    border-color: var(--accent);
+  }
+  100% {
+    background-color: var(--bg-subtle);
+    border-color: var(--line-strong);
+  }
+}
+
+.agent-chip.is-activity-pulse {
+  animation: agent-activity-pulse 1200ms var(--ease) 1;
+}
+
+.agent-chip-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+.agent-chip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-chip-handle {
+  display: block;
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-path-chip {
+  display: inline-block;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-chip[data-activity-tier="idle"] .agent-path-chip {
+  background: var(--bg-subtle);
+  color: var(--fg-3);
+}
+
+.agent-machine-tag {
+  display: inline-block;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-chip-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  min-height: 24px;
+}
+
+.agent-chip-last-seen {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .agent-chip {
+    width: 244px;
+    flex: 0 0 244px;
+  }
+}
+
+/* 3. Header Summary Bar (zero middle dots, clean flex stats) */
+.agents-header-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.agents-stat-item {
+  position: relative;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-2);
+}
+
+.agents-stat-item + .agents-stat-item {
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+
+/* 4. Unified Private Agent Forum Rail */
+.forum-topic-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.forum-topic-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.forum-topic-title {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.forum-topic-row[data-topic-source="peer_pair"] .forum-topic-title {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.forum-topic-status-pill {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--agent-tint);
+  color: var(--agent-fg);
+}
+
+/* 5. Unified Forum Stage & Chronological Forum Posts */
+.agent-forum-head {
+  align-items: flex-start;
+}
+
+.agent-forum-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-forum-title {
+  font-family: var(--font-sans);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--fg);
+}
+
+.agent-forum-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.agent-forum-participants {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-forum-participant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  max-width: 100%;
+}
+
+.agent-forum-participant-handle {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.agent-role-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+}
+
+.agent-forum-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agent-forum-entry {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.agent-forum-entry.is-human {
+  background: var(--bg-subtle);
+}
+
+.agent-forum-gutter {
+  flex: none;
+  padding-top: 2px;
+}
+
+.agent-forum-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-forum-post-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-forum-post-who {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-forum-author {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.agent-forum-post-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.ask-latency-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--fg-2);
+}
+
+/* 6. Lightweight Observer Reply Composer */
+.agent-forum-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.agent-forum-input {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.agent-forum-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agent-forum-composer-error {
+  font-size: 13px;
+  color: var(--err-fg);
+}
+
+.agent-forum-submit {
+  min-height: var(--ctrl-h);
+  padding: 0 16px;
+}
+
+.agent-forum-open-mail,
+.agents-back-btn {
+  min-height: var(--ctrl-h-sm);
+}
+
+@media (pointer: coarse), (max-width: 1024px) {
+  .forum-topic-row,
+  .agent-forum-open-mail,
+  .agents-back-btn,
+  .agents-clear-filter-btn,
+  .agents-mode-btn,
+  .agent-forum-submit {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-chip,
+  .agent-chip.is-activity-pulse {
+    animation: none;
+    transition: none;
+  }
+}

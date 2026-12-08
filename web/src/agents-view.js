@@ -1,15 +1,27 @@
-// Interactive Agents Workspace: Live Fleet Strip, Peer Conversations, Active Agent Threads, and Live Feed.
-// Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges.
+// Interactive Agents Workspace: Live Fleet Strip, Unified Private Agent Forum, and Activity Stream.
+// Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
 import { renderMarkdownFragment } from "./renderers.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const ACTIVE_TIER_MAX_SECS = 300;
+const QUIET_TIER_MAX_SECS = 1800;
 const CAROUSEL_GAP_PX = 12;
-const CAROUSEL_SPEED_PX_PER_SEC = 22;
+const CAROUSEL_IDLE_DRIFT_PX_PER_SEC = 18;
 const CAROUSEL_MAX_DT_SEC = 0.05;
 const CAROUSEL_INTERACTION_RESUME_MS = 1600;
 const CAROUSEL_MAX_COPIES = 12;
+
+export const IDLE_DRIFT_AFTER_SECS = 60;
+export const AGENT_ACTIVITY_TIERS = Object.freeze(["active", "quiet", "idle"]);
+export const CAROUSEL_PHASES = Object.freeze([
+  "Fits",
+  "ActiveHold",
+  "IdleDrift",
+  "Paused",
+  "Disposed",
+]);
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -19,8 +31,9 @@ function el(tag, cls, text) {
 }
 
 function formatAge(epochSecs) {
-  if (!epochSecs) return "";
-  const delta = Math.max(0, Math.floor(Date.now() / 1000) - epochSecs);
+  const ts = Number(epochSecs);
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const delta = Math.max(0, Math.floor(Date.now() / 1000) - ts);
   if (delta < 60) return "now";
   if (delta < 3600) return `${Math.floor(delta / 60)}m`;
   if (delta < 86400) return `${Math.floor(delta / 3600)}h`;
@@ -28,7 +41,24 @@ function formatAge(epochSecs) {
 }
 
 /**
- * Format a peer's `last_seen_at` Unix timestamp as a concise, stable-width "Last seen ..." stat.
+ * Format an agent's real read/write activity timestamp (`peer.last_activity_at`).
+ * Never falls back to the 20s heartbeat (`last_seen_at`) as if it were real work.
+ */
+export function formatActivityStat(peer, nowSecs = Math.floor(Date.now() / 1000)) {
+  if (!peer || typeof peer !== "object") return "Idle";
+  const ts = Number(peer.last_activity_at);
+  if (!Number.isFinite(ts) || ts <= 0) return "Idle";
+  const now = Number(nowSecs);
+  const delta = Math.max(0, Math.floor((Number.isFinite(now) ? now : ts) - ts));
+  if (delta < 10) return "Active just now";
+  if (delta < 60) return `Active ${delta}s ago`;
+  if (delta < 3600) return `Active ${Math.floor(delta / 60)}m ago`;
+  if (delta < 86400) return `Active ${Math.floor(delta / 3600)}h ago`;
+  return `Active ${Math.floor(delta / 86400)}d ago`;
+}
+
+/**
+ * Format a Unix timestamp as a concise relative "Last seen ..." stat (kept for backwards compatibility).
  */
 export function formatLastSeen(epochSecs, nowSecs = Math.floor(Date.now() / 1000)) {
   const ts = Number(epochSecs);
@@ -42,34 +72,62 @@ export function formatLastSeen(epochSecs, nowSecs = Math.floor(Date.now() / 1000
 }
 
 /**
- * Format a peer's location cleanly for a fixed-width session card:
- * abbreviates home paths to `~/...` and hides internal plugin install directories.
+ * Closed contrast-attenuation tier for an agent card based on real read/write activity.
+ * Returns one of AGENT_ACTIVITY_TIERS: "active" | "quiet" | "idle".
  */
-export function formatPeerLocation(peer = {}) {
-  const machine = typeof peer?.machine === "string" ? peer.machine.trim() : "";
+export function classifyAgentActivityTier(peer, nowSecs = Math.floor(Date.now() / 1000)) {
+  if (!peer || typeof peer !== "object") return "idle";
+  if (String(peer.status || "").toLowerCase() !== "online") return "idle";
+  const ts = Number(peer.last_activity_at);
+  if (!Number.isFinite(ts) || ts <= 0) return "idle";
+  const now = Number(nowSecs);
+  const delta = Math.max(0, Math.floor((Number.isFinite(now) ? now : ts) - ts));
+  if (delta <= ACTIVE_TIER_MAX_SECS) return "active";
+  if (delta <= QUIET_TIER_MAX_SECS) return "quiet";
+  return "idle";
+}
+
+/**
+ * Extract a clean workspace path for an inline code chip (`~/dev/project`),
+ * hiding internal plugin installation directories.
+ */
+export function formatPeerPath(peer = {}) {
   const rawCwd = typeof peer?.cwd === "string" ? peer.cwd.trim() : "";
+  if (!rawCwd) return "";
   const norm = rawCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!norm) return "";
   const lower = norm.toLowerCase();
   const isPluginDir =
     lower.includes("/.gemini/config/plugins/") ||
     lower.includes("/.claude/plugins/") ||
-    lower.endsWith("/plugins/postbox");
-  let cleanCwd = "";
-  if (norm && !isPluginDir) {
-    cleanCwd = norm.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~");
-  }
-  const parts = [machine, cleanCwd].filter(Boolean);
-  if (parts.length > 0) return parts.join(" · ");
+    lower.endsWith("/plugins/postbox") ||
+    lower.includes("/plugins/postbox/");
+  if (isPluginDir) return "";
+  return norm.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~");
+}
+
+/**
+ * Format a peer's display location cleanly without middle dots:
+ * prefers shortened workspace path, then machine name, then address.
+ */
+export function formatPeerLocation(peer = {}) {
+  const cleanPath = formatPeerPath(peer);
+  if (cleanPath) return cleanPath;
+  const machine = typeof peer?.machine === "string" ? peer.machine.trim() : "";
+  if (machine) return machine;
   return typeof peer?.address === "string" ? peer.address.trim() : "";
 }
 
 /**
- * Filter peer list to live (`online`) agents only, sorted by most recently seen then handle.
+ * Filter peer list to live (`online`) agents only, sorted by most recent real
+ * `last_activity_at` first, then `last_seen_at`, then handle.
  */
 export function filterLivePeers(peers = []) {
-  return (peers || [])
+  return (Array.isArray(peers) ? peers : [])
     .filter((p) => p && String(p.status || "").toLowerCase() === "online")
     .sort((a, b) => {
+      const actDiff = (Number(b.last_activity_at) || 0) - (Number(a.last_activity_at) || 0);
+      if (actDiff !== 0) return actDiff;
       const seenDiff = (Number(b.last_seen_at) || 0) - (Number(a.last_seen_at) || 0);
       if (seenDiff !== 0) return seenDiff;
       const ha = String(a.handle || a.name || a.address || "");
@@ -79,7 +137,43 @@ export function filterLivePeers(peers = []) {
 }
 
 /**
- * Compute how many identical groups are needed so an infinite horizontal carousel
+ * Overflow-only carousel gate: never duplicate cards when all live agents already fit.
+ */
+export function shouldEnableCarousel(viewportWidth, groupWidth, peerCount) {
+  const vw = Number(viewportWidth);
+  const gw = Number(groupWidth);
+  const count = Number(peerCount);
+  if (!Number.isFinite(vw) || vw <= 0) return false;
+  if (!Number.isFinite(gw) || gw <= 0) return false;
+  if (!Number.isFinite(count) || count < 2) return false;
+  return gw > vw;
+}
+
+/**
+ * Return true only when every live peer has been idle for at least `idleAfterSecs`.
+ */
+export function areAllPeersIdle(
+  livePeers = [],
+  nowSecs = Math.floor(Date.now() / 1000),
+  idleAfterSecs = IDLE_DRIFT_AFTER_SECS,
+) {
+  const list = Array.isArray(livePeers) ? livePeers : [];
+  let maxActivityAt = 0;
+  for (const peer of list) {
+    const ts = Number(peer?.last_activity_at);
+    if (Number.isFinite(ts) && ts > maxActivityAt) {
+      maxActivityAt = ts;
+    }
+  }
+  if (maxActivityAt <= 0) return true;
+  const now = Number(nowSecs);
+  const threshold = Number.isFinite(Number(idleAfterSecs)) ? Number(idleAfterSecs) : IDLE_DRIFT_AFTER_SECS;
+  const age = Math.max(0, Math.floor((Number.isFinite(now) ? now : maxActivityAt) - maxActivityAt));
+  return age >= threshold;
+}
+
+/**
+ * Compute how many identical groups are needed so an idle-drift carousel
  * covers the entire viewport plus one full wrap period with zero right-edge gap.
  */
 export function computeLoopCopyCount(viewportWidth, groupWidth) {
@@ -91,11 +185,11 @@ export function computeLoopCopyCount(viewportWidth, groupWidth) {
 }
 
 /**
- * Closed lifecycle state for the live-agent marquee carousel.
- * Phases: Static | Scrolling | Paused | Disposed
+ * Closed lifecycle state for the activity-driven live-agent carousel.
+ * Phases: Fits | ActiveHold | IdleDrift | Paused | Disposed
  */
 export function createCarouselState() {
-  return Object.freeze({ phase: "Static", reasons: Object.freeze([]) });
+  return Object.freeze({ phase: "Fits", reasons: Object.freeze([]) });
 }
 
 /**
@@ -108,18 +202,23 @@ export function transitionCarouselState(state, event) {
   switch (event.type) {
     case "DISPOSE":
       return Object.freeze({ phase: "Disposed", reasons: Object.freeze([]) });
-    case "START":
-      if (event.reducedMotion || !event.canScroll) {
-        return Object.freeze({ phase: "Static", reasons: Object.freeze([]) });
+    case "SYNC": {
+      if (!event.overflows) {
+        return Object.freeze({ phase: "Fits", reasons: Object.freeze([]) });
+      }
+      if (!event.allIdle || event.reducedMotion) {
+        return Object.freeze({ phase: "ActiveHold", reasons: Object.freeze([]) });
       }
       if (state.phase === "Paused" && state.reasons.length > 0) {
         return state;
       }
-      return Object.freeze({ phase: "Scrolling", reasons: Object.freeze([]) });
-    case "STOP":
-      return Object.freeze({ phase: "Static", reasons: Object.freeze([]) });
+      return Object.freeze({ phase: "IdleDrift", reasons: Object.freeze([]) });
+    }
+    case "ACTIVITY":
+      if (state.phase === "Fits") return state;
+      return Object.freeze({ phase: "ActiveHold", reasons: Object.freeze([]) });
     case "PAUSE": {
-      if (state.phase === "Static") return state;
+      if (state.phase !== "IdleDrift" && state.phase !== "Paused") return state;
       const reason = String(event.reason || "interaction");
       if (state.reasons.includes(reason)) {
         return state.phase === "Paused"
@@ -135,13 +234,16 @@ export function transitionCarouselState(state, event) {
       if (state.phase !== "Paused") return state;
       const reason = String(event.reason || "interaction");
       const nextReasons = state.reasons.filter((r) => r !== reason);
-      if (nextReasons.length === 0) {
-        return Object.freeze({ phase: "Scrolling", reasons: Object.freeze([]) });
+      if (nextReasons.length > 0) {
+        return Object.freeze({
+          phase: "Paused",
+          reasons: Object.freeze(nextReasons),
+        });
       }
-      return Object.freeze({
-        phase: "Paused",
-        reasons: Object.freeze(nextReasons),
-      });
+      if (event.allIdle === false || event.reducedMotion === true) {
+        return Object.freeze({ phase: "ActiveHold", reasons: Object.freeze([]) });
+      }
+      return Object.freeze({ phase: "IdleDrift", reasons: Object.freeze([]) });
     }
     default:
       return state;
@@ -180,7 +282,6 @@ function makeEventIcon(kind) {
   } else if (kind === "form_answered") {
     path.setAttribute("d", "M3.2 8.2L6.5 11.5L13 4.8");
   } else {
-    // claim / lease lock-in mark
     path.setAttribute("d", "M8 2.5v11M3.5 7L8 2.5 12.5 7");
   }
   svg.append(path);
@@ -206,10 +307,16 @@ function makeBackIcon() {
 
 function stripMarkdownPreview(text) {
   return String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|\n)\s*(?:#{1,6}|>)\s+/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function isHumanHandle(handle) {
+  return handle === "owner" || handle === "you";
 }
 
 function normalizeRawItem(raw, idx) {
@@ -261,8 +368,6 @@ function normalizeRawItem(raw, idx) {
         }
       : null;
 
-  const isHumanHandle = (h) => h === "owner" || h === "you";
-
   return {
     id: String(raw.id || `act-${idx}`),
     kind,
@@ -275,16 +380,15 @@ function normalizeRawItem(raw, idx) {
     thread_id: raw.thread_id || null,
     thread_title: raw.thread_title || null,
     ask_id: raw.correlation_id || raw.ask_id || raw.in_reply_to || null,
-    status:
-      raw.status
-        ? String(raw.status).toLowerCase()
-        : kind === "ask_failed"
-          ? "failed"
-          : reply
-            ? "replied"
-            : kind === "ask"
-              ? "pending"
-              : null,
+    status: raw.status
+      ? String(raw.status).toLowerCase()
+      : kind === "ask_failed"
+        ? "failed"
+        : reply
+          ? "replied"
+          : kind === "ask"
+            ? "pending"
+            : null,
     latency_ms: raw.latency_ms ?? reply?.latency_ms ?? null,
     reply,
   };
@@ -373,7 +477,14 @@ export function groupPeerConversations(items, agentHandle = null) {
   for (const item of filtered) {
     if (!item.from_handle || !item.to_handle) continue;
     if (item.from_via === "human" || item.to_via === "human") continue;
-    if (item.kind !== "ask" && item.kind !== "ask_failed" && item.kind !== "send" && item.kind !== "handoff") continue;
+    if (
+      item.kind !== "ask" &&
+      item.kind !== "ask_failed" &&
+      item.kind !== "send" &&
+      item.kind !== "handoff"
+    ) {
+      continue;
+    }
 
     const key = pairKeyOf(item.from_handle, item.to_handle);
     const handles = key.split("::");
@@ -427,55 +538,280 @@ export function filterAgentThreads(threads, agentHandle = null) {
   return [...filtered].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
 }
 
+function targetHandleOfThread(thread) {
+  const tgt = thread?.record?.state?.target;
+  if (typeof tgt === "string" && tgt.trim()) return tgt.trim();
+  if (tgt && typeof tgt === "object" && typeof tgt.agent === "string" && tgt.agent.trim()) {
+    return tgt.agent.trim();
+  }
+  return null;
+}
+
+function collectThreadParticipants(thread, linkedItems = []) {
+  const seen = new Set();
+  const add = (handle) => {
+    const clean = typeof handle === "string" ? handle.trim() : "";
+    if (clean && !seen.has(clean)) seen.add(clean);
+  };
+  for (const p of thread?.participants || []) {
+    if (p && typeof p === "object") add(p.handle || p.name);
+    else if (typeof p === "string") add(p);
+  }
+  add(thread?.owner_handle || thread?.record?.state?.owner);
+  add(targetHandleOfThread(thread));
+  for (const m of thread?.messages || []) {
+    add(m?.author_handle || m?.author);
+  }
+  for (const item of linkedItems) {
+    add(item.from_handle);
+    add(item.to_handle);
+    add(item.reply?.from_handle);
+  }
+  return [...seen];
+}
+
+function threadQualifiesForForum(thread, linkedItems) {
+  if (!thread || thread.trashed_at != null) return false;
+  const phase = thread.record?.state?.phase;
+  if (phase === "working" || phase === "waiting_agent") return true;
+  if (linkedItems.length > 0) return true;
+  if (thread.owner_handle || thread.record?.state?.owner || targetHandleOfThread(thread)) {
+    return true;
+  }
+  const hasAgentParticipant = (thread.participants || []).some(
+    (p) => p && (typeof p === "string" || p.via !== "human"),
+  );
+  if (hasAgentParticipant) return true;
+  if (Array.isArray(thread.messages) && thread.messages.length > 0) return true;
+  if (Number(thread.message_count) > 0) return true;
+  return false;
+}
+
+function forumStatusLabelForThread(thread) {
+  const phase = thread?.record?.state?.phase;
+  if (phase === "working") return "Active";
+  if (phase === "waiting_agent") return "Waiting";
+  if (phase === "waiting_human" || phase === "needs_review") return "Needs review";
+  if (phase === "resolved") return "Resolved";
+  return "";
+}
+
+/**
+ * Merge durable agent threads AND standalone peer-to-peer conversations into
+ * one unified Private Agent Forum topic list, sorted by most recent activity.
+ */
+export function buildUnifiedForumTopics({ threads = [], activity = [], selectedAgent = null } = {}) {
+  const safeThreads = Array.isArray(threads) ? threads : [];
+  const safeActivity = Array.isArray(activity) ? activity : [];
+
+  const activityByThread = new Map();
+  for (const item of safeActivity) {
+    if (!item || !item.thread_id) continue;
+    const tid = String(item.thread_id);
+    let bucket = activityByThread.get(tid);
+    if (!bucket) {
+      bucket = [];
+      activityByThread.set(tid, bucket);
+    }
+    bucket.push(item);
+  }
+
+  const topics = [];
+  const includedThreadIds = new Set();
+
+  for (const thread of safeThreads) {
+    if (!thread || !thread.id) continue;
+    const tid = String(thread.id);
+    const linked = [...(activityByThread.get(tid) || [])].sort((a, b) => (a.at || 0) - (b.at || 0));
+    if (!threadQualifiesForForum(thread, linked)) continue;
+
+    includedThreadIds.add(tid);
+    const messages = Array.isArray(thread.messages) ? thread.messages : [];
+    const participants = collectThreadParticipants(thread, linked);
+
+    let lastAt = Number(thread.updated_at || thread.created_at || 0) || 0;
+    let latestBody = "";
+    let latestBodyAt = -1;
+
+    for (const m of messages) {
+      const mAt = Number(m?.created_at || 0) || 0;
+      if (mAt > lastAt) lastAt = mAt;
+      if (m?.body && mAt >= latestBodyAt) {
+        latestBodyAt = mAt;
+        latestBody = m.body;
+      }
+    }
+    for (const item of linked) {
+      const itemAt = Math.max(Number(item.at || 0) || 0, Number(item.reply?.at || 0) || 0);
+      if (itemAt > lastAt) lastAt = itemAt;
+      const bodyCandidate = item.reply?.body || item.body;
+      if (bodyCandidate && itemAt >= latestBodyAt) {
+        latestBodyAt = itemAt;
+        latestBody = bodyCandidate;
+      }
+    }
+
+    const pendingCount = linked.filter((it) => it.kind === "ask" && it.status === "pending").length;
+    const postCount =
+      messages.length > 0
+        ? messages.length
+        : Math.max(Number(thread.message_count) || 0, linked.length);
+
+    topics.push({
+      key: `thread:${tid}`,
+      source: "thread",
+      title: String(thread.title || "Untitled topic"),
+      threadId: tid,
+      participants,
+      postCount,
+      lastAt,
+      preview: stripMarkdownPreview(latestBody || thread.summary || thread.preview || ""),
+      statusLabel: forumStatusLabelForThread(thread),
+      pendingCount,
+      items: linked,
+      thread,
+    });
+  }
+
+  const standaloneActivity = safeActivity.filter(
+    (item) => item && (!item.thread_id || !includedThreadIds.has(String(item.thread_id))),
+  );
+  const peerConvos = groupPeerConversations(standaloneActivity, null);
+  for (const convo of peerConvos) {
+    topics.push({
+      key: `pair:${convo.key}`,
+      source: "peer_pair",
+      title: convo.title,
+      threadId: null,
+      participants: [...convo.handles],
+      postCount: convo.items.length,
+      lastAt: convo.lastAt,
+      preview: convo.lastSnippet || "",
+      statusLabel: "",
+      pendingCount: convo.pendingAsks,
+      items: convo.items,
+      thread: null,
+    });
+  }
+
+  const filtered = !selectedAgent
+    ? topics
+    : topics.filter((topic) => topic.participants.includes(selectedAgent));
+
+  filtered.sort((a, b) => {
+    const diff = (b.lastAt || 0) - (a.lastAt || 0);
+    if (diff !== 0) return diff;
+    return a.key.localeCompare(b.key);
+  });
+
+  return filtered;
+}
+
 function activeLeaseCountFor(peer, threads) {
   if (typeof peer.active_leases === "number") return peer.active_leases;
   const handle = peer.handle || peer.name || peer.address;
   let count = 0;
   for (const t of threads || []) {
     if (!t || t.trashed_at != null) continue;
-    if (t.record?.state?.phase === "working" && (t.owner_handle === handle || t.record?.state?.owner === handle)) {
+    if (
+      t.record?.state?.phase === "working" &&
+      (t.owner_handle === handle || t.record?.state?.owner === handle)
+    ) {
       count += 1;
     }
   }
   return count;
 }
 
-function renderActivityCard(item, { onOpenThread }) {
+function buildPeerIndex(peers = []) {
+  const index = new Map();
+  for (const p of peers || []) {
+    if (!p || typeof p !== "object") continue;
+    const handle = p.handle || p.name || p.address;
+    if (handle) index.set(String(handle), p);
+  }
+  return index;
+}
+
+function resolveThreadTimeline(thread, threadMessagesById) {
+  const fallbackMessages = Array.isArray(thread?.messages) ? thread.messages : [];
+  const fallbackEvents = Array.isArray(thread?.events) ? thread.events : [];
+  const fallbackReads = Array.isArray(thread?.reads) ? thread.reads : [];
+  if (!thread || !thread.id || !threadMessagesById) {
+    return { messages: fallbackMessages, events: fallbackEvents, reads: fallbackReads };
+  }
+  const entry =
+    threadMessagesById instanceof Map
+      ? threadMessagesById.get(thread.id)
+      : threadMessagesById[thread.id];
+  if (Array.isArray(entry)) {
+    return {
+      messages: entry.length > 0 ? entry : fallbackMessages,
+      events: fallbackEvents,
+      reads: fallbackReads,
+    };
+  }
+  if (entry && typeof entry === "object") {
+    return {
+      messages: Array.isArray(entry.messages) && entry.messages.length > 0 ? entry.messages : fallbackMessages,
+      events: Array.isArray(entry.events) && entry.events.length > 0 ? entry.events : fallbackEvents,
+      reads: Array.isArray(entry.reads) && entry.reads.length > 0 ? entry.reads : fallbackReads,
+    };
+  }
+  return { messages: fallbackMessages, events: fallbackEvents, reads: fallbackReads };
+}
+
+function renderWorkspaceBadge(handle, via, peerIndex) {
+  if (via === "human" || isHumanHandle(handle)) {
+    return el("span", "agent-role-badge is-human", "Owner");
+  }
+  const peer = peerIndex.get(handle);
+  const path = peer ? formatPeerPath(peer) : "";
+  if (path) {
+    const code = el("code", "agent-path-chip", path);
+    code.title = path;
+    return code;
+  }
+  const machine = typeof peer?.machine === "string" ? peer.machine.trim() : "";
+  if (machine) {
+    return el("span", "agent-machine-tag", machine);
+  }
+  return null;
+}
+
+function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
   if (item.kind === "ask" || item.kind === "ask_failed") {
-    const card = el("article", "ask-card");
+    const card = el("article", "ask-card agent-forum-post");
     card.dataset.activityId = item.id;
 
     const head = el("div", "exchange-head");
     const who = el("div", "exchange-who");
     who.append(
-      createAvatarNode(item.from_handle, item.from_via, 28),
+      createAvatarNode(item.from_handle, item.from_via, 32),
       el("span", "exchange-handle", item.from_handle),
     );
+    const fromBadge = renderWorkspaceBadge(item.from_handle, item.from_via, peerIndex);
+    if (fromBadge) who.append(fromBadge);
     if (item.to_handle) {
       who.append(el("span", "exchange-arrow", "→"), el("span", "exchange-handle", item.to_handle));
     }
 
     const meta = el("div", "exchange-meta");
-    const status = item.kind === "ask_failed" ? "failed" : item.status || (item.reply ? "replied" : "pending");
+    const status =
+      item.kind === "ask_failed" ? "failed" : item.status || (item.reply ? "replied" : "pending");
     const latency = formatLatency(item.latency_ms);
-    const statusText =
-      status === "replied"
-        ? latency
-          ? `Replied · ${latency}`
-          : "Replied"
-        : status === "failed"
-          ? "Failed"
-          : "Pending";
+    const statusText = status === "replied" ? "Replied" : status === "failed" ? "Failed" : "Pending";
     const statusCls =
       status === "replied"
         ? "ask-status-replied"
         : status === "failed"
           ? "ask-status-failed"
           : "ask-status-pending";
-    meta.append(
-      el("span", `ask-status-pill ${statusCls}`, statusText),
-      el("span", "mono-meta", formatAge(item.at)),
-    );
+    meta.append(el("span", `ask-status-pill ${statusCls}`, statusText));
+    if (status === "replied" && latency) {
+      meta.append(el("span", "ask-latency-tag", latency));
+    }
+    meta.append(el("span", "mono-meta", formatAge(item.at)));
     head.append(who, meta);
 
     const body = el("div", "exchange-body");
@@ -511,31 +847,37 @@ function renderActivityCard(item, { onOpenThread }) {
   }
 
   if (item.kind === "send") {
-    const card = el("article", "send-card");
+    const card = el("article", "send-card agent-forum-post");
     card.dataset.activityId = item.id;
 
     const head = el("div", "exchange-head");
     const who = el("div", "exchange-who");
     who.append(
-      createAvatarNode(item.from_handle, item.from_via, 28),
+      createAvatarNode(item.from_handle, item.from_via, 32),
       el("span", "exchange-handle", item.from_handle),
     );
+    const fromBadge = renderWorkspaceBadge(item.from_handle, item.from_via, peerIndex);
+    if (fromBadge) who.append(fromBadge);
     if (item.to_handle) {
       who.append(el("span", "exchange-arrow", "→"), el("span", "exchange-handle", item.to_handle));
     }
     const meta = el("div", "exchange-meta");
-    meta.append(el("span", "exchange-kind-tag", "Send"), el("span", "mono-meta", formatAge(item.at)));
+    meta.append(el("span", "exchange-kind-tag", "Message"), el("span", "mono-meta", formatAge(item.at)));
     head.append(who, meta);
 
     const body = el("div", "exchange-body");
     body.append(renderMarkdownFragment(item.body));
     card.append(head, body);
 
-    if (item.thread_id) {
+    if (item.thread_id && typeof onOpenThread === "function") {
       const linkRow = el("div", "exchange-thread-ref");
-      const linkBtn = el("button", "btn btn-quiet activity-thread-link", item.thread_title || "Open thread");
+      const linkBtn = el(
+        "button",
+        "btn btn-quiet activity-thread-link",
+        item.thread_title || "Open in Mail",
+      );
       linkBtn.type = "button";
-      linkBtn.addEventListener("click", () => onOpenThread?.(item.thread_id));
+      linkBtn.addEventListener("click", () => onOpenThread(item.thread_id));
       linkRow.append(linkBtn);
       card.append(linkRow);
     }
@@ -543,7 +885,6 @@ function renderActivityCard(item, { onOpenThread }) {
     return card;
   }
 
-  // Inline chronological event row (claim, handoff, form_answered)
   const row = el("div", "activity-event-row");
   row.dataset.activityId = item.id;
   row.dataset.eventKind = item.kind;
@@ -559,16 +900,20 @@ function renderActivityCard(item, { onOpenThread }) {
     verb = item.to_handle ? `handed off to ${item.to_handle}` : "handed off";
   } else if (item.kind === "form_answered") {
     verb =
-      item.from_via === "human" || item.from_handle === "you" || item.from_handle === "owner"
+      item.from_via === "human" || isHumanHandle(item.from_handle)
         ? "answered form on"
         : "picked up form answer on";
   }
   main.append(el("span", "meta-text", verb));
 
-  if (item.thread_id) {
-    const threadBtn = el("button", "btn btn-quiet activity-thread-link", item.thread_title || item.thread_id);
+  if (item.thread_id && typeof onOpenThread === "function") {
+    const threadBtn = el(
+      "button",
+      "btn btn-quiet activity-thread-link",
+      item.thread_title || item.thread_id,
+    );
     threadBtn.type = "button";
-    threadBtn.addEventListener("click", () => onOpenThread?.(item.thread_id));
+    threadBtn.addEventListener("click", () => onOpenThread(item.thread_id));
     main.append(threadBtn);
   } else if (item.body) {
     main.append(el("span", "meta-text", item.body));
@@ -578,15 +923,103 @@ function renderActivityCard(item, { onOpenThread }) {
   return row;
 }
 
-function buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone = false }) {
-  const handle = peer.handle || peer.name || peer.address;
+function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
+  const via = msg.via || (isHumanHandle(msg.author_handle || msg.author) ? "human" : "agent");
+  const handle = String(msg.author_handle || msg.author || "unknown");
+  const isHuman = via === "human";
+
+  const post = el(
+    "article",
+    `agent-forum-entry ${isHuman ? "is-human" : "is-agent"}`,
+  );
+  if (msg.id) post.dataset.messageId = String(msg.id);
+
+  const gutter = el("div", "agent-forum-gutter");
+  const avatar = createAvatarNode(handle, via, 32);
+  avatar.setAttribute("title", handle);
+  gutter.append(avatar);
+
+  const main = el("div", "agent-forum-main");
+  const head = el("div", "agent-forum-post-head");
+  const who = el("div", "agent-forum-post-who");
+  who.append(el("span", "agent-forum-author", handle));
+  const badge = renderWorkspaceBadge(handle, via, peerIndex);
+  if (badge) who.append(badge);
+
+  head.append(who, el("span", "mono-meta", formatAge(msg.created_at)));
+
+  const body = el("div", "exchange-body agent-forum-post-body");
+  body.append(renderMarkdownFragment(msg.body || ""));
+  main.append(head, body);
+
+  const reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
+  const mergedReaders = Array.isArray(msg.read_by) && msg.read_by.length > 0 ? msg.read_by : readers;
+
+  if (reactions.length > 0 || mergedReaders.length > 0) {
+    const foot = el("div", "agent-forum-post-foot");
+    if (reactions.length > 0) {
+      const reactBar = el("div", "forum-reactions");
+      for (const rx of reactions) {
+        const pill = el("span", `reaction-pill ${rx.reacted_by_me ? "is-mine" : ""}`);
+        if (Array.isArray(rx.handles) && rx.handles.length > 0) {
+          pill.title = rx.handles.join(", ");
+        }
+        pill.textContent = `${rx.emoji} ${rx.count}`;
+        reactBar.append(pill);
+      }
+      foot.append(reactBar);
+    }
+
+    if (mergedReaders.length > 0) {
+      const readBox = el("div", "forum-read-receipts");
+      const miniAvatars = el("span", "participant-avatars");
+      const names = [];
+      mergedReaders.forEach((reader, idx) => {
+        const rHandle = String(reader?.handle || reader?.principal_id || "reader");
+        const rVia = reader?.via || (isHumanHandle(rHandle) ? "human" : "agent");
+        if (idx < 4) {
+          const mini = createAvatarNode(rHandle, rVia, 16);
+          mini.setAttribute("title", rHandle);
+          miniAvatars.append(mini);
+        }
+        names.push(rHandle);
+      });
+      readBox.append(miniAvatars, el("span", "meta-text", `Read by ${names.join(", ")}`));
+      foot.append(readBox);
+    }
+    main.append(foot);
+  }
+
+  post.append(gutter, main);
+  return post;
+}
+
+function renderAuditDivider(ev) {
+  const row = el("div", "activity-event-row agent-forum-audit");
+  const main = el("div", "activity-event-main");
+  const kind = String(ev?.kind || ev?.type || "update");
+  main.append(makeEventIcon(kind));
+  const actor = String(ev?.actor_handle || ev?.actor || ev?.from_handle || "agent");
+  main.append(el("span", "exchange-handle", actor));
+  const summary = String(ev?.summary || ev?.detail || ev?.body || kind.replace(/_/g, " "));
+  main.append(el("span", "meta-text", summary));
+  row.append(main, el("span", "mono-meta", formatAge(ev?.at || ev?.created_at)));
+  return row;
+}
+
+function buildAgentChip(
+  peer,
+  { selectedAgent, threads, onToggleAgent, nowSecs, isClone = false },
+) {
+  const handle = String(peer.handle || peer.name || peer.address || "agent");
   const isSelected = selectedAgent === handle;
   const leases = activeLeaseCountFor(peer, threads);
-  const status = peer.status || "online";
+  const tier = classifyAgentActivityTier(peer, nowSecs);
 
   const chip = el("button", `agent-chip ${isSelected ? "is-active" : ""}`);
   chip.type = "button";
   chip.dataset.agentHandle = handle;
+  chip.dataset.activityTier = tier;
   chip.setAttribute("aria-pressed", isSelected ? "true" : "false");
   if (isClone) {
     chip.dataset.carouselClone = "true";
@@ -597,41 +1030,67 @@ function buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone =
   mainRow.append(createAvatarNode(handle, "agent", 32));
 
   const body = el("span", "agent-chip-body");
-  const idGroup = el("span", "agent-chip-id");
-  const dot = el("span", `agent-status-dot is-${status}`);
-  dot.setAttribute("aria-label", status);
   const handleSpan = el("span", "agent-chip-handle", handle);
   handleSpan.title = handle;
-  idGroup.append(dot, handleSpan);
+  body.append(handleSpan);
 
-  const loc = formatPeerLocation(peer);
-  const locSpan = el("span", "agent-chip-sub", loc || "Active session");
-  if (loc) locSpan.title = loc;
+  const cleanPath = formatPeerPath(peer);
+  const machine = typeof peer?.machine === "string" ? peer.machine.trim() : "";
+  if (cleanPath) {
+    const pathChip = el("code", "agent-path-chip", cleanPath);
+    pathChip.title = machine ? `${machine} ${cleanPath}` : cleanPath;
+    body.append(pathChip);
+  } else if (machine) {
+    const machineTag = el("span", "agent-machine-tag", machine);
+    machineTag.title = machine;
+    body.append(machineTag);
+  } else if (typeof peer?.address === "string" && peer.address.trim()) {
+    const addrTag = el("span", "agent-machine-tag", peer.address.trim());
+    addrTag.title = peer.address.trim();
+    body.append(addrTag);
+  } else {
+    body.append(el("span", "agent-machine-tag", "Connected"));
+  }
 
-  body.append(idGroup, locSpan);
   mainRow.append(body);
 
   const footer = el("span", "agent-chip-footer");
-  const lastSeenSpan = el("span", "agent-chip-last-seen", formatLastSeen(peer.last_seen_at));
-  if (peer.last_seen_at) {
-    lastSeenSpan.dataset.lastSeenAt = String(peer.last_seen_at);
-  }
-  footer.append(lastSeenSpan);
+  const activitySpan = el("span", "agent-chip-last-seen", formatActivityStat(peer, nowSecs));
+  activitySpan.dataset.lastActivityAt =
+    Number(peer.last_activity_at) > 0 ? String(peer.last_activity_at) : "";
+  activitySpan.dataset.peerStatus = String(peer.status || "online");
+  footer.append(activitySpan);
   if (leases > 0) {
     footer.append(el("span", "agent-lease-pill", leases === 1 ? "1 lease" : `${leases} leases`));
   }
 
   chip.append(mainRow, footer);
-
   chip.addEventListener("click", () => onToggleAgent?.(handle));
   return chip;
 }
 
-function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeers, buildCloneGroup) {
+function findPrimaryAgentCard(primaryGroup, handle) {
+  if (!primaryGroup || !handle) return null;
+  for (const child of primaryGroup.children || []) {
+    if (child?.dataset?.agentHandle === handle) return child;
+  }
+  return null;
+}
+
+function attachFleetCarousel(
+  container,
+  stripWrap,
+  track,
+  primaryGroup,
+  livePeers,
+  highlightedAgent,
+  buildCloneGroup,
+) {
   let cState = createCarouselState();
+  const activePauseReasons = new Set();
   let rafId = null;
   let lastFrameTs = null;
-  let lastSeenTickTs = 0;
+  let lastStatTickTs = 0;
   let interactionResumeTimer = null;
   let resizeObserver = null;
   let periodPx = 0;
@@ -642,39 +1101,19 @@ function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeer
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const refreshLastSeenLabels = () => {
-    const nowSecs = Math.floor(Date.now() / 1000);
-    for (const node of track.querySelectorAll("[data-last-seen-at]")) {
-      const ts = Number(node.dataset.lastSeenAt);
-      if (Number.isFinite(ts) && ts > 0) {
-        const nextText = formatLastSeen(ts, nowSecs);
-        if (node.textContent !== nextText) {
-          node.textContent = nextText;
-        }
-      }
+  const clearClones = () => {
+    for (const clone of track.querySelectorAll('[data-carousel-clone-group="true"]')) {
+      clone.remove();
     }
+    stripWrap.classList.remove("is-carousel-active");
+    periodPx = 0;
   };
 
-  const syncClonesAndBounds = () => {
-    if (cState.phase === "Disposed" || !stripWrap.isConnected) return;
-    const reduced = prefersReducedMotion();
-    const canAutoScroll = !reduced && livePeers.length >= 2;
-
-    const existingClones = track.querySelectorAll('[data-carousel-clone-group="true"]');
-    if (!canAutoScroll) {
-      for (const clone of existingClones) clone.remove();
-      stripWrap.classList.remove("is-carousel-active");
-      periodPx = 0;
-      cState = transitionCarouselState(cState, { type: "STOP" });
-      return;
-    }
-
-    const groupWidth = primaryGroup.getBoundingClientRect().width;
-    if (groupWidth <= 0) return;
-
+  const ensureClones = (groupWidth) => {
     periodPx = groupWidth + CAROUSEL_GAP_PX;
     const neededCopies = computeLoopCopyCount(stripWrap.clientWidth, periodPx);
     const desiredClones = Math.max(1, neededCopies - 1);
+    const existingClones = track.querySelectorAll('[data-carousel-clone-group="true"]');
 
     if (existingClones.length < desiredClones) {
       for (let i = existingClones.length; i < desiredClones; i += 1) {
@@ -690,12 +1129,85 @@ function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeer
     floatOffset = wrapCarouselOffset(floatOffset, periodPx);
     stripWrap.scrollLeft = floatOffset;
     container._fleetCarouselOffset = floatOffset;
+  };
+
+  const refreshActivityStats = () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    for (const node of track.querySelectorAll("[data-last-activity-at]")) {
+      const ts = Number(node.dataset.lastActivityAt);
+      const peerStub = {
+        status: node.dataset.peerStatus || "online",
+        last_activity_at: Number.isFinite(ts) && ts > 0 ? ts : null,
+      };
+      const nextText = formatActivityStat(peerStub, nowSecs);
+      if (node.textContent !== nextText) {
+        node.textContent = nextText;
+      }
+      const card = typeof node.closest === "function" ? node.closest(".agent-chip") : null;
+      if (card) {
+        const nextTier = classifyAgentActivityTier(peerStub, nowSecs);
+        if (card.dataset.activityTier !== nextTier) {
+          card.dataset.activityTier = nextTier;
+        }
+      }
+    }
+  };
+
+  const focusHighlightedAgent = (overflows) => {
+    if (!highlightedAgent) return;
+    const peer = livePeers.find((p) => (p.handle || p.name || p.address) === highlightedAgent);
+    const sig = `${highlightedAgent}:${peer?.last_activity_at || ""}`;
+    if (container._lastHighlightedSig === sig) return;
+    container._lastHighlightedSig = sig;
+
+    const card = findPrimaryAgentCard(primaryGroup, highlightedAgent);
+    if (!card) return;
+    card.classList.add("is-activity-pulse");
+    if (overflows && cState.phase === "ActiveHold" && activePauseReasons.size === 0) {
+      const reduced = prefersReducedMotion();
+      if (typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({
+          behavior: reduced ? "auto" : "smooth",
+          block: "nearest",
+          inline: "nearest",
+        });
+      } else if (typeof stripWrap.scrollTo === "function" && typeof card.offsetLeft === "number") {
+        const target = Math.max(0, card.offsetLeft - 16);
+        stripWrap.scrollTo({ left: target, behavior: reduced ? "auto" : "smooth" });
+      }
+    }
+  };
+
+  const syncCarouselBounds = () => {
+    if (cState.phase === "Disposed" || !stripWrap.isConnected) return;
+    const reduced = prefersReducedMotion();
+    const groupWidth = primaryGroup.getBoundingClientRect().width;
+    const overflows = shouldEnableCarousel(stripWrap.clientWidth, groupWidth, livePeers.length);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const allIdle = areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS);
 
     cState = transitionCarouselState(cState, {
-      type: "START",
-      canScroll: periodPx > 0,
+      type: "SYNC",
+      overflows,
+      allIdle,
       reducedMotion: reduced,
     });
+
+    if (cState.phase === "IdleDrift" && activePauseReasons.size > 0) {
+      for (const reason of activePauseReasons) {
+        cState = transitionCarouselState(cState, { type: "PAUSE", reason });
+      }
+    }
+
+    stripWrap.dataset.carouselPhase = cState.phase;
+
+    if (cState.phase === "Fits" || cState.phase === "ActiveHold") {
+      clearClones();
+      focusHighlightedAgent(overflows);
+      return;
+    }
+
+    ensureClones(groupWidth);
   };
 
   const scheduleInteractionResume = (reason) => {
@@ -703,49 +1215,83 @@ function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeer
     interactionResumeTimer = setTimeout(() => {
       interactionResumeTimer = null;
       if (cState.phase === "Disposed") return;
+      activePauseReasons.delete(reason);
       if (periodPx > 0) {
         floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
         stripWrap.scrollLeft = floatOffset;
         container._fleetCarouselOffset = floatOffset;
       }
       lastFrameTs = null;
-      cState = transitionCarouselState(cState, { type: "RESUME", reason });
+      const nowSecs = Math.floor(Date.now() / 1000);
+      cState = transitionCarouselState(cState, {
+        type: "RESUME",
+        reason,
+        allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
+        reducedMotion: prefersReducedMotion(),
+      });
+      stripWrap.dataset.carouselPhase = cState.phase;
     }, CAROUSEL_INTERACTION_RESUME_MS);
   };
 
   const onPointerEnter = (ev) => {
     if (ev?.pointerType === "touch") return;
+    activePauseReasons.add("hover");
     cState = transitionCarouselState(cState, { type: "PAUSE", reason: "hover" });
+    stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onPointerLeave = (ev) => {
     if (ev?.pointerType === "touch") return;
+    activePauseReasons.delete("hover");
     if (periodPx > 0) {
       floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
       container._fleetCarouselOffset = floatOffset;
     }
     lastFrameTs = null;
-    cState = transitionCarouselState(cState, { type: "RESUME", reason: "hover" });
+    const nowSecs = Math.floor(Date.now() / 1000);
+    cState = transitionCarouselState(cState, {
+      type: "RESUME",
+      reason: "hover",
+      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
+      reducedMotion: prefersReducedMotion(),
+    });
+    stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onFocusIn = () => {
+    activePauseReasons.add("focus");
     cState = transitionCarouselState(cState, { type: "PAUSE", reason: "focus" });
+    stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onFocusOut = (ev) => {
-    if (ev.relatedTarget && stripWrap.contains(ev.relatedTarget)) return;
+    if (ev?.relatedTarget && typeof stripWrap.contains === "function" && stripWrap.contains(ev.relatedTarget)) {
+      return;
+    }
+    activePauseReasons.delete("focus");
     lastFrameTs = null;
-    cState = transitionCarouselState(cState, { type: "RESUME", reason: "focus" });
+    const nowSecs = Math.floor(Date.now() / 1000);
+    cState = transitionCarouselState(cState, {
+      type: "RESUME",
+      reason: "focus",
+      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
+      reducedMotion: prefersReducedMotion(),
+    });
+    stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onTouchStart = () => {
     if (interactionResumeTimer) {
       clearTimeout(interactionResumeTimer);
       interactionResumeTimer = null;
     }
+    activePauseReasons.add("touch");
     cState = transitionCarouselState(cState, { type: "PAUSE", reason: "touch" });
+    stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onTouchEnd = () => {
     scheduleInteractionResume("touch");
   };
   const onWheel = () => {
+    activePauseReasons.add("wheel");
     cState = transitionCarouselState(cState, { type: "PAUSE", reason: "wheel" });
+    stripWrap.dataset.carouselPhase = cState.phase;
     scheduleInteractionResume("wheel");
   };
   const onScroll = () => {
@@ -807,14 +1353,18 @@ function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeer
       cleanup();
       return;
     }
-    if (ts - lastSeenTickTs >= 1000) {
-      lastSeenTickTs = ts;
-      refreshLastSeenLabels();
+    if (ts - lastStatTickTs >= 1000) {
+      lastStatTickTs = ts;
+      refreshActivityStats();
+      syncCarouselBounds();
     }
-    if (cState.phase === "Scrolling" && periodPx > 0) {
+    if (cState.phase === "IdleDrift" && periodPx > 0) {
       if (lastFrameTs != null) {
         const dt = Math.min(CAROUSEL_MAX_DT_SEC, Math.max(0, (ts - lastFrameTs) / 1000));
-        floatOffset = wrapCarouselOffset(floatOffset + CAROUSEL_SPEED_PX_PER_SEC * dt, periodPx);
+        floatOffset = wrapCarouselOffset(
+          floatOffset + CAROUSEL_IDLE_DRIFT_PX_PER_SEC * dt,
+          periodPx,
+        );
         stripWrap.scrollLeft = floatOffset;
         container._fleetCarouselOffset = floatOffset;
       }
@@ -828,22 +1378,254 @@ function attachFleetCarousel(container, stripWrap, track, primaryGroup, livePeer
   };
 
   if (typeof ResizeObserver === "function") {
-    resizeObserver = new ResizeObserver(() => syncClonesAndBounds());
+    resizeObserver = new ResizeObserver(() => syncCarouselBounds());
     resizeObserver.observe(stripWrap);
     resizeObserver.observe(primaryGroup);
   }
 
   if (typeof requestAnimationFrame === "function") {
     rafId = requestAnimationFrame((ts) => {
-      syncClonesAndBounds();
-      lastSeenTickTs = ts;
+      syncCarouselBounds();
+      lastStatTickTs = ts;
       tick(ts);
     });
   } else {
-    syncClonesAndBounds();
+    syncCarouselBounds();
   }
 
   container._fleetCarouselCleanup = cleanup;
+}
+
+function buildAvatarStack(handles = [], size = 24, maxCount = 2) {
+  const stack = el("span", "convo-avatar-pair");
+  const shown = handles.slice(0, maxCount);
+  if (shown.length === 0) {
+    stack.append(createAvatarNode("agent", "agent", size));
+    return stack;
+  }
+  for (const handle of shown) {
+    const via = isHumanHandle(handle) ? "human" : "agent";
+    stack.append(createAvatarNode(handle, via, size));
+  }
+  return stack;
+}
+
+function renderForumComposer(threadId, onPostForumReply) {
+  const form = el("form", "agent-forum-composer");
+  const input = el("textarea", "text-area agent-forum-input");
+  input.rows = 2;
+  input.placeholder = "Reply to thread as owner...";
+  input.setAttribute("aria-label", "Reply to thread as owner");
+
+  const foot = el("div", "agent-forum-composer-foot");
+  const errEl = el("span", "agent-forum-composer-error");
+  errEl.setAttribute("role", "alert");
+
+  const submitBtn = el("button", "btn btn-primary agent-forum-submit", "Post");
+  submitBtn.type = "submit";
+
+  let submitting = false;
+  const submit = async () => {
+    if (submitting) return;
+    const text = input.value.trim();
+    if (!text) return;
+    submitting = true;
+    submitBtn.disabled = true;
+    errEl.textContent = "";
+    try {
+      await onPostForumReply(threadId, text);
+      input.value = "";
+    } catch (err) {
+      errEl.textContent = err?.message || "Failed to post reply.";
+    } finally {
+      submitting = false;
+      submitBtn.disabled = false;
+    }
+  };
+
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    void submit();
+  });
+  input.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      void submit();
+    }
+  });
+
+  foot.append(errEl, submitBtn);
+  form.append(input, foot);
+  return form;
+}
+
+function renderForumTopicStage(
+  stage,
+  topic,
+  {
+    wide,
+    activity,
+    peerIndex,
+    threadMessagesById,
+    onSelectConversation,
+    onOpenThread,
+    onLoadThread,
+    onPostForumReply,
+    container,
+  },
+) {
+  const stageHead = el("header", "agents-stage-head agent-forum-head");
+  const headMain = el("div", "agent-forum-head-main");
+  const titleRow = el("div", "agents-stage-title-group");
+
+  if (!wide) {
+    const backBtn = el("button", "btn btn-quiet agents-back-btn");
+    backBtn.type = "button";
+    backBtn.setAttribute("aria-label", "Back to forum");
+    backBtn.append(makeBackIcon(), el("span", null, "Back"));
+    backBtn.addEventListener("click", () => onSelectConversation?.(null));
+    titleRow.append(backBtn);
+  }
+
+  titleRow.append(
+    buildAvatarStack(topic.participants, 24, 3),
+    el("h2", "agents-stage-title agent-forum-title", topic.title),
+  );
+  headMain.append(titleRow);
+
+  if (topic.participants.length > 0) {
+    const pillsRow = el("div", "agent-forum-participants");
+    for (const handle of topic.participants) {
+      const via = isHumanHandle(handle) ? "human" : "agent";
+      const pill = el("span", "agent-forum-participant-pill");
+      pill.append(el("span", "agent-forum-participant-handle", handle));
+      const badge = renderWorkspaceBadge(handle, via, peerIndex);
+      if (badge) pill.append(badge);
+      pillsRow.append(pill);
+    }
+    headMain.append(pillsRow);
+  }
+
+  const headActions = el("div", "agent-forum-head-actions");
+  if (topic.postCount > 0) {
+    headActions.append(
+      el("span", "mono-meta", `${topic.postCount} ${topic.postCount === 1 ? "post" : "posts"}`),
+    );
+  }
+  if (topic.source === "thread" && topic.threadId && typeof onOpenThread === "function") {
+    const openBtn = el("button", "btn btn-quiet agent-forum-open-mail", "Open in Mail");
+    openBtn.type = "button";
+    openBtn.addEventListener("click", () => onOpenThread(topic.threadId));
+    headActions.append(openBtn);
+  }
+
+  stageHead.append(headMain, headActions);
+  stage.append(stageHead);
+
+  const stream = el("div", "exchange-stream agent-forum-stream");
+
+  if (topic.source === "thread" && topic.thread) {
+    const { messages, events, reads } = resolveThreadTimeline(topic.thread, threadMessagesById);
+    const needsLoad =
+      messages.length === 0 &&
+      Number(topic.thread.message_count || 0) > 0 &&
+      typeof onLoadThread === "function";
+
+    if (needsLoad) {
+      container._loadedForumThreads = container._loadedForumThreads || new Set();
+      const loadKey = `${topic.threadId}:${topic.thread.updated_at || 0}`;
+      if (!container._loadedForumThreads.has(loadKey)) {
+        container._loadedForumThreads.add(loadKey);
+        Promise.resolve(onLoadThread(topic.threadId)).catch(() => {
+          container._loadedForumThreads?.delete(loadKey);
+        });
+      }
+    }
+
+    const readersByMsgId = new Map();
+    const fallbackLastMsgId = messages.length > 0 ? messages[messages.length - 1]?.id : null;
+    for (const r of reads) {
+      const targetMsgId = r?.last_read_message_id || fallbackLastMsgId;
+      if (!targetMsgId) continue;
+      let list = readersByMsgId.get(targetMsgId);
+      if (!list) {
+        list = [];
+        readersByMsgId.set(targetMsgId, list);
+      }
+      list.push(r);
+    }
+
+    const timeline = [];
+    for (const m of messages) {
+      timeline.push({ kind: "message", at: Number(m?.created_at || 0) || 0, data: m });
+    }
+    for (const ev of events) {
+      timeline.push({ kind: "audit", at: Number(ev?.at || ev?.created_at || 0) || 0, data: ev });
+    }
+    for (const item of topic.items || []) {
+      timeline.push({ kind: "activity", at: Number(item?.at || 0) || 0, data: item });
+    }
+    timeline.sort((a, b) => a.at - b.at);
+
+    if (timeline.length === 0) {
+      stream.append(
+        el(
+          "div",
+          "empty-state",
+          needsLoad ? "Loading posts..." : "No posts in this topic yet.",
+        ),
+      );
+    } else {
+      for (const entry of timeline) {
+        if (entry.kind === "message") {
+          const readers = entry.data?.id ? readersByMsgId.get(entry.data.id) || [] : [];
+          stream.append(renderForumMessagePost(entry.data, { peerIndex, readers }));
+        } else if (entry.kind === "audit") {
+          stream.append(renderAuditDivider(entry.data));
+        } else {
+          stream.append(renderActivityCard(entry.data, { onOpenThread, peerIndex }));
+        }
+      }
+    }
+
+    stage.append(stream);
+
+    if (typeof onPostForumReply === "function") {
+      stage.append(renderForumComposer(topic.threadId, onPostForumReply));
+    }
+    return;
+  }
+
+  // Standalone peer-to-peer conversation topic
+  const pairSet = new Set(topic.participants);
+  const relatedEvents = (activity || []).filter(
+    (it) =>
+      (it.kind === "claim" || it.kind === "form_answered") &&
+      pairSet.has(it.from_handle),
+  );
+  const combined = [...(topic.items || []), ...relatedEvents].sort((a, b) => a.at - b.at);
+
+  if (combined.length === 0) {
+    stream.append(el("div", "empty-state", "No posts in this topic yet."));
+  } else {
+    for (const item of combined) {
+      stream.append(renderActivityCard(item, { onOpenThread, peerIndex }));
+    }
+  }
+  stage.append(stream);
+}
+
+function findSelectedTopic(topics, selectedConversation, wide) {
+  if (selectedConversation) {
+    const match = topics.find(
+      (t) =>
+        t.key === selectedConversation ||
+        t.key === `pair:${selectedConversation}` ||
+        (t.threadId && (t.threadId === selectedConversation || `thread:${t.threadId}` === selectedConversation)),
+    );
+    if (match) return match;
+  }
+  return wide ? topics[0] || null : null;
 }
 
 /**
@@ -858,11 +1640,15 @@ export function renderAgentsWorkspace(
     mode = "conversations",
     selectedAgent = null,
     selectedConversation = null,
+    highlightedAgent = null,
+    threadMessagesById = null,
     wide = true,
     onToggleAgent,
     onSetMode,
     onSelectConversation,
     onOpenThread,
+    onLoadThread,
+    onPostForumReply,
   },
 ) {
   if (typeof container._fleetCarouselCleanup === "function") {
@@ -870,10 +1656,13 @@ export function renderAgentsWorkspace(
     container._fleetCarouselCleanup = null;
   }
 
+  const nowSecs = Math.floor(Date.now() / 1000);
   const wrap = el("div", "agents-workspace");
   const livePeers = filterLivePeers(peers);
+  const peerIndex = buildPeerIndex(peers);
+  const topics = buildUnifiedForumTopics({ threads, activity, selectedAgent });
 
-  // 1. Live Fleet Carousel (live agents only, gentle infinite auto-scroll, "Last seen" stat)
+  // 1. Live Fleet Strip (overflow-only, activity-driven carousel, contrast-tiered cards, code path chips)
   const fleetSection = el("section", "fleet-strip-wrap");
   fleetSection.setAttribute("aria-label", "Live agents");
 
@@ -886,7 +1675,7 @@ export function renderAgentsWorkspace(
     primaryGroup.dataset.carouselPrimary = "true";
     for (const peer of livePeers) {
       primaryGroup.append(
-        buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone: false }),
+        buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, nowSecs, isClone: false }),
       );
     }
     strip.append(primaryGroup);
@@ -898,63 +1687,84 @@ export function renderAgentsWorkspace(
       cloneGroup.setAttribute("aria-hidden", "true");
       for (const peer of livePeers) {
         cloneGroup.append(
-          buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, isClone: true }),
+          buildAgentChip(peer, { selectedAgent, threads, onToggleAgent, nowSecs, isClone: true }),
         );
       }
       return cloneGroup;
     };
 
     carouselSetup = () =>
-      attachFleetCarousel(container, fleetSection, strip, primaryGroup, livePeers, buildCloneGroup);
+      attachFleetCarousel(
+        container,
+        fleetSection,
+        strip,
+        primaryGroup,
+        livePeers,
+        highlightedAgent,
+        buildCloneGroup,
+      );
   }
   wrap.append(fleetSection);
 
-  // 2. Mode Toggle Bar
+  // 2. Mode Toggle & Summary Bar (Forum / Stream, clean flex stats, zero middle dots)
   const modeBar = el("div", "agents-mode-bar");
   const seg = el("div", "segmented agents-mode-toggle");
   seg.setAttribute("role", "tablist");
   seg.setAttribute("aria-label", "Agents view mode");
 
-  const convBtn = el("button", `btn btn-quiet agents-mode-btn ${mode === "conversations" ? "is-active" : ""}`, "Conversations");
-  convBtn.type = "button";
-  convBtn.setAttribute("role", "tab");
-  convBtn.setAttribute("aria-selected", mode === "conversations" ? "true" : "false");
-  convBtn.dataset.agentsMode = "conversations";
-  convBtn.addEventListener("click", () => onSetMode?.("conversations"));
+  const forumBtn = el(
+    "button",
+    `btn btn-quiet agents-mode-btn ${mode === "conversations" ? "is-active" : ""}`,
+    "Forum",
+  );
+  forumBtn.type = "button";
+  forumBtn.setAttribute("role", "tab");
+  forumBtn.setAttribute("aria-selected", mode === "conversations" ? "true" : "false");
+  forumBtn.dataset.agentsMode = "conversations";
+  forumBtn.addEventListener("click", () => onSetMode?.("conversations"));
 
-  const feedBtn = el("button", `btn btn-quiet agents-mode-btn ${mode === "feed" ? "is-active" : ""}`, "Live feed");
-  feedBtn.type = "button";
-  feedBtn.setAttribute("role", "tab");
-  feedBtn.setAttribute("aria-selected", mode === "feed" ? "true" : "false");
-  feedBtn.dataset.agentsMode = "feed";
-  feedBtn.addEventListener("click", () => onSetMode?.("feed"));
+  const streamBtn = el(
+    "button",
+    `btn btn-quiet agents-mode-btn ${mode === "feed" ? "is-active" : ""}`,
+    "Stream",
+  );
+  streamBtn.type = "button";
+  streamBtn.setAttribute("role", "tab");
+  streamBtn.setAttribute("aria-selected", mode === "feed" ? "true" : "false");
+  streamBtn.dataset.agentsMode = "feed";
+  streamBtn.addEventListener("click", () => onSetMode?.("feed"));
 
-  seg.append(convBtn, feedBtn);
+  seg.append(forumBtn, streamBtn);
   modeBar.append(seg);
 
   const rightMeta = el("div", "agents-mode-meta");
   if (selectedAgent) {
-    const clearBtn = el("button", "btn btn-quiet agents-clear-filter-btn", `Filtered: ${selectedAgent} ×`);
+    const clearBtn = el(
+      "button",
+      "btn btn-quiet agents-clear-filter-btn",
+      `Filtered: ${selectedAgent} ×`,
+    );
     clearBtn.type = "button";
     clearBtn.addEventListener("click", () => onToggleAgent?.(null));
     rightMeta.append(clearBtn);
   } else {
-    const onlineCount = peers.filter((p) => p.status === "online").length;
-    const activeThreads = filterAgentThreads(threads, null).length;
-    const parts = [];
-    if (onlineCount > 0) parts.push(`${onlineCount} online`);
-    if (activeThreads > 0) parts.push(`${activeThreads} active ${activeThreads === 1 ? "thread" : "threads"}`);
-    if (parts.length > 0) {
-      rightMeta.append(el("span", "mono-meta", parts.join(" · ")));
+    const stats = el("div", "agents-header-stats");
+    if (livePeers.length > 0) {
+      stats.append(el("span", "agents-stat-item", `${livePeers.length} live`));
+    }
+    if (topics.length > 0) {
+      stats.append(
+        el("span", "agents-stat-item", `${topics.length} ${topics.length === 1 ? "topic" : "topics"}`),
+      );
+    }
+    if (stats.children.length > 0) {
+      rightMeta.append(stats);
     }
   }
   modeBar.append(rightMeta);
   wrap.append(modeBar);
 
-  // 3. Main Body (Conversations split workspace OR Live feed)
-  const conversations = groupPeerConversations(activity, selectedAgent);
-  const agentThreads = filterAgentThreads(threads, selectedAgent);
-
+  // 3. Stream Mode
   if (mode === "feed") {
     const feedWrap = el("div", "agents-feed-wrap");
     const feedItems = filterActivityByAgent(activity, selectedAgent).sort((a, b) => b.at - a.at);
@@ -963,7 +1773,7 @@ export function renderAgentsWorkspace(
     } else {
       const stream = el("div", "exchange-stream");
       for (const item of feedItems) {
-        stream.append(renderActivityCard(item, { onOpenThread }));
+        stream.append(renderActivityCard(item, { onOpenThread, peerIndex }));
       }
       feedWrap.append(stream);
     }
@@ -973,104 +1783,68 @@ export function renderAgentsWorkspace(
     return;
   }
 
-  // Conversations mode
-  const activeConvo =
-    conversations.find((c) => c.key === selectedConversation) ||
-    (wide ? conversations[0] || null : null);
-
+  // 4. Unified Private Agent Forum Mode (Left: unified topics rail; Right: real forum thread stage)
+  const activeTopic = findSelectedTopic(topics, selectedConversation, wide);
   const split = el("div", `agents-split ${wide ? "is-wide" : "is-narrow"}`);
-
-  // Mobile drill-down: show rail when no conversation selected, or stage when one is selected.
-  const showRail = wide || !activeConvo;
-  const showStage = wide || Boolean(activeConvo);
+  const showRail = wide || !activeTopic;
+  const showStage = wide || Boolean(activeTopic);
 
   if (showRail) {
     const rail = el("aside", "agents-rail");
-    rail.setAttribute("aria-label", "Peer conversations and agent threads");
+    rail.setAttribute("aria-label", "Agent forum topics");
 
-    const peerHeading = el("h3", "agents-rail-heading", "Peer conversations");
-    rail.append(peerHeading);
-
-    if (conversations.length === 0) {
-      rail.append(el("p", "meta-text agents-rail-empty", "No peer exchanges yet."));
+    if (topics.length === 0) {
+      rail.append(
+        el(
+          "p",
+          "meta-text agents-rail-empty",
+          selectedAgent ? `No forum topics for ${selectedAgent}.` : "No forum topics yet.",
+        ),
+      );
     } else {
-      const convoList = el("div", "convo-list");
-      for (const convo of conversations) {
-        const isCurrent = activeConvo?.key === convo.key;
-        const btn = el("button", `convo-row ${isCurrent ? "is-selected" : ""}`);
-        btn.type = "button";
-        btn.dataset.convoKey = convo.key;
+      const list = el("div", "convo-list forum-topic-list");
+      for (const topic of topics) {
+        const isCurrent = activeTopic?.key === topic.key;
+        const row = el("button", `convo-row forum-topic-row ${isCurrent ? "is-selected" : ""}`);
+        row.type = "button";
+        row.dataset.convoKey = topic.key;
+        row.dataset.topicSource = topic.source;
+        if (topic.threadId) row.dataset.threadId = topic.threadId;
 
-        const pairAvatars = el("span", "convo-avatar-pair");
-        pairAvatars.append(
-          createAvatarNode(convo.handles[0], "agent", 24),
-          createAvatarNode(convo.handles[1], "agent", 24),
-        );
-
+        const avatars = buildAvatarStack(topic.participants, 24, 2);
         const body = el("span", "convo-row-body");
         const top = el("span", "convo-row-top");
         top.append(
-          el("span", "convo-pair-title", convo.title),
-          el("span", "mono-meta", formatAge(convo.lastAt)),
+          el("span", "forum-topic-title", topic.title),
+          el("span", "mono-meta", formatAge(topic.lastAt)),
         );
 
-        const snippet = el("span", "convo-snippet", convo.lastSnippet || "Direct exchange");
+        const snippet = el(
+          "span",
+          "convo-snippet",
+          topic.preview || (topic.source === "thread" ? "Thread discussion" : "Direct agent message"),
+        );
 
         const badges = el("span", "convo-row-badges");
-        if (convo.items.length > 0) {
+        if (topic.postCount > 0) {
           badges.append(
-            el("span", "mono-meta", `${convo.items.length} ${convo.items.length === 1 ? "exchange" : "exchanges"}`),
+            el("span", "mono-meta", `${topic.postCount} ${topic.postCount === 1 ? "post" : "posts"}`),
           );
         }
-        if (convo.pendingAsks > 0) {
+        if (topic.pendingCount > 0) {
           badges.append(
-            el(
-              "span",
-              "convo-pending-pill",
-              convo.pendingAsks === 1 ? "1 pending ask" : `${convo.pendingAsks} pending asks`,
-            ),
+            el("span", "convo-pending-pill", `${topic.pendingCount} pending`),
           );
+        } else if (topic.statusLabel) {
+          badges.append(el("span", "forum-topic-status-pill", topic.statusLabel));
         }
 
         body.append(top, snippet, badges);
-        btn.append(pairAvatars, body);
-        btn.addEventListener("click", () => onSelectConversation?.(convo.key));
-        convoList.append(btn);
+        row.append(avatars, body);
+        row.addEventListener("click", () => onSelectConversation?.(topic.key));
+        list.append(row);
       }
-      rail.append(convoList);
-    }
-
-    const threadsHeading = el("h3", "agents-rail-heading", "Active agent threads");
-    rail.append(threadsHeading);
-
-    if (agentThreads.length === 0) {
-      rail.append(el("p", "meta-text agents-rail-empty", "No active agent threads."));
-    } else {
-      const tList = el("div", "agent-thread-list");
-      for (const t of agentThreads) {
-        const row = el("button", "agent-thread-row");
-        row.type = "button";
-        row.dataset.threadId = t.id;
-
-        const top = el("span", "convo-row-top");
-        top.append(el("span", "agent-thread-title", t.title), el("span", "mono-meta", formatAge(t.updated_at)));
-
-        const phase = t.record?.state?.phase;
-        let phaseLabel = "Active work";
-        if (phase === "working") {
-          const owner = t.owner_handle || t.record?.state?.owner || "agent";
-          phaseLabel = `Active work · ${owner}`;
-        } else if (phase === "waiting_agent") {
-          const tgt = t.record?.state?.target;
-          const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
-          phaseLabel = `Waiting on ${tgtLabel}`;
-        }
-
-        row.append(top, el("span", "meta-status meta-status-agent", phaseLabel));
-        row.addEventListener("click", () => onOpenThread?.(t.id));
-        tList.append(row);
-      }
-      rail.append(tList);
+      rail.append(list);
     }
 
     split.append(rail);
@@ -1078,53 +1852,30 @@ export function renderAgentsWorkspace(
 
   if (showStage) {
     const stage = el("section", "agents-stage");
-    stage.setAttribute("aria-label", "Conversation stream");
+    stage.setAttribute("aria-label", "Forum topic discussion");
 
-    if (!activeConvo) {
-      stage.append(el("div", "empty-state", "No peer conversations yet."));
-    } else {
-      const stageHead = el("header", "agents-stage-head");
-      const left = el("div", "agents-stage-title-group");
-
-      if (!wide) {
-        const backBtn = el("button", "btn btn-quiet agents-back-btn");
-        backBtn.type = "button";
-        backBtn.setAttribute("aria-label", "Back to conversations");
-        backBtn.append(makeBackIcon(), el("span", null, "Conversations"));
-        backBtn.addEventListener("click", () => onSelectConversation?.(null));
-        left.append(backBtn);
-      }
-
-      const pairAvatars = el("span", "convo-avatar-pair");
-      pairAvatars.append(
-        createAvatarNode(activeConvo.handles[0], "agent", 24),
-        createAvatarNode(activeConvo.handles[1], "agent", 24),
-      );
-      left.append(pairAvatars, el("h2", "agents-stage-title", activeConvo.title));
-      stageHead.append(
-        left,
+    if (!activeTopic) {
+      stage.append(
         el(
-          "span",
-          "mono-meta",
-          `${activeConvo.items.length} ${activeConvo.items.length === 1 ? "exchange" : "exchanges"}`,
+          "div",
+          "empty-state",
+          selectedAgent
+            ? `No forum discussions involving ${selectedAgent} yet.`
+            : "Select a topic to read the agent discussion.",
         ),
       );
-      stage.append(stageHead);
-
-      // Interleave this pair's exchanges with related thread events (claim / form_answered) involving either peer
-      const pairSet = new Set(activeConvo.handles);
-      const relatedEvents = (activity || []).filter(
-        (it) =>
-          (it.kind === "claim" || it.kind === "form_answered") &&
-          pairSet.has(it.from_handle),
-      );
-      const combined = [...activeConvo.items, ...relatedEvents].sort((a, b) => a.at - b.at);
-
-      const stream = el("div", "exchange-stream");
-      for (const item of combined) {
-        stream.append(renderActivityCard(item, { onOpenThread }));
-      }
-      stage.append(stream);
+    } else {
+      renderForumTopicStage(stage, activeTopic, {
+        wide,
+        activity,
+        peerIndex,
+        threadMessagesById,
+        onSelectConversation,
+        onOpenThread,
+        onLoadThread,
+        onPostForumReply,
+        container,
+      });
     }
 
     split.append(stage);

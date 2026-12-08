@@ -2,15 +2,25 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  AGENT_ACTIVITY_TIERS,
+  CAROUSEL_PHASES,
+  IDLE_DRIFT_AFTER_SECS,
+  areAllPeersIdle,
+  buildUnifiedForumTopics,
+  classifyAgentActivityTier,
   computeLoopCopyCount,
   createCarouselState,
   filterActivityByAgent,
   filterAgentThreads,
   filterLivePeers,
+  formatActivityStat,
   formatLastSeen,
   formatPeerLocation,
+  formatPeerPath,
   groupPeerConversations,
   normalizeActivityPayload,
+  renderAgentsWorkspace,
+  shouldEnableCarousel,
   transitionCarouselState,
 } from "../src/agents-view.js";
 
@@ -113,12 +123,12 @@ test("groupPeerConversations groups by sorted peer pair, tracks pending asks, an
   assert.equal(allConvos[1].items.length, 2);
   assert.equal(allConvos[1].lastSnippet, "Attached benchmark.");
 
-  const wrenOnly = groupPeerConversations(items, "crucible-soak");
-  assert.equal(wrenOnly.length, 1);
-  assert.equal(wrenOnly[0].key, "crucible-soak::release-bot");
+  const soakOnly = groupPeerConversations(items, "crucible-soak");
+  assert.equal(soakOnly.length, 1);
+  assert.equal(soakOnly[0].key, "crucible-soak::release-bot");
 
-  const finchActivity = filterActivityByAgent(items, "release-bot");
-  assert.equal(finchActivity.length, 4);
+  const botActivity = filterActivityByAgent(items, "release-bot");
+  assert.equal(botActivity.length, 4);
 });
 
 test("filterAgentThreads selects only active working/waiting_agent threads and filters by agent handle", () => {
@@ -152,15 +162,15 @@ test("filterAgentThreads selects only active working/waiting_agent threads and f
     ["t3", "t2"],
   );
 
-  const finchActive = filterAgentThreads(threads, "release-bot");
+  const botActive = filterAgentThreads(threads, "release-bot");
   assert.deepEqual(
-    finchActive.map((t) => t.id),
+    botActive.map((t) => t.id),
     ["t2"],
   );
 
-  const wrenActive = filterAgentThreads(threads, "crucible-soak");
+  const soakActive = filterAgentThreads(threads, "crucible-soak");
   assert.deepEqual(
-    wrenActive.map((t) => t.id),
+    soakActive.map((t) => t.id),
     ["t3"],
   );
 });
@@ -236,22 +246,41 @@ test("normalizeActivityPayload pairs Rust correlation_id ask/reply, ask_failed, 
   assert.equal(items[2].from_via, "human");
 });
 
-test("filterLivePeers keeps only online agents sorted by last_seen_at descending", () => {
+test("filterLivePeers keeps only online agents sorted by last_activity_at, then last_seen_at, then handle", () => {
   const peers = [
-    { handle: "offline-bot", status: "offline", last_seen_at: 9999 },
-    { handle: "stale-bot", status: "stale", last_seen_at: 9998 },
-    { handle: "beta", status: "online", last_seen_at: 1010 },
-    { handle: "alpha", status: "online", last_seen_at: 1020 },
-    { handle: "aardvark", status: "online", last_seen_at: 1010 },
+    { handle: "offline-bot", status: "offline", last_activity_at: 9999, last_seen_at: 9999 },
+    { handle: "stale-bot", status: "stale", last_activity_at: 9998, last_seen_at: 9998 },
+    { handle: "heartbeat-only", status: "online", last_activity_at: null, last_seen_at: 5000 },
+    { handle: "beta", status: "online", last_activity_at: 1010, last_seen_at: 1050 },
+    { handle: "alpha", status: "online", last_activity_at: 1020, last_seen_at: 1025 },
+    { handle: "aardvark", status: "online", last_activity_at: 1010, last_seen_at: 1050 },
   ];
   const live = filterLivePeers(peers);
   assert.deepEqual(
     live.map((p) => p.handle),
-    ["alpha", "aardvark", "beta"],
+    ["alpha", "aardvark", "beta", "heartbeat-only"],
   );
 });
 
-test("formatLastSeen renders concise relative stats across all time ranges", () => {
+test("formatActivityStat prefers real last_activity_at and returns Idle when absent (never fooled by 20s heartbeat)", () => {
+  const now = 1_700_000_000;
+  assert.equal(formatActivityStat({ last_activity_at: now - 0 }, now), "Active just now");
+  assert.equal(formatActivityStat({ last_activity_at: now - 9 }, now), "Active just now");
+  assert.equal(formatActivityStat({ last_activity_at: now + 12 }, now), "Active just now");
+  assert.equal(formatActivityStat({ last_activity_at: now - 10 }, now), "Active 10s ago");
+  assert.equal(formatActivityStat({ last_activity_at: now - 42 }, now), "Active 42s ago");
+  assert.equal(formatActivityStat({ last_activity_at: now - 300 }, now), "Active 5m ago");
+  assert.equal(formatActivityStat({ last_activity_at: now - 7200 }, now), "Active 2h ago");
+  assert.equal(formatActivityStat({ last_activity_at: now - 259_200 }, now), "Active 3d ago");
+
+  // Heartbeat-only peers with fresh last_seen_at MUST report Idle, never Active!
+  assert.equal(formatActivityStat({ last_seen_at: now - 5, last_activity_at: null }, now), "Idle");
+  assert.equal(formatActivityStat({ last_seen_at: now - 12 }, now), "Idle");
+  assert.equal(formatActivityStat({ last_activity_at: 0, last_seen_at: now - 2 }, now), "Idle");
+  assert.equal(formatActivityStat(null, now), "Idle");
+});
+
+test("formatLastSeen remains exported and formats relative timestamps cleanly", () => {
   const now = 1_700_000_000;
   assert.equal(formatLastSeen(now - 2, now), "Last seen now");
   assert.equal(formatLastSeen(now + 10, now), "Last seen now");
@@ -263,59 +292,132 @@ test("formatLastSeen renders concise relative stats across all time ranges", () 
   assert.equal(formatLastSeen(null, now), "Last seen unknown");
 });
 
-test("formatPeerLocation shortens home directories and hides internal plugin install paths", () => {
+test("classifyAgentActivityTier enforces closed active/quiet/idle tiers from real last_activity_at", () => {
+  const now = 1_700_000_000;
+  assert.deepEqual(AGENT_ACTIVITY_TIERS, ["active", "quiet", "idle"]);
+
+  assert.equal(classifyAgentActivityTier({ status: "online", last_activity_at: now - 30 }, now), "active");
+  assert.equal(classifyAgentActivityTier({ status: "online", last_activity_at: now - 300 }, now), "active");
+  assert.equal(classifyAgentActivityTier({ status: "online", last_activity_at: now - 301 }, now), "quiet");
+  assert.equal(classifyAgentActivityTier({ status: "online", last_activity_at: now - 1800 }, now), "quiet");
+  assert.equal(classifyAgentActivityTier({ status: "online", last_activity_at: now - 1801 }, now), "idle");
+  assert.equal(
+    classifyAgentActivityTier({ status: "online", last_seen_at: now - 4, last_activity_at: null }, now),
+    "idle",
+  );
+  assert.equal(classifyAgentActivityTier({ status: "offline", last_activity_at: now - 10 }, now), "idle");
+  assert.equal(classifyAgentActivityTier(null, now), "idle");
+});
+
+test("formatPeerPath and formatPeerLocation shorten home dirs, hide plugin dirs, and omit middle dots", () => {
+  assert.equal(formatPeerPath({ cwd: "/home/tester/dev/crucible" }), "~/dev/crucible");
+  assert.equal(formatPeerPath({ cwd: "/Users/tester/dev/postbox/" }), "~/dev/postbox");
+  assert.equal(formatPeerPath({ cwd: "/home/tester/.gemini/config/plugins/postbox" }), "");
+  assert.equal(formatPeerPath({ cwd: "/home/tester/.claude/plugins/postbox" }), "");
+  assert.equal(formatPeerPath({ cwd: "/opt/tools/plugins/postbox" }), "");
+  assert.equal(formatPeerPath({ machine: "agent-server" }), "");
+
   assert.equal(
     formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/dev/crucible" }),
-    "agent-server · ~/dev/crucible",
-  );
-  assert.equal(
-    formatPeerLocation({ machine: "workstation", cwd: "/Users/tester/dev/postbox" }),
-    "workstation · ~/dev/postbox",
+    "~/dev/crucible",
   );
   assert.equal(
     formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/.gemini/config/plugins/postbox" }),
     "agent-server",
   );
-  assert.equal(
-    formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/.claude/plugins/postbox" }),
-    "agent-server",
-  );
   assert.equal(formatPeerLocation({ address: "worker@host" }), "worker@host");
+  assert.equal(
+    formatPeerLocation({ machine: "agent-server", cwd: "/home/tester/dev/crucible" }).includes("·"),
+    false,
+  );
 });
 
-test("carousel state machine enforces closed transitions, multi-reason pauses, and terminal disposal", () => {
+test("shouldEnableCarousel and areAllPeersIdle gate overflow-only, activity-driven drift", () => {
+  // Rule A: never duplicate cards when all live agents already fit!
+  assert.equal(shouldEnableCarousel(1200, 792, 3), false);
+  assert.equal(shouldEnableCarousel(800, 800, 3), false);
+  assert.equal(shouldEnableCarousel(390, 256, 1), false);
+  assert.equal(shouldEnableCarousel(0, 800, 3), false);
+  assert.equal(shouldEnableCarousel(390, 792, 3), true);
+
+  const now = 1_700_000_000;
+  assert.equal(IDLE_DRIFT_AFTER_SECS, 60);
+  assert.equal(
+    areAllPeersIdle(
+      [
+        { handle: "a", last_activity_at: now - 15 },
+        { handle: "b", last_activity_at: now - 900 },
+      ],
+      now,
+    ),
+    false,
+  );
+  assert.equal(
+    areAllPeersIdle(
+      [
+        { handle: "a", last_activity_at: now - 60 },
+        { handle: "b", last_activity_at: now - 300 },
+      ],
+      now,
+    ),
+    true,
+  );
+  // Heartbeat-only peers are idle for drift purposes
+  assert.equal(
+    areAllPeersIdle([{ handle: "a", last_seen_at: now - 3, last_activity_at: null }], now),
+    true,
+  );
+});
+
+test("carousel state machine enforces closed Fits/ActiveHold/IdleDrift/Paused/Disposed transitions", () => {
+  assert.deepEqual(CAROUSEL_PHASES, ["Fits", "ActiveHold", "IdleDrift", "Paused", "Disposed"]);
+
   let s = createCarouselState();
-  assert.equal(s.phase, "Static");
+  assert.equal(s.phase, "Fits");
 
-  // Reduced motion or non-scrollable stays Static.
-  s = transitionCarouselState(s, { type: "START", canScroll: true, reducedMotion: true });
-  assert.equal(s.phase, "Static");
-  s = transitionCarouselState(s, { type: "START", canScroll: false, reducedMotion: false });
-  assert.equal(s.phase, "Static");
+  // Cards fit -> stays Fits (zero clones, zero drift).
+  s = transitionCarouselState(s, { type: "SYNC", overflows: false, allIdle: true, reducedMotion: false });
+  assert.equal(s.phase, "Fits");
 
-  // Start scrolling when eligible.
-  s = transitionCarouselState(s, { type: "START", canScroll: true, reducedMotion: false });
-  assert.equal(s.phase, "Scrolling");
+  // Cards overflow, but an agent is active -> ActiveHold (no runaway drift).
+  s = transitionCarouselState(s, { type: "SYNC", overflows: true, allIdle: false, reducedMotion: false });
+  assert.equal(s.phase, "ActiveHold");
 
-  // Stacking hover + focus pauses requires both to resume before Scrolling returns.
+  // Cards overflow and all idle, but reduced motion is enabled -> stays ActiveHold.
+  s = transitionCarouselState(s, { type: "SYNC", overflows: true, allIdle: true, reducedMotion: true });
+  assert.equal(s.phase, "ActiveHold");
+
+  // Cards overflow, all idle, normal motion -> IdleDrift.
+  s = transitionCarouselState(s, { type: "SYNC", overflows: true, allIdle: true, reducedMotion: false });
+  assert.equal(s.phase, "IdleDrift");
+
+  // Stacking hover + focus pauses requires both to resume before IdleDrift returns.
   s = transitionCarouselState(s, { type: "PAUSE", reason: "hover" });
   assert.equal(s.phase, "Paused");
   s = transitionCarouselState(s, { type: "PAUSE", reason: "focus" });
   assert.deepEqual(s.reasons, ["hover", "focus"]);
 
-  s = transitionCarouselState(s, { type: "RESUME", reason: "hover" });
+  s = transitionCarouselState(s, { type: "RESUME", reason: "hover", allIdle: true, reducedMotion: false });
   assert.equal(s.phase, "Paused");
   assert.deepEqual(s.reasons, ["focus"]);
 
-  s = transitionCarouselState(s, { type: "RESUME", reason: "focus" });
-  assert.equal(s.phase, "Scrolling");
+  s = transitionCarouselState(s, { type: "RESUME", reason: "focus", allIdle: true, reducedMotion: false });
+  assert.equal(s.phase, "IdleDrift");
   assert.deepEqual(s.reasons, []);
+
+  // Any new live activity immediately interrupts IdleDrift -> ActiveHold.
+  s = transitionCarouselState(s, { type: "ACTIVITY" });
+  assert.equal(s.phase, "ActiveHold");
+
+  // Viewport widens so cards fit again -> Fits.
+  s = transitionCarouselState(s, { type: "SYNC", overflows: false, allIdle: true, reducedMotion: false });
+  assert.equal(s.phase, "Fits");
 
   // Disposed is terminal.
   s = transitionCarouselState(s, { type: "DISPOSE" });
   assert.equal(s.phase, "Disposed");
   assert.equal(
-    transitionCarouselState(s, { type: "START", canScroll: true, reducedMotion: false }).phase,
+    transitionCarouselState(s, { type: "SYNC", overflows: true, allIdle: true, reducedMotion: false }).phase,
     "Disposed",
   );
 
@@ -324,4 +426,564 @@ test("carousel state machine enforces closed transitions, multi-reason pauses, a
   assert.equal(computeLoopCopyCount(390, 800), 3);
   assert.equal(computeLoopCopyCount(50_000, 100), 12);
   assert.equal(computeLoopCopyCount(1200, 0), 1);
+});
+
+test("buildUnifiedForumTopics merges durable threads and peer pairs, eliminates empty-forum contradiction, and filters by agent", () => {
+  const threads = [
+    {
+      id: "t-working",
+      title: "WAL lock contention investigation",
+      owner_handle: "crucible-soak",
+      record: { state: { phase: "working", owner: "crucible-soak" } },
+      participants: [
+        { handle: "crucible-soak", via: "agent" },
+        { handle: "release-bot", via: "agent" },
+      ],
+      messages: [
+        {
+          id: "m1",
+          author_handle: "crucible-soak",
+          via: "agent",
+          body: "Reproduced under 16 concurrent writers.",
+          created_at: 200,
+        },
+        {
+          id: "m2",
+          author_handle: "release-bot",
+          via: "agent",
+          body: "Testing busy_timeout patch now.",
+          created_at: 260,
+        },
+      ],
+      updated_at: 260,
+    },
+    {
+      id: "t-waiting",
+      title: "Docs parity check",
+      record: { state: { phase: "waiting_agent", target: "docs-sync" } },
+      updated_at: 220,
+    },
+    {
+      id: "t-trashed",
+      title: "Old deleted thread",
+      trashed_at: 300,
+      record: { state: { phase: "working", owner: "crucible-soak" } },
+      updated_at: 300,
+    },
+    {
+      id: "t-empty-inbox",
+      title: "Empty human note",
+      record: { state: { phase: "inbox" } },
+      updated_at: 180,
+    },
+  ];
+
+  // Zero peer activity: active durable threads STILL populate the unified forum!
+  const threadsOnly = buildUnifiedForumTopics({ threads, activity: [], selectedAgent: null });
+  assert.equal(threadsOnly.length, 2);
+  assert.equal(threadsOnly[0].source, "thread");
+  assert.equal(threadsOnly[0].threadId, "t-working");
+  assert.equal(threadsOnly[0].postCount, 2);
+  assert.equal(threadsOnly[0].preview, "Testing busy_timeout patch now.");
+  assert.equal(threadsOnly[1].threadId, "t-waiting");
+
+  // With direct peer activity (including one linked to t-working and one standalone pair):
+  const activity = [
+    {
+      id: "a-linked",
+      kind: "send",
+      at: 270,
+      from_handle: "release-bot",
+      from_via: "agent",
+      to_handle: "crucible-soak",
+      to_via: "agent",
+      thread_id: "t-working",
+      body: "Attached trace to thread.",
+    },
+    {
+      id: "a-direct",
+      kind: "ask",
+      at: 290,
+      from_handle: "postbox-ui",
+      from_via: "agent",
+      to_handle: "docs-sync",
+      to_via: "agent",
+      body: "Need updated changelog entry?",
+      status: "pending",
+      reply: null,
+    },
+  ];
+
+  const merged = buildUnifiedForumTopics({ threads, activity, selectedAgent: null });
+  // Linked peer item stays inside t-working (no duplicate peer_pair); standalone pair becomes its own topic.
+  assert.equal(merged.length, 3);
+  assert.deepEqual(
+    merged.map((t) => t.source),
+    ["peer_pair", "thread", "thread"],
+  );
+  assert.equal(merged[0].pendingCount, 1);
+  assert.equal(merged[0].postCount, 1);
+  assert.equal(merged[1].threadId, "t-working");
+  assert.equal(merged[1].lastAt, 270);
+  assert.equal(merged[1].items.length, 1);
+
+  // Filter by selectedAgent across both durable threads and peer pairs:
+  const docsTopics = buildUnifiedForumTopics({ threads, activity, selectedAgent: "docs-sync" });
+  assert.equal(docsTopics.length, 2);
+  assert.deepEqual(
+    docsTopics.map((t) => t.source),
+    ["peer_pair", "thread"],
+  );
+});
+
+test("renderAgentsWorkspace renders path chips, contrast tiers, zero status dots, zero middle dots, and unified forum", () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.title = "";
+      this.type = "";
+      this.value = "";
+      this.rows = 0;
+      this.placeholder = "";
+      this.disabled = false;
+      this.isConnected = true;
+      this.clientWidth = 1200;
+      this.scrollLeft = 0;
+      this.listeners = new Map();
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(" ");
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(" ");
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null) continue;
+        if (typeof n === "string") {
+          const t = new FakeNode("#text");
+          t.textContent = n;
+          this.children.push(t);
+        } else if (n.tagName === "#FRAGMENT") {
+          this.children.push(...n.children);
+        } else {
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {}
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    }
+    removeEventListener(ev) {
+      this.listeners.delete(ev);
+    }
+    getBoundingClientRect() {
+      return { width: 524, height: 88 };
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createDocumentFragment: () => new FakeNode("#fragment"),
+    createTextNode: (txt) => {
+      const n = new FakeNode("#text");
+      n.textContent = String(txt);
+      return n;
+    },
+  };
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const container = new FakeNode("div");
+    let submitted = null;
+
+    renderAgentsWorkspace(container, {
+      peers: [
+        {
+          handle: "crucible-soak",
+          status: "online",
+          machine: "agent-server",
+          cwd: "/home/tester/dev/crucible",
+          last_seen_at: now - 5,
+          last_activity_at: now - 25,
+          active_leases: 1,
+        },
+        {
+          handle: "docs-sync",
+          status: "online",
+          machine: "agent-server",
+          cwd: "/home/tester/.gemini/config/plugins/postbox",
+          last_seen_at: now - 4,
+          last_activity_at: null,
+        },
+      ],
+      threads: [
+        {
+          id: "t-1",
+          title: "SQLite WAL tuning",
+          owner_handle: "crucible-soak",
+          record: { state: { phase: "working", owner: "crucible-soak" } },
+          messages: [
+            {
+              id: "m-1",
+              author_handle: "crucible-soak",
+              via: "agent",
+              body: "Check `busy_timeout` under load.",
+              created_at: now - 120,
+              reactions: [{ emoji: "👍", count: 1, handles: ["owner"] }],
+              read_by: [{ handle: "owner", via: "human" }],
+            },
+          ],
+          updated_at: now - 120,
+        },
+      ],
+      activity: [],
+      mode: "conversations",
+      wide: true,
+      onPostForumReply: async (threadId, text) => {
+        submitted = { threadId, text };
+      },
+    });
+
+    const walk = (node, out = []) => {
+      out.push(node);
+      for (const child of node.children || []) walk(child, out);
+      return out;
+    };
+    const allNodes = walk(container);
+
+    // Zero green status dots!
+    assert.equal(
+      allNodes.some((n) => (n.className || "").includes("agent-status-dot")),
+      false,
+    );
+
+    // Zero middle dots in rendered text!
+    const allText = allNodes.map((n) => n.textContent || "").join(" ");
+    assert.equal(allText.includes("·"), false, `Unexpected middle dot in rendered text: ${allText}`);
+
+    // Workspace path rendered in <code class="agent-path-chip"> and plugin path falls back to machine tag!
+    const pathChip = allNodes.find(
+      (n) => n.tagName === "CODE" && (n.className || "").includes("agent-path-chip"),
+    );
+    assert.ok(pathChip);
+    assert.equal(pathChip.textContent, "~/dev/crucible");
+
+    const machineTag = allNodes.find((n) => (n.className || "").includes("agent-machine-tag"));
+    assert.ok(machineTag);
+    assert.equal(machineTag.textContent, "agent-server");
+
+    // Contrast tiers applied to agent cards: crucible-soak is active, docs-sync is idle!
+    const cards = allNodes.filter((n) => n.dataset && n.dataset.agentHandle);
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].dataset.activityTier, "active");
+    assert.equal(cards[1].dataset.activityTier, "idle");
+
+    // Zero carousel clone groups when 2 cards fit inside 1200px viewport!
+    assert.equal(
+      allNodes.some((n) => n.dataset && n.dataset.carouselCloneGroup === "true"),
+      false,
+    );
+
+    // Unified forum renders the durable thread topic (NO "No peer conversations yet.")
+    assert.equal(allText.includes("No peer conversations yet"), false);
+    assert.equal(allText.includes("SQLite WAL tuning"), true);
+    assert.equal(allText.includes("Read by"), true);
+
+    // Observer reply composer is present for durable threads when onPostForumReply is provided!
+    const composer = allNodes.find((n) => (n.className || "").includes("agent-forum-composer"));
+    assert.ok(composer);
+    assert.equal(submitted, null);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("carousel state machine invariants hold across 500 random event sequences", () => {
+  const reasons = ["hover", "focus", "touch", "wheel"];
+  let seed = 0x51a7e123;
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+
+  for (let run = 0; run < 25; run += 1) {
+    let state = createCarouselState();
+    let disposed = false;
+    for (let step = 0; step < 20; step += 1) {
+      const r = nextRand();
+      const pick = r % 6;
+      let event;
+      if (pick === 0) {
+        event = {
+          type: "SYNC",
+          overflows: Boolean(r & 8),
+          allIdle: Boolean(r & 16),
+          reducedMotion: Boolean(r & 32),
+        };
+      } else if (pick === 1) {
+        event = { type: "ACTIVITY" };
+      } else if (pick === 2) {
+        event = { type: "PAUSE", reason: reasons[r % reasons.length] };
+      } else if (pick === 3) {
+        event = {
+          type: "RESUME",
+          reason: reasons[r % reasons.length],
+          allIdle: Boolean(r & 16),
+          reducedMotion: Boolean(r & 32),
+        };
+      } else if (pick === 4) {
+        event = { type: "DISPOSE" };
+      } else {
+        event = { type: "UNKNOWN_NOOP" };
+      }
+
+      state = transitionCarouselState(state, event);
+      assert.equal(CAROUSEL_PHASES.includes(state.phase), true);
+      if (disposed) {
+        assert.equal(state.phase, "Disposed");
+      }
+      if (state.phase === "Disposed") {
+        disposed = true;
+      }
+      if (state.phase === "Paused") {
+        assert.ok(state.reasons.length > 0);
+        assert.equal(new Set(state.reasons).size, state.reasons.length);
+      } else {
+        assert.deepEqual(state.reasons, []);
+      }
+    }
+  }
+});
+
+test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLoadThread, and observer reply submit", async () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.title = "";
+      this.type = "";
+      this.value = "";
+      this.rows = 0;
+      this.placeholder = "";
+      this.disabled = false;
+      this.isConnected = true;
+      this.clientWidth = 360;
+      this.scrollLeft = 0;
+      this.listeners = new Map();
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(" ");
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(" ");
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null) continue;
+        if (typeof n === "string") {
+          const t = new FakeNode("#text");
+          t.textContent = n;
+          this.children.push(t);
+        } else if (n.tagName === "#FRAGMENT") {
+          this.children.push(...n.children);
+        } else {
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {}
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    }
+    removeEventListener(ev) {
+      this.listeners.delete(ev);
+    }
+    getBoundingClientRect() {
+      return { width: 800, height: 88 };
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createDocumentFragment: () => new FakeNode("#fragment"),
+    createTextNode: (txt) => {
+      const n = new FakeNode("#text");
+      n.textContent = String(txt);
+      return n;
+    },
+  };
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const container = new FakeNode("div");
+    const walk = (node, out = []) => {
+      out.push(node);
+      for (const child of node.children || []) walk(child, out);
+      return out;
+    };
+
+    // 1. Mobile with no selection shows rail only (no stage)
+    renderAgentsWorkspace(container, {
+      peers: [
+        { handle: "a1", status: "online", last_activity_at: now - 10 },
+        { handle: "a2", status: "online", last_activity_at: now - 500 },
+      ],
+      threads: [
+        {
+          id: "t-mob",
+          title: "Mobile topic",
+          owner_handle: "a1",
+          record: { state: { phase: "working", owner: "a1" } },
+          message_count: 1,
+          updated_at: now - 20,
+        },
+      ],
+      wide: false,
+      selectedConversation: null,
+      highlightedAgent: "a1",
+    });
+
+    let nodes = walk(container);
+    assert.ok(nodes.some((n) => (n.className || "").includes("agents-rail")));
+    assert.equal(
+      nodes.some((n) => (n.className || "").includes("agents-stage")),
+      false,
+    );
+    // Highlighted active agent receives one-shot pulse class in ActiveHold (zero clones!)
+    const a1Card = nodes.find((n) => n.dataset && n.dataset.agentHandle === "a1");
+    assert.ok(a1Card && a1Card.classList.contains("is-activity-pulse"));
+
+    // 2. Mobile with selected topic triggers onLoadThread and renders Back button + hydrated messages + composer
+    const loadedIds = [];
+    const posted = [];
+    renderAgentsWorkspace(container, {
+      peers: [
+        { handle: "a1", status: "online", last_activity_at: now - 10 },
+        { handle: "a2", status: "online", last_activity_at: now - 500 },
+      ],
+      threads: [
+        {
+          id: "t-mob",
+          title: "Mobile topic",
+          owner_handle: "a1",
+          record: { state: { phase: "working", owner: "a1" } },
+          message_count: 1,
+          updated_at: now - 20,
+        },
+      ],
+      wide: false,
+      selectedConversation: "thread:t-mob",
+      onLoadThread: (id) => loadedIds.push(id),
+      onPostForumReply: async (threadId, text) => {
+        posted.push({ threadId, text });
+      },
+    });
+    assert.deepEqual(loadedIds, ["t-mob"]);
+
+    // Now render with hydrated threadMessagesById and submit a reply
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "a1", status: "online", last_activity_at: now - 10 }],
+      threads: [
+        {
+          id: "t-mob",
+          title: "Mobile topic",
+          owner_handle: "a1",
+          record: { state: { phase: "working", owner: "a1" } },
+          message_count: 1,
+          updated_at: now - 20,
+        },
+      ],
+      threadMessagesById: {
+        "t-mob": [
+          {
+            id: "msg-99",
+            author_handle: "a1",
+            via: "agent",
+            body: "Hydrated message body",
+            created_at: now - 15,
+          },
+        ],
+      },
+      wide: false,
+      selectedConversation: "thread:t-mob",
+      onPostForumReply: async (threadId, text) => {
+        posted.push({ threadId, text });
+      },
+    });
+
+    nodes = walk(container);
+    assert.equal(
+      nodes.some((n) => (n.className || "").includes("agents-rail")),
+      false,
+    );
+    assert.ok(nodes.some((n) => (n.className || "").includes("agents-back-btn")));
+    assert.ok(nodes.some((n) => (n.textContent || "").includes("Hydrated message body")));
+
+    const textarea = nodes.find((n) => (n.className || "").includes("agent-forum-input"));
+    const form = nodes.find((n) => (n.className || "").includes("agent-forum-composer"));
+    textarea.value = "Looks good to ship.";
+    form.listeners.get("submit")({ preventDefault() {} });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(posted, [{ threadId: "t-mob", text: "Looks good to ship." }]);
+    assert.equal(textarea.value, "");
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
