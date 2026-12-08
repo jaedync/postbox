@@ -177,9 +177,12 @@ enum Cmd {
         /// Optional thread ID to link the published artifact to.
         #[arg(long)]
         thread: Option<String>,
-        /// Mark the artifact as private (unlisted / token-gated).
+        /// Mark the artifact as private (default; kept for backward compatibility).
         #[arg(long)]
         private: bool,
+        /// Mark the artifact as public (opt out of private-by-default).
+        #[arg(long, conflicts_with = "private")]
+        public: bool,
         /// Retention duration such as 24h or 7d.
         #[arg(long, default_value = "7d")]
         expires: String,
@@ -462,7 +465,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind,
             title,
             thread,
-            private,
+            private: _,
+            public,
             expires,
             json,
         } => {
@@ -475,7 +479,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kind,
                     title,
                     thread,
-                    private,
+                    private: !public,
                     expires,
                     json,
                 },

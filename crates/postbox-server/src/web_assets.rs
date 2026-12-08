@@ -32,6 +32,7 @@ const SRC_APP_JS: &str = include_str!("../../../web/src/app.js");
 const SRC_API_JS: &str = include_str!("../../../web/src/api.js");
 const SRC_STATE_JS: &str = include_str!("../../../web/src/state.js");
 const SRC_RENDERERS_JS: &str = include_str!("../../../web/src/renderers.js");
+const SRC_MERMAID_JS: &str = include_str!("../../../web/src/mermaid.js");
 const SRC_CALM_JS: &str = include_str!("../../../web/src/calm.js");
 const SRC_CALM_PICK_JS: &str = include_str!("../../../web/src/calm-pick.js");
 const SRC_PAINTINGS_JS: &str = include_str!("../../../web/src/paintings.js");
@@ -58,6 +59,7 @@ pub fn ui_version() -> &'static str {
             SRC_API_JS,
             SRC_STATE_JS,
             SRC_RENDERERS_JS,
+            SRC_MERMAID_JS,
             SRC_CALM_JS,
             SRC_CALM_PICK_JS,
             SRC_PAINTINGS_JS,
@@ -297,6 +299,7 @@ async fn src_js(
         "api.js" => SRC_API_JS,
         "state.js" => SRC_STATE_JS,
         "renderers.js" => SRC_RENDERERS_JS,
+        "mermaid.js" => SRC_MERMAID_JS,
         "calm.js" => SRC_CALM_JS,
         "calm-pick.js" => SRC_CALM_PICK_JS,
         "paintings.js" => SRC_PAINTINGS_JS,

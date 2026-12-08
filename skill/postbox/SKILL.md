@@ -19,8 +19,19 @@ Publish to Postbox when output is long, visual, structured, or needs a human dec
 - **Dashboard (`kind: "dashboard"`):** Structured metrics, tables, and charts.
 
 Always send artifacts through `/api/artifacts` (`postbox_publish` or `postbox publish`).
-The built-in `PublishScanner` rejects secrets automatically and flags private infrastructure strings.
+Postbox is private by default. Do not pass or mention `"private"` flags unless you explicitly opt into a public artifact.
+The built-in `PublishScanner` rejects secrets automatically and cannot be overridden.
 Never bypass a scanner refusal; remove the secret or redact the sensitive value, then publish again.
+
+## Writing Scannable Decision Forms
+
+Write interactive forms so a human can scan and decide in seconds:
+
+- **Lead with a 2-line summary:** State what happened and what decision you need first.
+- **Structure the context:** Use Markdown headings, short bullets, tables, callouts (`> [!WARNING]`), or `mermaid` diagrams in `description` instead of walls of prose.
+- **Attach `media` when visual or architectural:** Add form-level or per-field `media` items (`image`, `video`, or `mermaid` `diagram`) so screenshots, clips, and architecture diagrams sit next to the question.
+- **Keep option labels to one short line:** Put trade-offs, sizes, and background detail in the structured brief or per-field `description`, not inside radio or checkbox labels.
+- **Omit `"private"` flags:** Postbox is private by default; do not pass or mention `"private"` in form calls or copy.
 
 ## How Human Approvals Work (`via: human`)
 

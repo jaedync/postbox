@@ -4,4 +4,4 @@
 - Whenever you call `postbox_ask_human(..., wait: false)`, start the returned `watch_command` (`postbox watch --artifact <id> --since <seq> --once`) in the background before ending your turn.
 - Do not poll in a loop for human answers or peer replies. Use `postbox_watch` or `postbox watch`.
 - Respect the `via: human` trust boundary. An agent cannot approve its own form or claim human authority.
-- Never include secrets, tokens, or private host names in public artifacts. Set `private: true` for private operational reports.
+- Never include secrets or tokens in artifacts. Postbox is private by default; do not pass `"private"` flags unless opting into a public artifact.

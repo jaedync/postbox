@@ -9,10 +9,13 @@ import {
   parseInlineTokens,
   parseMarkdownBlocks,
   renderFormArtifact,
+  renderFormMediaList,
+  renderMarkdownFragment,
   safeHref,
   splitMatchSegments,
   validateFormSubmission,
 } from "../src/renderers.js";
+import { parseMermaid, renderMermaidSvg } from "../src/mermaid.js";
 import { earlierRevision, lineDiff, revisionText } from "../src/diff.js";
 
 test("safeHref allows http, https, and relative paths, and blocks javascript/data/vbscript URLs", () => {
@@ -251,6 +254,300 @@ test("renderFormArtifact suppresses waiting_human delivery bar when hideWaitingH
     const pickedBar = walk(pickedUpForm).find((n) => (n.className || "").includes("form-delivery-bar"));
     assert.ok(pickedBar, "picked_up stage must keep .form-delivery-bar even with hideWaitingHumanPill");
     assert.equal(pickedBar.children[0].textContent, "Picked up by release-bot");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+function createFakeDom() {
+  class FakeText {
+    constructor(text) {
+      this.nodeType = 3;
+      this.textContent = String(text ?? "");
+      this.children = [];
+    }
+  }
+  class FakeEl {
+    constructor(tag, ns = null) {
+      this.nodeType = 1;
+      this.tagName = String(tag).toUpperCase();
+      this.ns = ns;
+      this.children = [];
+      this.className = "";
+      this.textContent = "";
+      this.dataset = {};
+      this.hidden = false;
+      this.type = "";
+      this.name = "";
+      this.value = "";
+      this.checked = false;
+      this.src = "";
+      this.alt = "";
+      this.href = "";
+      this.poster = "";
+      this.loading = "";
+      this.preload = "";
+      this.controls = false;
+      this.playsInline = false;
+      this.autoplay = false;
+      this.muted = false;
+      this.loop = false;
+      this.start = 1;
+      this.attributes = new Map();
+      this.classList = { toggle: () => {} };
+      this.listeners = new Map();
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.isFragment) {
+          for (const c of n.children) this.children.push(c);
+        } else {
+          this.children.push(n);
+        }
+      }
+    }
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    }
+    remove() {
+      this.removed = true;
+    }
+  }
+  class FakeFragment {
+    constructor() {
+      this.isFragment = true;
+      this.children = [];
+    }
+    append(...nodes) {
+      for (const n of nodes) if (n) this.children.push(n);
+    }
+  }
+  const body = new FakeEl("body");
+  return {
+    body,
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (ns, tag) => new FakeEl(tag, ns),
+    createTextNode: (txt) => new FakeText(txt),
+    createDocumentFragment: () => new FakeFragment(),
+    querySelector: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+}
+
+function walkFake(node, out = []) {
+  if (!node) return out;
+  out.push(node);
+  for (const child of node.children || []) walkFake(child, out);
+  return out;
+}
+
+function collectFakeText(node) {
+  if (!node) return "";
+  if (node.nodeType === 3) return node.textContent;
+  const own = node.children.length === 0 ? node.textContent || "" : "";
+  return own + node.children.map(collectFakeText).join("");
+}
+
+test("parseMarkdownBlocks & renderMarkdownFragment support ordered lists, callouts, blockquotes, hr, line breaks, italics, images, and reject XSS", () => {
+  const src = [
+    "## Decision Brief",
+    "",
+    "Line one with *italic*, **bold**, and `code`  ",
+    "Line two after break\\",
+    "Line three",
+    "",
+    "1. First step",
+    "   continuation detail",
+    "2. Second step",
+    "",
+    "> [!WARNING]",
+    "> Check `production` quotas before rollout.",
+    "",
+    "> Plain quote line",
+    "",
+    "---",
+    "",
+    "![Architecture chart](/api/blobs/arch.png)",
+    "",
+    "![Bad image](javascript:alert(1))",
+    "",
+    "![Bad data](data:text/html,<script>alert(1)</script>)",
+  ].join("\n");
+
+  const blocks = parseMarkdownBlocks(src);
+  assert.equal(blocks[0].type, "heading");
+  assert.equal(blocks[1].type, "paragraph");
+  assert.ok(blocks[1].text.includes("\n"));
+  assert.equal(blocks[2].type, "ordered_list");
+  assert.equal(blocks[2].start, 1);
+  assert.equal(blocks[2].items.length, 2);
+  assert.ok(blocks[2].items[0].includes("continuation detail"));
+  assert.equal(blocks[3].type, "callout");
+  assert.equal(blocks[3].variant, "warning");
+  assert.equal(blocks[4].type, "blockquote");
+  assert.equal(blocks[5].type, "hr");
+  assert.equal(blocks[6].type, "image");
+  assert.equal(blocks[6].url, "/api/blobs/arch.png");
+
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const frag = renderMarkdownFragment(src);
+    const all = walkFake(frag);
+    assert.ok(all.some((n) => n.tagName === "OL" && n.className.includes("md-list-ordered")));
+    assert.ok(all.some((n) => n.tagName === "BR"));
+    assert.ok(all.some((n) => n.tagName === "EM" && n.textContent === "italic"));
+    assert.ok(all.some((n) => n.tagName === "STRONG" && n.textContent === "bold"));
+    assert.ok(all.some((n) => n.tagName === "CODE" && n.textContent === "code"));
+    assert.ok(all.some((n) => n.tagName === "ASIDE" && n.className.includes("md-callout-warning")));
+    assert.ok(all.some((n) => n.tagName === "BLOCKQUOTE"));
+    assert.ok(all.some((n) => n.tagName === "HR"));
+    const imgs = all.filter((n) => n.tagName === "IMG");
+    assert.equal(imgs.length, 1, "only safe image must render as <img>");
+    assert.equal(imgs[0].src, "/api/blobs/arch.png");
+    assert.equal(imgs[0].loading, "lazy");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("Mermaid pure-JS SVG renderer supports flowchart, sequenceDiagram, stateDiagram, fallback, and escapes XSS labels", () => {
+  const flowAst = parseMermaid('flowchart LR\nA["Start <script>alert(1)</script>"] -->|ok| B{Ready?}\nB -.-> C([Done])');
+  assert.equal(flowAst.supported, true);
+  assert.equal(flowAst.direction, "LR");
+  assert.equal(flowAst.nodes.length, 3);
+  assert.equal(flowAst.edges.length, 2);
+
+  const seqAst = parseMermaid("sequenceDiagram\nparticipant U as Owner\nparticipant A as Agent\nU->>A: Approve\nA-->>U: Deployed");
+  assert.equal(seqAst.supported, true);
+  assert.equal(seqAst.participants.length, 2);
+  assert.equal(seqAst.events.length, 2);
+
+  const stateAst = parseMermaid("stateDiagram-v2\n[*] --> Inbox\nInbox --> Settled : human approves\nSettled --> [*]");
+  assert.equal(stateAst.supported, true);
+  assert.equal(stateAst.edges.length, 3);
+
+  const unsupported = parseMermaid("pie title Fruits\n\"Apples\" : 42");
+  assert.equal(unsupported.supported, false);
+
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const flowSvg = renderMermaidSvg('flowchart TD\nA["<script>alert(1)</script>"] --> B[Safe]');
+    assert.ok(flowSvg);
+    assert.equal(flowSvg.tagName, "SVG");
+    const texts = walkFake(flowSvg).filter((n) => n.tagName === "TEXT" || n.tagName === "TSPAN");
+    assert.ok(texts.some((t) => t.textContent.includes("<script>alert(1)</script>")));
+    assert.equal(walkFake(flowSvg).some((n) => n.tagName === "SCRIPT"), false);
+
+    const seqSvg = renderMermaidSvg("sequenceDiagram\nA->>B: Ping\nB-->>A: Pong");
+    assert.ok(seqSvg && seqSvg.tagName === "SVG");
+
+    const stateSvg = renderMermaidSvg("stateDiagram-v2\n[*] --> Working\nWorking --> [*]");
+    assert.ok(stateSvg && stateSvg.tagName === "SVG");
+
+    assert.equal(renderMermaidSvg("gantt\ntitle X"), null);
+
+    // Markdown fenced mermaid renders SVG, while unsupported mermaid falls back to <pre><code>.
+    const mdFrag = renderMarkdownFragment("```mermaid\nflowchart LR\nA --> B\n```\n\n```mermaid\npie\n\"A\" : 1\n```");
+    const nodes = walkFake(mdFrag);
+    assert.ok(nodes.some((n) => n.tagName === "SVG" && (n.className || "").includes("mermaid-svg")));
+    assert.ok(nodes.some((n) => (n.className || "").includes("md-mermaid-fallback")));
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("renderFormArtifact renders rich Markdown brief, form & field media, video, per-field description, and inline code/bold in labels & options", () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const formArt = {
+      id: "art-rich-form",
+      kind: "form",
+      server_rev: 3,
+      description: "## Summary\n1. Compare pipelines\n2. Pick winner\n\n> [!NOTE]\n> Zero downtime expected.",
+      media: [
+        { kind: "image", url: "/api/blobs/before-after.png", alt: "Comparison", caption: "Before vs After" },
+        { kind: "video", url: "https://example.org/walkthrough.mp4", poster: "/api/blobs/poster.png", caption: "Demo clip", autoplay_muted: false },
+        { kind: "diagram", format: "mermaid", source: "flowchart LR\nA[Ingest] --> B[Store]", caption: "Data flow" },
+        { kind: "image", url: "javascript:alert(1)", alt: "Blocked xss" },
+        { kind: "video", url: "data:text/html,<script>alert(1)</script>" },
+      ],
+      fields: [
+        {
+          id: "engine",
+          kind: "choice",
+          label: "Target for `crucible-neon`",
+          description: "Pick **one** engine. See [benchmarks](https://example.org/bench).",
+          media: [{ kind: "image", url: "/paintings/aic-1.webp", alt: "Latency curve" }],
+          required: true,
+          options: ["Keep `v1` (safe)", "Switch to **v2** (fast)"],
+        },
+        {
+          id: "confirm",
+          kind: "confirm",
+          label: "Final sign-off",
+          statement: "Approve rollout of `crucible-neon`",
+          required: true,
+        },
+      ],
+      answers: {},
+    };
+
+    const el = renderFormArtifact(formArt);
+    const all = walkFake(el);
+
+    // Rich brief wrapper
+    const brief = all.find((n) => (n.className || "").includes("form-brief"));
+    assert.ok(brief, "form description must render inside .form-brief");
+    assert.ok(walkFake(brief).some((n) => n.tagName === "OL"));
+    assert.ok(walkFake(brief).some((n) => n.tagName === "ASIDE" && n.className.includes("md-callout-note")));
+
+    // Form & field media: 2 safe images (1 form + 1 field), 1 safe video, 1 SVG diagram; unsafe URLs rejected
+    const imgs = all.filter((n) => n.tagName === "IMG");
+    assert.equal(imgs.length, 2);
+    assert.ok(imgs.every((img) => !img.src.startsWith("javascript:") && !img.src.startsWith("data:")));
+
+    const videos = all.filter((n) => n.tagName === "VIDEO");
+    assert.equal(videos.length, 1);
+    assert.equal(videos[0].src, "https://example.org/walkthrough.mp4");
+    assert.equal(videos[0].poster, "/api/blobs/poster.png");
+    assert.equal(videos[0].controls, true);
+    assert.equal(videos[0].playsInline, true);
+    assert.equal(videos[0].preload, "metadata");
+
+    const svgs = all.filter((n) => n.tagName === "SVG");
+    assert.equal(svgs.length, 1);
+
+    // Per-field description
+    const fieldDesc = all.find((n) => (n.className || "").includes("form-field-description"));
+    assert.ok(fieldDesc);
+    assert.ok(walkFake(fieldDesc).some((n) => n.tagName === "STRONG" && n.textContent === "one"));
+    assert.ok(walkFake(fieldDesc).some((n) => n.tagName === "A" && n.href === "https://example.org/bench"));
+
+    // Inline code in legend & options while keeping raw input.value intact
+    const legends = all.filter((n) => n.tagName === "LEGEND");
+    assert.ok(walkFake(legends[0]).some((n) => n.tagName === "CODE" && n.textContent === "crucible-neon"));
+    const radios = all.filter((n) => n.tagName === "INPUT" && n.type === "radio");
+    assert.equal(radios[0].value, "Keep `v1` (safe)");
+    assert.equal(radios[1].value, "Switch to **v2** (fast)");
+    const choiceSpans = all.filter((n) => (n.className || "").includes("choice-label"));
+    assert.ok(walkFake(choiceSpans[0]).some((n) => n.tagName === "CODE" && n.textContent === "v1"));
+    assert.ok(walkFake(choiceSpans[1]).some((n) => n.tagName === "STRONG" && n.textContent === "v2"));
+    assert.ok(collectFakeText(choiceSpans[2]).includes("crucible-neon"));
+
+    // renderFormMediaList ignores empty / all-unsafe lists
+    assert.equal(renderFormMediaList([{ kind: "image", url: "file:///etc/passwd", alt: "nope" }]), null);
   } finally {
     globalThis.document = prevDoc;
   }

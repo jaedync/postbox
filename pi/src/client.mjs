@@ -1608,7 +1608,7 @@ export class PostboxClient {
     threadId,
     slug,
     artifactId,
-    private: isPrivate = false,
+    private: isPrivate = true,
     allowInfra = false,
     customInfraPatterns,
   }) {

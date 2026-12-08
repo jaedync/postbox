@@ -73,8 +73,13 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
         )
         .unwrap();
 
-    let hits = store
+    let pub_hits = store
         .search_artifacts("quantum_flux_calibration", false, 10)
+        .unwrap();
+    assert!(pub_hits.is_empty());
+
+    let hits = store
+        .search_artifacts("quantum_flux_calibration", true, 10)
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].source_kind, "comment");

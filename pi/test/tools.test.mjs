@@ -384,6 +384,7 @@ test("postbox_publish posts to /api/artifacts over HTTP with auth and propagates
   assert.equal(refused.isError, true);
   assert.equal(refused.details.code, "http_422");
   assert.match(refused.content[0].text, /422/);
+  assert.equal(received[1].body.private, true, "postbox_publish must default to private: true");
 });
 
 test("PostboxClient falls back to POSTBOX_SERVER env var when POSTBOX_URL is unset", async () => {

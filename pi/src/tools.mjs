@@ -309,7 +309,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
       const title = threadId
         ? optionalNonEmptyString(toolName, p, "title") ?? slug ?? `Artifact for ${threadId}`
         : requireNonEmptyString(toolName, p, "title");
-      let isPrivate = false;
+      let isPrivate = true;
       if (p.private !== undefined) {
         if (typeof p.private !== "boolean") {
           throw new ToolValidationError(toolName, 'field "private" must be a boolean');
@@ -789,8 +789,8 @@ export function createPostboxTools(client, options = {}) {
             },
             body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
             content: { type: "string", description: "Alias for body." },
-            payload: { type: "object", description: "Structured payload for form, gallery, dashboard, motion, or card." },
-            private: { type: "boolean", description: "Mark artifact as private (default: false)." },
+            payload: { type: "object", description: "Structured payload for form (supports description, media, and per-field description/media), gallery, dashboard, motion, or card." },
+            private: { type: "boolean", description: "Mark artifact as private (default: true; kept for backward compatibility)." },
             allow_infra: { type: "boolean", description: "Allow private infrastructure warnings (default: false)." },
           },
         },

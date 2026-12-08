@@ -20,6 +20,7 @@ import {
   createMcpRequestHandler,
   detectAcpParentDeduplication,
   formatEventSummary,
+  validateToolArgs,
 } from "../mcp/server.mjs";
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
@@ -1615,4 +1616,44 @@ test("ACP deduplication suppresses duplicate peer registration and attributes ou
   assert.equal(peersAfterClose.length, 1);
   assert.equal(peersAfterClose[0].address, parentPeer);
   assert.equal(peersAfterClose[0].status, "online");
+});
+
+test("postbox_publish and postbox_ask_human default to private: true and support rich form media", () => {
+  const pubArgs = validateToolArgs("postbox_publish", {
+    title: "Internal note",
+    body: "Host 100.64.1.5",
+  });
+  assert.equal(pubArgs.private, true);
+
+  const pubExplicitFalse = validateToolArgs("postbox_publish", {
+    title: "Public note",
+    body: "Clean public text",
+    private: false,
+  });
+  assert.equal(pubExplicitFalse.private, false);
+
+  const askArgs = validateToolArgs("postbox_ask_human", {
+    title: "Choose architecture",
+    description: "## Summary\n1. Pick one",
+    media: [{ kind: "diagram", format: "mermaid", source: "flowchart LR\nA --> B" }],
+    fields: [
+      {
+        type: "choice",
+        id: "arch",
+        label: "Architecture",
+        description: "See diagram above",
+        options: ["A", "B"],
+        required: true,
+      },
+    ],
+  });
+  assert.equal(askArgs.private, true);
+  assert.equal(askArgs.formPayload.media.length, 1);
+  assert.equal(askArgs.formPayload.media[0].kind, "diagram");
+  assert.equal(askArgs.formPayload.fields[0].description, "See diagram above");
+
+  assert.throws(
+    () => validateToolArgs("postbox_ask_human", { title: "Bad media", media: "not-an-array" }),
+    /media.*array/i,
+  );
 });

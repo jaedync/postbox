@@ -24,10 +24,25 @@ pub struct ScanFinding {
     pub line: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishPolicy {
+    #[serde(default = "default_private_true")]
     pub private: bool,
+    #[serde(default)]
     pub allow_infra: bool,
+}
+
+fn default_private_true() -> bool {
+    true
+}
+
+impl Default for PublishPolicy {
+    fn default() -> Self {
+        Self {
+            private: true,
+            allow_infra: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,5 +431,19 @@ mod tests {
 
         let bad = PublishScanner::new(&["[unclosed".to_string()]);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn default_policy_is_private_allowing_infra_and_still_refusing_secrets() {
+        let scanner = PublishScanner::new(&[]).unwrap();
+        let def = PublishPolicy::default();
+        assert!(def.private);
+        assert!(!def.allow_infra);
+
+        let infra = scanner.evaluate("connect to 100.64.1.5 and /home/alice/dev", def);
+        assert!(matches!(infra, ScanDecision::Allow { ref warnings } if !warnings.is_empty()));
+
+        let secret = scanner.evaluate(&synthetic_pem(), def);
+        assert!(matches!(secret, ScanDecision::Refuse { .. }));
     }
 }

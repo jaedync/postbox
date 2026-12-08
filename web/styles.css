@@ -3022,15 +3022,309 @@ mark.find-mark.is-current {
 .md-p,
 .md-list {
   margin: 0;
+  line-height: 1.55;
+}
+
+.md-list {
+  padding-left: 20px;
+}
+
+.md-list li + li {
+  margin-top: 4px;
+}
+
+.md-list-ordered {
+  list-style-type: decimal;
+}
+
+.md-hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 16px 0;
+}
+
+.md-blockquote {
+  margin: 0;
+  padding: 8px 14px;
+  max-width: 68ch;
+  border-left: 3px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--fg-2);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+.md-callout {
+  margin: 0;
+  padding: 12px 16px;
+  max-width: 68ch;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.md-callout-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--fg);
+  margin-bottom: 6px;
+}
+
+.md-callout-note {
+  border-color: var(--line-strong);
+}
+
+.md-callout-tip {
+  border-color: var(--ok-fg);
+  background: var(--ok-bg);
+}
+
+.md-callout-tip .md-callout-title {
+  color: var(--ok-fg);
+}
+
+.md-callout-important,
+.md-callout-warning {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.md-callout-important .md-callout-title,
+.md-callout-warning .md-callout-title {
+  color: var(--accent-ink);
+}
+
+.md-callout-caution {
+  border-color: var(--err-fg);
+  background: var(--err-bg);
+}
+
+.md-callout-caution .md-callout-title {
+  color: var(--err-fg);
+}
+
+.md-callout-body .md-block {
+  margin-bottom: 8px;
+}
+
+.md-callout-body .md-block:last-child {
+  margin-bottom: 0;
 }
 
 .md-p code,
-.md-list code {
+.md-list code,
+.md-heading code,
+.md-blockquote code,
+.md-callout code,
+.data-table code,
+.form-label code,
+.choice-label code {
   font-family: var(--font-mono);
-  font-size: 13px;
-  padding: 2px 6px;
+  font-size: 0.88em;
+  padding: 1px 5px;
   border-radius: 4px;
   background: var(--bg-hover);
+}
+
+.md-figure,
+.form-media-item {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  background: var(--bg);
+  max-width: 100%;
+}
+
+.md-figure-inline {
+  margin: 10px 0;
+}
+
+.md-figure-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  max-height: 460px;
+  object-fit: contain;
+  border-radius: calc(var(--radius-sm) - 2px);
+  cursor: zoom-in;
+}
+
+.md-figure-img:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.md-figcaption {
+  font-size: 13px;
+  color: var(--fg-2);
+  line-height: 1.4;
+}
+
+.form-media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0 0 16px;
+}
+
+.form-group .form-media-list {
+  margin: 8px 0 12px;
+}
+
+.form-media-video-el {
+  display: block;
+  width: 100%;
+  max-height: 440px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: #000;
+}
+
+.md-mermaid {
+  overflow-x: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.form-media-diagram .md-mermaid {
+  border: 0;
+  padding: 4px;
+}
+
+.mermaid-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  font-family: var(--font-sans);
+}
+
+.mermaid-node-box {
+  fill: var(--bg-subtle);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.mermaid-label {
+  fill: var(--fg);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mermaid-edge {
+  stroke: var(--fg-2);
+  stroke-width: 1.5;
+}
+
+.mermaid-edge-dashed {
+  stroke-dasharray: 5 4;
+}
+
+.mermaid-edge-thick {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.mermaid-arrow-head {
+  fill: var(--fg-2);
+}
+
+.mermaid-edge-label-bg {
+  fill: var(--bg);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.mermaid-edge-label {
+  fill: var(--fg-2);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.mermaid-lifeline {
+  stroke: var(--line-strong);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 4;
+}
+
+.mermaid-note-box {
+  fill: var(--accent-tint);
+  stroke: var(--accent);
+  stroke-width: 1;
+}
+
+.mermaid-subgraph-box {
+  fill: transparent;
+  stroke: var(--line-strong);
+  stroke-width: 1.25;
+  stroke-dasharray: 5 4;
+}
+
+.mermaid-subgraph-title {
+  fill: var(--fg-2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.mermaid-state-start {
+  fill: var(--fg);
+}
+
+.mermaid-state-end-outer {
+  fill: var(--bg-subtle);
+  stroke: var(--fg);
+  stroke-width: 1.75;
+}
+
+.media-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+  background: rgba(16, 15, 14, 0.84);
+}
+
+.media-lightbox-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.media-lightbox-figure {
+  margin: 0;
+  max-width: min(92vw, 1200px);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.media-lightbox-img {
+  max-width: 100%;
+  max-height: calc(86vh - 48px);
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+.media-lightbox-caption {
+  font-size: 13px;
+  color: #f3efe9;
+  text-align: center;
 }
 
 .md-pre {
@@ -3085,10 +3379,50 @@ mark.find-mark.is-current {
 }
 
 /* Interactive form (zero colored left stripes) */
-.form-description {
+.form-description,
+.form-brief {
   margin: 0 0 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+  max-width: 68ch;
   font-size: 14px;
   color: var(--fg-2);
+  line-height: 1.55;
+}
+
+.form-brief .md-block {
+  margin-bottom: 12px;
+}
+
+.form-brief .md-block:last-child {
+  margin-bottom: 0;
+}
+
+.form-brief .md-heading {
+  font-size: 15px;
+  color: var(--fg);
+  margin-top: 4px;
+}
+
+.form-brief .md-p,
+.form-brief .md-list {
+  color: var(--fg-2);
+}
+
+.form-field-description {
+  margin: 0 0 10px;
+  max-width: 68ch;
+  font-size: 13.5px;
+  color: var(--fg-2);
+  line-height: 1.5;
+}
+
+.form-field-description .md-block {
+  margin-bottom: 8px;
+}
+
+.form-field-description .md-block:last-child {
+  margin-bottom: 0;
 }
 
 .banner {

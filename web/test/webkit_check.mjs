@@ -123,10 +123,54 @@ function startLiveMockServer(rootDir) {
         rev: 1,
         body_text: "",
         payload: {
-          description: "Approve promotion.",
+          description: [
+            "## Rollout Summary",
+            "Canary checks passed on `crucible-neon` with zero regressions.  ",
+            "Choose the promotion target and confirm sign-off below.",
+            "",
+            "1. Review latency comparison in the table",
+            "2. Inspect the promotion flow diagram",
+            "3. Select target and submit",
+            "",
+            "| Environment | p95 Write | Error Rate |",
+            "| --- | --- | --- |",
+            "| `staging` | **3.8 ms** | 0.00% |",
+            "| `prod` | **4.1 ms** | 0.00% |",
+            "",
+            "> [!WARNING]",
+            "> Production promotion runs a `WAL` checkpoint during cutover.",
+          ].join("\n"),
+          media: [
+            {
+              kind: "diagram",
+              format: "mermaid",
+              source: "flowchart LR\nA[Build Green] --> B{Canary OK?}\nB -->|yes| C([Promote])\nB -.->|no| D[Rollback]",
+              caption: "Release promotion pipeline",
+            },
+            {
+              kind: "image",
+              url: "/paintings/aic-113100.webp",
+              alt: "Canary visual snapshot",
+              caption: "Visual regression check (click to zoom)",
+            },
+          ],
           fields: [
-            { id: "target", kind: "choice", label: "Target", required: true, default: "staging", options: ["staging", "prod"] },
-            { id: "confirm", kind: "confirm", label: "Approval", statement: "Approve promotion", required: true },
+            {
+              id: "target",
+              kind: "choice",
+              label: "Promotion target for `crucible-neon`",
+              description: "Use **staging** for a 24h soak or **prod** for immediate cutover.",
+              required: true,
+              default: "staging",
+              options: ["Promote to `staging`", "Promote to **prod**"],
+            },
+            {
+              id: "confirm",
+              kind: "confirm",
+              label: "Approval",
+              statement: "Approve `crucible-neon` promotion",
+              required: true,
+            },
           ],
         },
       },
@@ -324,6 +368,11 @@ function startLiveMockServer(rootDir) {
       }
 
       let relPath = decodeURIComponent(pathname);
+      if (/^\/paintings\/(?:aic|cma|met|nga|ycba)-[0-9]{1,10}\.webp$/.test(relPath)) {
+        res.writeHead(200, { "Content-Type": "image/webp" });
+        res.end(FIXTURE_PAINTING_WEBP);
+        return;
+      }
       if (relPath === "/") relPath = "/index.html";
       const filePath = path.resolve(rootDir, `.${relPath}`);
       fs.readFile(filePath, (err, data) => {
@@ -372,7 +421,7 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden" || el.closest("[hidden]")) continue;
       if ((el.type === "checkbox" || el.type === "radio") && el.closest(".choice-item")) continue;
-      if (el.tagName === "A" && el.closest(".md-p, .md-list")) continue;
+      if (el.tagName === "A" && el.closest(".md-p, .md-list, .md-blockquote, .md-callout, .data-table, .form-field-description")) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
       if (rect.right <= 0 || rect.left >= window.innerWidth) continue;
@@ -935,6 +984,74 @@ async function runLiveAuthAndDeliverySuite(browser) {
       0,
       "Live open form must hide duplicate .form-delivery-bar while Waiting on you",
     );
+
+    // Verify rich form elements render cleanly in real WebKit
+    const richAudit = await page.evaluate(() => ({
+      hasBrief: Boolean(document.querySelector(".form-brief")),
+      hasOrderedList: Boolean(document.querySelector(".form-brief ol.md-list-ordered")),
+      hasTable: Boolean(document.querySelector(".form-brief table.data-table")),
+      hasCallout: Boolean(document.querySelector(".form-brief aside.md-callout-warning")),
+      mermaidSvgCount: document.querySelectorAll(".artifact-form svg.mermaid-svg").length,
+      mediaImgCount: document.querySelectorAll(".artifact-form .form-media-image img").length,
+      hasFieldDesc: Boolean(document.querySelector(".form-field-description")),
+      hasLegendCode: Boolean(document.querySelector(".form-label code")),
+      hasOptionCode: Boolean(document.querySelector(".choice-label code")),
+    }));
+    assert.equal(richAudit.hasBrief, true, "Rich form must render .form-brief");
+    assert.equal(richAudit.hasOrderedList, true, "Rich form must render ordered list");
+    assert.equal(richAudit.hasTable, true, "Rich form must render Markdown table");
+    assert.equal(richAudit.hasCallout, true, "Rich form must render callout");
+    assert.ok(richAudit.mermaidSvgCount >= 1, "Rich form must render Mermaid SVG");
+    assert.ok(richAudit.mediaImgCount >= 1, "Rich form must render form media image");
+    assert.equal(richAudit.hasFieldDesc, true, "Rich form must render per-field description");
+    assert.equal(richAudit.hasLegendCode, true, "Rich form must render inline code in legend");
+    assert.equal(richAudit.hasOptionCode, true, "Rich form must render inline code in choice options");
+
+    await page.waitForTimeout(450);
+    await auditLayoutAndTouch(page, "live-rich-form-desktop-light");
+    await page.screenshot({ path: path.join(SHOTS_DIR, "16-rich-form-desktop-light.png") });
+
+    // Verify image lightbox opens on click and closes on Escape
+    await page.locator(".form-media-image .md-figure-img").first().click();
+    await page.waitForSelector(".media-lightbox");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(".media-lightbox").count(), 0, "Lightbox must close on Escape");
+
+    // Capture Dark Desktop (scrolled to show diagram + image + form controls), iPad Pro touch, and iPhone touch
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.evaluate(() => {
+      const pane = document.getElementById("detail-pane");
+      if (pane) pane.scrollTop = 360;
+    });
+    await page.waitForTimeout(250);
+    await auditLayoutAndTouch(page, "live-rich-form-desktop-dark");
+    await page.screenshot({ path: path.join(SHOTS_DIR, "17-rich-form-desktop-dark.png") });
+    await page.emulateMedia({ colorScheme: "light" });
+
+    for (const preset of [
+      { name: "ipad", viewport: { width: 1024, height: 1366 }, file: "18-rich-form-ipad-touch.png" },
+      { name: "iphone", viewport: { width: 390, height: 844 }, file: "19-rich-form-iphone-touch.png" },
+    ]) {
+      const mCtx = await browser.newContext({
+        viewport: preset.viewport,
+        hasTouch: true,
+        isMobile: preset.name === "iphone",
+        deviceScaleFactor: 2,
+      });
+      const mPage = await mCtx.newPage();
+      await mPage.goto(mock.url, { waitUntil: "networkidle" });
+      await mPage.fill("#auth-password-input", "postbox");
+      await mPage.locator(".auth-submit-btn").tap();
+      await mPage.waitForSelector(".thread-row");
+      if (preset.name === "iphone") {
+        await mPage.locator(".thread-row").first().tap();
+      }
+      await mPage.waitForSelector(".artifact-form .form-brief");
+      await mPage.waitForTimeout(450);
+      await auditLayoutAndTouch(mPage, `live-rich-form-${preset.name}-touch`, { requireTouchSize: true });
+      await mPage.screenshot({ path: path.join(SHOTS_DIR, preset.file) });
+      await mCtx.close();
+    }
 
     // Submit form -> Sent, waiting for agent
     await page.locator(".confirm-item input[type='checkbox']").check();

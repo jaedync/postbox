@@ -361,7 +361,18 @@ test("normalizeArtifact converts server ArtifactWithRevision payloads for form, 
         body_text: "",
         payload: {
           description: "Pick target",
-          fields: [{ id: "env", label: "Env", type: "choice", required: true, options: ["staging", "prod"] }],
+          media: [{ kind: "diagram", format: "mermaid", source: "flowchart LR\nA --> B" }],
+          fields: [
+            {
+              id: "env",
+              label: "Env",
+              description: "Choose environment",
+              media: [{ kind: "image", url: "/api/blobs/env.png", alt: "Env" }],
+              type: "choice",
+              required: true,
+              options: ["staging", "prod"],
+            },
+          ],
         },
       },
     },
@@ -375,7 +386,11 @@ test("normalizeArtifact converts server ArtifactWithRevision payloads for form, 
   assert.equal(form.id, "a-form");
   assert.equal(form.artifact_rev, 3);
   assert.equal(form.server_rev, 2);
+  assert.equal(form.media.length, 1);
+  assert.equal(form.media[0].kind, "diagram");
   assert.equal(form.fields[0].kind, "choice");
+  assert.equal(form.fields[0].description, "Choose environment");
+  assert.equal(form.fields[0].media.length, 1);
   assert.equal(form.answers.env, "prod");
   assert.equal(form.submittedAt, 1700000001);
 

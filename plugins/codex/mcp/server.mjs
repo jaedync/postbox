@@ -193,7 +193,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         thread_id: { type: "string", description: "Optional durable thread ID to link." },
         slug: { type: "string", description: "Optional URL slug." },
         artifact_id: { type: "string", description: "Optional existing artifact ID for a new revision." },
-        private: { type: "boolean", description: "Mark artifact private (default: false)." },
+        private: { type: "boolean", description: "Mark artifact private (default: true; kept for backward compatibility)." },
         allow_infra: { type: "boolean", description: "Allow private infra warnings (default: false)." },
       },
       required: ["title"],
@@ -208,19 +208,24 @@ export const TOOL_DEFINITIONS = Object.freeze([
       type: "object",
       properties: {
         title: { type: "string", description: "Title of the form and inbox thread." },
-        description: { type: "string", description: "Optional context shown above the form." },
+        description: { type: "string", description: "Optional Markdown context shown above the form (supports headings, lists, tables, callouts, images, and mermaid blocks)." },
+        media: {
+          type: "array",
+          description: "Optional form-level media items (image, video, or mermaid diagram).",
+          items: { type: "object" },
+        },
         fields: {
           type: "array",
-          description: "Interactive Postbox form fields (choice, multi, scale, text, confirm).",
+          description: "Interactive Postbox form fields (choice, multi, scale, text, confirm), each supporting optional description and media.",
           items: { type: "object" },
         },
         form: {
           type: "object",
-          description: "Alternative complete form payload `{ description?, fields }`.",
+          description: "Alternative complete form payload `{ description?, media?, fields }`.",
         },
         thread_id: { type: "string", description: "Optional existing thread ID." },
         slug: { type: "string", description: "Optional thread slug." },
-        private: { type: "boolean", description: "Mark form artifact private (default: false)." },
+        private: { type: "boolean", description: "Mark form artifact private (default: true; kept for backward compatibility)." },
         wait: {
           type: "boolean",
           description: "Block via `/api/wait` until the human submits the form (default: false).",
@@ -503,7 +508,7 @@ export function validateToolArgs(name, rawArgs) {
         thread_id: optionalString(args, "thread_id"),
         slug: optionalString(args, "slug"),
         artifact_id: optionalString(args, "artifact_id"),
-        private: optionalBool(args, "private", false),
+        private: optionalBool(args, "private", true),
         allow_infra: optionalBool(args, "allow_infra", false),
       };
     }
@@ -511,20 +516,32 @@ export function validateToolArgs(name, rawArgs) {
     case "postbox_ask_human": {
       const title = requireString(args, "title");
       const description = optionalString(args, "description");
+      let media;
+      if (args.media !== undefined && args.media !== null) {
+        if (!Array.isArray(args.media)) {
+          throw new ValidationError('field "media" must be an array');
+        }
+        media = args.media.map((item, idx) => assertObject(item, `media[${idx}]`));
+      }
       let formPayload = null;
       if (args.form !== undefined && args.form !== null) {
-        formPayload = assertObject(args.form, "form");
+        formPayload = { ...assertObject(args.form, "form") };
+        if (media && formPayload.media === undefined) {
+          formPayload.media = media;
+        }
       } else if (args.fields !== undefined && args.fields !== null) {
         if (!Array.isArray(args.fields) || args.fields.length === 0) {
           throw new ValidationError('field "fields" must be a non-empty array');
         }
         formPayload = {
           ...(description ? { description } : {}),
+          ...(media ? { media } : {}),
           fields: args.fields,
         };
       } else {
         formPayload = {
           ...(description ? { description } : {}),
+          ...(media ? { media } : {}),
           fields: [
             {
               type: "text",
@@ -547,7 +564,7 @@ export function validateToolArgs(name, rawArgs) {
         formPayload,
         thread_id: optionalString(args, "thread_id"),
         slug: optionalString(args, "slug"),
-        private: optionalBool(args, "private", false),
+        private: optionalBool(args, "private", true),
         wait,
         timeout_ms: timeoutMs,
       };

@@ -155,6 +155,10 @@ fn slugify(title: &str) -> String {
     }
 }
 
+fn default_private_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct PublishArtifactBody {
     artifact_id: Option<String>,
@@ -167,7 +171,7 @@ struct PublishArtifactBody {
     #[serde(default)]
     create_thread: bool,
     thread_slug: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_private_true")]
     private: bool,
     #[serde(default)]
     allow_infra: bool,

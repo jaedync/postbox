@@ -215,6 +215,34 @@ pub fn render_markdown_safe(markdown: &str) -> String {
             out.push_str("</ol>\n");
             continue;
         }
+        // Markdown pipe table.
+        if trimmed.contains('|')
+            && i + 1 < lines.len()
+            && is_table_separator(lines[i + 1].trim())
+        {
+            let headers = split_table_row(trimmed);
+            i += 2;
+            out.push_str("<table>\n<thead>\n<tr>");
+            for cell in &headers {
+                out.push_str(&format!("<th>{}</th>", render_inline_safe(cell)));
+            }
+            out.push_str("</tr>\n</thead>\n<tbody>\n");
+            while i < lines.len() {
+                let row_trimmed = lines[i].trim();
+                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                    break;
+                }
+                let cells = split_table_row(row_trimmed);
+                out.push_str("<tr>");
+                for cell in &cells {
+                    out.push_str(&format!("<td>{}</td>", render_inline_safe(cell)));
+                }
+                out.push_str("</tr>\n");
+                i += 1;
+            }
+            out.push_str("</tbody>\n</table>\n");
+            continue;
+        }
         // Paragraph.
         let mut para = Vec::new();
         while i < lines.len() {
@@ -222,9 +250,15 @@ pub fn render_markdown_safe(markdown: &str) -> String {
             if t.is_empty()
                 || t.starts_with("```")
                 || heading_level(t).is_some()
+                || t == "---"
+                || t == "***"
+                || t == "___"
                 || t.starts_with('>')
                 || is_ul_item(t)
                 || strip_ol_prefix(t).is_some()
+                || (t.contains('|')
+                    && i + 1 < lines.len()
+                    && is_table_separator(lines[i + 1].trim()))
             {
                 break;
             }
@@ -235,6 +269,28 @@ pub fn render_markdown_safe(markdown: &str) -> String {
     }
 
     out
+}
+
+fn is_table_separator(trimmed: &str) -> bool {
+    let stripped = trimmed.trim_matches('|');
+    let cols: Vec<&str> = stripped.split('|').collect();
+    if cols.is_empty() || !trimmed.contains('|') {
+        return false;
+    }
+    cols.iter().all(|c| {
+        let cell = c.trim();
+        !cell.is_empty()
+            && cell.contains('-')
+            && cell.bytes().all(|b| matches!(b, b'-' | b':'))
+    })
+}
+
+fn split_table_row(trimmed: &str) -> Vec<&str> {
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(str::trim).collect()
 }
 
 fn heading_level(trimmed: &str) -> Option<usize> {
@@ -1090,5 +1146,30 @@ Hello **world** and `code`.
             assert!(!lower.contains("onclick="), "leaked onclick: {out}");
             assert!(!lower.contains("javascript:"), "leaked javascript: {out}");
         }
+    }
+
+    #[test]
+    fn render_markdown_safe_renders_tables_ordered_lists_and_blockquotes_safely() {
+        let md = "\
+# Report
+
+> Important note with **bold**
+
+1. First step
+2. Second step
+
+| Item | Status | Notes |
+| --- | :---: | ---: |
+| `wal` | **ok** | <script>alert(1)</script> |
+| [link](javascript:alert(1)) | ok | [safe](https://example.org) |
+";
+        let html = render_markdown_safe(md);
+        assert!(html.contains("<blockquote><p>Important note with <strong>bold</strong></p></blockquote>"), "html: {html}");
+        assert!(html.contains("<ol>\n<li>First step</li>\n<li>Second step</li>\n</ol>"), "html: {html}");
+        assert!(html.contains("<table>\n<thead>\n<tr><th>Item</th><th>Status</th><th>Notes</th></tr>\n</thead>"), "html: {html}");
+        assert!(html.contains("<td><code>wal</code></td><td><strong>ok</strong></td><td>&lt;script&gt;alert(1)&lt;/script&gt;</td>"), "html: {html}");
+        assert!(html.contains(r#"<a href="https://example.org" rel="noopener noreferrer">safe</a>"#), "html: {html}");
+        assert!(!html.contains("javascript:"), "html: {html}");
+        assert!(!html.contains("<script>"), "html: {html}");
     }
 }

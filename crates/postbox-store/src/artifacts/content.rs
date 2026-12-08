@@ -87,8 +87,21 @@ fn prepare_form(
     if let Some(ref d) = schema.description {
         terms.push(d.clone());
     }
+    for m in &schema.media {
+        if let Some(cap) = m.caption() {
+            terms.push(cap.to_string());
+        }
+    }
     for f in &schema.fields {
         terms.push(f.label().to_string());
+        if let Some(desc) = f.description() {
+            terms.push(desc.to_string());
+        }
+        for m in f.media() {
+            if let Some(cap) = m.caption() {
+                terms.push(cap.to_string());
+            }
+        }
     }
     Ok(PreparedContent {
         body_text: raw_body,

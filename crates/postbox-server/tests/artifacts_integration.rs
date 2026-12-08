@@ -384,7 +384,12 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
 
     // Fetch diff and verify review states merged.
     let (get_diff_st, fetched_diff) = h
-        .json_req("GET", &format!("/api/artifacts/{diff_id}"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{diff_id}"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(get_diff_st, StatusCode::OK);
     let hunks = fetched_diff["revision"]["payload"]["files"][0]["hunks"]
@@ -443,7 +448,12 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
 
     // GET gallery page 1 auto-paginates at 450; page 2 has remaining 30 with shot-460 picked.
     let (p1_st, p1) = h
-        .json_req("GET", &format!("/api/artifacts/{gal_id}"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{gal_id}"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(p1_st, StatusCode::OK);
     assert_eq!(p1["gallery_page"]["paginated"], true);
@@ -451,7 +461,12 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
     assert_eq!(p1["gallery_page"]["total_pages"], 2);
 
     let (p2_st, p2) = h
-        .json_req("GET", &format!("/api/artifacts/{gal_id}?page=2"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{gal_id}?page=2"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(p2_st, StatusCode::OK);
     let p2_items = p2["gallery_page"]["items"].as_array().unwrap();
@@ -478,7 +493,7 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
         .json_req(
             "GET",
             "/api/artifacts?q=nebula_unique_search_term",
-            None,
+            Some(&h.human_tok),
             None,
         )
         .await;
@@ -488,21 +503,34 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
     assert_eq!(hits[0]["artifact_id"], diff_id);
 
     let (body_search_st, body_search) = h
-        .json_req("GET", "/api/artifacts?q=beta_photon_marker", None, None)
+        .json_req(
+            "GET",
+            "/api/artifacts?q=beta_photon_marker",
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(body_search_st, StatusCode::OK);
     assert_eq!(body_search["hits"].as_array().unwrap().len(), 1);
 
     // Offline HTML export & SVG preview card.
     let (exp_st, exp_html) = h
-        .text_req("GET", &format!("/api/artifacts/{diff_id}/export"), None)
+        .text_req(
+            "GET",
+            &format!("/api/artifacts/{diff_id}/export"),
+            Some(&h.human_tok),
+        )
         .await;
     assert_eq!(exp_st, StatusCode::OK);
     assert!(exp_html.starts_with("<!DOCTYPE html>"));
     assert!(exp_html.contains("beta_photon_marker"));
 
     let (card_st, card_svg) = h
-        .text_req("GET", &format!("/api/artifacts/{diff_id}/card"), None)
+        .text_req(
+            "GET",
+            &format!("/api/artifacts/{diff_id}/card"),
+            Some(&h.human_tok),
+        )
         .await;
     assert_eq!(card_st, StatusCode::OK);
     assert!(card_svg.starts_with("<svg "));
@@ -512,7 +540,7 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
         .json_req(
             "GET",
             &format!("/api/artifacts/{diff_id}/revisions"),
-            None,
+            Some(&h.human_tok),
             None,
         )
         .await;
@@ -571,7 +599,7 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
         .json_req(
             "GET",
             &format!("/api/artifacts/{dash_id}/card?format=json"),
-            None,
+            Some(&h.human_tok),
             None,
         )
         .await;
@@ -582,7 +610,7 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
         .text_req(
             "GET",
             &format!("/api/artifacts/{dash_id}/card?format=html"),
-            None,
+            Some(&h.human_tok),
         )
         .await;
     assert_eq!(card_html_st, StatusCode::OK);
@@ -621,7 +649,7 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
         .json_req(
             "GET",
             &format!("/api/artifacts/{diff_id}/comments?anchor_kind=hunk&anchor_target=f0-h0"),
-            None,
+            Some(&h.human_tok),
             None,
         )
         .await;
@@ -720,22 +748,25 @@ async fn adversarial_6_h2_republish_ownership_and_sticky_per_revision_privacy() 
         .await;
     assert_eq!(st_downgrade, StatusCode::FORBIDDEN);
 
-    let (st_omit_priv, _) = h
+    // Omitting `private` defaults to private: true, so Agent A's republish preserves privacy.
+    let (st_omit_priv, updated_omit) = h
         .json_req(
             "POST",
             "/api/artifacts",
             Some(&h.agent_tok),
             Some(json!({
                 "artifact_id": agent_art_id,
-                "title": "Omitted private flag",
+                "title": "Omitted private flag stays private",
                 "kind": "markdown",
-                "body": "default false must also be rejected"
+                "body": "default true preserves private artifact"
             })),
         )
         .await;
-    assert_eq!(st_omit_priv, StatusCode::FORBIDDEN);
+    assert_eq!(st_omit_priv, StatusCode::CREATED);
+    assert_eq!(updated_omit["artifact"]["current_rev"], 2);
+    assert_eq!(updated_omit["artifact"]["private"], true);
 
-    // Agent A CAN republish its own private artifact when keeping private: true.
+    // Agent A CAN republish its own private artifact when explicitly passing private: true.
     let (st_a2, updated_a) = h
         .json_req(
             "POST",
@@ -743,7 +774,7 @@ async fn adversarial_6_h2_republish_ownership_and_sticky_per_revision_privacy() 
             Some(&h.agent_tok),
             Some(json!({
                 "artifact_id": agent_art_id,
-                "title": "Agent private report v2",
+                "title": "Agent private report v3",
                 "kind": "markdown",
                 "body": "updated private notes",
                 "private": true
@@ -751,7 +782,7 @@ async fn adversarial_6_h2_republish_ownership_and_sticky_per_revision_privacy() 
         )
         .await;
     assert_eq!(st_a2, StatusCode::CREATED);
-    assert_eq!(updated_a["artifact"]["current_rev"], 2);
+    assert_eq!(updated_a["artifact"]["current_rev"], 3);
     assert_eq!(updated_a["artifact"]["private"], true);
 
     // Human comments on private rev 1, then publishes public rev 2.
@@ -928,7 +959,12 @@ async fn adversarial_7_h3_revision_bound_hunk_reviews_and_gallery_decisions() {
 
     // GET latest (rev 2) MUST show f0-h0 as pending, NOT accepted.
     let (get2_st, fetched2) = h
-        .json_req("GET", &format!("/api/artifacts/{diff_id}"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{diff_id}"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(get2_st, StatusCode::OK);
     assert_eq!(
@@ -939,7 +975,12 @@ async fn adversarial_7_h3_revision_bound_hunk_reviews_and_gallery_decisions() {
 
     // Historical rev 1 still keeps its accepted decision.
     let (get1_st, fetched1) = h
-        .json_req("GET", &format!("/api/artifacts/{diff_id}?rev=1"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{diff_id}?rev=1"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(get1_st, StatusCode::OK);
     assert_eq!(
@@ -1007,13 +1048,23 @@ async fn adversarial_7_h3_revision_bound_hunk_reviews_and_gallery_decisions() {
     assert_eq!(g2_st, StatusCode::CREATED);
 
     let (gal_get2_st, gal_get2) = h
-        .json_req("GET", &format!("/api/artifacts/{gal_id}"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{gal_id}"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(gal_get2_st, StatusCode::OK);
     assert_eq!(gal_get2["gallery_page"]["items"][0]["decision"], "unreviewed");
 
     let (gal_get1_st, gal_get1) = h
-        .json_req("GET", &format!("/api/artifacts/{gal_id}?rev=1"), None, None)
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{gal_id}?rev=1"),
+            Some(&h.human_tok),
+            None,
+        )
         .await;
     assert_eq!(gal_get1_st, StatusCode::OK);
     assert_eq!(gal_get1["gallery_page"]["items"][0]["decision"], "picked");
@@ -1215,4 +1266,113 @@ async fn adversarial_8_h4_form_answers_bound_to_seen_revision() {
         .await;
     assert_eq!(hum_ans_st, StatusCode::OK);
     assert_eq!(hum_ans["answers"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn adversarial_9_private_by_default_allows_internal_infra_and_validates_rich_forms() {
+    let h = TestHarness::new();
+
+    // Omitting `private` defaults to private: true and allows internal IP/host/path references.
+    let (st_infra, created_infra) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Internal deploy report",
+                "kind": "markdown",
+                "body": "Host 100.64.1.5 at /home/alice/dev/app\n\n| Key | Val |\n| --- | --- |\n| ok | 1 |"
+            })),
+        )
+        .await;
+    assert_eq!(st_infra, StatusCode::CREATED);
+    assert_eq!(created_infra["artifact"]["private"], true);
+    assert!(
+        created_infra["revision"]["rendered_html"]
+            .as_str()
+            .unwrap()
+            .contains("<table>")
+    );
+
+    // Secrets are still strictly refused by default.
+    let secret = format!("{}{}", "sk-ant-", "api03-abcdefghijklmnopqrstuvwx");
+    let (st_sec, sec_body) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Secret leak",
+                "kind": "markdown",
+                "body": format!("token={secret}")
+            })),
+        )
+        .await;
+    assert_eq!(st_sec, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(sec_body["code"], "secret_detected");
+
+    // Rich form with form-level media + field-level description & media round-trips cleanly.
+    let (st_form, created_form) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Architecture decision",
+                "kind": "form",
+                "payload": {
+                    "description": "## Summary\n1. Compare pipelines\n2. Pick winner",
+                    "media": [
+                        { "kind": "diagram", "format": "mermaid", "source": "flowchart LR\nA[Ingest] --> B[Store]", "caption": "Pipeline" },
+                        { "kind": "video", "url": "/api/blobs/demo.mp4", "poster": "/api/blobs/poster.png", "autoplay_muted": false }
+                    ],
+                    "fields": [
+                        {
+                            "type": "choice",
+                            "id": "engine",
+                            "label": "Engine for `crucible-neon`",
+                            "description": "See [docs](https://example.org/docs) for latency numbers.",
+                            "media": [{ "kind": "image", "url": "/paintings/aic-1.webp", "alt": "Chart" }],
+                            "required": true,
+                            "options": ["Option A", "Option B"]
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_form, StatusCode::CREATED);
+    let form_id = created_form["artifact"]["id"].as_str().unwrap();
+    let (get_st, fetched) = h
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{form_id}"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(get_st, StatusCode::OK);
+    assert_eq!(fetched["revision"]["payload"]["media"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fetched["revision"]["payload"]["fields"][0]["description"],
+        "See [docs](https://example.org/docs) for latency numbers."
+    );
+
+    // Rich form with unsafe javascript: media URL is rejected with 400.
+    let (bad_st, _) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Unsafe media form",
+                "kind": "form",
+                "payload": {
+                    "media": [{ "kind": "image", "url": "javascript:alert(1)", "alt": "xss" }],
+                    "fields": [{ "type": "confirm", "id": "ok", "label": "Confirm?" }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST);
 }

@@ -146,6 +146,7 @@ export function normalizeArtifact(raw, extras = {}) {
       ...base,
       server_rev: env?.server_rev ?? base.server_rev,
       description: payload.description ?? "",
+      media: Array.isArray(payload.media) ? payload.media : [],
       fields,
       answers: latest?.answers ? { ...latest.answers } : {},
       submittedAt: latest?.created_at ?? null,
@@ -1102,7 +1103,7 @@ export function createApiClient({
             thread_id: t.id,
             current_rev: t.artifact.artifact_rev ?? 1,
             server_rev: t.artifact.server_rev ?? 0,
-            private: false,
+            private: true,
             updated_at: t.updated_at,
           }));
         if (params?.kind) {

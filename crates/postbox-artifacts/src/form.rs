@@ -8,12 +8,52 @@ use serde::{Deserialize, Serialize};
 
 use crate::ArtifactError;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormMedia {
+    Image {
+        url: String,
+        alt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+    Video {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        poster: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        #[serde(default)]
+        autoplay_muted: bool,
+    },
+    Diagram {
+        format: String,
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+}
+
+impl FormMedia {
+    pub fn caption(&self) -> Option<&str> {
+        match self {
+            Self::Image { caption, .. }
+            | Self::Video { caption, .. }
+            | Self::Diagram { caption, .. } => caption.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FormField {
     Choice {
         id: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<FormMedia>,
         #[serde(default)]
         required: bool,
         options: Vec<String>,
@@ -21,6 +61,10 @@ pub enum FormField {
     Multi {
         id: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<FormMedia>,
         #[serde(default)]
         required: bool,
         options: Vec<String>,
@@ -32,6 +76,10 @@ pub enum FormField {
     Scale {
         id: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<FormMedia>,
         #[serde(default)]
         required: bool,
         min: i64,
@@ -42,6 +90,10 @@ pub enum FormField {
     Text {
         id: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<FormMedia>,
         #[serde(default)]
         required: bool,
         #[serde(default)]
@@ -50,6 +102,10 @@ pub enum FormField {
     Confirm {
         id: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<FormMedia>,
         #[serde(default)]
         required: bool,
     },
@@ -85,12 +141,34 @@ impl FormField {
             | Self::Confirm { required, .. } => *required,
         }
     }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Choice { description, .. }
+            | Self::Multi { description, .. }
+            | Self::Scale { description, .. }
+            | Self::Text { description, .. }
+            | Self::Confirm { description, .. } => description.as_deref(),
+        }
+    }
+
+    pub fn media(&self) -> &[FormMedia] {
+        match self {
+            Self::Choice { media, .. }
+            | Self::Multi { media, .. }
+            | Self::Scale { media, .. }
+            | Self::Text { media, .. }
+            | Self::Confirm { media, .. } => media,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormSchema {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<FormMedia>,
     pub fields: Vec<FormField>,
 }
 
@@ -107,6 +185,7 @@ impl FormSchema {
                 "form schema must contain at least one field".into(),
             ));
         }
+        validate_media_list(&self.media, "form")?;
         let mut seen = HashSet::new();
         for field in &self.fields {
             if field.id().trim().is_empty() || field.label().trim().is_empty() {
@@ -120,6 +199,7 @@ impl FormSchema {
                     field.id()
                 )));
             }
+            validate_media_list(field.media(), field.id())?;
             validate_field_definition(field)?;
         }
         Ok(())
@@ -152,6 +232,72 @@ impl FormSchema {
         }
         Ok(())
     }
+}
+
+/// Validate that a media URL uses only `http://`, `https://`, or a safe relative `/...` path.
+/// Rejects empty strings, control chars, protocol-relative `//`, `javascript:`, `data:`, `file:`, etc.
+pub fn is_safe_media_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("//") {
+        return false;
+    }
+    if lower.starts_with("https://") {
+        return trimmed.len() > "https://".len();
+    }
+    if lower.starts_with("http://") {
+        return trimmed.len() > "http://".len();
+    }
+    trimmed.starts_with('/') && !trimmed.starts_with("//")
+}
+
+fn validate_media_list(media: &[FormMedia], owner: &str) -> Result<(), ArtifactError> {
+    for item in media {
+        match item {
+            FormMedia::Image { url, .. } => {
+                if !is_safe_media_url(url) {
+                    return Err(ArtifactError::Validation(format!(
+                        "form media image on `{owner}` has unsafe or empty url `{url}`"
+                    )));
+                }
+            }
+            FormMedia::Video { url, poster, .. } => {
+                if !is_safe_media_url(url) {
+                    return Err(ArtifactError::Validation(format!(
+                        "form media video on `{owner}` has unsafe or empty url `{url}`"
+                    )));
+                }
+                if let Some(poster_url) = poster
+                    && !is_safe_media_url(poster_url)
+                {
+                    return Err(ArtifactError::Validation(format!(
+                        "form media video poster on `{owner}` has unsafe or empty url `{poster_url}`"
+                    )));
+                }
+            }
+            FormMedia::Diagram { format, source, .. } => {
+                let fmt = format.trim();
+                if fmt.is_empty()
+                    || !fmt
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err(ArtifactError::Validation(format!(
+                        "form media diagram on `{owner}` requires valid non-empty format"
+                    )));
+                }
+                if source.trim().is_empty() {
+                    return Err(ArtifactError::Validation(format!(
+                        "form media diagram on `{owner}` requires non-empty source"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_field_definition(field: &FormField) -> Result<(), ArtifactError> {
@@ -345,16 +491,21 @@ mod tests {
     fn sample_schema() -> FormSchema {
         FormSchema {
             description: Some("Release decision".into()),
+            media: Vec::new(),
             fields: vec![
                 FormField::Choice {
                     id: "env".into(),
                     label: "Environment".into(),
+                    description: None,
+                    media: Vec::new(),
                     required: true,
                     options: vec!["staging".into(), "prod".into()],
                 },
                 FormField::Multi {
                     id: "checks".into(),
                     label: "Checks".into(),
+                    description: None,
+                    media: Vec::new(),
                     required: true,
                     options: vec!["unit".into(), "fuzz".into(), "lint".into()],
                     min_select: Some(1),
@@ -363,6 +514,8 @@ mod tests {
                 FormField::Scale {
                     id: "confidence".into(),
                     label: "Confidence".into(),
+                    description: None,
+                    media: Vec::new(),
                     required: true,
                     min: 1,
                     max: 5,
@@ -371,12 +524,16 @@ mod tests {
                 FormField::Text {
                     id: "notes".into(),
                     label: "Notes".into(),
+                    description: None,
+                    media: Vec::new(),
                     required: false,
                     max_length: Some(50),
                 },
                 FormField::Confirm {
                     id: "proceed".into(),
                     label: "Proceed?".into(),
+                    description: None,
+                    media: Vec::new(),
                     required: true,
                 },
             ],
@@ -431,5 +588,100 @@ mod tests {
         let mut extra = good.clone();
         extra.insert("injected".into(), serde_json::json!("nope"));
         assert!(schema.validate_answers(&extra).is_err());
+    }
+
+    #[test]
+    fn validates_rich_form_media_and_per_field_descriptions_and_rejects_unsafe_urls() {
+        // Backward compatibility: JSON without `media` or field `description` still deserializes cleanly.
+        let legacy: FormSchema = serde_json::from_value(serde_json::json!({
+            "description": "Legacy form",
+            "fields": [
+                { "type": "confirm", "id": "ok", "label": "Confirm?", "required": true }
+            ]
+        }))
+        .unwrap();
+        legacy.validate().unwrap();
+        assert!(legacy.media.is_empty());
+        assert_eq!(legacy.fields[0].description(), None);
+
+        // Rich form with form-level + field-level media and field descriptions.
+        let rich: FormSchema = serde_json::from_value(serde_json::json!({
+            "description": "## Summary\n1. Pick target\n2. Confirm",
+            "media": [
+                { "kind": "image", "url": "/api/blobs/shot.png", "alt": "Preview", "caption": "New layout" },
+                { "kind": "video", "url": "https://example.org/demo.mp4", "poster": "/api/blobs/poster.png", "autoplay_muted": false },
+                { "kind": "diagram", "format": "mermaid", "source": "flowchart LR\nA[Build] --> B[Deploy]", "caption": "Flow" }
+            ],
+            "fields": [
+                {
+                    "type": "choice",
+                    "id": "env",
+                    "label": "Deploy `crucible-neon`",
+                    "description": "Compare **staging** vs **prod** rollout impact.",
+                    "media": [
+                        { "kind": "image", "url": "http://127.0.0.1:7740/paintings/aic-1.webp", "alt": "Diagram" }
+                    ],
+                    "required": true,
+                    "options": ["staging", "prod"]
+                }
+            ]
+        }))
+        .unwrap();
+        rich.validate().unwrap();
+        assert_eq!(rich.media.len(), 3);
+        assert_eq!(
+            rich.fields[0].description(),
+            Some("Compare **staging** vs **prod** rollout impact.")
+        );
+        assert_eq!(rich.fields[0].media().len(), 1);
+
+        // Reject unsafe URLs on image, video, and video poster.
+        for bad_url in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/svg+xml,<svg onload=alert(1)>",
+            "file:///etc/passwd",
+            "//evil.example/a.png",
+            "relative/no-leading-slash.png",
+        ] {
+            let bad_img: FormSchema = serde_json::from_value(serde_json::json!({
+                "media": [{ "kind": "image", "url": bad_url, "alt": "bad" }],
+                "fields": [{ "type": "confirm", "id": "ok", "label": "Ok", "required": true }]
+            }))
+            .unwrap();
+            assert!(bad_img.validate().is_err(), "image url `{bad_url}` must fail");
+
+            let bad_vid: FormSchema = serde_json::from_value(serde_json::json!({
+                "fields": [{
+                    "type": "confirm",
+                    "id": "ok",
+                    "label": "Ok",
+                    "media": [{ "kind": "video", "url": bad_url }]
+                }]
+            }))
+            .unwrap();
+            assert!(bad_vid.validate().is_err(), "video url `{bad_url}` must fail");
+
+            let bad_poster: FormSchema = serde_json::from_value(serde_json::json!({
+                "media": [{ "kind": "video", "url": "https://example.org/ok.mp4", "poster": bad_url }],
+                "fields": [{ "type": "confirm", "id": "ok", "label": "Ok" }]
+            }))
+            .unwrap();
+            assert!(
+                bad_poster.validate().is_err(),
+                "video poster `{bad_url}` must fail"
+            );
+        }
+
+        // Reject empty diagram source or empty format.
+        let empty_diag: FormSchema = serde_json::from_value(serde_json::json!({
+            "media": [{ "kind": "diagram", "format": "mermaid", "source": "   " }],
+            "fields": [{ "type": "confirm", "id": "ok", "label": "Ok" }]
+        }))
+        .unwrap();
+        assert!(empty_diag.validate().is_err());
     }
 }
