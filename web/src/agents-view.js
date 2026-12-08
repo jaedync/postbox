@@ -1467,6 +1467,7 @@ function attachFleetCarousel(
     }
 
     stripWrap.classList.add("is-carousel-active");
+    stripWrap.dataset.carouselScroll = "true";
     floatOffset = wrapCarouselOffset(floatOffset, periodPx);
     stripWrap.scrollLeft = floatOffset;
     container._fleetCarouselOffset = floatOffset;

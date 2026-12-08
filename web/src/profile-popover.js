@@ -413,8 +413,12 @@ export function createProfilePopoverController({
   }
 
   function findTrigger(node) {
-    if (!node || typeof node.closest !== "function") return null;
-    return node.closest("[data-profile-handle]");
+    let cur = node;
+    if (cur && typeof cur.closest !== "function") {
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+    if (!cur || typeof cur.closest !== "function") return null;
+    return cur.closest("[data-profile-handle]");
   }
 
   function positionCard(anchorEl) {
@@ -491,6 +495,9 @@ export function createProfilePopoverController({
       state = transitionPopoverState(state, { type: "CANCEL_CLOSE" });
       return;
     }
+    if (state.phase === "PendingOpen" && pendingAnchor === anchorEl && openTimer != null) {
+      return;
+    }
     if (openTimer != null) {
       clearTimeout(openTimer);
       openTimer = null;
@@ -529,8 +536,12 @@ export function createProfilePopoverController({
 
   function isInsideCardOrAnchor(node) {
     if (!node) return false;
-    if (typeof card.contains === "function" && card.contains(node)) return true;
-    if (activeAnchor && typeof activeAnchor.contains === "function" && activeAnchor.contains(node)) {
+    let cur = node;
+    if (typeof card.contains === "function" && card.contains(cur)) return true;
+    if (activeAnchor && typeof activeAnchor.contains === "function" && activeAnchor.contains(cur)) {
+      return true;
+    }
+    if (pendingAnchor && typeof pendingAnchor.contains === "function" && pendingAnchor.contains(cur)) {
       return true;
     }
     return false;
@@ -623,7 +634,21 @@ export function createProfilePopoverController({
 
   const onScroll = (ev) => {
     if (state.phase === "Closed") return;
-    if (ev?.target && typeof card.contains === "function" && card.contains(ev.target)) return;
+    const scroller = ev?.target;
+    if (scroller && typeof card.contains === "function" && card.contains(scroller)) return;
+    const anchor = activeAnchor || pendingAnchor;
+    // Only close if the document/window scrolled or the scrolling container actually wraps our anchor.
+    // Unrelated scrollable regions (such as the drifting Agents fleet strip) must never dismiss
+    // or cancel a hover popover anchored elsewhere.
+    if (scroller && scroller !== root && typeof scroller.contains === "function") {
+      if (!anchor || !scroller.contains(anchor)) {
+        return;
+      }
+      // During PendingOpen inside a strip that pauses on pointerenter, ignore residual single-frame scroll.
+      if (state.phase === "PendingOpen" && scroller.dataset?.carouselScroll === "true") {
+        return;
+      }
+    }
     close();
   };
 

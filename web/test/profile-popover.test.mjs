@@ -368,11 +368,28 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
     fakeRoot.dispatch("click", { target: ownerTrigger });
     assert.equal(controller.isOpen(), false);
 
-    // 7. Scroll outside closes open popover
-    fakeRoot.dispatch("click", { target: agentTrigger });
-    assert.equal(controller.isOpen(), true);
-    fakeRoot.dispatch("scroll", { target: outsideEl });
-    assert.equal(controller.isOpen(), false);
+    // 7. Unrelated container scroll (e.g. drifting carousel) does NOT cancel PendingOpen or close Open popover;
+    // scrolling an ancestor container or document DOES close an open popover.
+    const unrelatedScroller = new FakeEl("div");
+    const ancestorScroller = new FakeEl("div");
+    ancestorScroller.append(agentTrigger);
+
+    // 7a. Hovering agentTrigger while unrelatedScroller fires scroll events stays PendingOpen and opens.
+    fakeRoot.dispatch("pointerover", { pointerType: "mouse", target: agentTrigger });
+    assert.equal(controller.getState().phase, "PendingOpen");
+    fakeRoot.dispatch("scroll", { target: unrelatedScroller });
+    assert.equal(controller.getState().phase, "PendingOpen", "unrelated container scroll must not cancel PendingOpen");
+    // Moving pointer onto a Text node child inside agentTrigger must not reset or break hover.
+    const textChild = { nodeType: 3, parentElement: agentTrigger };
+    fakeRoot.dispatch("pointerover", { pointerType: "mouse", target: textChild });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(controller.isOpen(), true, "popover must open despite unrelated scroll and child Text node hover");
+
+    // 7b. Unrelated scroll keeps open popover open; ancestor scroll closes it.
+    fakeRoot.dispatch("scroll", { target: unrelatedScroller });
+    assert.equal(controller.isOpen(), true, "unrelated scroll must not close open popover");
+    fakeRoot.dispatch("scroll", { target: ancestorScroller });
+    assert.equal(controller.isOpen(), false, "ancestor scroll must close open popover");
 
     controller.dispose();
     assert.equal(controller.getState().phase, "Disposed");
