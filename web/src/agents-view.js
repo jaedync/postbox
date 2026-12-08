@@ -22,6 +22,267 @@ export const CAROUSEL_PHASES = Object.freeze([
   "Paused",
   "Disposed",
 ]);
+export const SUPPRESSED_AUDIT_COMMANDS = Object.freeze([
+  "agent_claim",
+  "agent_renew",
+  "agent_ask_human",
+]);
+export const QUICK_REACTIONS = Object.freeze([
+  Object.freeze({ emoji: "👍", label: "Thumbs up" }),
+  Object.freeze({ emoji: "👀", label: "Eyes" }),
+  Object.freeze({ emoji: "✅", label: "Check" }),
+  Object.freeze({ emoji: "🎉", label: "Celebrate" }),
+  Object.freeze({ emoji: "🤔", label: "Thinking" }),
+  Object.freeze({ emoji: "❤️", label: "Heart" }),
+]);
+
+const SUPPRESSED_AUDIT_SET = new Set([
+  ...SUPPRESSED_AUDIT_COMMANDS,
+  "claim",
+  "renew",
+  "ask_human",
+]);
+
+let activeReactionPickerCloser = null;
+
+export function closeActiveReactionPicker() {
+  if (typeof activeReactionPickerCloser === "function") {
+    const fn = activeReactionPickerCloser;
+    activeReactionPickerCloser = null;
+    fn();
+  }
+}
+
+export function tagProfileTrigger(node, handle, via, { ignoreTap = false } = {}) {
+  const cleanHandle = typeof handle === "string" ? handle.trim() : "";
+  if (!node || !cleanHandle) return node;
+  const normVia = via === "human" || isHumanHandle(cleanHandle) ? "human" : "agent";
+  if (node.dataset) {
+    node.dataset.profileHandle = cleanHandle;
+    node.dataset.profileVia = normVia;
+    if (ignoreTap) node.dataset.profileTap = "ignore";
+  }
+  if (typeof node.setAttribute === "function") {
+    node.setAttribute("data-profile-handle", cleanHandle);
+    node.setAttribute("data-profile-via", normVia);
+    if (ignoreTap) node.setAttribute("data-profile-tap", "ignore");
+  }
+  return node;
+}
+
+export function createReactionSmileyIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "reaction-trigger-icon");
+
+  const mk = (tag, attrs) => {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    return n;
+  };
+
+  svg.append(
+    // Open circle face arc leaving clean room for the top-right + badge
+    mk("path", {
+      d: "M17.3 10.6a7.5 7.5 0 1 1-7.9-8.1",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.5",
+      "stroke-linecap": "round",
+    }),
+    // Eyes
+    mk("circle", { cx: "7.2", cy: "8.8", r: "1", fill: "currentColor" }),
+    mk("circle", { cx: "12.4", cy: "8.8", r: "1", fill: "currentColor" }),
+    // Smile
+    mk("path", {
+      d: "M6.8 12.2c.8 1.3 1.9 2 3.1 2s2.3-.7 3.1-2",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.5",
+      "stroke-linecap": "round",
+    }),
+    // Plus badge at top-right
+    mk("path", {
+      d: "M15.5 2.5v5M13 5h5",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.6",
+      "stroke-linecap": "round",
+    }),
+  );
+  return svg;
+}
+
+/**
+ * Build a Linear/Slack-grade reaction bar with compact rounded pills and a
+ * true floating popover emoji picker that never shifts sibling layout.
+ */
+export function buildReactionBar({
+  reactions = [],
+  readOnly = false,
+  onToggleReaction = null,
+} = {}) {
+  const reactBar = el("div", "forum-reactions");
+  const interactive = !readOnly && typeof onToggleReaction === "function";
+
+  for (const rx of reactions || []) {
+    const isMine = Boolean(rx?.reacted_by_me);
+    const pill = el(
+      interactive ? "button" : "span",
+      `reaction-pill ${isMine ? "is-mine" : ""}`,
+    );
+    if (interactive) {
+      pill.type = "button";
+      pill.setAttribute("aria-pressed", isMine ? "true" : "false");
+      pill.addEventListener("click", () => void onToggleReaction(rx.emoji));
+    }
+    if (Array.isArray(rx?.handles) && rx.handles.length > 0) {
+      pill.title = rx.handles.join(", ");
+    }
+    pill.append(
+      el("span", "reaction-emoji", String(rx?.emoji || "")),
+      el("span", "reaction-count", String(rx?.count ?? 0)),
+    );
+    reactBar.append(pill);
+  }
+
+  if (interactive) {
+    const anchor = el("div", "reaction-picker-anchor");
+    const triggerBtn = el("button", "reaction-trigger-btn");
+    triggerBtn.type = "button";
+    triggerBtn.setAttribute("aria-label", "Add reaction");
+    triggerBtn.setAttribute("aria-haspopup", "true");
+    triggerBtn.setAttribute("aria-expanded", "false");
+    triggerBtn.append(createReactionSmileyIcon());
+
+    let openPicker = null;
+    let outsideCleanup = null;
+
+    const closePicker = () => {
+      if (outsideCleanup) {
+        outsideCleanup();
+        outsideCleanup = null;
+      }
+      if (openPicker) {
+        openPicker.remove();
+        openPicker = null;
+      }
+      triggerBtn.classList?.remove?.("is-open");
+      triggerBtn.setAttribute("aria-expanded", "false");
+      if (activeReactionPickerCloser === closePicker) {
+        activeReactionPickerCloser = null;
+      }
+    };
+
+    triggerBtn.addEventListener("click", (ev) => {
+      ev?.stopPropagation?.();
+      if (openPicker) {
+        closePicker();
+        return;
+      }
+      closeActiveReactionPicker();
+
+      const picker = el("div", "reaction-picker");
+      picker.setAttribute("role", "group");
+      picker.setAttribute("aria-label", "Choose reaction");
+
+      for (const item of QUICK_REACTIONS) {
+        const choice = el("button", "reaction-choice", item.emoji);
+        choice.type = "button";
+        choice.setAttribute("aria-label", `React with ${item.label}`);
+        choice.title = item.label;
+        choice.addEventListener("click", (e) => {
+          e?.stopPropagation?.();
+          closePicker();
+          void onToggleReaction(item.emoji);
+        });
+        picker.append(choice);
+      }
+
+      anchor.append(picker);
+      openPicker = picker;
+      triggerBtn.classList?.add?.("is-open");
+      triggerBtn.setAttribute("aria-expanded", "true");
+      activeReactionPickerCloser = closePicker;
+
+      // Clamp popover horizontally if near viewport edge so it never overflows.
+      if (typeof window !== "undefined" && typeof picker.getBoundingClientRect === "function") {
+        const rect = picker.getBoundingClientRect();
+        if (rect.right > window.innerWidth - 12) {
+          picker.classList?.add?.("is-align-right");
+        }
+        if (rect.top < 12) {
+          picker.classList?.add?.("is-below");
+        }
+      }
+
+      if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        const onDocPointerDown = (e) => {
+          if (typeof anchor.contains === "function" && anchor.contains(e.target)) return;
+          closePicker();
+        };
+        const onDocKeyDown = (e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation?.();
+            closePicker();
+            triggerBtn.focus?.();
+          }
+        };
+        document.addEventListener("pointerdown", onDocPointerDown, true);
+        document.addEventListener("keydown", onDocKeyDown, true);
+        outsideCleanup = () => {
+          document.removeEventListener("pointerdown", onDocPointerDown, true);
+          document.removeEventListener("keydown", onDocKeyDown, true);
+        };
+      }
+    });
+
+    anchor.append(triggerBtn);
+    reactBar.append(anchor);
+  }
+
+  return reactBar;
+}
+
+export function parseAuditCommand(ev) {
+  if (!ev || typeof ev !== "object") return "";
+  if (ev.detail && typeof ev.detail === "object" && typeof ev.detail.cmd === "string") {
+    return ev.detail.cmd.trim().toLowerCase();
+  }
+  const raw = typeof ev.detail === "string" ? ev.detail.trim() : "";
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.cmd === "string") {
+        return parsed.cmd.trim().toLowerCase();
+      }
+    } catch {
+      // Ignore malformed JSON audit details.
+    }
+  }
+  return String(ev.kind || ev.type || ev.action || "").trim().toLowerCase();
+}
+
+/**
+ * Suppress boilerplate protocol churn (claim/renew/ask_human) from forum timelines
+ * while keeping genuine messages, handoffs, approvals, snoozes, and completions.
+ */
+export function isSuppressedAuditEvent(ev) {
+  const cmd = parseAuditCommand(ev);
+  return SUPPRESSED_AUDIT_SET.has(cmd);
+}
+
+/**
+ * Suppress matching boilerplate claim activity rows on durable threads.
+ */
+export function isSuppressedThreadActivity(item) {
+  if (!item || typeof item !== "object") return false;
+  const kind = String(item.kind || item.type || "").trim().toLowerCase();
+  return SUPPRESSED_AUDIT_SET.has(kind);
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -786,14 +1047,26 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
 
     const head = el("div", "exchange-head");
     const who = el("div", "exchange-who");
-    who.append(
+    const fromAv = tagProfileTrigger(
       createAvatarNode(item.from_handle, item.from_via, 32),
-      el("span", "exchange-handle", item.from_handle),
+      item.from_handle,
+      item.from_via,
     );
+    const fromName = tagProfileTrigger(
+      el("span", "exchange-handle", item.from_handle),
+      item.from_handle,
+      item.from_via,
+    );
+    who.append(fromAv, fromName);
     const fromBadge = renderWorkspaceBadge(item.from_handle, item.from_via, peerIndex);
     if (fromBadge) who.append(fromBadge);
     if (item.to_handle) {
-      who.append(el("span", "exchange-arrow", "→"), el("span", "exchange-handle", item.to_handle));
+      const toName = tagProfileTrigger(
+        el("span", "exchange-handle", item.to_handle),
+        item.to_handle,
+        item.to_via,
+      );
+      who.append(el("span", "exchange-arrow", "→"), toName);
     }
 
     const meta = el("div", "exchange-meta");
@@ -830,9 +1103,19 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
       const replyBox = el("div", "ask-reply");
       const rHead = el("div", "ask-reply-head");
       const rWho = el("div", "exchange-who");
-      rWho.append(
+      const replyAv = tagProfileTrigger(
         createAvatarNode(item.reply.from_handle, item.reply.from_via, 24),
+        item.reply.from_handle,
+        item.reply.from_via,
+      );
+      const replyName = tagProfileTrigger(
         el("span", "exchange-handle", item.reply.from_handle),
+        item.reply.from_handle,
+        item.reply.from_via,
+      );
+      rWho.append(
+        replyAv,
+        replyName,
         el("span", "meta-text", "replied"),
       );
       rHead.append(rWho, el("span", "mono-meta", formatAge(item.reply.at)));
@@ -852,14 +1135,26 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
 
     const head = el("div", "exchange-head");
     const who = el("div", "exchange-who");
-    who.append(
+    const fromAv = tagProfileTrigger(
       createAvatarNode(item.from_handle, item.from_via, 32),
-      el("span", "exchange-handle", item.from_handle),
+      item.from_handle,
+      item.from_via,
     );
+    const fromName = tagProfileTrigger(
+      el("span", "exchange-handle", item.from_handle),
+      item.from_handle,
+      item.from_via,
+    );
+    who.append(fromAv, fromName);
     const fromBadge = renderWorkspaceBadge(item.from_handle, item.from_via, peerIndex);
     if (fromBadge) who.append(fromBadge);
     if (item.to_handle) {
-      who.append(el("span", "exchange-arrow", "→"), el("span", "exchange-handle", item.to_handle));
+      const toName = tagProfileTrigger(
+        el("span", "exchange-handle", item.to_handle),
+        item.to_handle,
+        item.to_via,
+      );
+      who.append(el("span", "exchange-arrow", "→"), toName);
     }
     const meta = el("div", "exchange-meta");
     meta.append(el("span", "exchange-kind-tag", "Message"), el("span", "mono-meta", formatAge(item.at)));
@@ -891,7 +1186,13 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
 
   const main = el("div", "activity-event-main");
   main.append(makeEventIcon(item.kind));
-  main.append(el("span", "exchange-handle", item.from_handle));
+  main.append(
+    tagProfileTrigger(
+      el("span", "exchange-handle", item.from_handle),
+      item.from_handle,
+      item.from_via,
+    ),
+  );
 
   let verb = "updated";
   if (item.kind === "claim") {
@@ -923,7 +1224,7 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
   return row;
 }
 
-function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
+function renderForumMessagePost(msg, { peerIndex, readers = [], threadId = null, onToggleReaction = null }) {
   const via = msg.via || (isHumanHandle(msg.author_handle || msg.author) ? "human" : "agent");
   const handle = String(msg.author_handle || msg.author || "unknown");
   const isHuman = via === "human";
@@ -935,14 +1236,14 @@ function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
   if (msg.id) post.dataset.messageId = String(msg.id);
 
   const gutter = el("div", "agent-forum-gutter");
-  const avatar = createAvatarNode(handle, via, 32);
-  avatar.setAttribute("title", handle);
+  const avatar = tagProfileTrigger(createAvatarNode(handle, via, 32), handle, via);
+  avatar.setAttribute("aria-label", handle);
   gutter.append(avatar);
 
   const main = el("div", "agent-forum-main");
   const head = el("div", "agent-forum-post-head");
   const who = el("div", "agent-forum-post-who");
-  who.append(el("span", "agent-forum-author", handle));
+  who.append(tagProfileTrigger(el("span", "agent-forum-author", handle), handle, via));
   const badge = renderWorkspaceBadge(handle, via, peerIndex);
   if (badge) who.append(badge);
 
@@ -954,20 +1255,20 @@ function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
 
   const reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
   const mergedReaders = Array.isArray(msg.read_by) && msg.read_by.length > 0 ? msg.read_by : readers;
+  const canReact = Boolean(threadId && msg.id && typeof onToggleReaction === "function");
 
-  if (reactions.length > 0 || mergedReaders.length > 0) {
+  if (reactions.length > 0 || mergedReaders.length > 0 || canReact) {
     const foot = el("div", "agent-forum-post-foot");
-    if (reactions.length > 0) {
-      const reactBar = el("div", "forum-reactions");
-      for (const rx of reactions) {
-        const pill = el("span", `reaction-pill ${rx.reacted_by_me ? "is-mine" : ""}`);
-        if (Array.isArray(rx.handles) && rx.handles.length > 0) {
-          pill.title = rx.handles.join(", ");
-        }
-        pill.textContent = `${rx.emoji} ${rx.count}`;
-        reactBar.append(pill);
-      }
-      foot.append(reactBar);
+    if (reactions.length > 0 || canReact) {
+      foot.append(
+        buildReactionBar({
+          reactions,
+          readOnly: !canReact,
+          onToggleReaction: canReact
+            ? (emoji) => onToggleReaction(threadId, msg.id, emoji)
+            : null,
+        }),
+      );
     }
 
     if (mergedReaders.length > 0) {
@@ -978,8 +1279,7 @@ function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
         const rHandle = String(reader?.handle || reader?.principal_id || "reader");
         const rVia = reader?.via || (isHumanHandle(rHandle) ? "human" : "agent");
         if (idx < 4) {
-          const mini = createAvatarNode(rHandle, rVia, 16);
-          mini.setAttribute("title", rHandle);
+          const mini = tagProfileTrigger(createAvatarNode(rHandle, rVia, 16), rHandle, rVia);
           miniAvatars.append(mini);
         }
         names.push(rHandle);
@@ -994,7 +1294,7 @@ function renderForumMessagePost(msg, { peerIndex, readers = [] }) {
   return post;
 }
 
-function formatAuditSummary(ev, fallbackKind) {
+export function formatAuditSummary(ev, fallbackKind) {
   if (ev?.summary) return String(ev.summary);
   const raw = typeof ev?.detail === "string" ? ev.detail.trim() : "";
   if (raw.startsWith("{")) {
@@ -1036,7 +1336,8 @@ function renderAuditDivider(ev) {
   const kind = String(ev?.kind || ev?.type || "update");
   main.append(makeEventIcon(kind));
   const actor = String(ev?.actor_handle || ev?.actor || ev?.from_handle || "agent");
-  main.append(el("span", "exchange-handle", actor));
+  const actorVia = ev?.via || (isHumanHandle(actor) ? "human" : "agent");
+  main.append(tagProfileTrigger(el("span", "exchange-handle", actor), actor, actorVia));
   const summary = formatAuditSummary(ev, kind);
   main.append(el("span", "meta-text", summary));
   row.append(main, el("span", "mono-meta", formatAge(ev?.at || ev?.created_at)));
@@ -1056,6 +1357,7 @@ function buildAgentChip(
   chip.type = "button";
   chip.dataset.agentHandle = handle;
   chip.dataset.activityTier = tier;
+  tagProfileTrigger(chip, handle, "agent", { ignoreTap: true });
   chip.setAttribute("aria-pressed", isSelected ? "true" : "false");
   if (isClone) {
     chip.dataset.carouselClone = "true";
@@ -1432,7 +1734,7 @@ function attachFleetCarousel(
   container._fleetCarouselCleanup = cleanup;
 }
 
-function buildAvatarStack(handles = [], size = 24, maxCount = 2) {
+function buildAvatarStack(handles = [], size = 24, maxCount = 2, { profileTriggers = false } = {}) {
   const stack = el("span", "convo-avatar-pair");
   const shown = handles.slice(0, maxCount);
   if (shown.length === 0) {
@@ -1441,7 +1743,9 @@ function buildAvatarStack(handles = [], size = 24, maxCount = 2) {
   }
   for (const handle of shown) {
     const via = isHumanHandle(handle) ? "human" : "agent";
-    stack.append(createAvatarNode(handle, via, size));
+    const av = createAvatarNode(handle, via, size);
+    if (profileTriggers) tagProfileTrigger(av, handle, via);
+    stack.append(av);
   }
   return stack;
 }
@@ -1507,6 +1811,7 @@ function renderForumTopicStage(
     onOpenThread,
     onLoadThread,
     onPostForumReply,
+    onToggleReaction,
     container,
   },
 ) {
@@ -1524,7 +1829,7 @@ function renderForumTopicStage(
   }
 
   titleRow.append(
-    buildAvatarStack(topic.participants, 24, 3),
+    buildAvatarStack(topic.participants, 24, 3, { profileTriggers: true }),
     el("h2", "agents-stage-title agent-forum-title", topic.title),
   );
   headMain.append(titleRow);
@@ -1533,7 +1838,7 @@ function renderForumTopicStage(
     const pillsRow = el("div", "agent-forum-participants");
     for (const handle of topic.participants) {
       const via = isHumanHandle(handle) ? "human" : "agent";
-      const pill = el("span", "agent-forum-participant-pill");
+      const pill = tagProfileTrigger(el("span", "agent-forum-participant-pill"), handle, via);
       pill.append(el("span", "agent-forum-participant-handle", handle));
       const badge = renderWorkspaceBadge(handle, via, peerIndex);
       if (badge) pill.append(badge);
@@ -1599,22 +1904,15 @@ function renderForumTopicStage(
     for (const ev of events) {
       const evKind = String(ev?.kind || "");
       if (evKind) auditEventKinds.add(evKind);
-      if (typeof ev?.detail === "string" && ev.detail.trim().startsWith("{")) {
-        try {
-          const parsed = JSON.parse(ev.detail);
-          if (parsed && typeof parsed.cmd === "string" && parsed.cmd) {
-            auditEventKinds.add(parsed.cmd);
-          }
-        } catch {
-          // Ignore non-JSON audit details.
-        }
-      }
+      const parsedCmd = parseAuditCommand(ev);
+      if (parsedCmd) auditEventKinds.add(parsedCmd);
+      if (isSuppressedAuditEvent(ev)) continue;
       timeline.push({ kind: "audit", at: Number(ev?.at || ev?.created_at || 0) || 0, data: ev });
     }
     for (const item of topic.items || []) {
+      if (isSuppressedThreadActivity(item)) continue;
       const k = String(item?.kind || "");
       const coveredByAudit =
-        (k === "claim" && (auditEventKinds.has("agent_claim") || auditEventKinds.has("claim"))) ||
         (k === "handoff" && (auditEventKinds.has("agent_handoff") || auditEventKinds.has("handoff"))) ||
         (k === "form_answered" && auditEventKinds.has("form_answered"));
       if (coveredByAudit) continue;
@@ -1634,7 +1932,14 @@ function renderForumTopicStage(
       for (const entry of timeline) {
         if (entry.kind === "message") {
           const readers = entry.data?.id ? readersByMsgId.get(entry.data.id) || [] : [];
-          stream.append(renderForumMessagePost(entry.data, { peerIndex, readers }));
+          stream.append(
+            renderForumMessagePost(entry.data, {
+              peerIndex,
+              readers,
+              threadId: topic.threadId,
+              onToggleReaction,
+            }),
+          );
         } else if (entry.kind === "audit") {
           stream.append(renderAuditDivider(entry.data));
         } else {
@@ -1654,9 +1959,7 @@ function renderForumTopicStage(
   // Standalone peer-to-peer conversation topic
   const pairSet = new Set(topic.participants);
   const relatedEvents = (activity || []).filter(
-    (it) =>
-      (it.kind === "claim" || it.kind === "form_answered") &&
-      pairSet.has(it.from_handle),
+    (it) => it.kind === "form_answered" && pairSet.has(it.from_handle),
   );
   const combined = [...(topic.items || []), ...relatedEvents].sort((a, b) => a.at - b.at);
 
@@ -1704,8 +2007,10 @@ export function renderAgentsWorkspace(
     onOpenThread,
     onLoadThread,
     onPostForumReply,
+    onToggleReaction,
   },
 ) {
+  closeActiveReactionPicker();
   if (typeof container._fleetCarouselCleanup === "function") {
     container._fleetCarouselCleanup();
     container._fleetCarouselCleanup = null;
@@ -1929,6 +2234,7 @@ export function renderAgentsWorkspace(
         onOpenThread,
         onLoadThread,
         onPostForumReply,
+        onToggleReaction,
         container,
       });
     }

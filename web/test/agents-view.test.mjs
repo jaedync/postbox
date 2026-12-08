@@ -5,7 +5,9 @@ import {
   AGENT_ACTIVITY_TIERS,
   CAROUSEL_PHASES,
   IDLE_DRIFT_AFTER_SECS,
+  SUPPRESSED_AUDIT_COMMANDS,
   areAllPeersIdle,
+  buildReactionBar,
   buildUnifiedForumTopics,
   classifyAgentActivityTier,
   computeLoopCopyCount,
@@ -14,10 +16,13 @@ import {
   filterAgentThreads,
   filterLivePeers,
   formatActivityStat,
+  formatAuditSummary,
   formatLastSeen,
   formatPeerLocation,
   formatPeerPath,
   groupPeerConversations,
+  isSuppressedAuditEvent,
+  isSuppressedThreadActivity,
   normalizeActivityPayload,
   renderAgentsWorkspace,
   shouldEnableCarousel,
@@ -984,8 +989,8 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
     assert.deepEqual(posted, [{ threadId: "t-mob", text: "Looks good to ship." }]);
     assert.equal(textarea.value, "");
 
-    // 3. Durable thread with matching audit event + peer_traffic claim deduplicates the claim row
-    // while keeping genuine peer_send cards in the stream.
+    // 3. Durable thread suppresses boilerplate claim/renew/ask_human churn while keeping
+    // genuine messages, handoffs, approvals, and peer_send cards visible.
     renderAgentsWorkspace(container, {
       peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 10 }],
       threads: [
@@ -1010,7 +1015,25 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
               kind: "state_changed",
               actor_handle: "release-bot",
               detail: '{"cmd":"agent_claim","agent":"release-bot"}',
+              created_at: now - 25,
+            },
+            {
+              kind: "state_changed",
+              actor_handle: "release-bot",
+              detail: '{"cmd":"agent_renew","agent":"release-bot"}',
+              created_at: now - 23,
+            },
+            {
+              kind: "state_changed",
+              actor_handle: "release-bot",
+              detail: '{"cmd":"agent_ask_human","agent":"release-bot"}',
               created_at: now - 20,
+            },
+            {
+              kind: "state_changed",
+              actor_handle: "release-bot",
+              detail: '{"cmd":"agent_handoff","next_target":"qa-bot"}',
+              created_at: now - 15,
             },
           ],
         },
@@ -1040,17 +1063,186 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
 
     nodes = walk(container);
     const auditDividers = nodes.filter((n) => (n.className || "").includes("agent-forum-audit"));
-    const activityEventRows = nodes.filter((n) => (n.className || "").includes("activity-event-row"));
     const dupClaimRows = nodes.filter((n) => n.dataset && n.dataset.activityId === "act-dup-claim");
     const sendCards = nodes.filter((n) => (n.className || "").includes("send-card"));
-    assert.equal(auditDividers.length, 1, "audit divider for agent_claim must appear once");
-    assert.equal(activityEventRows.length, 1, "only the single canonical audit row must appear");
-    assert.equal(dupClaimRows.length, 0, "duplicate claim activity row must be skipped");
+    const allStageText = nodes.map((n) => n.textContent || "").join(" ");
+    assert.equal(auditDividers.length, 1, "only real handoff audit divider must appear");
+    assert.equal(allStageText.includes("claimed this thread"), false, "agent_claim churn must be suppressed");
+    assert.equal(allStageText.includes("renewed lease"), false, "agent_renew churn must be suppressed");
+    assert.equal(allStageText.includes("requested human input"), false, "agent_ask_human churn must be suppressed");
+    assert.equal(allStageText.includes("handed off to qa-bot"), true, "real handoff must stay visible");
+    assert.equal(dupClaimRows.length, 0, "claim activity churn row must be skipped");
     assert.equal(sendCards.length, 1, "genuine peer send card must remain in thread stream");
     assert.ok(
       nodes.some((n) => (n.textContent || "").includes("Can you verify smoke tests?")),
       "genuine send card body must remain in thread stream",
     );
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("isSuppressedAuditEvent filters protocol churn while preserving handoffs, approvals, snoozes, and completions", () => {
+  assert.deepEqual(SUPPRESSED_AUDIT_COMMANDS, ["agent_claim", "agent_renew", "agent_ask_human"]);
+
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"agent_claim","agent":"bot"}' }), true);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"agent_renew","agent":"bot"}' }), true);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"agent_ask_human","agent":"bot"}' }), true);
+  assert.equal(isSuppressedAuditEvent({ kind: "claim" }), true);
+
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"agent_handoff","next_target":"qa"}' }), false);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"human_handoff","next_target":"qa"}' }), false);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"human_approve"}' }), false);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"human_snooze"}' }), false);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"human_settle"}' }), false);
+  assert.equal(isSuppressedAuditEvent({ detail: '{"cmd":"agent_settle"}' }), false);
+
+  assert.equal(isSuppressedThreadActivity({ kind: "claim" }), true);
+  assert.equal(isSuppressedThreadActivity({ kind: "send" }), false);
+  assert.equal(isSuppressedThreadActivity({ kind: "handoff" }), false);
+
+  assert.equal(
+    formatAuditSummary({ detail: '{"cmd":"agent_handoff","next_target":"crucible-soak"}' }, "command"),
+    "handed off to crucible-soak",
+  );
+  assert.equal(formatAuditSummary({ detail: '{"cmd":"human_approve"}' }, "command"), "approved");
+});
+
+test("buildReactionBar renders compact pills, SVG smiley-plus trigger, and floating popover picker", () => {
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.parent = null;
+      this.attributes = new Map();
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.title = "";
+      this.type = "";
+      this.listeners = new Map();
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(" ");
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(" ");
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        n.parent = this;
+        this.children.push(n);
+      }
+    }
+    remove() {
+      if (this.parent) {
+        this.parent.children = this.parent.children.filter((c) => c !== this);
+        this.parent = null;
+      }
+    }
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parent;
+      }
+      return false;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      this.listeners.set(
+        type,
+        list.filter((f) => f !== fn),
+      );
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  const docListeners = new Map();
+  globalThis.document = {
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    addEventListener: (type, fn) => {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener: (type, fn) => {
+      const list = docListeners.get(type) || [];
+      docListeners.set(
+        type,
+        list.filter((f) => f !== fn),
+      );
+    },
+  };
+
+  try {
+    const toggled = [];
+    const bar = buildReactionBar({
+      reactions: [{ emoji: "👍", count: 2, handles: ["owner", "release-bot"], reacted_by_me: true }],
+      onToggleReaction: (emoji) => toggled.push(emoji),
+    });
+
+    const walk = (n, out = []) => {
+      out.push(n);
+      for (const c of n.children || []) walk(c, out);
+      return out;
+    };
+
+    let nodes = walk(bar);
+    const pill = nodes.find((n) => (n.className || "").includes("reaction-pill"));
+    assert.ok(pill);
+    assert.equal(pill.classList.contains("is-mine"), true);
+    assert.equal(pill.getAttribute("aria-pressed"), "true");
+
+    const trigger = nodes.find((n) => (n.className || "").includes("reaction-trigger-btn"));
+    assert.ok(trigger, "must render custom SVG trigger button instead of raw text +");
+    assert.equal(trigger.children[0].tagName, "SVG");
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+
+    // Click trigger -> opens floating picker inside anchor
+    trigger.dispatch("click", { stopPropagation() {} });
+    nodes = walk(bar);
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    const picker = nodes.find((n) => n.classList.contains("reaction-picker"));
+    assert.ok(picker);
+    const choices = nodes.filter((n) => n.classList.contains("reaction-choice"));
+    assert.equal(choices.length, 6);
+
+    // Selecting an emoji closes picker and invokes callback
+    choices[2].dispatch("click", { stopPropagation() {} });
+    assert.deepEqual(toggled, ["✅"]);
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+    assert.equal(walk(bar).some((n) => n.classList.contains("reaction-picker")), false);
+
+    // Re-open and dismiss via Escape
+    trigger.dispatch("click", { stopPropagation() {} });
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    for (const fn of docListeners.get("keydown") || []) fn({ key: "Escape", stopPropagation() {} });
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
   } finally {
     globalThis.document = prevDoc;
   }

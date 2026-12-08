@@ -7,10 +7,18 @@ import {
   normalizeArtifact,
   saveStoredToken,
 } from "./api.js";
-import { normalizeActivityPayload, renderAgentsWorkspace } from "./agents-view.js";
+import {
+  buildReactionBar,
+  closeActiveReactionPicker,
+  isSuppressedAuditEvent,
+  normalizeActivityPayload,
+  renderAgentsWorkspace,
+  tagProfileTrigger,
+} from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
 import { createCalmController } from "./calm.js";
 import { createPaletteController } from "./palette.js";
+import { createProfilePopoverController } from "./profile-popover.js";
 import {
   renderDashboardArtifact,
   renderDiffArtifact,
@@ -66,8 +74,6 @@ const EMPTY_FILTER_MESSAGES = {
   all: "No threads yet.",
   trash: "Trash is empty.",
 };
-
-const QUICK_REACTIONS = ["👍", "👀", "✅", "🎉", "🤔", "❤️"];
 
 const COMMAND_NOTICE_LABELS = {
   snooze: "Snoozed thread.",
@@ -228,6 +234,28 @@ function parseDeepLink() {
   return null;
 }
 
+function clearConsumedDeepLinkFromUrl() {
+  try {
+    const url = new URL(window.location.href);
+    let changed = false;
+    if (url.searchParams.has("artifact")) {
+      url.searchParams.delete("artifact");
+      changed = true;
+    }
+    if (/^#\/?(?:thread|artifact)\/[A-Za-z0-9_-]{1,128}$/.test(url.hash || "")) {
+      url.hash = "";
+      changed = true;
+    }
+    if (changed && window.history && typeof window.history.replaceState === "function") {
+      const nextSearch = url.searchParams.toString();
+      const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+    }
+  } catch {
+    // Ignore history restrictions in sandboxed or non-standard environments.
+  }
+}
+
 async function applyPendingDeepLink() {
   if (!pendingDeepLink || state.sync.tag === "AuthRequired") return;
   const target = pendingDeepLink;
@@ -255,6 +283,7 @@ async function applyPendingDeepLink() {
   }
   if (!thread) return;
   pendingDeepLink = null;
+  clearConsumedDeepLinkFromUrl();
   const filter = mailFilterOfThread(thread);
   dispatch({ type: "NAVIGATE_MAIL", filter });
   if (isWideViewport()) {
@@ -278,7 +307,7 @@ let adminState = {
   statusUnsupported: false,
 };
 
-let openPickerMsgId = null;
+let mailSelectMode = false;
 const readMarkedFor = new Set();
 
 const dom = {
@@ -370,6 +399,58 @@ const calm = createCalmController({
   demoMode,
   getToken: loadStoredToken,
 });
+
+const profilePopover = createProfilePopoverController({
+  getPeerByHandle: (handle) =>
+    (state.peers || []).find(
+      (p) => p && (p.handle === handle || p.name === handle || p.address === handle),
+    ) || null,
+  getOwnerSummary: () => {
+    const counts = mailFilterCounts(state.threads, state.trashedThreads);
+    const connectedAgents = (state.peers || []).filter(
+      (p) => p && String(p.status || "").toLowerCase() === "online",
+    ).length;
+    return {
+      handle: state.viewer?.handle || "owner",
+      authMode: demoMode ? "demo" : loadStoredToken() ? "bearer" : "cookie",
+      inboxCount: counts.inbox,
+      connectedAgents,
+    };
+  },
+  getLeasesForHandle: (handle, peer) => {
+    if (typeof peer?.active_leases === "number") return peer.active_leases;
+    let count = 0;
+    for (const t of state.threads || []) {
+      if (!t || t.trashed_at != null) continue;
+      if (
+        t.record?.state?.phase === "working" &&
+        (t.owner_handle === handle || t.record?.state?.owner === handle)
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  },
+  createAvatarNode,
+});
+
+function ensureSidebarOwnerButton() {
+  if (!dom.settingsNavBtn) return null;
+  let ownerBtn = document.getElementById("sidebar-owner-btn");
+  if (ownerBtn) return ownerBtn;
+  const navBottom = dom.settingsNavBtn.parentElement;
+  if (!navBottom) return null;
+  const row = el("div", "nav-bottom-row");
+  navBottom.insertBefore(row, dom.settingsNavBtn);
+  row.append(dom.settingsNavBtn);
+
+  ownerBtn = el("button", "sidebar-owner-btn");
+  ownerBtn.id = "sidebar-owner-btn";
+  ownerBtn.type = "button";
+  ownerBtn.setAttribute("aria-label", "Owner profile");
+  row.append(ownerBtn);
+  return ownerBtn;
+}
 
 function buildPaletteCommands() {
   const cmds = [
@@ -535,7 +616,15 @@ function dispatch(action) {
   }
   if (prev.view.tag !== state.view.tag || prev.lastMailFilter !== state.lastMailFilter) {
     pendingPurgeId = null;
-    openPickerMsgId = null;
+    mailSelectMode = false;
+    closeActiveReactionPicker();
+    profilePopover.close();
+  }
+  if (action.type === "BULK_CLEAR") {
+    mailSelectMode = false;
+  }
+  if (action.type === "CLOSE_OR_BACK" && prev.selectedIds.length > 0 && state.selectedIds.length === 0) {
+    mailSelectMode = false;
   }
 
   if (state.palette.tag === "Open" && !palette.isOpen()) {
@@ -1067,6 +1156,17 @@ function renderSidebar() {
     dom.settingsDefaultPwDot.hidden = !state.isDefaultPassword;
   }
 
+  const ownerBtn = ensureSidebarOwnerButton();
+  if (ownerBtn) {
+    const ownerHandle = state.viewer?.handle || "owner";
+    tagProfileTrigger(ownerBtn, ownerHandle, "human");
+    ownerBtn.setAttribute("aria-label", `${ownerHandle} profile`);
+    if (ownerBtn.dataset.renderedHandle !== ownerHandle) {
+      ownerBtn.dataset.renderedHandle = ownerHandle;
+      ownerBtn.replaceChildren(createAvatarNode(ownerHandle, "human", 24));
+    }
+  }
+
   const syncDisplay = syncDisplayOf(state.sync);
   dom.syncBadge.dataset.sync = syncDisplay.attr;
   dom.syncBadge.textContent = syncDisplay.text;
@@ -1094,6 +1194,8 @@ function renderMailFilterBar() {
 
   const counts = mailFilterCounts(state.threads, state.trashedThreads);
   const current = activeMailFilter(state);
+  const list = visibleThreads(state);
+  const isSelecting = current !== "trash" && (state.selectedIds.length > 0 || mailSelectMode);
   const pills = MAIL_FILTERS.map((filter) => {
     const active = current === filter;
     const count = counts[filter] || 0;
@@ -1109,6 +1211,26 @@ function renderMailFilterBar() {
     btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter }));
     return btn;
   });
+
+  if (current !== "trash" && list.length > 0) {
+    const selectToggle = el(
+      "button",
+      `btn btn-quiet mail-select-toggle-btn ${isSelecting ? "is-active" : ""}`,
+      isSelecting ? "Done" : "Select",
+    );
+    selectToggle.type = "button";
+    selectToggle.setAttribute("aria-pressed", isSelecting ? "true" : "false");
+    selectToggle.addEventListener("click", () => {
+      if (isSelecting) {
+        mailSelectMode = false;
+        dispatch({ type: "BULK_CLEAR" });
+      } else {
+        mailSelectMode = true;
+        render();
+      }
+    });
+    pills.push(selectToggle);
+  }
   dom.mailFilterBar.replaceChildren(...pills);
 }
 
@@ -1171,14 +1293,20 @@ function renderHeader() {
 }
 
 function renderBulkBar(bucket) {
-  if (bucket === "trash" || state.selectedIds.length === 0) {
+  const isSelecting = bucket !== "trash" && (state.selectedIds.length > 0 || mailSelectMode);
+  if (!isSelecting) {
     dom.bulkBar.hidden = true;
     dom.bulkBar.replaceChildren();
     return;
   }
 
   dom.bulkBar.hidden = false;
-  const count = el("span", "bulk-count", `${state.selectedIds.length} selected`);
+  const hasSelection = state.selectedIds.length > 0;
+  const count = el(
+    "span",
+    "bulk-count",
+    hasSelection ? `${state.selectedIds.length} selected` : "Select threads",
+  );
   const actions = el("div", "bulk-actions");
   const ids = [...state.selectedIds];
 
@@ -1192,12 +1320,25 @@ function renderBulkBar(bucket) {
   const allVisible = visibleThreads(state);
   const allSelected = allVisible.length > 0 && state.selectedIds.length >= allVisible.length;
 
-  actions.append(
-    makeBtn("Snooze", "btn-secondary", () => void runBulkCommand(ids, "snooze")),
-    makeBtn("Trash", "btn-danger", () => void runBulkCommand(ids, "trash")),
-    ...(allSelected ? [] : [makeBtn("Select all", "btn-quiet", () => dispatch({ type: "BULK_SELECT_ALL" }))]),
-    makeBtn("Clear", "btn-quiet", () => dispatch({ type: "BULK_CLEAR" })),
-  );
+  if (hasSelection) {
+    actions.append(
+      makeBtn("Snooze", "btn-secondary", () => void runBulkCommand(ids, "snooze")),
+      makeBtn("Trash", "btn-danger", () => void runBulkCommand(ids, "trash")),
+      ...(allSelected ? [] : [makeBtn("Select all", "btn-quiet", () => dispatch({ type: "BULK_SELECT_ALL" }))]),
+      makeBtn("Clear", "btn-quiet", () => {
+        mailSelectMode = false;
+        dispatch({ type: "BULK_CLEAR" });
+      }),
+    );
+  } else {
+    actions.append(
+      ...(allSelected ? [] : [makeBtn("Select all", "btn-quiet", () => dispatch({ type: "BULK_SELECT_ALL" }))]),
+      makeBtn("Done", "btn-quiet", () => {
+        mailSelectMode = false;
+        render();
+      }),
+    );
+  }
 
   dom.bulkBar.replaceChildren(count, actions);
 }
@@ -1215,7 +1356,8 @@ function renderThreadList(filter) {
 
   const active = activeThreadOf(state);
   const checkedSet = new Set(state.selectedIds);
-  const ul = el("ul", "thread-list");
+  const isSelecting = filter !== "trash" && (state.selectedIds.length > 0 || mailSelectMode);
+  const ul = el("ul", `thread-list ${isSelecting ? "is-selecting" : ""}`);
   ul.setAttribute("role", "list");
 
   list.forEach((thread, idx) => {
@@ -1544,7 +1686,11 @@ function renderArtifactForThread(thread) {
 function buildAuditEventNodes(ev) {
   const actor = ev.actor_handle || ev.actor || "system";
   const isAgent = ev.via !== "human";
-  const actorNode = el("span", isAgent ? "forum-author-agent" : "forum-author-inline", actor);
+  const actorNode = tagProfileTrigger(
+    el("span", isAgent ? "forum-author-agent" : "forum-author-inline", actor),
+    actor,
+    isAgent ? "agent" : "human",
+  );
   let verb = `${ev.action || "updated thread"}`;
   try {
     const parsed = JSON.parse(ev.detail || "{}");
@@ -1704,8 +1850,8 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     const pStrip = el("div", "participant-strip");
     const avatars = el("div", "participant-avatars");
     for (const p of participants.slice(0, 6)) {
-      const av = createAvatarNode(p.handle, p.via, 20);
-      av.setAttribute("title", `${p.handle} (${p.via === "human" ? "Human" : "Agent"})`);
+      const av = tagProfileTrigger(createAvatarNode(p.handle, p.via, 20), p.handle, p.via);
+      av.setAttribute("aria-label", `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`);
       avatars.append(av);
     }
     pStrip.append(avatars, el("span", "meta-text", `${participants.length} ${participants.length === 1 ? "participant" : "participants"}`));
@@ -1729,6 +1875,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     timelineItems.push({ kind: "message", at: m.created_at || 0, data: m });
   }
   for (const ev of thread.events || []) {
+    if (isSuppressedAuditEvent(ev)) continue;
     timelineItems.push({ kind: "event", at: ev.at || 0, data: ev });
   }
   timelineItems.sort((a, b) => a.at - b.at);
@@ -1736,7 +1883,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   const handleToggleReaction = async (msgId, emoji) => {
     try {
       const res = await api.toggleReaction(thread.id, msgId, emoji);
-      openPickerMsgId = null;
+      closeActiveReactionPicker();
       const latest = state.threads.find((t) => t.id === thread.id) || thread;
       const nextMsgs = (latest.messages || []).map((m) =>
         m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
@@ -1768,60 +1915,30 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     post.dataset.messageId = m.id;
 
     const gutter = el("div", "forum-post-gutter");
-    const av = createAvatarNode(handle, m.via, 32);
-    av.setAttribute("title", `${handle} (${isHuman ? "Human" : "Agent"})`);
+    const av = tagProfileTrigger(createAvatarNode(handle, m.via, 32), handle, m.via);
+    av.setAttribute("aria-label", `${handle} (${isHuman ? "Owner" : "Agent"})`);
     gutter.append(av);
 
     const main = el("div", "forum-post-main");
     const head = el("div", "forum-post-head");
-    head.append(
+    const authorNode = tagProfileTrigger(
       el("span", `forum-author ${isHuman ? "" : "forum-author-agent"}`, handle),
-      el("span", "mono-meta", formatAge(m.created_at)),
+      handle,
+      m.via,
     );
+    head.append(authorNode, el("span", "mono-meta", formatAge(m.created_at)));
 
     const bodyNode = el("div", "forum-post-body");
     bodyNode.append(renderMarkdownFragment(m.body));
 
     const foot = el("div", "forum-post-foot");
-    const reactBar = el("div", "forum-reactions");
-
-    for (const rx of m.reactions || []) {
-      const pill = el("button", `reaction-pill ${rx.reacted_by_me ? "is-mine" : ""}`);
-      pill.type = "button";
-      pill.title = (rx.handles || []).join(", ");
-      pill.setAttribute("aria-pressed", rx.reacted_by_me ? "true" : "false");
-      pill.append(document.createTextNode(`${rx.emoji} ${rx.count}`));
-      pill.addEventListener("click", () => void handleToggleReaction(m.id, rx.emoji));
-      reactBar.append(pill);
-    }
-
-    if (!isTrashed) {
-      const addBtn = el("button", "reaction-add-btn", "+");
-      addBtn.type = "button";
-      addBtn.setAttribute("aria-label", "Add reaction");
-      addBtn.addEventListener("click", () => {
-        openPickerMsgId = openPickerMsgId === m.id ? null : m.id;
-        lastDetailSig = null;
-        render();
-      });
-      reactBar.append(addBtn);
-
-      if (openPickerMsgId === m.id) {
-        const picker = el("div", "reaction-picker");
-        picker.setAttribute("role", "group");
-        picker.setAttribute("aria-label", "Choose reaction");
-        for (const em of QUICK_REACTIONS) {
-          const choice = el("button", "reaction-choice", em);
-          choice.type = "button";
-          choice.setAttribute("aria-label", `React with ${em}`);
-          choice.addEventListener("click", () => void handleToggleReaction(m.id, em));
-          picker.append(choice);
-        }
-        reactBar.append(picker);
-      }
-    }
-
-    foot.append(reactBar);
+    foot.append(
+      buildReactionBar({
+        reactions: m.reactions || [],
+        readOnly: isTrashed,
+        onToggleReaction: isTrashed ? null : (emoji) => handleToggleReaction(m.id, emoji),
+      }),
+    );
 
     const readers = Array.isArray(m.read_by) ? m.read_by : [];
     if (readers.length > 0) {
@@ -1831,12 +1948,17 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       readers.forEach((r, idx) => {
         const rHandle = r.handle || r.principal_id;
         if (idx < 4) {
-          const mini = createAvatarNode(rHandle, r.via, 16);
-          mini.setAttribute("title", rHandle);
+          const mini = tagProfileTrigger(createAvatarNode(rHandle, r.via, 16), rHandle, r.via);
           miniAvatars.append(mini);
         }
         if (idx > 0) nameNodes.push(document.createTextNode(", "));
-        nameNodes.push(el("span", r.via === "human" ? null : "forum-author-agent", rHandle));
+        nameNodes.push(
+          tagProfileTrigger(
+            el("span", r.via === "human" ? null : "forum-author-agent", rHandle),
+            rHandle,
+            r.via,
+          ),
+        );
       });
       const labelSpan = el("span", null);
       labelSpan.append(...nameNodes);
@@ -1859,7 +1981,13 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     const composer = el("form", "forum-composer");
     const viewerHandle = state.viewer?.handle || "owner";
     const viewerVia = state.viewer?.via || "human";
-    composer.append(createAvatarNode(viewerHandle, viewerVia, 32));
+    const composerAv = tagProfileTrigger(
+      createAvatarNode(viewerHandle, viewerVia, 32),
+      viewerHandle,
+      viewerVia,
+    );
+    composerAv.setAttribute("aria-label", `${viewerHandle} profile`);
+    composer.append(composerAv);
 
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
@@ -1977,6 +2105,30 @@ function renderAgentsView() {
       const msgs = await api.listMessages(threadId);
       dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: Array.isArray(msgs) ? msgs : [] });
       void refreshThreads();
+    },
+    onToggleReaction: async (threadId, msgId, emoji) => {
+      try {
+        const res = await api.toggleReaction(threadId, msgId, emoji);
+        const latest = state.threads.find((t) => t.id === threadId);
+        if (latest) {
+          const nextMsgs = (latest.messages || []).map((m) =>
+            m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
+          );
+          dispatch({
+            type: "THREAD_UPSERT",
+            thread: { ...latest, messages: nextMsgs },
+          });
+        }
+        const cached = state.threadMessagesById?.[threadId];
+        if (Array.isArray(cached)) {
+          const nextCached = cached.map((m) =>
+            m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
+          );
+          dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: nextCached });
+        }
+      } catch (err) {
+        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
+      }
     },
     onOpenThread: (threadId) => {
       const thread = state.threads.find((t) => t.id === threadId);
@@ -2141,7 +2293,6 @@ function renderWorkspaceQueueOrThread() {
       delivery: thread?.delivery || null,
       trashed_at: thread?.trashed_at || null,
       purge: pendingPurgeId,
-      picker: openPickerMsgId,
       wide: true,
     };
     const unchanged =
@@ -2156,7 +2307,6 @@ function renderWorkspaceQueueOrThread() {
       lastDetailSig.delivery === sig.delivery &&
       lastDetailSig.trashed_at === sig.trashed_at &&
       lastDetailSig.purge === sig.purge &&
-      lastDetailSig.picker === sig.picker &&
       lastDetailSig.wide === sig.wide;
     if (!unchanged) {
       lastDetailSig = sig;
@@ -2945,7 +3095,7 @@ dom.mobileBackBtn?.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BA
 dom.menuBtn.addEventListener("click", () => dispatch({ type: "DRAWER_TOGGLE" }));
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
-dom.mailNavBtn?.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: state.lastMailFilter }));
+dom.mailNavBtn?.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
 dom.agentsNavBtn?.addEventListener("click", () => dispatch({ type: "OPEN_AGENTS" }));
 dom.headerSearchBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.headerPaletteBtn.addEventListener("click", () => dispatch({ type: "PALETTE_OPEN" }));
@@ -3021,6 +3171,13 @@ window.addEventListener("keydown", (e) => {
   }
 
   keyGuard.recordKey(e.key, { inEditable });
+
+  if (action?.type === "CLOSE_OR_BACK" && mailSelectMode && state.selectedIds.length === 0) {
+    e.preventDefault();
+    mailSelectMode = false;
+    render();
+    return;
+  }
 
   if (!action) return;
   e.preventDefault();
