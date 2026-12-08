@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,7 +22,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::events::ResponseEventKind;
 use crate::federation::{
-    require_human, resolve_effective_principal_key, AuthContext, TokenScope,
+    extract_raw_auth_token, extract_session_cookie, require_human, resolve_effective_principal_key,
+    AuthContext, TokenScope, SESSION_COOKIE_NAME,
 };
 use crate::{map_store_err, now_secs, AppState, HubEvent};
 
@@ -31,6 +32,7 @@ pub const LOGIN_WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 1024;
 const MAX_CONCURRENT_PBKDF2: usize = 4;
 const TRUST_PROXY_ENV: &str = "POSTBOX_TRUST_PROXY";
+const SECURE_COOKIES_ENV: &str = "POSTBOX_SECURE_COOKIES";
 const DEFAULT_LOGIN_LABEL: &str = "web-password-login";
 
 #[derive(Default)]
@@ -309,6 +311,34 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         .map(String::from)
 }
 
+fn should_set_secure_cookie(headers: &HeaderMap) -> bool {
+    if std::env::var(SECURE_COOKIES_ENV).ok().as_deref() == Some("1") {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(|proto| proto.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn build_session_cookie(raw_token: &str, secure: bool) -> String {
+    if secure {
+        format!("{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Secure")
+    } else {
+        format!("{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/")
+    }
+}
+
+fn build_clear_session_cookie(secure: bool) -> String {
+    if secure {
+        format!("{SESSION_COOKIE_NAME}=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/; Secure")
+    } else {
+        format!("{SESSION_COOKIE_NAME}=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/")
+    }
+}
+
 #[derive(Deserialize)]
 struct LoginBody {
     password: String,
@@ -351,6 +381,15 @@ async fn login(
         return json_err(
             StatusCode::FORBIDDEN,
             "authenticated sessions cannot call password login",
+        );
+    }
+    if let Ok(AuthContext::Scoped { scope, .. }) =
+        state.federation.resolve_auth(&state.store, &headers)
+        && scope != TokenScope::Human
+    {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "authenticated agent sessions cannot call password login",
         );
     }
 
@@ -423,19 +462,70 @@ async fn login(
         tok_res.and_then(|(_, raw)| default_res.map(|is_default| (raw, is_default)))
     };
 
+    let secure_cookie = should_set_secure_cookie(&headers);
     match issued {
-        Ok((raw_token, is_default_password)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "token": raw_token,
-                "principal_id": "owner",
-                "via": "human",
-                "is_default_password": is_default_password,
-            })),
-        )
-            .into_response(),
+        Ok((raw_token, is_default_password)) => {
+            let cookie_val = build_session_cookie(&raw_token, secure_cookie);
+            let mut resp = (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "token": raw_token,
+                    "scope": "human",
+                    "principal_id": "owner",
+                    "via": "human",
+                    "is_default_password": is_default_password,
+                })),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+                resp.headers_mut().insert(header::SET_COOKIE, hv);
+            }
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+/// `POST /api/auth/logout` (authenticated): revoke the caller's bearer/cookie token and clear `postbox_session`.
+async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let auth = match state.federation.resolve_auth(&state.store, &headers) {
+        Ok(ctx) => ctx,
+        Err(s) => return json_err(s, "unauthorized"),
+    };
+    if matches!(auth, AuthContext::Public) {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+
+    let now = now_secs();
+    let bearer_tok = extract_bearer_token(&headers);
+    let cookie_tok = extract_session_cookie(&headers);
+    {
+        let Ok(mut store) = state.store.lock() else {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned");
+        };
+        if let Some(ref tok) = bearer_tok
+            && let Err(e) = store.revoke_token_by_secret(tok, now)
+        {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        if let Some(ref tok) = cookie_tok
+            && cookie_tok.as_deref() != bearer_tok.as_deref()
+            && let Err(e) = store.revoke_token_by_secret(tok, now)
+        {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+
+    let clear_cookie = build_clear_session_cookie(should_set_secure_cookie(&headers));
+    let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// `GET /api/auth/password/status` (human-only): report whether the default password is still active.
@@ -467,7 +557,7 @@ async fn change_password(
     Json(body): Json<ChangePasswordBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let caller = require_human(&state, &headers)?;
-    let caller_token = extract_bearer_token(&headers);
+    let caller_token = extract_raw_auth_token(&headers);
     let now = now_secs();
 
     let stored_hash = {
@@ -621,6 +711,7 @@ async fn ack_delivery(
                 at,
             )
             .map_err(map_store_err)?;
+        let _ = store.record_principal_activity(&effective_pid, at);
         (delivery, changed, handle)
     };
     state.sync_registered_peer_handle(peer_header.as_deref(), &owner_pid, &resolved_handle, at);
@@ -636,12 +727,14 @@ async fn ack_delivery(
         );
         let _ = state.events.send(HubEvent {
             kind: "thread_updated".into(),
-            thread_id: Some(thread_id),
+            thread_id: Some(thread_id.clone()),
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
     }
+    state.broadcast_peer_activity_for(Some(thread_id), Some(resolved_handle), at);
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -652,6 +745,7 @@ async fn ack_delivery(
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
         .route("/api/auth/password/status", get(password_status))
         .route("/api/auth/password", post(change_password))
         .route("/api/threads/{id}/delivery/ack", post(ack_delivery))

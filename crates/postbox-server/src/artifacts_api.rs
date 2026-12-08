@@ -250,6 +250,7 @@ async fn publish_artifact(
     Json(body): Json<PublishArtifactBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let principal = auth_principal(&state, &headers)?;
+    let effective = crate::forum_api::effective_message_principal(&principal, &headers);
     let slug = body.slug.unwrap_or_else(|| slugify(&body.title));
     let create_thread = body.create_thread;
     let had_thread_id = body.thread_id.is_some();
@@ -271,11 +272,18 @@ async fn publish_artifact(
         custom_infra_patterns: body.custom_infra_patterns,
     };
     let at = now_secs();
-    let res = {
+    let (res, activity_handle) = {
         let mut store = lock_store(&state)?;
-        store
+        let res = store
             .publish_artifact(input, &principal, at)
-            .map_err(map_artifact_err)?
+            .map_err(map_artifact_err)?;
+        let activity_handle = if let Principal::Agent { ref id } = effective {
+            let _ = store.record_principal_activity(id, at);
+            store.lookup_handle(id).ok().flatten()
+        } else {
+            None
+        };
+        (res, activity_handle)
     };
     if create_thread
         && !had_thread_id
@@ -286,9 +294,13 @@ async fn publish_artifact(
             kind: "thread_created".into(),
             thread_id: Some(tid.clone()),
             phase: Some("waiting_agent".into()),
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
+    }
+    if matches!(effective, Principal::Agent { .. }) {
+        state.broadcast_peer_activity_for(res.artifact.thread_id.clone(), activity_handle, at);
     }
     let mut out = serde_json::to_value(res).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
@@ -677,6 +689,7 @@ async fn post_answers(
             kind: "thread_updated".into(),
             thread_id: Some(comp.thread_id.clone()),
             phase: Some(comp.phase),
+            actor_handle: None,
             deliveries: comp.deliveries,
             at,
         });

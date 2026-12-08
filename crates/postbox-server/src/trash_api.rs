@@ -46,6 +46,7 @@ fn emit_thread_updated(state: &AppState, thread_id: &str, phase: &str, actor: &s
         kind: "thread_updated".into(),
         thread_id: Some(thread_id.to_string()),
         phase: Some(phase.to_string()),
+        actor_handle: None,
         deliveries: Vec::new(),
         at,
     });

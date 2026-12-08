@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS handles (
     principal_id TEXT PRIMARY KEY,
     handle TEXT UNIQUE NOT NULL,
     via TEXT NOT NULL CHECK (via IN ('human', 'agent')),
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    last_activity_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS message_reactions (
@@ -100,6 +101,8 @@ pub struct HandleRecord {
     pub handle: String,
     pub via: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +150,18 @@ pub struct ThreadParticipant {
 
 pub fn init_forum_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(FORUM_SCHEMA)?;
+    migrate_handles_activity_column(conn)?;
+    Ok(())
+}
+
+fn migrate_handles_activity_column(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(handles)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "last_activity_at") {
+        conn.execute("ALTER TABLE handles ADD COLUMN last_activity_at INTEGER", [])?;
+    }
     Ok(())
 }
 
@@ -659,7 +674,7 @@ impl Store {
     /// List all server-assigned handles.
     pub fn list_handles(&self) -> Result<Vec<HandleRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT principal_id, handle, via, created_at FROM handles ORDER BY created_at ASC",
+            "SELECT principal_id, handle, via, created_at, last_activity_at FROM handles ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(HandleRecord {
@@ -667,11 +682,64 @@ impl Store {
                 handle: r.get(1)?,
                 via: r.get(2)?,
                 created_at: r.get::<_, i64>(3)?.max(0) as u64,
+                last_activity_at: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
             })
         })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Monotonically record real read/write activity for `principal_id` (separate from keepalive heartbeats).
+    pub fn record_principal_activity(
+        &self,
+        principal_id: &str,
+        at: u64,
+    ) -> Result<(), StoreError> {
+        let trimmed = principal_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let updated = self.conn.execute(
+            "UPDATE handles
+             SET last_activity_at = CASE
+                 WHEN last_activity_at IS NULL OR last_activity_at < ?2 THEN ?2
+                 ELSE last_activity_at
+             END
+             WHERE principal_id = ?1",
+            params![trimmed, at as i64],
+        )?;
+        if updated == 0 {
+            let _ = ensure_handle_on_conn(&self.conn, trimmed, "agent", at)?;
+            self.conn.execute(
+                "UPDATE handles
+                 SET last_activity_at = CASE
+                     WHEN last_activity_at IS NULL OR last_activity_at < ?2 THEN ?2
+                     ELSE last_activity_at
+                 END
+                 WHERE principal_id = ?1",
+                params![trimmed, at as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Return a map of `principal_id -> last_activity_at` for all principals with recorded real activity.
+    pub fn get_last_activity_map(&self) -> Result<HashMap<String, u64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT principal_id, last_activity_at
+             FROM handles
+             WHERE last_activity_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (pid, ts) = row?;
+            out.insert(pid, ts);
         }
         Ok(out)
     }
@@ -1202,5 +1270,56 @@ mod tests {
         );
         assert_eq!(by_pid["agent-server::pi-crucible-1111@host"], "crucible-soak");
         assert_eq!(by_pid["owner"], "amber-lark");
+    }
+
+    #[test]
+    fn handles_last_activity_column_migration_is_idempotent_and_monotonic() {
+        // Simulate an older DB whose `handles` table lacks `last_activity_at`.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE handles (
+                principal_id TEXT PRIMARY KEY,
+                handle TEXT UNIQUE NOT NULL,
+                via TEXT NOT NULL CHECK (via IN ('human', 'agent')),
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO handles(principal_id, handle, via, created_at)
+            VALUES('alice::alice@m1', 'alice', 'agent', 10);",
+        )
+        .unwrap();
+
+        init_forum_schema(&conn).unwrap();
+        // Second call must succeed idempotently.
+        init_forum_schema(&conn).unwrap();
+
+        let store = Store::open_in_memory(Config::default()).unwrap();
+        store
+            .upsert_agent_handle("alice::alice@m1", Some("alice"), 100)
+            .unwrap();
+        assert!(store.get_last_activity_map().unwrap().is_empty());
+
+        // Recording activity sets last_activity_at and is monotonic.
+        store.record_principal_activity("alice::alice@m1", 250).unwrap();
+        assert_eq!(
+            store.get_last_activity_map().unwrap().get("alice::alice@m1"),
+            Some(&250)
+        );
+        store.record_principal_activity("alice::alice@m1", 200).unwrap();
+        assert_eq!(
+            store.get_last_activity_map().unwrap().get("alice::alice@m1"),
+            Some(&250)
+        );
+        store.record_principal_activity("alice::alice@m1", 310).unwrap();
+        assert_eq!(
+            store.get_last_activity_map().unwrap().get("alice::alice@m1"),
+            Some(&310)
+        );
+
+        // Recording activity for a principal not yet in `handles` creates the handle row cleanly.
+        store.record_principal_activity("bob::bob@m2", 400).unwrap();
+        assert_eq!(
+            store.get_last_activity_map().unwrap().get("bob::bob@m2"),
+            Some(&400)
+        );
     }
 }

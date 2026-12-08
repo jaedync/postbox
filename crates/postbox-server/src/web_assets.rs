@@ -4,14 +4,16 @@
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
-use crate::AppState;
+use crate::federation::AuthContext;
+use crate::{AppState, ServerMode};
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const LANDING_HTML: &str = include_str!("../../../web/landing.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const MANIFEST_JSON: &str = include_str!("../../../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../../../web/icon.svg");
@@ -88,11 +90,82 @@ pub fn is_valid_painting_filename(filename: &str) -> bool {
     (1..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-async fn index_html() -> Response {
+const LANDING_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+fn is_web_auth_enforced(state: &AppState) -> bool {
+    if state.mode == ServerMode::Hub {
+        return true;
+    }
+    state
+        .store
+        .lock()
+        .map(|st| {
+            st.has_any_human_token().unwrap_or(true)
+                || st.get_admin_password_hash().ok().flatten().is_some()
+        })
+        .unwrap_or(true)
+}
+
+fn is_web_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    matches!(
+        state.federation.resolve_auth(&state.store, headers),
+        Ok(AuthContext::Scoped { .. })
+    )
+}
+
+fn unauthorized_asset_response() -> Response {
+    let mut resp = (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn landing_html_response() -> Response {
+    let mut resp = (StatusCode::OK, LANDING_HTML).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(LANDING_CSP),
+    );
+    resp
+}
+
+async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if is_web_auth_enforced(&state) {
+        if !is_web_authenticated(&state, &headers) {
+            return landing_html_response();
+        }
+        let mut resp = static_response(INDEX_HTML, "text/html; charset=utf-8");
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
     static_response(INDEX_HTML, "text/html; charset=utf-8")
 }
 
-async fn styles_css() -> Response {
+async fn styles_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+        return unauthorized_asset_response();
+    }
     static_response(STYLES_CSS, "text/css; charset=utf-8")
 }
 
@@ -142,7 +215,14 @@ async fn font_woff2(AxumPath(name): AxumPath<String>) -> Response {
     immutable_bytes_response(bytes, "font/woff2")
 }
 
-async fn src_js(AxumPath(name): AxumPath<String>) -> Response {
+async fn src_js(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+        return unauthorized_asset_response();
+    }
     let body = match name.as_str() {
         "app.js" => SRC_APP_JS,
         "api.js" => SRC_API_JS,
@@ -163,8 +243,12 @@ async fn src_js(AxumPath(name): AxumPath<String>) -> Response {
 
 async fn painting_webp(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(filename): AxumPath<String>,
 ) -> Response {
+    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+        return unauthorized_asset_response();
+    }
     if !is_valid_painting_filename(&filename) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
@@ -191,7 +275,10 @@ async fn painting_webp(
     }
 }
 
-async fn paintings_manifest(State(state): State<Arc<AppState>>) -> Response {
+async fn paintings_manifest(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+        return unauthorized_asset_response();
+    }
     let count = state
         .paintings_dir
         .as_deref()

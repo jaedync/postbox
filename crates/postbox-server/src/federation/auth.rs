@@ -99,12 +99,24 @@ pub async fn auth_scope_middleware(
         return Ok(next.run(req).await);
     }
 
+    let is_public_auth_route = method == Method::POST
+        && matches!(
+            path.as_str(),
+            "/api/auth/login" | "/api/auth/device/start" | "/api/auth/device/poll"
+        );
+
     let auth = if is_event_stream_route(&method, &path) {
         let ticket = extract_query_param(req.uri().query(), "ticket");
         state
             .federation
             .resolve_auth_or_ticket(&state.store, req.headers(), ticket.as_deref(), now_secs())
             .map_err(|s| (s, "invalid or revoked token".into()))?
+    } else if is_public_auth_route && !req.headers().contains_key(axum::http::header::AUTHORIZATION) {
+        // Allow browsers carrying a revoked/stale `postbox_session` cookie to re-authenticate.
+        match state.federation.resolve_auth(&state.store, req.headers()) {
+            Ok(ctx) => ctx,
+            Err(_) => AuthContext::Public,
+        }
     } else {
         state
             .federation
@@ -120,17 +132,14 @@ pub async fn auth_scope_middleware(
     }
 
     let is_write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
-    let is_public_auth_route = method == Method::POST
-        && matches!(
-            path.as_str(),
-            "/api/auth/login" | "/api/auth/device/start" | "/api/auth/device/poll"
-        );
     let is_event_ticket_route = method == Method::POST && path == "/api/events/ticket";
+    let is_logout_route = method == Method::POST && path == "/api/auth/logout";
     let is_keep_route = is_exact_keep_route(&method, &path);
 
     if is_write
         && !is_public_auth_route
         && !is_event_ticket_route
+        && !is_logout_route
         && let AuthContext::Scoped { scope, .. } = auth
     {
         match scope {

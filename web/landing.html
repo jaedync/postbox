@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#faf8f5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141312" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Postbox</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" href="/fonts/instrument-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <style>
+    @font-face {
+      font-family: "Instrument Sans";
+      src: url("/fonts/instrument-sans-latin.woff2") format("woff2");
+      font-weight: 400 700;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("/fonts/ibm-plex-mono-400-latin.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      color-scheme: light dark;
+      --bg: #faf8f5;
+      --surface: #ffffff;
+      --ink: #1a1918;
+      --ink-muted: #5c5852;
+      --border: #e4dfd7;
+      --border-strong: #c8c1b6;
+      --btn-bg: #1a1918;
+      --btn-ink: #faf8f5;
+      --btn-bg-hover: #2f2d2b;
+      --danger: #b42318;
+      --focus: #1a1918;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141312;
+        --surface: #1c1b19;
+        --ink: #f3f1ec;
+        --ink-muted: #a6a097;
+        --border: #2c2a27;
+        --border-strong: #43403b;
+        --btn-bg: #f3f1ec;
+        --btn-ink: #141312;
+        --btn-bg-hover: #dfdcd5;
+        --danger: #f97066;
+        --focus: #f3f1ec;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: grid;
+      place-items: center;
+      padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+        max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+    }
+
+    .gate {
+      width: 100%;
+      max-width: 360px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 24px 24px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0 0 22px;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      flex: none;
+      display: block;
+    }
+
+    .brand-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+    }
+
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .field-input {
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 14px;
+      font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 16px;
+      line-height: 1.4;
+      color: var(--ink);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      outline: none;
+      transition: border-color 120ms ease;
+    }
+
+    .field-input::placeholder {
+      color: var(--ink-muted);
+      font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    .field-input:hover {
+      border-color: var(--border-strong);
+    }
+
+    .field-input:focus-visible {
+      border-color: var(--focus);
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .submit-btn {
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 16px;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 600;
+      line-height: 1.2;
+      color: var(--btn-ink);
+      background: var(--btn-bg);
+      border: 1px solid transparent;
+      border-radius: 10px;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition: background-color 120ms ease, opacity 120ms ease;
+    }
+
+    .submit-btn:hover:not(:disabled) {
+      background: var(--btn-bg-hover);
+    }
+
+    .submit-btn:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .submit-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .status-msg {
+      margin: 2px 0 0;
+      min-height: 20px;
+      font-size: 13px;
+      line-height: 1.4;
+      color: var(--danger);
+    }
+
+    .status-msg:empty {
+      display: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .field-input, .submit-btn {
+        transition: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="gate">
+    <div class="brand">
+      <svg class="brand-mark" width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="currentColor"/>
+        <path fill="var(--bg)" d="M13 18 A4 4 0 0 1 17 14 H47 A4 4 0 0 1 51 18 V26.5 H39.5 A7.5 7.5 0 0 1 24.5 26.5 H13 Z"/>
+        <path fill="var(--bg)" d="M13 31 H20.876 A12 12 0 0 0 43.124 31 H51 V46 A4 4 0 0 1 47 50 H17 A4 4 0 0 1 13 46 Z"/>
+      </svg>
+      <h1 class="brand-title">Postbox</h1>
+    </div>
+
+    <form id="signin-form" novalidate>
+      <input
+        id="password-input"
+        class="field-input"
+        type="password"
+        name="password"
+        autocomplete="current-password"
+        aria-label="Password"
+        placeholder="Password"
+        required
+        autofocus
+      >
+      <button id="signin-btn" class="submit-btn" type="submit">Sign in</button>
+      <p id="signin-error" class="status-msg" role="alert" aria-live="polite"></p>
+    </form>
+  </main>
+
+  <script>
+    (function () {
+      var form = document.getElementById("signin-form");
+      var input = document.getElementById("password-input");
+      var btn = document.getElementById("signin-btn");
+      var errEl = document.getElementById("signin-error");
+      var TOKEN_KEY = "postbox_api_token";
+
+      function setError(msg) {
+        errEl.textContent = msg || "";
+      }
+
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var password = input.value || "";
+        if (!password) {
+          setError("Enter your password.");
+          input.focus();
+          return;
+        }
+        setError("");
+        btn.disabled = true;
+        btn.textContent = "Signing in…";
+
+        fetch("/api/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: password })
+        })
+          .then(function (resp) {
+            return resp
+              .json()
+              .catch(function () { return {}; })
+              .then(function (data) { return { ok: resp.ok, status: resp.status, data: data }; });
+          })
+          .then(function (res) {
+            if (res.ok) {
+              if (res.data && typeof res.data.token === "string" && res.data.token) {
+                try {
+                  window.localStorage.setItem(TOKEN_KEY, res.data.token);
+                } catch (_e) {
+                  // Ignore storage restrictions; HttpOnly session cookie stays active.
+                }
+              }
+              window.location.replace(
+                window.location.pathname + window.location.search + window.location.hash
+              );
+              return;
+            }
+            if (res.status === 429) {
+              var secs = res.data && res.data.retry_after ? Number(res.data.retry_after) : 0;
+              setError(
+                secs > 0
+                  ? "Too many attempts. Try again in " + secs + "s."
+                  : "Too many attempts. Try again shortly."
+              );
+            } else if (res.status === 401) {
+              setError("Invalid password.");
+              input.select();
+              input.focus();
+            } else {
+              setError((res.data && res.data.error) || "Sign in failed.");
+            }
+            btn.disabled = false;
+            btn.textContent = "Sign in";
+          })
+          .catch(function () {
+            setError("Unable to reach server. Try again.");
+            btn.disabled = false;
+            btn.textContent = "Sign in";
+          });
+      });
+    })();
+  </script>
+</body>
+</html>

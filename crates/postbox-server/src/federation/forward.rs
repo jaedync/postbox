@@ -101,6 +101,7 @@ async fn forward_peer_send(
         kind: "federation_peer_send".into(),
         thread_id,
         phase: None,
+        actor_handle: None,
         deliveries: Vec::new(),
         at: now_secs(),
     });
@@ -188,6 +189,7 @@ async fn forward_peer_ask(
         kind: "federation_peer_ask".into(),
         thread_id: None,
         phase: None,
+        actor_handle: None,
         deliveries: Vec::new(),
         at: now_secs(),
     });
@@ -226,6 +228,7 @@ async fn forward_peer_reply(
             kind: "federation_peer_reply".into(),
             thread_id: None,
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
@@ -284,6 +287,7 @@ fn forward_thread_handoff(
         kind: "federation_thread_handoff".into(),
         thread_id: Some(summary.id.clone()),
         phase: Some("waiting_agent".into()),
+        actor_handle: None,
         deliveries: Vec::new(),
         at: now,
     });

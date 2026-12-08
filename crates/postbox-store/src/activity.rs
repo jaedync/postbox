@@ -236,6 +236,8 @@ pub struct ActivityGraphNode {
     pub active_leases: Vec<ActiveLeaseSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<u64>,
 }
 
 /// Directed traffic edge `from -> to` in the activity graph.
@@ -530,6 +532,7 @@ fn build_graph(items: &[ActivityItem]) -> ActivityGraph {
                 message_count: 0,
                 active_leases: Vec::new(),
                 last_seen_at: Some(item.created_at),
+                last_activity_at: None,
             });
         from_node.message_count = from_node.message_count.saturating_add(1);
         if from_node.handle.is_empty() && !item.from_handle.is_empty() {
@@ -554,6 +557,7 @@ fn build_graph(items: &[ActivityItem]) -> ActivityGraph {
                     message_count: 0,
                     active_leases: Vec::new(),
                     last_seen_at: Some(item.created_at),
+                    last_activity_at: None,
                 });
             if to_node.handle.is_empty() && !to_handle.is_empty() {
                 to_node.handle = to_handle;

@@ -296,6 +296,8 @@ pub struct PeerView {
     pub endpoint: Option<String>,
     pub cwd: String,
     pub last_seen_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

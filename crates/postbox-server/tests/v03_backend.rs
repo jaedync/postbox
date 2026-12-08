@@ -659,8 +659,12 @@ async fn adversarial_regressions_artifact_purge_guard_deep_link_messages_and_pai
         "/?artifact=01a24df2-419b-73dd-b0a9-e872440df12e"
     );
 
-    // M2 regression: /paintings/manifest.json reports count without 404 console errors.
-    let (st, manifest) = h.req("GET", "/paintings/manifest.json", None, None).await;
+    // M2 regression: /paintings/manifest.json reports count without 404 console errors (auth-gated in hub mode).
+    let (st_unauth, _) = h.req("GET", "/paintings/manifest.json", None, None).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+    let (st, manifest) = h
+        .req("GET", "/paintings/manifest.json", Some(&h.human), None)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(manifest["count"], 0);
 

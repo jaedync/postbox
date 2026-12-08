@@ -2,9 +2,49 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::Mutex;
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use postbox_core::Principal;
 use postbox_store::Store;
+
+pub const SESSION_COOKIE_NAME: &str = "postbox_session";
+
+/// Extract the `postbox_session` cookie value from any `Cookie` request header(s).
+pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(cookie_header) = raw.to_str() else {
+            continue;
+        };
+        for pair in cookie_header.split(';') {
+            let trimmed = pair.trim();
+            if let Some((name, val)) = trimmed.split_once('=')
+                && name.trim() == SESSION_COOKIE_NAME
+            {
+                let tok = val.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the raw caller token from `Authorization: Bearer ...` first, falling back to `postbox_session` cookie.
+pub fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(raw) = headers.get(header::AUTHORIZATION) {
+        let s = raw.to_str().ok()?.trim();
+        let tok = s
+            .strip_prefix("Bearer ")
+            .or_else(|| s.strip_prefix("bearer "))
+            .unwrap_or(s)
+            .trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+        return None;
+    }
+    extract_session_cookie(headers)
+}
 
 use super::crypto::generate_event_ticket;
 use super::types::{
@@ -168,13 +208,13 @@ impl FederationState {
         false
     }
 
-    /// Tick peer presence TTLs and snapshot `PeerView` metadata, dropping `inner` before returning.
-    pub(crate) fn snapshot_peer_views(
+    /// Tick peer presence TTLs and snapshot `(PeerView, owner_principal_id)` pairs, dropping `inner` before returning.
+    pub(crate) fn snapshot_peer_views_with_owners(
         &self,
         now: u64,
         stale_after: u64,
         offline_after: u64,
-    ) -> Vec<PeerView> {
+    ) -> Vec<(PeerView, String)> {
         let Ok(mut inner) = self.inner.lock() else {
             return Vec::new();
         };
@@ -189,43 +229,52 @@ impl FederationState {
                 },
                 now,
             );
-            out.push(PeerView {
-                address: rec.address.clone(),
-                name: rec.name.clone(),
-                machine: rec.machine.clone(),
-                handle: rec.handle.clone(),
-                status: rec.status,
-                transport: rec.transport,
-                endpoint: rec.endpoint.clone(),
-                cwd: rec.cwd.clone(),
-                last_seen_at: rec.last_seen_at,
-            });
+            out.push((
+                PeerView {
+                    address: rec.address.clone(),
+                    name: rec.name.clone(),
+                    machine: rec.machine.clone(),
+                    handle: rec.handle.clone(),
+                    status: rec.status,
+                    transport: rec.transport,
+                    endpoint: rec.endpoint.clone(),
+                    cwd: rec.cwd.clone(),
+                    last_seen_at: rec.last_seen_at,
+                    last_activity_at: None,
+                },
+                rec.owner_principal_id.clone(),
+            ));
         }
         out
     }
 
-    /// Resolve an optional Bearer token directly against the durable SQLite `tokens` table.
+    /// Resolve an optional Bearer token or `postbox_session` cookie directly against the durable SQLite `tokens` table.
     pub fn resolve_auth(
         &self,
         store_mutex: &Mutex<Store>,
         headers: &HeaderMap,
     ) -> Result<AuthContext, StatusCode> {
-        let Some(raw_header) = headers.get("authorization") else {
+        let token: String = if let Some(raw_header) = headers.get(header::AUTHORIZATION) {
+            let header_str = raw_header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
+            let tok = header_str
+                .strip_prefix("Bearer ")
+                .or_else(|| header_str.strip_prefix("bearer "))
+                .unwrap_or(header_str)
+                .trim();
+            if tok.is_empty() {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            tok.to_string()
+        } else if let Some(cookie_tok) = extract_session_cookie(headers) {
+            cookie_tok
+        } else {
             return Ok(AuthContext::Public);
         };
-        let header_str = raw_header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
-        let token = header_str
-            .strip_prefix("Bearer ")
-            .unwrap_or(header_str)
-            .trim();
-        if token.is_empty() {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
 
         let store = store_mutex
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        match store.authenticate_scoped(token) {
+        match store.authenticate_scoped(&token) {
             Ok(rec) => {
                 let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;
                 Ok(AuthContext::Scoped {
@@ -294,7 +343,8 @@ impl FederationState {
         }
     }
 
-    /// Resolve auth from `Authorization` header (preferred, fails closed on bad token) or an event ticket.
+    /// Resolve auth from `Authorization` header (preferred, fails closed on bad token), an event ticket,
+    /// or a `postbox_session` cookie.
     pub fn resolve_auth_or_ticket(
         &self,
         store_mutex: &Mutex<Store>,
@@ -302,11 +352,14 @@ impl FederationState {
         ticket: Option<&str>,
         now: u64,
     ) -> Result<AuthContext, StatusCode> {
-        if headers.contains_key("authorization") {
+        if headers.contains_key(header::AUTHORIZATION) {
             return self.resolve_auth(store_mutex, headers);
         }
         if let Some(t) = ticket {
             return self.resolve_event_ticket(t, now);
+        }
+        if extract_session_cookie(headers).is_some() {
+            return self.resolve_auth(store_mutex, headers);
         }
         Ok(AuthContext::Public)
     }

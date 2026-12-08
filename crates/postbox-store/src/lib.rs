@@ -546,10 +546,38 @@ impl Store {
         Ok(changed)
     }
 
+    /// Revoke an active token by its raw secret string. Returns `Ok(true)` if a token was revoked.
+    pub fn revoke_token_by_secret(
+        &mut self,
+        raw_token: &str,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let hash = hash_secret(trimmed);
+        let changed = self.conn.execute(
+            "UPDATE tokens SET revoked_at = ?1 WHERE hash = ?2 AND revoked_at IS NULL",
+            params![now as i64, hash],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Return true if at least one non-revoked human token exists in SQLite.
     pub fn has_active_human_token(&self) -> Result<bool, StoreError> {
         let exists: i64 = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tokens WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Return true if any human token (active or revoked) has ever been issued in SQLite.
+    pub fn has_any_human_token(&self) -> Result<bool, StoreError> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tokens WHERE scope = 'human' OR via = 'human')",
             [],
             |r| r.get(0),
         )?;

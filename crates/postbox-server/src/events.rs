@@ -676,49 +676,73 @@ pub async fn wait_handler(
         .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
         .clamp(1, MAX_WAIT_TIMEOUT_MS);
 
+    let target_peer = match &target {
+        SubscriptionTarget::Peer { peer } => Some(peer.clone()),
+        _ => None,
+    };
     match state
         .event_journal
         .wait_next(target, since, Duration::from_millis(timeout_ms))
         .await
     {
         WaitOutcome::Matched(event) => {
-            if let ResponseEventKind::FormAnswered {
-                thread_id: Some(ref tid),
-                ..
-            } = event.event
-                && let crate::federation::AuthContext::Scoped {
-                    scope: crate::federation::TokenScope::Agent,
-                    ref principal_id,
-                } = auth
+            if let crate::federation::AuthContext::Scoped {
+                scope: crate::federation::TokenScope::Agent,
+                ref principal_id,
+            } = auth
             {
                 let peer_header = headers
                     .get("x-postbox-peer")
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let effective_peer = peer_header.or(target_peer.as_deref());
                 let preferred_name = crate::extract_preferred_name(&headers, None);
                 let agent_pid =
-                    crate::federation::resolve_effective_principal_key(principal_id, peer_header);
+                    crate::federation::resolve_effective_principal_key(principal_id, effective_peer);
                 let at = crate::now_secs();
-                let (updated, resolved_handle) = if let Ok(mut store) = state.store.lock() {
-                    if let Ok(handle) =
-                        store.upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
-                    {
-                        let delivery = store
-                            .mark_delivery_delivered(tid, &agent_pid, &handle, at)
-                            .ok()
-                            .flatten();
-                        (delivery, Some(handle))
-                    } else {
-                        (None, None)
+                let form_answered_tid = match &event.event {
+                    ResponseEventKind::FormAnswered {
+                        thread_id: Some(tid),
+                        ..
+                    } => Some(tid.clone()),
+                    _ => None,
+                };
+                let event_tid = match &event.event {
+                    ResponseEventKind::FormAnswered { thread_id, .. }
+                    | ResponseEventKind::PeerMessage { thread_id, .. }
+                    | ResponseEventKind::ArtifactReviewed { thread_id, .. } => thread_id.clone(),
+                    ResponseEventKind::ThreadReply { thread_id, .. }
+                    | ResponseEventKind::ThreadStateChanged { thread_id, .. }
+                    | ResponseEventKind::MessageReaction { thread_id, .. }
+                    | ResponseEventKind::ThreadRead { thread_id, .. }
+                    | ResponseEventKind::DeliveryUpdated { thread_id, .. } => Some(thread_id.clone()),
+                    ResponseEventKind::AskReplied { .. } | ResponseEventKind::AskFailed { .. } => {
+                        None
                     }
+                };
+
+                let (updated, resolved_handle) = if let Ok(mut store) = state.store.lock() {
+                    let handle = store
+                        .upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
+                        .ok();
+                    let _ = store.record_principal_activity(&agent_pid, at);
+                    let delivery = match (form_answered_tid.as_deref(), handle.as_deref()) {
+                        (Some(tid), Some(h)) => store
+                            .mark_delivery_delivered(tid, &agent_pid, h, at)
+                            .ok()
+                            .flatten(),
+                        _ => None,
+                    };
+                    (delivery, handle)
                 } else {
                     (None, None)
                 };
                 if let Some(ref handle) = resolved_handle {
                     state.sync_registered_peer_handle(peer_header, principal_id, handle, at);
                 }
-                if let Some(delivery) = updated {
+                state.broadcast_peer_activity_for(event_tid, resolved_handle, at);
+                if let (Some(tid), Some(delivery)) = (form_answered_tid, updated) {
                     state.event_journal.publish(
                         ResponseEventKind::DeliveryUpdated {
                             thread_id: tid.clone(),
@@ -729,8 +753,9 @@ pub async fn wait_handler(
                     );
                     let _ = state.events.send(HubEvent {
                         kind: "thread_updated".into(),
-                        thread_id: Some(tid.clone()),
+                        thread_id: Some(tid),
                         phase: None,
+                        actor_handle: None,
                         deliveries: Vec::new(),
                         at,
                     });

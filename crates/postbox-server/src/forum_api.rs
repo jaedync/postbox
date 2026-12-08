@@ -156,7 +156,7 @@ async fn toggle_reaction(
                 .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), at)
                 .map_err(map_store_err)?;
         }
-        store
+        let outcome = store
             .toggle_reaction(
                 &thread_id,
                 &message_id,
@@ -165,13 +165,22 @@ async fn toggle_reaction(
                 &body.emoji,
                 at,
             )
-            .map_err(map_store_err)?
+            .map_err(map_store_err)?;
+        if actor.via == "agent" {
+            let _ = store.record_principal_activity(&actor.principal_key, at);
+        }
+        outcome
     };
     if actor.via == "agent" {
         state.sync_registered_peer_handle(
             actor.peer.as_deref(),
             &actor.token_principal_id,
             &outcome.handle,
+            at,
+        );
+        state.broadcast_peer_activity_for(
+            Some(thread_id.clone()),
+            Some(outcome.handle.clone()),
             at,
         );
     }
@@ -226,6 +235,7 @@ async fn mark_thread_read(
             )
             .map_err(map_store_err)?;
         let delivery_update = if actor.via == "agent" {
+            let _ = store.record_principal_activity(&actor.principal_key, at);
             store
                 .mark_delivery_picked_up(&thread_id, &actor.principal_key, &handle, at)
                 .map_err(map_store_err)?
@@ -256,9 +266,13 @@ async fn mark_thread_read(
             kind: "thread_updated".into(),
             thread_id: Some(thread_id.clone()),
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
+    }
+    if actor.via == "agent" {
+        state.broadcast_peer_activity_for(Some(thread_id.clone()), Some(handle.clone()), at);
     }
 
     let ev = state.event_journal.publish(
@@ -312,12 +326,20 @@ async fn get_thread_timeline(
         let reads = store.list_thread_reads(&thread_id).map_err(map_store_err)?;
         let participants = store.thread_participants(&messages, &events, &reads);
         let delivery = store.get_delivery(&thread_id).map_err(map_store_err)?;
+        if let Some(ref a) = viewer
+            && a.scope == "agent"
+        {
+            let _ = store.record_principal_activity(&a.principal_key, now);
+        }
         (messages, events, reads, participants, viewer_handle, delivery)
     };
     if let (Some(a), Some(h)) = (&viewer, viewer_handle.as_deref())
         && a.via == "agent"
     {
         state.sync_registered_peer_handle(a.peer.as_deref(), &a.token_principal_id, h, now);
+        if a.scope == "agent" {
+            state.broadcast_peer_activity_for(Some(thread_id.clone()), Some(h.to_string()), now);
+        }
     }
 
     Ok(Json(serde_json::json!({

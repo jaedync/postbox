@@ -23,7 +23,8 @@ use super::peers::deliver_local_message;
 use super::types::{ForwardEnvelope, RelayMessage};
 use super::validation::{
     allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
-    require_relay_principal, validate_endpoint, validate_text_body,
+    require_relay_principal, resolve_effective_principal_key, resolve_peer_effective_key,
+    validate_endpoint, validate_text_body,
 };
 
 #[derive(Deserialize)]
@@ -106,9 +107,25 @@ struct PeerTrafficRecord<'a> {
     at: u64,
 }
 
-fn record_peer_traffic_event(state: &AppState, rec: PeerTrafficRecord<'_>) {
+fn resolve_sender_activity_key(
+    state: &AppState,
+    principal: &Principal,
+    from_peer: &str,
+) -> String {
+    resolve_peer_effective_key(state, from_peer).unwrap_or_else(|| match principal {
+        Principal::Agent { id } => resolve_effective_principal_key(id, Some(from_peer)),
+        _ => from_peer.to_string(),
+    })
+}
+
+fn record_peer_traffic_event(
+    state: &AppState,
+    principal: &Principal,
+    rec: PeerTrafficRecord<'_>,
+) {
     let from_handle = state.resolve_peer_handle(rec.from_peer, "agent", rec.at);
     let to_handle = state.resolve_peer_handle(rec.to_peer, "agent", rec.at);
+    let activity_key = resolve_sender_activity_key(state, principal, rec.from_peer);
     if let Ok(mut store) = state.store.lock() {
         let thread_title = rec
             .thread_id
@@ -118,7 +135,7 @@ fn record_peer_traffic_event(state: &AppState, rec: PeerTrafficRecord<'_>) {
             kind: rec.kind,
             correlation_id: rec.correlation_id,
             from_peer: rec.from_peer.to_string(),
-            from_handle,
+            from_handle: from_handle.clone(),
             to_peer: Some(rec.to_peer.to_string()),
             to_handle: Some(to_handle),
             thread_id: rec.thread_id.clone(),
@@ -128,12 +145,14 @@ fn record_peer_traffic_event(state: &AppState, rec: PeerTrafficRecord<'_>) {
             latency_ms: None,
             created_at: rec.at,
         });
+        let _ = store.record_principal_activity(&activity_key, rec.at);
     }
-    state.broadcast_peer_activity(rec.thread_id, rec.at);
+    state.broadcast_peer_activity_for(rec.thread_id, Some(from_handle), rec.at);
 }
 
 fn record_reply_activity(
     state: &AppState,
+    principal: &Principal,
     correlation_id: &str,
     from_peer: &str,
     reply_body: &str,
@@ -141,6 +160,7 @@ fn record_reply_activity(
     at: u64,
 ) {
     let from_handle = state.resolve_peer_handle(from_peer, "agent", at);
+    let activity_key = resolve_sender_activity_key(state, principal, from_peer);
     if let Ok(mut store) = state.store.lock() {
         let _ = store.complete_ask_activity(
             correlation_id,
@@ -150,8 +170,9 @@ fn record_reply_activity(
             latency_ms,
             at,
         );
+        let _ = store.record_principal_activity(&activity_key, at);
     }
-    state.broadcast_peer_activity(None, at);
+    state.broadcast_peer_activity_for(None, Some(from_handle), at);
 }
 
 fn enforce_agent_identity(
@@ -234,6 +255,7 @@ pub(super) async fn peer_send(
         .await?;
         record_peer_traffic_event(
             &state,
+            &principal,
             PeerTrafficRecord {
                 kind: ActivityKind::Send,
                 correlation_id: Some(correlation_id.clone()),
@@ -267,6 +289,7 @@ pub(super) async fn peer_send(
     deliver_local_message(&state, msg).await?;
     record_peer_traffic_event(
         &state,
+        &principal,
         PeerTrafficRecord {
             kind: ActivityKind::Send,
             correlation_id: Some(correlation_id.clone()),
@@ -293,6 +316,7 @@ pub(super) async fn peer_send(
         kind: "peer_send".into(),
         thread_id: body.thread_id,
         phase: None,
+        actor_handle: None,
         deliveries: Vec::new(),
         at,
     });
@@ -419,6 +443,7 @@ pub(super) async fn peer_ask(
         }
         record_peer_traffic_event(
             &state,
+            &principal,
             PeerTrafficRecord {
                 kind: ActivityKind::Ask,
                 correlation_id: Some(correlation_id.clone()),
@@ -450,6 +475,7 @@ pub(super) async fn peer_ask(
         }
         record_peer_traffic_event(
             &state,
+            &principal,
             PeerTrafficRecord {
                 kind: ActivityKind::Ask,
                 correlation_id: Some(correlation_id.clone()),
@@ -476,6 +502,7 @@ pub(super) async fn peer_ask(
             kind: "peer_ask".into(),
             thread_id: None,
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
@@ -595,6 +622,7 @@ pub(super) async fn peer_reply(
     ) {
         record_reply_activity(
             &state,
+            &principal,
             &body.correlation_id,
             &body.from,
             &body.text,
@@ -613,6 +641,7 @@ pub(super) async fn peer_reply(
             kind: "peer_reply".into(),
             thread_id: None,
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
@@ -642,6 +671,7 @@ pub(super) async fn peer_reply(
             .unwrap_or(0);
         record_reply_activity(
             &state,
+            &principal,
             &body.correlation_id,
             &body.from,
             &body.text,
@@ -666,6 +696,7 @@ pub(super) async fn peer_reply(
             .unwrap_or(0);
         record_reply_activity(
             &state,
+            &principal,
             &body.correlation_id,
             &body.from,
             &body.text,

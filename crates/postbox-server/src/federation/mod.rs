@@ -31,8 +31,10 @@ pub use crypto::sha256_hex;
 pub use http_client::{
     http_request, http_request_with_headers, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES,
 };
-pub use peers::{PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS};
-pub use state::FederationState;
+pub use peers::{resolve_peer_last_activity, PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS};
+pub use state::{
+    extract_raw_auth_token, extract_session_cookie, FederationState, SESSION_COOKIE_NAME,
+};
 pub use types::{
     transition_device_auth, transition_peer_status, transition_token, AuthContext,
     DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerEvent, PeerStatus,

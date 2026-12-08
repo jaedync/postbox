@@ -79,6 +79,8 @@ pub struct HubEvent {
     pub kind: String,
     pub thread_id: Option<String>,
     pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_handle: Option<String>,
     pub deliveries: Vec<DeliveryEvent>,
     pub at: u64,
 }
@@ -189,10 +191,22 @@ impl AppState {
 
     /// Broadcast a lightweight `peer_activity` event on `state.events` for live SSE updates.
     pub fn broadcast_peer_activity(&self, thread_id: Option<String>, at: u64) {
+        self.broadcast_peer_activity_for(thread_id, None, at);
+    }
+
+    /// Broadcast a `peer_activity` event with an optional actor handle (`phase` + `actor_handle`)
+    /// so connected clients can animate active agent cards live.
+    pub fn broadcast_peer_activity_for(
+        &self,
+        thread_id: Option<String>,
+        actor_handle: Option<String>,
+        at: u64,
+    ) {
         let _ = self.events.send(HubEvent {
             kind: "peer_activity".into(),
             thread_id,
-            phase: None,
+            phase: actor_handle.clone(),
+            actor_handle,
             deliveries: Vec::new(),
             at,
         });
@@ -216,6 +230,7 @@ impl AppState {
                 kind: "peer_updated".into(),
                 thread_id: None,
                 phase: None,
+                actor_handle: None,
                 deliveries: Vec::new(),
                 at,
             });
@@ -300,6 +315,8 @@ impl AppState {
                 drop(b);
                 let from_handle = self.resolve_peer_handle(&from, "agent", at);
                 let to_handle = self.resolve_peer_handle(&to, "agent", at);
+                let activity_key = federation::resolve_peer_effective_key(self, &from)
+                    .unwrap_or_else(|| from.clone());
                 if let Ok(mut store) = self.store.lock() {
                     let thread_title = thread_id
                         .as_deref()
@@ -308,7 +325,7 @@ impl AppState {
                         kind: ActivityKind::Send,
                         correlation_id: Some(msg_id.clone()),
                         from_peer: from.clone(),
-                        from_handle,
+                        from_handle: from_handle.clone(),
                         to_peer: Some(to.clone()),
                         to_handle: Some(to_handle),
                         thread_id: thread_id.clone(),
@@ -318,8 +335,9 @@ impl AppState {
                         latency_ms: None,
                         created_at: at,
                     });
+                    let _ = store.record_principal_activity(&activity_key, at);
                 }
-                self.broadcast_peer_activity(thread_id.clone(), at);
+                self.broadcast_peer_activity_for(thread_id.clone(), Some(from_handle), at);
                 self.event_journal.publish(
                     events::ResponseEventKind::PeerMessage {
                         message_id: msg_id.clone(),
@@ -335,6 +353,7 @@ impl AppState {
                     kind: "rpc_message".into(),
                     thread_id,
                     phase: None,
+                    actor_handle: None,
                     deliveries: Vec::new(),
                     at,
                 });
@@ -426,12 +445,14 @@ impl AppState {
                 }
                 let from_handle = self.resolve_peer_handle(&from, "agent", at);
                 let to_handle = self.resolve_peer_handle(&to, "agent", at);
+                let activity_key = federation::resolve_peer_effective_key(self, &from)
+                    .unwrap_or_else(|| from.clone());
                 if let Ok(mut store) = self.store.lock() {
                     let _ = store.record_activity(NewActivity {
                         kind: ActivityKind::Ask,
                         correlation_id: Some(ask_id.clone()),
                         from_peer: from.clone(),
-                        from_handle,
+                        from_handle: from_handle.clone(),
                         to_peer: Some(to.clone()),
                         to_handle: Some(to_handle),
                         thread_id: None,
@@ -441,8 +462,9 @@ impl AppState {
                         latency_ms: None,
                         created_at: at,
                     });
+                    let _ = store.record_principal_activity(&activity_key, at);
                 }
-                self.broadcast_peer_activity(None, at);
+                self.broadcast_peer_activity_for(None, Some(from_handle), at);
                 self.event_journal.publish(
                     events::ResponseEventKind::PeerMessage {
                         message_id: ask_id.clone(),
@@ -517,6 +539,8 @@ impl AppState {
                     .complete_reply_with_latency(&ask_id, from.clone(), text.clone(), at);
                 if maybe_latency.is_some() || self.event_journal.has_ask_watcher(&ask_id) {
                     let from_handle = self.resolve_peer_handle(&from, "agent", at);
+                    let activity_key = federation::resolve_peer_effective_key(self, &from)
+                        .unwrap_or_else(|| from.clone());
                     if let Ok(mut store) = self.store.lock() {
                         let latency_ms = maybe_latency.unwrap_or_else(|| {
                             store
@@ -534,8 +558,9 @@ impl AppState {
                             latency_ms,
                             at,
                         );
+                        let _ = store.record_principal_activity(&activity_key, at);
                     }
-                    self.broadcast_peer_activity(None, at);
+                    self.broadcast_peer_activity_for(None, Some(from_handle), at);
                     self.event_journal.publish(
                         events::ResponseEventKind::AskReplied {
                             ask_id: ask_id.clone(),
@@ -687,7 +712,7 @@ async fn create_thread(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let (summary, synced_handle) = {
+    let (summary, synced_handle, activity_handle) = {
         let mut store = state
             .store
             .lock()
@@ -712,7 +737,15 @@ async fn create_thread(
                 .map_err(map_store_err)?;
             created = store.get_thread(&created.id).map_err(map_store_err)?;
         }
-        (created, synced_handle)
+        let activity_handle = if let Principal::Agent { ref id } = msg_principal {
+            let _ = store.record_principal_activity(id, at);
+            synced_handle
+                .clone()
+                .or_else(|| store.lookup_handle(id).ok().flatten())
+        } else {
+            None
+        };
+        (created, synced_handle, activity_handle)
     };
     if let (Some(h), Principal::Agent { id: owner_id }) = (synced_handle, &principal) {
         state.sync_registered_peer_handle(peer_header.as_deref(), owner_id, &h, at);
@@ -730,9 +763,13 @@ async fn create_thread(
         kind: "thread_created".into(),
         thread_id: Some(summary.id.clone()),
         phase: Some(phase_name.into()),
+        actor_handle: None,
         deliveries: Vec::new(),
         at,
     });
+    if matches!(msg_principal, Principal::Agent { .. }) {
+        state.broadcast_peer_activity_for(Some(summary.id.clone()), activity_handle, at);
+    }
     let mut out = serde_json::to_value(&summary).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert("event_seq".into(), serde_json::json!(ev.seq));
@@ -929,7 +966,7 @@ async fn post_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let (outcome, delivery_update, thread_title, synced_handle) = {
+    let (outcome, delivery_update, thread_title, synced_handle, activity_handle) = {
         let mut store = state
             .store
             .lock()
@@ -970,7 +1007,15 @@ async fn post_command(
         } else {
             None
         };
-        (outcome, delivery_update, title, synced_handle)
+        let activity_handle = if let Principal::Agent { ref id } = effective {
+            let _ = store.record_principal_activity(id, at);
+            synced_handle
+                .clone()
+                .or_else(|| store.lookup_handle(id).ok().flatten())
+        } else {
+            None
+        };
+        (outcome, delivery_update, title, synced_handle, activity_handle)
     };
     if let (Some(h), Some(owner_id)) = (synced_handle, raw_agent_id) {
         state.sync_registered_peer_handle(peer_header.as_deref(), owner_id, &h, at);
@@ -1003,11 +1048,12 @@ async fn post_command(
         kind: "thread_updated".into(),
         thread_id: Some(id.clone()),
         phase,
+        actor_handle: None,
         deliveries: outcome.deliveries.clone(),
         at,
     });
-    if recorded_activity {
-        state.broadcast_peer_activity(Some(id), at);
+    if recorded_activity || matches!(effective, Principal::Agent { .. }) {
+        state.broadcast_peer_activity_for(Some(id), activity_handle, at);
     }
     let mut out = serde_json::to_value(&outcome).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
@@ -1052,9 +1098,10 @@ async fn post_message(
         let msg = store
             .append_message(&id, &effective, &body.kind, &body.body, at)
             .map_err(map_store_err)?;
-        let delivery_update = if matches!(effective, Principal::Agent { .. }) {
+        let delivery_update = if let Principal::Agent { ref id } = effective {
+            let _ = store.record_principal_activity(id, at);
             store
-                .mark_delivery_picked_up(&id, &msg.author, &msg.author_handle, at)
+                .mark_delivery_picked_up(&msg.thread_id, &msg.author, &msg.author_handle, at)
                 .map_err(map_store_err)?
         } else {
             None
@@ -1089,9 +1136,17 @@ async fn post_message(
             kind: "thread_updated".into(),
             thread_id: Some(id),
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at,
         });
+    }
+    if matches!(principal, Principal::Agent { .. }) {
+        state.broadcast_peer_activity_for(
+            Some(msg.thread_id.clone()),
+            Some(msg.author_handle.clone()),
+            at,
+        );
     }
     let mut out = serde_json::to_value(&msg).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
@@ -1105,21 +1160,51 @@ async fn list_messages(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Vec<postbox_store::StoredMessage>>, (StatusCode, String)> {
-    let viewer_pid = state
-        .authenticate_headers(&headers)
-        .ok()
-        .and_then(|p| match forum_api::effective_message_principal(&p, &headers) {
-            Principal::Human { id } | Principal::Agent { id } => Some(id),
-            Principal::Public => None,
-        });
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store
-        .list_messages_enriched(&id, viewer_pid.as_deref())
-        .map(Json)
-        .map_err(map_store_err)
+    let auth = state.federation.resolve_auth(&state.store, &headers).ok();
+    let peer_header = headers
+        .get("x-postbox-peer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (viewer_pid, agent_pid) = match auth {
+        Some(federation::AuthContext::Scoped {
+            scope: federation::TokenScope::Human,
+            principal_id,
+        }) => (Some(principal_id), None),
+        Some(federation::AuthContext::Scoped {
+            scope: federation::TokenScope::Agent,
+            principal_id,
+        }) => {
+            let eff = federation::resolve_effective_principal_key(&principal_id, peer_header);
+            (Some(eff.clone()), Some(eff))
+        }
+        Some(federation::AuthContext::Scoped { principal_id, .. }) => {
+            let eff = federation::resolve_effective_principal_key(&principal_id, peer_header);
+            (Some(eff), None)
+        }
+        _ => (None, None),
+    };
+    let at = now_secs();
+    let (messages, activity_handle) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let messages = store
+            .list_messages_enriched(&id, viewer_pid.as_deref())
+            .map_err(map_store_err)?;
+        let activity_handle = if let Some(ref pid) = agent_pid {
+            let _ = store.record_principal_activity(pid, at);
+            store.lookup_handle(pid).ok().flatten()
+        } else {
+            None
+        };
+        (messages, activity_handle)
+    };
+    if agent_pid.is_some() {
+        state.broadcast_peer_activity_for(Some(id), activity_handle, at);
+    }
+    Ok(Json(messages))
 }
 
 async fn search_threads(

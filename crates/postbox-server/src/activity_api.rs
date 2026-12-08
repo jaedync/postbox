@@ -4,7 +4,7 @@
 //! working directory (`cwd`), and active thread leases from `Store`, while strictly preserving
 //! lock ordering (never holding `federation.inner` while locking `state.store`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -19,8 +19,8 @@ use postbox_store::{
 use serde::Deserialize;
 
 use crate::federation::{
-    principal_matches_peer, transition_peer_status, PeerEvent, PeerStatus, PeerTransport, PeerView,
-    PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS,
+    principal_matches_peer, resolve_peer_last_activity, transition_peer_status, PeerEvent,
+    PeerStatus, PeerTransport, PeerView, PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS,
 };
 use crate::{map_store_err, now_secs, AppState};
 
@@ -66,11 +66,34 @@ fn filter_allows_peer(filter: &ActivityFilter, peer_id: &str, handle: &str) -> b
     }
 }
 
+fn merge_max_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn lookup_node_last_activity(node_id: &str, activity_map: &HashMap<String, u64>) -> Option<u64> {
+    let mut latest = activity_map.get(node_id).copied();
+    for (pid, &ts) in activity_map {
+        let suffix_matches = pid
+            .rsplit_once("::")
+            .map(|(_, peer_part)| peer_part == node_id)
+            .unwrap_or(false);
+        if suffix_matches || principal_matches_peer(pid, node_id) {
+            latest = merge_max_opt(latest, Some(ts));
+        }
+    }
+    latest
+}
+
 fn enrich_graph_nodes(
     feed: &mut ActivityFeed,
     filter: &ActivityFilter,
     live_peers: &[PeerView],
     active_leases: Vec<(String, ActiveLeaseSummary)>,
+    activity_map: &HashMap<String, u64>,
 ) {
     let mut nodes: BTreeMap<String, ActivityGraphNode> = feed
         .graph
@@ -79,8 +102,12 @@ fn enrich_graph_nodes(
         .map(|n| (n.id.clone(), n))
         .collect();
 
-    // Enrich existing traffic graph nodes with live presence, cwd, and handles.
+    // Enrich existing traffic graph nodes with live presence, cwd, handles, and real last_activity_at.
     for node in nodes.values_mut() {
+        node.last_activity_at = merge_max_opt(
+            node.last_activity_at,
+            lookup_node_last_activity(&node.id, activity_map),
+        );
         if let Some(peer) = live_peers
             .iter()
             .find(|p| p.address == node.id)
@@ -92,6 +119,7 @@ fn enrich_graph_nodes(
                 node.handle = peer.handle.clone();
             }
             node.last_seen_at = Some(node.last_seen_at.unwrap_or(0).max(peer.last_seen_at));
+            node.last_activity_at = merge_max_opt(node.last_activity_at, peer.last_activity_at);
         }
     }
 
@@ -109,6 +137,7 @@ fn enrich_graph_nodes(
                     message_count: 0,
                     active_leases: Vec::new(),
                     last_seen_at: Some(peer.last_seen_at),
+                    last_activity_at: peer.last_activity_at,
                 },
             );
         }
@@ -134,6 +163,10 @@ fn enrich_graph_nodes(
             }
         }
         if !matched_any && filter_allows_peer(filter, owner_peer, "") {
+            let last_act = merge_max_opt(
+                activity_map.get(&owner).copied(),
+                lookup_node_last_activity(owner_peer, activity_map),
+            );
             nodes.insert(
                 owner_peer.to_string(),
                 ActivityGraphNode {
@@ -144,6 +177,7 @@ fn enrich_graph_nodes(
                     message_count: 0,
                     active_leases: vec![lease],
                     last_seen_at: None,
+                    last_activity_at: last_act,
                 },
             );
         }
@@ -171,7 +205,7 @@ async fn get_activity(
     let now = now_secs();
 
     // 1. Snapshot live peer metadata from `federation.inner` and drop the lock before touching `Store`.
-    let mut live_peers = state.federation.snapshot_peer_views(
+    let live_peers_with_owners = state.federation.snapshot_peer_views_with_owners(
         now,
         PEER_STALE_AFTER_SECS,
         PEER_OFFLINE_AFTER_SECS,
@@ -183,14 +217,15 @@ async fn get_activity(
         broker.peers.values().cloned().collect::<Vec<_>>()
     };
 
-    // 3. Query durable activity + active thread leases under `state.store` alone.
-    let (mut feed, active_leases, extra_broker_views) = {
+    // 3. Query durable activity + active thread leases + `handles.last_activity_at` under `state.store` alone.
+    let (mut feed, active_leases, activity_map, extra_broker_views) = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         let feed = store.query_activity(filter.clone()).map_err(map_store_err)?;
         let leases = store.list_active_thread_leases().map_err(map_store_err)?;
+        let activity_map = store.get_last_activity_map().unwrap_or_default();
 
         let mut extra = Vec::new();
         for p in broker_peers {
@@ -199,7 +234,7 @@ async fn get_activity(
             } else {
                 format!("{}@{}", p.name, p.machine)
             };
-            if live_peers.iter().any(|lp| lp.address == addr) {
+            if live_peers_with_owners.iter().any(|(lp, _)| lp.address == addr) {
                 continue;
             }
             let base = if p.status == "offline" {
@@ -221,6 +256,7 @@ async fn get_activity(
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| candidate_agent_handle(&addr, 0));
+            let last_activity_at = resolve_peer_last_activity(None, &addr, &activity_map);
             extra.push(PeerView {
                 address: addr,
                 name: p.name,
@@ -231,13 +267,22 @@ async fn get_activity(
                 endpoint: None,
                 cwd: p.cwd,
                 last_seen_at: p.last_seen_at,
+                last_activity_at,
             });
         }
-        (feed, leases, extra)
+        (feed, leases, activity_map, extra)
     };
 
+    let mut live_peers: Vec<PeerView> = live_peers_with_owners
+        .into_iter()
+        .map(|(mut pv, owner)| {
+            pv.last_activity_at =
+                resolve_peer_last_activity(Some(&owner), &pv.address, &activity_map);
+            pv
+        })
+        .collect();
     live_peers.extend(extra_broker_views);
-    enrich_graph_nodes(&mut feed, &filter, &live_peers, active_leases);
+    enrich_graph_nodes(&mut feed, &filter, &live_peers, active_leases, &activity_map);
 
     Ok(Json(feed))
 }

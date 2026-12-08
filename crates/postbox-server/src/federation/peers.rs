@@ -103,6 +103,29 @@ pub(super) struct PeerRegisterBody {
     bearer_token: Option<String>,
 }
 
+/// Resolve real `last_activity_at` for a peer from `handles.last_activity_at` without touching keepalive heartbeats.
+pub fn resolve_peer_last_activity(
+    owner_principal_id: Option<&str>,
+    address: &str,
+    activity_map: &HashMap<String, u64>,
+) -> Option<u64> {
+    let mut latest: Option<u64> = None;
+    let mut consider = |key: &str| {
+        if let Some(&ts) = activity_map.get(key) {
+            latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+        }
+    };
+    if let Some(owner) = owner_principal_id {
+        let eff = resolve_effective_principal_key(owner, Some(address));
+        consider(&eff);
+        if principal_matches_peer(owner, address) {
+            consider(owner);
+        }
+    }
+    consider(address);
+    latest
+}
+
 pub(super) async fn deliver_local_message(
     state: &AppState,
     msg: RelayMessage,
@@ -173,14 +196,17 @@ pub(super) async fn register_peer(
     let now = now_secs();
     let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
-    let assigned_handle = {
+    let (assigned_handle, existing_last_activity) = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
+        let h = store
             .upsert_agent_handle(&handle_key, preferred_name.as_deref(), now)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let activity_map = store.get_last_activity_map().unwrap_or_default();
+        let last_act = resolve_peer_last_activity(Some(&caller_id), &address, &activity_map);
+        (h, last_act)
     };
 
     let mut evicted: Vec<String> = Vec::new();
@@ -237,6 +263,7 @@ pub(super) async fn register_peer(
             endpoint,
             cwd: cwd.clone(),
             last_seen_at: now,
+            last_activity_at: existing_last_activity,
         }
     };
 
@@ -278,6 +305,7 @@ pub(super) async fn register_peer(
             kind: "peer_updated".into(),
             thread_id: None,
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at: now,
         });
@@ -291,11 +319,14 @@ pub(super) async fn list_peers(
 ) -> Result<Json<Vec<PeerView>>, (StatusCode, String)> {
     let now = now_secs();
     let mut views_by_addr: HashMap<String, PeerView> = HashMap::new();
+    let mut owners_by_addr: HashMap<String, String> = HashMap::new();
 
+    // 1. Snapshot registered peers under `federation.inner` and drop the lock before touching `broker` or `store`.
     let expired_addrs = {
         let mut inner = lock_inner(&state)?;
         let expired = prune_expired_offline_peers(&mut inner, now);
         for rec in inner.peers.values() {
+            owners_by_addr.insert(rec.address.clone(), rec.owner_principal_id.clone());
             views_by_addr.insert(
                 rec.address.clone(),
                 PeerView {
@@ -308,13 +339,14 @@ pub(super) async fn list_peers(
                     endpoint: rec.endpoint.clone(),
                     cwd: rec.cwd.clone(),
                     last_seen_at: rec.last_seen_at,
+                    last_activity_at: None,
                 },
             );
         }
         expired
     };
 
-    // Merge any peers registered directly on the local Unix-socket broker (pruning expired offline peers).
+    // 2. Snapshot local Unix-socket broker peers and drop `broker` before touching `store`.
     let broker_peers: Vec<PeerInfo> = {
         let mut b = state.broker.lock().await;
         for addr in &expired_addrs {
@@ -325,40 +357,52 @@ pub(super) async fn list_peers(
         });
         b.peers.values().cloned().collect()
     };
-    for p in broker_peers {
-        let addr = if p.name.contains('@') {
-            p.name.clone()
-        } else {
-            format!("{}@{}", p.name, p.machine)
-        };
-        views_by_addr.entry(addr.clone()).or_insert_with(|| {
-            let status = transition_peer_status(
-                PeerStatus::Online,
-                PeerEvent::Tick {
+
+    // 3. Query `handles.last_activity_at` (and ensure handles for broker-only peers) under `state.store` alone.
+    let activity_map = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        for p in broker_peers {
+            let addr = if p.name.contains('@') {
+                p.name.clone()
+            } else {
+                format!("{}@{}", p.name, p.machine)
+            };
+            views_by_addr.entry(addr.clone()).or_insert_with(|| {
+                let status = transition_peer_status(
+                    PeerStatus::Online,
+                    PeerEvent::Tick {
+                        last_seen_at: p.last_seen_at,
+                        stale_after: PEER_STALE_AFTER_SECS,
+                        offline_after: PEER_OFFLINE_AFTER_SECS,
+                    },
+                    now,
+                );
+                let handle = store
+                    .ensure_handle(&addr, "agent", now)
+                    .unwrap_or_else(|_| postbox_store::candidate_agent_handle(&addr, 0));
+                PeerView {
+                    address: addr,
+                    name: p.name,
+                    machine: p.machine,
+                    handle,
+                    status,
+                    transport: PeerTransport::LocalUnix,
+                    endpoint: None,
+                    cwd: p.cwd,
                     last_seen_at: p.last_seen_at,
-                    stale_after: PEER_STALE_AFTER_SECS,
-                    offline_after: PEER_OFFLINE_AFTER_SECS,
-                },
-                now,
-            );
-            let handle = state
-                .store
-                .lock()
-                .ok()
-                .and_then(|st| st.ensure_handle(&addr, "agent", now).ok())
-                .unwrap_or_else(|| postbox_store::candidate_agent_handle(&addr, 0));
-            PeerView {
-                address: addr,
-                name: p.name,
-                machine: p.machine,
-                handle,
-                status,
-                transport: PeerTransport::LocalUnix,
-                endpoint: None,
-                cwd: p.cwd,
-                last_seen_at: p.last_seen_at,
-            }
-        });
+                    last_activity_at: None,
+                }
+            });
+        }
+        store.get_last_activity_map().unwrap_or_default()
+    };
+
+    for view in views_by_addr.values_mut() {
+        let owner = owners_by_addr.get(&view.address).map(String::as_str);
+        view.last_activity_at = resolve_peer_last_activity(owner, &view.address, &activity_map);
     }
 
     let mut list: Vec<PeerView> = views_by_addr.into_values().collect();
@@ -577,6 +621,7 @@ pub(super) async fn heartbeat_peer(
             kind: "peer_updated".into(),
             thread_id: None,
             phase: None,
+            actor_handle: None,
             deliveries: Vec::new(),
             at: now,
         });
