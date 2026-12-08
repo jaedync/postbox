@@ -160,6 +160,20 @@ impl FederationState {
         out
     }
 
+    /// Prune expired offline peers and return `(evicted_addresses, active_non_offline_principals)`,
+    /// dropping `federation.inner` before returning so callers can safely lock `store`.
+    pub(crate) fn prune_expired_peers_and_snapshot_active(
+        &self,
+        now: u64,
+    ) -> (Vec<String>, HashSet<String>) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return (Vec::new(), HashSet::new());
+        };
+        let expired = super::peers::prune_expired_offline_peers(&mut inner, now);
+        let active = super::peers::collect_active_principals(&inner, now);
+        (expired, active)
+    }
+
     /// Look up the cached handle for a registered peer without touching `Store`.
     pub(crate) fn lookup_peer_handle(&self, peer: &str) -> Option<String> {
         let trimmed = peer.trim();

@@ -2,8 +2,9 @@
 //! - Local Unix domain socket (`local.sock`) for `<5 ms` agent-to-agent RPC (`send`, `ask`, `reply`, `list`)
 //! - HTTP + SSE (`axum`) for durable threads, human approvals (`via: human`), FTS5 search, and real-time push.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -130,6 +131,7 @@ pub struct AppState {
     pub paintings_dir: Option<std::path::PathBuf>,
     pub mode: ServerMode,
     pub started_at: u64,
+    pub(crate) last_handle_sweep_at: AtomicU64,
 }
 
 impl AppState {
@@ -157,6 +159,23 @@ impl AppState {
         mode: ServerMode,
         paintings_dir: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
+        let now = now_secs();
+        match store.prune_unreferenced_ephemeral_handles(
+            &HashSet::new(),
+            federation::PEER_PRUNE_AFTER_SECS,
+            now,
+        ) {
+            Ok(pruned) if pruned > 0 => {
+                tracing::info!(
+                    pruned,
+                    "startup sweep pruned unreferenced ephemeral agent handles"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("startup ephemeral handle prune failed: {e}");
+            }
+        }
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store: Mutex::new(store),
@@ -168,7 +187,8 @@ impl AppState {
             password_limiter: password_auth::LoginRateLimiter::new(),
             paintings_dir,
             mode,
-            started_at: now_secs(),
+            started_at: now,
+            last_handle_sweep_at: AtomicU64::new(now),
         })
     }
 

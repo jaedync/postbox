@@ -1,7 +1,7 @@
 //! Forum identity (immutable server-assigned agent handles), message emoji
 //! reactions, read receipts, and chronological thread audit events.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -355,16 +355,233 @@ pub fn validate_reaction_emoji(raw: &str) -> Result<String, StoreError> {
     Ok(trimmed.to_string())
 }
 
+fn numbered_variant_index(handle: &str, base: &str) -> Option<u32> {
+    let rest = handle.strip_prefix(base)?;
+    let suffix = rest.strip_prefix('-')?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = suffix.parse::<u32>().ok()?;
+    (n > 0).then_some(n)
+}
+
 fn is_numbered_variant(handle: &str, base: &str) -> bool {
-    let Some(rest) = handle.strip_prefix(base) else {
-        return false;
-    };
-    let Some(suffix) = rest.strip_prefix('-') else {
-        return false;
-    };
-    !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-        && suffix.parse::<u32>().ok().is_some_and(|n| n > 0)
+    numbered_variant_index(handle, base).is_some()
+}
+
+/// Return `true` only when `principal_id` is an `agent` handle with zero durable references
+/// across every table in SQLite. Human handles and issued token principals always return `false`.
+pub fn is_handle_unreferenced_on_conn(
+    conn: &Connection,
+    principal_id: &str,
+    handle: &str,
+) -> Result<bool, StoreError> {
+    let via: Option<String> = conn
+        .query_row(
+            "SELECT via FROM handles WHERE principal_id = ?1",
+            params![principal_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if via.as_deref() != Some("agent") {
+        return Ok(false);
+    }
+
+    let peer_suffix = principal_id
+        .rsplit_once("::")
+        .map(|(_, peer)| peer)
+        .unwrap_or(principal_id);
+    // Quote values so JSON string matching in `threads.state_json` never false-matches
+    // unrelated identifiers that share a prefix (for example `agy` inside `agy-9c50@host-a`).
+    let quoted_pid = format!("\"{principal_id}\"");
+    let quoted_handle = format!("\"{handle}\"");
+    let quoted_peer = format!("\"{peer_suffix}\"");
+
+    let referenced: i64 = conn.query_row(
+        "SELECT
+            EXISTS(SELECT 1 FROM tokens WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM messages WHERE author = ?1 OR author = ?2)
+         OR EXISTS(SELECT 1 FROM message_reactions WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM thread_reads WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM form_deliveries WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
+         OR EXISTS(SELECT 1 FROM peer_traffic WHERE from_peer = ?1 OR to_peer = ?1 OR from_peer = ?3 OR to_peer = ?3 OR from_handle = ?2 OR to_handle = ?2)
+         OR EXISTS(SELECT 1 FROM audit WHERE actor = ?1)
+         OR EXISTS(SELECT 1 FROM artifacts WHERE author = ?1)
+         OR EXISTS(SELECT 1 FROM artifact_revisions WHERE author = ?1)
+         OR EXISTS(SELECT 1 FROM artifact_comments WHERE author = ?1)
+         OR EXISTS(SELECT 1 FROM answers WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM push_subscriptions WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM threads WHERE instr(state_json, ?4) > 0 OR instr(state_json, ?5) > 0 OR instr(state_json, ?6) > 0)",
+        params![
+            principal_id,
+            handle,
+            peer_suffix,
+            quoted_pid,
+            quoted_handle,
+            quoted_peer,
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(referenced == 0)
+}
+
+fn try_claim_or_reclaim_candidate(
+    conn: &Connection,
+    principal_id: &str,
+    candidate: &str,
+    active_principals: &HashSet<String>,
+    now: u64,
+) -> Result<Option<String>, StoreError> {
+    let owner: Option<(String, String)> = conn
+        .query_row(
+            "SELECT principal_id, via FROM handles WHERE handle = ?1",
+            params![candidate],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((other, other_via)) = owner {
+        if other == principal_id {
+            return Ok(Some(candidate.to_string()));
+        }
+        if other_via != "agent"
+            || active_principals.contains(&other)
+            || !is_handle_unreferenced_on_conn(conn, &other, candidate)?
+        {
+            return Ok(None);
+        }
+        let deleted = conn.execute(
+            "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
+            params![other],
+        )?;
+        if deleted == 0 {
+            return Ok(None);
+        }
+    }
+    match conn.execute(
+        "INSERT INTO handles(principal_id, handle, via, created_at)
+         VALUES(?1, ?2, 'agent', ?3)
+         ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle",
+        params![principal_id, candidate, now as i64],
+    ) {
+        Ok(_) => Ok(Some(candidate.to_string())),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn ensure_agent_handle_reclaiming_on_conn(
+    conn: &Connection,
+    principal_id: &str,
+    preferred_name: Option<&str>,
+    active_principals: &HashSet<String>,
+    now: u64,
+) -> Result<String, StoreError> {
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT handle, via FROM handles WHERE principal_id = ?1",
+            params![principal_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((cur_handle, cur_via)) = &existing
+        && cur_via != "agent"
+    {
+        return Ok(cur_handle.clone());
+    }
+    let existing_handle = existing.map(|(h, _)| h);
+
+    let try_upgrade_numbered =
+        |cur: &str, base: &str, use_candidate_fn: bool| -> Result<String, StoreError> {
+            let Some(cur_num) = numbered_variant_index(cur, base) else {
+                return Ok(cur.to_string());
+            };
+            // Preserve historical handle immutability once this principal has durable activity.
+            if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
+                return Ok(cur.to_string());
+            }
+            let upper = cur_num.saturating_sub(1).max(1);
+            for attempt in 0u32..upper {
+                let candidate = if use_candidate_fn {
+                    candidate_agent_handle(principal_id, attempt)
+                } else if attempt == 0 {
+                    base.to_string()
+                } else {
+                    format!("{base}-{}", attempt + 1)
+                };
+                if let Some(claimed) = try_claim_or_reclaim_candidate(
+                    conn,
+                    principal_id,
+                    &candidate,
+                    active_principals,
+                    now,
+                )? {
+                    return Ok(claimed);
+                }
+            }
+            Ok(cur.to_string())
+        };
+
+    if let Some(base) = preferred_name.and_then(sanitize_agent_display_name) {
+        if existing_handle.as_deref() == Some(base.as_str()) {
+            return Ok(base);
+        }
+        if let Some(ref cur) = existing_handle
+            && is_numbered_variant(cur, &base)
+        {
+            return try_upgrade_numbered(cur, &base, false);
+        }
+        for attempt in 0u32..4096 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{}", attempt + 1)
+            };
+            if let Some(claimed) = try_claim_or_reclaim_candidate(
+                conn,
+                principal_id,
+                &candidate,
+                active_principals,
+                now,
+            )? {
+                return Ok(claimed);
+            }
+        }
+        return Err(StoreError::InvalidInput(
+            "failed to allocate unique handle".into(),
+        ));
+    }
+
+    if let Some(ref cur) = existing_handle
+        && !is_legacy_generated_handle(cur)
+    {
+        let derived_base = candidate_agent_handle(principal_id, 0);
+        if is_numbered_variant(cur, &derived_base) {
+            return try_upgrade_numbered(cur, &derived_base, true);
+        }
+        return Ok(cur.clone());
+    }
+
+    for attempt in 0u32..4096 {
+        let candidate = candidate_agent_handle(principal_id, attempt);
+        if let Some(claimed) = try_claim_or_reclaim_candidate(
+            conn,
+            principal_id,
+            &candidate,
+            active_principals,
+            now,
+        )? {
+            return Ok(claimed);
+        }
+    }
+
+    Err(StoreError::InvalidInput(
+        "failed to allocate unique handle".into(),
+    ))
 }
 
 pub(crate) fn ensure_handle_with_preference_on_conn(
@@ -657,6 +874,94 @@ impl Store {
         now: u64,
     ) -> Result<String, StoreError> {
         ensure_handle_with_preference_on_conn(&self.conn, principal_id, "agent", preferred_name, now)
+    }
+
+    /// Atomically upsert an agent handle inside a SQLite `SAVEPOINT`, reclaiming dead unreferenced
+    /// offline agent handles not present in `active_principals` and upgrading unreferenced numbered
+    /// handles back to their base name when available.
+    pub fn upsert_agent_handle_reclaiming(
+        &self,
+        principal_id: &str,
+        preferred_name: Option<&str>,
+        active_principals: &HashSet<String>,
+        now: u64,
+    ) -> Result<String, StoreError> {
+        self.conn
+            .execute_batch("SAVEPOINT upsert_agent_handle_reclaiming")?;
+        let res = ensure_agent_handle_reclaiming_on_conn(
+            &self.conn,
+            principal_id,
+            preferred_name,
+            active_principals,
+            now,
+        );
+        match res {
+            Ok(handle) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT upsert_agent_handle_reclaiming")?;
+                Ok(handle)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT upsert_agent_handle_reclaiming; RELEASE SAVEPOINT upsert_agent_handle_reclaiming",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Delete stale unreferenced `via = 'agent'` rows older than `min_age_secs` whose `principal_id`
+    /// is not in `active_principals`. Executes atomically in one `SAVEPOINT` and returns deleted count.
+    pub fn prune_unreferenced_ephemeral_handles(
+        &self,
+        active_principals: &HashSet<String>,
+        min_age_secs: u64,
+        now: u64,
+    ) -> Result<usize, StoreError> {
+        let cutoff = now.saturating_sub(min_age_secs) as i64;
+        self.conn
+            .execute_batch("SAVEPOINT prune_unreferenced_ephemeral_handles")?;
+        let res: Result<usize, StoreError> = (|| {
+            let candidates: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT principal_id, handle
+                     FROM handles
+                     WHERE via = 'agent' AND created_at <= ?1
+                     ORDER BY created_at ASC, principal_id ASC",
+                )?;
+                stmt.query_map(params![cutoff], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let mut deleted = 0usize;
+            for (pid, handle) in candidates {
+                if active_principals.contains(&pid) {
+                    continue;
+                }
+                if is_handle_unreferenced_on_conn(&self.conn, &pid, &handle)? {
+                    deleted += self.conn.execute(
+                        "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
+                        params![pid],
+                    )?;
+                }
+            }
+            Ok(deleted)
+        })();
+        match res {
+            Ok(deleted) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT prune_unreferenced_ephemeral_handles")?;
+                Ok(deleted)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT prune_unreferenced_ephemeral_handles; RELEASE SAVEPOINT prune_unreferenced_ephemeral_handles",
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Look up an existing server-assigned handle without mutating the database.
@@ -1330,5 +1635,268 @@ mod tests {
             store.get_last_activity_map().unwrap().get("bob::bob@m2"),
             Some(&400)
         );
+    }
+
+    #[test]
+    fn is_handle_unreferenced_checks_all_durable_tables_and_never_false_matches_prefixes() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let tid = store
+            .create_thread(
+                "ref-check",
+                "Ref Check",
+                postbox_core::ThreadState::Inbox,
+                Vec::new(),
+                100,
+            )
+            .unwrap()
+            .id;
+
+        // 1. Fresh unreferenced agent handle -> true.
+        let pid_clean = "tok::clean-1111@host-a";
+        let h_clean = store.upsert_agent_handle(pid_clean, None, 100).unwrap();
+        assert_eq!(h_clean, "clean");
+        assert!(is_handle_unreferenced_on_conn(&store.conn, pid_clean, &h_clean).unwrap());
+
+        // 2. Human handle -> always false.
+        let h_human = store.ensure_handle("owner", "human", 100).unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, "owner", &h_human).unwrap());
+
+        // 3. Token principal -> false.
+        let _ = store
+            .issue_scoped_token("agent", "tok-agent", "tok-label", 100)
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, "tok-agent", "tok-agent").unwrap());
+
+        // 4. `messages` by principal_id and by handle.
+        let pid_msg = "tok::msg-1111@host-a";
+        let h_msg = store.upsert_agent_handle(pid_msg, None, 100).unwrap();
+        assert!(is_handle_unreferenced_on_conn(&store.conn, pid_msg, &h_msg).unwrap());
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages(id, thread_id, via, author, kind, body, created_at)
+                 VALUES('m1', ?1, 'agent', ?2, 'comment', 'hi', 110)",
+                params![tid, pid_msg],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_msg, &h_msg).unwrap());
+
+        let pid_msgh = "tok::msgh-1111@host-a";
+        let h_msgh = store.upsert_agent_handle(pid_msgh, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages(id, thread_id, via, author, kind, body, created_at)
+                 VALUES('m2', ?1, 'agent', ?2, 'comment', 'hi', 111)",
+                params![tid, h_msgh],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_msgh, &h_msgh).unwrap());
+
+        // 5. `message_reactions`.
+        let pid_react = "tok::react-1111@host-a";
+        let h_react = store.upsert_agent_handle(pid_react, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO message_reactions(message_id, principal_id, handle, via, emoji, created_at)
+                 VALUES('m1', ?1, ?2, 'agent', 'ok', 112)",
+                params![pid_react, h_react],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_react, &h_react).unwrap());
+
+        // 6. `thread_reads`.
+        let pid_read = "tok::read-1111@host-a";
+        let h_read = store.upsert_agent_handle(pid_read, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO thread_reads(thread_id, principal_id, handle, via, last_read_message_id, read_at)
+                 VALUES(?1, ?2, ?3, 'agent', 'm1', 113)",
+                params![tid, pid_read, h_read],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_read, &h_read).unwrap());
+
+        // 7. `form_deliveries` (delivered_to / picked_up_by_handle).
+        let pid_fd1 = "tok::fd1-1111@host-a";
+        let h_fd1 = store.upsert_agent_handle(pid_fd1, None, 100).unwrap();
+        let pid_fd2 = "tok::fd2-1111@host-a";
+        let h_fd2 = store.upsert_agent_handle(pid_fd2, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO form_deliveries(thread_id, artifact_id, stage, delivered_to, picked_up_by_handle, updated_at)
+                 VALUES(?1, 'a1', 'picked_up', ?2, ?3, 114)",
+                params![tid, pid_fd1, h_fd2],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_fd1, &h_fd1).unwrap());
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_fd2, &h_fd2).unwrap());
+
+        // 8. `peer_traffic` (from_peer / to_handle).
+        let pid_pt1 = "tok::pt1-1111@host-a";
+        let h_pt1 = store.upsert_agent_handle(pid_pt1, None, 100).unwrap();
+        let pid_pt2 = "tok::pt2-1111@host-a";
+        let h_pt2 = store.upsert_agent_handle(pid_pt2, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO peer_traffic(id, kind, from_peer, from_handle, to_peer, to_handle, body, status, created_at)
+                 VALUES('pt1', 'send', ?1, 'other', 'dst', ?2, 'ping', 'sent', 115)",
+                params![pid_pt1, h_pt2],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_pt1, &h_pt1).unwrap());
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_pt2, &h_pt2).unwrap());
+
+        // 9. `audit`.
+        let pid_aud = "tok::aud-1111@host-a";
+        let h_aud = store.upsert_agent_handle(pid_aud, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO audit(at, thread_id, via, actor, action, detail)
+                 VALUES(116, ?1, 'agent', ?2, 'command', '{}')",
+                params![tid, pid_aud],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_aud, &h_aud).unwrap());
+
+        // 10. `artifacts` & `artifact_comments`.
+        let pid_art = "tok::art-1111@host-a";
+        let h_art = store.upsert_agent_handle(pid_art, None, 100).unwrap();
+        let pid_cmt = "tok::cmt-1111@host-a";
+        let h_cmt = store.upsert_agent_handle(pid_cmt, None, 100).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at)
+                 VALUES('art1', 's', 'T', 'markdown', 1, 1, 0, ?1, ?2, 'agent', 117, 117)",
+                params![tid, pid_art],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO artifact_comments(id, artifact_id, artifact_rev, anchor_kind, anchor_target, body, author, via, created_at)
+                 VALUES('c1', 'art1', 1, 'artifact', 'root', 'nice', ?1, 'agent', 118)",
+                params![pid_cmt],
+            )
+            .unwrap();
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_art, &h_art).unwrap());
+        assert!(!is_handle_unreferenced_on_conn(&store.conn, pid_cmt, &h_cmt).unwrap());
+
+        // 11. `threads.state_json` references `agy-2222@host-a`, NOT unrelated `agy-1111@host-a` (`agy`).
+        let pid_agy1 = "tok::agy-1111@host-a";
+        let h_agy1 = store.upsert_agent_handle(pid_agy1, None, 100).unwrap();
+        assert_eq!(h_agy1, "agy");
+        let pid_agy2 = "tok::agy-2222@host-a";
+        let h_agy2 = store.upsert_agent_handle(pid_agy2, None, 101).unwrap();
+        assert_eq!(h_agy2, "agy-2");
+        store
+            .create_thread(
+                "agy2-owned",
+                "Owned by agy-2",
+                postbox_core::ThreadState::Working {
+                    owner: pid_agy2.to_string(),
+                    lease_until: 999,
+                },
+                Vec::new(),
+                120,
+            )
+            .unwrap();
+        assert!(
+            !is_handle_unreferenced_on_conn(&store.conn, pid_agy2, &h_agy2).unwrap(),
+            "thread owner must be marked referenced"
+        );
+        assert!(
+            is_handle_unreferenced_on_conn(&store.conn, pid_agy1, &h_agy1).unwrap(),
+            "unrelated `agy` handle must NOT false-match substring inside `tok::agy-2222@host-a`"
+        );
+    }
+
+    #[test]
+    fn upsert_agent_handle_reclaiming_and_pruning_respect_active_age_and_immutability() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+
+        // Seed ghost `agy` owned by offline session 1.
+        let s1 = "tok::agy-0001@host-a";
+        let s2 = "tok::agy-0002@host-a";
+        let s3 = "tok::agy-0003@host-a";
+        assert_eq!(
+            store
+                .upsert_agent_handle_reclaiming(s1, None, &HashSet::from([s1.to_string()]), 100)
+                .unwrap(),
+            "agy"
+        );
+
+        // While s1 is active, s2 gets `agy-2`.
+        let active_both = HashSet::from([s1.to_string(), s2.to_string()]);
+        assert_eq!(
+            store
+                .upsert_agent_handle_reclaiming(s2, None, &active_both, 101)
+                .unwrap(),
+            "agy-2"
+        );
+
+        // Once s1 drops out of active set, unreferenced s2 upgrades back to `agy` and deletes s1's ghost.
+        let active_s2 = HashSet::from([s2.to_string()]);
+        assert_eq!(
+            store
+                .upsert_agent_handle_reclaiming(s2, None, &active_s2, 102)
+                .unwrap(),
+            "agy"
+        );
+        assert!(store.lookup_handle(s1).unwrap().is_none());
+
+        // s3 registers while s2 is active -> gets `agy-2`, then posts a message (now referenced).
+        let active_s2_s3 = HashSet::from([s2.to_string(), s3.to_string()]);
+        assert_eq!(
+            store
+                .upsert_agent_handle_reclaiming(s3, None, &active_s2_s3, 103)
+                .unwrap(),
+            "agy-2"
+        );
+        let tid = store
+            .create_thread("t", "T", postbox_core::ThreadState::Inbox, Vec::new(), 104)
+            .unwrap()
+            .id;
+        store
+            .append_message(
+                &tid,
+                &postbox_core::Principal::Agent { id: s3.to_string() },
+                "comment",
+                "immutable",
+                105,
+            )
+            .unwrap();
+
+        // Now s2 goes offline; s3 is referenced under `agy-2`, so s3 MUST NOT rename to `agy`.
+        let active_s3 = HashSet::from([s3.to_string()]);
+        assert_eq!(
+            store
+                .upsert_agent_handle_reclaiming(s3, None, &active_s3, 106)
+                .unwrap(),
+            "agy-2"
+        );
+
+        // Prune with min_age_secs=300 at now=200 -> s2 (created at 101) is too young -> 0 deleted.
+        assert_eq!(
+            store
+                .prune_unreferenced_ephemeral_handles(&active_s3, 300, 200)
+                .unwrap(),
+            0
+        );
+        // At now=500 -> s2 is pruned, referenced s3 stays!
+        assert_eq!(
+            store
+                .prune_unreferenced_ephemeral_handles(&HashSet::new(), 300, 500)
+                .unwrap(),
+            1
+        );
+        assert!(store.lookup_handle(s2).unwrap().is_none());
+        assert_eq!(store.lookup_handle(s3).unwrap().as_deref(), Some("agy-2"));
     }
 }

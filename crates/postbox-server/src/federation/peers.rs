@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -27,7 +27,7 @@ pub const PEER_OFFLINE_AFTER_SECS: u64 = 180;
 /// Offline peers older than this TTL are pruned automatically so transient sessions never exhaust MAX_TOTAL_PEERS.
 pub const PEER_PRUNE_AFTER_SECS: u64 = 300;
 
-fn prune_expired_offline_peers(
+pub(super) fn prune_expired_offline_peers(
     inner: &mut super::state::FederationInner,
     now: u64,
 ) -> Vec<String> {
@@ -55,6 +55,31 @@ fn prune_expired_offline_peers(
         }
     }
     expired
+}
+
+pub(super) fn collect_active_principals(
+    inner: &super::state::FederationInner,
+    now: u64,
+) -> HashSet<String> {
+    let mut active = HashSet::new();
+    for rec in inner.peers.values() {
+        let status = transition_peer_status(
+            rec.status,
+            PeerEvent::Tick {
+                last_seen_at: rec.last_seen_at,
+                stale_after: PEER_STALE_AFTER_SECS,
+                offline_after: PEER_OFFLINE_AFTER_SECS,
+            },
+            now,
+        );
+        if status != PeerStatus::Offline {
+            active.insert(resolve_effective_principal_key(
+                &rec.owner_principal_id,
+                Some(&rec.address),
+            ));
+        }
+    }
+    active
 }
 
 fn evict_oldest_offline_peer(inner: &mut super::state::FederationInner) -> Option<String> {
@@ -206,13 +231,34 @@ pub(super) async fn register_peer(
     let now = now_secs();
     let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
+    // Snapshot active non-Offline peers under `federation.inner` and drop before acquiring `store`.
+    let active_principals = {
+        let inner = lock_inner(&state)?;
+        if let Some(existing) = inner.peers.get(&address)
+            && !is_human
+            && existing.owner_principal_id != caller_id
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("peer `{address}` is owned by another principal"),
+            ));
+        }
+        let mut active = collect_active_principals(&inner, now);
+        active.insert(handle_key.clone());
+        active
+    };
     let (assigned_handle, existing_last_activity) = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         let h = store
-            .upsert_agent_handle(&handle_key, preferred_name.as_deref(), now)
+            .upsert_agent_handle_reclaiming(
+                &handle_key,
+                preferred_name.as_deref(),
+                &active_principals,
+                now,
+            )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let activity_map = store.get_last_activity_map().unwrap_or_default();
         let last_act = resolve_peer_last_activity(Some(&caller_id), &address, &activity_map);
@@ -220,6 +266,7 @@ pub(super) async fn register_peer(
     };
 
     let mut evicted: Vec<String> = Vec::new();
+    let mut post_evict_active: HashSet<String> = HashSet::new();
     let mut handle_changed = false;
     let mut metadata_changed = false;
     let view = {
@@ -278,6 +325,9 @@ pub(super) async fn register_peer(
             last_seen_at: now,
         };
         inner.peers.insert(address.clone(), rec);
+        if !evicted.is_empty() {
+            post_evict_active = collect_active_principals(&inner, now);
+        }
         PeerView {
             address: address.clone(),
             name: name.clone(),
@@ -293,6 +343,17 @@ pub(super) async fn register_peer(
             last_activity_at: existing_last_activity,
         }
     };
+
+    if !evicted.is_empty()
+        && let Ok(store) = state.store.lock()
+        && let Err(e) = store.prune_unreferenced_ephemeral_handles(
+            &post_evict_active,
+            PEER_PRUNE_AFTER_SECS,
+            now,
+        )
+    {
+        tracing::warn!("ephemeral handle prune in register_peer failed: {e}");
+    }
 
     // Bridge local peers into the Unix-socket broker registry and mirror evictions.
     if transport == PeerTransport::LocalUnix || !evicted.is_empty() {
@@ -349,9 +410,14 @@ pub(super) async fn list_peers(
     let mut owners_by_addr: HashMap<String, String> = HashMap::new();
 
     // 1. Snapshot registered peers under `federation.inner` and drop the lock before touching `broker` or `store`.
-    let expired_addrs = {
+    let (expired_addrs, mut active_principals) = {
         let mut inner = lock_inner(&state)?;
         let expired = prune_expired_offline_peers(&mut inner, now);
+        let active = if !expired.is_empty() {
+            collect_active_principals(&inner, now)
+        } else {
+            HashSet::new()
+        };
         for rec in inner.peers.values() {
             owners_by_addr.insert(rec.address.clone(), rec.owner_principal_id.clone());
             views_by_addr.insert(
@@ -372,7 +438,7 @@ pub(super) async fn list_peers(
                 },
             );
         }
-        expired
+        (expired, active)
     };
 
     // 2. Snapshot local Unix-socket broker peers and drop `broker` before touching `store`.
@@ -384,6 +450,18 @@ pub(super) async fn list_peers(
         b.peers.retain(|_, p| {
             !(p.status == "offline" && now.saturating_sub(p.last_seen_at) >= PEER_PRUNE_AFTER_SECS)
         });
+        if !expired_addrs.is_empty() {
+            for p in b.peers.values() {
+                if p.status != "offline" {
+                    let addr = if p.name.contains('@') {
+                        p.name.clone()
+                    } else {
+                        format!("{}@{}", p.name, p.machine)
+                    };
+                    active_principals.insert(addr);
+                }
+            }
+        }
         b.peers.values().cloned().collect()
     };
 
@@ -393,6 +471,15 @@ pub(super) async fn list_peers(
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if !expired_addrs.is_empty()
+            && let Err(e) = store.prune_unreferenced_ephemeral_handles(
+                &active_principals,
+                PEER_PRUNE_AFTER_SECS,
+                now,
+            )
+        {
+            tracing::warn!("ephemeral handle prune in list_peers failed: {e}");
+        }
         for p in broker_peers {
             let addr = if p.name.contains('@') {
                 p.name.clone()
@@ -524,9 +611,12 @@ pub(super) async fn heartbeat_peer(
     };
     let exact_qualified = resolved.contains('@');
 
-    // Collect matching registered peers first, then drop `federation.inner` before locking `store`.
-    let matched_targets: Vec<(String, String)> = {
+    // Collect matching registered peers and active principals first, then drop `federation.inner` before locking `store`.
+    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
+    let (matched_targets, active_principals): (Vec<(String, String)>, HashSet<String>) = {
         let inner = lock_inner(&state)?;
+        let mut active = collect_active_principals(&inner, now);
+        active.insert(insert_handle_key.clone());
         let mut out = Vec::new();
         for rec in inner.peers.values() {
             let matches = if exact_qualified {
@@ -537,14 +627,17 @@ pub(super) async fn heartbeat_peer(
                     || principal_matches_peer(&resolved, &rec.address)
             };
             if matches && (is_human || rec.owner_principal_id == caller_id) {
+                active.insert(resolve_effective_principal_key(
+                    &rec.owner_principal_id,
+                    Some(&rec.address),
+                ));
                 out.push((rec.address.clone(), rec.owner_principal_id.clone()));
             }
         }
-        out
+        (out, active)
     };
 
     // Upsert handle(s) in SQLite while `federation.inner` is NOT held.
-    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
     let (resolved_handles, precomputed_handle): (HashMap<String, String>, String) = {
         let store = state
             .store
@@ -554,7 +647,12 @@ pub(super) async fn heartbeat_peer(
         for (addr, owner) in &matched_targets {
             let key = resolve_effective_principal_key(owner, Some(addr));
             let h = store
-                .upsert_agent_handle(&key, preferred_name.as_deref(), now)
+                .upsert_agent_handle_reclaiming(
+                    &key,
+                    preferred_name.as_deref(),
+                    &active_principals,
+                    now,
+                )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             map.insert(addr.clone(), h);
         }
@@ -562,7 +660,12 @@ pub(super) async fn heartbeat_peer(
             existing.clone()
         } else if matched_targets.is_empty() {
             store
-                .upsert_agent_handle(&insert_handle_key, preferred_name.as_deref(), now)
+                .upsert_agent_handle_reclaiming(
+                    &insert_handle_key,
+                    preferred_name.as_deref(),
+                    &active_principals,
+                    now,
+                )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         } else {
             map.values().next().cloned().unwrap_or_else(|| {

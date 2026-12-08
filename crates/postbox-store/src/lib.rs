@@ -39,8 +39,9 @@ pub use delivery::{
     DeliveryTransitionEvent, DeliveryView,
 };
 pub use forum::{
-    candidate_agent_handle, sanitize_agent_display_name, validate_reaction_emoji, HandleRecord,
-    ReactionSummary, ThreadAuditEvent, ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome,
+    candidate_agent_handle, is_handle_unreferenced_on_conn, sanitize_agent_display_name,
+    validate_reaction_emoji, HandleRecord, ReactionSummary, ThreadAuditEvent, ThreadParticipant,
+    ThreadReadReceipt, ToggleReactionOutcome,
 };
 pub use trash::{
     transition_trash_state, TrashCommand, TrashListing, TrashReceipt, TrashState, TrashSweepReport,

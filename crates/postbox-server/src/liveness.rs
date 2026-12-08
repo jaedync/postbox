@@ -4,6 +4,7 @@
 //! governed by a single pure transition function ([`transition_ask_lifecycle`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -13,7 +14,8 @@ use tokio::sync::oneshot;
 
 use crate::events::ResponseEventKind;
 use crate::federation::{
-    transition_peer_status, PeerEvent, PeerStatus, PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS,
+    transition_peer_status, PeerEvent, PeerStatus, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS,
+    PEER_STALE_AFTER_SECS,
 };
 use crate::AppState;
 
@@ -21,6 +23,8 @@ use crate::AppState;
 pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 30_000;
 /// Maximum hard server deadline for an agent ask (5 minutes, never infinite).
 pub const MAX_ASK_TIMEOUT_MS: u64 = 300_000;
+/// Periodic interval for sweeping dead unreferenced ephemeral handles when no peer expires.
+pub const HANDLE_SWEEP_INTERVAL_SECS: u64 = 60;
 /// Maximum retained terminal ask records in memory to keep hub usage bounded.
 const MAX_TERMINAL_ASK_HISTORY: usize = 4096;
 
@@ -715,7 +719,66 @@ impl AppState {
         self.broadcast_peer_activity(None, at);
     }
 
-    /// Sweep all pending asks for hard deadline expiry and offline/stale targets.
+    /// Prune expired offline peers and sweep stale unreferenced ephemeral agent handles.
+    /// Runs on every eviction or once per [`HANDLE_SWEEP_INTERVAL_SECS`] without nesting locks.
+    pub async fn sweep_ephemeral_handles(&self, now: u64) -> usize {
+        let (expired, mut active_principals) =
+            self.federation.prune_expired_peers_and_snapshot_active(now);
+        let last_sweep = self.last_handle_sweep_at.load(Ordering::Relaxed);
+        let interval_due = now.saturating_sub(last_sweep) >= HANDLE_SWEEP_INTERVAL_SECS;
+        if expired.is_empty() && !interval_due {
+            return 0;
+        }
+
+        {
+            let mut b = self.broker.lock().await;
+            for addr in &expired {
+                b.peers.remove(addr);
+            }
+            b.peers.retain(|_, p| {
+                !(p.status == "offline"
+                    && now.saturating_sub(p.last_seen_at) >= PEER_PRUNE_AFTER_SECS)
+            });
+            for p in b.peers.values() {
+                if p.status != "offline" {
+                    let addr = if p.name.contains('@') {
+                        p.name.clone()
+                    } else {
+                        format!("{}@{}", p.name, p.machine)
+                    };
+                    active_principals.insert(addr);
+                }
+            }
+        }
+
+        self.last_handle_sweep_at.fetch_max(now, Ordering::Relaxed);
+
+        let Ok(store) = self.store.lock() else {
+            return 0;
+        };
+        match store.prune_unreferenced_ephemeral_handles(
+            &active_principals,
+            PEER_PRUNE_AFTER_SECS,
+            now,
+        ) {
+            Ok(pruned) => {
+                if pruned > 0 {
+                    tracing::info!(
+                        pruned,
+                        "periodic sweep pruned unreferenced ephemeral agent handles"
+                    );
+                }
+                pruned
+            }
+            Err(e) => {
+                tracing::warn!("periodic ephemeral handle prune failed: {e}");
+                0
+            }
+        }
+    }
+
+    /// Sweep all pending asks for hard deadline expiry and offline/stale targets,
+    /// then prune expired offline peers and unreferenced ephemeral handles.
     /// Callable from the 1-second background loop, from `/api/peers/disconnect`, and in tests.
     pub async fn sweep_liveness(&self, now: u64) -> Vec<FailedAskEvent> {
         let peers = self.snapshot_peer_presence(now).await;
@@ -729,6 +792,7 @@ impl AppState {
                 now,
             );
         }
+        let _ = self.sweep_ephemeral_handles(now).await;
         failed
     }
 }
