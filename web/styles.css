@@ -339,14 +339,6 @@ select {
   gap: 8px;
 }
 
-.nav-live-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: var(--ok-fg);
-  flex: none;
-}
-
 .settings-notify-dot {
   width: 8px;
   height: 8px;
@@ -599,12 +591,26 @@ select {
   flex: none;
   margin-left: auto;
   display: inline-flex;
+  align-items: center;
   min-height: var(--ctrl-h-sm);
-  padding: 0 10px;
+  padding: 0 12px;
   font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.btn.mail-select-toggle-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+  color: var(--fg);
 }
 
 .btn.mail-select-toggle-btn.is-active {
+  border-color: var(--accent);
   color: var(--accent-ink);
   background: var(--accent-tint);
 }
@@ -1947,12 +1953,16 @@ button.reaction-pill:active {
 }
 
 .convo-pending-pill {
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 4px 8px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  padding: 2px 8px;
   border-radius: var(--radius-sm);
   background: var(--accent-tint);
   color: var(--accent-ink);
+  white-space: nowrap;
 }
 
 .agent-thread-row {
@@ -2004,11 +2014,25 @@ button.reaction-pill:active {
   border-bottom: 1px solid var(--line);
 }
 
+.agents-stage-head.is-narrow {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.agents-stage-mobile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
 .agents-stage-title-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -2018,6 +2042,7 @@ button.reaction-pill:active {
   font-size: 16px;
   font-weight: 600;
   color: var(--fg);
+  min-width: 0;
 }
 
 .agents-feed-wrap {
@@ -2056,8 +2081,9 @@ button.reaction-pill:active {
 
 .exchange-who {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   min-width: 0;
 }
 
@@ -2066,6 +2092,7 @@ button.reaction-pill:active {
   font-size: 13px;
   font-weight: 600;
   color: var(--fg);
+  white-space: nowrap;
 }
 
 .exchange-arrow {
@@ -2413,6 +2440,34 @@ button.reaction-pill:active {
   font-variant-numeric: tabular-nums;
   color: var(--fg-2);
   white-space: nowrap;
+  flex: none;
+}
+
+.agent-model-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--fg-2);
+  min-width: 0;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-chip[data-activity-tier="idle"] .agent-model-pill {
+  background: var(--bg-subtle);
+  color: var(--fg-3);
+}
+
+.agent-chip[data-activity-tier="idle"]:hover .agent-model-pill,
+.agent-chip[data-activity-tier="idle"]:focus-visible .agent-model-pill,
+.agent-chip[data-activity-tier="idle"].is-active .agent-model-pill {
+  color: var(--fg-2);
 }
 
 @media (max-width: 480px) {
@@ -2511,7 +2566,7 @@ button.reaction-pill:active {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .agent-forum-participant-pill {
@@ -2522,6 +2577,8 @@ button.reaction-pill:active {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
+  white-space: nowrap;
+  flex: none;
   max-width: 100%;
 }
 
@@ -2530,6 +2587,7 @@ button.reaction-pill:active {
   font-size: 12px;
   font-weight: 600;
   color: var(--fg);
+  white-space: nowrap;
 }
 
 .agent-role-badge {
@@ -2596,6 +2654,7 @@ button.reaction-pill:active {
   font-size: 13px;
   font-weight: 600;
   color: var(--fg);
+  white-space: nowrap;
 }
 
 .agent-forum-post-foot {

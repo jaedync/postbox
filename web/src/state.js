@@ -39,7 +39,7 @@ export function formatDeliveryStatus(delivery) {
     case "waiting_human":
       return { stage: "waiting_human", label: "Waiting on you", tone: "human" };
     case "sent":
-      return { stage: "sent", label: "Sent · waiting for agent", tone: "pending" };
+      return { stage: "sent", label: "Sent, waiting for agent", tone: "pending" };
     case "delivered": {
       const handle = delivery.delivered_to_handle || delivery.handle || "";
       return {

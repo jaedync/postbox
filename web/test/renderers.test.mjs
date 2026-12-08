@@ -8,6 +8,7 @@ import {
   paginateGallery,
   parseInlineTokens,
   parseMarkdownBlocks,
+  renderFormArtifact,
   safeHref,
   splitMatchSegments,
   validateFormSubmission,
@@ -169,4 +170,88 @@ test("splitMatchSegments splits text case-insensitively without HTML interpretat
     { text: " mode", match: false },
   ]);
   assert.deepEqual(splitMatchSegments("unchanged", ""), [{ text: "unchanged", match: false }]);
+});
+
+test("renderFormArtifact suppresses waiting_human delivery bar when hideWaitingHumanPill is true, keeping post-submit delivery pills", () => {
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.className = "";
+      this.textContent = "";
+      this.dataset = {};
+      this.hidden = false;
+      this.type = "";
+      this.name = "";
+      this.value = "";
+      this.checked = false;
+      this.attributes = new Map();
+      this.classList = { toggle: () => {} };
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    append(...nodes) {
+      for (const n of nodes) if (n) this.children.push(n);
+    }
+    addEventListener() {}
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeEl(tag),
+  };
+
+  try {
+    const walk = (node, out = []) => {
+      out.push(node);
+      for (const child of node.children || []) walk(child, out);
+      return out;
+    };
+    const formArt = {
+      id: "art-form-test",
+      kind: "form",
+      server_rev: 1,
+      fields: [{ id: "confirm", kind: "confirm", label: "Approval", required: true }],
+      answers: {},
+    };
+
+    const hiddenWaiting = renderFormArtifact(formArt, {
+      delivery: { stage: "waiting_human" },
+      hideWaitingHumanPill: true,
+    });
+    assert.equal(
+      walk(hiddenWaiting).some((n) => (n.className || "").includes("form-delivery-bar")),
+      false,
+      "hideWaitingHumanPill must suppress .form-delivery-bar for waiting_human",
+    );
+
+    const shownWaiting = renderFormArtifact(formArt, {
+      delivery: { stage: "waiting_human" },
+      hideWaitingHumanPill: false,
+    });
+    assert.equal(
+      walk(shownWaiting).some((n) => (n.className || "").includes("form-delivery-bar")),
+      true,
+      "default renderFormArtifact must keep .form-delivery-bar for waiting_human",
+    );
+
+    const sentForm = renderFormArtifact(formArt, {
+      delivery: { stage: "sent" },
+      hideWaitingHumanPill: true,
+    });
+    const sentBar = walk(sentForm).find((n) => (n.className || "").includes("form-delivery-bar"));
+    assert.ok(sentBar, "sent stage must keep .form-delivery-bar even with hideWaitingHumanPill");
+    assert.equal(sentBar.children[0].textContent, "Sent, waiting for agent");
+
+    const pickedUpForm = renderFormArtifact(formArt, {
+      delivery: { stage: "picked_up", picked_up_by_handle: "release-bot" },
+      hideWaitingHumanPill: true,
+    });
+    const pickedBar = walk(pickedUpForm).find((n) => (n.className || "").includes("form-delivery-bar"));
+    assert.ok(pickedBar, "picked_up stage must keep .form-delivery-bar even with hideWaitingHumanPill");
+    assert.equal(pickedBar.children[0].textContent, "Picked up by release-bot");
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

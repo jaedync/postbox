@@ -398,6 +398,7 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
       .map((n) => n.className);
 
     const avatarTextNodes = document.querySelectorAll(".avatar text").length;
+    const navLiveDots = document.querySelectorAll(".nav-live-dot").length;
     const settleButtons = [...document.querySelectorAll("button")]
       .filter((b) => /\bsettle\b/i.test((b.textContent || "").trim()) || /\bsettle\b/i.test(b.getAttribute("aria-label") || ""))
       .map((b) => (b.textContent || b.getAttribute("aria-label") || "").trim());
@@ -410,6 +411,7 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
       brokenImages,
       zeroBadges,
       avatarTextNodes,
+      navLiveDots,
       settleButtons,
     };
   }, minTarget);
@@ -421,6 +423,7 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
   assert.equal(report.brokenImages, 0, `${label}: found broken visible <img>`);
   assert.deepEqual(report.zeroBadges, [], `${label}: found zero-value badges: ${JSON.stringify(report.zeroBadges)}`);
   assert.equal(report.avatarTextNodes, 0, `${label}: found <text> inside .avatar`);
+  assert.equal(report.navLiveDots, 0, `${label}: found prohibited .nav-live-dot status dot`);
   assert.deepEqual(report.settleButtons, [], `${label}: found Settle button(s): ${JSON.stringify(report.settleButtons)}`);
   assert.deepEqual(
     report.smallTargets,
@@ -460,11 +463,16 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(sidebarCheck.mailBadge, "3");
   assert.equal(sidebarCheck.agentsBadge, "3");
 
-  // 2. Inline Mail filter bar (4 natural filters: Inbox, Snoozed, All, Trash) & Delivery pill
+  // 2. Inline Mail filter bar (4 natural filters: Inbox, Snoozed, All, Trash) & single Waiting on you pill (no triple repetition)
   const filterLabels = await page.locator(".mail-filter-pill .mail-filter-label").allTextContents();
   assert.deepEqual(filterLabels, ["Inbox", "Snoozed", "All", "Trash"], "Mail filter bar must show 4 pills");
-  assert.equal(await page.locator(".form-delivery-bar .delivery-pill").textContent(), "Waiting on you");
+  assert.equal(
+    await page.locator(".form-delivery-bar").count(),
+    0,
+    "Open Mail form must NOT duplicate Waiting on you inside .form-delivery-bar",
+  );
   assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Waiting on you");
+  assert.equal(await page.locator(".nav-live-dot").count(), 0, "Sidebar must contain zero .nav-live-dot nodes");
 
   // Thread detail toolbar must have ONLY Snooze and Trash (no Settle)
   const toolbarButtons = await page.locator(".thread-commands button").allTextContents();
@@ -488,13 +496,13 @@ async function runDesktopSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "desktop-mail-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "01-mail-desktop-light.png") });
 
-  // Submit form -> immediately reflects Sent · waiting for agent
+  // Submit form -> immediately reflects Sent, waiting for agent (and restores .form-delivery-bar)
   await page.locator(".confirm-item input[type='checkbox']").check();
   await page.locator(".postbox-form button[type='submit']").click();
   await page.waitForFunction(
-    () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent · waiting for agent",
+    () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent, waiting for agent",
   );
-  assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Sent · waiting for agent");
+  assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Sent, waiting for agent");
 
   // Check All filter shows older settled thread with "Done" status tag and "Picked up by release-bot"
   await page.locator('[data-mail-filter="all"]').click();
@@ -530,6 +538,22 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.deepEqual(activityTiers, ["active", "quiet", "idle"]);
   const pathChips = await page.locator('[data-carousel-primary] .agent-path-chip').allTextContents();
   assert.deepEqual(pathChips, ["~/dev/postbox", "~/dev/crucible", "~/dev/kiln"]);
+  const modelPills = await page.locator('[data-carousel-primary] .agent-model-pill').allTextContents();
+  assert.deepEqual(
+    modelPills,
+    ["gemini-2.5-pro", "gpt-5.4"],
+    "Live agent cards without leases must surface crisp short model names in .agent-model-pill",
+  );
+  const modelPillOverflow = await page.evaluate(() =>
+    [...document.querySelectorAll('[data-carousel-primary] .agent-chip')].every((chip) => {
+      const chipRect = chip.getBoundingClientRect();
+      const pill = chip.querySelector(".agent-model-pill");
+      if (!pill) return true;
+      const pillRect = pill.getBoundingClientRect();
+      return Math.round(chipRect.width) === 256 && pillRect.right <= chipRect.right + 0.5;
+    }),
+  );
+  assert.equal(modelPillOverflow, true, "Model pills must fit inside fixed 256px desktop card without overflow");
   const statTexts = await page.locator('[data-carousel-primary] .agent-chip-last-seen').allTextContents();
   assert.equal(statTexts.length, 3, "Every live agent chip must display an activity stat");
   for (const txt of statTexts) {
@@ -572,6 +596,24 @@ async function runDesktopSuite(browser, baseUrl) {
   const forumStreamText = await page.locator(".agent-forum-stream").textContent();
   assert.ok(!forumStreamText.includes("claimed this thread"), "Boilerplate claimed row must be suppressed");
   assert.ok(!forumStreamText.includes("requested human input"), "Boilerplate requested human input row must be suppressed");
+
+  // Verify crucible-soak ↔ release-bot DM topic contains zero unrelated cross-thread form_answered banners
+  const dmTopicRow = page.locator('.forum-topic-row[data-convo-key="pair:crucible-soak::release-bot"]');
+  await dmTopicRow.click();
+  await page.waitForSelector(".agent-forum-stream .ask-card");
+  assert.equal(
+    await page.locator('.agent-forum-stream [data-event-kind="form_answered"]').count(),
+    0,
+    "crucible-soak ↔ release-bot DM topic must contain zero unrelated form_answered banners",
+  );
+  const dmStreamText = await page.locator(".agent-forum-stream").textContent();
+  assert.ok(
+    !dmStreamText.includes("Schema migration v3 verification"),
+    "DM topic must not leak cross-thread form_answered events",
+  );
+  // Return to first forum topic so desktop screenshot captures the default view cleanly
+  await page.locator(".forum-topic-row").first().click();
+  await page.waitForTimeout(120);
 
   // Verify floating reaction picker opens cleanly with zero layout shift
   const reactTrigger = page.locator(".agent-forum-stream .reaction-trigger-btn").first();
@@ -815,6 +857,38 @@ async function runIphoneSuite(browser, baseUrl) {
 
   await page.locator(".convo-row").first().tap();
   await page.waitForSelector(".agents-back-btn");
+  // Verify iPhone mobile bar separates < Back from title+avatars, and .exchange-handle never wraps mid-word
+  const iphoneConvoCheck = await page.evaluate(() => {
+    const mobileBar = document.querySelector(".agents-stage-mobile-bar");
+    const backBtn = mobileBar?.querySelector(".agents-back-btn");
+    const titleGroup = document.querySelector(".agents-stage-title-group");
+    const backInsideTitle = Boolean(titleGroup?.querySelector(".agents-back-btn"));
+    const wrappedHandles = [...document.querySelectorAll(".exchange-handle, .agent-forum-author")]
+      .filter((el) => el.getClientRects().length > 1)
+      .map((el) => el.textContent.trim());
+    const chipWidths = [...document.querySelectorAll('[data-carousel-primary] .agent-chip')].map((n) =>
+      Math.round(n.getBoundingClientRect().width),
+    );
+    return {
+      hasMobileBar: Boolean(mobileBar),
+      hasBackInMobileBar: Boolean(backBtn),
+      backInsideTitle,
+      wrappedHandles,
+      chipWidths,
+    };
+  });
+  assert.equal(iphoneConvoCheck.hasMobileBar, true, "iPhone Agents stage must render .agents-stage-mobile-bar");
+  assert.equal(iphoneConvoCheck.hasBackInMobileBar, true, "< Back must live inside .agents-stage-mobile-bar");
+  assert.equal(iphoneConvoCheck.backInsideTitle, false, "< Back must NOT be jammed inside .agents-stage-title-group");
+  assert.deepEqual(
+    iphoneConvoCheck.wrappedHandles,
+    [],
+    `Handles must never wrap to multiple lines on iPhone: ${JSON.stringify(iphoneConvoCheck.wrappedHandles)}`,
+  );
+  assert.ok(
+    iphoneConvoCheck.chipWidths.every((w) => w === 244),
+    `iPhone agent chips must remain fixed 244px width, got ${JSON.stringify(iphoneConvoCheck.chipWidths)}`,
+  );
   await auditLayoutAndTouch(page, "iphone-agents-convo-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "12-agents-convo-iphone-touch.png") });
 
@@ -855,11 +929,18 @@ async function runLiveAuthAndDeliverySuite(browser) {
     assert.equal(await page.evaluate(() => window.localStorage.getItem("postbox_api_token")), null);
     assert.equal(await page.evaluate(() => document.getElementById("settings-default-pw-dot").hidden), false);
 
-    // Submit form -> Sent · waiting for agent
+    // Open form hides duplicate Waiting on you bar before submit
+    assert.equal(
+      await page.locator(".form-delivery-bar").count(),
+      0,
+      "Live open form must hide duplicate .form-delivery-bar while Waiting on you",
+    );
+
+    // Submit form -> Sent, waiting for agent
     await page.locator(".confirm-item input[type='checkbox']").check();
     await page.locator(".postbox-form button[type='submit']").click();
     await page.waitForFunction(
-      () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent · waiting for agent",
+      () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent, waiting for agent",
     );
 
     // Emit live SSE delivery progression: delivered -> picked_up
