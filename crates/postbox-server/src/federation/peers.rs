@@ -336,6 +336,7 @@ pub(super) async fn register_peer(
             .get(&address)
             .map(|p| transition_peer_status(p.status, PeerEvent::Heartbeat { now }, now))
             .unwrap_or(PeerStatus::Online);
+        let owner_for_evict = caller_id.clone();
         let rec = FederatedPeerRecord {
             address: address.clone(),
             name: name.clone(),
@@ -352,13 +353,14 @@ pub(super) async fn register_peer(
             last_seen_at: now,
         };
         inner.peers.insert(address.clone(), rec);
-        // Evict stale Offline ghosts whose reclaimed handle now belongs to this live peer.
+        // Evict stale Offline ghosts owned by the same token whose reclaimed handle now belongs to this live peer.
         let duplicate_offline_addrs: Vec<String> = inner
             .peers
             .iter()
             .filter(|(addr, rec)| {
                 *addr != &address
                     && rec.status == PeerStatus::Offline
+                    && rec.owner_principal_id == owner_for_evict
                     && rec.handle == assigned_handle
                     && inner.inboxes.get(*addr).is_none_or(|q| q.is_empty())
             })
