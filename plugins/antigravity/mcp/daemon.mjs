@@ -448,11 +448,26 @@ export function detectHarness({ env = process.env, clientName = null } = {}) {
   return "mcp";
 }
 
+const MAX_MODEL_CONFIG_BYTES = 256 * 1024;
+
+function readBoundedConfigFile(filePath, maxBytes = MAX_MODEL_CONFIG_BYTES) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) {
+      return null;
+    }
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 function readClaudeSettingsModel(homedir) {
   if (!nonEmpty(homedir)) return null;
   const filePath = path.join(homedir, ".claude", "settings.json");
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
+    const raw = readBoundedConfigFile(filePath);
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
       return sanitizeModelName(parsed.model);
@@ -468,7 +483,8 @@ function readCodexConfigModel({ env, homedir }) {
   if (!codexHome) return null;
   const filePath = path.join(codexHome, "config.toml");
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
+    const raw = readBoundedConfigFile(filePath);
+    if (!raw) return null;
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;

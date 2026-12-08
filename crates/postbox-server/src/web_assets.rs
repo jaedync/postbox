@@ -38,6 +38,8 @@ const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
 const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
 const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js");
 const SRC_THEMES_JS: &str = include_str!("../../../web/src/themes.js");
+const SRC_MOTION_JS: &str = include_str!("../../../web/src/motion.js");
+const SRC_PROFILE_POPOVER_JS: &str = include_str!("../../../web/src/profile-popover.js");
 const FONT_INSTRUMENT_SANS: &[u8] = include_bytes!("../../../web/fonts/instrument-sans-latin.woff2");
 const FONT_IBM_PLEX_MONO_400: &[u8] =
     include_bytes!("../../../web/fonts/ibm-plex-mono-400-latin.woff2");
@@ -252,6 +254,8 @@ async fn src_js(
         "avatars.js" => SRC_AVATARS_JS,
         "agents-view.js" => SRC_AGENTS_VIEW_JS,
         "themes.js" => SRC_THEMES_JS,
+        "motion.js" => SRC_MOTION_JS,
+        "profile-popover.js" => SRC_PROFILE_POPOVER_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     let mut resp = static_response(body, "application/javascript; charset=utf-8");

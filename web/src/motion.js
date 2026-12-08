@@ -483,6 +483,10 @@ function runDitherOverlay(targetEl, options) {
 
   const renderFrame = (timestamp) => {
     if (finished) return;
+    if (targetEl && targetEl.isConnected === false) {
+      cleanup(true);
+      return;
+    }
     try {
       const progress = clampUnit(((Number.isFinite(timestamp) ? timestamp : nowMs()) - startTime) / durationMs);
       if (mode === "send") {

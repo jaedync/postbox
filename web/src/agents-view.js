@@ -2,6 +2,7 @@
 // Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
+import { playDitherSend } from "./motion.js";
 import { renderMarkdownFragment } from "./renderers.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -226,6 +227,8 @@ export function buildReactionBar({
         };
         const onDocKeyDown = (e) => {
           if (e.key === "Escape") {
+            e.preventDefault?.();
+            e.stopImmediatePropagation?.();
             e.stopPropagation?.();
             closePicker();
             triggerBtn.focus?.();
@@ -1774,6 +1777,9 @@ function renderForumComposer(threadId, onPostForumReply) {
     errEl.textContent = "";
     try {
       await onPostForumReply(threadId, text);
+      if (typeof form.getBoundingClientRect === "function" && typeof window !== "undefined") {
+        await playDitherSend(form, { direction: "send-up", durationMs: 280 }).promise;
+      }
       input.value = "";
     } catch (err) {
       errEl.textContent = err?.message || "Failed to post reply.";

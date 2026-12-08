@@ -595,7 +595,7 @@ select {
   color: var(--fg);
 }
 
-.mail-select-toggle-btn {
+.btn.mail-select-toggle-btn {
   flex: none;
   margin-left: auto;
   min-height: var(--ctrl-h-sm);
@@ -604,12 +604,12 @@ select {
   display: none;
 }
 
-.mail-select-toggle-btn.is-active {
+.btn.mail-select-toggle-btn.is-active {
   display: inline-flex;
 }
 
 @media (pointer: coarse), (max-width: 1024px) {
-  .mail-select-toggle-btn {
+  .btn.mail-select-toggle-btn {
     display: inline-flex;
   }
 }
@@ -962,26 +962,34 @@ a {
   border-radius: 999px;
   background: transparent;
   opacity: 0;
+  pointer-events: none;
   cursor: pointer;
   transition: opacity 120ms var(--ease), background-color 120ms var(--ease);
 }
 
-.thread-row:hover .row-check-btn,
-.thread-row:focus-within .row-check-btn,
-.row-check-btn:focus-visible {
-  opacity: 1;
-  background: var(--bg-hover);
-}
+@media (hover: hover) and (pointer: fine) {
+  .thread-row:hover .row-check-btn,
+  .row-check-btn:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+    background: var(--bg-hover);
+  }
 
-.thread-row.is-selected:hover .row-check-btn,
-.thread-row.is-selected:focus-within .row-check-btn {
-  background: var(--bg-active);
+  .thread-row.is-selected:hover .row-check-btn {
+    background: var(--bg-active);
+  }
+
+  .thread-row:hover .thread-row-main,
+  .thread-row:has(.row-check-btn:focus-visible) .thread-row-main {
+    padding-left: 44px;
+  }
 }
 
 .thread-list.is-selecting .row-check-btn {
   position: static;
   transform: none;
   opacity: 1;
+  pointer-events: auto;
   display: inline-flex;
   width: var(--ctrl-h);
   min-width: var(--ctrl-h);
@@ -1023,6 +1031,7 @@ a {
   background: transparent;
   text-align: left;
   cursor: pointer;
+  transition: padding-left 120ms var(--ease);
 }
 
 .thread-list.is-selecting .thread-row-main {
@@ -2758,6 +2767,104 @@ button.reaction-pill:active {
   align-items: center;
   gap: 8px;
   margin-top: 12px;
+}
+
+.theme-licenses-disclosure {
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.theme-licenses-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--fg-2);
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 2px 4px;
+  gap: 6px;
+}
+
+.theme-licenses-summary::-webkit-details-marker {
+  display: none;
+}
+
+.theme-licenses-summary::before {
+  content: "▸";
+  font-size: 11px;
+  color: var(--fg-3);
+  transition: transform 140ms ease;
+}
+
+.theme-licenses-disclosure[open] > .theme-licenses-summary::before {
+  transform: rotate(90deg);
+}
+
+.theme-license-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.theme-license-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.theme-license-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.theme-license-name {
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.theme-license-spdx {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  color: var(--code-fg);
+}
+
+.theme-license-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+
+.theme-license-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 4px;
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .theme-licenses-summary,
+  .theme-license-link {
+    min-height: 44px;
+  }
 }
 
 .settings-signout-row {

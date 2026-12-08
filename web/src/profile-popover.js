@@ -119,7 +119,7 @@ export function formatHarnessLabel(raw) {
 
 export function formatModelLabel(raw) {
   const clean = typeof raw === "string" ? raw.trim() : "";
-  if (!clean || clean.length > 96) return "";
+  if (!clean || clean.length > 128) return "";
   return clean;
 }
 
@@ -139,6 +139,7 @@ export function formatWorkspacePath(rawCwd) {
   const isPluginDir =
     lower.includes("/.gemini/config/plugins/") ||
     lower.includes("/.claude/plugins/") ||
+    lower.includes("/.codex/postbox-mcp") ||
     lower.endsWith("/plugins/postbox") ||
     lower.includes("/plugins/postbox/");
   if (isPluginDir) return "";
@@ -613,6 +614,9 @@ export function createProfilePopoverController({
 
   const onKeyDown = (ev) => {
     if (ev.key === "Escape" && state.phase !== "Closed") {
+      ev.preventDefault?.();
+      ev.stopImmediatePropagation?.();
+      ev.stopPropagation?.();
       close();
     }
   };

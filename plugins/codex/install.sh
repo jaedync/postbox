@@ -94,6 +94,9 @@ const configPath = process.argv[2];
 const serverPath = process.argv[3];
 
 function escapeTomlString(value) {
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error("install path must not contain control characters or newlines");
+  }
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
@@ -103,7 +106,7 @@ const kept = [];
 let skipping = false;
 
 for (const line of lines) {
-  const sectionMatch = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+  const sectionMatch = line.match(/^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$/);
   if (sectionMatch) {
     const header = sectionMatch[1].trim();
     if (header === "mcp_servers.postbox" || header.startsWith("mcp_servers.postbox.")) {

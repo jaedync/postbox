@@ -5,6 +5,7 @@
 // with zero per-browser localStorage history and zero "New painting" button.
 
 import { captionOf, periodOf, pickPainting, seasonOf, seedOf } from "./calm-pick.js";
+import { playDitherReveal } from "./motion.js";
 
 let catalogPromise = null;
 function loadCatalog() {
@@ -43,6 +44,14 @@ export function createCalmController({
   let activeTurn = 0;
   let activeSlotKey = "";
   let renderedSignature = "";
+  let activeRevealCancel = null;
+
+  function cancelActiveReveal() {
+    if (typeof activeRevealCancel === "function") {
+      activeRevealCancel();
+      activeRevealCancel = null;
+    }
+  }
 
   function localSlotKey() {
     const now = new Date();
@@ -137,6 +146,7 @@ export function createCalmController({
     },
     renderInto(container, calmState) {
       if (calmState.tag === "Hidden") {
+        cancelActiveReveal();
         container.hidden = true;
         container.replaceChildren();
         renderedSignature = "";
@@ -150,6 +160,7 @@ export function createCalmController({
       if (sig === renderedSignature && container.firstElementChild) {
         return;
       }
+      cancelActiveReveal();
       renderedSignature = sig;
 
       const wrapper = document.createElement("section");
@@ -185,6 +196,10 @@ export function createCalmController({
         requestAnimationFrame(() => {
           wrapper.classList.add("done");
         });
+        if (typeof window !== "undefined") {
+          const reveal = playDitherReveal(wrapper, { durationMs: 320 });
+          activeRevealCancel = reveal.cancel;
+        }
         return;
       }
 

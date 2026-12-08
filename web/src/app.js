@@ -17,6 +17,7 @@ import {
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
 import { createCalmController } from "./calm.js";
+import { animateEnter, animateRowExit, playDitherSend } from "./motion.js";
 import { createPaletteController } from "./palette.js";
 import { createProfilePopoverController } from "./profile-popover.js";
 import {
@@ -48,6 +49,7 @@ import {
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
+  BUILTIN_THEME_LICENSES,
   applyThemeTokens,
   loadCustomTheme,
   parseTerminalThemeText,
@@ -804,6 +806,12 @@ async function ensureThreadArtifact(threadId) {
 async function runThreadCommand(threadId, action) {
   try {
     const res = await api.sendCommand(threadId, action);
+    if (action === "snooze") {
+      const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(threadId)}"]`);
+      if (rowEl) {
+        await animateRowExit(rowEl, { direction: "right", durationMs: 200 });
+      }
+    }
     const nextState =
       res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
     dispatch({
@@ -869,6 +877,12 @@ async function runTrashThreads(ids) {
   for (const id of targets) {
     try {
       const res = await api.trashThread(id);
+      if (targets.length === 1) {
+        const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(id)}"]`);
+        if (rowEl) {
+          await animateRowExit(rowEl, { direction: "left", durationMs: 200 });
+        }
+      }
       dispatch({
         type: "THREAD_TRASHED",
         id,
@@ -1537,6 +1551,7 @@ function renderArtifactForThread(thread) {
             ...payload,
             artifact_rev: payload.artifact_rev ?? artifactRev,
           };
+          const formCardEl = dom.mainContent?.querySelector(".artifact-form");
           const result = await api.submitArtifactAnswers(artifactId, submitPayload);
           if (result.conflict) {
             const latest = state.threads.find((t) => t.id === thread.id) || thread;
@@ -1555,9 +1570,13 @@ function renderArtifactForThread(thread) {
             return;
           }
 
+          const ditherAnim = formCardEl
+            ? playDitherSend(formCardEl, { direction: "send-up", durationMs: 360 })
+            : null;
           const [freshArtifact] = await Promise.all([
             loadNormalizedArtifact(artifactId).catch(() => null),
             refreshThreads(),
+            ditherAnim ? ditherAnim.promise : Promise.resolve(),
           ]);
 
           const latest = state.threads.find((t) => t.id === thread.id) || result.thread || thread;
@@ -2000,6 +2019,8 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       if (!text) return;
       try {
         const msg = await api.postMessage(thread.id, text, "comment");
+        const ditherAnim = playDitherSend(box, { direction: "send-up", durationMs: 280 });
+        await ditherAnim.promise;
         const latest = state.threads.find((t) => t.id === thread.id) || thread;
         lastDetailSig = null;
         dispatch({
@@ -2040,6 +2061,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   }
 
   dom.mainContent.replaceChildren(wrap);
+  animateEnter(wrap, { variant: "fade-up", durationMs: 160 });
 }
 
 function makeBrandMarkSvg(size = 28) {
@@ -2825,6 +2847,38 @@ function renderSettingsView() {
     importRow.append(resetCustomBtn);
   }
   presetSub.append(importRow);
+
+  const licensesDetails = document.createElement("details");
+  licensesDetails.className = "theme-licenses-disclosure";
+  const licensesSummary = document.createElement("summary");
+  licensesSummary.className = "theme-licenses-summary";
+  licensesSummary.textContent = "Open-source theme licenses";
+  licensesDetails.append(licensesSummary);
+  const licensesList = el("ul", "theme-license-list");
+  for (const entry of BUILTIN_THEME_LICENSES) {
+    const row = el("li", "theme-license-row");
+    const head = el("span", "theme-license-head");
+    head.append(
+      el("span", "theme-license-name", entry.name),
+      el("span", "theme-license-spdx", entry.spdx),
+    );
+    const meta = el("span", "theme-license-meta");
+    meta.append(document.createTextNode(entry.copyright));
+    if (typeof entry.upstream === "string" && entry.upstream.startsWith("https://")) {
+      const link = document.createElement("a");
+      link.className = "theme-license-link";
+      link.href = entry.upstream;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Source";
+      meta.append(document.createTextNode(" "), link);
+    }
+    row.append(head, meta);
+    licensesList.append(row);
+  }
+  licensesDetails.append(licensesList);
+  presetSub.append(licensesDetails);
+
   themeSection.append(presetSub);
   wrap.append(themeSection);
 
@@ -3147,6 +3201,7 @@ dom.syncBadge.addEventListener("click", () => {
 });
 
 window.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented) return;
   const inEditable = isEditableElement(e.target);
   const action = mapKeyToAction(state, {
     key: e.key,

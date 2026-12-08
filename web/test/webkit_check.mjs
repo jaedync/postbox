@@ -475,11 +475,15 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.ok(!/Needs you/i.test(await page.evaluate(() => document.body.innerText)), "No Needs you copy in Mail");
 
   // Check bulk bar has ONLY Snooze, Trash, Select all, Clear (no Settle)
+  await page.locator(".thread-row").first().hover();
+  await page.waitForTimeout(160);
   await page.locator(".row-check-btn").first().click();
   await page.waitForSelector("#bulk-bar:not([hidden])");
   const bulkButtons = await page.locator("#bulk-bar button").allTextContents();
   assert.deepEqual(bulkButtons, ["Snooze", "Trash", "Select all", "Clear"]);
   await page.locator("#bulk-bar button", { hasText: "Clear" }).click();
+  await page.mouse.move(10, 10);
+  await page.waitForTimeout(160);
 
   await auditLayoutAndTouch(page, "desktop-mail-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "01-mail-desktop-light.png") });
@@ -563,6 +567,41 @@ async function runDesktopSuite(browser, baseUrl) {
     "Roster group width must not reflow during live activity ticks",
   );
   assert.ok((await page.locator(".forum-topic-row").count()) >= 5, "Unified forum rail must combine peer pairs and active threads");
+
+  // Verify zero boilerplate form churn dividers ("claimed this thread" / "requested human input")
+  const forumStreamText = await page.locator(".agent-forum-stream").textContent();
+  assert.ok(!forumStreamText.includes("claimed this thread"), "Boilerplate claimed row must be suppressed");
+  assert.ok(!forumStreamText.includes("requested human input"), "Boilerplate requested human input row must be suppressed");
+
+  // Verify floating reaction picker opens cleanly with zero layout shift
+  const reactTrigger = page.locator(".agent-forum-stream .reaction-trigger-btn").first();
+  if ((await reactTrigger.count()) > 0) {
+    await reactTrigger.click();
+    await page.waitForSelector(".reaction-picker");
+    await page.waitForTimeout(220);
+    await page.screenshot({ path: path.join(SHOTS_DIR, "02b-reactions-popover-desktop.png") });
+    await page.keyboard.press("Escape");
+  }
+
+  // Verify Agent profile hover popover shows model, harness, and workspace chip
+  await page.locator('[data-carousel-primary] [data-agent-handle="release-bot"]').hover();
+  await page.waitForSelector(".profile-popover:not([hidden])", { timeout: 2500 });
+  await page.waitForTimeout(200);
+  const agentPopText = await page.locator(".profile-popover").textContent();
+  assert.ok(agentPopText.includes("claude-opus-4-6"), `Agent popover must show active model: ${agentPopText}`);
+  assert.ok(agentPopText.includes("Pi"), `Agent popover must show harness: ${agentPopText}`);
+  await page.screenshot({ path: path.join(SHOTS_DIR, "02c-agent-popover-desktop.png") });
+  await page.keyboard.press("Escape");
+
+  // Verify Owner profile hover popover via sidebar footer trigger
+  await page.locator("#sidebar-owner-btn").hover();
+  await page.waitForSelector(".profile-popover:not([hidden])", { timeout: 2500 });
+  await page.waitForTimeout(200);
+  const ownerPopText = await page.locator(".profile-popover").textContent();
+  assert.ok(ownerPopText.includes("Owner"), `Owner popover must show Owner badge: ${ownerPopText}`);
+  await page.screenshot({ path: path.join(SHOTS_DIR, "02d-owner-popover-desktop.png") });
+  await page.keyboard.press("Escape");
+
   await auditLayoutAndTouch(page, "desktop-agents-forum-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "02-agents-desktop-light.png") });
 
@@ -601,8 +640,12 @@ async function runDesktopSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "desktop-settings-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
 
-  // Verify terminal color scheme switcher (Catppuccin Mocha live token application + return to Warm Paper Light)
+  // Verify terminal color scheme switcher + open-source theme licenses disclosure
   assert.ok((await page.locator(".theme-preset-card").count()) >= 15, "Settings must list all built-in terminal color schemes");
+  assert.equal(await page.locator(".theme-licenses-disclosure").count(), 1, "Settings must expose open-source theme licenses");
+  await page.locator(".theme-licenses-summary").click();
+  const licenseText = await page.locator(".theme-license-list").textContent();
+  assert.ok(licenseText.includes("Apache-2.0") && licenseText.includes("MIT"), "Theme licenses must display MIT and Apache-2.0");
   await page.locator('[data-theme-preset="catppuccin-mocha"]').click();
   const mochaCheck = await page.evaluate(() => ({
     id: document.documentElement.getAttribute("data-theme-id"),
@@ -618,14 +661,48 @@ async function runDesktopSuite(browser, baseUrl) {
 
   // 5. Clear all Inbox threads via Snooze -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
   await page.locator("#nav-mail-btn").click();
-  await page.locator('[data-mail-filter="inbox"]').click();
+  await page.waitForSelector(".thread-row");
+  // Verify checkboxes are hidden at rest on Mail rows (zero permanent left checkbox clutter & no click hijacking)
+  const mailRowCheck = await page.evaluate(() => {
+    const btn = document.querySelector(".thread-row .row-check-btn");
+    const selectToggle = document.querySelector(".mail-select-toggle-btn");
+    return {
+      opacity: btn ? Number(getComputedStyle(btn).opacity) : 0,
+      pointerEvents: btn ? getComputedStyle(btn).pointerEvents : "none",
+      selectToggleDisplay: selectToggle ? getComputedStyle(selectToggle).display : "none",
+    };
+  });
+  assert.equal(mailRowCheck.opacity, 0, "Mail row checkboxes must stay hidden at rest");
+  assert.equal(mailRowCheck.pointerEvents, "none", "Hidden Mail row checkbox must not intercept clicks");
+  assert.equal(mailRowCheck.selectToggleDisplay, "none", "Touch Select toggle must stay hidden on desktop");
+  // Verify hovering a Mail row reveals checkbox cleanly without overlapping row text
+  await page.locator(".thread-row").first().hover();
+  await page.waitForTimeout(160);
+  const hoverCheck = await page.evaluate(() => {
+    const btn = document.querySelector(".thread-row .row-check-btn");
+    const main = document.querySelector(".thread-row .thread-row-main");
+    return {
+      opacity: btn ? Number(getComputedStyle(btn).opacity) : 0,
+      pointerEvents: btn ? getComputedStyle(btn).pointerEvents : "none",
+      btnRight: btn ? btn.getBoundingClientRect().right : 0,
+      textLeft: main ? main.getBoundingClientRect().left + parseFloat(getComputedStyle(main).paddingLeft) : 0,
+    };
+  });
+  assert.equal(hoverCheck.opacity, 1, "Hovered Mail row checkbox must become visible");
+  assert.equal(hoverCheck.pointerEvents, "auto", "Hovered Mail row checkbox must be clickable");
+  assert.ok(
+    hoverCheck.textLeft >= hoverCheck.btnRight,
+    `Hovered checkbox right (${hoverCheck.btnRight}) must not overlap row text left (${hoverCheck.textLeft})`,
+  );
   while ((await page.locator(".thread-row").count()) > 0) {
     await page.locator(".thread-commands button", { hasText: "Snooze" }).click();
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(260);
   }
   await page.waitForSelector('.calm[data-calm-state="Ready"]', { timeout: 8000 });
   await page.waitForSelector(".calm.done", { timeout: 4000 });
   await page.waitForTimeout(1300);
+  // Verify zero leaked motion dither canvases remain in DOM
+  assert.equal(await page.locator("canvas[data-postbox-motion]").count(), 0, "Dither motion canvas must clean up completely");
   const calmCheck = await page.evaluate(() => ({
     filterBarVisible: !document.getElementById("mail-filter-bar").hidden,
     mailBadgeHidden: document.getElementById("nav-mail-badge").hidden,

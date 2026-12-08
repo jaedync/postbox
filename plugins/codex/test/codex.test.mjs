@@ -244,6 +244,14 @@ test("Codex install.sh is idempotent, preserves existing config.toml sections, a
       'command = "echo"',
       'args = ["keep-me"]',
       "",
+      "[mcp_servers.postbox]",
+      'command = "node"',
+      'args = ["/old/path/server.mjs"]',
+      "",
+      "[[projects]]",
+      'path = "/work/example"',
+      'trust_level = "trusted"',
+      "",
     ].join("\n"),
     "utf8",
   );
@@ -259,6 +267,14 @@ test("Codex install.sh is idempotent, preserves existing config.toml sections, a
     assert.equal(res.status, 0, `install.sh run ${run + 1} failed: ${res.stderr}`);
   }
 
+  // Reject newline / control-character injection in --install-dir.
+  const badRes = spawnSync(
+    "bash",
+    [INSTALL_SCRIPT, "--codex-home", codexHome, "--install-dir", `${root}/bad\n[evil]`],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(badRes.status, 0, "install.sh must reject newline injection in --install-dir");
+
   const installedServer = path.join(codexHome, "postbox-mcp", "mcp", "server.mjs");
   const installedDaemon = path.join(codexHome, "postbox-mcp", "mcp", "daemon.mjs");
   assert.ok(fs.existsSync(installedServer), "installed server.mjs missing");
@@ -268,6 +284,8 @@ test("Codex install.sh is idempotent, preserves existing config.toml sections, a
   const updatedToml = fs.readFileSync(configPath, "utf8");
   assert.ok(updatedToml.includes('model = "gpt-5.4"'), "top-level model must be preserved");
   assert.ok(updatedToml.includes("[mcp_servers.existing]"), "existing MCP server must be preserved");
+  assert.ok(updatedToml.includes("[[projects]]"), "array-of-tables [[projects]] after postbox block must be preserved");
+  assert.ok(updatedToml.includes('path = "/work/example"'), "fields inside [[projects]] must be preserved");
   assert.equal(
     (updatedToml.match(/^\[mcp_servers\.postbox\]$/gm) ?? []).length,
     1,
