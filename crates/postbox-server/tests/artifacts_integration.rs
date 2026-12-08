@@ -1330,7 +1330,7 @@ async fn adversarial_9_private_by_default_allows_internal_infra_and_validates_ri
                         {
                             "type": "choice",
                             "id": "engine",
-                            "label": "Engine for `crucible-neon`",
+                            "label": "Engine for `release-worker`",
                             "description": "See [docs](https://example.org/docs) for latency numbers.",
                             "media": [{ "kind": "image", "url": "/paintings/aic-1.webp", "alt": "Chart" }],
                             "required": true,

@@ -5,7 +5,9 @@ import { earlierRevision, lineDiff, revisionText } from "./diff.js";
 import { renderMermaidSvg } from "./mermaid.js";
 import { formatDeliveryStatus } from "./state.js";
 
-const SAFE_URL_RE = /^(https?:\/\/\S+|\/(?!\/)\S*)$/i;
+const SAFE_URL_RE = /^(https?:\/\/\S+|\/(?![/\\])\S*)$/i;
+const MAX_CALLOUT_DEPTH = 3;
+let activeLightboxCleanup = null;
 
 const CALLOUT_LABELS = Object.freeze({
   note: "Note",
@@ -45,6 +47,7 @@ export function safeHref(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return null;
   for (let i = 0; i < trimmed.length; i += 1) {
     const code = trimmed.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f || code === 0x20) return null;
@@ -63,8 +66,8 @@ function isHorizontalRuleLine(line) {
 function isBlockStart(lines, i) {
   const line = lines[i];
   if (!line || !line.trim()) return true;
-  if (/^```/.test(line)) return true;
-  if (/^#{1,6}\s+/.test(line)) return true;
+  if (/^\s*```/.test(line)) return true;
+  if (/^(#{1,6})\s+\S/.test(line)) return true;
   if (isHorizontalRuleLine(line)) return true;
   if (/^\s*>\s?/.test(line)) return true;
   if (/^\s*[-*+]\s+/.test(line)) return true;
@@ -86,13 +89,13 @@ export function parseMarkdownBlocks(source) {
       continue;
     }
 
-    // Fenced code block
-    const fence = line.match(/^```([a-zA-Z0-9_-]*)\s*$/);
+    // Fenced code block (accept any info string, e.g. c++, ts title="foo")
+    const fence = line.match(/^\s*```(.*)$/);
     if (fence) {
-      const lang = fence[1] || "";
+      const lang = (fence[1] || "").trim().split(/\s+/)[0] || "";
       const codeLines = [];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
         codeLines.push(lines[i]);
         i += 1;
       }
@@ -101,8 +104,8 @@ export function parseMarkdownBlocks(source) {
       continue;
     }
 
-    // Heading
-    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    // Heading (must contain non-whitespace heading text)
+    const heading = line.match(/^(#{1,6})\s+(\S.*)$/);
     if (heading) {
       blocks.push({ id: `blk-${blocks.length}`, type: "heading", level: heading[1].length, text: heading[2].trim() });
       i += 1;
@@ -222,9 +225,9 @@ export function parseMarkdownBlocks(source) {
       continue;
     }
 
-    // Paragraph (preserve intentional line breaks so multi-line briefs stay scannable)
+    // Paragraph (preserve intentional line breaks; always consume at least one line)
     const para = [];
-    while (i < lines.length && !isBlockStart(lines, i)) {
+    while (i < lines.length && (para.length === 0 || !isBlockStart(lines, i))) {
       const cleanLine = lines[i].replace(/\\\s*$/, "").trim();
       para.push(cleanLine);
       i += 1;
@@ -310,8 +313,12 @@ function openMediaLightbox(src, alt, caption) {
   const safeUrl = safeHref(src);
   if (!safeUrl) return;
 
-  const existing = document.querySelector?.(".media-lightbox");
-  if (existing && typeof existing.remove === "function") existing.remove();
+  if (typeof activeLightboxCleanup === "function") {
+    activeLightboxCleanup();
+  } else {
+    const existing = document.querySelector?.(".media-lightbox");
+    if (existing && typeof existing.remove === "function") existing.remove();
+  }
 
   const backdrop = makeEl("div", "media-lightbox");
   backdrop.setAttribute("role", "dialog");
@@ -335,11 +342,13 @@ function openMediaLightbox(src, alt, caption) {
   const cleanup = () => {
     document.removeEventListener?.("keydown", onKeyDown);
     if (typeof backdrop.remove === "function") backdrop.remove();
+    if (activeLightboxCleanup === cleanup) activeLightboxCleanup = null;
   };
   const onKeyDown = (ev) => {
     if (ev.key === "Escape") cleanup();
   };
 
+  activeLightboxCleanup = cleanup;
   closeBtn.addEventListener("click", cleanup);
   backdrop.addEventListener("click", (ev) => {
     if (ev.target === backdrop) cleanup();
@@ -394,7 +403,7 @@ function renderMermaidBlock(source) {
   return wrap;
 }
 
-function renderMarkdownBlockContent(blk) {
+function renderMarkdownBlockContent(blk, depth = 0) {
   if (blk.type === "heading") {
     const h = document.createElement(`h${Math.min(4, Math.max(2, blk.level + 1))}`);
     h.className = "md-heading";
@@ -421,11 +430,18 @@ function renderMarkdownBlockContent(blk) {
     return bq;
   }
   if (blk.type === "callout") {
+    if (depth >= MAX_CALLOUT_DEPTH) {
+      const bq = makeEl("blockquote", "md-blockquote");
+      const p = makeEl("p", "md-p");
+      appendInline(p, blk.text || blk.title);
+      bq.append(p);
+      return bq;
+    }
     const aside = makeEl("aside", `md-callout md-callout-${blk.variant}`);
     aside.append(makeEl("div", "md-callout-title", blk.title));
     if (blk.text) {
       const body = makeEl("div", "md-callout-body");
-      body.append(renderMarkdownFragment(blk.text));
+      body.append(renderMarkdownFragment(blk.text, depth + 1));
       aside.append(body);
     }
     return aside;
@@ -487,12 +503,12 @@ function renderMarkdownBlockContent(blk) {
 /**
  * Render safe Markdown blocks into a DOM fragment for forms, forum posts, and descriptions (zero innerHTML).
  */
-export function renderMarkdownFragment(markdown) {
+export function renderMarkdownFragment(markdown, depth = 0) {
   const frag = document.createDocumentFragment();
   const blocks = parseMarkdownBlocks(formatMessageBody(markdown));
   for (const blk of blocks) {
     const wrap = makeEl("div", "md-block");
-    wrap.append(renderMarkdownBlockContent(blk));
+    wrap.append(renderMarkdownBlockContent(blk, depth));
     frag.append(wrap);
   }
   return frag;
@@ -615,7 +631,7 @@ export function paginateGallery(items, page, perPage = 3) {
   };
 }
 
-function appendInline(parent, text) {
+function appendInline(parent, text, { allowImages = true } = {}) {
   for (const tok of parseInlineTokens(text)) {
     if (tok.type === "text") {
       parent.append(typeof document.createTextNode === "function" ? document.createTextNode(tok.text) : tok.text);
@@ -634,8 +650,12 @@ function appendInline(parent, text) {
       em.textContent = tok.text;
       parent.append(em);
     } else if (tok.type === "image") {
-      const fig = buildZoomableImageFigure(tok.src, tok.alt, tok.alt, "md-figure-inline");
-      if (fig) parent.append(fig);
+      if (allowImages) {
+        const fig = buildZoomableImageFigure(tok.src, tok.alt, tok.alt, "md-figure-inline");
+        if (fig) parent.append(fig);
+      } else if (tok.alt) {
+        parent.append(typeof document.createTextNode === "function" ? document.createTextNode(tok.alt) : tok.alt);
+      }
     } else if (tok.type === "link") {
       const a = document.createElement("a");
       a.href = tok.href;
@@ -1034,7 +1054,7 @@ export function renderFormArtifact(
     const fieldKind = field.kind ?? field.type;
     const group = makeEl("fieldset", "form-group");
     const legend = makeEl("legend", "form-label");
-    appendInline(legend, field.label || "");
+    appendInline(legend, field.label || "", { allowImages: false });
     group.append(legend);
 
     if (field.description) {
@@ -1066,7 +1086,7 @@ export function renderFormArtifact(
           }
         });
         const optSpan = makeEl("span", "choice-label");
-        appendInline(optSpan, opt);
+        appendInline(optSpan, opt, { allowImages: false });
         label.append(input, optSpan);
         choiceLabels.push({ label, opt });
         list.append(label);
@@ -1089,7 +1109,7 @@ export function renderFormArtifact(
           label.classList.toggle("is-checked", input.checked);
         });
         const optSpan = makeEl("span", "choice-label");
-        appendInline(optSpan, opt);
+        appendInline(optSpan, opt, { allowImages: false });
         label.append(input, optSpan);
         list.append(label);
       }
@@ -1134,7 +1154,7 @@ export function renderFormArtifact(
         label.classList.toggle("is-checked", input.checked);
       });
       const stmtSpan = makeEl("span", "choice-label");
-      appendInline(stmtSpan, formatConfirmStatement(field.statement));
+      appendInline(stmtSpan, formatConfirmStatement(field.statement), { allowImages: false });
       label.append(input, stmtSpan);
       group.append(label);
     }

@@ -235,14 +235,14 @@ impl FormSchema {
 }
 
 /// Validate that a media URL uses only `http://`, `https://`, or a safe relative `/...` path.
-/// Rejects empty strings, control chars, protocol-relative `//`, `javascript:`, `data:`, `file:`, etc.
+/// Rejects empty strings, control chars, protocol-relative `//` or `/\`, `javascript:`, `data:`, `file:`, etc.
 pub fn is_safe_media_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("//") {
+    if lower.starts_with("//") || lower.starts_with("/\\") {
         return false;
     }
     if lower.starts_with("https://") {
@@ -251,7 +251,7 @@ pub fn is_safe_media_url(raw: &str) -> bool {
     if lower.starts_with("http://") {
         return trimmed.len() > "http://".len();
     }
-    trimmed.starts_with('/') && !trimmed.starts_with("//")
+    trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\")
 }
 
 fn validate_media_list(media: &[FormMedia], owner: &str) -> Result<(), ArtifactError> {
@@ -616,7 +616,7 @@ mod tests {
                 {
                     "type": "choice",
                     "id": "env",
-                    "label": "Deploy `crucible-neon`",
+                    "label": "Deploy `release-worker`",
                     "description": "Compare **staging** vs **prod** rollout impact.",
                     "media": [
                         { "kind": "image", "url": "http://127.0.0.1:7740/paintings/aic-1.webp", "alt": "Diagram" }
@@ -645,6 +645,7 @@ mod tests {
             "data:image/svg+xml,<svg onload=alert(1)>",
             "file:///etc/passwd",
             "//evil.example/a.png",
+            "/\\evil.example/a.png",
             "relative/no-leading-slash.png",
         ] {
             let bad_img: FormSchema = serde_json::from_value(serde_json::json!({

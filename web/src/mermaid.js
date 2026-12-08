@@ -3,7 +3,35 @@
 // Unsupported diagram types return null so callers render a safe formatted <pre><code> fallback.
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const MAX_SOURCE_BYTES = 50_000;
+const MAX_NODES = 200;
+const MAX_EDGES = 500;
+const MAX_SEQUENCE_EVENTS = 200;
 let diagramCounter = 0;
+
+function maxOf(nums, fallback = 0) {
+  let best = fallback;
+  let has = false;
+  for (const n of nums) {
+    if (!has || n > best) {
+      best = n;
+      has = true;
+    }
+  }
+  return best;
+}
+
+function minOf(nums, fallback = 0) {
+  let best = fallback;
+  let has = false;
+  for (const n of nums) {
+    if (!has || n < best) {
+      best = n;
+      has = true;
+    }
+  }
+  return best;
+}
 
 function stripQuotes(raw) {
   const s = String(raw || "").trim();
@@ -141,10 +169,16 @@ function parseFlowchart(lines, direction) {
   const subgraphs = [];
   const sgStack = [];
 
+  let limitExceeded = null;
+
   const upsertNode = (parsed) => {
-    if (!parsed) return null;
+    if (!parsed || limitExceeded) return null;
     const prev = nodes.get(parsed.id);
     if (!prev) {
+      if (nodes.size >= MAX_NODES) {
+        limitExceeded = "node limit exceeded";
+        return null;
+      }
       nodes.set(parsed.id, {
         id: parsed.id,
         label: parsed.label,
@@ -191,6 +225,7 @@ function parseFlowchart(lines, direction) {
     const parts = splitFlowchartChain(line);
     if (parts.length === 1 && parts[0].kind === "node") {
       upsertNode(parseNodeToken(parts[0].raw));
+      if (limitExceeded) return { supported: false, kind: "flowchart", reason: limitExceeded };
       continue;
     }
     for (let p = 0; p + 2 < parts.length; p += 2) {
@@ -199,7 +234,12 @@ function parseFlowchart(lines, direction) {
       const right = parts[p + 2];
       if (left.kind !== "node" || edge.kind !== "edge" || right.kind !== "node") continue;
       const fromSpecs = left.raw.split("&").map((s) => upsertNode(parseNodeToken(s))).filter(Boolean);
+      if (limitExceeded) return { supported: false, kind: "flowchart", reason: limitExceeded };
       const toSpecs = right.raw.split("&").map((s) => upsertNode(parseNodeToken(s))).filter(Boolean);
+      if (limitExceeded) return { supported: false, kind: "flowchart", reason: limitExceeded };
+      if (edges.length + fromSpecs.length * toSpecs.length > MAX_EDGES) {
+        return { supported: false, kind: "flowchart", reason: "edge limit exceeded" };
+      }
       for (const from of fromSpecs) {
         for (const to of toSpecs) {
           edges.push({ from, to, label: edge.label || "", style: edge.style, arrow: edge.arrow });
@@ -226,9 +266,16 @@ function parseStateDiagram(lines) {
   const edges = [];
   let direction = "TD";
 
+  let limitExceeded = null;
+
   const ensureState = (id, label = null, shape = "round") => {
+    if (limitExceeded) return;
     const existing = nodes.get(id);
     if (!existing) {
+      if (nodes.size >= MAX_NODES) {
+        limitExceeded = "node limit exceeded";
+        return;
+      }
       nodes.set(id, { id, label: label ?? id, shape });
     } else if (label) {
       existing.label = label;
@@ -255,12 +302,15 @@ function parseStateDiagram(lines) {
       const label = (transMatch[3] || "").trim();
       ensureState(fromId, fromId === "__start__" ? "" : null, fromId === "__start__" ? "start" : "round");
       ensureState(toId, toId === "__end__" ? "" : null, toId === "__end__" ? "end" : "round");
+      if (limitExceeded) return { supported: false, kind: "state", reason: limitExceeded };
+      if (edges.length >= MAX_EDGES) return { supported: false, kind: "state", reason: "edge limit exceeded" };
       edges.push({ from: fromId, to: toId, label, style: "solid", arrow: true });
       continue;
     }
     const descMatch = line.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.+)$/);
     if (descMatch) {
       ensureState(descMatch[1], descMatch[2].trim(), "round");
+      if (limitExceeded) return { supported: false, kind: "state", reason: limitExceeded };
     }
   }
 
@@ -281,10 +331,17 @@ function parseSequenceDiagram(lines) {
   const participants = new Map();
   const events = [];
 
+  let limitExceeded = null;
+
   const ensureParticipant = (id, label = null, kind = "participant") => {
+    if (limitExceeded) return;
     const cleanId = id.trim();
     if (!cleanId) return;
     if (!participants.has(cleanId)) {
+      if (participants.size >= MAX_NODES) {
+        limitExceeded = "participant limit exceeded";
+        return;
+      }
       participants.set(cleanId, { id: cleanId, label: label ? stripQuotes(label) : cleanId, kind });
     } else if (label) {
       participants.get(cleanId).label = stripQuotes(label);
@@ -306,6 +363,10 @@ function parseSequenceDiagram(lines) {
     if (noteMatch) {
       const targets = noteMatch[2].split(",").map((s) => s.trim()).filter(Boolean);
       for (const t of targets) ensureParticipant(t);
+      if (limitExceeded) return { supported: false, kind: "sequence", reason: limitExceeded };
+      if (events.length >= MAX_SEQUENCE_EVENTS) {
+        return { supported: false, kind: "sequence", reason: "sequence event limit exceeded" };
+      }
       events.push({
         type: "note",
         placement: noteMatch[1].toLowerCase(),
@@ -325,6 +386,10 @@ function parseSequenceDiagram(lines) {
       const text = msgMatch[4].trim();
       ensureParticipant(from);
       ensureParticipant(to);
+      if (limitExceeded) return { supported: false, kind: "sequence", reason: limitExceeded };
+      if (events.length >= MAX_SEQUENCE_EVENTS) {
+        return { supported: false, kind: "sequence", reason: "sequence event limit exceeded" };
+      }
       events.push({
         type: "message",
         from,
@@ -348,7 +413,11 @@ function parseSequenceDiagram(lines) {
 }
 
 export function parseMermaid(source) {
-  const rawLines = String(source || "")
+  const text = String(source || "");
+  if (text.length > MAX_SOURCE_BYTES) {
+    return { supported: false, kind: "unknown", reason: "source exceeds size limit" };
+  }
+  const rawLines = text
     .replace(/\r\n/g, "\n")
     .split("\n");
   let firstIdx = 0;
@@ -412,7 +481,7 @@ function layoutGraph(ast) {
 
   for (const n of ast.nodes) {
     const lines = splitLabelLines(n.label);
-    const maxLineW = Math.max(...lines.map((l) => measureTextWidth(l, 7.6)));
+    const maxLineW = maxOf(lines.map((l) => measureTextWidth(l, 7.6)), 24);
     let width;
     let height;
     if (n.shape === "start" || n.shape === "end") {
@@ -441,13 +510,18 @@ function layoutGraph(ast) {
     inDegree.set(e.to, (inDegree.get(e.to) || 0) + 1);
   }
 
-  // Topological rank assignment with cycle-safe visit cap.
+  // Topological rank assignment with cycle-safe visit cap and deduplicated queue.
   const queue = [];
+  const inQueue = new Set();
   for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) queue.push(id);
+    if (deg === 0) {
+      queue.push(id);
+      inQueue.add(id);
+    }
   }
   if (queue.length === 0 && ast.nodes.length > 0) {
     queue.push(ast.nodes[0].id);
+    inQueue.add(ast.nodes[0].id);
   }
 
   const visited = new Set();
@@ -457,6 +531,7 @@ function layoutGraph(ast) {
   while (queue.length > 0 && steps < maxSteps) {
     steps += 1;
     const cur = queue.shift();
+    inQueue.delete(cur);
     visited.add(cur);
     const curLayer = nodeMap.get(cur).layer;
     for (const nxt of adj.get(cur) || []) {
@@ -466,8 +541,9 @@ function layoutGraph(ast) {
       }
       const nextDeg = (inDegree.get(nxt) || 1) - 1;
       inDegree.set(nxt, nextDeg);
-      if (nextDeg <= 0 && !visited.has(nxt)) {
+      if (nextDeg <= 0 && !visited.has(nxt) && !inQueue.has(nxt)) {
         queue.push(nxt);
+        inQueue.add(nxt);
       }
     }
   }
@@ -488,14 +564,14 @@ function layoutGraph(ast) {
 
   const rankMetrics = sortedRanks.map((rank) => {
     const items = layers.get(rank);
-    const mainSize = Math.max(...items.map((n) => (horizontal ? n.width : n.height)));
+    const mainSize = maxOf(items.map((n) => (horizontal ? n.width : n.height)), 40);
     const crossTotal =
       items.reduce((acc, n) => acc + (horizontal ? n.height : n.width), 0) +
       Math.max(0, items.length - 1) * gapCross;
     return { rank, items, mainSize, crossTotal };
   });
 
-  const maxCross = Math.max(...rankMetrics.map((r) => r.crossTotal), 120);
+  const maxCross = Math.max(maxOf(rankMetrics.map((r) => r.crossTotal), 120), 120);
   const ordered = reverse ? [...rankMetrics].reverse() : rankMetrics;
 
   let mainCursor = pad;
@@ -554,10 +630,10 @@ function renderGraphSvg(ast) {
   for (const sg of ast.subgraphs || []) {
     const members = sg.nodeIds.map((id) => nodeMap.get(id)).filter(Boolean);
     if (members.length === 0) continue;
-    const minX = Math.min(...members.map((n) => n.x - n.width / 2)) - 14;
-    const maxX = Math.max(...members.map((n) => n.x + n.width / 2)) + 14;
-    const minY = Math.min(...members.map((n) => n.y - n.height / 2)) - 22;
-    const maxY = Math.max(...members.map((n) => n.y + n.height / 2)) + 14;
+    const minX = minOf(members.map((n) => n.x - n.width / 2), 0) - 14;
+    const maxX = maxOf(members.map((n) => n.x + n.width / 2), 0) + 14;
+    const minY = minOf(members.map((n) => n.y - n.height / 2), 0) - 22;
+    const maxY = maxOf(members.map((n) => n.y + n.height / 2), 0) + 14;
     const g = svgEl("g", { class: "mermaid-subgraph" });
     g.append(
       svgEl("rect", {
@@ -809,8 +885,8 @@ function renderSequenceSvg(ast) {
     if (ev.type === "note") {
       const targetCols = ev.targets.map((t) => colById.get(t)).filter(Boolean);
       if (targetCols.length === 0) return;
-      const minX = Math.min(...targetCols.map((c) => c.cx));
-      const maxX = Math.max(...targetCols.map((c) => c.cx));
+      const minX = minOf(targetCols.map((c) => c.cx), 0);
+      const maxX = maxOf(targetCols.map((c) => c.cx), 0);
       const noteW = Math.max(maxX - minX + 40, measureTextWidth(ev.text, 6.8) + 22);
       const cx = (minX + maxX) / 2;
       svg.append(

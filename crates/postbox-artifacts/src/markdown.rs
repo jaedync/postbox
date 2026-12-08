@@ -30,6 +30,9 @@ fn is_safe_link_url(url: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("//") || lower.starts_with("/\\") {
+        return false;
+    }
     if lower.starts_with("https://")
         || lower.starts_with("http://")
         || lower.starts_with("mailto:")
@@ -424,7 +427,7 @@ fn is_safe_sanitized_link_url(decoded: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("//") {
+    if lower.starts_with("//") || lower.starts_with("/\\") {
         return false;
     }
     if lower.starts_with("https://")
@@ -1171,5 +1174,14 @@ Hello **world** and `code`.
         assert!(html.contains(r#"<a href="https://example.org" rel="noopener noreferrer">safe</a>"#), "html: {html}");
         assert!(!html.contains("javascript:"), "html: {html}");
         assert!(!html.contains("<script>"), "html: {html}");
+
+        // Reject protocol-relative `//` and `/\` URLs in both markdown renderer and HTML sanitizer.
+        let proto_rel = render_markdown_safe(
+            r#"[slash](//evil.example/a) [bs](/\evil.example/b) ![img](/\evil.example/c.png)"#,
+        );
+        assert!(!proto_rel.contains("href="), "proto_rel: {proto_rel}");
+        assert!(!proto_rel.contains("<img"), "proto_rel: {proto_rel}");
+        let san_proto = sanitize_html(r#"<a href="/\evil.example/x">x</a><a href="//evil.example/y">y</a>"#);
+        assert!(!san_proto.contains("href="), "san_proto: {san_proto}");
     }
 }

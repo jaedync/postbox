@@ -487,7 +487,7 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
         {
           id: "engine",
           kind: "choice",
-          label: "Target for `crucible-neon`",
+          label: "Target for `release-worker`",
           description: "Pick **one** engine. See [benchmarks](https://example.org/bench).",
           media: [{ kind: "image", url: "/paintings/aic-1.webp", alt: "Latency curve" }],
           required: true,
@@ -497,7 +497,7 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
           id: "confirm",
           kind: "confirm",
           label: "Final sign-off",
-          statement: "Approve rollout of `crucible-neon`",
+          statement: "Approve rollout of `release-worker`",
           required: true,
         },
       ],
@@ -537,17 +537,102 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
 
     // Inline code in legend & options while keeping raw input.value intact
     const legends = all.filter((n) => n.tagName === "LEGEND");
-    assert.ok(walkFake(legends[0]).some((n) => n.tagName === "CODE" && n.textContent === "crucible-neon"));
+    assert.ok(walkFake(legends[0]).some((n) => n.tagName === "CODE" && n.textContent === "release-worker"));
     const radios = all.filter((n) => n.tagName === "INPUT" && n.type === "radio");
     assert.equal(radios[0].value, "Keep `v1` (safe)");
     assert.equal(radios[1].value, "Switch to **v2** (fast)");
     const choiceSpans = all.filter((n) => (n.className || "").includes("choice-label"));
     assert.ok(walkFake(choiceSpans[0]).some((n) => n.tagName === "CODE" && n.textContent === "v1"));
     assert.ok(walkFake(choiceSpans[1]).some((n) => n.tagName === "STRONG" && n.textContent === "v2"));
-    assert.ok(collectFakeText(choiceSpans[2]).includes("crucible-neon"));
+    assert.ok(collectFakeText(choiceSpans[2]).includes("release-worker"));
 
     // renderFormMediaList ignores empty / all-unsafe lists
     assert.equal(renderFormMediaList([{ kind: "image", url: "file:///etc/passwd", alt: "nope" }]), null);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("adversarial regressions: c++ fence, empty heading, deeply nested callouts, mermaid fanout DoS, protocol-relative /\\, lightbox listener cleanup, and no images inside form labels", () => {
+  // 1. Fence with symbols (c++) and trailing-space empty heading (# ) must never hang.
+  const cppBlocks = parseMarkdownBlocks("```c++\nint main() {}\n```");
+  assert.equal(cppBlocks.length, 1);
+  assert.equal(cppBlocks[0].type, "code");
+  assert.equal(cppBlocks[0].lang, "c++");
+  assert.equal(cppBlocks[0].text, "int main() {}");
+
+  const emptyHeading = parseMarkdownBlocks("# ");
+  assert.equal(emptyHeading.length, 1);
+  assert.equal(emptyHeading[0].type, "paragraph");
+  assert.equal(emptyHeading[0].text, "#");
+
+  // 2. Protocol-relative // and /\ URLs must be rejected.
+  assert.equal(safeHref("//evil.example/a.png"), null);
+  assert.equal(safeHref("/\\evil.example/a.png"), null);
+  assert.equal(safeHref("/api/blobs/ok.png"), "/api/blobs/ok.png");
+
+  // 3. Mermaid complexity caps: 500x500 & fanout, oversized source, and >200 sequence events fall back safely.
+  const fanout =
+    "flowchart TD\n" +
+    Array.from({ length: 500 }, (_, i) => `A${i}`).join(" & ") +
+    " --> " +
+    Array.from({ length: 500 }, (_, i) => `B${i}`).join(" & ");
+  assert.equal(parseMermaid(fanout).supported, false);
+
+  const hugeSeq = "sequenceDiagram\n" + Array.from({ length: 205 }, (_, i) => `A->>B: msg ${i}`).join("\n");
+  assert.equal(parseMermaid(hugeSeq).supported, false);
+
+  const prevDoc = globalThis.document;
+  const fakeDoc = createFakeDom();
+  let keydownAdds = 0;
+  let keydownRemoves = 0;
+  fakeDoc.addEventListener = (ev) => {
+    if (ev === "keydown") keydownAdds += 1;
+  };
+  fakeDoc.removeEventListener = (ev) => {
+    if (ev === "keydown") keydownRemoves += 1;
+  };
+  globalThis.document = fakeDoc;
+  try {
+    // Deeply nested callout (1500x) must not throw RangeError and must cap nesting at 3.
+    const deepFrag = renderMarkdownFragment("> [!NOTE] ".repeat(1500));
+    const asides = walkFake(deepFrag).filter((n) => n.tagName === "ASIDE");
+    assert.equal(asides.length, 3, "nested callouts must cap at max depth 3");
+
+    // Mermaid fanout returns null so caller uses <pre><code> fallback.
+    assert.equal(renderMermaidSvg(fanout), null);
+    const fallbackFrag = renderMarkdownFragment(`\`\`\`mermaid\n${fanout}\n\`\`\``);
+    assert.ok(walkFake(fallbackFrag).some((n) => (n.className || "").includes("md-mermaid-fallback")));
+
+    // Opening a second lightbox cleans up the first keydown listener before registering the second.
+    const imgFrag = renderMarkdownFragment("![One](/api/blobs/1.png)\n\n![Two](/api/blobs/2.png)");
+    const imgs = walkFake(imgFrag).filter((n) => n.tagName === "IMG");
+    assert.equal(imgs.length, 2);
+    imgs[0].listeners.get("click")();
+    assert.equal(keydownAdds, 1);
+    assert.equal(keydownRemoves, 0);
+    imgs[1].listeners.get("click")();
+    assert.equal(keydownAdds, 2);
+    assert.equal(keydownRemoves, 1, "re-opening lightbox must remove prior keydown listener");
+
+    // Inline images inside form <legend> or choice <label> must not nest <figure>/<img>.
+    const labelForm = renderFormArtifact({
+      id: "art-label-img",
+      kind: "form",
+      server_rev: 1,
+      fields: [
+        {
+          id: "pick",
+          kind: "choice",
+          label: "Pick ![icon](/api/blobs/icon.png) option",
+          options: ["Choice ![pic](/api/blobs/pic.png) A"],
+          required: true,
+        },
+      ],
+      answers: {},
+    });
+    const formImgs = walkFake(labelForm).filter((n) => n.tagName === "IMG" || n.tagName === "FIGURE");
+    assert.equal(formImgs.length, 0, "images must not render inside <legend> or choice <label>");
   } finally {
     globalThis.document = prevDoc;
   }

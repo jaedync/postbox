@@ -125,7 +125,7 @@ function startLiveMockServer(rootDir) {
         payload: {
           description: [
             "## Rollout Summary",
-            "Canary checks passed on `crucible-neon` with zero regressions.  ",
+            "Canary checks passed on `release-worker` with zero regressions.  ",
             "Choose the promotion target and confirm sign-off below.",
             "",
             "1. Review latency comparison in the table",
@@ -158,7 +158,7 @@ function startLiveMockServer(rootDir) {
             {
               id: "target",
               kind: "choice",
-              label: "Promotion target for `crucible-neon`",
+              label: "Promotion target for `release-worker`",
               description: "Use **staging** for a 24h soak or **prod** for immediate cutover.",
               required: true,
               default: "staging",
@@ -168,7 +168,7 @@ function startLiveMockServer(rootDir) {
               id: "confirm",
               kind: "confirm",
               label: "Approval",
-              statement: "Approve `crucible-neon` promotion",
+              statement: "Approve `release-worker` promotion",
               required: true,
             },
           ],
