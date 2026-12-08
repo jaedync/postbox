@@ -363,6 +363,9 @@ select {
 .sync-status[data-sync="offline"],
 .sync-status[data-sync="error"] {
   color: var(--err-fg);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .sync-status[data-sync="auth"] {

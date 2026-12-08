@@ -902,4 +902,74 @@ async fn ui_version_fingerprint_propagates_across_index_healthz_api_and_sse_hell
             .and_then(|v| v.to_str().ok()),
         Some(ui_ver.as_str())
     );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-transform")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+}
+
+#[tokio::test]
+async fn sse_expired_ticket_falls_back_to_valid_session_cookie_and_fails_closed_otherwise() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (tok_rec, human_tok) = store
+        .issue_scoped_token("human", "owner", "sse-cookie-test", 1000)
+        .unwrap();
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+    let cookie = format!("postbox_session={human_tok}");
+
+    // 1. Expired/unknown `?ticket=` WITH valid `postbox_session` cookie succeeds (200 OK).
+    let req_fallback = Request::builder()
+        .method("GET")
+        .uri("/api/events?ticket=expired-or-unknown-ticket")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp_fallback = app.clone().oneshot(req_fallback).await.unwrap();
+    assert_eq!(
+        resp_fallback.status(),
+        StatusCode::OK,
+        "expired SSE ticket must fall back cleanly to valid HttpOnly session cookie"
+    );
+
+    // 2. Expired/unknown `?ticket=` WITHOUT cookie still fails closed with 401.
+    let req_no_cookie = Request::builder()
+        .method("GET")
+        .uri("/api/events?ticket=expired-or-unknown-ticket")
+        .body(Body::empty())
+        .unwrap();
+    let resp_no_cookie = app.clone().oneshot(req_no_cookie).await.unwrap();
+    assert_eq!(resp_no_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Expired/unknown `?ticket=` WITH invalid cookie still fails closed with 401.
+    let req_bad_cookie = Request::builder()
+        .method("GET")
+        .uri("/api/events?ticket=expired-or-unknown-ticket")
+        .header(header::COOKIE, "postbox_session=pb_invalid_session_cookie")
+        .body(Body::empty())
+        .unwrap();
+    let resp_bad_cookie = app.clone().oneshot(req_bad_cookie).await.unwrap();
+    assert_eq!(resp_bad_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Revoking the session token causes expired ticket + revoked cookie to fail closed with 401.
+    {
+        let mut store = state.store.lock().unwrap();
+        store.revoke_token(&tok_rec.id, 1010).unwrap();
+    }
+    let req_revoked = Request::builder()
+        .method("GET")
+        .uri("/api/events?ticket=expired-or-unknown-ticket")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp_revoked = app.clone().oneshot(req_revoked).await.unwrap();
+    assert_eq!(resp_revoked.status(), StatusCode::UNAUTHORIZED);
 }

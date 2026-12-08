@@ -1037,7 +1037,7 @@ export function renderGalleryArtifact(artifact, { onGalleryUpdate, onGalleryDeci
   function draw() {
     const active = items.filter((it) => !it.removed);
     const pickedCount = active.filter((it) => it.picked).length;
-    summary.textContent = `${pickedCount} picked · ${active.length} shown`;
+    summary.textContent = `${pickedCount} picked, ${active.length} shown`;
 
     const sliceState = paginateGallery(active, page, perPage);
     page = sliceState.page;
@@ -1179,7 +1179,7 @@ export function renderDashboardArtifact(artifact) {
     function selectStep(idx) {
       activeStep = idx;
       const item = timeline[activeStep];
-      detail.textContent = `${item.at} · ${item.label} (${item.detail})`;
+      detail.textContent = `${item.at}: ${item.label} (${item.detail})`;
       const pct = Math.round(((activeStep + 1) / timeline.length) * 100);
       barFill.style.width = `${pct}%`;
       for (const [i, btn] of [...stepRow.children].entries()) {

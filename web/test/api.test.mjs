@@ -255,6 +255,93 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
   unsub3();
 });
 
+test("subscribeEvents self-heals with fresh tickets on drop, avoids false offline flashes, and recovers cleanly", async () => {
+  const sources = [];
+  let ticketSeq = 0;
+
+  class ControllableEventSource {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+      sources.push(this);
+    }
+    addEventListener() {}
+    close() {
+      this.closed = true;
+    }
+  }
+
+  let failTicketsWithStatus = null;
+  const api = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-live",
+    fetchImpl: async () => {
+      if (failTicketsWithStatus !== null) {
+        return makeJsonResponse(failTicketsWithStatus, { error: `status ${failTicketsWithStatus}` });
+      }
+      ticketSeq += 1;
+      return makeJsonResponse(200, { ticket: `tkt-${ticketSeq}` });
+    },
+    EventSourceImpl: ControllableEventSource,
+  });
+
+  const events = [];
+  const unsub = api.subscribeEvents({
+    retryBaseMs: 15,
+    retryMaxMs: 40,
+    offlineAfterFailures: 3,
+    onConnecting: () => events.push(["connecting"]),
+    onReconnecting: (_msg, count) => events.push(["reconnecting", count]),
+    onLive: (cursor, meta) => events.push(["live", cursor, Boolean(meta?.reconnected)]),
+    onOffline: (msg) => events.push(["offline", msg]),
+    onAuthRequired: (msg) => events.push(["auth", msg]),
+  });
+
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].url, "/api/events?ticket=tkt-1");
+  sources[0].onopen();
+  assert.deepEqual(events.at(-1), ["live", 1, false]);
+
+  // 1. Transient drop #1: closes broken source, stays quiet (zero false Offline flash!), re-mints fresh tkt-2!
+  sources[0].onerror();
+  assert.equal(sources[0].closed, true, "broken EventSource must be closed immediately");
+  assert.equal(events.some((e) => e[0] === "offline"), false, "first transient drop must not scream Offline");
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sources.length, 2, "must open fresh EventSource after backoff");
+  assert.equal(sources[1].url, "/api/events?ticket=tkt-2", "must mint fresh ticket instead of reusing expired tkt-1");
+  sources[1].onopen();
+  assert.deepEqual(events.at(-1), ["live", 2, true]);
+
+  // 2. Sustained outage (3 consecutive failures): 1st quiet, 2nd Reconnecting, 3rd Offline.
+  failTicketsWithStatus = 503;
+  sources[1].onerror(); // failure 1 (quiet)
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(events.some((e) => e[0] === "reconnecting"), "must emit reconnecting before offline");
+  assert.ok(events.some((e) => e[0] === "offline"), "must escalate to offline after 3 consecutive failures");
+
+  // 3. Server comes back and retryNow() recovers immediately with fresh ticket + reconnected=true.
+  failTicketsWithStatus = null;
+  unsub.retryNow();
+  await new Promise((r) => setTimeout(r, 15));
+  const latest = sources.at(-1);
+  assert.match(latest.url, /^\/api\/events\?ticket=tkt-\d+$/);
+  latest.onopen();
+  assert.equal(events.at(-1)[0], "live");
+  assert.equal(events.at(-1)[2], true);
+
+  // 4. Reconnect hitting 401 routes to onAuthRequired and stops retrying.
+  failTicketsWithStatus = 401;
+  const countBefore401 = sources.length;
+  latest.onerror();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(events.some((e) => e[0] === "auth"), "401 on reconnect must emit authRequired");
+  assert.equal(sources.length, countBefore401, "401 must stop opening new EventSource streams");
+
+  unsub();
+});
+
 test("normalizeArtifact converts server ArtifactWithRevision payloads for form, diff, gallery, and markdown", () => {
   const form = normalizeArtifact(
     {

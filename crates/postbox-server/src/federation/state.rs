@@ -360,7 +360,9 @@ impl FederationState {
     }
 
     /// Resolve auth from `Authorization` header (preferred, fails closed on bad token), an event ticket,
-    /// or a `postbox_session` cookie.
+    /// or a `postbox_session` cookie. When an event ticket is expired/unknown (for example after a browser
+    /// `EventSource` auto-reconnects to its original `?ticket=` URL), fall back to a valid `postbox_session`
+    /// cookie while still failing closed with `401` if no valid cookie is present.
     pub fn resolve_auth_or_ticket(
         &self,
         store_mutex: &Mutex<Store>,
@@ -372,7 +374,13 @@ impl FederationState {
             return self.resolve_auth(store_mutex, headers);
         }
         if let Some(t) = ticket {
-            return self.resolve_event_ticket(t, now);
+            match self.resolve_event_ticket(t, now) {
+                Ok(ctx) => return Ok(ctx),
+                Err(StatusCode::UNAUTHORIZED) if extract_session_cookie(headers).is_some() => {
+                    return self.resolve_auth(store_mutex, headers);
+                }
+                Err(status) => return Err(status),
+            }
         }
         if extract_session_cookie(headers).is_some() {
             return self.resolve_auth(store_mutex, headers);

@@ -352,6 +352,25 @@ pub(super) async fn register_peer(
             last_seen_at: now,
         };
         inner.peers.insert(address.clone(), rec);
+        // Evict stale Offline ghosts whose reclaimed handle now belongs to this live peer.
+        let duplicate_offline_addrs: Vec<String> = inner
+            .peers
+            .iter()
+            .filter(|(addr, rec)| {
+                *addr != &address
+                    && rec.status == PeerStatus::Offline
+                    && rec.handle == assigned_handle
+                    && inner.inboxes.get(*addr).is_none_or(|q| q.is_empty())
+            })
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        for ghost_addr in duplicate_offline_addrs {
+            inner.peers.remove(&ghost_addr);
+            if inner.inboxes.get(&ghost_addr).is_some_and(|q| q.is_empty()) {
+                inner.inboxes.remove(&ghost_addr);
+            }
+            evicted.push(ghost_addr);
+        }
         if !evicted.is_empty() {
             post_evict_active = collect_active_principals(&inner, now);
         }

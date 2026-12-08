@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use futures::stream::Stream;
@@ -805,7 +805,7 @@ pub async fn sse_events_handler(
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Result<
-    Sse<impl Stream<Item = Result<Event, Infallible>>>,
+    (HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>),
     (StatusCode, Json<serde_json::Value>),
 > {
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
@@ -880,7 +880,21 @@ pub async fn sse_events_handler(
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    );
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok((resp_headers, sse))
 }
 
 fn build_sse_event(ev: &SequencedEvent) -> Event {

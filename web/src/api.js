@@ -1848,20 +1848,87 @@ export function createApiClient({
       if (!q) return [];
       return requestJson(`/api/search?q=${encodeURIComponent(q)}`);
     },
-    subscribeEvents({ onConnecting, onLive, onEvent, onOffline, onAuthRequired }) {
+    subscribeEvents({
+      onConnecting,
+      onReconnecting,
+      onLive,
+      onEvent,
+      onOffline,
+      onAuthRequired,
+      retryBaseMs = 600,
+      retryMaxMs = 15000,
+      offlineAfterFailures = 3,
+    }) {
       const EventSourceCtor = EventSourceImpl ?? globalThis.EventSource;
       if (typeof EventSourceCtor !== "function") {
         onOffline?.("EventSource unavailable");
-        return () => {};
+        const noop = () => {};
+        noop.retryNow = () => {};
+        return noop;
       }
+
+      const safeBaseMs = Math.max(10, Number(retryBaseMs) || 600);
+      const safeMaxMs = Math.max(safeBaseMs, Number(retryMaxMs) || 15000);
+      const safeOfflineThreshold = Math.max(1, Number(offlineAfterFailures) || 3);
+
       onConnecting?.();
       let closed = false;
       let es = null;
+      let retryTimer = null;
       let cursor = 0;
+      let hasConnectedOnce = false;
+      let consecutiveFailures = 0;
+      let connectSeq = 0;
+
+      const isNavigatorOffline = () =>
+        typeof navigator !== "undefined" && navigator.onLine === false;
+
+      const clearRetryTimer = () => {
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      };
+
+      const closeActiveSource = () => {
+        if (es) {
+          try {
+            es.close();
+          } catch {
+            // Ignore close errors from already-closed EventSource instances.
+          }
+          es = null;
+        }
+      };
+
+      const scheduleRetry = (reason) => {
+        if (closed) return;
+        consecutiveFailures += 1;
+        if (isNavigatorOffline()) {
+          clearRetryTimer();
+          onOffline?.("Browser offline");
+          return;
+        }
+        if (consecutiveFailures >= safeOfflineThreshold) {
+          onOffline?.(reason || "Stream disconnected");
+        } else if (consecutiveFailures >= 2) {
+          onReconnecting?.(reason || "Reconnecting", consecutiveFailures);
+        }
+        const exp = Math.min(consecutiveFailures - 1, 5);
+        const delay = Math.min(safeMaxMs, Math.round(safeBaseMs * Math.pow(2, exp)));
+        clearRetryTimer();
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void connect();
+        }, delay);
+      };
 
       const handleEvent = (ev) => {
+        if (closed) return;
         cursor += 1;
-        onLive?.(cursor);
+        consecutiveFailures = 0;
+        hasConnectedOnce = true;
+        onLive?.(cursor, { reconnected: false });
         try {
           onEvent?.(JSON.parse(ev.data), ev.type || "message");
         } catch {
@@ -1869,32 +1936,54 @@ export function createApiClient({
         }
       };
 
-      (async () => {
+      async function connect() {
+        const mySeq = ++connectSeq;
+        clearRetryTimer();
+        closeActiveSource();
+        if (closed) return;
+
+        if (isNavigatorOffline()) {
+          onOffline?.("Browser offline");
+          return;
+        }
+
         let ticket = null;
         try {
           ticket = await requestEventTicket();
         } catch (err) {
-          if (!closed) {
-            if (err?.status === 401 || err?.status === 403) {
-              onAuthRequired?.(err?.message || "Authentication required");
-            } else {
-              onOffline?.(err?.message || "Event stream auth failed");
-            }
+          if (closed || mySeq !== connectSeq) return;
+          if (err?.status === 401 || err?.status === 403) {
+            onAuthRequired?.(err?.message || "Authentication required");
+            return;
           }
+          scheduleRetry(err?.message || "Event stream unreachable");
           return;
         }
-        if (closed) return;
+        if (closed || mySeq !== connectSeq) return;
 
         const streamUrl = ticket
           ? `${baseUrl}/api/events?ticket=${encodeURIComponent(ticket)}`
           : `${baseUrl}/api/events`;
-        es = new EventSourceCtor(streamUrl);
-        es.onopen = () => {
+        const source = new EventSourceCtor(streamUrl);
+        es = source;
+
+        source.onopen = () => {
+          if (closed || mySeq !== connectSeq || es !== source) {
+            try {
+              source.close();
+            } catch {
+              // Ignore stale close error.
+            }
+            return;
+          }
+          const wasReconnect = hasConnectedOnce || consecutiveFailures > 0;
+          hasConnectedOnce = true;
+          consecutiveFailures = 0;
           cursor += 1;
-          onLive?.(cursor);
+          onLive?.(cursor, { reconnected: wasReconnect });
         };
-        es.onmessage = handleEvent;
-        es.addEventListener("hello", (ev) => {
+        source.onmessage = handleEvent;
+        source.addEventListener("hello", (ev) => {
           try {
             const payload = JSON.parse(ev.data);
             if (typeof payload?.ui_version === "string" && typeof onServerUiVersion === "function") {
@@ -1905,20 +1994,31 @@ export function createApiClient({
           }
         });
         for (const name of SSE_EVENT_NAMES) {
-          es.addEventListener(name, handleEvent);
+          source.addEventListener(name, handleEvent);
         }
-        es.onerror = () => {
-          onOffline?.("Stream disconnected");
+        source.onerror = () => {
+          if (closed || mySeq !== connectSeq || es !== source) return;
+          // Immediately close the broken EventSource so the browser never auto-retries
+          // a stale/expired `?ticket=` URL into a permanent 401 CLOSED loop.
+          closeActiveSource();
+          scheduleRetry("Stream disconnected");
         };
-      })();
+      }
 
-      return () => {
+      void connect();
+
+      const unsubscribe = () => {
         closed = true;
-        if (es) {
-          es.close();
-          es = null;
-        }
+        connectSeq += 1;
+        clearRetryTimer();
+        closeActiveSource();
       };
+      unsubscribe.retryNow = () => {
+        if (closed) return;
+        consecutiveFailures = 0;
+        void connect();
+      };
+      return unsubscribe;
     },
   };
 }

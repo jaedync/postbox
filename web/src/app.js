@@ -368,6 +368,7 @@ const dom = {
   composerBody: document.getElementById("new-thread-body"),
   composerCloseBtn: document.getElementById("new-thread-close-btn"),
   composerCancelBtn: document.getElementById("new-thread-cancel-btn"),
+  composerSubmitBtn: document.getElementById("new-thread-submit-btn"),
 };
 
 function currentResolvedTheme() {
@@ -1019,6 +1020,14 @@ async function refreshThreads() {
     const threads = await api.listThreads();
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
+    // If HTTP succeeded while the sync indicator was stuck offline/error, wake the SSE stream now.
+    if (state.sync.tag === "Offline" || state.sync.tag === "Error") {
+      if (typeof unsubscribeEvents?.retryNow === "function") {
+        unsubscribeEvents.retryNow();
+      } else {
+        reconnectEvents();
+      }
+    }
     void refreshTrash();
     void refreshPeers();
     void refreshViewer();
@@ -1028,6 +1037,10 @@ async function refreshThreads() {
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
       dispatch({ type: "SYNC_AUTH_REQUIRED" });
+    } else if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      dispatch({ type: "SYNC_OFFLINE", error: "Browser offline" });
+    } else if (state.sync.tag === "Live" || state.sync.tag === "Connecting") {
+      dispatch({ type: "SYNC_RECONNECTING" });
     } else {
       dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
     }
@@ -1106,12 +1119,18 @@ function reconnectEvents() {
   }
   unsubscribeEvents = api.subscribeEvents({
     onConnecting: () => dispatch({ type: "SYNC_CONNECTING" }),
-    onLive: (cursor) => {
+    onReconnecting: () => dispatch({ type: "SYNC_RECONNECTING" }),
+    onLive: (cursor, meta) => {
       if (offlineVersionCheckTimer !== null) {
         window.clearTimeout(offlineVersionCheckTimer);
         offlineVersionCheckTimer = null;
       }
       dispatch({ type: "SYNC_LIVE", cursor });
+      if (meta?.reconnected && !demoMode) {
+        void refreshThreads();
+        void refreshPeers();
+        void uiVersion.checkServerVersionNow();
+      }
     },
     onAuthRequired: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
     onOffline: (error) => {
@@ -2415,12 +2434,16 @@ function renderSearchView() {
   submit.type = "submit";
   form.append(input, submit);
 
+  let searchSeq = 0;
   const runSearch = async (query) => {
+    const seq = ++searchSeq;
     dispatch({ type: "SEARCH_QUERY_CHANGED", query });
     try {
       const results = await api.search(query);
+      if (seq !== searchSeq) return;
       dispatch({ type: "SEARCH_RESULTS_LOADED", results });
     } catch (err) {
+      if (seq !== searchSeq) return;
       dispatch({ type: "NOTICE_ERROR", text: err?.message || "Search failed." });
     }
   };
@@ -2474,7 +2497,7 @@ function renderDevicesSlot(slot) {
     const info = el("div", "admin-row-info");
     info.append(
       el("span", "admin-code", dev.user_code),
-      el("span", "meta-text", `${dev.label || "device"} · scope: ${dev.scope || "agent"}`),
+      el("span", "meta-text", `${dev.label || "device"} (scope: ${dev.scope || "agent"})`),
     );
     const actions = el("div", "admin-row-actions");
 
@@ -2573,7 +2596,7 @@ function renderTokensSlot(slot) {
       el(
         "span",
         "meta-text",
-        `${tok.scope} · ${tok.principal_id || "unknown"} · ${isRevoked ? "revoked" : "active"}`,
+        `${tok.scope}, ${tok.principal_id || "unknown"}, ${isRevoked ? "revoked" : "active"}`,
       ),
     );
 
@@ -3197,8 +3220,10 @@ dom.composerCancelBtn?.addEventListener("click", () => dispatch({ type: "COMPOSE
 dom.composerBackdrop?.addEventListener("click", (e) => {
   if (e.target === dom.composerBackdrop) dispatch({ type: "COMPOSER_CLOSE" });
 });
+let composerSubmitting = false;
 dom.composerForm?.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (composerSubmitting) return;
   const title = dom.composerTitle.value.trim();
   const body = dom.composerBody.value.trim();
   const route = dom.composerRoute.value || "waiting_agent:any";
@@ -3211,6 +3236,8 @@ dom.composerForm?.addEventListener("submit", async (e) => {
         ? { agent: targetPart }
         : "any"
       : null;
+  composerSubmitting = true;
+  if (dom.composerSubmitBtn) dom.composerSubmitBtn.disabled = true;
   try {
     const created = await api.createThread({ title, body, target, initial_phase });
     dom.composerTitle.value = "";
@@ -3227,6 +3254,9 @@ dom.composerForm?.addEventListener("submit", async (e) => {
     dispatch({ type: "NOTICE_INFO", text: "Created thread." });
   } catch (err) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to create thread." });
+  } finally {
+    composerSubmitting = false;
+    if (dom.composerSubmitBtn) dom.composerSubmitBtn.disabled = false;
   }
 });
 
@@ -3234,8 +3264,56 @@ dom.settingsNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SETTIN
 dom.syncBadge.addEventListener("click", () => {
   if (state.sync.tag === "AuthRequired") {
     dispatch({ type: "OPEN_SETTINGS" });
+  } else if (state.sync.tag === "Offline" || state.sync.tag === "Error") {
+    dispatch({ type: "SYNC_RECONNECTING" });
+    if (typeof unsubscribeEvents?.retryNow === "function") {
+      unsubscribeEvents.retryNow();
+    } else {
+      reconnectEvents();
+    }
+    void refreshThreads();
   }
 });
+
+if (!demoMode) {
+  let hiddenAtMs = 0;
+  window.addEventListener("offline", () => {
+    dispatch({ type: "SYNC_OFFLINE", error: "Browser offline" });
+  });
+  window.addEventListener("online", () => {
+    dispatch({ type: "SYNC_RECONNECTING" });
+    if (typeof unsubscribeEvents?.retryNow === "function") {
+      unsubscribeEvents.retryNow();
+    } else {
+      reconnectEvents();
+    }
+    void refreshThreads();
+    void uiVersion.checkServerVersionNow({ force: true });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      hiddenAtMs = Date.now();
+      return;
+    }
+    if (document.visibilityState === "visible") {
+      const sleptLong = hiddenAtMs > 0 && Date.now() - hiddenAtMs > 30_000;
+      hiddenAtMs = 0;
+      if (state.sync.tag === "Offline" || state.sync.tag === "Error" || state.sync.tag === "Reconnecting") {
+        if (typeof unsubscribeEvents?.retryNow === "function") {
+          unsubscribeEvents.retryNow();
+        } else {
+          reconnectEvents();
+        }
+        void refreshThreads();
+      } else if (sleptLong && state.sync.tag !== "AuthRequired") {
+        if (typeof unsubscribeEvents?.retryNow === "function") {
+          unsubscribeEvents.retryNow();
+        }
+        void refreshThreads();
+      }
+    }
+  });
+}
 
 window.addEventListener("keydown", (e) => {
   if (e.defaultPrevented) return;
