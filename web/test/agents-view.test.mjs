@@ -638,6 +638,8 @@ test("renderAgentsWorkspace renders path chips, contrast tiers, zero status dots
           status: "online",
           machine: "agent-server",
           cwd: "/home/tester/dev/crucible",
+          model: "anthropic/claude-opus-5-5",
+          harness: "pi",
           last_seen_at: now - 5,
           last_activity_at: now - 25,
           active_leases: 1,
@@ -647,8 +649,20 @@ test("renderAgentsWorkspace renders path chips, contrast tiers, zero status dots
           status: "online",
           machine: "agent-server",
           cwd: "/home/tester/.gemini/config/plugins/postbox",
+          model: "opencode-go/deepseek-v4.1-flash",
+          harness: "pi",
           last_seen_at: now - 4,
           last_activity_at: null,
+          active_leases: 0,
+        },
+        {
+          handle: "harness-only",
+          status: "online",
+          machine: "agent-server",
+          harness: "antigravity",
+          last_seen_at: now - 4,
+          last_activity_at: null,
+          active_leases: 0,
         },
       ],
       threads: [
@@ -707,11 +721,44 @@ test("renderAgentsWorkspace renders path chips, contrast tiers, zero status dots
     assert.ok(machineTag);
     assert.equal(machineTag.textContent, "agent-server");
 
-    // Contrast tiers applied to agent cards: crucible-soak is active, docs-sync is idle!
+    // Contrast tiers applied to agent cards: crucible-soak is active, docs-sync & harness-only are idle!
     const cards = allNodes.filter((n) => n.dataset && n.dataset.agentHandle);
-    assert.equal(cards.length, 2);
+    assert.equal(cards.length, 3);
     assert.equal(cards[0].dataset.activityTier, "active");
     assert.equal(cards[1].dataset.activityTier, "idle");
+    assert.equal(cards[2].dataset.activityTier, "idle");
+
+    // Live cards with leases show .agent-lease-pill; cards without leases show short model or harness in .agent-model-pill!
+    const leaseCardNodes = walk(cards[0]);
+    assert.ok(leaseCardNodes.some((n) => (n.className || "").includes("agent-lease-pill")));
+    assert.equal(
+      leaseCardNodes.some((n) => (n.className || "").includes("agent-model-pill")),
+      false,
+    );
+
+    const docsModelPill = walk(cards[1]).find((n) => (n.className || "").includes("agent-model-pill"));
+    assert.ok(docsModelPill, "Agent card without leases must render .agent-model-pill");
+    assert.equal(docsModelPill.textContent, "deepseek-v4.1-flash");
+    assert.equal(docsModelPill.title, "opencode-go/deepseek-v4.1-flash");
+
+    const harnessPill = walk(cards[2]).find((n) => (n.className || "").includes("agent-model-pill"));
+    assert.ok(harnessPill, "Agent card without model must fall back to harness label in .agent-model-pill");
+    assert.equal(harnessPill.textContent, "Antigravity");
+
+    // Topic header participant pills preserve profile triggers and do NOT repeat workspace path chips!
+    const stageHead = allNodes.find((n) => (n.className || "").includes("agent-forum-head"));
+    assert.ok(stageHead);
+    const headNodes = walk(stageHead);
+    const participantPills = headNodes.filter((n) =>
+      (n.className || "").includes("agent-forum-participant-pill"),
+    );
+    assert.ok(participantPills.length >= 1);
+    assert.equal(participantPills[0].dataset.profileHandle, "crucible-soak");
+    assert.equal(
+      headNodes.some((n) => (n.className || "").includes("agent-path-chip")),
+      false,
+      "Topic header participant pills must not repeat redundant workspace path chips",
+    );
 
     // Zero carousel clone groups when 2 cards fit inside 1200px viewport!
     assert.equal(
@@ -980,6 +1027,19 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
     );
     assert.ok(nodes.some((n) => (n.className || "").includes("agents-back-btn")));
     assert.ok(nodes.some((n) => (n.textContent || "").includes("Hydrated message body")));
+    // On narrow viewports, Back button lives in .agents-stage-mobile-bar, NOT jammed into .agents-stage-title-group!
+    const mobileBar = nodes.find((n) => (n.className || "").includes("agents-stage-mobile-bar"));
+    const titleGroup = nodes.find((n) => (n.className || "").includes("agents-stage-title-group"));
+    assert.ok(mobileBar, "Narrow Agents stage must render .agents-stage-mobile-bar");
+    assert.ok(
+      walk(mobileBar).some((n) => (n.className || "").includes("agents-back-btn")),
+      "Back button must be placed inside .agents-stage-mobile-bar",
+    );
+    assert.equal(
+      walk(titleGroup).some((n) => (n.className || "").includes("agents-back-btn")),
+      false,
+      "Back button must NOT be jammed inside .agents-stage-title-group",
+    );
 
     const textarea = nodes.find((n) => (n.className || "").includes("agent-forum-input"));
     const form = nodes.find((n) => (n.className || "").includes("agent-forum-composer"));
@@ -1076,6 +1136,63 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
     assert.ok(
       nodes.some((n) => (n.textContent || "").includes("Can you verify smoke tests?")),
       "genuine send card body must remain in thread stream",
+    );
+
+    // 4. Peer-to-peer DM topic must NOT leak unrelated cross-thread form_answered events!
+    renderAgentsWorkspace(container, {
+      peers: [
+        { handle: "crucible-soak", status: "online", last_activity_at: now - 10 },
+        { handle: "release-bot", status: "online", last_activity_at: now - 15 },
+      ],
+      threads: [],
+      activity: [
+        {
+          id: "dm-1",
+          kind: "ask",
+          at: now - 60,
+          from_handle: "release-bot",
+          from_via: "agent",
+          to_handle: "crucible-soak",
+          to_via: "agent",
+          body: "Did soak tests pass?",
+          status: "replied",
+          reply: {
+            id: "dm-rep-1",
+            at: now - 55,
+            from_handle: "crucible-soak",
+            from_via: "agent",
+            body: "Yes, 0 busy errors.",
+          },
+        },
+        {
+          id: "unrelated-form-1",
+          kind: "form_answered",
+          at: now - 30,
+          from_handle: "release-bot",
+          from_via: "agent",
+          to_handle: "owner",
+          to_via: "human",
+          thread_id: "t-schema",
+          thread_title: "Schema migration v3 verification",
+          body: "Picked up answer.",
+        },
+      ],
+      wide: true,
+      selectedConversation: "pair:crucible-soak::release-bot",
+    });
+
+    nodes = walk(container);
+    const dmStreamText = nodes.map((n) => n.textContent || "").join(" ");
+    assert.ok(dmStreamText.includes("Did soak tests pass?"));
+    assert.equal(
+      dmStreamText.includes("Schema migration v3 verification"),
+      false,
+      "Peer-to-peer DM topic must not splice unrelated cross-thread form_answered events",
+    );
+    assert.equal(
+      nodes.some((n) => n.dataset && n.dataset.eventKind === "form_answered"),
+      false,
+      "Peer-to-peer DM topic must contain zero form_answered rows",
     );
   } finally {
     globalThis.document = prevDoc;

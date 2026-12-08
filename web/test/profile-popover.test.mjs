@@ -10,6 +10,7 @@ import {
   formatHarnessLabel,
   formatModelLabel,
   formatPeerStatus,
+  formatShortModelLabel,
   formatWorkspacePath,
   transitionPopoverState,
 } from "../src/profile-popover.js";
@@ -29,6 +30,15 @@ test("formatHarnessLabel, formatModelLabel, formatPeerStatus, and formatWorkspac
   assert.equal(formatModelLabel("gpt-5.4"), "gpt-5.4");
   assert.equal(formatModelLabel(""), "");
   assert.equal(formatModelLabel(undefined), "");
+
+  assert.equal(formatShortModelLabel("anthropic/claude-opus-5-5"), "claude-opus-5-5");
+  assert.equal(formatShortModelLabel("antigravity/gemini-4-neon"), "gemini-4-neon");
+  assert.equal(formatShortModelLabel("opencode-go/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+  assert.equal(formatShortModelLabel("openai/gpt-5.4"), "gpt-5.4");
+  assert.equal(formatShortModelLabel("claude-opus-4-6"), "claude-opus-4-6");
+  assert.equal(formatShortModelLabel("  anthropic/claude-opus-4-6 "), "claude-opus-4-6");
+  assert.equal(formatShortModelLabel(""), "");
+  assert.equal(formatShortModelLabel(null), "");
 
   assert.deepEqual(formatPeerStatus("online"), { label: "Online", tone: "online" });
   assert.deepEqual(formatPeerStatus("STALE"), { label: "Stale", tone: "stale" });
@@ -279,7 +289,7 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
         h === "release-bot"
           ? {
               handle: "release-bot",
-              model: "claude-opus-4-6",
+              model: "anthropic/claude-opus-4-6",
               harness: "pi",
               cwd: "/home/tester/dev/postbox",
               status: "online",
@@ -324,6 +334,21 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
 
     const collectText = (n) =>
       [n.textContent || "", ...(n.children || []).map(collectText)].join(" ");
+    const walkPopover = (n, out = []) => {
+      out.push(n);
+      for (const c of n.children || []) walkPopover(c, out);
+      return out;
+    };
+    const popNodes = walkPopover(controller.element);
+    const modelPill = popNodes.find((n) => (n.className || "").includes("is-model"));
+    assert.ok(modelPill, "Popover must render a model pill");
+    assert.equal(modelPill.textContent, "claude-opus-4-6", "Model pill must strip provider namespace");
+    assert.equal(
+      modelPill.title,
+      "anthropic/claude-opus-4-6",
+      "Model pill title must expose full raw provider/model string when prefix stripped",
+    );
+
     const agentText = collectText(controller.element);
     assert.ok(agentText.includes("release-bot"));
     assert.ok(agentText.includes("claude-opus-4-6"));

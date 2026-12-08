@@ -1186,9 +1186,7 @@ function renderSidebar() {
   if (dom.agentsNavBadge) {
     if (onlinePeers > 0) {
       dom.agentsNavBadge.hidden = false;
-      const dot = el("span", "nav-live-dot");
-      dot.setAttribute("aria-hidden", "true");
-      dom.agentsNavBadge.replaceChildren(dot, el("span", "nav-count", String(onlinePeers)));
+      dom.agentsNavBadge.replaceChildren(el("span", "nav-count", String(onlinePeers)));
     } else {
       dom.agentsNavBadge.hidden = true;
       dom.agentsNavBadge.replaceChildren();
@@ -1582,6 +1580,7 @@ function renderArtifactForThread(thread) {
   if (art.kind === "form") {
     return renderFormArtifact(art, {
       delivery: thread.delivery || null,
+      hideWaitingHumanPill: true,
       onSubmit: async (payload) => {
         try {
           const submitPayload = {
@@ -1868,11 +1867,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       phaseStrip.append(el("span", "phase-tag phase-tag-human", "Inbox"));
     } else if (phase === "working") {
       const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
-      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Working · ${ownerLabel}`));
+      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Working: ${ownerLabel}`));
     } else if (phase === "waiting_agent") {
       const tgt = thread.record?.state?.target;
       const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
-      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Waiting · ${tgtLabel}`));
+      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Waiting: ${tgtLabel}`));
     } else if (phase === "snoozed") {
       phaseStrip.append(el("span", "phase-tag", "Snoozed"));
     } else if (phase === "settled") {

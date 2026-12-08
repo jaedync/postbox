@@ -113,7 +113,7 @@ test("formatDeliveryStatus formats all four stages and handles missing handles c
   });
   assert.deepEqual(formatDeliveryStatus({ stage: "sent" }), {
     stage: "sent",
-    label: "Sent · waiting for agent",
+    label: "Sent, waiting for agent",
     tone: "pending",
   });
   assert.deepEqual(formatDeliveryStatus({ stage: "delivered", delivered_to_handle: "crucible-soak" }), {

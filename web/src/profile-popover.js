@@ -123,6 +123,16 @@ export function formatModelLabel(raw) {
   return clean;
 }
 
+export function formatShortModelLabel(raw) {
+  const clean = formatModelLabel(raw);
+  if (!clean) return "";
+  const slashIdx = clean.indexOf("/");
+  if (slashIdx > 0 && slashIdx < clean.length - 1) {
+    return clean.slice(slashIdx + 1).trim() || clean;
+  }
+  return clean;
+}
+
 export function formatPeerStatus(status) {
   const norm = typeof status === "string" ? status.trim().toLowerCase() : "";
   if (norm === "online") return Object.freeze({ label: "Online", tone: "online" });
@@ -324,7 +334,12 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
   } else if (data.model || data.harness) {
     const pills = el("div", "profile-popover-pills");
     if (data.model) {
-      pills.append(el("span", "profile-popover-pill is-model", data.model));
+      const shortModel = formatShortModelLabel(data.model);
+      const modelPill = el("span", "profile-popover-pill is-model", shortModel);
+      if (shortModel !== data.model) {
+        modelPill.title = data.model;
+      }
+      pills.append(modelPill);
     }
     if (data.harness) {
       pills.append(el("span", "profile-popover-pill is-harness", data.harness));

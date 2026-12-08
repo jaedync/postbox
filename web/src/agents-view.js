@@ -3,6 +3,7 @@
 
 import { createAvatarNode } from "./avatars.js";
 import { playDitherSend } from "./motion.js";
+import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -1403,6 +1404,16 @@ function buildAgentChip(
   footer.append(activitySpan);
   if (leases > 0) {
     footer.append(el("span", "agent-lease-pill", leases === 1 ? "1 lease" : `${leases} leases`));
+  } else {
+    const fullModel = formatModelLabel(peer?.model);
+    const shortModel = formatShortModelLabel(peer?.model);
+    const harnessLabel = formatHarnessLabel(peer?.harness);
+    const pillLabel = shortModel || harnessLabel;
+    if (pillLabel) {
+      const modelPill = el("span", "agent-model-pill", pillLabel);
+      modelPill.title = fullModel || harnessLabel;
+      footer.append(modelPill);
+    }
   }
 
   chip.append(mainRow, footer);
@@ -1811,7 +1822,6 @@ function renderForumTopicStage(
   topic,
   {
     wide,
-    activity,
     peerIndex,
     threadMessagesById,
     onSelectConversation,
@@ -1822,18 +1832,9 @@ function renderForumTopicStage(
     container,
   },
 ) {
-  const stageHead = el("header", "agents-stage-head agent-forum-head");
+  const stageHead = el("header", `agents-stage-head agent-forum-head ${wide ? "" : "is-narrow"}`);
   const headMain = el("div", "agent-forum-head-main");
   const titleRow = el("div", "agents-stage-title-group");
-
-  if (!wide) {
-    const backBtn = el("button", "btn btn-quiet agents-back-btn");
-    backBtn.type = "button";
-    backBtn.setAttribute("aria-label", "Back to forum");
-    backBtn.append(makeBackIcon(), el("span", null, "Back"));
-    backBtn.addEventListener("click", () => onSelectConversation?.(null));
-    titleRow.append(backBtn);
-  }
 
   titleRow.append(
     buildAvatarStack(topic.participants, 24, 3, { profileTriggers: true }),
@@ -1846,9 +1847,10 @@ function renderForumTopicStage(
     for (const handle of topic.participants) {
       const via = isHumanHandle(handle) ? "human" : "agent";
       const pill = tagProfileTrigger(el("span", "agent-forum-participant-pill"), handle, via);
-      pill.append(el("span", "agent-forum-participant-handle", handle));
-      const badge = renderWorkspaceBadge(handle, via, peerIndex);
-      if (badge) pill.append(badge);
+      pill.append(
+        createAvatarNode(handle, via, 16),
+        el("span", "agent-forum-participant-handle", handle),
+      );
       pillsRow.append(pill);
     }
     headMain.append(pillsRow);
@@ -1867,7 +1869,18 @@ function renderForumTopicStage(
     headActions.append(openBtn);
   }
 
-  stageHead.append(headMain, headActions);
+  if (!wide) {
+    const mobileBar = el("div", "agents-stage-mobile-bar");
+    const backBtn = el("button", "btn btn-quiet agents-back-btn");
+    backBtn.type = "button";
+    backBtn.setAttribute("aria-label", "Back to forum");
+    backBtn.append(makeBackIcon(), el("span", null, "Back"));
+    backBtn.addEventListener("click", () => onSelectConversation?.(null));
+    mobileBar.append(backBtn, headActions);
+    stageHead.append(mobileBar, headMain);
+  } else {
+    stageHead.append(headMain, headActions);
+  }
   stage.append(stageHead);
 
   const stream = el("div", "exchange-stream agent-forum-stream");
@@ -1963,17 +1976,13 @@ function renderForumTopicStage(
     return;
   }
 
-  // Standalone peer-to-peer conversation topic
-  const pairSet = new Set(topic.participants);
-  const relatedEvents = (activity || []).filter(
-    (it) => it.kind === "form_answered" && pairSet.has(it.from_handle),
-  );
-  const combined = [...(topic.items || []), ...relatedEvents].sort((a, b) => a.at - b.at);
+  // Standalone peer-to-peer conversation topic: show only exchanges between these peers.
+  const directItems = [...(topic.items || [])].sort((a, b) => (a.at || 0) - (b.at || 0));
 
-  if (combined.length === 0) {
+  if (directItems.length === 0) {
     stream.append(el("div", "empty-state", "No posts in this topic yet."));
   } else {
-    for (const item of combined) {
+    for (const item of directItems) {
       stream.append(renderActivityCard(item, { onOpenThread, peerIndex }));
     }
   }

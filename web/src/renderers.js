@@ -682,7 +682,10 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
 }
 
 // 2. Interactive Form renderer with delivery status badge and optimistic server_rev conflict handling
-export function renderFormArtifact(artifact, { delivery = null, onSubmit, onReload }) {
+export function renderFormArtifact(
+  artifact,
+  { delivery = null, hideWaitingHumanPill = false, onSubmit, onReload } = {},
+) {
   const root = makeEl("section", "artifact artifact-form");
   const values = { ...(artifact.answers || {}) };
   for (const f of artifact.fields || []) {
@@ -696,7 +699,7 @@ export function renderFormArtifact(artifact, { delivery = null, onSubmit, onRelo
   }
 
   const deliveryInfo = formatDeliveryStatus(delivery);
-  if (deliveryInfo) {
+  if (deliveryInfo && !(hideWaitingHumanPill && deliveryInfo.stage === "waiting_human")) {
     const statusRow = makeEl("div", "form-delivery-bar");
     statusRow.dataset.deliveryStage = deliveryInfo.stage;
     statusRow.append(
