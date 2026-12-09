@@ -85,6 +85,9 @@ export function filterWakeEvent(event, selfPrincipal) {
   if (!event || typeof event !== "object") {
     return { deliver: false, reason: "invalid_event" };
   }
+  if (event.kind === "resync") {
+    return { deliver: false, reason: "control_event" };
+  }
   const selfSet = normalizeSelfSet(selfPrincipal);
   if (selfSet.size > 0) {
     if (matchesSelfIdentity(event.actor, selfSet) || matchesSelfIdentity(event.from, selfSet)) {

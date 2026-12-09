@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import registerPostboxExtension, {
   PostboxClient,
+  transitionReplySubscription,
   validateToolParams,
 } from "../src/index.mjs";
 
@@ -574,4 +575,32 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.equal(waitFail.failed, true);
   assert.equal(waitFail.event.kind, "ask_failed");
   assert.equal(waitFail.event.reason, "peer_offline");
+});
+
+test("transitionReplySubscription CURSOR_RESET rebases ahead lastSeq without dropping lower post-reset matches", () => {
+  const activeAhead = Object.freeze({ phase: "Active", lastSeq: 500 });
+  const reset = transitionReplySubscription(activeAhead, { type: "CURSOR_RESET", headSeq: 10 }, true);
+  assert.equal(reset.emit, false);
+  assert.deepEqual(reset.state, { phase: "Active", lastSeq: 10 });
+
+  // After rebase to 10, seq=11 matches immediately.
+  const matched = transitionReplySubscription(reset.state, { type: "MATCH", seq: 11 }, true);
+  assert.equal(matched.emit, true);
+  assert.deepEqual(matched.state, { phase: "Delivered", seq: 11 });
+
+  // CURSOR_RESET never moves a lower cursor upward or alters null / Delivered states.
+  const activeLower = Object.freeze({ phase: "Active", lastSeq: 4 });
+  const unchangedLower = transitionReplySubscription(activeLower, { type: "CURSOR_RESET", headSeq: 10 }, true);
+  assert.equal(unchangedLower.state, activeLower);
+
+  const activeNull = Object.freeze({ phase: "Active", lastSeq: null });
+  const unchangedNull = transitionReplySubscription(activeNull, { type: "CURSOR_RESET", headSeq: 10 }, true);
+  assert.equal(unchangedNull.state, activeNull);
+
+  const unchangedDelivered = transitionReplySubscription(
+    matched.state,
+    { type: "CURSOR_RESET", headSeq: 0 },
+    true,
+  );
+  assert.equal(unchangedDelivered.state, matched.state);
 });

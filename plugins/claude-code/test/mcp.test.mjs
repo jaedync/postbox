@@ -1657,3 +1657,89 @@ test("postbox_publish and postbox_ask_human default to private: true and support
     /media.*array/i,
   );
 });
+
+test("MCP postbox_watch rebases cursor on 408 cursor_reset=true and preserves monotonic cursor otherwise", async (t) => {
+  const seenSince = [];
+  let waitCall = 0;
+
+  const mockServer = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && parsedUrl.pathname === "/api/peers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, handle: "watch-tester" }));
+      return;
+    }
+    if (req.method === "POST" && parsedUrl.pathname === "/api/peers/heartbeat") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "GET" && parsedUrl.pathname === "/api/wait") {
+      seenSince.push(parsedUrl.searchParams.get("since"));
+      waitCall += 1;
+      if (waitCall === 1) {
+        // Without cursor_reset=true, lower last_seq must NOT move cursor backward.
+        res.writeHead(408, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ matched: false, timeout: true, last_seq: 10 }));
+        return;
+      }
+      if (waitCall === 2) {
+        // With cursor_reset=true, cursor must rebase to last_seq=10.
+        res.writeHead(408, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ matched: false, timeout: true, last_seq: 10, cursor_reset: true }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          matched: true,
+          event: {
+            seq: 11,
+            at: 100,
+            kind: "form_answered",
+            artifact_id: "art-mcp-reset",
+            via: "human",
+            principal_id: "owner",
+            server_rev: 1,
+            answers: { ok: true },
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+  t.after(() => mockServer.close());
+
+  const mcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    POSTBOX_SERVER: `http://127.0.0.1:${port}`,
+    POSTBOX_TOKEN: "pbx_test_reset_tok",
+  });
+  t.after(() => mcp.close());
+
+  await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "claude-code", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const watchResp = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { artifact_id: "art-mcp-reset", since: 999, timeout_ms: 5000 },
+  });
+  assert.equal(watchResp.result.isError, undefined, JSON.stringify(watchResp.result));
+  const data = JSON.parse(watchResp.result.content[0].text);
+  assert.equal(data.matched, true);
+  assert.equal(data.event.seq, 11);
+  assert.deepEqual(
+    seenSince,
+    ["999", "999", "10"],
+    "cursor must stay 999 without cursor_reset and rebase to 10 on cursor_reset=true",
+  );
+});

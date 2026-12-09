@@ -397,8 +397,8 @@ impl JournalSubscription {
                     if ev.seq <= self.last_seq {
                         continue;
                     }
+                    self.last_seq = ev.seq;
                     if self.target.matches(&ev) {
-                        self.last_seq = ev.seq;
                         return Some(JournalStreamItem::Event(ev));
                     }
                 }
@@ -571,7 +571,8 @@ impl EventJournal {
                     .filter(|ev| ev.seq > cursor && target.matches(ev))
                     .cloned()
                     .collect();
-                (matches, cursor, false)
+                let initial = if matches.is_empty() { head } else { cursor };
+                (matches, initial, false)
             }
             None => (VecDeque::new(), head, false),
         };
@@ -628,7 +629,7 @@ impl EventJournal {
                 WaitOutcome::Matched(ev)
             }
             Ok(None) | Err(_) => {
-                let last_seq = self.head_seq();
+                let last_seq = sub.last_seq();
                 let _ = transition_wait_subscription(
                     sub_state,
                     WaitSubscriptionEvent::TimeoutElapsed { last_seq },
@@ -1217,6 +1218,42 @@ mod tests {
         );
     }
 
+    struct FailingPersister;
+
+    impl EventSeqPersister for FailingPersister {
+        fn persist_seq(&self, _seq: u64, _at: u64) -> Result<(), String> {
+            Err("simulated disk full".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_continues_and_advances_when_persister_errors() {
+        let journal = EventJournal::with_persistence(16, 7, Some(Arc::new(FailingPersister)));
+        let mut sub = journal.subscribe(SubscriptionTarget::All, Some(7));
+
+        let ev1 = journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: "ask-err-1".into(),
+                from: "worker".into(),
+                reply: "still delivered".into(),
+            },
+            500,
+        );
+        let ev2 = journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: "ask-err-2".into(),
+                from: "worker".into(),
+                reply: "next".into(),
+            },
+            501,
+        );
+        assert_eq!(ev1.seq, 8);
+        assert_eq!(ev2.seq, 9);
+        assert_eq!(journal.head_seq(), 9);
+        assert_eq!(sub.next_event().await.unwrap().seq, 8);
+        assert_eq!(sub.next_event().await.unwrap().seq, 9);
+    }
+
     #[tokio::test]
     async fn property_fuzz_journal_restart_and_ahead_cursor_delivery() {
         let mut seed: u64 = 0xD1CE_BEEF_9001_2026;
@@ -1227,12 +1264,24 @@ mod tests {
             seed
         };
 
-        let mut persisted_head = 0u64;
-        let mut journal = EventJournal::with_persistence(16, persisted_head, None);
+        let persister = Arc::new(RecordingPersister {
+            writes: Mutex::new(Vec::new()),
+        });
+        let persisted_head_from_store = || {
+            persister
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(seq, _)| *seq)
+                .max()
+                .unwrap_or(0)
+        };
+        let mut journal = EventJournal::with_persistence(16, 0, Some(persister.clone()));
 
         for step in 0..200u64 {
             match next_u64() % 4 {
-                // Publish an event and persist new head.
+                // Publish an event and verify persister recorded monotonic seq.
                 0 | 1 => {
                     let prev_head = journal.head_seq();
                     let ev = journal.publish(
@@ -1244,13 +1293,15 @@ mod tests {
                         step,
                     );
                     assert_eq!(ev.seq, prev_head + 1);
-                    persisted_head = persisted_head.max(ev.seq);
+                    assert_eq!(persisted_head_from_store(), ev.seq);
                 }
-                // Simulate clean server restart: head_seq resumes from persisted_head.
+                // Simulate clean server restart: head_seq resumes from persister.
                 2 => {
-                    journal = EventJournal::with_persistence(16, persisted_head, None);
-                    assert_eq!(journal.head_seq(), persisted_head);
-                    let mut sub = journal.subscribe(SubscriptionTarget::All, Some(persisted_head));
+                    let stored_head = persisted_head_from_store();
+                    journal =
+                        EventJournal::with_persistence(16, stored_head, Some(persister.clone()));
+                    assert_eq!(journal.head_seq(), stored_head);
+                    let mut sub = journal.subscribe(SubscriptionTarget::All, Some(stored_head));
                     assert!(!sub.cursor_reset());
                     let ev = journal.publish(
                         ResponseEventKind::AskReplied {
@@ -1260,17 +1311,18 @@ mod tests {
                         },
                         step,
                     );
-                    assert_eq!(ev.seq, persisted_head + 1);
-                    persisted_head = ev.seq;
+                    assert_eq!(ev.seq, stored_head + 1);
+                    assert_eq!(persisted_head_from_store(), ev.seq);
                     let got = sub.next_event().await.expect("must deliver post-restart event");
                     assert_eq!(got.seq, ev.seq);
                 }
                 // Simulate DB restore rollback where client cursor > head_seq.
                 _ => {
-                    let stale_cursor = persisted_head + 1 + (next_u64() % 50);
+                    let stored_head = persisted_head_from_store();
+                    let stale_cursor = stored_head + 1 + (next_u64() % 50);
                     let mut sub = journal.subscribe(SubscriptionTarget::All, Some(stale_cursor));
                     assert!(sub.cursor_reset());
-                    assert_eq!(sub.last_seq(), persisted_head);
+                    assert_eq!(sub.last_seq(), stored_head);
                     let ev = journal.publish(
                         ResponseEventKind::AskReplied {
                             ask_id: format!("healed-{step}"),
@@ -1279,12 +1331,161 @@ mod tests {
                         },
                         step,
                     );
-                    assert_eq!(ev.seq, persisted_head + 1);
-                    persisted_head = ev.seq;
+                    assert_eq!(ev.seq, stored_head + 1);
+                    assert_eq!(persisted_head_from_store(), ev.seq);
                     let got = sub.next_event().await.expect("must deliver healed event");
                     assert_eq!(got.seq, ev.seq);
                 }
             }
         }
+        let writes = persister.writes.lock().unwrap();
+        assert!(!writes.is_empty());
+        for pair in writes.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1, "persisted seqs must be strictly consecutive");
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_next_timeout_never_advances_last_seq_past_unread_matching_event() {
+        let journal = EventJournal::with_capacity(64);
+        let target = SubscriptionTarget::Artifact {
+            artifact_id: "art-target".into(),
+        };
+
+        // 1. Non-matching buffered event advances initial_cursor to head when matches are empty.
+        let non_match_1 = journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: "art-other".into(),
+                thread_id: None,
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 1,
+                answers: BTreeMap::new(),
+            },
+            10,
+        );
+        assert_eq!(non_match_1.seq, 1);
+
+        let mut sub = journal.subscribe(target.clone(), Some(0));
+        assert_eq!(
+            sub.last_seq(),
+            1,
+            "subscribe with empty matches must advance initial_cursor to head (1)"
+        );
+
+        // 2. Non-matching live event advances last_seq; unread matching event stays unconsumed.
+        let non_match_2 = journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: "art-other".into(),
+                thread_id: None,
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 2,
+                answers: BTreeMap::new(),
+            },
+            11,
+        );
+        assert_eq!(non_match_2.seq, 2);
+
+        let matched_3 = journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: "art-target".into(),
+                thread_id: None,
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 1,
+                answers: BTreeMap::from([("ok".into(), serde_json::json!(true))]),
+            },
+            12,
+        );
+        assert_eq!(matched_3.seq, 3);
+        // Unread matching event must not have advanced sub.last_seq() yet.
+        assert_eq!(sub.last_seq(), 1);
+        let got = sub.next_event().await.expect("must deliver seq=3");
+        assert_eq!(got.seq, 3);
+        assert_eq!(sub.last_seq(), 3);
+
+        // 3. When wait_next times out while a non-matching event was observed, last_seq advances to it.
+        let j2 = journal.clone();
+        let wait_non_match = tokio::spawn(async move {
+            j2.wait_next(
+                SubscriptionTarget::Artifact {
+                    artifact_id: "art-target".into(),
+                },
+                Some(3),
+                Duration::from_millis(60),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let non_match_4 = journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: "art-other".into(),
+                thread_id: None,
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 3,
+                answers: BTreeMap::new(),
+            },
+            13,
+        );
+        assert_eq!(non_match_4.seq, 4);
+        assert_eq!(
+            wait_non_match.await.unwrap(),
+            WaitOutcome::TimedOut {
+                last_seq: 4,
+                cursor_reset: false,
+            }
+        );
+
+        // 4. Deterministic race check: if matching event arrives after subscribe while wait_next
+        //    has an already-expired paused timer and is not polled until after publish, or under
+        //    short-timeout concurrent publishing, ZERO matching events are skipped.
+        let race_journal = EventJournal::with_capacity(256);
+        let race_target = SubscriptionTarget::Artifact {
+            artifact_id: "art-race".into(),
+        };
+        let total = 40u64;
+        let pub_journal = race_journal.clone();
+        let publisher = tokio::spawn(async move {
+            for i in 1..=total {
+                pub_journal.publish(
+                    ResponseEventKind::FormAnswered {
+                        artifact_id: "art-race".into(),
+                        thread_id: None,
+                        via: "human".into(),
+                        principal_id: "owner".into(),
+                        server_rev: i,
+                        answers: BTreeMap::from([("n".into(), serde_json::json!(i))]),
+                    },
+                    100 + i,
+                );
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut cursor = 0u64;
+        let mut received = Vec::new();
+        while received.len() < total as usize {
+            match race_journal
+                .wait_next(race_target.clone(), Some(cursor), Duration::from_micros(50))
+                .await
+            {
+                WaitOutcome::Matched(ev) => {
+                    assert!(ev.seq > cursor);
+                    cursor = ev.seq;
+                    received.push(ev.seq);
+                }
+                WaitOutcome::TimedOut { last_seq, .. } => {
+                    cursor = last_seq;
+                }
+            }
+        }
+        publisher.await.unwrap();
+        let expected: Vec<u64> = (1..=total).collect();
+        assert_eq!(
+            received, expected,
+            "wait_next timeout must never skip a concurrently published matching event"
+        );
     }
 }

@@ -601,7 +601,7 @@ export function normalizeSubscriptionTarget(raw) {
  * States: Active { lastSeq } | Delivered { seq } | Cancelled.
  *
  * @param {{ phase: "Active", lastSeq: number | null } | { phase: "Delivered", seq: number } | { phase: "Cancelled" }} state
- * @param {{ type: "MATCH", seq: number } | { type: "CANCEL" }} event
+ * @param {{ type: "MATCH", seq: number } | { type: "CURSOR_RESET", headSeq: number } | { type: "CANCEL" }} event
  * @param {boolean} [once]
  */
 export function transitionReplySubscription(state, event, once = true) {
@@ -613,6 +613,19 @@ export function transitionReplySubscription(state, event, once = true) {
   }
   if (event.type === "CANCEL") {
     return { state: Object.freeze({ phase: "Cancelled" }), emit: false };
+  }
+  if (event.type === "CURSOR_RESET") {
+    const headSeq =
+      typeof event.headSeq === "number" && Number.isInteger(event.headSeq) && event.headSeq >= 0
+        ? event.headSeq
+        : null;
+    if (headSeq === null) {
+      return { state, emit: false };
+    }
+    if (state.lastSeq !== null && state.lastSeq > headSeq) {
+      return { state: Object.freeze({ phase: "Active", lastSeq: headSeq }), emit: false };
+    }
+    return { state, emit: false };
   }
   if (event.type === "MATCH") {
     const seq = typeof event.seq === "number" ? event.seq : 0;
@@ -870,9 +883,49 @@ export class PostboxWatcher extends EventEmitter {
         if (parsed && parsed.matched && parsed.event) {
           this.#deliverToSubscriptions(parsed.event);
         }
+      } else if (resp.status === 408 && entry.state.phase === "Active") {
+        const parsed = JSON.parse(resp.raw);
+        if (
+          parsed &&
+          parsed.cursor_reset === true &&
+          typeof parsed.last_seq === "number" &&
+          Number.isInteger(parsed.last_seq) &&
+          parsed.last_seq >= 0
+        ) {
+          const { state } = transitionReplySubscription(
+            entry.state,
+            { type: "CURSOR_RESET", headSeq: parsed.last_seq },
+            entry.once,
+          );
+          entry.state = state;
+          if (entry.since !== null && entry.since > parsed.last_seq) {
+            entry.since = parsed.last_seq;
+          }
+        }
       }
     } catch {
       // Replay check is best-effort when watcher is offline or disconnected; live SSE continues.
+    }
+  }
+
+  #rebaseSubscriptions(headSeq) {
+    if (typeof headSeq !== "number" || !Number.isInteger(headSeq) || headSeq < 0) {
+      return;
+    }
+    if (this.#initialSince !== null && this.#initialSince > headSeq) {
+      this.#initialSince = headSeq;
+    }
+    for (const entry of this.#subscriptions.values()) {
+      if (entry.state.phase !== "Active") continue;
+      const { state } = transitionReplySubscription(
+        entry.state,
+        { type: "CURSOR_RESET", headSeq },
+        entry.once,
+      );
+      entry.state = state;
+      if (entry.since !== null && entry.since > headSeq) {
+        entry.since = headSeq;
+      }
     }
   }
 
@@ -1000,6 +1053,13 @@ export class PostboxWatcher extends EventEmitter {
           buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
           const parsed = parseSseBlock(block);
           if (parsed) {
+            if (
+              parsed.payload?.kind === "resync" &&
+              parsed.payload?.reason === "cursor_reset" &&
+              typeof parsed.payload?.head_seq === "number"
+            ) {
+              this.#rebaseSubscriptions(parsed.payload.head_seq);
+            }
             this.emit("event", parsed.payload, parsed.id);
             const matchedCount = this.#deliverToSubscriptions(parsed.payload);
             if (matchedCount === 0 && parsed.payload?.kind === "ask_failed") {

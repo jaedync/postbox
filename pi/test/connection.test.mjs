@@ -230,3 +230,27 @@ test("property check: random event sequences preserve closed state invariants", 
     }
   }
 });
+
+test("filterWakeEvent suppresses resync control frames while updating transport cursor", () => {
+  const cfg = { selfPrincipal: "agent-a" };
+  const resyncEvent = {
+    kind: "resync",
+    reason: "cursor_reset",
+    head_seq: 0,
+    missed: 0,
+  };
+  const verdict = filterWakeEvent(resyncEvent, "agent-a");
+  assert.deepEqual(verdict, { deliver: false, reason: "control_event" });
+
+  let state = createConnectionState("500");
+  state = transition(state, { type: "CONNECT", transport: "http", now: 1 }, cfg).state;
+  state = transition(state, { type: "CONNECTED", transport: "http", cursor: "500" }, cfg).state;
+  const res = transition(
+    state,
+    { type: "EVENT_RECEIVED", eventId: "0", event: resyncEvent },
+    cfg,
+  );
+  assert.equal(res.state.kind, "Live");
+  assert.equal(res.state.cursor, "0");
+  assert.deepEqual(res.effects, [], "resync control frame must not emit DeliverWake");
+});

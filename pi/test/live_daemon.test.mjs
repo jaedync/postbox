@@ -423,3 +423,112 @@ test("PostboxWatcher resumes SSE with Last-Event-ID header after disconnect", as
   assert.equal(watcher.state.kind, "Live");
   assert.equal(watcher.state.cursor, "ev-78");
 });
+
+test("PostboxWatcher rebases active subscriptions on SSE cursor_reset resync and 408 replay without spurious wake", async (t) => {
+  let sseRes = null;
+  const waitQueries = [];
+
+  const server = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url, "http://127.0.0.1");
+    if (parsedUrl.pathname === "/api/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      sseRes = res;
+      res.write(
+        'id: 0\nevent: resync\ndata: {"kind":"resync","reason":"cursor_reset","head_seq":0,"missed":0}\n\n',
+      );
+      return;
+    }
+    if (parsedUrl.pathname === "/api/wait") {
+      waitQueries.push(parsedUrl.searchParams.toString());
+      res.writeHead(408, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          matched: false,
+          timeout: true,
+          last_seq: 0,
+          cursor_reset: true,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const watcher = new PostboxWatcher({
+    baseUrl,
+    token: "tok-reset-test",
+    selfPrincipal: "agent-a",
+    initialCursor: "500",
+    backoff: { baseDelayMs: 30, maxDelayMs: 100 },
+  });
+
+  t.after(() => {
+    watcher.stop();
+    if (sseRes) sseRes.end();
+    server.close();
+  });
+
+  const wakes = [];
+  const replies = [];
+  watcher.on("wake", (ev, cursor) => wakes.push({ ev, cursor }));
+  watcher.on("reply", (ev, sub) => replies.push({ ev, sub }));
+
+  // Subscription 1 registered BEFORE SSE connects with stale since=500 -> healed by SSE resync.
+  const subSse = watcher.subscribe({
+    target: { artifact_id: "art-sse-heal" },
+    since: 500,
+    once: true,
+  });
+
+  watcher.start();
+  const deadline1 = Date.now() + 2000;
+  while (watcher.state.cursor !== "0" && Date.now() < deadline1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(watcher.state.cursor, "0", "transport cursor must rebase to 0 on cursor_reset");
+  assert.equal(wakes.length, 0, "resync control frame must not emit a spurious wake");
+  assert.equal(subSse.state.lastSeq, 0, "active subscription must rebase lastSeq to 0 on resync");
+
+  // Subscription 2 registered AFTER SSE is live with stale since=500 -> healed by 408 cursor_reset replay.
+  const subReplay = watcher.subscribe({
+    target: { artifact_id: "art-replay-heal" },
+    since: 500,
+    once: true,
+  });
+  const deadline2 = Date.now() + 2000;
+  while (subReplay.state.lastSeq !== 0 && Date.now() < deadline2) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(subReplay.state.lastSeq, 0, "408 cursor_reset must rebase subscription lastSeq to 0");
+
+  // Now emit healed seq=1 and seq=2 events over SSE: both subscriptions must deliver!
+  sseRes.write(
+    'id: 1\nevent: form_answered\ndata: {"seq":1,"at":100,"kind":"form_answered","artifact_id":"art-sse-heal","via":"human","principal_id":"owner","server_rev":1,"answers":{"ok":true}}\n\n',
+  );
+  sseRes.write(
+    'id: 2\nevent: form_answered\ndata: {"seq":2,"at":101,"kind":"form_answered","artifact_id":"art-replay-heal","via":"human","principal_id":"owner","server_rev":1,"answers":{"ok":true}}\n\n',
+  );
+
+  const deadline3 = Date.now() + 2000;
+  while (replies.length < 2 && Date.now() < deadline3) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  assert.equal(replies.length, 2, "both healed subscriptions must receive low-seq post-reset events");
+  assert.equal(replies[0].ev.seq, 1);
+  assert.equal(replies[0].ev.artifact_id, "art-sse-heal");
+  assert.equal(replies[1].ev.seq, 2);
+  assert.equal(replies[1].ev.artifact_id, "art-replay-heal");
+  assert.equal(wakes.length, 2, "only the 2 real form_answered events should emit wake (never resync)");
+  assert.equal(watcher.state.cursor, "2");
+  assert.ok(waitQueries.some((q) => q.includes("artifact_id=art-replay-heal")));
+});

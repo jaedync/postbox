@@ -245,12 +245,20 @@ export interface WaitForReplyOptions {
 
 export type WaitForReplyResult =
   | { readonly matched: true; readonly failed?: boolean; readonly event: WakeableEvent }
-  | { readonly matched: false; readonly timeout: true; readonly last_seq: number };
+  | {
+      readonly matched: false;
+      readonly timeout: true;
+      readonly last_seq: number;
+      readonly cursor_reset?: boolean;
+    };
 
 export function normalizeSubscriptionTarget(raw: Record<string, unknown> | null | undefined): SubscriptionTarget;
 export function transitionReplySubscription(
   state: ReplySubscriptionState,
-  event: { readonly type: "MATCH"; readonly seq: number } | { readonly type: "CANCEL" },
+  event:
+    | { readonly type: "MATCH"; readonly seq: number }
+    | { readonly type: "CURSOR_RESET"; readonly headSeq: number }
+    | { readonly type: "CANCEL" },
   once?: boolean,
 ): { state: ReplySubscriptionState; emit: boolean };
 export function matchesSubscriptionTarget(
