@@ -348,11 +348,17 @@ impl Drop for AskWatcherGuard {
     }
 }
 
+/// Durable persistence hook for advancing the monotonic event journal sequence counter.
+pub trait EventSeqPersister: Send + Sync {
+    fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String>;
+}
+
 /// Active subscription handle created by [`EventJournal::subscribe`].
 pub struct JournalSubscription {
     target: SubscriptionTarget,
     replayed: VecDeque<SequencedEvent>,
     last_seq: u64,
+    cursor_reset: bool,
     rx: broadcast::Receiver<SequencedEvent>,
     inner: Arc<Mutex<JournalInner>>,
     _ask_guard: Option<AskWatcherGuard>,
@@ -368,6 +374,11 @@ pub enum JournalStreamItem {
 impl JournalSubscription {
     pub fn last_seq(&self) -> u64 {
         self.last_seq
+    }
+
+    /// True when the caller's `since` cursor exceeded the journal head and was rebased to `head_seq`.
+    pub fn cursor_reset(&self) -> bool {
+        self.cursor_reset
     }
 
     /// Pop the next matching event or report broadcast lag after recovering buffered matches.
@@ -422,15 +433,17 @@ impl JournalSubscription {
 #[derive(Debug, Clone, PartialEq)]
 pub enum WaitOutcome {
     Matched(SequencedEvent),
-    TimedOut { last_seq: u64 },
+    TimedOut { last_seq: u64, cursor_reset: bool },
 }
 
 /// Thread-safe, strictly monotonic event journal with bounded replay buffer and zero-race subscriptions.
 #[derive(Clone)]
 pub struct EventJournal {
+    publish_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<JournalInner>>,
     tx: broadcast::Sender<SequencedEvent>,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
+    persister: Option<Arc<dyn EventSeqPersister>>,
 }
 
 impl Default for EventJournal {
@@ -445,16 +458,27 @@ impl EventJournal {
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_persistence(capacity, 0, None)
+    }
+
+    /// Construct a journal initialized from a persisted `initial_head_seq` with an optional durable persister.
+    pub fn with_persistence(
+        capacity: usize,
+        initial_head_seq: u64,
+        persister: Option<Arc<dyn EventSeqPersister>>,
+    ) -> Self {
         let cap = capacity.max(1);
         let (tx, _) = broadcast::channel(cap.max(256));
         Self {
+            publish_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(JournalInner {
-                next_seq: 1,
+                next_seq: initial_head_seq.saturating_add(1),
                 capacity: cap,
                 buffer: VecDeque::with_capacity(cap.min(2048)),
             })),
             tx,
             ask_watchers: Arc::new(Mutex::new(HashMap::new())),
+            persister,
         }
     }
 
@@ -474,14 +498,33 @@ impl EventJournal {
             .unwrap_or(false)
     }
 
-    /// Assign the next monotonic `seq`, store in the bounded ring buffer, and broadcast atomically.
+    /// Assign the next monotonic `seq`, persist the counter durably when configured,
+    /// store in the bounded ring buffer, and broadcast atomically.
     pub fn publish(&self, event: ResponseEventKind, at: u64) -> SequencedEvent {
+        // Serialize publishers so seq allocation, durable persistence, ring-buffer insertion,
+        // and broadcast stay strictly ordered without holding `inner` during SQLite I/O.
+        let _pub_guard = self
+            .publish_gate
+            .lock()
+            .expect("event journal publish mutex poisoned");
+        let seq = {
+            let inner = self
+                .inner
+                .lock()
+                .expect("event journal mutex poisoned");
+            inner.next_seq
+        };
+        if let Some(ref persister) = self.persister
+            && let Err(err) = persister.persist_seq(seq, at)
+        {
+            tracing::error!(seq, error = %err, "failed to persist monotonic event_seq");
+        }
         let mut inner = self
             .inner
             .lock()
             .expect("event journal mutex poisoned");
-        let seq = inner.next_seq;
-        inner.next_seq = inner.next_seq.saturating_add(1);
+        debug_assert_eq!(inner.next_seq, seq);
+        inner.next_seq = seq.saturating_add(1);
         let sequenced = SequencedEvent { seq, at, event };
         inner.buffer.push_back(sequenced.clone());
         while inner.buffer.len() > inner.capacity {
@@ -494,6 +537,8 @@ impl EventJournal {
 
     /// Race-free subscribe: subscribes to the broadcast channel FIRST under the journal lock,
     /// then snapshots matching buffered events with `seq > since`.
+    /// When `since > head_seq` (for example after a DB restore or reset), rebases the cursor
+    /// to `head_seq` and sets `cursor_reset = true` so subsequent events are never stranded.
     pub fn subscribe(
         &self,
         target: SubscriptionTarget,
@@ -517,7 +562,8 @@ impl EventJournal {
             .expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
         let head = inner.next_seq.saturating_sub(1);
-        let (replayed, initial_cursor) = match since {
+        let (replayed, initial_cursor, cursor_reset) = match since {
+            Some(cursor) if cursor > head => (VecDeque::new(), head, true),
             Some(cursor) => {
                 let matches: VecDeque<SequencedEvent> = inner
                     .buffer
@@ -525,9 +571,9 @@ impl EventJournal {
                     .filter(|ev| ev.seq > cursor && target.matches(ev))
                     .cloned()
                     .collect();
-                (matches, cursor)
+                (matches, cursor, false)
             }
-            None => (VecDeque::new(), head),
+            None => (VecDeque::new(), head, false),
         };
         drop(inner);
 
@@ -535,6 +581,7 @@ impl EventJournal {
             target,
             replayed,
             last_seq: initial_cursor,
+            cursor_reset,
             rx,
             inner: Arc::clone(&self.inner),
             _ask_guard: ask_guard,
@@ -553,6 +600,7 @@ impl EventJournal {
             since,
         };
         let mut sub = self.subscribe(target, since);
+        let cursor_reset = sub.cursor_reset();
         sub_state = transition_wait_subscription(
             sub_state,
             WaitSubscriptionEvent::Subscribed {
@@ -585,7 +633,10 @@ impl EventJournal {
                     sub_state,
                     WaitSubscriptionEvent::TimeoutElapsed { last_seq },
                 );
-                WaitOutcome::TimedOut { last_seq }
+                WaitOutcome::TimedOut {
+                    last_seq,
+                    cursor_reset,
+                }
             }
         }
     }
@@ -775,14 +826,20 @@ pub async fn wait_handler(
             };
             Ok((StatusCode::OK, Json(body)))
         }
-        WaitOutcome::TimedOut { last_seq } => Ok((
-            StatusCode::REQUEST_TIMEOUT,
-            Json(serde_json::json!({
+        WaitOutcome::TimedOut {
+            last_seq,
+            cursor_reset,
+        } => {
+            let mut body = serde_json::json!({
                 "matched": false,
                 "timeout": true,
                 "last_seq": last_seq,
-            })),
-        )),
+            });
+            if cursor_reset && let Some(obj) = body.as_object_mut() {
+                obj.insert("cursor_reset".into(), serde_json::json!(true));
+            }
+            Ok((StatusCode::REQUEST_TIMEOUT, Json(body)))
+        }
     }
 }
 
@@ -821,6 +878,9 @@ pub async fn sse_events_handler(
     // Flush an immediate SSE comment so Safari/WebKit fires EventSource.onopen in <50 ms
     // instead of waiting 15 s for KeepAlive::default().
     let _ = tx.try_send(Ok(Event::default().comment("connected")));
+    if journal_sub.cursor_reset() {
+        let _ = tx.try_send(Ok(build_cursor_reset_sse_event(journal_sub.last_seq())));
+    }
     tokio::spawn(async move {
         // First flush any replayed matches in strict seq order.
         while let Some(ev) = journal_sub.replayed.pop_front() {
@@ -912,6 +972,20 @@ fn build_resync_sse_event(missed: u64) -> Event {
     })
     .to_string();
     Event::default().event("resync").data(data)
+}
+
+fn build_cursor_reset_sse_event(head_seq: u64) -> Event {
+    let data = serde_json::json!({
+        "kind": "resync",
+        "reason": "cursor_reset",
+        "head_seq": head_seq,
+        "missed": 0,
+    })
+    .to_string();
+    Event::default()
+        .id(head_seq.to_string())
+        .event("resync")
+        .data(data)
 }
 
 #[cfg(test)]
@@ -1049,6 +1123,166 @@ mod tests {
                 }
                 if matches!(prev, WaitSubscriptionState::Closed) {
                     assert_eq!(state, WaitSubscriptionState::Closed);
+                }
+            }
+        }
+    }
+
+    struct RecordingPersister {
+        writes: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl EventSeqPersister for RecordingPersister {
+        fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String> {
+            self.writes.lock().unwrap().push((seq, at));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn journal_resumes_from_initial_head_seq_and_persists_monotonically() {
+        let persister = Arc::new(RecordingPersister {
+            writes: Mutex::new(Vec::new()),
+        });
+        let journal = EventJournal::with_persistence(64, 42, Some(persister.clone()));
+        assert_eq!(journal.head_seq(), 42);
+
+        let ev1 = journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: "ask-43".into(),
+                from: "worker".into(),
+                reply: "ok".into(),
+            },
+            1000,
+        );
+        let ev2 = journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: "ask-44".into(),
+                from: "worker".into(),
+                reply: "done".into(),
+            },
+            1005,
+        );
+        assert_eq!(ev1.seq, 43);
+        assert_eq!(ev2.seq, 44);
+        assert_eq!(journal.head_seq(), 44);
+        assert_eq!(
+            *persister.writes.lock().unwrap(),
+            vec![(43, 1000), (44, 1005)]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_and_wait_heal_when_since_exceeds_head_seq() {
+        let journal = EventJournal::with_persistence(64, 10, None);
+        let mut sub = journal.subscribe(SubscriptionTarget::All, Some(500));
+        assert!(sub.cursor_reset());
+        assert_eq!(sub.last_seq(), 10);
+
+        let ev = journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: "ask-11".into(),
+                from: "worker".into(),
+                reply: "fresh".into(),
+            },
+            200,
+        );
+        assert_eq!(ev.seq, 11);
+        let delivered = tokio::time::timeout(Duration::from_millis(200), sub.next_event())
+            .await
+            .expect("ahead-cursor subscriber must receive next event immediately")
+            .expect("stream must stay open");
+        assert_eq!(delivered.seq, 11);
+
+        let timed_reset = journal
+            .wait_next(SubscriptionTarget::All, Some(999), Duration::from_millis(15))
+            .await;
+        assert_eq!(
+            timed_reset,
+            WaitOutcome::TimedOut {
+                last_seq: 11,
+                cursor_reset: true,
+            }
+        );
+
+        let timed_normal = journal
+            .wait_next(SubscriptionTarget::All, Some(11), Duration::from_millis(15))
+            .await;
+        assert_eq!(
+            timed_normal,
+            WaitOutcome::TimedOut {
+                last_seq: 11,
+                cursor_reset: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn property_fuzz_journal_restart_and_ahead_cursor_delivery() {
+        let mut seed: u64 = 0xD1CE_BEEF_9001_2026;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut persisted_head = 0u64;
+        let mut journal = EventJournal::with_persistence(16, persisted_head, None);
+
+        for step in 0..200u64 {
+            match next_u64() % 4 {
+                // Publish an event and persist new head.
+                0 | 1 => {
+                    let prev_head = journal.head_seq();
+                    let ev = journal.publish(
+                        ResponseEventKind::AskReplied {
+                            ask_id: format!("ask-{step}"),
+                            from: "peer".into(),
+                            reply: "ok".into(),
+                        },
+                        step,
+                    );
+                    assert_eq!(ev.seq, prev_head + 1);
+                    persisted_head = persisted_head.max(ev.seq);
+                }
+                // Simulate clean server restart: head_seq resumes from persisted_head.
+                2 => {
+                    journal = EventJournal::with_persistence(16, persisted_head, None);
+                    assert_eq!(journal.head_seq(), persisted_head);
+                    let mut sub = journal.subscribe(SubscriptionTarget::All, Some(persisted_head));
+                    assert!(!sub.cursor_reset());
+                    let ev = journal.publish(
+                        ResponseEventKind::AskReplied {
+                            ask_id: format!("post-restart-{step}"),
+                            from: "peer".into(),
+                            reply: "woke".into(),
+                        },
+                        step,
+                    );
+                    assert_eq!(ev.seq, persisted_head + 1);
+                    persisted_head = ev.seq;
+                    let got = sub.next_event().await.expect("must deliver post-restart event");
+                    assert_eq!(got.seq, ev.seq);
+                }
+                // Simulate DB restore rollback where client cursor > head_seq.
+                _ => {
+                    let stale_cursor = persisted_head + 1 + (next_u64() % 50);
+                    let mut sub = journal.subscribe(SubscriptionTarget::All, Some(stale_cursor));
+                    assert!(sub.cursor_reset());
+                    assert_eq!(sub.last_seq(), persisted_head);
+                    let ev = journal.publish(
+                        ResponseEventKind::AskReplied {
+                            ask_id: format!("healed-{step}"),
+                            from: "peer".into(),
+                            reply: "healed".into(),
+                        },
+                        step,
+                    );
+                    assert_eq!(ev.seq, persisted_head + 1);
+                    persisted_head = ev.seq;
+                    let got = sub.next_event().await.expect("must deliver healed event");
+                    assert_eq!(got.seq, ev.seq);
                 }
             }
         }

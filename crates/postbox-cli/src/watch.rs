@@ -53,7 +53,11 @@ pub enum WatchLoopEvent {
     StartSlice,
     Matched { seq: u64 },
     AskFailed { seq: u64 },
-    SliceTimedOut { last_seq: Option<u64>, deadline_expired: bool },
+    SliceTimedOut {
+        last_seq: Option<u64>,
+        cursor_reset: bool,
+        deadline_expired: bool,
+    },
 }
 
 /// Single pure transition function for [`WatchLoopState`].
@@ -83,6 +87,7 @@ pub fn transition_watch_loop(
             WatchLoopState::WaitingSlice { cursor },
             WatchLoopEvent::SliceTimedOut {
                 last_seq,
+                cursor_reset,
                 deadline_expired,
             },
         ) => {
@@ -90,6 +95,7 @@ pub fn transition_watch_loop(
                 WatchLoopState::TimedOut
             } else {
                 let next_cursor = match (cursor, last_seq) {
+                    (Some(_), Some(last)) if cursor_reset => Some(last),
                     (Some(cur), Some(last)) => Some(cur.max(last)),
                     (None, Some(last)) => Some(last),
                     (cur, None) => cur,
@@ -800,11 +806,16 @@ pub async fn run_watch(
         } else if resp.status == 408 {
             let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
             let last_seq = parsed.get("last_seq").and_then(Value::as_u64);
+            let cursor_reset = parsed
+                .get("cursor_reset")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
             state = transition_watch_loop(
                 state,
                 WatchLoopEvent::SliceTimedOut {
                     last_seq,
+                    cursor_reset,
                     deadline_expired: expired,
                 },
                 opts.once,
@@ -987,6 +998,7 @@ mod tests {
             s1,
             WatchLoopEvent::SliceTimedOut {
                 last_seq: Some(5),
+                cursor_reset: false,
                 deadline_expired: false,
             },
             true,
@@ -995,6 +1007,28 @@ mod tests {
         let s3 = transition_watch_loop(s2, WatchLoopEvent::StartSlice, true);
         let s4 = transition_watch_loop(s3, WatchLoopEvent::Matched { seq: 6 }, true);
         assert_eq!(s4, WatchLoopState::Done);
+
+        // When server signals cursor_reset (e.g., DB restore/reset), watch rebases to server head.
+        let r1 = transition_watch_loop(
+            WatchLoopState::WaitingSlice { cursor: Some(500) },
+            WatchLoopEvent::SliceTimedOut {
+                last_seq: Some(10),
+                cursor_reset: false,
+                deadline_expired: false,
+            },
+            true,
+        );
+        assert_eq!(r1, WatchLoopState::Idle { cursor: Some(500) });
+        let r2 = transition_watch_loop(
+            WatchLoopState::WaitingSlice { cursor: Some(500) },
+            WatchLoopEvent::SliceTimedOut {
+                last_seq: Some(10),
+                cursor_reset: true,
+                deadline_expired: false,
+            },
+            true,
+        );
+        assert_eq!(r2, WatchLoopState::Idle { cursor: Some(10) });
 
         // Continuous mode stays alive and advances cursor to matched seq.
         let c1 = transition_watch_loop(

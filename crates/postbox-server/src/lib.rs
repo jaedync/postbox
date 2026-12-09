@@ -120,8 +120,25 @@ impl LocalBroker {
     }
 }
 
+struct StoreEventSeqPersister {
+    store: Arc<Mutex<Store>>,
+}
+
+impl events::EventSeqPersister for StoreEventSeqPersister {
+    fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .advance_event_seq(seq, at)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
 pub struct AppState {
-    pub store: Mutex<Store>,
+    pub store: Arc<Mutex<Store>>,
     pub(crate) broker: AsyncMutex<LocalBroker>,
     pub(crate) events: broadcast::Sender<HubEvent>,
     pub event_journal: events::EventJournal,
@@ -176,12 +193,28 @@ impl AppState {
                 tracing::warn!("startup ephemeral handle prune failed: {e}");
             }
         }
+        let initial_head_seq = match store.get_event_seq() {
+            Ok(seq) => seq,
+            Err(e) => {
+                tracing::warn!("failed to load persisted event_seq; starting at 0: {e}");
+                0
+            }
+        };
+        let store = Arc::new(Mutex::new(store));
+        let persister: Arc<dyn events::EventSeqPersister> = Arc::new(StoreEventSeqPersister {
+            store: Arc::clone(&store),
+        });
+        let event_journal = events::EventJournal::with_persistence(
+            events::DEFAULT_RING_CAPACITY,
+            initial_head_seq,
+            Some(persister),
+        );
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
-            store: Mutex::new(store),
+            store,
             broker: AsyncMutex::new(LocalBroker::new()),
             events,
-            event_journal: events::EventJournal::new(),
+            event_journal,
             federation: federation::FederationState::new(),
             liveness: liveness::LivenessEngine::new(),
             password_limiter: password_auth::LoginRateLimiter::new(),

@@ -111,6 +111,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_search USING fts5(
     body,
     tokenize='unicode61 remove_diacritics 2'
 );
+
+CREATE TABLE IF NOT EXISTS event_journal_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO event_journal_meta (id, last_seq, updated_at) VALUES (1, 0, 0);
 "#;
 
 #[derive(Debug, Error)]
@@ -360,6 +367,36 @@ impl Store {
 
     pub fn config(&self) -> Config {
         self.cfg
+    }
+
+    /// Return the persisted monotonic event journal sequence head (`0` before the first event).
+    pub fn get_event_seq(&self) -> Result<u64, StoreError> {
+        let seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last_seq FROM event_journal_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seq.unwrap_or(0).max(0) as u64)
+    }
+
+    /// Monotonically advance the persisted event journal sequence head (`last_seq = MAX(last_seq, seq)`).
+    /// Never moves the stored counter backward even under out-of-order calls.
+    pub fn advance_event_seq(&self, seq: u64, updated_at: u64) -> Result<u64, StoreError> {
+        let seq_i64 = i64::try_from(seq)
+            .map_err(|_| StoreError::InvalidInput("event_seq exceeds SQLite i64::MAX".into()))?;
+        let at_i64 = updated_at.min(i64::MAX as u64) as i64;
+        self.conn.execute(
+            "INSERT INTO event_journal_meta (id, last_seq, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                 last_seq = MAX(event_journal_meta.last_seq, excluded.last_seq),
+                 updated_at = MAX(event_journal_meta.updated_at, excluded.updated_at)",
+            params![seq_i64, at_i64],
+        )?;
+        self.get_event_seq()
     }
 
     /// Issue a durable scoped bearer token (`human`, `agent`, `read`, or `keep`) stored hashed in SQLite.
@@ -1287,5 +1324,29 @@ mod tests {
             store.get_thread(&t_due.id).unwrap().record.state,
             ThreadState::WaitingAgent { target: Target::Any }
         );
+    }
+
+    #[test]
+    fn event_seq_persists_monotonically_across_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("event-seq.sqlite");
+
+        {
+            let store = Store::open(&db, Config::default()).unwrap();
+            assert_eq!(store.get_event_seq().unwrap(), 0);
+            assert_eq!(store.advance_event_seq(1, 100).unwrap(), 1);
+            assert_eq!(store.advance_event_seq(5, 105).unwrap(), 5);
+            // Out-of-order lower sequence must never move the persisted head backward.
+            assert_eq!(store.advance_event_seq(3, 102).unwrap(), 5);
+            assert!(matches!(
+                store.advance_event_seq(u64::MAX, 200),
+                Err(StoreError::InvalidInput(_))
+            ));
+            assert_eq!(store.get_event_seq().unwrap(), 5);
+        }
+
+        let reopened = Store::open(&db, Config::default()).unwrap();
+        assert_eq!(reopened.get_event_seq().unwrap(), 5);
+        assert_eq!(reopened.advance_event_seq(6, 110).unwrap(), 6);
     }
 }

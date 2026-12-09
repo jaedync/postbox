@@ -108,7 +108,9 @@ function transitionWatchState(state, event) {
     case "SLICE_TIMEOUT": {
       const nextCursor =
         typeof event.lastSeq === "number"
-          ? Math.max(state.cursor ?? 0, event.lastSeq)
+          ? event.cursorReset
+            ? event.lastSeq
+            : Math.max(state.cursor ?? 0, event.lastSeq)
           : state.cursor;
       if (event.expired) {
         return Object.freeze({ phase: "TimedOut", lastSeq: nextCursor ?? 0 });
@@ -738,8 +740,9 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
     }
 
     const lastSeq = typeof resp.data?.last_seq === "number" ? resp.data.last_seq : state.cursor;
+    const cursorReset = resp.data?.cursor_reset === true;
     const expired = Date.now() >= deadline;
-    state = transitionWatchState(state, { type: "SLICE_TIMEOUT", lastSeq, expired });
+    state = transitionWatchState(state, { type: "SLICE_TIMEOUT", lastSeq, cursorReset, expired });
   }
 
   return { matched: false, timeout: true, last_seq: state.lastSeq ?? 0 };

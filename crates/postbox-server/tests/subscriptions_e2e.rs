@@ -823,3 +823,356 @@ async fn test_6_sse_flushes_initial_connected_comment_under_200ms_on_empty_journ
         "expected `:connected` comment, got `{first_comment}`"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_7_event_seq_persists_across_server_restart_and_wakes_watcher() {
+    let bin = find_postbox_binary().expect("compiled postbox binary must exist");
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("postbox-restart.sqlite");
+
+    // 1. Boot server #1 on file-backed SQLite DB and advance event_seq to K >= 5.
+    let (human_tok, agent_tok, artifact_id, pre_seq) = {
+        let mut store = Store::open(&db_path, Config::default()).unwrap();
+        let human_tok = store
+            .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+            .unwrap();
+        let agent_tok = store
+            .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
+            .unwrap();
+        let state = AppState::new(store);
+        let app = router(Arc::clone(&state));
+
+        // Create a thread and post 4 messages so event_seq advances to at least 5.
+        let (st, thr) = json_response(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/threads")
+                        .header("authorization", format!("Bearer {agent_tok}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "slug": "restart-seq", "title": "Restart sequence test" })
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create thread failed: {thr}");
+        let tid = thr["id"].as_str().unwrap().to_string();
+
+        for i in 1..=4 {
+            let (st, msg) = json_response(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/threads/{tid}/messages"))
+                            .header("authorization", format!("Bearer {agent_tok}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({ "kind": "comment", "body": format!("msg {i}") })
+                                    .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "post message failed: {msg}");
+        }
+
+        // Publish form artifact and record event_seq = K before server #1 shuts down.
+        let (st, published) = json_response(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/artifacts")
+                        .header("authorization", format!("Bearer {agent_tok}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            form_artifact_payload("Survives restart").to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "publish failed: {published}");
+        let artifact_id = published["artifact"]["id"].as_str().unwrap().to_string();
+        let pre_seq = published["event_seq"].as_u64().unwrap();
+        assert!(
+            pre_seq >= 5,
+            "expected pre_seq >= 5 before restart, got {pre_seq}"
+        );
+
+        (human_tok, agent_tok, artifact_id, pre_seq)
+    };
+
+    // 2. Simulate full server restart: open the exact same SQLite file with a fresh AppState.
+    let store2 = Store::open(&db_path, Config::default()).unwrap();
+    let state2 = AppState::new(store2);
+    assert_eq!(
+        state2.event_journal.head_seq(),
+        pre_seq,
+        "restarted server must resume event_journal.head_seq() from SQLite"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(Arc::clone(&state2))).await;
+    });
+
+    // 3. Start `postbox watch --artifact <id> --since <pre_seq> --once` with the pre-restart cursor.
+    let watch_child = TokioCommand::new(&bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &agent_tok,
+            "watch",
+            "--artifact",
+            &artifact_id,
+            "--since",
+            &pre_seq.to_string(),
+            "--once",
+            "--timeout",
+            "3s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let submit_started = Instant::now();
+    let ans_resp = http_request(
+        "POST",
+        &format!("{server}/api/artifacts/{artifact_id}/answers"),
+        Some(&human_tok),
+        Some(json!({
+            "server_rev": 0,
+            "answers": { "ship": true, "notes": "after restart" }
+        })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans_resp.status, 200, "body: {}", ans_resp.body);
+    let ans_json: Value = serde_json::from_str(&ans_resp.body).unwrap();
+    assert_eq!(
+        ans_json["event_seq"].as_u64(),
+        Some(pre_seq + 1),
+        "first event after restart must be K + 1, got {}",
+        ans_json["event_seq"]
+    );
+
+    let output = tokio::time::timeout(Duration::from_secs(3), watch_child.wait_with_output())
+        .await
+        .expect("postbox watch timed out after restart")
+        .unwrap();
+    let elapsed_ms = submit_started.elapsed().as_millis();
+    assert!(
+        output.status.success(),
+        "postbox watch failed (code {:?}): stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed_ms < 500,
+        "postbox watch took {elapsed_ms} ms after restart submit (expected <500 ms)"
+    );
+    let event: Value = serde_json::from_slice(&output.stdout).expect("stdout must be JSON");
+    assert_eq!(event["kind"], "form_answered");
+    assert_eq!(event["artifact_id"], artifact_id);
+    assert_eq!(event["seq"].as_u64(), Some(pre_seq + 1));
+    assert_eq!(event["answers"]["notes"], "after restart");
+
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_8_ahead_since_cursor_heals_on_wait_and_sse() {
+    let bin = find_postbox_binary().expect("compiled postbox binary must exist");
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_tok = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Publish form artifact on a fresh server (head_seq == 0).
+    let (st, published) = json_response(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/artifacts")
+                    .header("authorization", format!("Bearer {agent_tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(form_artifact_payload("Ahead cursor").to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let artifact_id = published["artifact"]["id"].as_str().unwrap().to_string();
+
+    // 1. `/api/wait` with stale cursor `since=999` (> head_seq=0) times out with cursor_reset=true and last_seq=0.
+    let (st, timed_out) = json_response(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/wait?artifact_id={artifact_id}&since=999&timeout_ms=30"
+                    ))
+                    .header("authorization", format!("Bearer {agent_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(timed_out["last_seq"].as_u64(), Some(0));
+    assert_eq!(
+        timed_out["cursor_reset"].as_bool(),
+        Some(true),
+        "ahead since cursor must report cursor_reset=true: {timed_out}"
+    );
+
+    // 2. Live HTTP server: both SSE (`since=999`) and `postbox watch --since 999` must heal and receive seq=1!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+    });
+
+    // Connect SSE with stale `since=999`.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/events?artifact_id={artifact_id}&since=999 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {agent_tok}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" {
+            break;
+        }
+    }
+
+    // Read immediate `event: resync` frame carrying `id: 0` and `"reason":"cursor_reset"`.
+    let mut saw_resync = false;
+    let mut saw_id_zero = false;
+    let resync_check = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed == "id: 0" {
+                saw_id_zero = true;
+            }
+            if trimmed.contains("\"kind\":\"resync\"") && trimmed.contains("\"cursor_reset\"") {
+                saw_resync = true;
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(resync_check.is_ok(), "timed out waiting for cursor_reset resync SSE frame");
+    assert!(saw_id_zero, "expected `id: 0` on cursor_reset SSE frame");
+    assert!(saw_resync, "expected `reason: cursor_reset` in resync SSE payload");
+
+    // Also start `postbox watch --artifact <id> --since 999 --once`.
+    let watch_child = TokioCommand::new(&bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &agent_tok,
+            "watch",
+            "--artifact",
+            &artifact_id,
+            "--since",
+            "999",
+            "--once",
+            "--timeout",
+            "3s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ans_resp = http_request(
+        "POST",
+        &format!("{server}/api/artifacts/{artifact_id}/answers"),
+        Some(&human_tok),
+        Some(json!({
+            "server_rev": 0,
+            "answers": { "ship": true, "notes": "healed" }
+        })),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans_resp.status, 200, "body: {}", ans_resp.body);
+
+    // Watch exits immediately with seq == 1.
+    let output = tokio::time::timeout(Duration::from_secs(3), watch_child.wait_with_output())
+        .await
+        .expect("postbox watch with ahead cursor timed out")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "postbox watch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(event["kind"], "form_answered");
+    assert_eq!(event["seq"].as_u64(), Some(1));
+
+    // SSE stream also receives `form_answered` with `id: 1`.
+    let mut saw_sse_answer = false;
+    let sse_check = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            if line.contains("\"kind\":\"form_answered\"") && line.contains("\"healed\"") {
+                saw_sse_answer = true;
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(sse_check.is_ok() && saw_sse_answer, "SSE stream did not receive healed form_answered event");
+
+    srv.abort();
+}
