@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  AFTER_SEND_LATE_MS,
+  AFTER_SEND_SCROLL_SLACK_PX,
+  AFTER_SEND_WAIT_MS,
   AGENTS_MODES,
   BUCKETS,
   DEFAULT_LIST_WIDTH,
@@ -15,11 +18,13 @@ import {
   clampListWidth,
   createInitialState,
   formatDeliveryStatus,
+  heldThreadId,
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
   reduce,
   syncDisplayOf,
+  transitionAfterSend,
   visibleThreads,
 } from "../src/state.js";
 import { createKeyGuard } from "../src/tap-guard.js";
@@ -92,7 +97,11 @@ test("initial state has closed Mail view, Agents defaults, password status, calm
   assert.equal(s.isDefaultPassword, false);
   assert.deepEqual(s.calm, { tag: "Hidden" });
   assert.deepEqual(s.sync, { tag: "Idle" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
   assert.deepEqual(s.palette, { tag: "Closed" });
+  assert.equal(AFTER_SEND_WAIT_MS, 1500);
+  assert.equal(AFTER_SEND_SCROLL_SLACK_PX, 48);
+  assert.equal(AFTER_SEND_LATE_MS, 2000);
   assert.equal(s.drawerOpen, false);
   assert.equal(s.theme, "system");
   assert.equal(s.activeThreadId, null);
@@ -539,12 +548,161 @@ test("palette fuzzyScore and filterPaletteEntries rank filters, actions, and thr
   assert.ok(threadFlat.includes("Storage latency audit"));
 });
 
+test("afterSend closed lifecycle holds submitted form through THREAD_UPSERT, THREADS_LOADED, and SSE phase changes", () => {
+  assert.deepEqual(transitionAfterSend({ tag: "Idle" }, { type: "AFTER_SEND_RELEASE", threadId: "t-1" }), {
+    tag: "Idle",
+  });
+  const held = transitionAfterSend(
+    { tag: "Idle" },
+    { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 5000 },
+  );
+  assert.deepEqual(held, { tag: "Holding", threadId: "t-1", submittedAt: 5000 });
+  const stayed = transitionAfterSend(held, { type: "AFTER_SEND_STAY", threadId: "t-1" });
+  assert.deepEqual(stayed, { tag: "Staying", threadId: "t-1" });
+  // Stale release after Stay must be a no-op
+  assert.deepEqual(transitionAfterSend(stayed, { type: "AFTER_SEND_RELEASE", threadId: "t-1" }), stayed);
+  assert.deepEqual(transitionAfterSend(stayed, { type: "AFTER_SEND_CLEAR" }), { tag: "Idle" });
+
+  // Submit t-1 in inbox (t-2 also in inbox)
+  let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 10_000 });
+  assert.deepEqual(s.afterSend, { tag: "Holding", threadId: "t-1", submittedAt: 10_000 });
+  assert.equal(heldThreadId(s), "t-1");
+
+  // Server moves t-1 out of inbox via THREAD_UPSERT, SSE THREAD_PHASE_CHANGED, and THREADS_LOADED
+  const updatedT1 = {
+    ...s.threads.find((t) => t.id === "t-1"),
+    record: { state: { phase: "waiting_agent", target: "any" }, approval: { pending: false, approved_by: "human" } },
+    delivery: { stage: "sent", artifact_id: "art-1", updated_at: 305 },
+  };
+  s = reduce(s, { type: "THREAD_UPSERT", thread: updatedT1 });
+  assert.equal(visibleThreads(s).map((t) => t.id).includes("t-1"), false);
+  assert.equal(s.activeThreadId, "t-1");
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  s = reduce(s, {
+    type: "THREAD_PHASE_CHANGED",
+    id: "t-1",
+    state: { phase: "working", owner: "release-bot" },
+    approval: { pending: false, approved_by: "human" },
+    delivery: { stage: "delivered", artifact_id: "art-1", delivered_to_handle: "release-bot", updated_at: 306 },
+  });
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+  assert.equal(activeThreadOf(s)?.delivery?.stage, "delivered");
+
+  s = reduce(s, {
+    type: "THREADS_LOADED",
+    threads: s.threads.map((t) => (t.id === "t-1" ? { ...t, updated_at: 307 } : t)),
+  });
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  // Releasing hold advances to the next inbox thread (t-2)
+  s = reduce(s, { type: "AFTER_SEND_RELEASE", threadId: "t-1" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+  assert.equal(s.activeThreadId, "t-2");
+  assert.equal(activeThreadOf(s)?.id, "t-2");
+});
+
+test("afterSend holds last inbox item open through Inbox Zero and advances to Inbox Zero on release", () => {
+  const onlyOne = [sampleThreads()[0]];
+  let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: onlyOne });
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 20_000 });
+  s = reduce(s, {
+    type: "THREAD_PHASE_CHANGED",
+    id: "t-1",
+    state: { phase: "waiting_agent", target: "any" },
+    approval: { pending: false, approved_by: "human" },
+    delivery: { stage: "sent", artifact_id: "art-1", updated_at: 310 },
+  });
+
+  // Inbox filter list is now empty, yet activeThreadOf keeps t-1 visible during hold
+  assert.equal(visibleThreads(s).length, 0);
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  // Release transitions cleanly to Inbox Zero
+  s = reduce(s, { type: "AFTER_SEND_RELEASE", threadId: "t-1" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+  assert.equal(s.activeThreadId, null);
+  assert.equal(activeThreadOf(s), null);
+});
+
+test("AFTER_SEND_STAY keeps form open indefinitely past release until user navigates away", () => {
+  let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 30_000 });
+  s = reduce(s, {
+    type: "THREAD_PHASE_CHANGED",
+    id: "t-1",
+    state: { phase: "waiting_agent", target: "any" },
+    approval: { pending: false, approved_by: "human" },
+  });
+  s = reduce(s, { type: "AFTER_SEND_STAY", threadId: "t-1" });
+  assert.deepEqual(s.afterSend, { tag: "Staying", threadId: "t-1" });
+
+  // Late release timer firing must NOT dismiss a Stayed form
+  s = reduce(s, { type: "AFTER_SEND_RELEASE", threadId: "t-1" });
+  assert.deepEqual(s.afterSend, { tag: "Staying", threadId: "t-1" });
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  // Navigating to another thread clears Staying
+  s = reduce(s, { type: "SELECT_THREAD", id: "t-2" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+  assert.equal(activeThreadOf(s)?.id, "t-2");
+
+  // Navigating to another filter or view also clears afterSend
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-2", submittedAt: 31_000 });
+  s = reduce(s, { type: "NAVIGATE_MAIL", filter: "all" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-2", submittedAt: 32_000 });
+  s = reduce(s, { type: "OPEN_AGENTS" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+});
+
+test("mobile Thread view opened from inbox advances to next inbox thread or inbox list on AFTER_SEND_RELEASE", () => {
+  let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  s = reduce(s, { type: "OPEN_THREAD", id: "t-1" });
+  assert.deepEqual(s.view, { tag: "Thread", id: "t-1" });
+
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 40_000 });
+  s = reduce(s, {
+    type: "THREAD_PHASE_CHANGED",
+    id: "t-1",
+    state: { phase: "waiting_agent", target: "any" },
+    approval: { pending: false, approved_by: "human" },
+  });
+  assert.deepEqual(s.view, { tag: "Thread", id: "t-1" });
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  // Release with another inbox item opens next inbox item t-2
+  s = reduce(s, { type: "AFTER_SEND_RELEASE", threadId: "t-1" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+  assert.deepEqual(s.view, { tag: "Thread", id: "t-2" });
+
+  // Submit last inbox item t-2 in Thread view -> release returns to Mail inbox
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-2", submittedAt: 42_000 });
+  s = reduce(s, {
+    type: "THREAD_PHASE_CHANGED",
+    id: "t-2",
+    state: { phase: "waiting_agent", target: "any" },
+    approval: { pending: false, approved_by: "human" },
+  });
+  s = reduce(s, { type: "AFTER_SEND_RELEASE", threadId: "t-2" });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+  assert.deepEqual(s.view, { tag: "Mail", filter: "inbox" });
+  assert.equal(activeThreadOf(s), null);
+});
+
 test("state machine stays invariant under randomized action sequences (property check)", () => {
   const validViews = new Set(["Mail", "Thread", "Agents", "Search", "Settings"]);
   const validFilters = new Set(MAIL_FILTERS);
   const validModes = new Set(AGENTS_MODES);
   const validCalms = new Set(["Hidden", "Loading", "Ready", "Fallback"]);
   const validSyncs = new Set(["Idle", "Connecting", "Reconnecting", "Live", "AuthRequired", "Offline", "Error"]);
+  const validAfterSends = new Set(["Idle", "Holding", "Staying"]);
   const validThemes = new Set(["system", "light", "dark"]);
   const validPalettes = new Set(["Closed", "Open"]);
   const actions = [
@@ -596,6 +754,10 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "CALM_READY", painting: { id: "p-1" } },
     { type: "CALM_FALLBACK", painting: { id: "p-1" } },
     { type: "CALM_HIDE" },
+    { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 50_000 },
+    { type: "AFTER_SEND_STAY", threadId: "t-1" },
+    { type: "AFTER_SEND_RELEASE", threadId: "t-1" },
+    { type: "AFTER_SEND_CLEAR" },
   ];
 
   let s = createInitialState();
@@ -611,6 +773,15 @@ test("state machine stays invariant under randomized action sequences (property 
     assert.ok(validModes.has(s.agentsMode));
     assert.ok(validCalms.has(s.calm.tag));
     assert.ok(validSyncs.has(s.sync.tag));
+    assert.ok(validAfterSends.has(s.afterSend.tag));
+    if (s.afterSend.tag === "Holding") {
+      assert.equal(typeof s.afterSend.threadId, "string");
+      assert.ok(s.afterSend.threadId.length > 0);
+      assert.ok(Number.isFinite(s.afterSend.submittedAt));
+    } else if (s.afterSend.tag === "Staying") {
+      assert.equal(typeof s.afterSend.threadId, "string");
+      assert.ok(s.afterSend.threadId.length > 0);
+    }
     assert.ok(validThemes.has(s.theme));
     assert.ok(validPalettes.has(s.palette.tag));
     assert.equal(typeof s.drawerOpen, "boolean");

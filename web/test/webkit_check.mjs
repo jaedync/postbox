@@ -245,6 +245,12 @@ function startLiveMockServer(rootDir) {
         return;
       }
 
+      if (pathname === "/healthz") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
       if (pathname.startsWith("/api/")) {
         if (!isAuthed(req, reqUrl)) {
           res.writeHead(401, { "Content-Type": "application/json" });
@@ -1092,6 +1098,473 @@ async function runLiveAuthAndDeliverySuite(browser) {
   }
 }
 
+function startFormPauseMockServer(rootDir) {
+  function makeInitialData() {
+    const now = Math.floor(Date.now() / 1000);
+    return {
+      threads: [
+        {
+          id: "t-pause-1",
+          slug: "pause-check-1",
+          title: "Form pause check 1",
+          artifact_kind: "form",
+          artifact_id: "art-pause-1",
+          summary: "First approval form.",
+          record: { state: { phase: "inbox" }, approval: { pending: true, approved_by: null } },
+          delivery: { stage: "waiting_human", artifact_id: "art-pause-1", updated_at: now - 20 },
+          created_at: now - 600,
+          updated_at: now - 20,
+          message_count: 1,
+          unread_for_human: true,
+        },
+        {
+          id: "t-pause-2",
+          slug: "pause-check-2",
+          title: "Form pause check 2",
+          artifact_kind: "form",
+          artifact_id: "art-pause-2",
+          summary: "Second approval form.",
+          record: { state: { phase: "inbox" }, approval: { pending: true, approved_by: null } },
+          delivery: { stage: "waiting_human", artifact_id: "art-pause-2", updated_at: now - 30 },
+          created_at: now - 500,
+          updated_at: now - 30,
+          message_count: 1,
+          unread_for_human: true,
+        },
+      ],
+      artifacts: {
+        "art-pause-1": {
+          artifact: {
+            id: "art-pause-1",
+            slug: "pause-check-1",
+            title: "Form pause check 1",
+            kind: "form",
+            server_rev: 1,
+            current_rev: 1,
+            thread_id: "t-pause-1",
+            private: false,
+          },
+          revision: {
+            rev: 1,
+            body_text: "",
+            payload: {
+              description: "Confirm staging rollout check 1.",
+              fields: [
+                {
+                  id: "confirm",
+                  kind: "confirm",
+                  label: "Approval",
+                  statement: "Approve staging rollout",
+                  required: true,
+                },
+              ],
+            },
+          },
+          answers: [],
+        },
+        "art-pause-2": {
+          artifact: {
+            id: "art-pause-2",
+            slug: "pause-check-2",
+            title: "Form pause check 2",
+            kind: "form",
+            server_rev: 1,
+            current_rev: 1,
+            thread_id: "t-pause-2",
+            private: false,
+          },
+          revision: {
+            rev: 1,
+            body_text: "",
+            payload: {
+              description: "Confirm production rollout check 2.",
+              fields: [
+                {
+                  id: "confirm",
+                  kind: "confirm",
+                  label: "Approval",
+                  statement: "Approve production rollout",
+                  required: true,
+                },
+              ],
+            },
+          },
+          answers: [],
+        },
+      },
+    };
+  }
+
+  let data = makeInitialData();
+  const validTokens = new Set();
+  const sseClients = new Set();
+
+  function emitSse(eventName, payload) {
+    const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) res.write(chunk);
+  }
+
+  function readBody(req) {
+    return new Promise((resolve) => {
+      let buf = "";
+      req.on("data", (c) => (buf += c));
+      req.on("end", () => {
+        try {
+          resolve(buf ? JSON.parse(buf) : {});
+        } catch {
+          resolve({});
+        }
+      });
+    });
+  }
+
+  function isAuthed(req, reqUrl) {
+    const cookieHeader = String(req.headers.cookie || "");
+    for (const part of cookieHeader.split(";")) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === "postbox_session" && validTokens.has(rest.join("="))) return true;
+    }
+    return reqUrl.searchParams.get("ticket") === "pause-ticket";
+  }
+
+  return new Promise((resolve) => {
+    const server = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const pathname = reqUrl.pathname;
+
+      if (pathname === "/api/auth/login" && req.method === "POST") {
+        await readBody(req);
+        const tok = "pb_pause_tok";
+        validTokens.add(tok);
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Set-Cookie": `postbox_session=${tok}; HttpOnly; SameSite=Lax; Path=/`,
+        });
+        res.end(JSON.stringify({ token: tok, principal_id: "owner", via: "human", is_default_password: false }));
+        return;
+      }
+
+      if (pathname === "/healthz") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (pathname.startsWith("/api/")) {
+        if (!isAuthed(req, reqUrl)) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Authentication required" }));
+          return;
+        }
+        if (pathname === "/api/auth/password/status") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ is_default_password: false }));
+          return;
+        }
+        if (pathname === "/api/events/ticket" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ticket: "pause-ticket" }));
+          return;
+        }
+        if (pathname === "/api/events") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          res.write(": connected\n\n");
+          sseClients.add(res);
+          req.on("close", () => sseClients.delete(res));
+          return;
+        }
+        if (pathname === "/api/threads") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(data.threads));
+          return;
+        }
+        if (pathname === "/api/trash") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ threads: [], artifacts: [] }));
+          return;
+        }
+        if (pathname === "/api/me") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ principal_id: "owner", via: "human", handle: "owner" }));
+          return;
+        }
+        if (pathname === "/api/peers") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify([{ handle: "release-bot", address: "release@host", status: "online" }]));
+          return;
+        }
+        if (pathname === "/api/activity") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ peers: [], items: [] }));
+          return;
+        }
+
+        const revMatch = pathname.match(/^\/api\/artifacts\/([A-Za-z0-9_-]+)\/revisions$/);
+        if (revMatch && data.artifacts[revMatch[1]]) {
+          const item = data.artifacts[revMatch[1]];
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ artifact_id: item.artifact.id, revisions: [item.revision] }));
+          return;
+        }
+        const artMatch = pathname.match(/^\/api\/artifacts\/([A-Za-z0-9_-]+)$/);
+        if (artMatch && data.artifacts[artMatch[1]]) {
+          const item = data.artifacts[artMatch[1]];
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ artifact: item.artifact, revision: item.revision }));
+          return;
+        }
+
+        const ansMatch = pathname.match(/^\/api\/artifacts\/([A-Za-z0-9_-]+)\/answers$/);
+        if (ansMatch && data.artifacts[ansMatch[1]]) {
+          const item = data.artifacts[ansMatch[1]];
+          if (req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                artifact_id: item.artifact.id,
+                server_rev: item.artifact.server_rev,
+                answers: item.answers,
+              }),
+            );
+            return;
+          }
+          if (req.method === "POST") {
+            const body = await readBody(req);
+            const now = Math.floor(Date.now() / 1000);
+            item.artifact.server_rev += 1;
+            item.answers.push({ answers: body.answers, created_at: now });
+            const thread = data.threads.find((t) => t.id === item.artifact.thread_id);
+            if (thread) {
+              // Reproduce exact production server behavior: move out of inbox & emit SSE BEFORE HTTP response!
+              thread.record = {
+                state: { phase: "waiting_agent", target: "any" },
+                approval: { pending: false, approved_by: "human" },
+              };
+              thread.delivery = { stage: "sent", artifact_id: item.artifact.id, updated_at: now };
+              thread.updated_at = now;
+              emitSse("form_answered", { thread_id: thread.id, artifact_id: item.artifact.id });
+              emitSse("thread_updated", { thread_id: thread.id, phase: "waiting_agent" });
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                artifact_id: item.artifact.id,
+                server_rev: item.artifact.server_rev,
+                delivery: thread?.delivery,
+                created_at: now,
+              }),
+            );
+            return;
+          }
+        }
+
+        if (pathname.endsWith("/timeline") || pathname.endsWith("/read")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ messages: [], events: [], reads: [], participants: [] }));
+          return;
+        }
+
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+
+      let relPath = decodeURIComponent(pathname);
+      if (relPath === "/paintings/manifest.json") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end('{"count":1}');
+        return;
+      }
+      if (/^\/paintings\/(?:aic|cma|met|nga|ycba)-[0-9]{1,10}\.webp$/.test(relPath)) {
+        res.writeHead(200, { "Content-Type": "image/webp" });
+        res.end(FIXTURE_PAINTING_WEBP);
+        return;
+      }
+      if (relPath === "/") relPath = "/index.html";
+      const filePath = path.resolve(rootDir, `.${relPath}`);
+      fs.readFile(filePath, (err, content) => {
+        if (err) {
+          res.writeHead(404);
+          res.end("Not found");
+          return;
+        }
+        const ext = path.extname(filePath).toLowerCase();
+        res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+        res.end(content);
+      });
+    });
+
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        reset() {
+          data = makeInitialData();
+        },
+        setDelivery(threadId, delivery) {
+          const t = data.threads.find((item) => item.id === threadId);
+          if (t) t.delivery = delivery;
+          emitSse("delivery_updated", { thread_id: threadId, delivery });
+        },
+        closeAll() {
+          for (const res of sseClients) res.end();
+          sseClients.clear();
+          server.close();
+        },
+      });
+    });
+  });
+}
+
+async function runFormSubmitPauseSuite(browser) {
+  const mock = await startFormPauseMockServer(WEB_ROOT);
+  const profiles = [
+    { name: "desktop", viewport: { width: 1440, height: 900 }, hasTouch: false, isMobile: false },
+    { name: "ipad", viewport: { width: 1024, height: 1366 }, hasTouch: true, isMobile: false },
+    { name: "iphone", viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true },
+  ];
+
+  try {
+    for (const profile of profiles) {
+      mock.reset();
+      const context = await browser.newContext({
+        viewport: profile.viewport,
+        hasTouch: profile.hasTouch,
+        isMobile: profile.isMobile,
+        deviceScaleFactor: 2,
+      });
+      const page = await context.newPage();
+      const errors = [];
+      let captureConsoleErrors = false;
+      page.on("console", (msg) => {
+        if (captureConsoleErrors && msg.type() === "error") errors.push(msg.text());
+      });
+      page.on("pageerror", (err) => errors.push(err.message));
+
+      const press = async (locator) => {
+        if (profile.hasTouch) await locator.tap();
+        else await locator.click();
+      };
+
+      try {
+        await page.goto(mock.url, { waitUntil: "networkidle" });
+        await page.fill("#auth-password-input", "postbox");
+        await press(page.locator(".auth-submit-btn"));
+        await page.waitForSelector(".thread-row");
+        captureConsoleErrors = true;
+
+        if (profile.isMobile) {
+          await press(page.locator('[data-thread-id="t-pause-1"] .thread-row-main'));
+        }
+        await page.waitForSelector(".artifact-form");
+        assert.equal(await page.locator(".thread-detail-title").textContent(), "Form pause check 1");
+
+        // 1. Submit form 1 (moves out of inbox + SSE arrives immediately)
+        await press(page.locator(".confirm-item"));
+        await press(page.locator('.postbox-form button[type="submit"]'));
+
+        // At ~300 ms: form 1 MUST STILL be visible with "Answer sent.", delivery status, and "Stay"
+        await page.waitForTimeout(300);
+        assert.equal(
+          await page.locator(".thread-detail-title").textContent(),
+          "Form pause check 1",
+          `${profile.name}: form must remain visible at 300ms after submit`,
+        );
+        const status300 = await page.locator(".form-submit-status").textContent();
+        assert.ok(status300.includes("Answer sent."), `${profile.name}: missing Answer sent. at 300ms: ${status300}`);
+        assert.ok(
+          status300.includes("Sent, waiting for agent"),
+          `${profile.name}: missing delivery status at 300ms: ${status300}`,
+        );
+        assert.equal(await page.locator(".form-stay-btn").isVisible(), true, `${profile.name}: Stay button must be visible at 300ms`);
+        await auditLayoutAndTouch(page, `pause-holding-${profile.name}`, { requireTouchSize: profile.hasTouch });
+        await page.screenshot({ path: path.join(SHOTS_DIR, `20-pause-holding-${profile.name}.png`) });
+
+        // Emit live SSE delivery update during the hold and confirm still visible at ~900 ms
+        mock.setDelivery("t-pause-1", {
+          stage: "delivered",
+          artifact_id: "art-pause-1",
+          delivered_to_handle: "release-bot",
+          updated_at: Math.floor(Date.now() / 1000),
+        });
+        await page.waitForTimeout(600);
+        assert.equal(
+          await page.locator(".thread-detail-title").textContent(),
+          "Form pause check 1",
+          `${profile.name}: form must remain visible at 900ms after submit`,
+        );
+        const status900 = await page.locator(".form-submit-status").textContent();
+        assert.ok(
+          status900.includes("Delivered to release-bot"),
+          `${profile.name}: live delivery pill must update during hold at 900ms, got: ${status900}`,
+        );
+
+        // After > 1650 ms total without tapping Stay: advances cleanly to Form pause check 2 with "Answer sent." + "Back"
+        await page.waitForTimeout(850);
+        assert.equal(
+          await page.locator(".thread-detail-title").textContent(),
+          "Form pause check 2",
+          `${profile.name}: form must advance to next inbox thread after >1650ms`,
+        );
+        const noticeText = await page.locator("#notice-bar").textContent();
+        assert.ok(noticeText.includes("Answer sent."), `${profile.name}: notice must show Answer sent., got: ${noticeText}`);
+        assert.equal(await page.locator(".notice-back-btn").isVisible(), true, `${profile.name}: Back action must be visible`);
+        await auditLayoutAndTouch(page, `pause-released-${profile.name}`, { requireTouchSize: profile.hasTouch });
+
+        // Verify Back reopens submitted form 1, then return to Inbox -> form 2
+        await press(page.locator(".notice-back-btn"));
+        await page.waitForFunction(
+          () => document.querySelector(".thread-detail-title")?.textContent === "Form pause check 1",
+        );
+        if (profile.isMobile) {
+          await press(page.locator("#mobile-back-btn"));
+          await page.waitForSelector('[data-mail-filter="inbox"]');
+          await press(page.locator('[data-mail-filter="inbox"]'));
+          await page.waitForSelector('[data-thread-id="t-pause-2"] .thread-row-main');
+          await press(page.locator('[data-thread-id="t-pause-2"] .thread-row-main'));
+        } else {
+          await press(page.locator('[data-mail-filter="inbox"]'));
+        }
+        await page.waitForFunction(
+          () => document.querySelector(".thread-detail-title")?.textContent === "Form pause check 2",
+        );
+
+        // 2. Submit last inbox form (Form pause check 2) and tap Stay -> stays open past 2000 ms
+        await press(page.locator(".confirm-item"));
+        await press(page.locator('.postbox-form button[type="submit"]'));
+        await page.waitForTimeout(300);
+        assert.equal(
+          await page.locator(".thread-detail-title").textContent(),
+          "Form pause check 2",
+          `${profile.name}: last inbox form must stay visible at 300ms`,
+        );
+        await press(page.locator(".form-stay-btn"));
+        assert.equal(await page.locator(".form-stay-btn").count(), 0, `${profile.name}: Stay button must hide after Stay`);
+        await page.waitForTimeout(2100);
+        assert.equal(
+          await page.locator(".thread-detail-title").textContent(),
+          "Form pause check 2",
+          `${profile.name}: tapping Stay must keep form open past 2000ms`,
+        );
+        assert.equal(
+          await page.locator(".form-submit-status").getAttribute("data-after-send"),
+          "staying",
+          `${profile.name}: form status must reflect staying state`,
+        );
+        assert.deepEqual(errors, [], `${profile.name}: unexpected console/page errors: ${JSON.stringify(errors)}`);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    mock.closeAll();
+  }
+}
+
 async function main() {
   fs.mkdirSync(SHOTS_DIR, { recursive: true });
   const pw = await loadPlaywright();
@@ -1113,6 +1586,8 @@ async function main() {
     console.log("PASS: iPhone 390x844 touch (Mail, Agents rail + stream)");
     await runLiveAuthAndDeliverySuite(browser);
     console.log("PASS: Live Auth (Password Sign-In, Default PW dot, Live SSE Delivery transitions)");
+    await runFormSubmitPauseSuite(browser);
+    console.log("PASS: Form Submit Pause (Desktop 1440x900, iPad 1024x1366 touch, iPhone 390x844 touch)");
     console.log(`Screenshots saved to ${SHOTS_DIR}`);
   } finally {
     await browser.close();

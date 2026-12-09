@@ -29,6 +29,9 @@ import {
   renderMarkdownFragment,
 } from "./renderers.js";
 import {
+  AFTER_SEND_LATE_MS,
+  AFTER_SEND_SCROLL_SLACK_PX,
+  AFTER_SEND_WAIT_MS,
   DEFAULT_LIST_WIDTH,
   MAIL_FILTERS,
   MAX_LIST_WIDTH,
@@ -39,6 +42,7 @@ import {
   clampListWidth,
   createInitialState,
   formatDeliveryStatus,
+  heldThreadId,
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
@@ -313,6 +317,12 @@ async function applyPendingDeepLink() {
 let pendingPurgeId = null;
 let mintedSecret = null;
 let lastDetailSig = null;
+let lastRenderedDetailThreadId = null;
+let afterSendTimer = null;
+let afterSendScrollBaseline = null;
+let formSubmitInFlightThreadId = null;
+let pendingSseRefresh = false;
+let pendingSseNeedsActivity = false;
 
 let adminState = {
   tag: "Idle",
@@ -609,9 +619,93 @@ function syncComposerModal() {
   }
 }
 
+function currentDetailScrollY() {
+  return (dom.detailPane?.scrollTop || 0) + (window.scrollY || 0);
+}
+
+function clearAfterSendTimer() {
+  if (afterSendTimer !== null) {
+    window.clearTimeout(afterSendTimer);
+    afterSendTimer = null;
+  }
+  afterSendScrollBaseline = null;
+}
+
+function stayOnForm(threadId) {
+  clearAfterSendTimer();
+  if (state.afterSend.tag !== "Holding") return;
+  if (threadId && state.afterSend.threadId !== threadId) return;
+  const targetId = state.afterSend.threadId;
+  dispatch({ type: "AFTER_SEND_STAY", threadId: targetId });
+  if (state.notice.tag === "Info" && state.notice.undo?.kind === "after_send_stay") {
+    dispatch({ type: "NOTICE_INFO", text: "Answer sent." });
+  }
+}
+
+function reopenSubmittedThread(threadId) {
+  const thread = state.threads.find((t) => t.id === threadId);
+  if (!thread) {
+    dispatch({ type: "NOTICE_CLEAR" });
+    return;
+  }
+  if (isWideViewport()) {
+    const filter = mailFilterOfThread(thread);
+    dispatch({ type: "NAVIGATE_MAIL", filter });
+    dispatch({ type: "SELECT_THREAD", id: threadId });
+  } else {
+    dispatch({ type: "OPEN_THREAD", id: threadId });
+  }
+  dispatch({ type: "NOTICE_CLEAR" });
+}
+
+function scheduleAfterSendRelease(threadId, submittedAt) {
+  clearAfterSendTimer();
+  afterSendScrollBaseline = currentDetailScrollY();
+  afterSendTimer = window.setTimeout(() => {
+    afterSendTimer = null;
+    if (state.afterSend.tag !== "Holding" || state.afterSend.threadId !== threadId) return;
+    if (
+      document.visibilityState === "hidden" ||
+      Date.now() - submittedAt > AFTER_SEND_WAIT_MS + AFTER_SEND_LATE_MS
+    ) {
+      stayOnForm(threadId);
+      return;
+    }
+    dispatch({ type: "AFTER_SEND_RELEASE", threadId });
+    dispatch({
+      type: "NOTICE_INFO",
+      text: "Answer sent.",
+      undo: { kind: "reopen_thread", threadId },
+    });
+  }, AFTER_SEND_WAIT_MS);
+}
+
+function syncFormAfterSendDom() {
+  const formEl = dom.mainContent?.querySelector(".artifact-form");
+  if (!formEl) return;
+  const statusEl = formEl.querySelector(".form-submit-status");
+  if (statusEl && state.afterSend.tag === "Staying") {
+    statusEl.dataset.afterSend = "staying";
+  }
+  const stayBtn = formEl.querySelector(".form-stay-btn");
+  if (stayBtn && state.afterSend.tag !== "Holding") {
+    stayBtn.remove();
+  }
+}
+
 function dispatch(action) {
   const prev = state;
   state = reduce(state, action);
+
+  if (prev.afterSend.tag === "Holding" && state.afterSend.tag !== "Holding") {
+    clearAfterSendTimer();
+    if (state.notice.tag === "Info" && state.notice.undo?.kind === "after_send_stay") {
+      state =
+        state.afterSend.tag === "Staying"
+          ? reduce(state, { type: "NOTICE_INFO", text: "Answer sent." })
+          : reduce(state, { type: "NOTICE_CLEAR" });
+    }
+  }
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);
@@ -656,6 +750,10 @@ function dispatch(action) {
   render();
   syncCalm();
 
+  if (state.afterSend.tag === "Holding" && prev.afterSend !== state.afterSend) {
+    scheduleAfterSendRelease(state.afterSend.threadId, state.afterSend.submittedAt);
+  }
+
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
     void loadAdminConsoleData();
   }
@@ -674,10 +772,12 @@ function dispatch(action) {
 function syncCalm() {
   const counts = mailFilterCounts(state.threads, state.trashedThreads);
   const filter = activeMailFilter(state);
+  const hasHeldThread = Boolean(heldThreadId(state) && activeThreadOf(state));
   const shouldShow =
     (state.view.tag === "Mail" || (isWideViewport() && state.view.tag === "Thread")) &&
     filter === "inbox" &&
     counts.inbox === 0 &&
+    !hasHeldThread &&
     state.sync.tag !== "AuthRequired";
   calm.sync(shouldShow, state.calm.tag);
 }
@@ -1018,6 +1118,10 @@ async function refreshActivity() {
 async function refreshThreads() {
   try {
     const threads = await api.listThreads();
+    if (formSubmitInFlightThreadId !== null) {
+      pendingSseRefresh = true;
+      return;
+    }
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
     // If HTTP succeeded while the sync indicator was Offline/Error/Reconnecting, heal it immediately.
@@ -1103,9 +1207,20 @@ let sseRefreshNeedsActivity = false;
 
 function scheduleSseRefresh(needsActivity) {
   if (needsActivity) sseRefreshNeedsActivity = true;
+  if (formSubmitInFlightThreadId !== null) {
+    pendingSseRefresh = true;
+    if (needsActivity) pendingSseNeedsActivity = true;
+    return;
+  }
   if (sseRefreshTimer !== null) return;
   sseRefreshTimer = window.setTimeout(() => {
     sseRefreshTimer = null;
+    if (formSubmitInFlightThreadId !== null) {
+      pendingSseRefresh = true;
+      if (sseRefreshNeedsActivity) pendingSseNeedsActivity = true;
+      sseRefreshNeedsActivity = false;
+      return;
+    }
     const includeActivity = sseRefreshNeedsActivity;
     sseRefreshNeedsActivity = false;
     void refreshThreads();
@@ -1351,6 +1466,22 @@ function renderHeader() {
       undoBtn.type = "button";
       undoBtn.addEventListener("click", () => void runRestoreThreads(undoIds));
       actions.append(undoBtn);
+    } else if (
+      state.notice.tag === "Info" &&
+      state.notice.undo?.kind === "after_send_stay" &&
+      state.afterSend.tag === "Holding"
+    ) {
+      const targetId = state.notice.undo.threadId;
+      const stayBtn = el("button", "btn btn-secondary notice-undo-btn notice-stay-btn", "Stay");
+      stayBtn.type = "button";
+      stayBtn.addEventListener("click", () => stayOnForm(targetId));
+      actions.append(stayBtn);
+    } else if (state.notice.tag === "Info" && state.notice.undo?.kind === "reopen_thread") {
+      const targetId = state.notice.undo.threadId;
+      const backBtn = el("button", "btn btn-secondary notice-undo-btn notice-back-btn", "Back");
+      backBtn.type = "button";
+      backBtn.addEventListener("click", () => reopenSubmittedThread(targetId));
+      actions.append(backBtn);
     } else if (state.notice.tag === "Info" && state.notice.undo?.kind === "reload_ui") {
       const reloadBtn = el("button", "btn btn-primary notice-undo-btn", "Refresh now");
       reloadBtn.type = "button";
@@ -1602,17 +1733,21 @@ function renderArtifactForThread(thread) {
   }
 
   if (art.kind === "form") {
+    const formAfterSend = heldThreadId(state) === thread.id ? state.afterSend : { tag: "Idle" };
     return renderFormArtifact(art, {
       delivery: thread.delivery || null,
       hideWaitingHumanPill: true,
+      afterSend: formAfterSend,
+      onStay: () => stayOnForm(thread.id),
       onSubmit: async (payload) => {
+        formSubmitInFlightThreadId = thread.id;
         try {
           const submitPayload = {
             ...payload,
             artifact_rev: payload.artifact_rev ?? artifactRev,
           };
-          const formCardEl = dom.mainContent?.querySelector(".artifact-form");
           const result = await api.submitArtifactAnswers(artifactId, submitPayload);
+          formSubmitInFlightThreadId = null;
           if (result.conflict) {
             const latest = state.threads.find((t) => t.id === thread.id) || thread;
             lastDetailSig = null;
@@ -1627,52 +1762,96 @@ function renderArtifactForThread(thread) {
               type: "NOTICE_ERROR",
               text: "This form changed before you submitted. Review the updated version and submit again.",
             });
+            if (pendingSseRefresh) {
+              const incAct = pendingSseNeedsActivity;
+              pendingSseRefresh = false;
+              pendingSseNeedsActivity = false;
+              scheduleSseRefresh(incAct);
+            }
             return;
           }
 
-          const ditherAnim = formCardEl
-            ? playDitherSend(formCardEl, { direction: "send-up", durationMs: 360 })
-            : null;
-          const [freshArtifact] = await Promise.all([
-            loadNormalizedArtifact(artifactId).catch(() => null),
-            refreshThreads(),
-            ditherAnim ? ditherAnim.promise : Promise.resolve(),
-          ]);
-
-          const latest = state.threads.find((t) => t.id === thread.id) || result.thread || thread;
-          const submittedAt =
-            result.answer?.created_at ?? freshArtifact?.submittedAt ?? Math.floor(Date.now() / 1000);
+          const shouldHold =
+            (state.view.tag === "Mail" && state.view.filter === "inbox") ||
+            (state.view.tag === "Thread" && state.lastMailFilter === "inbox");
+          const submittedMs = Date.now();
+          const submittedAt = result.answer?.created_at ?? Math.floor(submittedMs / 1000);
+          const latestBeforeRefresh = state.threads.find((t) => t.id === thread.id) || result.thread || thread;
           const nextDelivery =
             result.delivery ??
             result.thread?.delivery ??
-            latest.delivery ?? {
+            latestBeforeRefresh.delivery ?? {
               stage: "sent",
               artifact_id: artifactId,
               updated_at: submittedAt,
             };
-          const nextArtifact = freshArtifact
-            ? { ...freshArtifact, submittedAt, conflict: null }
-            : {
-                ...(latest.artifact || art),
-                server_rev: result.server_rev,
-                answers: { ...payload.answers },
-                submittedAt,
-                conflict: null,
-              };
+          const immediateArtifact = {
+            ...(latestBeforeRefresh.artifact || art),
+            server_rev: result.server_rev ?? latestBeforeRefresh.artifact?.server_rev ?? art.server_rev,
+            answers: { ...payload.answers },
+            submittedAt,
+            conflict: null,
+          };
+
+          if (shouldHold) {
+            dispatch({ type: "AFTER_SEND_HOLD", threadId: thread.id, submittedAt: submittedMs });
+            dispatch({
+              type: "NOTICE_INFO",
+              text: "Answer sent.",
+              undo: { kind: "after_send_stay", threadId: thread.id },
+            });
+          } else {
+            dispatch({ type: "NOTICE_INFO", text: "Answer sent." });
+          }
+
           lastDetailSig = null;
           dispatch({
             type: "THREAD_UPSERT",
             thread: {
-              ...latest,
+              ...latestBeforeRefresh,
               ...(result.thread || {}),
               delivery: nextDelivery,
               artifact_id: artifactId,
-              artifact: nextArtifact,
+              artifact: immediateArtifact,
             },
           });
-          dispatch({ type: "NOTICE_CLEAR" });
+
+          pendingSseRefresh = false;
+          pendingSseNeedsActivity = false;
+          const [freshArtifact] = await Promise.all([
+            loadNormalizedArtifact(artifactId).catch(() => null),
+            refreshThreads(),
+          ]);
+
+          if (freshArtifact) {
+            const latest = state.threads.find((t) => t.id === thread.id);
+            if (latest) {
+              const mergedDelivery =
+                latest.delivery && latest.delivery.stage !== "waiting_human"
+                  ? latest.delivery
+                  : nextDelivery;
+              lastDetailSig = null;
+              dispatch({
+                type: "THREAD_UPSERT",
+                thread: {
+                  ...latest,
+                  delivery: mergedDelivery,
+                  artifact_id: artifactId,
+                  artifact: { ...freshArtifact, submittedAt, conflict: null },
+                },
+              });
+            }
+          }
+          uiVersion.flushPendingIfIdle();
         } catch (err) {
+          formSubmitInFlightThreadId = null;
           dispatch({ type: "NOTICE_ERROR", text: err?.message || "Form submission failed." });
+          if (pendingSseRefresh) {
+            const incAct = pendingSseNeedsActivity;
+            pendingSseRefresh = false;
+            pendingSseNeedsActivity = false;
+            scheduleSseRefresh(incAct);
+          }
         }
       },
       onReload: async () => {
@@ -2121,8 +2300,25 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     wrap.append(composer);
   }
 
+  const sameThread =
+    lastRenderedDetailThreadId === thread.id && Boolean(dom.mainContent.querySelector(".thread-detail"));
+  const savedPaneScroll = sameThread && dom.detailPane ? dom.detailPane.scrollTop : null;
+  const savedWinScroll = sameThread ? window.scrollY : null;
+  lastRenderedDetailThreadId = thread.id;
   dom.mainContent.replaceChildren(wrap);
-  animateEnter(wrap, { variant: "fade-up", durationMs: 160 });
+  if (sameThread) {
+    if (savedPaneScroll !== null && dom.detailPane) {
+      dom.detailPane.scrollTop = savedPaneScroll;
+    }
+    if (savedWinScroll !== null && window.scrollY !== savedWinScroll) {
+      window.scrollTo(window.scrollX, savedWinScroll);
+    }
+    if (state.afterSend.tag === "Holding") {
+      afterSendScrollBaseline = currentDetailScrollY();
+    }
+  } else {
+    animateEnter(wrap, { variant: "fade-up", durationMs: 160 });
+  }
 }
 
 function makeBrandMarkSvg(size = 28) {
@@ -2339,7 +2535,13 @@ function renderWorkspaceQueueOrThread() {
   const wide = isWideViewport();
   const filter = activeMailFilter(state);
   const list = visibleThreads(state);
-  const inboxZero = filter === "inbox" && list.length === 0;
+  const active = activeThreadOf(state);
+  const hasHeldThread = Boolean(heldThreadId(state) && active);
+  const inboxZero =
+    filter === "inbox" &&
+    list.length === 0 &&
+    !hasHeldThread &&
+    !(state.view.tag === "Thread" && !wide);
 
   // Full-bleed quiet calm watercolor when Inbox has zero items (desktop AND mobile).
   if (inboxZero) {
@@ -2351,21 +2553,12 @@ function renderWorkspaceQueueOrThread() {
     dom.mainContent.replaceChildren();
     dom.mainContent.hidden = true;
     lastDetailSig = "calm";
+    lastRenderedDetailThreadId = null;
     calm.renderInto(dom.calmMount, state.calm);
     return;
   }
 
-  if (wide) {
-    dom.workspacePane.classList.add("is-split");
-    dom.listPane.hidden = false;
-    dom.detailPane.hidden = false;
-    renderThreadList(filter);
-
-    dom.calmMount.hidden = true;
-    dom.calmMount.replaceChildren();
-    dom.mainContent.hidden = false;
-
-    const thread = activeThreadOf(state);
+  const syncDetailPaneForThread = (thread, { showBackButton, isWide }) => {
     const sig = {
       kind: "thread",
       id: thread?.id || null,
@@ -2376,9 +2569,11 @@ function renderWorkspaceQueueOrThread() {
       delivery: thread?.delivery || null,
       trashed_at: thread?.trashed_at || null,
       purge: pendingPurgeId,
-      wide: true,
+      afterSendTag: state.afterSend.tag,
+      afterSendThreadId: heldThreadId(state),
+      wide: isWide,
     };
-    const unchanged =
+    const coreUnchanged =
       lastDetailSig &&
       typeof lastDetailSig === "object" &&
       lastDetailSig.kind === sig.kind &&
@@ -2391,10 +2586,37 @@ function renderWorkspaceQueueOrThread() {
       lastDetailSig.trashed_at === sig.trashed_at &&
       lastDetailSig.purge === sig.purge &&
       lastDetailSig.wide === sig.wide;
+    if (
+      coreUnchanged &&
+      lastDetailSig.afterSendTag === "Holding" &&
+      sig.afterSendTag === "Staying" &&
+      lastDetailSig.afterSendThreadId === sig.afterSendThreadId
+    ) {
+      lastDetailSig = sig;
+      syncFormAfterSendDom();
+      return;
+    }
+    const unchanged =
+      coreUnchanged &&
+      lastDetailSig.afterSendTag === sig.afterSendTag &&
+      lastDetailSig.afterSendThreadId === sig.afterSendThreadId;
     if (!unchanged) {
       lastDetailSig = sig;
-      renderThreadDetailIntoMain(thread, { showBackButton: false });
+      renderThreadDetailIntoMain(thread, { showBackButton });
     }
+  };
+
+  if (wide) {
+    dom.workspacePane.classList.add("is-split");
+    dom.listPane.hidden = false;
+    dom.detailPane.hidden = false;
+    renderThreadList(filter);
+
+    dom.calmMount.hidden = true;
+    dom.calmMount.replaceChildren();
+    dom.mainContent.hidden = false;
+
+    syncDetailPaneForThread(active, { showBackButton: false, isWide: true });
     return;
   }
 
@@ -2406,8 +2628,7 @@ function renderWorkspaceQueueOrThread() {
     dom.calmMount.hidden = true;
     dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
-    lastDetailSig = null;
-    renderThreadDetailIntoMain(activeThreadOf(state), { showBackButton: true });
+    syncDetailPaneForThread(active, { showBackButton: true, isWide: false });
     return;
   }
 
@@ -2416,6 +2637,7 @@ function renderWorkspaceQueueOrThread() {
   dom.calmMount.hidden = true;
   dom.calmMount.replaceChildren();
   lastDetailSig = null;
+  lastRenderedDetailThreadId = null;
   renderThreadList(filter);
 }
 
@@ -3391,6 +3613,42 @@ darkMedia.addEventListener("change", () => {
 window.addEventListener("hashchange", () => {
   pendingDeepLink = parseDeepLink();
   void applyPendingDeepLink();
+});
+
+function onDetailScroll() {
+  if (state.afterSend.tag !== "Holding" || afterSendScrollBaseline === null) return;
+  if (Math.abs(currentDetailScrollY() - afterSendScrollBaseline) > AFTER_SEND_SCROLL_SLACK_PX) {
+    stayOnForm(state.afterSend.threadId);
+  }
+}
+
+function onMainFormInteract(e) {
+  if (state.afterSend.tag !== "Holding") return;
+  const target = e.target instanceof Element ? e.target : null;
+  if (!target || target.closest(".form-stay-btn")) return;
+  if (target.closest(".artifact-form, .forum-composer")) {
+    stayOnForm(state.afterSend.threadId);
+  }
+}
+
+dom.detailPane?.addEventListener("scroll", onDetailScroll, { passive: true });
+window.addEventListener("scroll", onDetailScroll, { passive: true });
+dom.mainContent?.addEventListener("input", onMainFormInteract);
+dom.mainContent?.addEventListener("change", onMainFormInteract);
+dom.mainContent?.addEventListener("focusin", onMainFormInteract);
+dom.mainContent?.addEventListener("click", (e) => {
+  if (state.afterSend.tag !== "Holding") return;
+  const target = e.target instanceof Element ? e.target : null;
+  if (!target || target.closest(".form-stay-btn") || target.closest('button[type="submit"]')) return;
+  if (target.closest(".artifact-form, .forum-composer")) {
+    stayOnForm(state.afterSend.threadId);
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && state.afterSend.tag === "Holding") {
+    stayOnForm(state.afterSend.threadId);
+  }
 });
 
 guardScrollTaps(dom.listContent);

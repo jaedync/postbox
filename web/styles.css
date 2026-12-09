@@ -520,6 +520,11 @@ select {
   flex: none;
 }
 
+.notice-undo-btn,
+.notice-dismiss {
+  min-width: var(--ctrl-h);
+}
+
 .notice-bar.is-info {
   background: var(--ok-bg);
   color: var(--ok-fg);
@@ -3558,7 +3563,33 @@ mark.find-mark.is-current {
 }
 
 .form-actions {
-  padding-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding-top: 8px;
+}
+
+.form-submit-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--ok-fg);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.form-submit-check {
+  flex: none;
+}
+
+.form-submit-confirm {
+  font-weight: 600;
+}
+
+.form-stay-btn {
+  min-width: var(--ctrl-h);
 }
 
 /* Diff viewer */

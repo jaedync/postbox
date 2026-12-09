@@ -637,3 +637,91 @@ test("adversarial regressions: c++ fence, empty heading, deeply nested callouts,
     globalThis.document = prevDoc;
   }
 });
+
+test("renderFormArtifact renders inline Answer sent confirmation, live delivery status, and Stay button at form action bar", () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const formArt = {
+      id: "art-form-hold",
+      kind: "form",
+      server_rev: 2,
+      submittedAt: 1700000000,
+      fields: [{ id: "confirm", kind: "confirm", label: "Approval", required: true }],
+      answers: { confirm: true },
+    };
+
+    // 1. Holding state: shows Answer sent., live delivery pill, and clickable Stay button inside .form-actions
+    let stayed = 0;
+    const holdingEl = renderFormArtifact(formArt, {
+      delivery: { stage: "sent" },
+      hideWaitingHumanPill: true,
+      afterSend: { tag: "Holding", threadId: "t-1", submittedAt: 1000 },
+      onStay: () => {
+        stayed += 1;
+      },
+    });
+    const holdingActions = walkFake(holdingEl).find((n) => (n.className || "").includes("form-actions"));
+    assert.ok(holdingActions, "form must render .form-actions");
+    const holdingStatus = walkFake(holdingActions).find((n) => (n.className || "").includes("form-submit-status"));
+    assert.ok(holdingStatus, "Holding state must render .form-submit-status inside .form-actions");
+    assert.equal(holdingStatus.dataset.afterSend, "holding");
+    const holdingText = collectFakeText(holdingStatus);
+    assert.ok(holdingText.includes("Answer sent."), `Expected Answer sent. in status, got: ${holdingText}`);
+    assert.ok(
+      holdingText.includes("Sent, waiting for agent"),
+      `Expected live delivery label in status, got: ${holdingText}`,
+    );
+    const stayBtn = walkFake(holdingActions).find((n) => (n.className || "").includes("form-stay-btn"));
+    assert.ok(stayBtn, "Holding state must render .form-stay-btn inside .form-actions");
+    assert.equal(stayBtn.textContent, "Stay");
+    stayBtn.listeners.get("click")?.();
+    assert.equal(stayed, 1, "Clicking Stay must invoke onStay");
+
+    // 2. Holding state with live SSE delivered/picked_up delivery updates
+    const deliveredEl = renderFormArtifact(formArt, {
+      delivery: { stage: "delivered", delivered_to_handle: "release-bot" },
+      hideWaitingHumanPill: true,
+      afterSend: { tag: "Holding", threadId: "t-1", submittedAt: 1000 },
+    });
+    const deliveredActions = walkFake(deliveredEl).find((n) => (n.className || "").includes("form-actions"));
+    assert.ok(collectFakeText(deliveredActions).includes("Delivered to release-bot"));
+
+    // 3. Staying state: keeps Answer sent. and delivery status, omits Stay button
+    const stayingEl = renderFormArtifact(formArt, {
+      delivery: { stage: "picked_up", picked_up_by_handle: "release-bot" },
+      hideWaitingHumanPill: true,
+      afterSend: { tag: "Staying", threadId: "t-1" },
+    });
+    const stayingActions = walkFake(stayingEl).find((n) => (n.className || "").includes("form-actions"));
+    const stayingStatus = walkFake(stayingActions).find((n) => (n.className || "").includes("form-submit-status"));
+    assert.ok(stayingStatus, "Staying state must keep .form-submit-status");
+    assert.equal(stayingStatus.dataset.afterSend, "staying");
+    const stayingText = collectFakeText(stayingStatus);
+    assert.ok(stayingText.includes("Answer sent."));
+    assert.ok(stayingText.includes("Picked up by release-bot"));
+    assert.equal(
+      walkFake(stayingActions).some((n) => (n.className || "").includes("form-stay-btn")),
+      false,
+      "Staying state must omit Stay button",
+    );
+
+    // 4. Unsubmitted Idle form: omits .form-submit-status and .form-stay-btn
+    const idleEl = renderFormArtifact(
+      { ...formArt, submittedAt: null, answers: {} },
+      { delivery: { stage: "waiting_human" }, hideWaitingHumanPill: true, afterSend: { tag: "Idle" } },
+    );
+    assert.equal(
+      walkFake(idleEl).some((n) => (n.className || "").includes("form-submit-status")),
+      false,
+      "Unsubmitted Idle form must not show .form-submit-status",
+    );
+    assert.equal(
+      walkFake(idleEl).some((n) => (n.className || "").includes("form-stay-btn")),
+      false,
+      "Unsubmitted Idle form must not show .form-stay-btn",
+    );
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

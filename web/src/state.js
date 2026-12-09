@@ -1,5 +1,9 @@
 // Explicit closed UI state machine for Postbox Web PWA (Mail + Interactive Agents Workspace).
-// All view, mail filter, agents mode, calm watercolor, sync, palette, and notice lifecycles use tagged unions.
+// All view, mail filter, agents mode, calm watercolor, sync, palette, afterSend, and notice lifecycles use tagged unions.
+
+export const AFTER_SEND_WAIT_MS = 1500;
+export const AFTER_SEND_SCROLL_SLACK_PX = 48;
+export const AFTER_SEND_LATE_MS = 2000;
 
 export const MAIL_FILTERS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
 export const HUMAN_BUCKETS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
@@ -61,6 +65,47 @@ export function formatDeliveryStatus(delivery) {
   }
 }
 
+export function heldThreadId(state) {
+  const after = state?.afterSend;
+  return after && (after.tag === "Holding" || after.tag === "Staying") ? after.threadId : null;
+}
+
+export function transitionAfterSend(current, action) {
+  const cur =
+    current && typeof current === "object" && typeof current.tag === "string"
+      ? current
+      : { tag: "Idle" };
+  if (!action || typeof action.type !== "string") return cur;
+
+  switch (action.type) {
+    case "AFTER_SEND_HOLD": {
+      const threadId = typeof action.threadId === "string" ? action.threadId.trim() : "";
+      if (!threadId) return cur;
+      const submittedAt = Number.isFinite(Number(action.submittedAt))
+        ? Number(action.submittedAt)
+        : Date.now();
+      return { tag: "Holding", threadId, submittedAt };
+    }
+    case "AFTER_SEND_STAY": {
+      if (cur.tag !== "Holding") return cur;
+      if (action.threadId && cur.threadId !== action.threadId) return cur;
+      return { tag: "Staying", threadId: cur.threadId };
+    }
+    case "AFTER_SEND_RELEASE": {
+      if (cur.tag !== "Holding") return cur;
+      if (action.threadId && cur.threadId !== action.threadId) return cur;
+      return { tag: "Idle" };
+    }
+    case "AFTER_SEND_CLEAR": {
+      if (cur.tag === "Idle") return cur;
+      if (action.threadId && cur.threadId !== action.threadId) return cur;
+      return { tag: "Idle" };
+    }
+    default:
+      return cur;
+  }
+}
+
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
   return {
@@ -73,6 +118,7 @@ export function createInitialState(overrides = {}) {
     threadMessagesById: {},
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
+    afterSend: { tag: "Idle" },
     notice: { tag: "None" },
     palette: { tag: "Closed" },
     composerOpen: false,
@@ -241,6 +287,11 @@ export function activeThreadOf(state) {
     );
   }
   if (state.view.tag === "Mail") {
+    const heldId = heldThreadId(state);
+    if (heldId) {
+      const held = state.threads.find((t) => t.id === heldId && t.trashed_at == null);
+      if (held) return held;
+    }
     const list = visibleThreads(state);
     if (list.length === 0) return null;
     if (state.activeThreadId) {
@@ -265,6 +316,20 @@ function syncQueueSelection(next, preferActiveId = true) {
   const list = visibleThreads(next);
   const validIds = new Set(list.map((t) => t.id));
   const selectedIds = (next.selectedIds || []).filter((id) => validIds.has(id));
+
+  const heldId = heldThreadId(next);
+  if (heldId) {
+    const heldExists = next.threads.some((t) => t.id === heldId && t.trashed_at == null);
+    if (heldExists) {
+      const heldIdx = list.findIndex((t) => t.id === heldId);
+      return {
+        ...next,
+        selectedIndex: heldIdx >= 0 ? heldIdx : clampIndex(next.selectedIndex, list.length),
+        activeThreadId: heldId,
+        selectedIds,
+      };
+    }
+  }
 
   if (list.length === 0) {
     return {
@@ -330,9 +395,15 @@ export function reduce(state, action) {
             };
           })
         : [];
+      const heldId = heldThreadId(state);
+      const afterSend =
+        heldId && !threads.some((t) => t.id === heldId && t.trashed_at == null)
+          ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+          : state.afterSend;
       const next = {
         ...state,
         threads,
+        afterSend,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
       return syncQueueSelection(next, true);
@@ -372,9 +443,14 @@ export function reduce(state, action) {
           approval: action.approval ?? t.record?.approval ?? { pending: false, approved_by: null },
         },
       }));
+      const afterSend =
+        heldThreadId(state) === action.id && action.state?.phase === "snoozed"
+          ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+          : state.afterSend;
       const next = {
         ...state,
         threads,
+        afterSend,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
       return syncQueueSelection(next, true);
@@ -399,10 +475,15 @@ export function reduce(state, action) {
         state.view.tag === "Thread" && state.view.id === action.id
           ? { tag: "Mail", filter: state.lastMailFilter }
           : state.view;
+      const afterSend =
+        heldThreadId(state) === action.id
+          ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+          : state.afterSend;
       return syncQueueSelection(
         {
           ...state,
           view: nextView,
+          afterSend,
           threads,
           trashedThreads,
           selectedIds: state.selectedIds.filter((id) => id !== action.id),
@@ -432,10 +513,15 @@ export function reduce(state, action) {
         state.view.tag === "Thread" && state.view.id === action.id
           ? { tag: "Mail", filter: state.lastMailFilter }
           : state.view;
+      const afterSend =
+        heldThreadId(state) === action.id
+          ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+          : state.afterSend;
       return syncQueueSelection(
         {
           ...state,
           view: nextView,
+          afterSend,
           threads,
           trashedThreads,
           selectedIds: state.selectedIds.filter((id) => id !== action.id),
@@ -451,6 +537,7 @@ export function reduce(state, action) {
         ...state,
         view: { tag: "Mail", filter: nextFilter },
         lastMailFilter: nextFilter,
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
@@ -466,6 +553,7 @@ export function reduce(state, action) {
         return {
           ...state,
           view: { tag: "Agents" },
+          afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
           drawerOpen: false,
           palette: { tag: "Closed" },
           composerOpen: false,
@@ -477,6 +565,7 @@ export function reduce(state, action) {
         ...state,
         view: { tag: "Mail", filter: nextFilter },
         lastMailFilter: nextFilter,
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
@@ -492,6 +581,7 @@ export function reduce(state, action) {
       return {
         ...state,
         view: { tag: "Agents" },
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
@@ -525,8 +615,13 @@ export function reduce(state, action) {
       const list = visibleThreads(state);
       const idx = list.findIndex((t) => t.id === action.id);
       if (idx < 0) return state;
+      const afterSend =
+        heldThreadId(state) !== action.id
+          ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+          : state.afterSend;
       return {
         ...state,
+        afterSend,
         selectedIndex: idx,
         activeThreadId: action.id,
         drawerOpen: false,
@@ -545,10 +640,15 @@ export function reduce(state, action) {
           : found
             ? mailFilterOfThread(found)
             : state.lastMailFilter;
+      const afterSend =
+        heldThreadId(state) !== action.id
+          ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+          : state.afterSend;
       const next = {
         ...state,
         view: { tag: "Thread", id: action.id },
         lastMailFilter: nextFilter,
+        afterSend,
         activeThreadId: action.id,
         drawerOpen: false,
         palette: { tag: "Closed" },
@@ -566,6 +666,7 @@ export function reduce(state, action) {
       return {
         ...state,
         view: { tag: "Search", query: typeof action.query === "string" ? action.query : "" },
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
@@ -591,6 +692,7 @@ export function reduce(state, action) {
       return {
         ...state,
         view: { tag: "Settings" },
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
@@ -620,12 +722,23 @@ export function reduce(state, action) {
         const next = {
           ...state,
           view: { tag: "Mail", filter: state.lastMailFilter },
+          afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
           drawerOpen: false,
         };
         return syncQueueSelection(next, true);
       }
       if (state.selectedIds.length > 0) {
         return { ...state, selectedIds: [] };
+      }
+      if (state.afterSend.tag !== "Idle") {
+        return syncQueueSelection(
+          {
+            ...state,
+            afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
+            activeThreadId: null,
+          },
+          false,
+        );
       }
       return state;
     }
@@ -636,6 +749,7 @@ export function reduce(state, action) {
       const nextIdx = clampIndex(state.selectedIndex + (action.delta || 0), list.length);
       return {
         ...state,
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         selectedIndex: nextIdx,
         activeThreadId: list[nextIdx]?.id || null,
       };
@@ -647,6 +761,7 @@ export function reduce(state, action) {
       const nextIdx = clampIndex(action.index || 0, list.length);
       return {
         ...state,
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         selectedIndex: nextIdx,
         activeThreadId: list[nextIdx]?.id || null,
       };
@@ -764,7 +879,79 @@ export function reduce(state, action) {
       return { ...state, sync: { tag: "Live", cursor: Number(action.cursor) || 0 } };
 
     case "SYNC_AUTH_REQUIRED":
-      return { ...state, sync: { tag: "AuthRequired" } };
+      return {
+        ...state,
+        sync: { tag: "AuthRequired" },
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
+      };
+
+    case "AFTER_SEND_HOLD": {
+      const afterSend = transitionAfterSend(state.afterSend, action);
+      if (afterSend === state.afterSend) return state;
+      return syncQueueSelection({ ...state, afterSend }, true);
+    }
+
+    case "AFTER_SEND_STAY": {
+      const afterSend = transitionAfterSend(state.afterSend, action);
+      return afterSend === state.afterSend ? state : { ...state, afterSend };
+    }
+
+    case "AFTER_SEND_CLEAR": {
+      const afterSend = transitionAfterSend(state.afterSend, action);
+      if (afterSend === state.afterSend) return state;
+      return syncQueueSelection({ ...state, afterSend }, true);
+    }
+
+    case "AFTER_SEND_RELEASE": {
+      if (state.afterSend.tag !== "Holding") return state;
+      if (action.threadId && state.afterSend.threadId !== action.threadId) return state;
+      const releasedId = state.afterSend.threadId;
+      const afterSend = transitionAfterSend(state.afterSend, action);
+      const base = { ...state, afterSend };
+      const list = visibleThreads(base);
+
+      if (state.view.tag === "Thread") {
+        const remaining = list.filter((t) => t.id !== releasedId);
+        if (remaining.length > 0) {
+          const nextThread = remaining[clampIndex(state.selectedIndex, remaining.length)] || remaining[0];
+          const nextIdx = list.findIndex((t) => t.id === nextThread.id);
+          return {
+            ...base,
+            view: { tag: "Thread", id: nextThread.id },
+            activeThreadId: nextThread.id,
+            selectedIndex: nextIdx >= 0 ? nextIdx : 0,
+          };
+        }
+        return syncQueueSelection(
+          {
+            ...base,
+            view: { tag: "Mail", filter: state.lastMailFilter },
+            activeThreadId: null,
+            selectedIndex: 0,
+          },
+          false,
+        );
+      }
+
+      if (state.view.tag === "Mail") {
+        if (list.every((t) => t.id !== releasedId)) {
+          return syncQueueSelection({ ...base, activeThreadId: null }, false);
+        }
+        const remaining = list.filter((t) => t.id !== releasedId);
+        const nextThread = remaining[clampIndex(state.selectedIndex, remaining.length)] || remaining[0] || null;
+        if (nextThread) {
+          const nextIdx = list.findIndex((t) => t.id === nextThread.id);
+          return {
+            ...base,
+            selectedIndex: nextIdx >= 0 ? nextIdx : 0,
+            activeThreadId: nextThread.id,
+          };
+        }
+        return syncQueueSelection(base, true);
+      }
+
+      return base;
+    }
 
     case "SYNC_OFFLINE":
       return { ...state, sync: { tag: "Offline", error: String(action.error || "offline") } };

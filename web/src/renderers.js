@@ -987,11 +987,33 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
 }
 
 // 2. Interactive Form renderer with delivery status badge and optimistic server_rev conflict handling
+function makeStatusCheckSvg() {
+  if (typeof document.createElementNS !== "function") return null;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "form-submit-check");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M3.2 8.4L6.4 11.6L13 4.8");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "2.2");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.append(path);
+  return svg;
+}
+
 export function renderFormArtifact(
   artifact,
-  { delivery = null, hideWaitingHumanPill = false, onSubmit, onReload } = {},
+  { delivery = null, hideWaitingHumanPill = false, afterSend = null, onStay = null, onSubmit, onReload } = {},
 ) {
   const root = makeEl("section", "artifact artifact-form");
+  const afterSendTag =
+    afterSend?.tag === "Holding" || afterSend?.tag === "Staying" ? afterSend.tag : "Idle";
   const values = { ...(artifact.answers || {}) };
   for (const f of artifact.fields || []) {
     const fKind = f.kind ?? f.type;
@@ -1042,7 +1064,10 @@ export function renderFormArtifact(
   root.append(errorBox);
 
   const submittedBox = makeEl("div", "banner banner-ok");
-  submittedBox.hidden = !artifact.submittedAt || Boolean(deliveryInfo && deliveryInfo.stage !== "waiting_human");
+  submittedBox.hidden =
+    !artifact.submittedAt ||
+    afterSendTag !== "Idle" ||
+    Boolean(deliveryInfo && deliveryInfo.stage !== "waiting_human");
   if (artifact.submittedAt) {
     submittedBox.textContent = "Response recorded.";
   }
@@ -1163,9 +1188,43 @@ export function renderFormArtifact(
   }
 
   const actions = makeEl("div", "form-actions");
-  const submitBtn = makeEl("button", "btn btn-primary", "Submit answer");
+  const submitBtn = makeEl(
+    "button",
+    `btn ${afterSendTag === "Idle" ? "btn-primary" : "btn-secondary"}`,
+    "Submit answer",
+  );
   submitBtn.type = "submit";
   actions.append(submitBtn);
+
+  if (afterSendTag === "Holding" || afterSendTag === "Staying") {
+    const statusBox = makeEl("div", "form-submit-status");
+    statusBox.setAttribute("role", "status");
+    statusBox.setAttribute("aria-live", "polite");
+    statusBox.dataset.afterSend = afterSendTag.toLowerCase();
+
+    const checkIcon = makeStatusCheckSvg();
+    if (checkIcon) statusBox.append(checkIcon);
+    statusBox.append(makeEl("span", "form-submit-confirm", "Answer sent."));
+
+    if (deliveryInfo && deliveryInfo.stage !== "waiting_human") {
+      const dPill = makeEl(
+        "span",
+        `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`,
+        deliveryInfo.label,
+      );
+      dPill.dataset.deliveryStage = deliveryInfo.stage;
+      statusBox.append(dPill);
+    }
+
+    actions.append(statusBox);
+
+    if (afterSendTag === "Holding") {
+      const stayBtn = makeEl("button", "btn btn-secondary form-stay-btn", "Stay");
+      stayBtn.type = "button";
+      stayBtn.addEventListener("click", () => onStay?.());
+      actions.append(stayBtn);
+    }
+  }
   form.append(actions);
 
   form.addEventListener("submit", async (e) => {
