@@ -320,7 +320,7 @@ let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
 let afterSendTimer = null;
 let afterSendScrollBaseline = null;
-let formSubmitInFlightThreadId = null;
+const formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
 let pendingSseNeedsActivity = false;
 
@@ -632,9 +632,9 @@ function clearAfterSendTimer() {
 }
 
 function stayOnForm(threadId) {
-  clearAfterSendTimer();
   if (state.afterSend.tag !== "Holding") return;
   if (threadId && state.afterSend.threadId !== threadId) return;
+  clearAfterSendTimer();
   const targetId = state.afterSend.threadId;
   dispatch({ type: "AFTER_SEND_STAY", threadId: targetId });
   if (state.notice.tag === "Info" && state.notice.undo?.kind === "after_send_stay") {
@@ -680,6 +680,24 @@ function scheduleAfterSendRelease(threadId, submittedAt) {
   }, AFTER_SEND_WAIT_MS);
 }
 
+function deliverySigOf(delivery) {
+  if (!delivery || typeof delivery !== "object") return "";
+  return `${delivery.stage || ""}:${delivery.delivered_to_handle || ""}:${delivery.picked_up_by_handle || ""}:${delivery.handle || ""}`;
+}
+
+function artifactMetaSigOf(artifact) {
+  if (!artifact || typeof artifact !== "object") return "";
+  return `${artifact.id || ""}:${artifact.kind || ""}:${artifact.server_rev ?? ""}:${Boolean(artifact.conflict)}:${Boolean(artifact.submitFailed)}:${Boolean(artifact.reloaded)}:${artifact.submittedAt ?? ""}`;
+}
+
+function isFormInteractingInMain() {
+  const activeEl = document.activeElement;
+  if (activeEl instanceof Element && activeEl.closest(".artifact-form, .forum-composer")) {
+    return true;
+  }
+  return hasUnsavedFormDraft(document);
+}
+
 function syncFormAfterSendDom() {
   const formEl = dom.mainContent?.querySelector(".artifact-form");
   if (!formEl) return;
@@ -690,6 +708,72 @@ function syncFormAfterSendDom() {
   const stayBtn = formEl.querySelector(".form-stay-btn");
   if (stayBtn && state.afterSend.tag !== "Holding") {
     stayBtn.remove();
+  }
+}
+
+function syncThreadDeliveryDom(thread) {
+  syncFormAfterSendDom();
+  const detailEl = dom.mainContent?.querySelector(".thread-detail");
+  if (!detailEl || !thread) return;
+
+  const deliveryInfo = formatDeliveryStatus(thread.delivery);
+  const phaseStrip = detailEl.querySelector(".forum-phase-strip");
+  if (phaseStrip) {
+    if (thread.record?.approval?.approved_by === "human") {
+      let phaseTag = phaseStrip.querySelector(".phase-tag");
+      if (!phaseTag) {
+        phaseTag = el("span", "phase-tag phase-tag-ok", "Approved");
+        phaseStrip.prepend(phaseTag);
+      } else {
+        phaseTag.className = "phase-tag phase-tag-ok";
+        phaseTag.textContent = "Approved";
+      }
+    }
+    if (deliveryInfo) {
+      let pill = phaseStrip.querySelector(".delivery-pill");
+      if (!pill) {
+        pill = el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label);
+        phaseStrip.append(pill);
+      } else {
+        pill.className = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
+        pill.textContent = deliveryInfo.label;
+      }
+      pill.dataset.deliveryStage = deliveryInfo.stage;
+    }
+  }
+
+  const formEl = detailEl.querySelector(".artifact-form");
+  if (!formEl || !deliveryInfo || deliveryInfo.stage === "waiting_human") return;
+
+  let deliveryBar = formEl.querySelector(".form-delivery-bar");
+  if (!deliveryBar) {
+    deliveryBar = el("div", "form-delivery-bar");
+    deliveryBar.append(el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label));
+    formEl.prepend(deliveryBar);
+  } else {
+    const barPill = deliveryBar.querySelector(".delivery-pill");
+    if (barPill) {
+      barPill.className = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
+      barPill.textContent = deliveryInfo.label;
+    }
+  }
+  deliveryBar.dataset.deliveryStage = deliveryInfo.stage;
+
+  const statusEl = formEl.querySelector(".form-submit-status");
+  if (statusEl) {
+    let statusPill = statusEl.querySelector(".form-submit-delivery");
+    if (!statusPill) {
+      statusPill = el(
+        "span",
+        `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`,
+        deliveryInfo.label,
+      );
+      statusEl.append(statusPill);
+    } else {
+      statusPill.className = `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`;
+      statusPill.textContent = deliveryInfo.label;
+    }
+    statusPill.dataset.deliveryStage = deliveryInfo.stage;
   }
 }
 
@@ -1118,7 +1202,7 @@ async function refreshActivity() {
 async function refreshThreads() {
   try {
     const threads = await api.listThreads();
-    if (formSubmitInFlightThreadId !== null) {
+    if (formSubmitsInFlight.size > 0) {
       pendingSseRefresh = true;
       return;
     }
@@ -1207,7 +1291,7 @@ let sseRefreshNeedsActivity = false;
 
 function scheduleSseRefresh(needsActivity) {
   if (needsActivity) sseRefreshNeedsActivity = true;
-  if (formSubmitInFlightThreadId !== null) {
+  if (formSubmitsInFlight.size > 0) {
     pendingSseRefresh = true;
     if (needsActivity) pendingSseNeedsActivity = true;
     return;
@@ -1215,7 +1299,7 @@ function scheduleSseRefresh(needsActivity) {
   if (sseRefreshTimer !== null) return;
   sseRefreshTimer = window.setTimeout(() => {
     sseRefreshTimer = null;
-    if (formSubmitInFlightThreadId !== null) {
+    if (formSubmitsInFlight.size > 0) {
       pendingSseRefresh = true;
       if (sseRefreshNeedsActivity) pendingSseNeedsActivity = true;
       sseRefreshNeedsActivity = false;
@@ -1263,13 +1347,7 @@ function reconnectEvents() {
       }
     },
     onEvent: (_payload, eventName) => {
-      if (
-        eventName === "form_answered" ||
-        eventName === "delivery_updated" ||
-        eventName === "thread_read" ||
-        eventName === "thread_reply" ||
-        eventName === "thread_updated"
-      ) {
+      if ((eventName === "thread_read" || eventName === "thread_reply") && !isFormInteractingInMain()) {
         lastDetailSig = null;
       }
       if (eventName === "peer_updated" || eventName === "peer_activity") {
@@ -1740,14 +1818,17 @@ function renderArtifactForThread(thread) {
       afterSend: formAfterSend,
       onStay: () => stayOnForm(thread.id),
       onSubmit: async (payload) => {
-        formSubmitInFlightThreadId = thread.id;
+        if (state.afterSend.tag === "Holding" && state.afterSend.threadId === thread.id) {
+          stayOnForm(thread.id);
+        }
+        formSubmitsInFlight.add(thread.id);
         try {
           const submitPayload = {
             ...payload,
             artifact_rev: payload.artifact_rev ?? artifactRev,
           };
           const result = await api.submitArtifactAnswers(artifactId, submitPayload);
-          formSubmitInFlightThreadId = null;
+          formSubmitsInFlight.delete(thread.id);
           if (result.conflict) {
             const latest = state.threads.find((t) => t.id === thread.id) || thread;
             lastDetailSig = null;
@@ -1755,14 +1836,19 @@ function renderArtifactForThread(thread) {
               type: "THREAD_UPSERT",
               thread: {
                 ...latest,
-                artifact: { ...(latest.artifact || art), conflict: { server_rev: result.server_rev } },
+                artifact: {
+                  ...(latest.artifact || art),
+                  conflict: { server_rev: result.server_rev },
+                  submitFailed: false,
+                  reloaded: false,
+                },
               },
             });
             dispatch({
               type: "NOTICE_ERROR",
               text: "This form changed before you submitted. Review the updated version and submit again.",
             });
-            if (pendingSseRefresh) {
+            if (pendingSseRefresh && formSubmitsInFlight.size === 0) {
               const incAct = pendingSseNeedsActivity;
               pendingSseRefresh = false;
               pendingSseNeedsActivity = false;
@@ -1772,8 +1858,12 @@ function renderArtifactForThread(thread) {
           }
 
           const shouldHold =
-            (state.view.tag === "Mail" && state.view.filter === "inbox") ||
-            (state.view.tag === "Thread" && state.lastMailFilter === "inbox");
+            (state.view.tag === "Mail" &&
+              state.view.filter === "inbox" &&
+              activeThreadOf(state)?.id === thread.id) ||
+            (state.view.tag === "Thread" &&
+              state.view.id === thread.id &&
+              state.lastMailFilter === "inbox");
           const submittedMs = Date.now();
           const submittedAt = result.answer?.created_at ?? Math.floor(submittedMs / 1000);
           const latestBeforeRefresh = state.threads.find((t) => t.id === thread.id) || result.thread || thread;
@@ -1791,6 +1881,8 @@ function renderArtifactForThread(thread) {
             answers: { ...payload.answers },
             submittedAt,
             conflict: null,
+            submitFailed: false,
+            reloaded: false,
           };
 
           if (shouldHold) {
@@ -1830,28 +1922,46 @@ function renderArtifactForThread(thread) {
                 latest.delivery && latest.delivery.stage !== "waiting_human"
                   ? latest.delivery
                   : nextDelivery;
-              lastDetailSig = null;
               dispatch({
                 type: "THREAD_UPSERT",
                 thread: {
                   ...latest,
                   delivery: mergedDelivery,
                   artifact_id: artifactId,
-                  artifact: { ...freshArtifact, submittedAt, conflict: null },
+                  artifact: {
+                    ...freshArtifact,
+                    submittedAt,
+                    conflict: null,
+                    submitFailed: false,
+                    reloaded: false,
+                  },
                 },
               });
             }
           }
           uiVersion.flushPendingIfIdle();
         } catch (err) {
-          formSubmitInFlightThreadId = null;
+          formSubmitsInFlight.delete(thread.id);
+          const latest = state.threads.find((t) => t.id === thread.id);
+          if (latest && (heldThreadId(state) === thread.id || latest.artifact?.submittedAt)) {
+            lastDetailSig = null;
+            dispatch({
+              type: "THREAD_UPSERT",
+              thread: {
+                ...latest,
+                artifact: { ...(latest.artifact || art), submitFailed: true },
+              },
+            });
+          }
           dispatch({ type: "NOTICE_ERROR", text: err?.message || "Form submission failed." });
-          if (pendingSseRefresh) {
+          if (pendingSseRefresh && formSubmitsInFlight.size === 0) {
             const incAct = pendingSseNeedsActivity;
             pendingSseRefresh = false;
             pendingSseNeedsActivity = false;
             scheduleSseRefresh(incAct);
           }
+        } finally {
+          formSubmitsInFlight.delete(thread.id);
         }
       },
       onReload: async () => {
@@ -1861,9 +1971,14 @@ function renderArtifactForThread(thread) {
           const fresh = await loadNormalizedArtifact(reloadId);
           if (fresh) {
             const latest = state.threads.find((t) => t.id === thread.id) || thread;
+            lastDetailSig = null;
             dispatch({
               type: "THREAD_UPSERT",
-              thread: { ...latest, artifact_id: reloadId, artifact: fresh },
+              thread: {
+                ...latest,
+                artifact_id: reloadId,
+                artifact: { ...fresh, conflict: null, submitFailed: false, reloaded: true },
+              },
             });
             dispatch({ type: "NOTICE_CLEAR" });
           }
@@ -2317,6 +2432,12 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       afterSendScrollBaseline = currentDetailScrollY();
     }
   } else {
+    if (dom.detailPane) {
+      dom.detailPane.scrollTop = 0;
+    }
+    if (!isWideViewport() && window.scrollY > 0) {
+      window.scrollTo(window.scrollX, 0);
+    }
     animateEnter(wrap, { variant: "fade-up", durationMs: 160 });
   }
 }
@@ -2563,47 +2684,66 @@ function renderWorkspaceQueueOrThread() {
       kind: "thread",
       id: thread?.id || null,
       artifact: thread?.artifact || null,
+      artifactMetaSig: artifactMetaSigOf(thread?.artifact),
       messages: thread?.messages || null,
       events: thread?.events || null,
       record: thread?.record || null,
       delivery: thread?.delivery || null,
+      deliverySig: deliverySigOf(thread?.delivery),
       trashed_at: thread?.trashed_at || null,
       purge: pendingPurgeId,
       afterSendTag: state.afterSend.tag,
       afterSendThreadId: heldThreadId(state),
       wide: isWide,
     };
-    const coreUnchanged =
+    const sameMountedThread =
       lastDetailSig &&
       typeof lastDetailSig === "object" &&
       lastDetailSig.kind === sig.kind &&
       lastDetailSig.id === sig.id &&
-      lastDetailSig.artifact === sig.artifact &&
-      lastDetailSig.messages === sig.messages &&
-      lastDetailSig.events === sig.events &&
-      lastDetailSig.record === sig.record &&
-      lastDetailSig.delivery === sig.delivery &&
       lastDetailSig.trashed_at === sig.trashed_at &&
       lastDetailSig.purge === sig.purge &&
-      lastDetailSig.wide === sig.wide;
+      lastDetailSig.wide === sig.wide &&
+      Boolean(dom.mainContent.querySelector(".thread-detail"));
+    const structureUnchanged =
+      sameMountedThread &&
+      lastDetailSig.artifactMetaSig === sig.artifactMetaSig &&
+      lastDetailSig.messages === sig.messages &&
+      lastDetailSig.events === sig.events;
+    const coreUnchanged =
+      structureUnchanged &&
+      lastDetailSig.artifact === sig.artifact &&
+      lastDetailSig.record === sig.record &&
+      lastDetailSig.delivery === sig.delivery;
     if (
       coreUnchanged &&
-      lastDetailSig.afterSendTag === "Holding" &&
-      sig.afterSendTag === "Staying" &&
+      lastDetailSig.afterSendTag === sig.afterSendTag &&
       lastDetailSig.afterSendThreadId === sig.afterSendThreadId
     ) {
-      lastDetailSig = sig;
-      syncFormAfterSendDom();
       return;
     }
-    const unchanged =
-      coreUnchanged &&
-      lastDetailSig.afterSendTag === sig.afterSendTag &&
-      lastDetailSig.afterSendThreadId === sig.afterSendThreadId;
-    if (!unchanged) {
+    const afterSendTransitionSafeInPlace =
+      (lastDetailSig?.afterSendTag === sig.afterSendTag &&
+        lastDetailSig?.afterSendThreadId === sig.afterSendThreadId) ||
+      (lastDetailSig?.afterSendTag === "Holding" &&
+        sig.afterSendTag === "Staying" &&
+        lastDetailSig?.afterSendThreadId === sig.afterSendThreadId);
+    const onlyDeliveryOrAfterSendChanged =
+      structureUnchanged &&
+      afterSendTransitionSafeInPlace &&
+      (thread?.artifact?.kind === "form" || lastDetailSig.artifact === sig.artifact) &&
+      (state.afterSend.tag !== "Idle" ||
+        isFormInteractingInMain() ||
+        (lastDetailSig.artifact === sig.artifact &&
+          lastDetailSig.record === sig.record &&
+          lastDetailSig.deliverySig !== sig.deliverySig));
+    if (onlyDeliveryOrAfterSendChanged) {
       lastDetailSig = sig;
-      renderThreadDetailIntoMain(thread, { showBackButton });
+      syncThreadDeliveryDom(thread);
+      return;
     }
+    lastDetailSig = sig;
+    renderThreadDetailIntoMain(thread, { showBackButton });
   };
 
   if (wide) {

@@ -721,6 +721,39 @@ test("renderFormArtifact renders inline Answer sent confirmation, live delivery 
       false,
       "Unsubmitted Idle form must not show .form-stay-btn",
     );
+
+    // 5. L7: .form-submit-status must not duplicate aria-live (notice-bar is the single live region)
+    assert.equal(
+      holdingStatus.getAttribute("aria-live"),
+      null,
+      ".form-submit-status must not set aria-live to avoid duplicate announcements with #notice-bar",
+    );
+
+    // 6. H3: Conflict, failed re-submit, or reloaded form hides .form-submit-status and .form-stay-btn
+    for (const [label, patch] of [
+      ["conflict", { conflict: { server_rev: 3 } }],
+      ["submitFailed", { submitFailed: true }],
+      ["reloaded", { reloaded: true }],
+    ]) {
+      const hiddenEl = renderFormArtifact(
+        { ...formArt, ...patch },
+        {
+          delivery: { stage: "sent" },
+          hideWaitingHumanPill: true,
+          afterSend: { tag: "Staying", threadId: "t-1" },
+        },
+      );
+      assert.equal(
+        walkFake(hiddenEl).some((n) => (n.className || "").includes("form-submit-status")),
+        false,
+        `${label} must hide .form-submit-status`,
+      );
+      assert.equal(
+        walkFake(hiddenEl).some((n) => (n.className || "").includes("form-stay-btn")),
+        false,
+        `${label} must hide .form-stay-btn`,
+      );
+    }
   } finally {
     globalThis.document = prevDoc;
   }

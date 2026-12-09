@@ -1014,6 +1014,11 @@ export function renderFormArtifact(
   const root = makeEl("section", "artifact artifact-form");
   const afterSendTag =
     afterSend?.tag === "Holding" || afterSend?.tag === "Staying" ? afterSend.tag : "Idle";
+  const showAfterSend =
+    (afterSendTag === "Holding" || afterSendTag === "Staying") &&
+    !artifact.conflict &&
+    !artifact.submitFailed &&
+    !artifact.reloaded;
   const values = { ...(artifact.answers || {}) };
   for (const f of artifact.fields || []) {
     const fKind = f.kind ?? f.type;
@@ -1066,7 +1071,10 @@ export function renderFormArtifact(
   const submittedBox = makeEl("div", "banner banner-ok");
   submittedBox.hidden =
     !artifact.submittedAt ||
-    afterSendTag !== "Idle" ||
+    showAfterSend ||
+    Boolean(artifact.conflict) ||
+    Boolean(artifact.submitFailed) ||
+    Boolean(artifact.reloaded) ||
     Boolean(deliveryInfo && deliveryInfo.stage !== "waiting_human");
   if (artifact.submittedAt) {
     submittedBox.textContent = "Response recorded.";
@@ -1190,16 +1198,14 @@ export function renderFormArtifact(
   const actions = makeEl("div", "form-actions");
   const submitBtn = makeEl(
     "button",
-    `btn ${afterSendTag === "Idle" ? "btn-primary" : "btn-secondary"}`,
+    `btn ${showAfterSend ? "btn-secondary" : "btn-primary"}`,
     "Submit answer",
   );
   submitBtn.type = "submit";
   actions.append(submitBtn);
 
-  if (afterSendTag === "Holding" || afterSendTag === "Staying") {
+  if (showAfterSend) {
     const statusBox = makeEl("div", "form-submit-status");
-    statusBox.setAttribute("role", "status");
-    statusBox.setAttribute("aria-live", "polite");
     statusBox.dataset.afterSend = afterSendTag.toLowerCase();
 
     const checkIcon = makeStatusCheckSvg();

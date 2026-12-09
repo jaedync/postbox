@@ -696,6 +696,44 @@ test("mobile Thread view opened from inbox advances to next inbox thread or inbo
   assert.equal(activeThreadOf(s), null);
 });
 
+test("keyboard shortcuts during Holding/Staying target open held thread, never unseen inbox item, and L6 guards hold/trash", () => {
+  let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+
+  // L6: AFTER_SEND_HOLD ignores missing or trashed thread IDs
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "missing-thread", submittedAt: 1000 });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+
+  // Hold t-1 and move t-1 out of inbox so list[0] is now t-2
+  s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 50_000 });
+  s = reduce(s, {
+    type: "THREAD_PHASE_CHANGED",
+    id: "t-1",
+    state: { phase: "waiting_agent", target: "any" },
+    approval: { pending: false, approved_by: "human" },
+  });
+  assert.equal(visibleThreads(s)[0]?.id, "t-2");
+  assert.equal(activeThreadOf(s)?.id, "t-1");
+
+  // H1: s, Delete, Backspace, #, Enter must target held t-1, while x stays scoped to visible list (t-2)
+  assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
+  assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
+  assert.deepEqual(mapKeyToAction(s, { key: "Backspace" }), { type: "TRASH_REQUEST", id: "t-1" });
+  assert.deepEqual(mapKeyToAction(s, { key: "#" }), { type: "TRASH_REQUEST", id: "t-1" });
+  assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
+  assert.deepEqual(mapKeyToAction(s, { key: "x" }), { type: "BULK_TOGGLE", id: "t-2" });
+
+  // Same guarantee in Staying state
+  s = reduce(s, { type: "AFTER_SEND_STAY", threadId: "t-1" });
+  assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
+  assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
+
+  // L6: THREAD_UPSERT with trashed_at clears afterSend for held thread
+  const trashedT1 = { ...s.threads.find((t) => t.id === "t-1"), trashed_at: 9999 };
+  s = reduce(s, { type: "THREAD_UPSERT", thread: trashedT1 });
+  assert.deepEqual(s.afterSend, { tag: "Idle" });
+  assert.equal(activeThreadOf(s)?.id, "t-2");
+});
+
 test("state machine stays invariant under randomized action sequences (property check)", () => {
   const validViews = new Set(["Mail", "Thread", "Agents", "Search", "Settings"]);
   const validFilters = new Set(MAIL_FILTERS);

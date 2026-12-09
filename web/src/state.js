@@ -423,7 +423,12 @@ export function reduce(state, action) {
         const trashedThreads = exists
           ? updateThreadById(state.trashedThreads, action.thread.id, () => action.thread)
           : [action.thread, ...state.trashedThreads];
-        return syncQueueSelection({ ...state, trashedThreads }, true);
+        const threads = state.threads.filter((t) => t.id !== action.thread.id);
+        const afterSend =
+          heldThreadId(state) === action.thread.id
+            ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
+            : state.afterSend;
+        return syncQueueSelection({ ...state, threads, trashedThreads, afterSend }, true);
       }
       const exists = state.threads.some((t) => t.id === action.thread.id);
       const threads = exists
@@ -886,6 +891,10 @@ export function reduce(state, action) {
       };
 
     case "AFTER_SEND_HOLD": {
+      const existsActive = state.threads.some(
+        (t) => t.id === action.threadId && t.trashed_at == null,
+      );
+      if (!existsActive) return state;
       const afterSend = transitionAfterSend(state.afterSend, action);
       if (afterSend === state.afterSend) return state;
       return syncQueueSelection({ ...state, afterSend }, true);
@@ -1021,16 +1030,19 @@ export function mapKeyToAction(state, keyEvent) {
 
   if (state.view.tag === "Mail") {
     const list = visibleThreads(state);
-    const active = list[state.selectedIndex] || null;
+    const listActive = list[state.selectedIndex] || null;
+    const active = activeThreadOf(state);
     const isTrash = state.view.filter === "trash";
     if (key === "j") return { type: "MOVE_SELECTION", delta: 1 };
     if (key === "k") return { type: "MOVE_SELECTION", delta: -1 };
     if (key === "Enter" && active) return { type: "OPEN_THREAD", id: active.id };
-    if (!isTrash && active) {
-      if (key === "x") return { type: "BULK_TOGGLE", id: active.id };
-      if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
-      if (key === "Delete" || key === "Backspace" || key === "#") {
-        return { type: "TRASH_REQUEST", id: active.id };
+    if (!isTrash) {
+      if (key === "x" && listActive) return { type: "BULK_TOGGLE", id: listActive.id };
+      if (active && active.trashed_at == null) {
+        if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
+        if (key === "Delete" || key === "Backspace" || key === "#") {
+          return { type: "TRASH_REQUEST", id: active.id };
+        }
       }
     }
     return null;
