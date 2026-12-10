@@ -1,11 +1,12 @@
 //! HTTP API client, duration parsing, URL encoding, and local auth storage for `postbox-cli`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use postbox_server::federation::{http_request_with_headers, HttpResponse};
+use postbox_server::federation::{http_request_with_headers, HttpClientError, HttpResponse};
 use postbox_store::sanitize_agent_display_name;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -13,6 +14,69 @@ use tokio::process::Command as TokioCommand;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:7740";
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Closed error classification for CLI HTTP/HTTPS requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// Permanent local URL, header, serialization, or missing-binary error (must not retry).
+    InvalidRequest(String),
+    /// Transient transport, timeout, connection drop, or truncated response error (safe to retry).
+    TransientTransport(String),
+    /// Non-retryable transport/TLS error (for example, certificate validation failure).
+    PermanentTransport(String),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(msg)
+            | Self::TransientTransport(msg)
+            | Self::PermanentTransport(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Return true when a `curl` exit code represents a transient network/proxy/server error.
+pub fn curl_exit_code_is_transient(code: Option<i32>) -> bool {
+    matches!(code, Some(6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
+}
+
+fn validate_https_url(url: &str) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') {
+        return Err("server URL contains disallowed characters for HTTPS transport".into());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Ok(());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("invalid HTTPS URL: empty host".into());
+    }
+    if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return Err("invalid HTTPS URL: unclosed IPv6 host".into());
+        };
+        if close == 1 {
+            return Err("invalid HTTPS URL: empty IPv6 host".into());
+        }
+        let after = &authority[close + 1..];
+        if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| "invalid HTTPS URL: invalid port".to_string())?;
+        } else if !after.is_empty() {
+            return Err("invalid HTTPS URL: malformed authority".into());
+        }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err("invalid HTTPS URL: empty host".into());
+        }
+        port_str
+            .parse::<u16>()
+            .map_err(|_| "invalid HTTPS URL: invalid port".to_string())?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct SavedCredentials {
@@ -179,6 +243,7 @@ fn build_curl_stdin_config(
     body_json: Option<&str>,
 ) -> Result<String, String> {
     validate_http_method(method)?;
+    validate_https_url(url)?;
     validate_curl_header_value(url, "server URL")?;
     if let Some(tok) = token {
         validate_curl_header_value(tok, "bearer token")?;
@@ -222,19 +287,48 @@ pub async fn http_or_https_request_with_headers(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
+    http_or_https_request_typed(method, url, token, extra_headers, body, timeout)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Perform an HTTP or HTTPS JSON request returning a classified [`RequestError`].
+pub async fn http_or_https_request_typed(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, RequestError> {
     if !url.starts_with("https://") {
         return http_request_with_headers(method, url, token, extra_headers, body, timeout)
             .await
-            .map_err(|e| format!("{method} {url} failed: {e}"));
+            .map_err(|e| match e {
+                HttpClientError::InvalidUrl(msg) => {
+                    RequestError::InvalidRequest(format!("{method} {url} failed: invalid URL: {msg}"))
+                }
+                HttpClientError::Timeout => {
+                    RequestError::TransientTransport(format!("{method} {url} failed: request timed out"))
+                }
+                HttpClientError::Io(io_err) => {
+                    RequestError::TransientTransport(format!("{method} {url} failed: I/O error: {io_err}"))
+                }
+                HttpClientError::MalformedResponse(msg) => RequestError::TransientTransport(format!(
+                    "{method} {url} failed: malformed HTTP response: {msg}"
+                )),
+            });
     }
 
     let body_json = match body {
         Some(v) => Some(
-            serde_json::to_string(&v).map_err(|e| format!("failed to serialize JSON: {e}"))?,
+            serde_json::to_string(&v)
+                .map_err(|e| RequestError::InvalidRequest(format!("failed to serialize JSON: {e}")))?,
         ),
         None => None,
     };
-    let cfg = build_curl_stdin_config(method, url, token, extra_headers, body_json.as_deref())?;
+    let cfg = build_curl_stdin_config(method, url, token, extra_headers, body_json.as_deref())
+        .map_err(RequestError::InvalidRequest)?;
 
     let max_time_secs = timeout.as_secs().max(1).to_string();
     let mut cmd = TokioCommand::new("curl");
@@ -253,41 +347,54 @@ pub async fn http_or_https_request_with_headers(
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("HTTPS transport requires `curl` in PATH: {e}"))?;
+        .map_err(|e| RequestError::InvalidRequest(format!("HTTPS transport requires `curl` in PATH: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(cfg.as_bytes())
             .await
-            .map_err(|e| format!("failed to send curl config: {e}"))?;
+            .map_err(|e| RequestError::TransientTransport(format!("failed to send curl config: {e}")))?;
         stdin
             .shutdown()
             .await
-            .map_err(|e| format!("failed to close curl stdin: {e}"))?;
+            .map_err(|e| RequestError::TransientTransport(format!("failed to close curl stdin: {e}")))?;
     }
 
     let output = tokio::time::timeout(timeout + Duration::from_secs(2), child.wait_with_output())
         .await
-        .map_err(|_| format!("{method} {url} timed out"))?
-        .map_err(|e| format!("failed waiting on curl: {e}"))?;
+        .map_err(|_| RequestError::TransientTransport(format!("{method} {url} timed out")))?
+        .map_err(|e| RequestError::TransientTransport(format!("failed waiting on curl: {e}")))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("{method} {url} failed: {}", stderr.trim()));
+        let msg = format!("{method} {url} failed: {}", stderr.trim());
+        let code = output.status.code();
+        return Err(if matches!(code, Some(2..=4)) {
+            RequestError::InvalidRequest(msg)
+        } else if curl_exit_code_is_transient(code) {
+            RequestError::TransientTransport(msg)
+        } else {
+            RequestError::PermanentTransport(msg)
+        });
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let (resp_body, status_str) = stdout
-        .rsplit_once('\n')
-        .ok_or_else(|| "unexpected HTTPS response format from curl".to_string())?;
-    let status: u16 = status_str
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid HTTP status `{status_str}` from curl"))?;
+    let (resp_body, status_str) = stdout.rsplit_once('\n').ok_or_else(|| {
+        RequestError::TransientTransport("unexpected HTTPS response format from curl".to_string())
+    })?;
+    let status: u16 = status_str.trim().parse().map_err(|_| {
+        RequestError::TransientTransport(format!("invalid HTTP status `{status_str}` from curl"))
+    })?;
+    if status == 0 {
+        return Err(RequestError::TransientTransport(format!(
+            "{method} {url} failed: empty HTTP response (status 000)"
+        )));
+    }
 
     Ok(HttpResponse {
         status,
@@ -510,6 +617,73 @@ mod tests {
         assert_eq!(
             resolve_cli_display_name_from(None, |_| None, Some(plugin), Some(home)),
             None
+        );
+    }
+
+    #[test]
+    fn classifies_curl_exit_codes_transient_vs_permanent() {
+        for code in [6, 7, 16, 18, 28, 35, 52, 55, 56, 92] {
+            assert!(
+                curl_exit_code_is_transient(Some(code)),
+                "curl exit code {code} must be classified as transient"
+            );
+        }
+        for code in [1, 2, 3, 4, 22, 51, 58, 60, 77] {
+            assert!(
+                !curl_exit_code_is_transient(Some(code)),
+                "curl exit code {code} must not be classified as transient"
+            );
+        }
+        assert!(!curl_exit_code_is_transient(None));
+    }
+
+    #[tokio::test]
+    async fn typed_request_classifies_invalid_urls_as_invalid_request() {
+        for bad_url in [
+            "ftp://example.com/api/wait",
+            "http://127.0.0.1:99999/api/wait",
+            "https://",
+            "https://example.com/has space",
+            "https://[::1/api/wait",
+            "https://example.com:99999/api/wait",
+        ] {
+            let err = http_or_https_request_typed(
+                "GET",
+                bad_url,
+                None,
+                &[],
+                None,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, RequestError::InvalidRequest(_)),
+                "expected InvalidRequest for `{bad_url}`, got: {err:?}"
+            );
+        }
+
+        // Connection drop on local loopback TCP listener must classify as TransientTransport.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dropper = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock);
+        });
+        let err = http_or_https_request_typed(
+            "GET",
+            &format!("http://{addr}/api/wait"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        dropper.await.unwrap();
+        assert!(
+            matches!(err, RequestError::TransientTransport(_)),
+            "expected TransientTransport for TCP drop, got: {err:?}"
         );
     }
 }

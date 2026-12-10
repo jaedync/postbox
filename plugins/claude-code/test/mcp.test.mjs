@@ -17,9 +17,12 @@ import {
   transitionDaemonState,
 } from "../mcp/daemon.mjs";
 import {
+  backoffDelayMs,
   createMcpRequestHandler,
   detectAcpParentDeduplication,
   formatEventSummary,
+  isTransientWaitError,
+  transitionWatchState,
   validateToolArgs,
 } from "../mcp/server.mjs";
 
@@ -1742,4 +1745,130 @@ test("MCP postbox_watch rebases cursor on 408 cursor_reset=true and preserves mo
     ["999", "999", "10"],
     "cursor must stay 999 without cursor_reset and rebase to 10 on cursor_reset=true",
   );
+});
+
+test("MCP postbox_watch retries transient socket drops and 502/503 while failing fast on 401", async (t) => {
+  const seenSince = [];
+  let waitCall = 0;
+
+  const mockServer = http.createServer((req, res) => {
+    const parsedUrl = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && parsedUrl.pathname === "/api/peers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, handle: "retry-tester" }));
+      return;
+    }
+    if (req.method === "POST" && parsedUrl.pathname === "/api/peers/heartbeat") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "GET" && parsedUrl.pathname === "/api/wait") {
+      const artifactId = parsedUrl.searchParams.get("artifact_id");
+      if (artifactId === "art-mcp-401") {
+        waitCall += 1;
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      seenSince.push(parsedUrl.searchParams.get("since"));
+      if (seenSince.length === 1) {
+        req.socket.destroy();
+        return;
+      }
+      if (seenSince.length === 2) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "bad gateway" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          matched: true,
+          event: {
+            seq: 21,
+            at: 200,
+            kind: "form_answered",
+            artifact_id: "art-mcp-retry",
+            via: "human",
+            principal_id: "owner",
+            server_rev: 1,
+            answers: { approved: true },
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+  t.after(() => mockServer.close());
+
+  const mcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    POSTBOX_SERVER: `http://127.0.0.1:${port}`,
+    POSTBOX_TOKEN: "pbx_test_retry_tok",
+  });
+  t.after(() => mcp.close());
+
+  await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "claude-code", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const watchResp = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { artifact_id: "art-mcp-retry", since: 20, timeout_ms: 5000 },
+  });
+  assert.equal(watchResp.result.isError, undefined, JSON.stringify(watchResp.result));
+  const data = JSON.parse(watchResp.result.content[0].text);
+  assert.equal(data.matched, true);
+  assert.equal(data.event.seq, 21);
+  assert.deepEqual(
+    seenSince,
+    ["20", "20", "20"],
+    "MCP postbox_watch must preserve since cursor across transient retries",
+  );
+
+  // Permanent 401 must fail fast with zero retries.
+  const permResp = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { artifact_id: "art-mcp-401", since: 20, timeout_ms: 5000 },
+  });
+  assert.equal(permResp.result.isError, true);
+  assert.equal(waitCall, 1, "MCP postbox_watch must not retry HTTP 401");
+});
+
+test("MCP watch state machine models backoff, clamping, error classification, and reset on 408", () => {
+  assert.equal(backoffDelayMs(1, 500, 30_000), 500);
+  assert.equal(backoffDelayMs(2, 500, 30_000), 1_000);
+  assert.equal(backoffDelayMs(3, 500, 30_000), 2_000);
+  assert.equal(backoffDelayMs(10, 500, 30_000), 30_000);
+
+  for (const status of [429, 500, 502, 503, 504]) {
+    assert.equal(isTransientWaitError({ status }), true, `HTTP ${status} must be transient`);
+  }
+  for (const status of [400, 401, 403, 404]) {
+    assert.equal(isTransientWaitError({ status }), false, `HTTP ${status} must be permanent`);
+  }
+  assert.equal(isTransientWaitError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), true);
+  assert.equal(isTransientWaitError(Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL" })), false);
+
+  let s = Object.freeze({ phase: "Waiting", cursor: 7, consecutiveErrors: 0 });
+  s = transitionWatchState(s, { type: "TRANSIENT_ERROR", remainingMs: 5_000 });
+  assert.deepEqual(s, { phase: "Backoff", cursor: 7, consecutiveErrors: 1, delayMs: 500 });
+  s = transitionWatchState(s, { type: "BACKOFF_ELAPSED", expired: false });
+  assert.deepEqual(s, { phase: "Waiting", cursor: 7, consecutiveErrors: 1 });
+  s = transitionWatchState(s, { type: "TRANSIENT_ERROR", remainingMs: 750 });
+  assert.deepEqual(s, { phase: "Backoff", cursor: 7, consecutiveErrors: 2, delayMs: 750 });
+  s = transitionWatchState(s, { type: "BACKOFF_ELAPSED", expired: false });
+  s = transitionWatchState(s, { type: "SLICE_TIMEOUT", lastSeq: 9, cursorReset: false, expired: false });
+  assert.deepEqual(s, { phase: "Waiting", cursor: 9, consecutiveErrors: 0 });
+  const expired = transitionWatchState(s, { type: "TRANSIENT_ERROR", remainingMs: 0 });
+  assert.deepEqual(expired, { phase: "TimedOut", lastSeq: 9 });
 });

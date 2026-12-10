@@ -13,19 +13,55 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
 use crate::client::{
-    http_or_https_request_with_headers, resolve_cli_display_name, resolve_cli_peer, url_encode,
+    http_or_https_request_typed, http_or_https_request_with_headers, resolve_cli_display_name,
+    resolve_cli_peer, url_encode, RequestError,
 };
 
 /// Maximum duration of a single `/api/wait` HTTP request so reverse proxies never drop connections.
 const MAX_SERVER_SLICE_MS: u64 = 25_000;
 /// Extra client-side margin above the server wait slice timeout.
 const CLIENT_TIMEOUT_MARGIN_MS: u64 = 5_000;
+/// Base delay (milliseconds) for exponential backoff on transient `/api/wait` errors.
+pub const DEFAULT_BACKOFF_BASE_MS: u64 = 500;
+/// Maximum delay cap (milliseconds) for exponential backoff on transient `/api/wait` errors.
+pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000;
 /// Safe default bounded timeout (5 minutes) when `--ask <id>` is given without `--timeout`.
 pub const DEFAULT_ASK_WATCH_TIMEOUT_MS: u64 = 300_000;
 /// Exit code matching GNU `timeout` when `--timeout` expires without a matching reply.
 pub const WATCH_TIMEOUT_EXIT_CODE: i32 = 124;
 /// Distinct exit code when a watched ask terminates with `ask_failed` (`peer_offline`, `peer_stale`, `timeout`, `cycle_detected`).
 pub const WATCH_ASK_FAILED_EXIT_CODE: i32 = 125;
+
+/// Bounded exponential backoff settings for transient `/api/wait` failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchBackoffConfig {
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for WatchBackoffConfig {
+    fn default() -> Self {
+        Self {
+            base_delay_ms: DEFAULT_BACKOFF_BASE_MS,
+            max_delay_ms: DEFAULT_BACKOFF_MAX_MS,
+        }
+    }
+}
+
+/// Compute bounded exponential backoff in milliseconds for a 1-based consecutive error count.
+pub fn backoff_delay_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    if base_ms == 0 || max_ms == 0 {
+        return 0;
+    }
+    let exp = attempt.saturating_sub(1).min(63);
+    let factor = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+    base_ms.saturating_mul(factor).min(max_ms)
+}
+
+/// Return true when an HTTP status from `/api/wait` represents a transient proxy/server blip.
+pub fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 520..=524)
+}
 
 /// Closed output format enum for `postbox watch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -39,10 +75,26 @@ pub enum WatchFormat {
 /// Closed lifecycle state for the `postbox watch` wait loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchLoopState {
-    Idle { cursor: Option<u64> },
-    WaitingSlice { cursor: Option<u64> },
-    Delivered { seq: u64 },
-    Failed { seq: u64 },
+    Idle {
+        cursor: Option<u64>,
+        consecutive_errors: u32,
+    },
+    WaitingSlice {
+        cursor: Option<u64>,
+        consecutive_errors: u32,
+    },
+    Backoff {
+        cursor: Option<u64>,
+        consecutive_errors: u32,
+        delay_ms: u64,
+    },
+    Delivered {
+        seq: u64,
+    },
+    Failed {
+        seq: u64,
+    },
+    PermanentError,
     TimedOut,
     Done,
 }
@@ -51,13 +103,25 @@ pub enum WatchLoopState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchLoopEvent {
     StartSlice,
-    Matched { seq: u64 },
-    AskFailed { seq: u64 },
+    Matched {
+        seq: u64,
+    },
+    AskFailed {
+        seq: u64,
+    },
     SliceTimedOut {
         last_seq: Option<u64>,
         cursor_reset: bool,
         deadline_expired: bool,
     },
+    TransientError {
+        remaining_ms: Option<u64>,
+        backoff: WatchBackoffConfig,
+    },
+    BackoffElapsed {
+        deadline_expired: bool,
+    },
+    PermanentError,
 }
 
 /// Single pure transition function for [`WatchLoopState`].
@@ -67,11 +131,21 @@ pub fn transition_watch_loop(
     once: bool,
 ) -> WatchLoopState {
     match (state, event) {
-        (WatchLoopState::Idle { cursor }, WatchLoopEvent::StartSlice) => {
-            WatchLoopState::WaitingSlice { cursor }
-        }
+        (
+            WatchLoopState::Idle {
+                cursor,
+                consecutive_errors,
+            },
+            WatchLoopEvent::StartSlice,
+        ) => WatchLoopState::WaitingSlice {
+            cursor,
+            consecutive_errors,
+        },
         (WatchLoopState::Delivered { seq }, WatchLoopEvent::StartSlice) => {
-            WatchLoopState::WaitingSlice { cursor: Some(seq) }
+            WatchLoopState::WaitingSlice {
+                cursor: Some(seq),
+                consecutive_errors: 0,
+            }
         }
         (WatchLoopState::WaitingSlice { .. }, WatchLoopEvent::Matched { seq }) => {
             if once {
@@ -84,7 +158,7 @@ pub fn transition_watch_loop(
             WatchLoopState::Failed { seq }
         }
         (
-            WatchLoopState::WaitingSlice { cursor },
+            WatchLoopState::WaitingSlice { cursor, .. },
             WatchLoopEvent::SliceTimedOut {
                 last_seq,
                 cursor_reset,
@@ -102,8 +176,56 @@ pub fn transition_watch_loop(
                 };
                 WatchLoopState::Idle {
                     cursor: next_cursor,
+                    consecutive_errors: 0,
                 }
             }
+        }
+        (
+            WatchLoopState::WaitingSlice {
+                cursor,
+                consecutive_errors,
+            },
+            WatchLoopEvent::TransientError {
+                remaining_ms,
+                backoff,
+            },
+        ) => {
+            if remaining_ms == Some(0) {
+                WatchLoopState::TimedOut
+            } else {
+                let next_errors = consecutive_errors.saturating_add(1);
+                let raw_delay =
+                    backoff_delay_ms(next_errors, backoff.base_delay_ms, backoff.max_delay_ms);
+                let delay_ms = match remaining_ms {
+                    Some(rem) => raw_delay.min(rem),
+                    None => raw_delay,
+                };
+                WatchLoopState::Backoff {
+                    cursor,
+                    consecutive_errors: next_errors,
+                    delay_ms,
+                }
+            }
+        }
+        (
+            WatchLoopState::Backoff {
+                cursor,
+                consecutive_errors,
+                ..
+            },
+            WatchLoopEvent::BackoffElapsed { deadline_expired },
+        ) => {
+            if deadline_expired {
+                WatchLoopState::TimedOut
+            } else {
+                WatchLoopState::Idle {
+                    cursor,
+                    consecutive_errors,
+                }
+            }
+        }
+        (WatchLoopState::WaitingSlice { .. }, WatchLoopEvent::PermanentError) => {
+            WatchLoopState::PermanentError
         }
         (other, _) => other,
     }
@@ -706,11 +828,141 @@ fn build_wait_url(
     )
 }
 
+fn remaining_deadline_ms(deadline: Option<Instant>) -> Option<u64> {
+    deadline.map(|dl| {
+        let now = Instant::now();
+        if now >= dl {
+            0
+        } else {
+            dl.saturating_duration_since(now).as_millis() as u64
+        }
+    })
+}
+
+fn sanitize_single_line_reason(raw: &str) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() > 160 {
+        let truncated: String = single.chars().take(157).collect();
+        format!("{truncated}...")
+    } else {
+        single
+    }
+}
+
+fn format_http_error_summary(status: u16, body: &str) -> String {
+    let snippet = sanitize_single_line_reason(body);
+    if snippet.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {snippet}")
+    }
+}
+
+fn log_transient_retry_notice(stderr: &mut impl Write, state: &WatchLoopState, reason: &str) {
+    let clean_reason = sanitize_single_line_reason(reason);
+    match state {
+        WatchLoopState::Backoff {
+            consecutive_errors,
+            delay_ms,
+            ..
+        } => {
+            let _ = writeln!(
+                stderr,
+                "postbox watch: transient error ({clean_reason}); retrying in {delay_ms}ms (attempt #{consecutive_errors})"
+            );
+            let _ = stderr.flush();
+        }
+        WatchLoopState::TimedOut => {
+            let _ = writeln!(
+                stderr,
+                "postbox watch: transient error ({clean_reason}); timeout reached"
+            );
+            let _ = stderr.flush();
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_matched_response(
+    state: WatchLoopState,
+    body: &str,
+    server: &str,
+    bearer: Option<&str>,
+    peer_header: Option<&str>,
+    name_header: Option<&str>,
+    nudge_target_clean: Option<&str>,
+    opts: &WatchOptions,
+    stdout: &mut (impl Write + Send),
+) -> Result<WatchLoopState, String> {
+    let parsed: Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid JSON from /api/wait: {e}"))?;
+    let event = parsed
+        .get("event")
+        .cloned()
+        .ok_or_else(|| "missing `event` field in /api/wait 200 response".to_string())?;
+    let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let is_ask_failed = parsed.get("failed").and_then(Value::as_bool) == Some(true)
+        || event.get("kind").and_then(Value::as_str) == Some("ask_failed");
+
+    let line = format_event(&event, opts.format)?;
+    writeln!(stdout, "{line}").map_err(|e| format!("failed to write stdout: {e}"))?;
+    stdout
+        .flush()
+        .map_err(|e| format!("failed to flush stdout: {e}"))?;
+
+    if opts.should_ack(&event) {
+        send_delivery_ack(server, bearer, peer_header, name_header, &event).await;
+    }
+    if let Some(nudge_target) = nudge_target_clean {
+        run_herdr_nudge(nudge_target, &event).await;
+    }
+    if let Some(ref exec_cmd) = opts.exec {
+        run_exec_hook(exec_cmd, &event).await?;
+    }
+
+    if is_ask_failed && (opts.once || opts.ask.is_some()) {
+        return Ok(transition_watch_loop(
+            state,
+            WatchLoopEvent::AskFailed { seq },
+            opts.once,
+        ));
+    }
+
+    Ok(transition_watch_loop(
+        state,
+        WatchLoopEvent::Matched { seq },
+        opts.once,
+    ))
+}
+
 /// Execute `postbox watch`, returning [`WatchExit::Matched`], [`WatchExit::AskFailed`], or [`WatchExit::TimedOut`].
 pub async fn run_watch(
     server: &str,
     bearer: Option<&str>,
     opts: WatchOptions,
+) -> Result<WatchExit, String> {
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    run_watch_with_config(
+        server,
+        bearer,
+        opts,
+        WatchBackoffConfig::default(),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+}
+
+/// Execute `postbox watch` with explicit backoff settings and output writers (used by tests).
+pub async fn run_watch_with_config(
+    server: &str,
+    bearer: Option<&str>,
+    opts: WatchOptions,
+    backoff: WatchBackoffConfig,
+    stdout: &mut (impl Write + Send),
+    stderr: &mut (impl Write + Send),
 ) -> Result<WatchExit, String> {
     let target = validate_single_target(&opts)?;
     let nudge_target_clean = match opts.nudge_herdr.as_deref() {
@@ -719,115 +971,143 @@ pub async fn run_watch(
     };
     let peer_header = resolve_peer_header(&opts);
     let name_header = resolve_cli_display_name(opts.name.as_deref());
-    let deadline = resolve_watch_timeout_ms(&opts)?
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline =
+        resolve_watch_timeout_ms(&opts)?.map(|ms| Instant::now() + Duration::from_millis(ms));
 
-    let mut state = WatchLoopState::Idle { cursor: opts.since };
+    let mut state = WatchLoopState::Idle {
+        cursor: opts.since,
+        consecutive_errors: 0,
+    };
 
     loop {
-        let slice_ms = match deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return Ok(WatchExit::TimedOut);
-                }
-                let remaining = dl.saturating_duration_since(now).as_millis() as u64;
-                remaining.clamp(1, MAX_SERVER_SLICE_MS)
-            }
-            None => MAX_SERVER_SLICE_MS,
-        };
+        match state {
+            WatchLoopState::Idle { .. } | WatchLoopState::Delivered { .. } => {
+                let slice_ms = match remaining_deadline_ms(deadline) {
+                    Some(0) => return Ok(WatchExit::TimedOut),
+                    Some(rem) => rem.clamp(1, MAX_SERVER_SLICE_MS),
+                    None => MAX_SERVER_SLICE_MS,
+                };
 
-        state = transition_watch_loop(state, WatchLoopEvent::StartSlice, opts.once);
-        let cursor = match &state {
-            WatchLoopState::WaitingSlice { cursor } => *cursor,
-            _ => None,
-        };
+                state = transition_watch_loop(state, WatchLoopEvent::StartSlice, opts.once);
+                let cursor = match &state {
+                    WatchLoopState::WaitingSlice { cursor, .. } => *cursor,
+                    _ => None,
+                };
 
-        let url = build_wait_url(server, target.as_ref(), cursor, slice_ms);
-        let client_timeout = Duration::from_millis(slice_ms.saturating_add(CLIENT_TIMEOUT_MARGIN_MS));
-        let wait_headers = build_identity_headers(peer_header.as_deref(), name_header.as_deref());
-        let resp = http_or_https_request_with_headers(
-            "GET",
-            &url,
-            bearer,
-            &wait_headers,
-            None,
-            client_timeout,
-        )
-        .await?;
+                let url = build_wait_url(server, target.as_ref(), cursor, slice_ms);
+                let client_timeout =
+                    Duration::from_millis(slice_ms.saturating_add(CLIENT_TIMEOUT_MARGIN_MS));
+                let wait_headers =
+                    build_identity_headers(peer_header.as_deref(), name_header.as_deref());
 
-        if resp.status == 200 {
-            let parsed: Value = serde_json::from_str(&resp.body)
-                .map_err(|e| format!("invalid JSON from /api/wait: {e}"))?;
-            let event = parsed
-                .get("event")
-                .cloned()
-                .ok_or_else(|| "missing `event` field in /api/wait 200 response".to_string())?;
-            let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            let is_ask_failed = parsed.get("failed").and_then(Value::as_bool) == Some(true)
-                || event.get("kind").and_then(Value::as_str) == Some("ask_failed");
-
-            let line = format_event(&event, opts.format)?;
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{line}").map_err(|e| format!("failed to write stdout: {e}"))?;
-            stdout
-                .flush()
-                .map_err(|e| format!("failed to flush stdout: {e}"))?;
-            drop(stdout);
-
-            if opts.should_ack(&event) {
-                send_delivery_ack(
-                    server,
+                match http_or_https_request_typed(
+                    "GET",
+                    &url,
                     bearer,
-                    peer_header.as_deref(),
-                    name_header.as_deref(),
-                    &event,
+                    &wait_headers,
+                    None,
+                    client_timeout,
                 )
-                .await;
-            }
-            if let Some(ref nudge_target) = nudge_target_clean {
-                run_herdr_nudge(nudge_target, &event).await;
-            }
-            if let Some(ref exec_cmd) = opts.exec {
-                run_exec_hook(exec_cmd, &event).await?;
-            }
-
-            if is_ask_failed && (opts.once || opts.ask.is_some()) {
-                state = transition_watch_loop(state, WatchLoopEvent::AskFailed { seq }, opts.once);
-                if matches!(state, WatchLoopState::Failed { .. }) {
-                    return Ok(WatchExit::AskFailed);
+                .await
+                {
+                    Ok(resp) if resp.status == 200 => {
+                        state = deliver_matched_response(
+                            state,
+                            &resp.body,
+                            server,
+                            bearer,
+                            peer_header.as_deref(),
+                            name_header.as_deref(),
+                            nudge_target_clean.as_deref(),
+                            &opts,
+                            stdout,
+                        )
+                        .await?;
+                    }
+                    Ok(resp) if resp.status == 408 => {
+                        let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+                        let last_seq = parsed.get("last_seq").and_then(Value::as_u64);
+                        let cursor_reset = parsed
+                            .get("cursor_reset")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
+                        state = transition_watch_loop(
+                            state,
+                            WatchLoopEvent::SliceTimedOut {
+                                last_seq,
+                                cursor_reset,
+                                deadline_expired: expired,
+                            },
+                            opts.once,
+                        );
+                    }
+                    Ok(resp) if is_transient_http_status(resp.status) => {
+                        let reason = format_http_error_summary(resp.status, &resp.body);
+                        let remaining_ms = remaining_deadline_ms(deadline);
+                        state = transition_watch_loop(
+                            state,
+                            WatchLoopEvent::TransientError {
+                                remaining_ms,
+                                backoff,
+                            },
+                            opts.once,
+                        );
+                        log_transient_retry_notice(stderr, &state, &reason);
+                    }
+                    Ok(resp) => {
+                        state =
+                            transition_watch_loop(state, WatchLoopEvent::PermanentError, opts.once);
+                        let _ = state;
+                        return Err(format!(
+                            "GET /api/wait returned HTTP {}: {}",
+                            resp.status, resp.body
+                        ));
+                    }
+                    Err(RequestError::TransientTransport(err_msg)) => {
+                        let remaining_ms = remaining_deadline_ms(deadline);
+                        state = transition_watch_loop(
+                            state,
+                            WatchLoopEvent::TransientError {
+                                remaining_ms,
+                                backoff,
+                            },
+                            opts.once,
+                        );
+                        log_transient_retry_notice(stderr, &state, &err_msg);
+                    }
+                    Err(
+                        err @ (RequestError::InvalidRequest(_) | RequestError::PermanentTransport(_)),
+                    ) => {
+                        state =
+                            transition_watch_loop(state, WatchLoopEvent::PermanentError, opts.once);
+                        let _ = state;
+                        return Err(err.to_string());
+                    }
                 }
             }
-
-            state = transition_watch_loop(state, WatchLoopEvent::Matched { seq }, opts.once);
-            if matches!(state, WatchLoopState::Done) {
-                return Ok(WatchExit::Matched);
+            WatchLoopState::Backoff { delay_ms, .. } => {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
+                state = transition_watch_loop(
+                    state,
+                    WatchLoopEvent::BackoffElapsed {
+                        deadline_expired: expired,
+                    },
+                    opts.once,
+                );
             }
-        } else if resp.status == 408 {
-            let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
-            let last_seq = parsed.get("last_seq").and_then(Value::as_u64);
-            let cursor_reset = parsed
-                .get("cursor_reset")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
-            state = transition_watch_loop(
-                state,
-                WatchLoopEvent::SliceTimedOut {
-                    last_seq,
-                    cursor_reset,
-                    deadline_expired: expired,
-                },
-                opts.once,
-            );
-            if matches!(state, WatchLoopState::TimedOut) {
-                return Ok(WatchExit::TimedOut);
+            WatchLoopState::Done => return Ok(WatchExit::Matched),
+            WatchLoopState::Failed { .. } => return Ok(WatchExit::AskFailed),
+            WatchLoopState::TimedOut => return Ok(WatchExit::TimedOut),
+            WatchLoopState::PermanentError => {
+                return Err("watch terminated with permanent error".into());
             }
-        } else {
-            return Err(format!(
-                "GET /api/wait returned HTTP {}: {}",
-                resp.status, resp.body
-            ));
+            WatchLoopState::WaitingSlice { .. } => {
+                return Err("invalid watch loop state: WaitingSlice".into());
+            }
         }
     }
 }
@@ -991,9 +1271,18 @@ mod tests {
 
     #[test]
     fn watch_loop_state_machine_advances_cursor_and_honors_once() {
-        let s0 = WatchLoopState::Idle { cursor: Some(3) };
+        let s0 = WatchLoopState::Idle {
+            cursor: Some(3),
+            consecutive_errors: 0,
+        };
         let s1 = transition_watch_loop(s0, WatchLoopEvent::StartSlice, true);
-        assert_eq!(s1, WatchLoopState::WaitingSlice { cursor: Some(3) });
+        assert_eq!(
+            s1,
+            WatchLoopState::WaitingSlice {
+                cursor: Some(3),
+                consecutive_errors: 0,
+            }
+        );
         let s2 = transition_watch_loop(
             s1,
             WatchLoopEvent::SliceTimedOut {
@@ -1003,14 +1292,23 @@ mod tests {
             },
             true,
         );
-        assert_eq!(s2, WatchLoopState::Idle { cursor: Some(5) });
+        assert_eq!(
+            s2,
+            WatchLoopState::Idle {
+                cursor: Some(5),
+                consecutive_errors: 0,
+            }
+        );
         let s3 = transition_watch_loop(s2, WatchLoopEvent::StartSlice, true);
         let s4 = transition_watch_loop(s3, WatchLoopEvent::Matched { seq: 6 }, true);
         assert_eq!(s4, WatchLoopState::Done);
 
         // When server signals cursor_reset (e.g., DB restore/reset), watch rebases to server head.
         let r1 = transition_watch_loop(
-            WatchLoopState::WaitingSlice { cursor: Some(500) },
+            WatchLoopState::WaitingSlice {
+                cursor: Some(500),
+                consecutive_errors: 2,
+            },
             WatchLoopEvent::SliceTimedOut {
                 last_seq: Some(10),
                 cursor_reset: false,
@@ -1018,9 +1316,18 @@ mod tests {
             },
             true,
         );
-        assert_eq!(r1, WatchLoopState::Idle { cursor: Some(500) });
+        assert_eq!(
+            r1,
+            WatchLoopState::Idle {
+                cursor: Some(500),
+                consecutive_errors: 0,
+            }
+        );
         let r2 = transition_watch_loop(
-            WatchLoopState::WaitingSlice { cursor: Some(500) },
+            WatchLoopState::WaitingSlice {
+                cursor: Some(500),
+                consecutive_errors: 3,
+            },
             WatchLoopEvent::SliceTimedOut {
                 last_seq: Some(10),
                 cursor_reset: true,
@@ -1028,20 +1335,171 @@ mod tests {
             },
             true,
         );
-        assert_eq!(r2, WatchLoopState::Idle { cursor: Some(10) });
+        assert_eq!(
+            r2,
+            WatchLoopState::Idle {
+                cursor: Some(10),
+                consecutive_errors: 0,
+            }
+        );
 
-        // Continuous mode stays alive and advances cursor to matched seq.
+        // Continuous mode stays alive and advances cursor to matched seq while resetting errors.
         let c1 = transition_watch_loop(
-            WatchLoopState::WaitingSlice { cursor: Some(5) },
+            WatchLoopState::WaitingSlice {
+                cursor: Some(5),
+                consecutive_errors: 4,
+            },
             WatchLoopEvent::Matched { seq: 6 },
             false,
         );
         assert_eq!(c1, WatchLoopState::Delivered { seq: 6 });
         let c2 = transition_watch_loop(c1, WatchLoopEvent::StartSlice, false);
-        assert_eq!(c2, WatchLoopState::WaitingSlice { cursor: Some(6) });
+        assert_eq!(
+            c2,
+            WatchLoopState::WaitingSlice {
+                cursor: Some(6),
+                consecutive_errors: 0,
+            }
+        );
 
         let f1 = transition_watch_loop(c2, WatchLoopEvent::AskFailed { seq: 7 }, true);
         assert_eq!(f1, WatchLoopState::Failed { seq: 7 });
+    }
+
+    #[test]
+    fn backoff_delay_is_bounded_exponential_and_overflow_safe() {
+        assert_eq!(backoff_delay_ms(0, 500, 30_000), 500);
+        assert_eq!(backoff_delay_ms(1, 500, 30_000), 500);
+        assert_eq!(backoff_delay_ms(2, 500, 30_000), 1_000);
+        assert_eq!(backoff_delay_ms(3, 500, 30_000), 2_000);
+        assert_eq!(backoff_delay_ms(4, 500, 30_000), 4_000);
+        assert_eq!(backoff_delay_ms(5, 500, 30_000), 8_000);
+        assert_eq!(backoff_delay_ms(6, 500, 30_000), 16_000);
+        assert_eq!(backoff_delay_ms(7, 500, 30_000), 30_000);
+        assert_eq!(backoff_delay_ms(100, 500, 30_000), 30_000);
+        assert_eq!(backoff_delay_ms(u32::MAX, 500, 30_000), 30_000);
+        assert_eq!(backoff_delay_ms(1, 0, 30_000), 0);
+        assert_eq!(backoff_delay_ms(1, 500, 0), 0);
+
+        // Multi-byte UTF-8 error bodies must truncate safely without panicking on char boundaries.
+        let long_utf8 = "é".repeat(200);
+        let sanitized = sanitize_single_line_reason(&long_utf8);
+        assert_eq!(sanitized.chars().count(), 160);
+        assert!(sanitized.ends_with("..."));
+    }
+
+    #[test]
+    fn classifies_transient_vs_permanent_http_statuses() {
+        for status in [429, 500, 502, 503, 504, 520, 521, 522, 523, 524] {
+            assert!(
+                is_transient_http_status(status),
+                "HTTP {status} must be classified as transient"
+            );
+        }
+        for status in [200, 400, 401, 403, 404, 405, 408, 409, 422, 501, 505] {
+            assert!(
+                !is_transient_http_status(status),
+                "HTTP {status} must not be classified as transient"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_loop_state_machine_models_backoff_clamping_and_permanent_errors() {
+        let backoff = WatchBackoffConfig {
+            base_delay_ms: 500,
+            max_delay_ms: 30_000,
+        };
+        let s0 = WatchLoopState::WaitingSlice {
+            cursor: Some(12),
+            consecutive_errors: 0,
+        };
+        let s1 = transition_watch_loop(
+            s0,
+            WatchLoopEvent::TransientError {
+                remaining_ms: None,
+                backoff,
+            },
+            true,
+        );
+        assert_eq!(
+            s1,
+            WatchLoopState::Backoff {
+                cursor: Some(12),
+                consecutive_errors: 1,
+                delay_ms: 500,
+            }
+        );
+
+        let s2 = transition_watch_loop(
+            s1,
+            WatchLoopEvent::BackoffElapsed {
+                deadline_expired: false,
+            },
+            true,
+        );
+        assert_eq!(
+            s2,
+            WatchLoopState::Idle {
+                cursor: Some(12),
+                consecutive_errors: 1,
+            }
+        );
+
+        let s3 = transition_watch_loop(s2, WatchLoopEvent::StartSlice, true);
+        let s4 = transition_watch_loop(
+            s3,
+            WatchLoopEvent::TransientError {
+                remaining_ms: Some(750),
+                backoff,
+            },
+            true,
+        );
+        assert_eq!(
+            s4,
+            WatchLoopState::Backoff {
+                cursor: Some(12),
+                consecutive_errors: 2,
+                delay_ms: 750,
+            }
+        );
+
+        let s5 = transition_watch_loop(
+            s4,
+            WatchLoopEvent::BackoffElapsed {
+                deadline_expired: true,
+            },
+            true,
+        );
+        assert_eq!(s5, WatchLoopState::TimedOut);
+
+        let zero_rem = transition_watch_loop(
+            WatchLoopState::WaitingSlice {
+                cursor: Some(12),
+                consecutive_errors: 0,
+            },
+            WatchLoopEvent::TransientError {
+                remaining_ms: Some(0),
+                backoff,
+            },
+            true,
+        );
+        assert_eq!(zero_rem, WatchLoopState::TimedOut);
+
+        let perm = transition_watch_loop(
+            WatchLoopState::WaitingSlice {
+                cursor: Some(12),
+                consecutive_errors: 1,
+            },
+            WatchLoopEvent::PermanentError,
+            true,
+        );
+        assert_eq!(perm, WatchLoopState::PermanentError);
+        // Terminal states absorb subsequent events cleanly.
+        assert_eq!(
+            transition_watch_loop(perm, WatchLoopEvent::StartSlice, true),
+            WatchLoopState::PermanentError
+        );
     }
 
     #[test]
@@ -1161,5 +1619,395 @@ mod tests {
         assert!(validate_herdr_target("--help").is_err());
         assert!(validate_herdr_target("-p").is_err());
         assert!(validate_herdr_target("w1:p2\n--evil").is_err());
+    }
+
+    fn base_watch_opts(artifact: &str, since: Option<u64>, once: bool, timeout: Option<&str>) -> WatchOptions {
+        WatchOptions {
+            thread: None,
+            artifact: Some(artifact.into()),
+            ask: None,
+            peer: None,
+            as_peer: None,
+            name: None,
+            since,
+            once,
+            timeout: timeout.map(str::to_string),
+            exec: None,
+            format: WatchFormat::Json,
+            ack: false,
+            no_ack: true,
+            nudge_herdr: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_retries_tcp_drop_and_transient_http_preserving_cursor_and_clean_stdout() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut seen_requests = Vec::new();
+            for step in 0..7 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(sock);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                loop {
+                    let mut hdr = String::new();
+                    let n = reader.read_line(&mut hdr).await.unwrap();
+                    if n == 0 || hdr == "\r\n" {
+                        break;
+                    }
+                }
+                seen_requests.push(req_line.trim().to_string());
+                let mut sock = reader.into_inner();
+                let response = match step {
+                    0 => {
+                        drop(sock);
+                        continue;
+                    }
+                    1 => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad gateway".to_string(),
+                    2 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrestarting".to_string(),
+                    3 => "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited".to_string(),
+                    4 => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\npanic".to_string(),
+                    5 => "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout".to_string(),
+                    _ => {
+                        let body = serde_json::json!({
+                            "matched": true,
+                            "event": {
+                                "seq": 43,
+                                "at": 100,
+                                "kind": "form_answered",
+                                "artifact_id": "art-transient",
+                                "via": "human",
+                                "answers": { "approved": true }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                sock.write_all(response.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            seen_requests
+        });
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let exit = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("pbx_secret_token_never_log"),
+            base_watch_opts("art-transient", Some(42), true, Some("5s")),
+            WatchBackoffConfig {
+                base_delay_ms: 5,
+                max_delay_ms: 25,
+            },
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(exit, WatchExit::Matched);
+        let stdout_str = String::from_utf8(stdout_buf).unwrap();
+        let stderr_str = String::from_utf8(stderr_buf).unwrap();
+        let lines: Vec<&str> = stdout_str.lines().collect();
+        assert_eq!(lines.len(), 1, "stdout must contain exactly one JSON line: {stdout_str}");
+        let parsed: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["seq"].as_u64(), Some(43));
+        for attempt in 1..=6 {
+            assert!(
+                stderr_str.contains(&format!("attempt #{attempt}")),
+                "expected attempt #{attempt} in stderr: {stderr_str}"
+            );
+        }
+        assert!(
+            !stderr_str.contains("pbx_secret_token_never_log"),
+            "stderr must never log bearer token"
+        );
+
+        let seen = srv.await.unwrap();
+        assert_eq!(seen.len(), 7);
+        for req in &seen {
+            assert!(req.contains("since=42"), "cursor must stay 42 across retries: {req}");
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_fails_fast_on_permanent_http_statuses_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for (status, reason) in [
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let srv = tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(sock);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    loop {
+                        let mut hdr = String::new();
+                        match reader.read_line(&mut hdr).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if hdr == "\r\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let mut sock = reader.into_inner();
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            });
+
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let err = run_watch_with_config(
+                &format!("http://{addr}"),
+                Some("tok"),
+                base_watch_opts("art-perm", Some(1), true, Some("5s")),
+                WatchBackoffConfig {
+                    base_delay_ms: 5,
+                    max_delay_ms: 25,
+                },
+                &mut stdout_buf,
+                &mut stderr_buf,
+            )
+            .await
+            .unwrap_err();
+            srv.abort();
+            assert!(
+                err.contains(&format!("HTTP {status}")),
+                "expected HTTP {status} in error, got: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "HTTP {status} must fail fast without retrying"
+            );
+            assert!(stdout_buf.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_respects_timeout_across_transient_retries_without_hanging() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(sock);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                loop {
+                    let mut hdr = String::new();
+                    match reader.read_line(&mut hdr).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if hdr == "\r\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let mut sock = reader.into_inner();
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let started = Instant::now();
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let exit = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            base_watch_opts("art-to", Some(5), true, Some("120ms")),
+            WatchBackoffConfig {
+                base_delay_ms: 20,
+                max_delay_ms: 80,
+            },
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await
+        .unwrap();
+        srv.abort();
+
+        assert_eq!(exit, WatchExit::TimedOut);
+        assert!(stdout_buf.is_empty());
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "expected retries before deadline expired"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "watch hung past 120ms timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_fails_fast_on_invalid_local_url_without_retrying() {
+        for bad_server in [
+            "ftp://invalid.example",
+            "not-a-url",
+            "https://",
+            "https://bad host.example",
+        ] {
+            let started = Instant::now();
+            let mut stdout_buf = Vec::new();
+            let mut stderr_buf = Vec::new();
+            let res = run_watch_with_config(
+                bad_server,
+                None,
+                base_watch_opts("art-bad-url", None, true, Some("5s")),
+                WatchBackoffConfig {
+                    base_delay_ms: 50,
+                    max_delay_ms: 200,
+                },
+                &mut stdout_buf,
+                &mut stderr_buf,
+            )
+            .await;
+            assert!(res.is_err(), "expected error for `{bad_server}`");
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "invalid URL `{bad_server}` must fail fast without retrying"
+            );
+            assert!(stderr_buf.is_empty(), "invalid URL must not log transient retries");
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_resets_consecutive_errors_after_408_and_after_200_delivery() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for step in 0..7 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(sock);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                loop {
+                    let mut hdr = String::new();
+                    let n = reader.read_line(&mut hdr).await.unwrap();
+                    if n == 0 || hdr == "\r\n" {
+                        break;
+                    }
+                }
+                seen.push(req_line.trim().to_string());
+                let mut sock = reader.into_inner();
+                let resp = match step {
+                    0 => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\ne1".to_string(),
+                    1 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\ne2".to_string(),
+                    2 => {
+                        let body = r#"{"matched":false,"timeout":true,"last_seq":50}"#;
+                        format!(
+                            "HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    3 => "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\ne3".to_string(),
+                    4 => {
+                        let body = serde_json::json!({
+                            "matched": true,
+                            "event": {
+                                "seq": 51,
+                                "at": 200,
+                                "kind": "form_answered",
+                                "artifact_id": "art-reset",
+                                "via": "human",
+                                "answers": { "ok": true }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    5 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\ne4".to_string(),
+                    _ => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\nstop".to_string(),
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            seen
+        });
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let err = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            base_watch_opts("art-reset", Some(40), false, Some("5s")),
+            WatchBackoffConfig {
+                base_delay_ms: 5,
+                max_delay_ms: 50,
+            },
+            &mut stdout_buf,
+            &mut stderr_buf,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 401"), "expected terminal 401 stop, got: {err}");
+
+        let stdout_str = String::from_utf8(stdout_buf).unwrap();
+        let delivered: Value = serde_json::from_str(stdout_str.trim()).unwrap();
+        assert_eq!(delivered["seq"].as_u64(), Some(51));
+
+        let stderr_str = String::from_utf8(stderr_buf).unwrap();
+        let attempts: Vec<&str> = stderr_str
+            .lines()
+            .filter_map(|line| line.split("attempt #").nth(1))
+            .map(|rest| rest.trim_end_matches(')'))
+            .collect();
+        assert_eq!(
+            attempts,
+            vec!["1", "2", "1", "1"],
+            "consecutive_errors must reset to 0 after 408 and after 200 delivery; stderr:\n{stderr_str}"
+        );
+
+        let seen = srv.await.unwrap();
+        assert_eq!(seen.len(), 7);
+        assert!(seen[0].contains("since=40"));
+        assert!(seen[1].contains("since=40"));
+        assert!(seen[2].contains("since=40"));
+        assert!(seen[3].contains("since=50"));
+        assert!(seen[4].contains("since=50"));
+        assert!(seen[5].contains("since=51"));
+        assert!(seen[6].contains("since=51"));
     }
 }

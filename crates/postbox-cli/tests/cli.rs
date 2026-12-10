@@ -756,3 +756,252 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
     let _ = daemon.wait();
     assert!(swept, "background sweeper did not purge expired trash row");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_watch_retries_tcp_drop_and_transient_http_preserving_since_and_clean_stdout() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = format!("http://{addr}");
+
+    let mock_task = tokio::spawn(async move {
+        let mut seen_requests = Vec::new();
+        for step in 0..3 {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            loop {
+                let mut hdr = String::new();
+                let n = reader.read_line(&mut hdr).await.unwrap();
+                if n == 0 || hdr == "\r\n" {
+                    break;
+                }
+            }
+            seen_requests.push(req_line.trim().to_string());
+            let mut sock = reader.into_inner();
+            match step {
+                0 => {
+                    // Simulate abrupt TCP connection drop during proxy/server restart.
+                    drop(sock);
+                }
+                1 => {
+                    let body = r#"{"error":"bad gateway"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                }
+                _ => {
+                    let body = serde_json::json!({
+                        "matched": true,
+                        "event": {
+                            "seq": 11,
+                            "at": 100,
+                            "kind": "form_answered",
+                            "artifact_id": "art-cli-retry",
+                            "via": "human",
+                            "principal_id": "owner",
+                            "server_rev": 1,
+                            "answers": { "ok": true }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                }
+            }
+        }
+        seen_requests
+    });
+
+    let watch_out = tokio::process::Command::new(bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            "pbx_test_watch_retry",
+            "watch",
+            "--artifact",
+            "art-cli-retry",
+            "--since",
+            "10",
+            "--once",
+            "--timeout",
+            "5s",
+        ])
+        .output()
+        .await
+        .unwrap();
+
+    assert!(
+        watch_out.status.success(),
+        "postbox watch must retry transient failures and exit 0 (code {:?}), stderr={}",
+        watch_out.status.code(),
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&watch_out.stdout);
+    let stderr_str = String::from_utf8_lossy(&watch_out.stderr);
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout_str.trim()).expect("stdout must contain only clean JSON event");
+    assert_eq!(parsed["seq"].as_u64(), Some(11));
+    assert_eq!(parsed["artifact_id"].as_str(), Some("art-cli-retry"));
+    assert!(
+        stderr_str.contains("retrying"),
+        "expected concise retry notice on stderr, got: {stderr_str}"
+    );
+    assert!(
+        !stderr_str.contains("pbx_test_watch_retry"),
+        "stderr must never leak bearer token"
+    );
+
+    let seen_requests = mock_task.await.unwrap();
+    assert_eq!(seen_requests.len(), 3);
+    for req in &seen_requests {
+        assert!(
+            req.contains("since=10"),
+            "every retry must preserve since=10 cursor, got: {req}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+
+    // 1. Permanent 401 must fail fast with non-zero (non-124) exit and zero retries.
+    let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_401 = listener_401.local_addr().unwrap();
+    let hits_401 = Arc::new(AtomicUsize::new(0));
+    let hits_401_srv = Arc::clone(&hits_401);
+    let srv_401 = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener_401.accept().await {
+            hits_401_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(sock);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            loop {
+                let mut hdr = String::new();
+                match reader.read_line(&mut hdr).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if hdr == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let mut sock = reader.into_inner();
+            let body = r#"{"error":"unauthorized"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    });
+
+    let started = Instant::now();
+    let out_401 = tokio::process::Command::new(bin)
+        .args([
+            "--server",
+            &format!("http://{addr_401}"),
+            "--token",
+            "pbx_bad_tok",
+            "watch",
+            "--artifact",
+            "art-401",
+            "--once",
+            "--timeout",
+            "5s",
+        ])
+        .output()
+        .await
+        .unwrap();
+    srv_401.abort();
+    assert!(!out_401.status.success(), "401 must fail with non-zero status");
+    assert_ne!(out_401.status.code(), Some(124), "401 must not return timeout exit 124");
+    assert_eq!(hits_401.load(Ordering::SeqCst), 1, "401 must not retry");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "401 must fail fast without waiting for timeout"
+    );
+
+    // 2. Repeated 503 with --timeout 700ms must honor deadline and exit 124 cleanly.
+    let listener_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_503 = listener_503.local_addr().unwrap();
+    let hits_503 = Arc::new(AtomicUsize::new(0));
+    let hits_503_srv = Arc::clone(&hits_503);
+    let srv_503 = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener_503.accept().await {
+            hits_503_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(sock);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            loop {
+                let mut hdr = String::new();
+                match reader.read_line(&mut hdr).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if hdr == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let mut sock = reader.into_inner();
+            let body = r#"{"error":"restarting"}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    });
+
+    let started_503 = Instant::now();
+    let out_503 = tokio::process::Command::new(bin)
+        .args([
+            "--server",
+            &format!("http://{addr_503}"),
+            "--token",
+            "pbx_tok_503",
+            "watch",
+            "--artifact",
+            "art-503",
+            "--once",
+            "--timeout",
+            "700ms",
+        ])
+        .output()
+        .await
+        .unwrap();
+    srv_503.abort();
+    assert_eq!(
+        out_503.status.code(),
+        Some(124),
+        "503 exhausting --timeout must exit 124, stderr={}",
+        String::from_utf8_lossy(&out_503.stderr)
+    );
+    assert!(out_503.stdout.is_empty(), "timed-out watch must keep stdout empty");
+    assert!(
+        hits_503.load(Ordering::SeqCst) >= 2,
+        "expected at least 2 attempts before 700ms timeout"
+    );
+    assert!(
+        started_503.elapsed() < Duration::from_secs(2),
+        "503 retry loop must not hang past --timeout deadline"
+    );
+}

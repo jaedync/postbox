@@ -39,6 +39,15 @@ const VALID_ARTIFACT_KINDS = new Set([
 const MAX_WAIT_TIMEOUT_MS = 300_000;
 const MAX_SLICE_TIMEOUT_MS = 25_000;
 const MAX_ASK_TIMEOUT_MS = 300_000;
+const DEFAULT_WATCH_BACKOFF_BASE_MS = 500;
+const DEFAULT_WATCH_BACKOFF_MAX_MS = 30_000;
+const TRANSIENT_WAIT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+const PERMANENT_LOCAL_ERROR_CODES = new Set([
+  "ERR_INVALID_URL",
+  "ERR_INVALID_ARG_TYPE",
+  "ERR_INVALID_PROTOCOL",
+  "ERR_HTTP_INVALID_HEADER_VALUE",
+]);
 
 class ValidationError extends Error {
   constructor(message) {
@@ -97,10 +106,52 @@ function slugify(input) {
 }
 
 /**
- * Pure closed-state machine for sliced `/api/wait` calls so long watches stay proxy-safe
+ * Compute bounded exponential backoff in milliseconds for a 1-based attempt count.
+ */
+export function backoffDelayMs(
+  attempt,
+  baseMs = DEFAULT_WATCH_BACKOFF_BASE_MS,
+  maxMs = DEFAULT_WATCH_BACKOFF_MAX_MS,
+) {
+  if (baseMs <= 0 || maxMs <= 0) return 0;
+  const exp = Math.min(Math.max(0, Math.floor(attempt) - 1), 30);
+  return Math.min(baseMs * 2 ** exp, maxMs);
+}
+
+/**
+ * Return true when an `/api/wait` error is a transient network/proxy/server failure safe to retry.
+ */
+export function isTransientWaitError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (typeof err.status === "number" && err.status > 0) {
+    return TRANSIENT_WAIT_HTTP_STATUSES.has(err.status);
+  }
+  if (typeof err.code === "string" && PERMANENT_LOCAL_ERROR_CODES.has(err.code)) {
+    return false;
+  }
+  if (err instanceof TypeError) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Pure closed-state machine for sliced `/api/wait` calls so long watches stay proxy-safe,
+ * recover from transient network/server blips with bounded exponential backoff,
  * and preserve a monotonic `since` cursor without dropping events.
  */
-function transitionWatchState(state, event) {
+export function transitionWatchState(state, event) {
+  if (state.phase === "Backoff") {
+    if (event.type !== "BACKOFF_ELAPSED") return state;
+    if (event.expired) {
+      return Object.freeze({ phase: "TimedOut", lastSeq: state.cursor ?? 0 });
+    }
+    return Object.freeze({
+      phase: "Waiting",
+      cursor: state.cursor,
+      consecutiveErrors: state.consecutiveErrors ?? 0,
+    });
+  }
   if (state.phase !== "Waiting") return state;
   switch (event.type) {
     case "MATCH":
@@ -115,8 +166,29 @@ function transitionWatchState(state, event) {
       if (event.expired) {
         return Object.freeze({ phase: "TimedOut", lastSeq: nextCursor ?? 0 });
       }
-      return Object.freeze({ phase: "Waiting", cursor: nextCursor });
+      return Object.freeze({ phase: "Waiting", cursor: nextCursor, consecutiveErrors: 0 });
     }
+    case "TRANSIENT_ERROR": {
+      if (typeof event.remainingMs === "number" && event.remainingMs <= 0) {
+        return Object.freeze({ phase: "TimedOut", lastSeq: state.cursor ?? 0 });
+      }
+      const nextErrors = (state.consecutiveErrors ?? 0) + 1;
+      const rawDelay = backoffDelayMs(
+        nextErrors,
+        event.baseDelayMs ?? DEFAULT_WATCH_BACKOFF_BASE_MS,
+        event.maxDelayMs ?? DEFAULT_WATCH_BACKOFF_MAX_MS,
+      );
+      const delayMs =
+        typeof event.remainingMs === "number" ? Math.min(rawDelay, event.remainingMs) : rawDelay;
+      return Object.freeze({
+        phase: "Backoff",
+        cursor: state.cursor,
+        consecutiveErrors: nextErrors,
+        delayMs,
+      });
+    }
+    case "PERMANENT_ERROR":
+      return Object.freeze({ phase: "PermanentError" });
     default:
       return state;
   }
@@ -706,10 +778,25 @@ function defaultPeerName(sessionPeer = null) {
 }
 
 async function waitSliced(conn, params, peer = null, displayName = null) {
-  let state = Object.freeze({ phase: "Waiting", cursor: params.since ?? null });
+  let state = Object.freeze({
+    phase: "Waiting",
+    cursor: params.since ?? null,
+    consecutiveErrors: 0,
+  });
   const deadline = Date.now() + params.timeout_ms;
 
-  while (state.phase === "Waiting") {
+  while (state.phase === "Waiting" || state.phase === "Backoff") {
+    if (state.phase === "Backoff") {
+      if (state.delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, state.delayMs));
+      }
+      state = transitionWatchState(state, {
+        type: "BACKOFF_ELAPSED",
+        expired: Date.now() >= deadline,
+      });
+      continue;
+    }
+
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       return { matched: false, timeout: true, last_seq: state.cursor ?? 0 };
@@ -723,16 +810,41 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
     if (typeof state.cursor === "number") qs.set("since", String(state.cursor));
     qs.set("timeout_ms", String(sliceMs));
 
-    const resp = await httpJsonRequest({
-      baseUrl: conn.serverUrl,
-      token: conn.token,
-      peer,
-      displayName,
-      method: "GET",
-      routePath: `/api/wait?${qs.toString()}`,
-      timeoutMs: sliceMs + 5_000,
-      acceptStatuses: [200, 408],
-    });
+    let resp;
+    try {
+      resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer,
+        displayName,
+        method: "GET",
+        routePath: `/api/wait?${qs.toString()}`,
+        timeoutMs: sliceMs + 5_000,
+        acceptStatuses: [200, 408],
+      });
+    } catch (err) {
+      if (!isTransientWaitError(err)) {
+        state = transitionWatchState(state, { type: "PERMANENT_ERROR" });
+        throw err;
+      }
+      const remAfter = Math.max(0, deadline - Date.now());
+      state = transitionWatchState(state, {
+        type: "TRANSIENT_ERROR",
+        remainingMs: remAfter,
+      });
+      const reason = String(err?.message || err?.code || "transient error")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 160);
+      if (state.phase === "Backoff") {
+        process.stderr.write(
+          `[postbox-mcp] watch transient error (${reason}); retrying in ${state.delayMs}ms (attempt #${state.consecutiveErrors})\n`,
+        );
+      } else {
+        process.stderr.write(`[postbox-mcp] watch transient error (${reason}); timeout reached\n`);
+      }
+      continue;
+    }
 
     if (resp.status === 200 && resp.data?.matched) {
       state = transitionWatchState(state, { type: "MATCH", event: resp.data.event });
