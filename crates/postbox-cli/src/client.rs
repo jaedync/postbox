@@ -61,9 +61,12 @@ fn validate_https_url(url: &str) -> Result<(), String> {
         }
         let after = &authority[close + 1..];
         if let Some(port_str) = after.strip_prefix(':') {
-            port_str
+            let port = port_str
                 .parse::<u16>()
                 .map_err(|_| "invalid HTTPS URL: invalid port".to_string())?;
+            if port == 0 {
+                return Err("invalid HTTPS URL: port must be greater than zero".into());
+            }
         } else if !after.is_empty() {
             return Err("invalid HTTPS URL: malformed authority".into());
         }
@@ -71,9 +74,12 @@ fn validate_https_url(url: &str) -> Result<(), String> {
         if host.is_empty() {
             return Err("invalid HTTPS URL: empty host".into());
         }
-        port_str
+        let port = port_str
             .parse::<u16>()
             .map_err(|_| "invalid HTTPS URL: invalid port".to_string())?;
+        if port == 0 {
+            return Err("invalid HTTPS URL: port must be greater than zero".into());
+        }
     }
     Ok(())
 }
@@ -645,6 +651,8 @@ mod tests {
             "https://",
             "https://example.com/has space",
             "https://[::1/api/wait",
+            "https://[::1]:0/api/wait",
+            "https://example.com:0/api/wait",
             "https://example.com:99999/api/wait",
         ] {
             let err = http_or_https_request_typed(

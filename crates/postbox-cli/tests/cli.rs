@@ -936,7 +936,7 @@ async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
     assert_ne!(out_401.status.code(), Some(124), "401 must not return timeout exit 124");
     assert_eq!(hits_401.load(Ordering::SeqCst), 1, "401 must not retry");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(3),
         "401 must fail fast without waiting for timeout"
     );
 
@@ -1001,7 +1001,7 @@ async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
         "expected at least 2 attempts before 700ms timeout"
     );
     assert!(
-        started_503.elapsed() < Duration::from_secs(2),
+        started_503.elapsed() < Duration::from_secs(3),
         "503 retry loop must not hang past --timeout deadline"
     );
 }

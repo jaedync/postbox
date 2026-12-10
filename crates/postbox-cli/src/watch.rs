@@ -840,7 +840,11 @@ fn remaining_deadline_ms(deadline: Option<Instant>) -> Option<u64> {
 }
 
 fn sanitize_single_line_reason(raw: &str) -> String {
-    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let single: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if single.chars().count() > 160 {
         let truncated: String = single.chars().take(157).collect();
         format!("{truncated}...")
@@ -1386,6 +1390,11 @@ mod tests {
         let sanitized = sanitize_single_line_reason(&long_utf8);
         assert_eq!(sanitized.chars().count(), 160);
         assert!(sanitized.ends_with("..."));
+
+        // Control characters (including ANSI ESC and C1 controls) must be stripped before stderr logging.
+        let escaped = sanitize_single_line_reason("bad\x1b[31mgateway\x07\r\n\u{009b}2Jnext");
+        assert!(!escaped.chars().any(char::is_control), "control chars remained: {escaped:?}");
+        assert_eq!(escaped, "bad [31mgateway 2Jnext");
     }
 
     #[test]

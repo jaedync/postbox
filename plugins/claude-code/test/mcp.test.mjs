@@ -1857,7 +1857,29 @@ test("MCP watch state machine models backoff, clamping, error classification, an
     assert.equal(isTransientWaitError({ status }), false, `HTTP ${status} must be permanent`);
   }
   assert.equal(isTransientWaitError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), true);
+  assert.equal(isTransientWaitError(new Error("HTTP GET /api/wait?timeout_ms=5000 timed out after 10000 ms")), true);
+  assert.equal(isTransientWaitError(Object.assign(new Error("http2 stream reset"), { code: "ERR_HTTP2_STREAM_ERROR" })), true);
   assert.equal(isTransientWaitError(Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL" })), false);
+  for (const code of [
+    "CERT_HAS_EXPIRED",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UNABLE_TO_GET_ISSUER_CERT",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "ERR_SSL_WRONG_VERSION_NUMBER",
+    "EPROTO",
+    "ABORT_ERR",
+  ]) {
+    assert.equal(
+      isTransientWaitError(Object.assign(new Error(`permanent ${code}`), { code })),
+      false,
+      `${code} must fail fast without retrying`,
+    );
+  }
+  const abortErr = new Error("aborted");
+  abortErr.name = "AbortError";
+  assert.equal(isTransientWaitError(abortErr), false, "AbortError must fail fast");
 
   let s = Object.freeze({ phase: "Waiting", cursor: 7, consecutiveErrors: 0 });
   s = transitionWatchState(s, { type: "TRANSIENT_ERROR", remainingMs: 5_000 });
@@ -1871,4 +1893,55 @@ test("MCP watch state machine models backoff, clamping, error classification, an
   assert.deepEqual(s, { phase: "Waiting", cursor: 9, consecutiveErrors: 0 });
   const expired = transitionWatchState(s, { type: "TRANSIENT_ERROR", remainingMs: 0 });
   assert.deepEqual(expired, { phase: "TimedOut", lastSeq: 9 });
+});
+
+test("MCP postbox_watch fails fast on TLS/protocol mismatch against plaintext TCP listener without retrying", async (t) => {
+  let connections = 0;
+  const plainTcp = net.createServer((socket) => {
+    connections += 1;
+    socket.once("data", () => {
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+  });
+
+  await new Promise((resolve) => plainTcp.listen(0, "127.0.0.1", resolve));
+  const { port } = plainTcp.address();
+  t.after(() => plainTcp.close());
+
+  const mcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    POSTBOX_SERVER: `https://127.0.0.1:${port}`,
+    POSTBOX_TOKEN: "pbx_test_tls_failfast",
+    POSTBOX_DEDUP_ACP: "1",
+  });
+  t.after(() => mcp.close());
+
+  await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "claude-code", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const startedAt = Date.now();
+  const resp = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { artifact_id: "art-tls-mismatch", since: 1, timeout_ms: 5000 },
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(
+    resp.result.isError,
+    true,
+    `TLS/protocol mismatch must return isError=true instead of timing out: ${JSON.stringify(resp.result)}`,
+  );
+  assert.equal(
+    connections,
+    1,
+    `TLS/protocol mismatch must fail fast with 1 attempt (zero retries), saw ${connections}`,
+  );
+  assert.ok(
+    elapsedMs < 2000,
+    `TLS/protocol mismatch must fail fast without waiting for timeout (took ${elapsedMs}ms)`,
+  );
 });

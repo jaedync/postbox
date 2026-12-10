@@ -42,11 +42,26 @@ const MAX_ASK_TIMEOUT_MS = 300_000;
 const DEFAULT_WATCH_BACKOFF_BASE_MS = 500;
 const DEFAULT_WATCH_BACKOFF_MAX_MS = 30_000;
 const TRANSIENT_WAIT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
-const PERMANENT_LOCAL_ERROR_CODES = new Set([
-  "ERR_INVALID_URL",
-  "ERR_INVALID_ARG_TYPE",
-  "ERR_INVALID_PROTOCOL",
-  "ERR_HTTP_INVALID_HEADER_VALUE",
+const TRANSIENT_WAIT_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_FAIL",
+  "ERR_SOCKET_CLOSED",
+  "ERR_SOCKET_TIMEOUT",
+  "HPE_INVALID_EOF_STATE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
 ]);
 
 class ValidationError extends Error {
@@ -119,20 +134,23 @@ export function backoffDelayMs(
 }
 
 /**
- * Return true when an `/api/wait` error is a transient network/proxy/server failure safe to retry.
+ * Return true when an `/api/wait` error is an allowlisted transient network/proxy/server failure.
+ * Fails closed (returns false) for TLS/cert/protocol/abort/local-config errors.
  */
 export function isTransientWaitError(err) {
   if (!err || typeof err !== "object") return false;
+  if (err instanceof TypeError || err.name === "AbortError") {
+    return false;
+  }
   if (typeof err.status === "number" && err.status > 0) {
     return TRANSIENT_WAIT_HTTP_STATUSES.has(err.status);
   }
-  if (typeof err.code === "string" && PERMANENT_LOCAL_ERROR_CODES.has(err.code)) {
-    return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  if (code) {
+    return TRANSIENT_WAIT_ERROR_CODES.has(code) || code.startsWith("ERR_HTTP2_");
   }
-  if (err instanceof TypeError) {
-    return false;
-  }
-  return true;
+  const msg = typeof err.message === "string" ? err.message : "";
+  return /\btimed out after \d+ ms\b/i.test(msg) || /socket hang up/i.test(msg);
 }
 
 /**
@@ -833,6 +851,7 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
         remainingMs: remAfter,
       });
       const reason = String(err?.message || err?.code || "transient error")
+        .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 160);
