@@ -1364,3 +1364,159 @@ test("buildReactionBar renders compact pills, SVG smiley-plus trigger, and float
     globalThis.document = prevDoc;
   }
 });
+
+test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM node and draft across SSE updates", () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.title = "";
+      this.type = "";
+      this.value = "";
+      this.rows = 0;
+      this.placeholder = "";
+      this.disabled = false;
+      this.isConnected = true;
+      this.clientWidth = 1200;
+      this.scrollLeft = 0;
+      this.listeners = new Map();
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(" ");
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(" ");
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null) continue;
+        if (typeof n === "string") {
+          const t = new FakeNode("#text");
+          t.textContent = n;
+          this.children.push(t);
+        } else if (n.tagName === "#FRAGMENT") {
+          this.children.push(...n.children);
+        } else {
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {}
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    }
+    removeEventListener(ev) {
+      this.listeners.delete(ev);
+    }
+    getBoundingClientRect() {
+      return { width: 524, height: 88 };
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createDocumentFragment: () => new FakeNode("#fragment"),
+    createTextNode: (txt) => {
+      const n = new FakeNode("#text");
+      n.textContent = String(txt);
+      return n;
+    },
+  };
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const container = new FakeNode("div");
+    const walk = (n, out = []) => {
+      out.push(n);
+      for (const c of n.children || []) walk(c, out);
+      return out;
+    };
+
+    const baseThread = {
+      id: "t-sse",
+      title: "Live SSE stability check",
+      owner_handle: "release-bot",
+      record: { state: { phase: "working", owner: "release-bot" } },
+      messages: [
+        { id: "m-1", author_handle: "release-bot", via: "agent", body: "Initial post", created_at: now - 30 },
+      ],
+      updated_at: now - 30,
+    };
+
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 20 }],
+      threads: [baseThread],
+      activity: [],
+      mode: "conversations",
+      wide: true,
+      selectedConversation: "thread:t-sse",
+      onPostForumReply: async () => {},
+    });
+
+    const beforeNodes = walk(container);
+    const inputBefore = beforeNodes.find((n) => (n.className || "").includes("agent-forum-input"));
+    const firstPostBefore = beforeNodes.find((n) => n.dataset && n.dataset.messageId === "m-1");
+    assert.ok(inputBefore);
+    assert.ok(firstPostBefore);
+    inputBefore.value = "Draft surviving live SSE";
+
+    // Simulate live SSE burst: peer activity timestamp updates AND a new agent message appends
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "release-bot", status: "online", last_activity_at: now }],
+      threads: [
+        {
+          ...baseThread,
+          messages: [
+            ...baseThread.messages,
+            { id: "m-2", author_handle: "release-bot", via: "agent", body: "Live SSE reply", created_at: now },
+          ],
+          updated_at: now,
+        },
+      ],
+      activity: [],
+      mode: "conversations",
+      wide: true,
+      selectedConversation: "thread:t-sse",
+      highlightedAgent: "release-bot",
+      onPostForumReply: async () => {},
+    });
+
+    const afterNodes = walk(container);
+    const inputAfter = afterNodes.find((n) => (n.className || "").includes("agent-forum-input"));
+    const firstPostAfter = afterNodes.find((n) => n.dataset && n.dataset.messageId === "m-1");
+    const secondPostAfter = afterNodes.find((n) => n.dataset && n.dataset.messageId === "m-2");
+    assert.equal(inputAfter, inputBefore, "composer input DOM node must be preserved in place");
+    assert.equal(inputAfter.value, "Draft surviving live SSE", "typed draft must survive SSE update");
+    assert.equal(firstPostAfter, firstPostBefore, "existing post DOM node must not be recreated");
+    assert.ok(secondPostAfter, "new SSE message must be appended incrementally");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

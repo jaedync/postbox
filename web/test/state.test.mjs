@@ -19,6 +19,7 @@ import {
   createInitialState,
   formatDeliveryStatus,
   heldThreadId,
+  isBulkSelecting,
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
@@ -743,6 +744,7 @@ test("state machine stays invariant under randomized action sequences (property 
   const validAfterSends = new Set(["Idle", "Holding", "Staying"]);
   const validThemes = new Set(["system", "light", "dark"]);
   const validPalettes = new Set(["Closed", "Open"]);
+  const validBulkModes = new Set(["Off", "Selecting"]);
   const actions = [
     { type: "THREADS_LOADED", threads: sampleThreads() },
     { type: "TRASH_LOADED", threads: sampleTrash() },
@@ -762,6 +764,8 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false },
     { type: "MOVE_SELECTION", delta: 1 },
     { type: "MOVE_SELECTION", delta: -1 },
+    { type: "BULK_MODE_ENTER" },
+    { type: "BULK_MODE_EXIT" },
     { type: "BULK_TOGGLE", id: "t-1" },
     { type: "BULK_SELECT_ALL" },
     { type: "BULK_CLEAR" },
@@ -827,5 +831,40 @@ test("state machine stays invariant under randomized action sequences (property 
     assert.ok(s.selectedIndex >= 0);
     assert.ok(s.listWidth >= MIN_LIST_WIDTH && s.listWidth <= MAX_LIST_WIDTH);
     assert.ok(Array.isArray(s.selectedIds));
+    assert.ok(validBulkModes.has(s.bulkMode.tag));
+    if (s.view.tag === "Mail" && s.view.filter === "trash") {
+      assert.equal(isBulkSelecting(s), false);
+    }
   }
+});
+
+test("closed bulkMode lifecycle enters, toggles, clears on Escape or view switch, and ignores Trash", () => {
+  let s = createInitialState();
+  s = reduce(s, { type: "THREADS_LOADED", threads: sampleThreads() });
+  assert.deepEqual(s.bulkMode, { tag: "Off" });
+  assert.equal(isBulkSelecting(s), false);
+
+  s = reduce(s, { type: "BULK_MODE_ENTER" });
+  assert.deepEqual(s.bulkMode, { tag: "Selecting" });
+  assert.equal(isBulkSelecting(s), true);
+
+  s = reduce(s, { type: "BULK_TOGGLE", id: "t-1" });
+  assert.deepEqual(s.selectedIds, ["t-1"]);
+  assert.deepEqual(s.bulkMode, { tag: "Selecting" });
+
+  // Unchecking last item while explicitly in Selecting mode keeps mode active until exited
+  s = reduce(s, { type: "BULK_TOGGLE", id: "t-1" });
+  assert.deepEqual(s.selectedIds, []);
+  assert.deepEqual(s.bulkMode, { tag: "Selecting" });
+
+  // Escape / CLOSE_OR_BACK exits Selecting mode cleanly
+  s = reduce(s, { type: "CLOSE_OR_BACK" });
+  assert.deepEqual(s.bulkMode, { tag: "Off" });
+  assert.equal(isBulkSelecting(s), false);
+
+  // Trash filter refuses BULK_MODE_ENTER
+  s = reduce(s, { type: "NAVIGATE_MAIL", filter: "trash" });
+  s = reduce(s, { type: "BULK_MODE_ENTER" });
+  assert.deepEqual(s.bulkMode, { tag: "Off" });
+  assert.equal(isBulkSelecting(s), false);
 });

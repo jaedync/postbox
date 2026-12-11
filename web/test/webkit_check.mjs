@@ -876,8 +876,6 @@ async function runIpadSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "ipad-mail-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "08-mail-ipad-touch.png") });
 
-  await page.locator("#menu-btn").tap();
-  await page.waitForSelector("#sidebar.is-open");
   await page.locator("#nav-agents-btn").tap();
   await page.waitForSelector(".agents-workspace");
   await page.waitForTimeout(260);
@@ -902,9 +900,7 @@ async function runIphoneSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "iphone-mail-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "10-mail-iphone-touch.png") });
 
-  await page.locator("#menu-btn").tap();
-  await page.waitForSelector("#sidebar.is-open");
-  await page.locator("#nav-agents-btn").tap();
+  await page.locator('#mobile-tab-bar [data-mobile-tab="agents"]').tap();
   await page.waitForSelector(".convo-row");
   await page.waitForTimeout(260);
   await auditLayoutAndTouch(page, "iphone-agents-list-touch", { requireTouchSize: true });

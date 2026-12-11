@@ -4,6 +4,10 @@
   "private": true,
   "description": "Postbox Pi extension and portable agent skill for human-and-agent inbox, artifacts, and IPC.",
   "license": "Apache-2.0",
+  "scripts": {
+    "test:web": "node --test web/test/*.test.mjs",
+    "test:ux": "bash scripts/verify-ux-webkit.sh"
+  },
   "pi": {
     "extensions": [
       "./pi/src/index.mjs"
