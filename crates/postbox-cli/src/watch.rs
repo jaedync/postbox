@@ -489,8 +489,18 @@ fn summarize_event_text(event: &Value) -> String {
             if let Some(tid) = non_empty_str(event, "thread_id") {
                 meta.push(format!("thread: {tid}"));
             }
+            if let Some(rev) = event.get("artifact_rev").and_then(Value::as_u64) {
+                meta.push(format!("form rev {rev}"));
+            }
             if let Some(rev) = event.get("server_rev").and_then(Value::as_u64) {
-                meta.push(format!("rev {rev}"));
+                meta.push(format!("answer rev {rev}"));
+            }
+            // A selected confirmation on a partial answer is not the gate decision.
+            if via == Some("human")
+                && let Some(decision @ ("approved" | "declined" | "answered" | "withdrawn" | "unchanged")) =
+                    non_empty_str(event, "gate_decision")
+            {
+                meta.push(format!("gate: {decision}"));
             }
             meta.push(format!("#{seq}"));
             let header = format!(
@@ -1182,6 +1192,19 @@ mod tests {
         assert!(ctx.contains("Owner (via: human)"));
         assert!(ctx.contains("- ship: true"));
         assert_eq!(parsed["event"]["artifact_id"], "art-1");
+    }
+
+    #[test]
+    fn partial_confirmation_reports_the_gate_decision_before_selected_values() {
+        let event = serde_json::json!({
+            "kind":"form_answered", "via":"human", "artifact_rev":3, "server_rev":5,
+            "answers":{"approve":true}, "unanswered":["target"], "gate_decision":"answered"
+        });
+        let text = format_event(&event, WatchFormat::Text).unwrap();
+        let header = text.lines().next().unwrap();
+        assert!(header.contains("form rev 3, answer rev 5, gate: answered"), "{text}");
+        assert!(text.contains("- approve: true"));
+        assert!(text.contains("Unanswered: target"));
     }
 
     #[test]

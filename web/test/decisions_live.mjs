@@ -125,7 +125,15 @@ async function fixture(t) {
     );
   }
   const history = () => api('/api/artifacts/' + form.id + '/answers');
-  return { ask, publish, open, send, verify, id, history };
+  function watchAnswer(seq) {
+    const watch = spawnSync(binary, [
+      'watch', '--server', origin, '--artifact', form.id, '--since', String(seq - 1),
+      '--once', '--no-ack', '--format', 'text', '--timeout', '3s',
+    ], { env: { HOME: dir, POSTBOX_TOKEN: agent }, encoding: 'utf8', timeout: 10_000 });
+    assert.equal(watch.status, 0, 'The CLI could not read the saved answer');
+    return watch.stdout;
+  }
+  return { ask, publish, open, send, verify, id, history, watchAnswer };
 }
 
 async function receipt(page, label, value, revision) {
@@ -159,7 +167,7 @@ test("No is a human answer, never an approval, including after reopening from Al
 const confirm = scope => ({ type: "confirm", label: `Publish ${scope}?`, statement: `I agree to publish ${scope}.` });
 
 test('feedback alone closes the request once, without approval, and survives reopening', async t => {
-  const { ask, open, send, id, history } = await fixture(t);
+  const { ask, open, send, id, history, watchAnswer } = await fixture(t);
   await ask(confirm('the summary'));
   const page = await open();
   assert.equal(await page.locator('.forum-composer, .form-skip').count(),0);
@@ -179,6 +187,10 @@ test('feedback alone closes the request once, without approval, and survives reo
   assert.equal(sent.gate_decision,'answered');
   assert.deepEqual(sent.thread.record.approval,{pending:false,approved_by:null});
   assert.equal((await history()).answers.length,1);
+  const summary = watchAnswer(sent.event_seq);
+  assert.match(summary, /form rev 1, answer rev 1, gate: answered/);
+  assert.ok(summary.includes('Feedback: ' + feedback));
+  assert.match(summary, /Unanswered: decision/);
   await page.reload();
   await page.locator('[data-mail-filter="all"]').click();
   await page.locator('[data-thread-id="' + id + '"] .thread-row-main').click();
