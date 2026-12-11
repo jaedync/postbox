@@ -33,7 +33,7 @@
           <!-- /BRAND_MARK -->
           <span class="brand-name">Postbox</span>
         </div>
-        <button id="drawer-close-btn" class="btn btn-quiet icon-btn mobile-only" type="button" aria-label="Close menu">
+        <button id="drawer-close-btn" class="btn btn-quiet icon-btn drawer-close-btn" type="button" aria-label="Close menu">
           <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
@@ -50,6 +50,8 @@
           <span id="nav-agents-badge" class="nav-agents-badge" hidden></span>
         </button>
       </nav>
+
+      <div class="sidebar-spacer" aria-hidden="true"></div>
 
       <div class="nav-bottom">
         <button id="nav-settings-btn" class="nav-item" type="button">
@@ -73,14 +75,15 @@
     <div class="main-column">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="mobile-back-btn" class="btn btn-quiet icon-btn mobile-only" type="button" aria-label="Back to Mail" hidden>
-            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <button id="mobile-back-btn" class="btn btn-quiet mobile-back-btn mobile-only" type="button" aria-label="Back to Mail" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
+            <span id="mobile-back-label" class="mobile-back-label">Inbox</span>
           </button>
           <button id="menu-btn" class="btn btn-quiet icon-btn drawer-trigger" type="button" aria-label="Open menu" aria-controls="sidebar" aria-expanded="false">
-            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
           </button>
           <h1 id="page-title" class="page-title">Mail</h1>
@@ -90,14 +93,14 @@
         <div class="topbar-right">
           <button id="new-thread-btn" class="btn btn-secondary new-thread-btn" type="button" aria-label="New thread">
             <svg class="new-thread-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
             <span class="new-thread-label">New thread</span>
           </button>
           <button id="header-palette-btn" class="btn btn-quiet palette-trigger-btn" type="button" aria-label="Command palette">
             <span class="palette-trigger-label">Commands</span>
           </button>
-          <button id="header-search-btn" class="btn btn-quiet icon-btn" type="button" aria-label="Search">
+          <button id="header-search-btn" class="btn btn-quiet icon-btn header-search-btn" type="button" aria-label="Search">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
               <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
               <path d="M16 16l4.2 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -106,12 +109,12 @@
         </div>
       </header>
 
-      <div id="notice-bar" class="notice-bar" role="status" aria-live="polite" hidden></div>
-      <div id="mail-filter-bar" class="mail-filter-bar" role="tablist" aria-label="Mail filters" hidden></div>
-
       <main id="workspace-pane" class="workspace-pane">
         <section id="list-pane" class="list-pane" aria-label="Thread list">
-          <div id="bulk-bar" class="bulk-bar" hidden></div>
+          <div id="list-header" class="list-header">
+            <div id="mail-filter-bar" class="mail-filter-bar" role="tablist" aria-label="Mail filters"></div>
+            <div id="bulk-bar" class="bulk-bar" hidden></div>
+          </div>
           <div id="list-content" class="list-content"></div>
           <div
             id="pane-resizer"
@@ -131,8 +134,54 @@
           <div id="calm-mount" class="calm-mount" hidden></div>
         </section>
       </main>
+
+      <nav id="mobile-tab-bar" class="mobile-tab-bar" aria-label="Mobile navigation">
+        <button class="mobile-tab-btn" type="button" data-mobile-tab="mail" aria-label="Mail">
+          <span class="mobile-tab-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M4 7.5l8 5.5 8-5.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="mobile-tab-mail-badge" class="mobile-tab-badge" hidden></span>
+          </span>
+          <span class="mobile-tab-label">Mail</span>
+        </button>
+        <button class="mobile-tab-btn" type="button" data-mobile-tab="agents" aria-label="Agents">
+          <span class="mobile-tab-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="4" y="4" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="13" y="4" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="4" y="13" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="13" y="13" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            </svg>
+            <span id="mobile-tab-agents-badge" class="mobile-tab-badge mobile-tab-badge-muted" hidden></span>
+          </span>
+          <span class="mobile-tab-label">Agents</span>
+        </button>
+        <button class="mobile-tab-btn" type="button" data-mobile-tab="search" aria-label="Search">
+          <span class="mobile-tab-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M16 16l4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="mobile-tab-label">Search</span>
+        </button>
+        <button class="mobile-tab-btn" type="button" data-mobile-tab="settings" aria-label="Settings">
+          <span class="mobile-tab-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M18 6l-1.6 1.6M7.6 16.4L6 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span id="mobile-tab-settings-dot" class="settings-notify-dot mobile-tab-dot" hidden></span>
+          </span>
+          <span class="mobile-tab-label">Settings</span>
+        </button>
+      </nav>
     </div>
   </div>
+
+  <div id="notice-bar" class="notice-bar" role="status" aria-live="polite" hidden></div>
 
   <div id="command-palette" class="palette-backdrop" hidden>
     <div class="palette-modal" role="dialog" aria-modal="true" aria-label="Command palette">

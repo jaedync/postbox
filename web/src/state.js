@@ -138,9 +138,17 @@ export function createInitialState(overrides = {}) {
     selectedIndex: 0,
     activeThreadId: null,
     selectedIds: [],
+    bulkMode: { tag: "Off" },
     searchResults: [],
     demoMode: Boolean(overrides.demoMode),
   };
+}
+
+export function isBulkSelecting(state) {
+  if (!state) return false;
+  const filter = activeMailFilter(state);
+  if (filter === "trash") return false;
+  return state.bulkMode?.tag === "Selecting" || (state.selectedIds?.length || 0) > 0;
 }
 
 export function syncDisplayOf(sync) {
@@ -549,6 +557,7 @@ export function reduce(state, action) {
         selectedIndex: 0,
         activeThreadId: null,
         selectedIds: [],
+        bulkMode: { tag: "Off" },
       };
       return syncQueueSelection(next, false);
     }
@@ -562,6 +571,7 @@ export function reduce(state, action) {
           drawerOpen: false,
           palette: { tag: "Closed" },
           composerOpen: false,
+          bulkMode: { tag: "Off" },
         };
       }
       const nextFilter = normalizeMailFilter(action.bucket);
@@ -577,6 +587,7 @@ export function reduce(state, action) {
         selectedIndex: 0,
         activeThreadId: null,
         selectedIds: [],
+        bulkMode: { tag: "Off" },
       };
       return syncQueueSelection(next, false);
     }
@@ -590,6 +601,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        bulkMode: { tag: "Off" },
       };
     }
 
@@ -658,6 +670,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        bulkMode: { tag: "Off" },
       };
       const list = visibleThreads(next);
       const idx = list.findIndex((t) => t.id === action.id);
@@ -675,6 +688,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        bulkMode: { tag: "Off" },
       };
     }
 
@@ -701,6 +715,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        bulkMode: { tag: "Off" },
       };
     }
 
@@ -732,8 +747,8 @@ export function reduce(state, action) {
         };
         return syncQueueSelection(next, true);
       }
-      if (state.selectedIds.length > 0) {
-        return { ...state, selectedIds: [] };
+      if (state.selectedIds.length > 0 || state.bulkMode?.tag === "Selecting") {
+        return { ...state, selectedIds: [], bulkMode: { tag: "Off" } };
       }
       if (state.afterSend.tag !== "Idle") {
         return syncQueueSelection(
@@ -772,22 +787,44 @@ export function reduce(state, action) {
       };
     }
 
+    case "BULK_MODE_ENTER": {
+      if (activeMailFilter(state) === "trash") return state;
+      return state.bulkMode?.tag === "Selecting" ? state : { ...state, bulkMode: { tag: "Selecting" } };
+    }
+
+    case "BULK_MODE_EXIT": {
+      if (state.bulkMode?.tag === "Off" && state.selectedIds.length === 0) return state;
+      return { ...state, bulkMode: { tag: "Off" }, selectedIds: [] };
+    }
+
     case "BULK_TOGGLE": {
       if (!action.id) return state;
       const exists = state.selectedIds.includes(action.id);
       const selectedIds = exists
         ? state.selectedIds.filter((id) => id !== action.id)
         : [...state.selectedIds, action.id];
-      return { ...state, selectedIds };
+      return {
+        ...state,
+        selectedIds,
+        bulkMode: selectedIds.length > 0 || state.bulkMode?.tag === "Selecting"
+          ? { tag: "Selecting" }
+          : { tag: "Off" },
+      };
     }
 
     case "BULK_SELECT_ALL": {
       const list = visibleThreads(state);
-      return { ...state, selectedIds: list.map((t) => t.id) };
+      return {
+        ...state,
+        selectedIds: list.map((t) => t.id),
+        bulkMode: list.length > 0 ? { tag: "Selecting" } : { tag: "Off" },
+      };
     }
 
     case "BULK_CLEAR": {
-      return state.selectedIds.length === 0 ? state : { ...state, selectedIds: [] };
+      return state.selectedIds.length === 0 && state.bulkMode?.tag === "Off"
+        ? state
+        : { ...state, selectedIds: [], bulkMode: { tag: "Off" } };
     }
 
     case "SET_LIST_WIDTH": {

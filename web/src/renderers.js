@@ -364,6 +364,7 @@ function buildZoomableImageFigure(src, alt, caption, extraCls = "") {
   const safeUrl = safeHref(src);
   if (!safeUrl) return null;
   const fig = makeEl("figure", `md-figure ${extraCls}`.trim());
+  const frame = makeEl("div", "md-figure-frame");
   const img = document.createElement("img");
   img.src = safeUrl;
   img.alt = alt || "";
@@ -380,7 +381,8 @@ function buildZoomableImageFigure(src, alt, caption, extraCls = "") {
       triggerZoom();
     }
   });
-  fig.append(img);
+  frame.append(img);
+  fig.append(frame);
   const capText = caption || alt;
   if (capText) {
     fig.append(makeEl("figcaption", "md-figcaption", capText));

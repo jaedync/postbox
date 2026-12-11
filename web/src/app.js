@@ -43,6 +43,7 @@ import {
   createInitialState,
   formatDeliveryStatus,
   heldThreadId,
+  isBulkSelecting,
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
@@ -189,6 +190,17 @@ function el(tag, cls, text) {
   return node;
 }
 
+function setText(node, text) {
+  if (!node) return;
+  const str = String(text ?? "");
+  if (node.textContent === str) return;
+  if (node.childNodes.length === 1 && node.firstChild.nodeType === 3) {
+    node.firstChild.nodeValue = str;
+  } else {
+    node.textContent = str;
+  }
+}
+
 function makeCheckSvg() {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -318,11 +330,14 @@ let pendingPurgeId = null;
 let mintedSecret = null;
 let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
+let lastNoticeSig = "";
 let afterSendTimer = null;
 let afterSendScrollBaseline = null;
 const formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
 let pendingSseNeedsActivity = false;
+const scrollMemory = new Map();
+let pendingScrollRestore = null;
 
 let adminState = {
   tag: "Idle",
@@ -335,7 +350,6 @@ let adminState = {
   statusUnsupported: false,
 };
 
-let mailSelectMode = false;
 const readMarkedFor = new Set();
 
 const dom = {
@@ -343,6 +357,7 @@ const dom = {
   sidebarFoot: document.getElementById("sidebar-foot"),
   backdrop: document.getElementById("drawer-backdrop"),
   mobileBackBtn: document.getElementById("mobile-back-btn"),
+  mobileBackLabel: document.getElementById("mobile-back-label"),
   menuBtn: document.getElementById("menu-btn"),
   drawerCloseBtn: document.getElementById("drawer-close-btn"),
   mailNavBtn: document.getElementById("nav-mail-btn"),
@@ -351,6 +366,10 @@ const dom = {
   agentsNavBadge: document.getElementById("nav-agents-badge"),
   settingsNavBtn: document.getElementById("nav-settings-btn"),
   settingsDefaultPwDot: document.getElementById("settings-default-pw-dot"),
+  mobileTabBar: document.getElementById("mobile-tab-bar"),
+  mobileTabMailBadge: document.getElementById("mobile-tab-mail-badge"),
+  mobileTabAgentsBadge: document.getElementById("mobile-tab-agents-badge"),
+  mobileTabSettingsDot: document.getElementById("mobile-tab-settings-dot"),
   newThreadBtn: document.getElementById("new-thread-btn"),
   headerPaletteBtn: document.getElementById("header-palette-btn"),
   headerSearchBtn: document.getElementById("header-search-btn"),
@@ -358,6 +377,7 @@ const dom = {
   pageTitle: document.getElementById("page-title"),
   toZeroCounter: document.getElementById("to-zero-counter"),
   noticeBar: document.getElementById("notice-bar"),
+  listHeader: document.getElementById("list-header"),
   mailFilterBar: document.getElementById("mail-filter-bar"),
   workspacePane: document.getElementById("workspace-pane"),
   listPane: document.getElementById("list-pane"),
@@ -725,61 +745,103 @@ function syncThreadDeliveryDom(thread) {
         phaseTag = el("span", "phase-tag phase-tag-ok", "Approved");
         phaseStrip.prepend(phaseTag);
       } else {
-        phaseTag.className = "phase-tag phase-tag-ok";
-        phaseTag.textContent = "Approved";
+        if (phaseTag.className !== "phase-tag phase-tag-ok") phaseTag.className = "phase-tag phase-tag-ok";
+        setText(phaseTag, "Approved");
       }
     }
     if (deliveryInfo) {
+      const nextCls = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
       let pill = phaseStrip.querySelector(".delivery-pill");
       if (!pill) {
-        pill = el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label);
+        pill = el("span", nextCls, deliveryInfo.label);
         phaseStrip.append(pill);
       } else {
-        pill.className = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
-        pill.textContent = deliveryInfo.label;
+        if (pill.className !== nextCls) pill.className = nextCls;
+        setText(pill, deliveryInfo.label);
       }
-      pill.dataset.deliveryStage = deliveryInfo.stage;
+      if (pill.dataset.deliveryStage !== deliveryInfo.stage) {
+        pill.dataset.deliveryStage = deliveryInfo.stage;
+      }
     }
   }
 
   const formEl = detailEl.querySelector(".artifact-form");
   if (!formEl || !deliveryInfo || deliveryInfo.stage === "waiting_human") return;
 
+  const barPillCls = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
   let deliveryBar = formEl.querySelector(".form-delivery-bar");
   if (!deliveryBar) {
     deliveryBar = el("div", "form-delivery-bar");
-    deliveryBar.append(el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label));
+    deliveryBar.append(el("span", barPillCls, deliveryInfo.label));
     formEl.prepend(deliveryBar);
   } else {
     const barPill = deliveryBar.querySelector(".delivery-pill");
     if (barPill) {
-      barPill.className = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
-      barPill.textContent = deliveryInfo.label;
+      if (barPill.className !== barPillCls) barPill.className = barPillCls;
+      setText(barPill, deliveryInfo.label);
     }
   }
-  deliveryBar.dataset.deliveryStage = deliveryInfo.stage;
+  if (deliveryBar.dataset.deliveryStage !== deliveryInfo.stage) {
+    deliveryBar.dataset.deliveryStage = deliveryInfo.stage;
+  }
 
   const statusEl = formEl.querySelector(".form-submit-status");
   if (statusEl) {
+    const statusPillCls = `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`;
     let statusPill = statusEl.querySelector(".form-submit-delivery");
     if (!statusPill) {
-      statusPill = el(
-        "span",
-        `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`,
-        deliveryInfo.label,
-      );
+      statusPill = el("span", statusPillCls, deliveryInfo.label);
       statusEl.append(statusPill);
     } else {
-      statusPill.className = `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`;
-      statusPill.textContent = deliveryInfo.label;
+      if (statusPill.className !== statusPillCls) statusPill.className = statusPillCls;
+      setText(statusPill, deliveryInfo.label);
     }
-    statusPill.dataset.deliveryStage = deliveryInfo.stage;
+    if (statusPill.dataset.deliveryStage !== deliveryInfo.stage) {
+      statusPill.dataset.deliveryStage = deliveryInfo.stage;
+    }
+  }
+}
+
+function saveScrollForState(s) {
+  if (!s) return;
+  if (s.view.tag === "Mail") {
+    if (dom.listContent && !dom.listPane.hidden) {
+      scrollMemory.set(`mail-list:${s.view.filter}`, dom.listContent.scrollTop);
+    }
+  } else if (s.view.tag === "Agents") {
+    if (dom.detailPane && !dom.detailPane.hidden) {
+      scrollMemory.set(`agents:${s.agentsMode}`, dom.detailPane.scrollTop);
+    }
+  } else if (s.view.tag === "Settings" || s.view.tag === "Search") {
+    if (dom.detailPane && !dom.detailPane.hidden) {
+      scrollMemory.set(s.view.tag.toLowerCase(), dom.detailPane.scrollTop);
+    }
   }
 }
 
 function dispatch(action) {
   const prev = state;
-  state = reduce(state, action);
+  const next = reduce(state, action);
+
+  const viewChanged =
+    prev.view.tag !== next.view.tag ||
+    (prev.view.tag === "Mail" && next.view.tag === "Mail" && prev.view.filter !== next.view.filter) ||
+    (prev.view.tag === "Agents" && next.view.tag === "Agents" && prev.agentsMode !== next.agentsMode);
+
+  if (viewChanged) {
+    saveScrollForState(prev);
+    if (next.view.tag === "Mail") {
+      pendingScrollRestore = { target: "list", key: `mail-list:${next.view.filter}` };
+    } else if (next.view.tag === "Agents") {
+      pendingScrollRestore = { target: "detail", key: `agents:${next.agentsMode}` };
+    } else if (next.view.tag === "Settings" || next.view.tag === "Search") {
+      pendingScrollRestore = { target: "detail", key: next.view.tag.toLowerCase() };
+    } else {
+      pendingScrollRestore = null;
+    }
+  }
+
+  state = next;
 
   if (prev.afterSend.tag === "Holding" && state.afterSend.tag !== "Holding") {
     clearAfterSendTimer();
@@ -813,15 +875,8 @@ function dispatch(action) {
   }
   if (prev.view.tag !== state.view.tag || prev.lastMailFilter !== state.lastMailFilter) {
     pendingPurgeId = null;
-    mailSelectMode = false;
     closeActiveReactionPicker();
     profilePopover.close();
-  }
-  if (action.type === "BULK_CLEAR") {
-    mailSelectMode = false;
-  }
-  if (action.type === "CLOSE_OR_BACK" && prev.selectedIds.length > 0 && state.selectedIds.length === 0) {
-    mailSelectMode = false;
   }
 
   if (state.palette.tag === "Open" && !palette.isOpen()) {
@@ -833,6 +888,17 @@ function dispatch(action) {
   syncComposerModal();
   render();
   syncCalm();
+
+  if (pendingScrollRestore) {
+    const restore = pendingScrollRestore;
+    pendingScrollRestore = null;
+    const saved = scrollMemory.get(restore.key);
+    if (restore.target === "list" && dom.listContent && !dom.listPane.hidden) {
+      dom.listContent.scrollTop = typeof saved === "number" ? saved : 0;
+    } else if (restore.target === "detail" && dom.detailPane && !dom.detailPane.hidden) {
+      dom.detailPane.scrollTop = typeof saved === "number" ? saved : 0;
+    }
+  }
 
   if (state.afterSend.tag === "Holding" && prev.afterSend !== state.afterSend) {
     scheduleAfterSendRelease(state.afterSend.threadId, state.afterSend.submittedAt);
@@ -1347,9 +1413,6 @@ function reconnectEvents() {
       }
     },
     onEvent: (_payload, eventName) => {
-      if ((eventName === "thread_read" || eventName === "thread_reply") && !isFormInteractingInMain()) {
-        lastDetailSig = null;
-      }
       if (eventName === "peer_updated" || eventName === "peer_activity") {
         void refreshPeers();
       }
@@ -1371,6 +1434,8 @@ function reconnectEvents() {
         eventName === "ask_replied" ||
         eventName === "form_answered" ||
         eventName === "delivery_updated" ||
+        eventName === "thread_reply" ||
+        eventName === "thread_read" ||
         eventName === "thread_updated";
       scheduleSseRefresh(needsActivity);
     },
@@ -1387,10 +1452,11 @@ function renderSidebar() {
   if (dom.mailNavBadge) {
     if (counts.inbox > 0) {
       dom.mailNavBadge.hidden = false;
-      dom.mailNavBadge.textContent = String(counts.inbox);
+      const nextText = String(counts.inbox);
+      if (dom.mailNavBadge.textContent !== nextText) dom.mailNavBadge.textContent = nextText;
     } else {
       dom.mailNavBadge.hidden = true;
-      dom.mailNavBadge.textContent = "";
+      if (dom.mailNavBadge.textContent !== "") dom.mailNavBadge.textContent = "";
     }
   }
 
@@ -1403,18 +1469,60 @@ function renderSidebar() {
   if (dom.agentsNavBadge) {
     if (onlinePeers > 0) {
       dom.agentsNavBadge.hidden = false;
-      dom.agentsNavBadge.replaceChildren(el("span", "nav-count", String(onlinePeers)));
+      let countSpan = dom.agentsNavBadge.firstElementChild;
+      if (!countSpan) {
+        countSpan = el("span", "nav-count", String(onlinePeers));
+        dom.agentsNavBadge.append(countSpan);
+      } else if (countSpan.textContent !== String(onlinePeers)) {
+        countSpan.textContent = String(onlinePeers);
+      }
     } else {
       dom.agentsNavBadge.hidden = true;
-      dom.agentsNavBadge.replaceChildren();
+      if (dom.agentsNavBadge.firstElementChild) {
+        dom.agentsNavBadge.firstElementChild.textContent = "";
+      }
     }
   }
 
   const settingsActive = state.view.tag === "Settings";
+  const searchActive = state.view.tag === "Search";
   dom.settingsNavBtn.classList.toggle("is-active", settingsActive);
   dom.settingsNavBtn.setAttribute("aria-current", settingsActive ? "page" : "false");
   if (dom.settingsDefaultPwDot) {
     dom.settingsDefaultPwDot.hidden = !state.isDefaultPassword;
+  }
+
+  // Mobile 1-thumb bottom tab bar sync
+  if (dom.mobileTabBar) {
+    const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
+    dom.mobileTabBar.hidden = authGate;
+    const activeTab = mailActive
+      ? "mail"
+      : agentsActive
+        ? "agents"
+        : searchActive
+          ? "search"
+          : settingsActive
+            ? "settings"
+            : "mail";
+    for (const btn of dom.mobileTabBar.querySelectorAll("[data-mobile-tab]")) {
+      const isCur = btn.dataset.mobileTab === activeTab;
+      btn.classList.toggle("is-active", isCur);
+      btn.setAttribute("aria-current", isCur ? "page" : "false");
+    }
+    if (dom.mobileTabMailBadge) {
+      dom.mobileTabMailBadge.hidden = counts.inbox <= 0;
+      const t = counts.inbox > 0 ? String(counts.inbox) : "";
+      if (dom.mobileTabMailBadge.textContent !== t) dom.mobileTabMailBadge.textContent = t;
+    }
+    if (dom.mobileTabAgentsBadge) {
+      dom.mobileTabAgentsBadge.hidden = onlinePeers <= 0;
+      const t = onlinePeers > 0 ? String(onlinePeers) : "";
+      if (dom.mobileTabAgentsBadge.textContent !== t) dom.mobileTabAgentsBadge.textContent = t;
+    }
+    if (dom.mobileTabSettingsDot) {
+      dom.mobileTabSettingsDot.hidden = !state.isDefaultPassword;
+    }
   }
 
   const ownerBtn = ensureSidebarOwnerButton();
@@ -1424,13 +1532,15 @@ function renderSidebar() {
     ownerBtn.setAttribute("aria-label", `${ownerHandle} profile`);
     if (ownerBtn.dataset.renderedHandle !== ownerHandle) {
       ownerBtn.dataset.renderedHandle = ownerHandle;
-      ownerBtn.replaceChildren(createAvatarNode(ownerHandle, "human", 24));
+      ownerBtn.replaceChildren(createAvatarNode(ownerHandle, "human", 20));
     }
   }
 
   const syncDisplay = syncDisplayOf(state.sync);
   dom.syncBadge.dataset.sync = syncDisplay.attr;
-  dom.syncBadge.textContent = syncDisplay.text;
+  if (dom.syncBadge.textContent !== syncDisplay.text) {
+    dom.syncBadge.textContent = syncDisplay.text;
+  }
   dom.syncBadge.hidden = !syncDisplay.visible;
   if (dom.sidebarFoot) {
     dom.sidebarFoot.hidden = !syncDisplay.visible;
@@ -1442,72 +1552,102 @@ function renderSidebar() {
   dom.menuBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
 }
 
-function renderMailFilterBar() {
-  if (!dom.mailFilterBar) return;
-  const show =
-    state.sync.tag !== "AuthRequired" &&
-    (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport()));
-  dom.mailFilterBar.hidden = !show;
-  if (!show) {
-    dom.mailFilterBar.replaceChildren();
-    return;
-  }
-
-  const counts = mailFilterCounts(state.threads, state.trashedThreads);
-  const current = activeMailFilter(state);
-  const list = visibleThreads(state);
-  const isSelecting = current !== "trash" && (state.selectedIds.length > 0 || mailSelectMode);
-  const pills = MAIL_FILTERS.map((filter) => {
-    const active = current === filter;
-    const count = counts[filter] || 0;
-    const btn = el("button", `mail-filter-pill ${active ? "is-active" : ""}`);
+// Keyed filter bar DOM cache (mounted once, patched in place — 0 nodes removed across switches/SSE)
+let filterBarNodes = null;
+function ensureMailFilterBarNodes() {
+  if (filterBarNodes) return filterBarNodes;
+  const tabsWrap = el("div", "mail-filter-tabs");
+  const pills = new Map();
+  for (const filter of MAIL_FILTERS) {
+    const btn = el("button", "mail-filter-pill");
     btn.type = "button";
     btn.dataset.mailFilter = filter;
     btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-selected", active ? "true" : "false");
-    btn.append(el("span", "mail-filter-label", MAIL_FILTER_LABELS[filter]));
-    if (count > 0) {
-      btn.append(el("span", "mail-filter-count", String(count)));
-    }
+    const labelSpan = el("span", "mail-filter-label", MAIL_FILTER_LABELS[filter]);
+    const countSpan = el("span", "mail-filter-count");
+    countSpan.hidden = true;
+    btn.append(labelSpan, countSpan);
     btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter }));
-    return btn;
-  });
-
-  if (current !== "trash" && list.length > 0) {
-    const selectToggle = el(
-      "button",
-      `btn btn-quiet mail-select-toggle-btn ${isSelecting ? "is-active" : ""}`,
-      isSelecting ? "Done" : "Select",
-    );
-    selectToggle.type = "button";
-    selectToggle.setAttribute("aria-pressed", isSelecting ? "true" : "false");
-    selectToggle.addEventListener("click", () => {
-      if (isSelecting) {
-        mailSelectMode = false;
-        dispatch({ type: "BULK_CLEAR" });
-      } else {
-        mailSelectMode = true;
-        render();
-      }
-    });
-    pills.push(selectToggle);
+    tabsWrap.append(btn);
+    pills.set(filter, { btn, countSpan });
   }
-  dom.mailFilterBar.replaceChildren(...pills);
+  const selectToggle = el("button", "btn btn-quiet mail-select-toggle-btn", "Select");
+  selectToggle.type = "button";
+  selectToggle.addEventListener("click", () => {
+    if (isBulkSelecting(state)) {
+      dispatch({ type: "BULK_MODE_EXIT" });
+    } else {
+      dispatch({ type: "BULK_MODE_ENTER" });
+    }
+  });
+  dom.mailFilterBar.replaceChildren(tabsWrap, selectToggle);
+  filterBarNodes = { tabsWrap, pills, selectToggle };
+  return filterBarNodes;
+}
+
+function renderMailFilterBar() {
+  if (!dom.mailFilterBar) return;
+  const nodes = ensureMailFilterBarNodes();
+  const isMailContext =
+    state.sync.tag !== "AuthRequired" &&
+    (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport()));
+  const current = activeMailFilter(state);
+  const isSelecting = isBulkSelecting(state);
+
+  if (dom.listHeader) {
+    dom.listHeader.hidden = !isMailContext;
+  }
+  dom.mailFilterBar.hidden = !isMailContext || isSelecting;
+  if (!isMailContext) return;
+
+  const counts = mailFilterCounts(state.threads, state.trashedThreads);
+  const list = visibleThreads(state);
+
+  for (const filter of MAIL_FILTERS) {
+    const entry = nodes.pills.get(filter);
+    if (!entry) continue;
+    const active = current === filter;
+    const count = counts[filter] || 0;
+    entry.btn.classList.toggle("is-active", active);
+    entry.btn.setAttribute("aria-selected", active ? "true" : "false");
+    if (count > 0) {
+      entry.countSpan.hidden = false;
+      const countStr = String(count);
+      if (entry.countSpan.textContent !== countStr) entry.countSpan.textContent = countStr;
+    } else {
+      entry.countSpan.hidden = true;
+      if (entry.countSpan.textContent !== "") entry.countSpan.textContent = "";
+    }
+  }
+
+  const showSelect = current !== "trash" && list.length > 0;
+  nodes.selectToggle.hidden = !showSelect;
+  nodes.selectToggle.classList.toggle("is-active", isSelecting);
+  nodes.selectToggle.setAttribute("aria-pressed", isSelecting ? "true" : "false");
+  const toggleText = isSelecting ? "Done" : "Select";
+  if (nodes.selectToggle.textContent !== toggleText) {
+    nodes.selectToggle.textContent = toggleText;
+  }
 }
 
 function renderHeader() {
   const filter = activeMailFilter(state);
   const mobileThread = state.view.tag === "Thread" && !isWideViewport();
   const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
+  const hideCompose = mobileThread || authGate || state.view.tag === "Settings" || state.view.tag === "Search";
 
   if (dom.mobileBackBtn) {
     dom.mobileBackBtn.hidden = !mobileThread;
+    if (dom.mobileBackLabel) {
+      const lbl = MAIL_FILTER_LABELS[filter] || "Mail";
+      if (dom.mobileBackLabel.textContent !== lbl) dom.mobileBackLabel.textContent = lbl;
+    }
   }
   if (dom.menuBtn) {
     dom.menuBtn.hidden = mobileThread || authGate;
   }
   if (dom.newThreadBtn) {
-    dom.newThreadBtn.hidden = mobileThread || authGate;
+    dom.newThreadBtn.hidden = hideCompose;
   }
   if (dom.headerPaletteBtn) {
     dom.headerPaletteBtn.hidden = authGate;
@@ -1517,19 +1657,31 @@ function renderHeader() {
   }
 
   dom.toZeroCounter.hidden = true;
+  let nextTitle = "Mail";
   if (authGate) {
-    dom.pageTitle.textContent = "Sign in";
+    nextTitle = "Sign in";
   } else if (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport())) {
-    dom.pageTitle.textContent = "Mail";
+    nextTitle = "Mail";
   } else if (state.view.tag === "Thread") {
-    dom.pageTitle.textContent = MAIL_FILTER_LABELS[filter] || "Mail";
+    nextTitle = "";
   } else if (state.view.tag === "Agents") {
-    dom.pageTitle.textContent = "Agents";
+    nextTitle = "Agents";
   } else if (state.view.tag === "Search") {
-    dom.pageTitle.textContent = "Search";
+    nextTitle = "Search";
   } else if (state.view.tag === "Settings") {
-    dom.pageTitle.textContent = "Settings";
+    nextTitle = "Settings";
   }
+  dom.pageTitle.hidden = nextTitle === "";
+  if (dom.pageTitle.textContent !== nextTitle) {
+    dom.pageTitle.textContent = nextTitle;
+  }
+
+  const noticeSig =
+    state.notice.tag === "None"
+      ? "none"
+      : `${state.notice.tag}:${state.notice.text}:${state.notice.undo?.kind || ""}:${state.notice.undo?.threadId || ""}:${(state.notice.undo?.ids || []).join(",")}:${state.afterSend.tag}`;
+  if (noticeSig === lastNoticeSig) return;
+  lastNoticeSig = noticeSig;
 
   if (state.notice.tag === "None") {
     dom.noticeBar.hidden = true;
@@ -1570,167 +1722,245 @@ function renderHeader() {
     dismiss.type = "button";
     dismiss.addEventListener("click", () => dispatch({ type: "NOTICE_CLEAR" }));
     actions.append(dismiss);
-    dom.noticeBar.replaceChildren(el("span", null, state.notice.text), actions);
+    dom.noticeBar.replaceChildren(el("span", "notice-text", state.notice.text), actions);
   }
+}
+
+// Keyed bulk bar (mounted once inside #list-header, exact height swap with #mail-filter-bar)
+let bulkBarNodes = null;
+function ensureBulkBarNodes() {
+  if (bulkBarNodes) return bulkBarNodes;
+  const countEl = el("span", "bulk-count", "Select threads");
+  const actionsEl = el("div", "bulk-actions");
+
+  const snoozeBtn = el("button", "btn btn-secondary", "Snooze");
+  snoozeBtn.type = "button";
+  snoozeBtn.addEventListener("click", () => void runBulkCommand([...state.selectedIds], "snooze"));
+
+  const trashBtn = el("button", "btn btn-danger", "Trash");
+  trashBtn.type = "button";
+  trashBtn.addEventListener("click", () => void runBulkCommand([...state.selectedIds], "trash"));
+
+  const selectAllBtn = el("button", "btn btn-quiet", "Select all");
+  selectAllBtn.type = "button";
+  selectAllBtn.addEventListener("click", () => dispatch({ type: "BULK_SELECT_ALL" }));
+
+  const clearBtn = el("button", "btn btn-quiet", "Clear");
+  clearBtn.type = "button";
+  clearBtn.addEventListener("click", () => dispatch({ type: "BULK_CLEAR" }));
+
+  const doneBtn = el("button", "btn btn-quiet", "Done");
+  doneBtn.type = "button";
+  doneBtn.addEventListener("click", () => dispatch({ type: "BULK_MODE_EXIT" }));
+
+  let bulkButtonsSig = "";
+  const syncButtons = (hasSelection, allSelected) => {
+    const nextSig = `${hasSelection ? 1 : 0}:${allSelected ? 1 : 0}`;
+    if (nextSig === bulkButtonsSig) return;
+    bulkButtonsSig = nextSig;
+    const nextBtns = [];
+    if (hasSelection) {
+      nextBtns.push(snoozeBtn, trashBtn);
+      if (!allSelected) nextBtns.push(selectAllBtn);
+      nextBtns.push(clearBtn);
+    } else {
+      if (!allSelected) nextBtns.push(selectAllBtn);
+      nextBtns.push(doneBtn);
+    }
+    actionsEl.replaceChildren(...nextBtns);
+  };
+
+  dom.bulkBar.replaceChildren(countEl, actionsEl);
+  bulkBarNodes = { countEl, actionsEl, syncButtons };
+  return bulkBarNodes;
 }
 
 function renderBulkBar(bucket) {
-  const isSelecting = bucket !== "trash" && (state.selectedIds.length > 0 || mailSelectMode);
+  const isSelecting = bucket !== "trash" && isBulkSelecting(state);
   if (!isSelecting) {
     dom.bulkBar.hidden = true;
-    dom.bulkBar.replaceChildren();
     return;
   }
 
+  const nodes = ensureBulkBarNodes();
   dom.bulkBar.hidden = false;
   const hasSelection = state.selectedIds.length > 0;
-  const count = el(
-    "span",
-    "bulk-count",
-    hasSelection ? `${state.selectedIds.length} selected` : "Select threads",
-  );
-  const actions = el("div", "bulk-actions");
-  const ids = [...state.selectedIds];
-
-  const makeBtn = (label, cls, onClick) => {
-    const b = el("button", `btn ${cls}`, label);
-    b.type = "button";
-    b.addEventListener("click", onClick);
-    return b;
-  };
-
   const allVisible = visibleThreads(state);
   const allSelected = allVisible.length > 0 && state.selectedIds.length >= allVisible.length;
 
-  if (hasSelection) {
-    actions.append(
-      makeBtn("Snooze", "btn-secondary", () => void runBulkCommand(ids, "snooze")),
-      makeBtn("Trash", "btn-danger", () => void runBulkCommand(ids, "trash")),
-      ...(allSelected ? [] : [makeBtn("Select all", "btn-quiet", () => dispatch({ type: "BULK_SELECT_ALL" }))]),
-      makeBtn("Clear", "btn-quiet", () => {
-        mailSelectMode = false;
-        dispatch({ type: "BULK_CLEAR" });
-      }),
-    );
-  } else {
-    actions.append(
-      ...(allSelected ? [] : [makeBtn("Select all", "btn-quiet", () => dispatch({ type: "BULK_SELECT_ALL" }))]),
-      makeBtn("Done", "btn-quiet", () => {
-        mailSelectMode = false;
-        render();
-      }),
-    );
-  }
-
-  dom.bulkBar.replaceChildren(count, actions);
+  const countText = hasSelection ? `${state.selectedIds.length} selected` : "Select threads";
+  if (nodes.countEl.textContent !== countText) nodes.countEl.textContent = countText;
+  nodes.syncButtons(hasSelection, allSelected);
 }
 
-function renderThreadList(filter) {
-  const list = visibleThreads(state);
-  renderBulkBar(filter);
+// Keyed thread list DOM cache (zero teardown on SSE bursts, selection, or checkbox toggle)
+const threadRowMap = new Map();
+let threadListUl = null;
+let threadListEmptyEl = null;
 
-  if (list.length === 0) {
-    const empty = el("div", "empty-state");
-    empty.append(el("p", null, EMPTY_FILTER_MESSAGES[filter] || "No threads here."));
-    dom.listContent.replaceChildren(empty);
-    return;
+function createRowCheckBtn(threadId, title) {
+  const checkBtn = el("button", "row-check-btn");
+  checkBtn.type = "button";
+  checkBtn.setAttribute("role", "checkbox");
+  checkBtn.setAttribute("aria-checked", "false");
+  checkBtn.setAttribute("aria-label", `Select ${title}`);
+  const box = el("span", "row-check-box");
+  box.append(makeCheckSvg());
+  checkBtn.append(box);
+  checkBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    dispatch({ type: "BULK_TOGGLE", id: threadId });
+  });
+  return checkBtn;
+}
+
+function buildThreadRowEntry(threadId) {
+  const li = el("li", "thread-row");
+  li.dataset.threadId = threadId;
+
+  const topWrap = el("div", "thread-row-top-wrap");
+  const mainBtn = el("button", "thread-row-main");
+  mainBtn.type = "button";
+  mainBtn.addEventListener("click", () => {
+    if (isWideViewport()) {
+      if (state.view.tag === "Thread") {
+        dispatch({ type: "OPEN_THREAD", id: threadId });
+      } else {
+        dispatch({ type: "SELECT_THREAD", id: threadId });
+      }
+    } else {
+      dispatch({ type: "OPEN_THREAD", id: threadId });
+    }
+  });
+
+  const top = el("div", "thread-row-top");
+  const titleEl = el("span", "thread-title");
+  const ageWrap = el("div", "thread-age-wrap");
+  const unreadDot = el("span", "unread-dot");
+  unreadDot.setAttribute("aria-label", "Unread");
+  unreadDot.hidden = true;
+  const ageEl = el("span", "meta-text");
+  ageWrap.append(unreadDot, ageEl);
+  top.append(titleEl, ageWrap);
+
+  const metaEl = el("div", "thread-row-meta");
+  metaEl.hidden = true;
+
+  const summaryEl = el("p", "thread-summary");
+  summaryEl.hidden = true;
+
+  mainBtn.append(top, metaEl, summaryEl);
+  topWrap.append(mainBtn);
+  li.append(topWrap);
+
+  return {
+    li,
+    topWrap,
+    checkBtn: null,
+    mainBtn,
+    titleEl,
+    unreadDot,
+    ageEl,
+    metaEl,
+    summaryEl,
+    trashControls: null,
+    metaSig: "",
+    trashSig: "",
+  };
+}
+
+function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isSelecting }) {
+  entry.li.classList.toggle("is-selected", isSelected);
+  entry.li.classList.toggle("is-checked", isChecked);
+
+  if (isSelecting) {
+    if (!entry.checkBtn) {
+      entry.checkBtn = createRowCheckBtn(thread.id, thread.title || "");
+      entry.topWrap.prepend(entry.checkBtn);
+    }
+    entry.checkBtn.setAttribute("aria-checked", isChecked ? "true" : "false");
+    entry.checkBtn.setAttribute("aria-label", `Select ${thread.title || ""}`);
+  } else if (entry.checkBtn) {
+    entry.checkBtn.remove();
+    entry.checkBtn = null;
   }
 
-  const active = activeThreadOf(state);
-  const checkedSet = new Set(state.selectedIds);
-  const isSelecting = filter !== "trash" && (state.selectedIds.length > 0 || mailSelectMode);
-  const ul = el("ul", `thread-list ${isSelecting ? "is-selecting" : ""}`);
-  ul.setAttribute("role", "list");
+  const nextTitle = thread.title || "";
+  setText(entry.titleEl, nextTitle);
 
-  list.forEach((thread, idx) => {
-    const isSelected = active ? active.id === thread.id : idx === state.selectedIndex;
-    const isChecked = checkedSet.has(thread.id);
-    const li = el(
-      "li",
-      `thread-row ${isSelected ? "is-selected" : ""} ${isChecked ? "is-checked" : ""}`,
-    );
-    li.dataset.threadId = thread.id;
+  const showUnread = Boolean(thread.unread_for_human && filter !== "trash");
+  if (entry.unreadDot.hidden === showUnread) entry.unreadDot.hidden = !showUnread;
 
-    const topWrap = el("div", "thread-row-top-wrap");
+  const nextAge = formatAge(filter === "trash" ? thread.trashed_at : thread.updated_at);
+  setText(entry.ageEl, nextAge);
 
-    if (isSelecting) {
-      const checkBtn = el("button", "row-check-btn");
-      checkBtn.type = "button";
-      checkBtn.setAttribute("role", "checkbox");
-      checkBtn.setAttribute("aria-checked", isChecked ? "true" : "false");
-      checkBtn.setAttribute("aria-label", `Select ${thread.title}`);
-      const box = el("span", "row-check-box");
-      if (isChecked) box.append(makeCheckSvg());
-      checkBtn.append(box);
-      checkBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        dispatch({ type: "BULK_TOGGLE", id: thread.id });
-      });
-      topWrap.append(checkBtn);
+  // Compute compact metadata signature so unchanged metadata causes zero DOM mutations
+  const metaItems = [];
+  if (filter === "trash") {
+    metaItems.push(["meta-status meta-status-danger", formatPurgeCountdown(thread.purge_at)]);
+  } else {
+    const deliveryInfo = formatDeliveryStatus(thread.delivery);
+    if (deliveryInfo) {
+      const cls =
+        deliveryInfo.stage === "waiting_human"
+          ? "meta-status meta-status-approval"
+          : `meta-status delivery-row-status delivery-row-${deliveryInfo.tone}`;
+      metaItems.push([cls, deliveryInfo.label]);
+    } else if (thread.record?.approval?.pending) {
+      metaItems.push(["meta-status meta-status-approval", "Needs approval"]);
+    } else if (thread.record?.state?.phase === "waiting_agent") {
+      const tgt = thread.record.state.target;
+      const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+      metaItems.push(["meta-status meta-status-agent", `Waiting: ${tgtLabel}`]);
     }
-
-    const mainBtn = el("button", "thread-row-main");
-    mainBtn.type = "button";
-    mainBtn.addEventListener("click", () => {
-      if (isWideViewport()) {
-        if (state.view.tag === "Thread") {
-          dispatch({ type: "OPEN_THREAD", id: thread.id });
-        } else {
-          dispatch({ type: "SELECT_THREAD", id: thread.id });
-        }
+    const ownerLabel = thread.owner_handle || thread.record?.state?.owner;
+    if (ownerLabel) {
+      metaItems.push(["meta-status meta-status-agent", ownerLabel]);
+    }
+    const msgCount = thread.message_count ?? (thread.messages?.length || 0);
+    if (msgCount > 0) {
+      metaItems.push(["meta-text", `${msgCount} ${msgCount === 1 ? "post" : "posts"}`]);
+    }
+  }
+  const nextMetaSig = metaItems.map(([c, t]) => `${c}:${t}`).join("|");
+  if (nextMetaSig !== entry.metaSig) {
+    entry.metaSig = nextMetaSig;
+    entry.metaEl.hidden = metaItems.length === 0;
+    // Patch existing spans in place before adding/removing to minimize churn
+    const existing = entry.metaEl.children;
+    for (let i = 0; i < metaItems.length; i += 1) {
+      const [cls, txt] = metaItems[i];
+      if (i < existing.length) {
+        if (existing[i].className !== cls) existing[i].className = cls;
+        setText(existing[i], txt);
       } else {
-        dispatch({ type: "OPEN_THREAD", id: thread.id });
+        entry.metaEl.append(el("span", cls, txt));
       }
-    });
-
-    const top = el("div", "thread-row-top");
-    const ageWrap = el("div", "thread-age-wrap");
-    if (thread.unread_for_human && filter !== "trash") {
-      const dot = el("span", "unread-dot");
-      dot.setAttribute("aria-label", "Unread");
-      ageWrap.append(dot);
     }
-    ageWrap.append(el("span", "meta-text", formatAge(filter === "trash" ? thread.trashed_at : thread.updated_at)));
-    top.append(el("span", "thread-title", thread.title), ageWrap);
+    while (entry.metaEl.children.length > metaItems.length) {
+      entry.metaEl.lastElementChild.remove();
+    }
+  }
 
-    const meta = el("div", "thread-row-meta");
-    if (filter === "trash") {
-      meta.append(el("span", "meta-status meta-status-danger", formatPurgeCountdown(thread.purge_at)));
+  const previewText = thread.summary || thread.last_message_preview || "";
+  if (previewText) {
+    if (entry.summaryEl.hidden) entry.summaryEl.hidden = false;
+    setText(entry.summaryEl, previewText);
+  } else if (!entry.summaryEl.hidden) {
+    entry.summaryEl.hidden = true;
+    setText(entry.summaryEl, "");
+  }
+
+  // Trash row controls
+  const nextTrashSig = filter === "trash" ? (pendingPurgeId === thread.id ? "confirm" : "idle") : "";
+  if (nextTrashSig !== entry.trashSig) {
+    entry.trashSig = nextTrashSig;
+    if (!nextTrashSig) {
+      if (entry.trashControls) {
+        entry.trashControls.remove();
+        entry.trashControls = null;
+      }
     } else {
-      const deliveryInfo = formatDeliveryStatus(thread.delivery);
-      if (deliveryInfo) {
-        const cls =
-          deliveryInfo.stage === "waiting_human"
-            ? "meta-status meta-status-approval"
-            : `meta-status delivery-row-status delivery-row-${deliveryInfo.tone}`;
-        meta.append(el("span", cls, deliveryInfo.label));
-      } else if (thread.record?.approval?.pending) {
-        meta.append(el("span", "meta-status meta-status-approval", "Needs approval"));
-      } else if (thread.record?.state?.phase === "waiting_agent") {
-        const tgt = thread.record.state.target;
-        const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
-        meta.append(el("span", "meta-status meta-status-agent", `Waiting: ${tgtLabel}`));
-      }
-      const ownerLabel = thread.owner_handle || thread.record?.state?.owner;
-      if (ownerLabel) {
-        meta.append(el("span", "meta-status meta-status-agent", ownerLabel));
-      }
-      const msgCount = thread.message_count ?? (thread.messages?.length || 0);
-      if (msgCount > 0) {
-        meta.append(el("span", "meta-text", `${msgCount} ${msgCount === 1 ? "post" : "posts"}`));
-      }
-    }
-
-    mainBtn.append(top);
-    if (meta.childNodes.length > 0) mainBtn.append(meta);
-    const previewText = thread.summary || thread.last_message_preview;
-    if (previewText) {
-      mainBtn.append(el("p", "thread-summary", previewText));
-    }
-    topWrap.append(mainBtn);
-    li.append(topWrap);
-
-    if (filter === "trash") {
       const trashControls = el("div", "trash-row-controls");
       const restoreBtn = el("button", "btn btn-secondary trash-restore-btn", "Restore");
       restoreBtn.type = "button";
@@ -1740,7 +1970,7 @@ function renderThreadList(filter) {
       });
       trashControls.append(restoreBtn);
 
-      if (pendingPurgeId === thread.id) {
+      if (nextTrashSig === "confirm") {
         const confirmBtn = el("button", "btn btn-danger trash-confirm-purge-btn", "Confirm delete");
         confirmBtn.type = "button";
         confirmBtn.addEventListener("click", (e) => {
@@ -1765,13 +1995,79 @@ function renderThreadList(filter) {
         });
         trashControls.append(deleteBtn);
       }
-      li.append(trashControls);
+      if (entry.trashControls) entry.trashControls.replaceWith(trashControls);
+      else entry.li.append(trashControls);
+      entry.trashControls = trashControls;
     }
+  }
+}
 
-    ul.append(li);
+function renderThreadList(filter) {
+  const list = visibleThreads(state);
+  renderBulkBar(filter);
+
+  if (!threadListUl) {
+    threadListUl = el("ul", "thread-list");
+    threadListUl.setAttribute("role", "list");
+  }
+  if (!threadListEmptyEl) {
+    threadListEmptyEl = el("div", "empty-state");
+    threadListEmptyEl.append(el("p", null, ""));
+  }
+
+  if (list.length === 0) {
+    const msg = EMPTY_FILTER_MESSAGES[filter] || "No threads here.";
+    if (threadListEmptyEl.firstChild.textContent !== msg) {
+      threadListEmptyEl.firstChild.textContent = msg;
+    }
+    threadListUl.hidden = true;
+    threadListEmptyEl.hidden = false;
+    if (threadListEmptyEl.parentNode !== dom.listContent) {
+      dom.listContent.append(threadListEmptyEl);
+    }
+    // Remove stale rows cleanly when switching to an empty filter
+    for (const [id, entry] of threadRowMap) {
+      entry.li.remove();
+      threadRowMap.delete(id);
+    }
+    return;
+  }
+
+  threadListEmptyEl.hidden = true;
+  threadListUl.hidden = false;
+  if (threadListUl.parentNode !== dom.listContent) {
+    dom.listContent.append(threadListUl);
+  }
+
+  const active = activeThreadOf(state);
+  const checkedSet = new Set(state.selectedIds);
+  const isSelecting = filter !== "trash" && isBulkSelecting(state);
+  threadListUl.classList.toggle("is-selecting", isSelecting);
+
+  const nextIds = new Set(list.map((t) => t.id));
+  for (const [id, entry] of threadRowMap) {
+    if (!nextIds.has(id)) {
+      entry.li.remove();
+      threadRowMap.delete(id);
+    }
+  }
+
+  list.forEach((thread, idx) => {
+    const isSelected = active ? active.id === thread.id : idx === state.selectedIndex;
+    const isChecked = checkedSet.has(thread.id);
+    let entry = threadRowMap.get(thread.id);
+    if (!entry) {
+      entry = buildThreadRowEntry(thread.id);
+      threadRowMap.set(thread.id, entry);
+    }
+    patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isSelecting });
+
+    // Reorder only when position actually differs (0 DOM ops when order is unchanged!)
+    const currentAtIdx = threadListUl.children[idx];
+    if (currentAtIdx !== entry.li) {
+      threadListUl.insertBefore(entry.li, currentAtIdx || null);
+    }
   });
-
-  dom.listContent.replaceChildren(ul);
 }
 
 function renderArtifactForThread(thread) {
@@ -2103,8 +2399,414 @@ function buildAuditEventNodes(ev) {
   return [actorNode, document.createTextNode(` ${verb}`)];
 }
 
+// Persistent mounted thread detail controller (surgical in-place patching across SSE bursts)
+let mountedDetail = null;
+
+function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
+  const phase = thread.record?.state?.phase || "inbox";
+  const deliveryInfo = isTrashed ? null : formatDeliveryStatus(thread.delivery);
+
+  // 1. Primary phase tag
+  let tagCls = null;
+  let tagText = null;
+  if (isTrashed) {
+    tagCls = "phase-tag phase-tag-danger";
+    tagText = formatPurgeCountdown(thread.purge_at);
+  } else if (thread.record?.approval?.approved_by === "human") {
+    tagCls = "phase-tag phase-tag-ok";
+    tagText = "Approved";
+  } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
+    tagCls = "phase-tag phase-tag-human";
+    tagText = "Approval required";
+  } else if (phase === "inbox" && deliveryInfo?.stage !== "waiting_human") {
+    tagCls = "phase-tag phase-tag-human";
+    tagText = "Inbox";
+  } else if (phase === "working") {
+    const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
+    tagCls = "phase-tag phase-tag-agent";
+    tagText = `Working: ${ownerLabel}`;
+  } else if (phase === "waiting_agent") {
+    const tgt = thread.record?.state?.target;
+    const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+    tagCls = "phase-tag phase-tag-agent";
+    tagText = `Waiting: ${tgtLabel}`;
+  } else if (phase === "snoozed") {
+    tagCls = "phase-tag";
+    tagText = "Snoozed";
+  } else if (phase === "settled") {
+    tagCls = "phase-tag phase-tag-ok";
+    tagText = "Done";
+  }
+
+  let phaseTag = phaseStrip.querySelector(".phase-tag");
+  if (tagText) {
+    if (!phaseTag) {
+      phaseTag = el("span", tagCls, tagText);
+      phaseStrip.prepend(phaseTag);
+    } else {
+      if (phaseTag.className !== tagCls) phaseTag.className = tagCls;
+      setText(phaseTag, tagText);
+    }
+  } else if (phaseTag) {
+    phaseTag.remove();
+  }
+
+  // 2. Delivery pill
+  let dPill = phaseStrip.querySelector(".delivery-pill");
+  if (deliveryInfo) {
+    const dCls = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
+    if (!dPill) {
+      dPill = el("span", dCls, deliveryInfo.label);
+      const jump = phaseStrip.querySelector(".forum-jump-link");
+      if (jump) phaseStrip.insertBefore(dPill, jump);
+      else phaseStrip.append(dPill);
+    } else {
+      if (dPill.className !== dCls) dPill.className = dCls;
+      setText(dPill, deliveryInfo.label);
+    }
+    dPill.dataset.deliveryStage = deliveryInfo.stage;
+  } else if (dPill) {
+    dPill.remove();
+  }
+
+  // 3. Jump link post count (patched text node in place -> 0 removed nodes on SSE reply!)
+  const postCount = (thread.messages || []).length;
+  const showJump = Boolean(thread.artifact && postCount > 0);
+  let jumpLink = phaseStrip.querySelector(".forum-jump-link");
+  if (showJump) {
+    const jumpText = `${postCount} ${postCount === 1 ? "post" : "posts"} ↓`;
+    if (!jumpLink) {
+      jumpLink = el("a", "meta-text forum-jump-link", jumpText);
+      jumpLink.href = "#forum-stream";
+      phaseStrip.append(jumpLink);
+    } else {
+      setText(jumpLink, jumpText);
+    }
+  } else if (jumpLink) {
+    jumpLink.remove();
+  }
+}
+
+function buildThreadCommandsContent(cmdGroup, thread, isTrashed) {
+  const btns = [];
+  if (isTrashed) {
+    const restoreBtn = el("button", "btn btn-primary", "Restore");
+    restoreBtn.type = "button";
+    restoreBtn.addEventListener("click", () => void runRestoreThreads([thread.id]));
+    btns.push(restoreBtn);
+
+    if (pendingPurgeId === thread.id) {
+      const confirmBtn = el("button", "btn btn-danger", "Confirm delete");
+      confirmBtn.type = "button";
+      confirmBtn.addEventListener("click", () => void runPurgeThread(thread.id));
+      const cancelBtn = el("button", "btn btn-quiet", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => {
+        pendingPurgeId = null;
+        render();
+      });
+      btns.push(confirmBtn, cancelBtn);
+    } else {
+      const purgeBtn = el("button", "btn btn-secondary", "Delete permanently");
+      purgeBtn.type = "button";
+      purgeBtn.addEventListener("click", () => {
+        pendingPurgeId = thread.id;
+        render();
+      });
+      btns.push(purgeBtn);
+    }
+  } else {
+    const snoozeBtn = el("button", "btn btn-secondary", "Snooze");
+    snoozeBtn.type = "button";
+    snoozeBtn.addEventListener("click", () => void runThreadCommand(thread.id, "snooze"));
+
+    const trashBtn = el("button", "btn btn-quiet thread-trash-btn", "Trash");
+    trashBtn.type = "button";
+    trashBtn.addEventListener("click", () => void runTrashThreads([thread.id]));
+
+    btns.push(snoozeBtn, trashBtn);
+  }
+  cmdGroup.replaceChildren(...btns);
+}
+
+function buildParticipantsContent(pStrip, participants) {
+  if (participants.length === 0) {
+    pStrip.hidden = true;
+    pStrip.replaceChildren();
+    return;
+  }
+  pStrip.hidden = false;
+  const avatars = el("div", "participant-avatars");
+  for (const p of participants.slice(0, 6)) {
+    const av = tagProfileTrigger(createAvatarNode(p.handle, p.via, 20), p.handle, p.via);
+    av.setAttribute("aria-label", `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`);
+    avatars.append(av);
+  }
+  pStrip.replaceChildren(
+    avatars,
+    el("span", "meta-text", `${participants.length} ${participants.length === 1 ? "participant" : "participants"}`),
+  );
+}
+
+function participantsOfThread(thread) {
+  if (Array.isArray(thread.participants) && thread.participants.length > 0) {
+    return thread.participants;
+  }
+  const map = new Map();
+  for (const m of thread.messages || []) {
+    const h = m.author_handle || m.author || "unknown";
+    if (!map.has(h)) map.set(h, m.via || "agent");
+  }
+  return [...map.entries()].map(([handle, via]) => ({ handle, via }));
+}
+
+function timelineItemsOfThread(thread) {
+  const items = [];
+  for (const m of thread.messages || []) {
+    items.push({
+      key: `msg:${m.id || `${m.created_at}:${(m.body || "").slice(0, 24)}`}`,
+      kind: "message",
+      at: m.created_at || 0,
+      data: m,
+    });
+  }
+  for (const [idx, ev] of (thread.events || []).entries()) {
+    if (isSuppressedAuditEvent(ev)) continue;
+    items.push({
+      key: `ev:${ev.id || `${ev.at || 0}:${ev.action || ""}:${idx}`}`,
+      kind: "event",
+      at: ev.at || 0,
+      data: ev,
+    });
+  }
+  items.sort((a, b) => a.at - b.at);
+  return items;
+}
+
+function messageFooterSig(m, isTrashed) {
+  const rx = (m.reactions || []).map((r) => `${r.emoji}:${r.count}:${r.reacted_by_me ? 1 : 0}`).join(",");
+  const rd = (m.read_by || []).map((r) => r.handle || r.principal_id).join(",");
+  return `${isTrashed ? 1 : 0}|${rx}|${rd}`;
+}
+
+function renderMessagePostNode(m, { threadId, isTrashed, onToggleReaction }) {
+  const isHuman = m.via === "human";
+  const handle = m.author_handle || m.author || "unknown";
+  const post = el("article", `forum-post ${isHuman ? "forum-post-human" : "forum-post-agent"}`);
+  post.dataset.messageId = m.id;
+  post.dataset.footerSig = messageFooterSig(m, isTrashed);
+
+  const gutter = el("div", "forum-post-gutter");
+  const av = tagProfileTrigger(createAvatarNode(handle, m.via, 32), handle, m.via);
+  av.setAttribute("aria-label", `${handle} (${isHuman ? "Owner" : "Agent"})`);
+  gutter.append(av);
+
+  const main = el("div", "forum-post-main");
+  const head = el("div", "forum-post-head");
+  const authorNode = tagProfileTrigger(
+    el("span", `forum-author ${isHuman ? "" : "forum-author-agent"}`, handle),
+    handle,
+    m.via,
+  );
+  const ageNode = el("span", "mono-meta", formatAge(m.created_at));
+  head.append(authorNode, ageNode);
+
+  const bodyNode = el("div", "forum-post-body");
+  bodyNode.append(renderMarkdownFragment(m.body));
+
+  const foot = el("div", "forum-post-foot");
+  fillMessagePostFoot(foot, m, { threadId, isTrashed, onToggleReaction });
+
+  main.append(head, bodyNode, foot);
+  post.append(gutter, main);
+  post._ageNode = ageNode;
+  post._footNode = foot;
+  return post;
+}
+
+function fillMessagePostFoot(foot, m, { isTrashed, onToggleReaction }) {
+  const children = [
+    buildReactionBar({
+      reactions: m.reactions || [],
+      readOnly: isTrashed,
+      onToggleReaction: isTrashed ? null : (emoji) => onToggleReaction(m.id, emoji),
+    }),
+  ];
+  const readers = Array.isArray(m.read_by) ? m.read_by : [];
+  if (readers.length > 0) {
+    const readBox = el("div", "forum-read-receipts");
+    const miniAvatars = el("span", "participant-avatars");
+    const nameNodes = [document.createTextNode("Read by ")];
+    readers.forEach((r, idx) => {
+      const rHandle = r.handle || r.principal_id;
+      if (idx < 4) {
+        const mini = tagProfileTrigger(createAvatarNode(rHandle, r.via, 16), rHandle, r.via);
+        miniAvatars.append(mini);
+      }
+      if (idx > 0) nameNodes.push(document.createTextNode(", "));
+      nameNodes.push(
+        tagProfileTrigger(
+          el("span", r.via === "human" ? null : "forum-author-agent", rHandle),
+          rHandle,
+          r.via,
+        ),
+      );
+    });
+    const labelSpan = el("span", null);
+    labelSpan.append(...nameNodes);
+    readBox.append(miniAvatars, labelSpan);
+    children.push(readBox);
+  }
+  foot.replaceChildren(...children);
+}
+
+function artifactDetailSigOf(thread) {
+  const art = thread?.artifact;
+  if (!art) return "none";
+  const commentsLen = Array.isArray(art.comments) ? art.comments.length : 0;
+  const decisionsSig = art.decisions ? JSON.stringify(art.decisions) : "";
+  const gallerySig =
+    art.kind === "gallery" && Array.isArray(art.items)
+      ? art.items.map((it) => `${it.id}:${it.picked ? 1 : 0}:${it.removed ? 1 : 0}`).join(",")
+      : "";
+  const formAfterTag =
+    art.kind === "form" && heldThreadId(state) === thread.id ? state.afterSend.tag : "Idle";
+  return [
+    artifactMetaSigOf(art),
+    commentsLen,
+    decisionsSig,
+    gallerySig,
+    formAfterTag,
+  ].join("|");
+}
+
+function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTrashed, onToggleReaction) {
+  const timelineItems = timelineItemsOfThread(thread);
+  if (timelineItems.length === 0) {
+    if (emptyPlaceholder.hidden) emptyPlaceholder.hidden = false;
+    for (const [k, node] of itemMap) {
+      node.remove();
+      itemMap.delete(k);
+    }
+    return;
+  }
+
+  if (!emptyPlaceholder.hidden) emptyPlaceholder.hidden = true;
+  const nextKeys = new Set(timelineItems.map((it) => it.key));
+  for (const [k, node] of itemMap) {
+    if (!nextKeys.has(k)) {
+      node.remove();
+      itemMap.delete(k);
+    }
+  }
+
+  for (const item of timelineItems) {
+    let node = itemMap.get(item.key);
+    if (!node) {
+      if (item.kind === "event") {
+        const divider = el("div", "forum-event-divider");
+        const text = el("span", "forum-event-text");
+        text.append(...buildAuditEventNodes(item.data), el("span", "mono-meta", formatAge(item.data.at)));
+        divider.append(text);
+        node = divider;
+      } else {
+        node = renderMessagePostNode(item.data, {
+          threadId: thread.id,
+          isTrashed,
+          onToggleReaction,
+        });
+      }
+      node.dataset.timelineKey = item.key;
+      itemMap.set(item.key, node);
+      streamEl.append(node);
+    } else if (item.kind === "message") {
+      const nextAge = formatAge(item.data.created_at);
+      if (node._ageNode) setText(node._ageNode, nextAge);
+      const nextFootSig = messageFooterSig(item.data, isTrashed);
+      if (node.dataset.footerSig !== nextFootSig) {
+        node.dataset.footerSig = nextFootSig;
+        fillMessagePostFoot(node._footNode, item.data, { isTrashed, onToggleReaction });
+      }
+    }
+  }
+}
+
+function patchMountedThreadDetail(thread) {
+  const m = mountedDetail;
+  if (!m || m.threadId !== thread.id) return false;
+  const isTrashed = thread.trashed_at != null;
+  if (m.isTrashed !== isTrashed) return false;
+
+  if (m.titleEl.textContent !== (thread.title || "")) {
+    m.titleEl.textContent = thread.title || "";
+  }
+
+  const nextCmdSig = `${isTrashed ? 1 : 0}:${pendingPurgeId === thread.id ? 1 : 0}`;
+  if (nextCmdSig !== m.cmdSig) {
+    m.cmdSig = nextCmdSig;
+    buildThreadCommandsContent(m.cmdGroup, thread, isTrashed);
+  }
+
+  const phase = thread.record?.state?.phase || "inbox";
+  const nextPhaseSig = [
+    isTrashed ? `trash:${thread.purge_at || 0}` : phase,
+    thread.record?.approval?.approved_by || "",
+    Boolean(thread.record?.approval?.pending),
+    thread.owner_handle || thread.record?.state?.owner || "",
+    typeof thread.record?.state?.target === "string"
+      ? thread.record.state.target
+      : thread.record?.state?.target?.agent || "",
+    deliverySigOf(thread.delivery),
+    thread.artifact ? (thread.messages || []).length : 0,
+  ].join("|");
+  if (nextPhaseSig !== m.phaseSig) {
+    m.phaseSig = nextPhaseSig;
+    patchThreadPhaseStripInPlace(m.phaseStrip, thread, isTrashed);
+  }
+
+  const participants = participantsOfThread(thread);
+  const nextPartSig = participants.map((p) => `${p.handle}:${p.via}`).join(",");
+  if (nextPartSig !== m.partSig) {
+    m.partSig = nextPartSig;
+    buildParticipantsContent(m.pStrip, participants);
+  }
+
+  // Artifact slot: patch in place for delivery/afterSend transitions, rebuild only on true structural change!
+  const nextArtSig = artifactDetailSigOf(thread);
+  const prevArtSig = m.artifactSig;
+  if (nextArtSig !== prevArtSig) {
+    const prevParts = prevArtSig.split("|");
+    const nextParts = nextArtSig.split("|");
+    const onlyAfterSendHoldToStay =
+      thread.artifact?.kind === "form" &&
+      prevParts.slice(0, 4).join("|") === nextParts.slice(0, 4).join("|") &&
+      prevParts[4] === "Holding" &&
+      nextParts[4] === "Staying";
+    m.artifactSig = nextArtSig;
+    if (onlyAfterSendHoldToStay) {
+      syncThreadDeliveryDom(thread);
+    } else {
+      const artNode = renderArtifactForThread(thread);
+      if (artNode) {
+        m.artifactSlot.hidden = false;
+        m.artifactSlot.replaceChildren(artNode);
+      } else {
+        m.artifactSlot.hidden = true;
+        m.artifactSlot.replaceChildren();
+      }
+    }
+  } else {
+    syncThreadDeliveryDom(thread);
+  }
+
+  // Incremental timeline reconciliation (appends new SSE messages without removing existing nodes!)
+  reconcileThreadStream(m.stream, m.emptyPlaceholder, m.streamItemMap, thread, isTrashed, m.onToggleReaction);
+  return true;
+}
+
 function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (!thread) {
+    mountedDetail = null;
     if (showBackButton) {
       const missing = el("div", "empty-state");
       const back = el("button", "btn btn-secondary", "Back to Mail");
@@ -2119,139 +2821,51 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   }
 
   const wrap = el("div", "thread-detail");
+  wrap.dataset.threadId = thread.id;
   const isTrashed = thread.trashed_at != null;
 
   // Forum Header
   const header = el("header", "forum-header");
   const toolbar = el("div", "thread-toolbar");
-  toolbar.append(el("h2", "thread-detail-title", thread.title));
+  const titleEl = el("h2", "thread-detail-title", thread.title);
+  toolbar.append(titleEl);
 
   const cmdGroup = el("div", "thread-commands");
-  if (isTrashed) {
-    const restoreBtn = el("button", "btn btn-primary", "Restore");
-    restoreBtn.type = "button";
-    restoreBtn.addEventListener("click", () => void runRestoreThreads([thread.id]));
-    cmdGroup.append(restoreBtn);
-
-    if (pendingPurgeId === thread.id) {
-      const confirmBtn = el("button", "btn btn-danger", "Confirm delete");
-      confirmBtn.type = "button";
-      confirmBtn.addEventListener("click", () => void runPurgeThread(thread.id));
-      const cancelBtn = el("button", "btn btn-quiet", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => {
-        pendingPurgeId = null;
-        lastDetailSig = null;
-        render();
-      });
-      cmdGroup.append(confirmBtn, cancelBtn);
-    } else {
-      const purgeBtn = el("button", "btn btn-secondary", "Delete permanently");
-      purgeBtn.type = "button";
-      purgeBtn.addEventListener("click", () => {
-        pendingPurgeId = thread.id;
-        lastDetailSig = null;
-        render();
-      });
-      cmdGroup.append(purgeBtn);
-    }
-  } else {
-    const snoozeBtn = el("button", "btn btn-secondary", "Snooze");
-    snoozeBtn.type = "button";
-    snoozeBtn.addEventListener("click", () => void runThreadCommand(thread.id, "snooze"));
-
-    const trashBtn = el("button", "btn btn-quiet thread-trash-btn", "Trash");
-    trashBtn.type = "button";
-    trashBtn.addEventListener("click", () => void runTrashThreads([thread.id]));
-
-    cmdGroup.append(snoozeBtn, trashBtn);
-  }
+  buildThreadCommandsContent(cmdGroup, thread, isTrashed);
   toolbar.append(cmdGroup);
   header.append(toolbar);
 
   // Forum Phase & Participant Strip
   const metaRow = el("div", "forum-header-meta");
   const phaseStrip = el("div", "forum-phase-strip");
-  const phase = thread.record?.state?.phase || "inbox";
-  if (isTrashed) {
-    phaseStrip.append(el("span", "phase-tag phase-tag-danger", formatPurgeCountdown(thread.purge_at)));
-  } else {
-    const deliveryInfo = formatDeliveryStatus(thread.delivery);
-    if (thread.record?.approval?.approved_by === "human") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Approved"));
-    } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Approval required"));
-    } else if (phase === "inbox" && deliveryInfo?.stage !== "waiting_human") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-human", "Inbox"));
-    } else if (phase === "working") {
-      const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
-      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Working: ${ownerLabel}`));
-    } else if (phase === "waiting_agent") {
-      const tgt = thread.record?.state?.target;
-      const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
-      phaseStrip.append(el("span", "phase-tag phase-tag-agent", `Waiting: ${tgtLabel}`));
-    } else if (phase === "snoozed") {
-      phaseStrip.append(el("span", "phase-tag", "Snoozed"));
-    } else if (phase === "settled") {
-      phaseStrip.append(el("span", "phase-tag phase-tag-ok", "Done"));
-    }
-    if (deliveryInfo) {
-      const dPill = el("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label);
-      dPill.dataset.deliveryStage = deliveryInfo.stage;
-      phaseStrip.append(dPill);
-    }
-  }
-  const postCount = (thread.messages || []).length;
-  if (thread.artifact && postCount > 0) {
-    const jumpLink = el("a", "meta-text forum-jump-link", `${postCount} ${postCount === 1 ? "post" : "posts"} ↓`);
-    jumpLink.href = "#forum-stream";
-    phaseStrip.append(jumpLink);
-  }
+  patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed);
   metaRow.append(phaseStrip);
 
-  const participants = Array.isArray(thread.participants) && thread.participants.length > 0
-    ? thread.participants
-    : (() => {
-        const map = new Map();
-        for (const m of thread.messages || []) {
-          const h = m.author_handle || m.author || "unknown";
-          if (!map.has(h)) map.set(h, m.via || "agent");
-        }
-        return [...map.entries()].map(([handle, via]) => ({ handle, via }));
-      })();
-  if (participants.length > 0) {
-    const pStrip = el("div", "participant-strip");
-    const avatars = el("div", "participant-avatars");
-    for (const p of participants.slice(0, 6)) {
-      const av = tagProfileTrigger(createAvatarNode(p.handle, p.via, 20), p.handle, p.via);
-      av.setAttribute("aria-label", `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`);
-      avatars.append(av);
-    }
-    pStrip.append(avatars, el("span", "meta-text", `${participants.length} ${participants.length === 1 ? "participant" : "participants"}`));
-    metaRow.append(pStrip);
-  }
+  const pStrip = el("div", "participant-strip");
+  const participants = participantsOfThread(thread);
+  buildParticipantsContent(pStrip, participants);
+  metaRow.append(pStrip);
   header.append(metaRow);
   wrap.append(header);
 
+  // Artifact Slot
+  const artifactSlot = el("div", "thread-artifact-slot");
   const artifactNode = renderArtifactForThread(thread);
   if (artifactNode) {
-    wrap.append(artifactNode);
+    artifactSlot.append(artifactNode);
+  } else {
+    artifactSlot.hidden = true;
   }
+  wrap.append(artifactSlot);
 
-  // Chronological Forum Stream (messages interleaved with quiet audit events)
+  // Chronological Forum Stream (keyed incremental reconciliation)
   const stream = el("section", "forum-stream");
   stream.id = "forum-stream";
   stream.setAttribute("aria-label", "Discussion");
 
-  const timelineItems = [];
-  for (const m of thread.messages || []) {
-    timelineItems.push({ kind: "message", at: m.created_at || 0, data: m });
-  }
-  for (const ev of thread.events || []) {
-    if (isSuppressedAuditEvent(ev)) continue;
-    timelineItems.push({ kind: "event", at: ev.at || 0, data: ev });
-  }
-  timelineItems.sort((a, b) => a.at - b.at);
+  const emptyPlaceholder = el("p", "meta-text", "No posts yet.");
+  emptyPlaceholder.hidden = true;
+  stream.append(emptyPlaceholder);
 
   const handleToggleReaction = async (msgId, emoji) => {
     try {
@@ -2261,7 +2875,6 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       const nextMsgs = (latest.messages || []).map((m) =>
         m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
       );
-      lastDetailSig = null;
       dispatch({
         type: "THREAD_UPSERT",
         thread: { ...latest, messages: nextMsgs },
@@ -2271,85 +2884,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     }
   };
 
-  for (const item of timelineItems) {
-    if (item.kind === "event") {
-      const divider = el("div", "forum-event-divider");
-      const text = el("span", "forum-event-text");
-      text.append(...buildAuditEventNodes(item.data), el("span", "mono-meta", formatAge(item.data.at)));
-      divider.append(text);
-      stream.append(divider);
-      continue;
-    }
-
-    const m = item.data;
-    const isHuman = m.via === "human";
-    const handle = m.author_handle || m.author || "unknown";
-    const post = el("article", `forum-post ${isHuman ? "forum-post-human" : "forum-post-agent"}`);
-    post.dataset.messageId = m.id;
-
-    const gutter = el("div", "forum-post-gutter");
-    const av = tagProfileTrigger(createAvatarNode(handle, m.via, 32), handle, m.via);
-    av.setAttribute("aria-label", `${handle} (${isHuman ? "Owner" : "Agent"})`);
-    gutter.append(av);
-
-    const main = el("div", "forum-post-main");
-    const head = el("div", "forum-post-head");
-    const authorNode = tagProfileTrigger(
-      el("span", `forum-author ${isHuman ? "" : "forum-author-agent"}`, handle),
-      handle,
-      m.via,
-    );
-    head.append(authorNode, el("span", "mono-meta", formatAge(m.created_at)));
-
-    const bodyNode = el("div", "forum-post-body");
-    bodyNode.append(renderMarkdownFragment(m.body));
-
-    const foot = el("div", "forum-post-foot");
-    foot.append(
-      buildReactionBar({
-        reactions: m.reactions || [],
-        readOnly: isTrashed,
-        onToggleReaction: isTrashed ? null : (emoji) => handleToggleReaction(m.id, emoji),
-      }),
-    );
-
-    const readers = Array.isArray(m.read_by) ? m.read_by : [];
-    if (readers.length > 0) {
-      const readBox = el("div", "forum-read-receipts");
-      const miniAvatars = el("span", "participant-avatars");
-      const nameNodes = [document.createTextNode("Read by ")];
-      readers.forEach((r, idx) => {
-        const rHandle = r.handle || r.principal_id;
-        if (idx < 4) {
-          const mini = tagProfileTrigger(createAvatarNode(rHandle, r.via, 16), rHandle, r.via);
-          miniAvatars.append(mini);
-        }
-        if (idx > 0) nameNodes.push(document.createTextNode(", "));
-        nameNodes.push(
-          tagProfileTrigger(
-            el("span", r.via === "human" ? null : "forum-author-agent", rHandle),
-            rHandle,
-            r.via,
-          ),
-        );
-      });
-      const labelSpan = el("span", null);
-      labelSpan.append(...nameNodes);
-      readBox.append(miniAvatars, labelSpan);
-      foot.append(readBox);
-    }
-
-    main.append(head, bodyNode, foot);
-    post.append(gutter, main);
-    stream.append(post);
-  }
-
-  if (timelineItems.length === 0) {
-    stream.append(el("p", "meta-text", "No posts yet."));
-  }
+  const streamItemMap = new Map();
+  reconcileThreadStream(stream, emptyPlaceholder, streamItemMap, thread, isTrashed, handleToggleReaction);
   wrap.append(stream);
 
-  // Multi-line Markdown Forum Composer
+  // Multi-line Markdown Forum Composer (untouched by live SSE updates!)
   if (!isTrashed) {
     const composer = el("form", "forum-composer");
     const viewerHandle = state.viewer?.handle || "owner";
@@ -2376,7 +2915,6 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
         const ditherAnim = playDitherSend(box, { direction: "send-up", durationMs: 280 });
         await ditherAnim.promise;
         const latest = state.threads.find((t) => t.id === thread.id) || thread;
-        lastDetailSig = null;
         dispatch({
           type: "THREAD_UPSERT",
           thread: {
@@ -2415,31 +2953,44 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     wrap.append(composer);
   }
 
-  const sameThread =
-    lastRenderedDetailThreadId === thread.id && Boolean(dom.mainContent.querySelector(".thread-detail"));
-  const savedPaneScroll = sameThread && dom.detailPane ? dom.detailPane.scrollTop : null;
-  const savedWinScroll = sameThread ? window.scrollY : null;
+  const phase = thread.record?.state?.phase || "inbox";
+  mountedDetail = {
+    threadId: thread.id,
+    isTrashed,
+    wide: isWideViewport(),
+    wrap,
+    titleEl,
+    cmdGroup,
+    cmdSig: `${isTrashed ? 1 : 0}:${pendingPurgeId === thread.id ? 1 : 0}`,
+    phaseStrip,
+    phaseBaseSig: `${phase}|${thread.record?.approval?.approved_by || ""}|${Boolean(thread.record?.approval?.pending)}|${thread.artifact ? (thread.messages || []).length : 0}`,
+    phaseSig: [
+      isTrashed ? `trash:${thread.purge_at || 0}` : phase,
+      thread.record?.approval?.approved_by || "",
+      Boolean(thread.record?.approval?.pending),
+      thread.owner_handle || thread.record?.state?.owner || "",
+      typeof thread.record?.state?.target === "string"
+        ? thread.record.state.target
+        : thread.record?.state?.target?.agent || "",
+      deliverySigOf(thread.delivery),
+      thread.artifact ? (thread.messages || []).length : 0,
+    ].join("|"),
+    pStrip,
+    partSig: participants.map((p) => `${p.handle}:${p.via}`).join(","),
+    artifactSlot,
+    artifactSig: artifactDetailSigOf(thread),
+    stream,
+    emptyPlaceholder,
+    streamItemMap,
+    onToggleReaction: handleToggleReaction,
+  };
+
   lastRenderedDetailThreadId = thread.id;
   dom.mainContent.replaceChildren(wrap);
-  if (sameThread) {
-    if (savedPaneScroll !== null && dom.detailPane) {
-      dom.detailPane.scrollTop = savedPaneScroll;
-    }
-    if (savedWinScroll !== null && window.scrollY !== savedWinScroll) {
-      window.scrollTo(window.scrollX, savedWinScroll);
-    }
-    if (state.afterSend.tag === "Holding") {
-      afterSendScrollBaseline = currentDetailScrollY();
-    }
-  } else {
-    if (dom.detailPane) {
-      dom.detailPane.scrollTop = 0;
-    }
-    if (!isWideViewport() && window.scrollY > 0) {
-      window.scrollTo(window.scrollX, 0);
-    }
-    animateEnter(wrap, { variant: "fade-up", durationMs: 160 });
+  if (dom.detailPane) {
+    dom.detailPane.scrollTop = 0;
   }
+  animateEnter(wrap, { variant: "fade-in", durationMs: 120 });
 }
 
 function makeBrandMarkSvg(size = 28) {
@@ -2466,12 +3017,13 @@ function makeBrandMarkSvg(size = 28) {
 }
 
 function renderAgentsView() {
-  dom.workspacePane.classList.remove("is-split");
+  dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
   dom.detailPane.hidden = false;
   dom.calmMount.hidden = true;
-  dom.calmMount.replaceChildren();
+  if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
+  mountedDetail = null;
   lastDetailSig = "agents";
 
   renderAgentsWorkspace(dom.mainContent, {
@@ -2544,12 +3096,13 @@ function renderAgentsView() {
 }
 
 function renderAuthGate() {
-  dom.workspacePane.classList.remove("is-split");
+  dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
   dom.detailPane.hidden = false;
   dom.calmMount.hidden = true;
-  dom.calmMount.replaceChildren();
+  if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
+  mountedDetail = null;
 
   if (lastDetailSig === "auth-gate" && document.querySelector(".auth-gate")) {
     return;
@@ -2665,84 +3218,54 @@ function renderWorkspaceQueueOrThread() {
     !(state.view.tag === "Thread" && !wide);
 
   // Full-bleed quiet calm watercolor when Inbox has zero items (desktop AND mobile).
+  // Keep #list-pane visible in compact .is-calm header-only mode so #mail-filter-bar stays accessible above watercolor.
   if (inboxZero) {
     dom.workspacePane.classList.remove("is-split");
-    dom.listPane.hidden = true;
-    dom.listContent.replaceChildren();
+    dom.workspacePane.classList.add("is-calm");
+    dom.listPane.hidden = false;
     dom.bulkBar.hidden = true;
+    for (const [id, entry] of threadRowMap) {
+      entry.li.remove();
+      threadRowMap.delete(id);
+    }
     dom.detailPane.hidden = false;
-    dom.mainContent.replaceChildren();
+    if (mountedDetail || dom.mainContent.childNodes.length > 0) {
+      dom.mainContent.replaceChildren();
+    }
     dom.mainContent.hidden = true;
+    mountedDetail = null;
     lastDetailSig = "calm";
     lastRenderedDetailThreadId = null;
     calm.renderInto(dom.calmMount, state.calm);
     return;
   }
 
+  dom.workspacePane.classList.remove("is-calm");
+
   const syncDetailPaneForThread = (thread, { showBackButton, isWide }) => {
-    const sig = {
-      kind: "thread",
-      id: thread?.id || null,
-      artifact: thread?.artifact || null,
-      artifactMetaSig: artifactMetaSigOf(thread?.artifact),
-      messages: thread?.messages || null,
-      events: thread?.events || null,
-      record: thread?.record || null,
-      delivery: thread?.delivery || null,
-      deliverySig: deliverySigOf(thread?.delivery),
-      trashed_at: thread?.trashed_at || null,
-      purge: pendingPurgeId,
-      afterSendTag: state.afterSend.tag,
-      afterSendThreadId: heldThreadId(state),
-      wide: isWide,
-    };
-    const sameMountedThread =
-      lastDetailSig &&
-      typeof lastDetailSig === "object" &&
-      lastDetailSig.kind === sig.kind &&
-      lastDetailSig.id === sig.id &&
-      lastDetailSig.trashed_at === sig.trashed_at &&
-      lastDetailSig.purge === sig.purge &&
-      lastDetailSig.wide === sig.wide &&
-      Boolean(dom.mainContent.querySelector(".thread-detail"));
-    const structureUnchanged =
-      sameMountedThread &&
-      lastDetailSig.artifactMetaSig === sig.artifactMetaSig &&
-      lastDetailSig.messages === sig.messages &&
-      lastDetailSig.events === sig.events;
-    const coreUnchanged =
-      structureUnchanged &&
-      lastDetailSig.artifact === sig.artifact &&
-      lastDetailSig.record === sig.record &&
-      lastDetailSig.delivery === sig.delivery;
-    if (
-      coreUnchanged &&
-      lastDetailSig.afterSendTag === sig.afterSendTag &&
-      lastDetailSig.afterSendThreadId === sig.afterSendThreadId
-    ) {
+    if (!thread) {
+      if (mountedDetail || lastDetailSig !== "empty") {
+        lastDetailSig = "empty";
+        lastRenderedDetailThreadId = null;
+        renderThreadDetailIntoMain(null, { showBackButton });
+      }
       return;
     }
-    const afterSendTransitionSafeInPlace =
-      (lastDetailSig?.afterSendTag === sig.afterSendTag &&
-        lastDetailSig?.afterSendThreadId === sig.afterSendThreadId) ||
-      (lastDetailSig?.afterSendTag === "Holding" &&
-        sig.afterSendTag === "Staying" &&
-        lastDetailSig?.afterSendThreadId === sig.afterSendThreadId);
-    const onlyDeliveryOrAfterSendChanged =
-      structureUnchanged &&
-      afterSendTransitionSafeInPlace &&
-      (thread?.artifact?.kind === "form" || lastDetailSig.artifact === sig.artifact) &&
-      (state.afterSend.tag !== "Idle" ||
-        isFormInteractingInMain() ||
-        (lastDetailSig.artifact === sig.artifact &&
-          lastDetailSig.record === sig.record &&
-          lastDetailSig.deliverySig !== sig.deliverySig));
-    if (onlyDeliveryOrAfterSendChanged) {
-      lastDetailSig = sig;
-      syncThreadDeliveryDom(thread);
+
+    const canPatchInPlace =
+      mountedDetail &&
+      mountedDetail.threadId === thread.id &&
+      mountedDetail.isTrashed === (thread.trashed_at != null) &&
+      mountedDetail.wide === isWide &&
+      mountedDetail.wrap.isConnected &&
+      mountedDetail.wrap.parentNode === dom.mainContent;
+
+    if (canPatchInPlace && patchMountedThreadDetail(thread)) {
+      lastDetailSig = `thread:${thread.id}`;
       return;
     }
-    lastDetailSig = sig;
+
+    lastDetailSig = `thread:${thread.id}`;
     renderThreadDetailIntoMain(thread, { showBackButton });
   };
 
@@ -2753,7 +3276,7 @@ function renderWorkspaceQueueOrThread() {
     renderThreadList(filter);
 
     dom.calmMount.hidden = true;
-    dom.calmMount.replaceChildren();
+    if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
 
     syncDetailPaneForThread(active, { showBackButton: false, isWide: true });
@@ -2766,7 +3289,7 @@ function renderWorkspaceQueueOrThread() {
     dom.listPane.hidden = true;
     dom.detailPane.hidden = false;
     dom.calmMount.hidden = true;
-    dom.calmMount.replaceChildren();
+    if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
     syncDetailPaneForThread(active, { showBackButton: true, isWide: false });
     return;
@@ -2775,7 +3298,8 @@ function renderWorkspaceQueueOrThread() {
   dom.listPane.hidden = false;
   dom.detailPane.hidden = true;
   dom.calmMount.hidden = true;
-  dom.calmMount.replaceChildren();
+  if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
+  mountedDetail = null;
   lastDetailSig = null;
   lastRenderedDetailThreadId = null;
   renderThreadList(filter);
@@ -2784,12 +3308,13 @@ function renderWorkspaceQueueOrThread() {
 let searchSeq = 0;
 
 function renderSearchView() {
-  dom.workspacePane.classList.remove("is-split");
+  dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
   dom.detailPane.hidden = false;
   dom.calmMount.hidden = true;
-  dom.calmMount.replaceChildren();
+  if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
+  mountedDetail = null;
   lastDetailSig = "search";
 
   const wrap = el("div", "search-view");
@@ -3033,12 +3558,13 @@ function renderSettingsAdminSlots() {
 }
 
 function renderSettingsView() {
-  dom.workspacePane.classList.remove("is-split");
+  dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
   dom.detailPane.hidden = false;
   dom.calmMount.hidden = true;
-  dom.calmMount.replaceChildren();
+  if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
+  mountedDetail = null;
 
   if (lastDetailSig === "settings" && document.querySelector(".settings-view")) {
     // Update theme button active states, preset cards, password warning banner, and admin slots without losing focus.
@@ -3451,7 +3977,7 @@ function renderSettingsView() {
   tokenSection.append(tokenForm);
 
   const signOutRow = el("div", "settings-signout-row");
-  signOutRow.append(el("span", "meta-text", "End this browser session and return to the sign-in screen."));
+  signOutRow.append(el("span", "meta-text", "Browser session"));
   const signOutBtn = el("button", "btn btn-secondary", "Sign out");
   signOutBtn.type = "button";
   signOutBtn.id = "settings-signout-btn";
@@ -3579,6 +4105,20 @@ dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOS
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.mailNavBtn?.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
 dom.agentsNavBtn?.addEventListener("click", () => dispatch({ type: "OPEN_AGENTS" }));
+dom.mobileTabBar?.addEventListener("click", (e) => {
+  const btn = e.target instanceof Element ? e.target.closest("[data-mobile-tab]") : null;
+  if (!btn) return;
+  const tab = btn.dataset.mobileTab;
+  if (tab === "mail") {
+    dispatch({ type: "NAVIGATE_MAIL", filter: state.lastMailFilter || "inbox" });
+  } else if (tab === "agents") {
+    dispatch({ type: "OPEN_AGENTS" });
+  } else if (tab === "search") {
+    dispatch({ type: "OPEN_SEARCH", query: "" });
+  } else if (tab === "settings") {
+    dispatch({ type: "OPEN_SETTINGS" });
+  }
+});
 dom.headerSearchBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.headerPaletteBtn.addEventListener("click", () => dispatch({ type: "PALETTE_OPEN" }));
 dom.paletteCloseBtn.addEventListener("click", () => dispatch({ type: "PALETTE_CLOSE" }));
@@ -3717,13 +4257,6 @@ window.addEventListener("keydown", (e) => {
   }
 
   keyGuard.recordKey(e.key, { inEditable });
-
-  if (action?.type === "CLOSE_OR_BACK" && mailSelectMode && state.selectedIds.length === 0) {
-    e.preventDefault();
-    mailSelectMode = false;
-    render();
-    return;
-  }
 
   if (!action) return;
   e.preventDefault();
