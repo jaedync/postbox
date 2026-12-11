@@ -4474,7 +4474,8 @@ mark.find-mark.is-current {
 .mobile-only,
 .drawer-trigger,
 .drawer-close-btn,
-.mobile-tab-bar {
+.mobile-tab-bar,
+.mobile-sync-pill {
   display: none;
 }
 
@@ -4648,6 +4649,44 @@ mark.find-mark.is-current {
     bottom: calc(68px + env(safe-area-inset-bottom));
     max-width: calc(100vw - 24px);
     padding: 8px 10px 8px 14px;
+  }
+
+  .mobile-sync-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    position: fixed;
+    left: 50%;
+    top: 60px;
+    transform: translateX(-50%);
+    z-index: 65;
+    min-height: 44px;
+    min-width: 44px;
+    max-width: calc(100vw - 24px);
+    padding: 0 16px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--bg);
+    color: var(--fg);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .mobile-sync-pill[data-sync="offline"],
+  .mobile-sync-pill[data-sync="error"] {
+    background: var(--err-bg);
+    color: var(--err-fg);
+    border-color: var(--err-fg);
+  }
+
+  .mobile-sync-pill[data-sync="reconnecting"] {
+    background: var(--accent-tint);
+    color: var(--accent-ink);
+    border-color: var(--accent);
   }
 
   .main-content {

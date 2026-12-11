@@ -832,18 +832,31 @@ test("state machine stays invariant under randomized action sequences (property 
     assert.ok(s.listWidth >= MIN_LIST_WIDTH && s.listWidth <= MAX_LIST_WIDTH);
     assert.ok(Array.isArray(s.selectedIds));
     assert.ok(validBulkModes.has(s.bulkMode.tag));
-    if (s.view.tag === "Mail" && s.view.filter === "trash") {
+    const bulkAllowed = s.view.tag === "Mail" && s.view.filter !== "trash" && visibleThreads(s).length > 0;
+    if (!bulkAllowed) {
+      assert.deepEqual(s.bulkMode, { tag: "Off" });
+      assert.deepEqual(s.selectedIds, []);
       assert.equal(isBulkSelecting(s), false);
+    } else if (s.selectedIds.length > 0) {
+      assert.deepEqual(s.bulkMode, { tag: "Selecting" });
+      assert.equal(isBulkSelecting(s), true);
     }
   }
 });
 
-test("closed bulkMode lifecycle enters, toggles, clears on Escape or view switch, and ignores Trash", () => {
+test("closed bulkMode lifecycle enforces atomic invariants across SSE empty-inbox, Trash, and non-Mail views", () => {
   let s = createInitialState();
-  s = reduce(s, { type: "THREADS_LOADED", threads: sampleThreads() });
+  // Empty inbox rejects BULK_MODE_ENTER, BULK_TOGGLE, BULK_SELECT_ALL
+  s = reduce(s, { type: "BULK_MODE_ENTER" });
   assert.deepEqual(s.bulkMode, { tag: "Off" });
-  assert.equal(isBulkSelecting(s), false);
+  s = reduce(s, { type: "BULK_TOGGLE", id: "t-1" });
+  assert.deepEqual(s.bulkMode, { tag: "Off" });
+  assert.deepEqual(s.selectedIds, []);
+  s = reduce(s, { type: "BULK_SELECT_ALL" });
+  assert.deepEqual(s.bulkMode, { tag: "Off" });
+  assert.deepEqual(s.selectedIds, []);
 
+  s = reduce(s, { type: "THREADS_LOADED", threads: sampleThreads() });
   s = reduce(s, { type: "BULK_MODE_ENTER" });
   assert.deepEqual(s.bulkMode, { tag: "Selecting" });
   assert.equal(isBulkSelecting(s), true);
@@ -857,14 +870,55 @@ test("closed bulkMode lifecycle enters, toggles, clears on Escape or view switch
   assert.deepEqual(s.selectedIds, []);
   assert.deepEqual(s.bulkMode, { tag: "Selecting" });
 
-  // Escape / CLOSE_OR_BACK exits Selecting mode cleanly
-  s = reduce(s, { type: "CLOSE_OR_BACK" });
+  // SSE emptying Inbox while in Selecting mode MUST clear bulkMode + selectedIds so filter bar is never locked out!
+  s = reduce(s, { type: "BULK_TOGGLE", id: "t-1" });
+  s = reduce(s, {
+    type: "THREADS_LOADED",
+    threads: sampleThreads().filter((t) => t.record.state.phase !== "inbox"),
+  });
+  assert.equal(visibleThreads(s).length, 0);
   assert.deepEqual(s.bulkMode, { tag: "Off" });
+  assert.deepEqual(s.selectedIds, []);
   assert.equal(isBulkSelecting(s), false);
 
-  // Trash filter refuses BULK_MODE_ENTER
-  s = reduce(s, { type: "NAVIGATE_MAIL", filter: "trash" });
-  s = reduce(s, { type: "BULK_MODE_ENTER" });
-  assert.deepEqual(s.bulkMode, { tag: "Off" });
-  assert.equal(isBulkSelecting(s), false);
+  // Non-Mail views (Agents, Search, Settings, Thread, NAVIGATE_BUCKET working) clear BOTH bulkMode and selectedIds
+  for (const navAction of [
+    { type: "OPEN_AGENTS" },
+    { type: "OPEN_PEERS" },
+    { type: "OPEN_SEARCH", query: "x" },
+    { type: "OPEN_SETTINGS" },
+    { type: "OPEN_THREAD", id: "t-1" },
+    { type: "NAVIGATE_BUCKET", bucket: "working" },
+  ]) {
+    let m = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+    m = reduce(m, { type: "BULK_TOGGLE", id: "t-1" });
+    assert.deepEqual(m.selectedIds, ["t-1"]);
+    m = reduce(m, navAction);
+    assert.deepEqual(m.bulkMode, { tag: "Off" });
+    assert.deepEqual(m.selectedIds, []);
+    assert.equal(isBulkSelecting(m), false);
+    // Attempting BULK_MODE_ENTER / BULK_TOGGLE / BULK_SELECT_ALL while outside Mail is rejected
+    m = reduce(m, { type: "BULK_MODE_ENTER" });
+    m = reduce(m, { type: "BULK_TOGGLE", id: "t-1" });
+    m = reduce(m, { type: "BULK_SELECT_ALL" });
+    assert.deepEqual(m.bulkMode, { tag: "Off" });
+    assert.deepEqual(m.selectedIds, []);
+  }
+
+  // Escape / CLOSE_OR_BACK exits Selecting mode cleanly
+  let e = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  e = reduce(e, { type: "BULK_MODE_ENTER" });
+  e = reduce(e, { type: "CLOSE_OR_BACK" });
+  assert.deepEqual(e.bulkMode, { tag: "Off" });
+  assert.equal(isBulkSelecting(e), false);
+
+  // Trash filter refuses BULK_MODE_ENTER, BULK_TOGGLE, BULK_SELECT_ALL
+  e = reduce(e, { type: "TRASH_LOADED", threads: sampleTrash() });
+  e = reduce(e, { type: "NAVIGATE_MAIL", filter: "trash" });
+  e = reduce(e, { type: "BULK_MODE_ENTER" });
+  e = reduce(e, { type: "BULK_TOGGLE", id: "t-trash-1" });
+  e = reduce(e, { type: "BULK_SELECT_ALL" });
+  assert.deepEqual(e.bulkMode, { tag: "Off" });
+  assert.deepEqual(e.selectedIds, []);
+  assert.equal(isBulkSelecting(e), false);
 });

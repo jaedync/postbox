@@ -1520,3 +1520,189 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
     globalThis.document = prevDoc;
   }
 });
+
+test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-activity-pulse, orders late older messages, and shows 0->1+ post count", () => {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.className = "";
+      this.textContent = "";
+      this.title = "";
+      this.type = "";
+      this.value = "";
+      this.hidden = false;
+      this.isConnected = true;
+      this.clientWidth = 1200;
+      this.scrollLeft = 0;
+      this.listeners = new Map();
+      this.classList = {
+        add: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this.className = [...set].join(" ");
+        },
+        remove: (...cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this.className = [...set].join(" ");
+        },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null) continue;
+        if (typeof n === "string") {
+          const t = new FakeNode("#text");
+          t.textContent = n;
+          this.children.push(t);
+        } else if (n.tagName === "#FRAGMENT") {
+          this.children.push(...n.children);
+        } else {
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {}
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    }
+    removeEventListener(ev) {
+      this.listeners.delete(ev);
+    }
+    getBoundingClientRect() {
+      return { width: 524, height: 88 };
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+    createDocumentFragment: () => new FakeNode("#fragment"),
+    createTextNode: (txt) => {
+      const n = new FakeNode("#text");
+      n.textContent = String(txt);
+      return n;
+    },
+  };
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const container = new FakeNode("div");
+    const walk = (n, out = []) => {
+      out.push(n);
+      for (const c of n.children || []) walk(c, out);
+      return out;
+    };
+
+    // 1. Initial mount: peer was active 1h ago (idle tier), topic has 0 messages initially
+    const thread0 = {
+      id: "t-ord",
+      title: "Late hydration test",
+      owner_handle: "release-bot",
+      record: { state: { phase: "working", owner: "release-bot" } },
+      messages: [],
+      message_count: 0,
+      updated_at: now - 3600,
+    };
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 3600 }],
+      threads: [thread0],
+      activity: [],
+      mode: "conversations",
+      wide: true,
+      selectedConversation: "thread:t-ord",
+      highlightedAgent: null,
+    });
+
+    let nodes = walk(container);
+    const cardBefore = nodes.find((n) => n.dataset && n.dataset.agentHandle === "release-bot");
+    const statBefore = nodes.find((n) => (n.className || "").includes("agent-chip-last-seen"));
+    const headActions = nodes.find((n) => (n.className || "").includes("agent-forum-head-actions"));
+    assert.equal(cardBefore.dataset.activityTier, "idle");
+    assert.equal(statBefore.textContent, "Active 1h ago");
+    assert.equal(headActions.children[0].hidden, true, "0-post count stays hidden when mounted");
+
+    // 2. Peer becomes active just now + highlighted + message m-2 (t=200) arrives
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 2 }],
+      threads: [
+        {
+          ...thread0,
+          messages: [{ id: "m-2", author_handle: "release-bot", via: "agent", body: "Newer post", created_at: 200 }],
+          message_count: 1,
+          updated_at: now - 2,
+        },
+      ],
+      activity: [],
+      mode: "conversations",
+      wide: true,
+      selectedConversation: "thread:t-ord",
+      highlightedAgent: "release-bot",
+    });
+
+    nodes = walk(container);
+    const cardMid = nodes.find((n) => n.dataset && n.dataset.agentHandle === "release-bot");
+    assert.equal(cardMid, cardBefore, "peer card node must be reused in place");
+    assert.equal(cardMid.dataset.activityTier, "active");
+    assert.equal(statBefore.textContent, "Active just now");
+    assert.equal(statBefore.dataset.lastActivityAt, String(now - 2));
+    assert.equal(cardMid.classList.contains("is-activity-pulse"), true);
+    assert.equal(headActions.children[0].hidden, false, "postCountEl must unhide when growing 0 -> 1");
+    assert.equal(headActions.children[0].textContent, "1 post");
+
+    const stream = nodes.find((n) => (n.className || "").includes("agent-forum-stream"));
+    const m2NodeBefore = stream.children.find((c) => c.dataset?.timelineKey === "msg:m-2");
+    assert.ok(m2NodeBefore);
+
+    // 3. Highlight clears (null) AND an older message m-1 (t=100) hydrates late!
+    renderAgentsWorkspace(container, {
+      peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 2 }],
+      threads: [
+        {
+          ...thread0,
+          messages: [
+            { id: "m-1", author_handle: "release-bot", via: "agent", body: "Older post", created_at: 100 },
+            { id: "m-2", author_handle: "release-bot", via: "agent", body: "Newer post", created_at: 200 },
+          ],
+          message_count: 2,
+          updated_at: now - 2,
+        },
+      ],
+      activity: [],
+      mode: "conversations",
+      wide: true,
+      selectedConversation: "thread:t-ord",
+      highlightedAgent: null,
+    });
+
+    assert.equal(cardMid.classList.contains("is-activity-pulse"), false, "is-activity-pulse must clear when highlightedAgent becomes null");
+    assert.equal(headActions.children[0].textContent, "2 posts");
+    assert.deepEqual(
+      stream.children.map((c) => c.dataset?.timelineKey),
+      ["msg:m-1", "msg:m-2"],
+      "late-arriving older message must be inserted chronologically before newer message",
+    );
+    assert.equal(stream.children[1], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

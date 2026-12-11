@@ -374,6 +374,7 @@ const dom = {
   headerPaletteBtn: document.getElementById("header-palette-btn"),
   headerSearchBtn: document.getElementById("header-search-btn"),
   syncBadge: document.getElementById("sync-status"),
+  mobileSyncPill: document.getElementById("mobile-sync-pill"),
   pageTitle: document.getElementById("page-title"),
   toZeroCounter: document.getElementById("to-zero-counter"),
   noticeBar: document.getElementById("notice-bar"),
@@ -708,14 +709,6 @@ function deliverySigOf(delivery) {
 function artifactMetaSigOf(artifact) {
   if (!artifact || typeof artifact !== "object") return "";
   return `${artifact.id || ""}:${artifact.kind || ""}:${artifact.server_rev ?? ""}:${Boolean(artifact.conflict)}:${Boolean(artifact.submitFailed)}:${Boolean(artifact.reloaded)}:${artifact.submittedAt ?? ""}`;
-}
-
-function isFormInteractingInMain() {
-  const activeEl = document.activeElement;
-  if (activeEl instanceof Element && activeEl.closest(".artifact-form, .forum-composer")) {
-    return true;
-  }
-  return hasUnsavedFormDraft(document);
 }
 
 function syncFormAfterSendDom() {
@@ -1538,12 +1531,15 @@ function renderSidebar() {
 
   const syncDisplay = syncDisplayOf(state.sync);
   dom.syncBadge.dataset.sync = syncDisplay.attr;
-  if (dom.syncBadge.textContent !== syncDisplay.text) {
-    dom.syncBadge.textContent = syncDisplay.text;
-  }
+  setText(dom.syncBadge, syncDisplay.text);
   dom.syncBadge.hidden = !syncDisplay.visible;
   if (dom.sidebarFoot) {
     dom.sidebarFoot.hidden = !syncDisplay.visible;
+  }
+  if (dom.mobileSyncPill) {
+    dom.mobileSyncPill.dataset.sync = syncDisplay.attr;
+    setText(dom.mobileSyncPill, syncDisplay.text);
+    dom.mobileSyncPill.hidden = !syncDisplay.visible;
   }
 
   dom.sidebar.classList.toggle("is-open", state.drawerOpen);
@@ -2700,7 +2696,8 @@ function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTr
     }
   }
 
-  for (const item of timelineItems) {
+  for (let i = 0; i < timelineItems.length; i += 1) {
+    const item = timelineItems[i];
     let node = itemMap.get(item.key);
     if (!node) {
       if (item.kind === "event") {
@@ -2718,7 +2715,6 @@ function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTr
       }
       node.dataset.timelineKey = item.key;
       itemMap.set(item.key, node);
-      streamEl.append(node);
     } else if (item.kind === "message") {
       const nextAge = formatAge(item.data.created_at);
       if (node._ageNode) setText(node._ageNode, nextAge);
@@ -2727,6 +2723,12 @@ function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTr
         node.dataset.footerSig = nextFootSig;
         fillMessagePostFoot(node._footNode, item.data, { isTrashed, onToggleReaction });
       }
+    }
+
+    // Keep exact chronological DOM order without moving already-ordered nodes
+    const currentAtIdx = streamEl.children[i];
+    if (currentAtIdx !== node) {
+      streamEl.insertBefore(node, currentAtIdx || null);
     }
   }
 }
@@ -2886,6 +2888,10 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
 
   const streamItemMap = new Map();
   reconcileThreadStream(stream, emptyPlaceholder, streamItemMap, thread, isTrashed, handleToggleReaction);
+  // Keep emptyPlaceholder at the end so timeline items always occupy indices 0..N-1 cleanly
+  if (emptyPlaceholder.parentNode === stream) {
+    stream.append(emptyPlaceholder);
+  }
   wrap.append(stream);
 
   // Multi-line Markdown Forum Composer (untouched by live SSE updates!)
@@ -2963,7 +2969,6 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     cmdGroup,
     cmdSig: `${isTrashed ? 1 : 0}:${pendingPurgeId === thread.id ? 1 : 0}`,
     phaseStrip,
-    phaseBaseSig: `${phase}|${thread.record?.approval?.approved_by || ""}|${Boolean(thread.record?.approval?.pending)}|${thread.artifact ? (thread.messages || []).length : 0}`,
     phaseSig: [
       isTrashed ? `trash:${thread.purge_at || 0}` : phase,
       thread.record?.approval?.approved_by || "",
@@ -3306,6 +3311,23 @@ function renderWorkspaceQueueOrThread() {
 }
 
 let searchSeq = 0;
+let mountedSearch = null;
+
+function patchSearchResults(resultsBox, query, results) {
+  if (query && results.length === 0) {
+    resultsBox.replaceChildren(el("p", "mono-meta", "No matching threads."));
+    return;
+  }
+  const nodes = [];
+  for (const hit of results) {
+    const btn = el("button", "search-hit");
+    btn.type = "button";
+    btn.append(el("strong", null, hit.title), el("span", "thread-summary", hit.snippet || ""));
+    btn.addEventListener("click", () => dispatch({ type: "OPEN_THREAD", id: hit.thread_id }));
+    nodes.push(btn);
+  }
+  resultsBox.replaceChildren(...nodes);
+}
 
 function renderSearchView() {
   dom.workspacePane.classList.remove("is-split", "is-calm");
@@ -3315,6 +3337,24 @@ function renderSearchView() {
   if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   dom.mainContent.hidden = false;
   mountedDetail = null;
+
+  const nextResultsSig = `${state.view.query}|${(state.searchResults || [])
+    .map((h) => `${h.thread_id}:${h.title}:${h.snippet || ""}`)
+    .join(";")}`;
+
+  if (
+    lastDetailSig === "search" &&
+    mountedSearch &&
+    mountedSearch.wrap.isConnected &&
+    mountedSearch.wrap.parentNode === dom.mainContent
+  ) {
+    if (mountedSearch.resultsSig !== nextResultsSig) {
+      mountedSearch.resultsSig = nextResultsSig;
+      patchSearchResults(mountedSearch.resultsBox, state.view.query, state.searchResults || []);
+    }
+    return;
+  }
+
   lastDetailSig = "search";
 
   const wrap = el("div", "search-view");
@@ -3347,19 +3387,10 @@ function renderSearchView() {
   });
 
   const resultsBox = el("div", "search-results");
-  if (state.view.query && state.searchResults.length === 0) {
-    resultsBox.append(el("p", "mono-meta", "No matching threads."));
-  } else {
-    for (const hit of state.searchResults) {
-      const btn = el("button", "search-hit");
-      btn.type = "button";
-      btn.append(el("strong", null, hit.title), el("span", "thread-summary", hit.snippet || ""));
-      btn.addEventListener("click", () => dispatch({ type: "OPEN_THREAD", id: hit.thread_id }));
-      resultsBox.append(btn);
-    }
-  }
+  patchSearchResults(resultsBox, state.view.query, state.searchResults || []);
 
   wrap.append(form, resultsBox);
+  mountedSearch = { wrap, input, resultsBox, resultsSig: nextResultsSig };
   dom.mainContent.replaceChildren(wrap);
   input.focus();
 }
@@ -4169,7 +4200,7 @@ dom.composerForm?.addEventListener("submit", async (e) => {
 });
 
 dom.settingsNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SETTINGS" }));
-dom.syncBadge.addEventListener("click", () => {
+function handleSyncStatusClick() {
   if (state.sync.tag === "AuthRequired") {
     dispatch({ type: "OPEN_SETTINGS" });
   } else if (
@@ -4187,7 +4218,9 @@ dom.syncBadge.addEventListener("click", () => {
     }
     void refreshThreads();
   }
-});
+}
+dom.syncBadge.addEventListener("click", handleSyncStatusClick);
+dom.mobileSyncPill?.addEventListener("click", handleSyncStatusClick);
 
 if (!demoMode) {
   let hiddenAtMs = 0;

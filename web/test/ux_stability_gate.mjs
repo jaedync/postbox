@@ -814,6 +814,24 @@ function startUxMockServer(rootDir) {
           if (t) t.delivery = delivery;
           emitSse("delivery_updated", { thread_id: threadId, delivery });
         },
+        injectOlderMessage(threadId) {
+          const tl = data.timelines[threadId];
+          if (!tl) return null;
+          const oldestAt = tl.messages.reduce((min, m) => Math.min(min, m.created_at || min), Math.floor(Date.now() / 1000));
+          const msg = {
+            id: `m-older-${++msgSeq}`,
+            author_handle: "release-bot",
+            via: "agent",
+            body: "Earlier context message hydrated late.",
+            created_at: oldestAt - 120,
+            reactions: [],
+          };
+          tl.messages.push(msg);
+          const t = data.threads.find((th) => th.id === threadId);
+          if (t) t.message_count = tl.messages.length;
+          emitSse("thread_reply", { thread_id: threadId, message_id: msg.id });
+          return msg.id;
+        },
         closeAll() {
           for (const res of sseClients) res.end();
           sseClients.clear();
@@ -1307,6 +1325,22 @@ async function runProfile(browser, mock, profile) {
       listRemovedSample: afterBurstState.churn.listTags,
     };
 
+    // --- Scenario 1b: Late-arriving older message preserves chronological order & existing DOM node identity ---
+    await page.evaluate(() => {
+      window.__firstMsgRef = document.querySelector('#forum-stream .forum-post[data-message-id="m-ux-1"]');
+    });
+    const olderId = mock.injectOlderMessage("t-ux-1");
+    await page.waitForSelector(`#forum-stream .forum-post[data-message-id="${olderId}"]`);
+    metrics.mailLateOlderOrder = await page.evaluate((expOlderId) => {
+      const ids = [...document.querySelectorAll("#forum-stream .forum-post")].map((n) => n.dataset.messageId);
+      const m1Node = document.querySelector('#forum-stream .forum-post[data-message-id="m-ux-1"]');
+      return {
+        orderedFirst: ids[0] === expOlderId && ids[1] === "m-ux-1",
+        existingNodePreserved: Boolean(m1Node && m1Node === window.__firstMsgRef),
+        ids,
+      };
+    }, olderId);
+
     // --- Scenario 2: Toast / Notice Show & Dismiss VGS ---
     // Switch to All filter and open t-ux-working so Snooze keeps the thread in All while triggering #notice-bar!
     if (profile.isMobile) {
@@ -1405,6 +1439,55 @@ async function runProfile(browser, mock, profile) {
       deliveryUpdatedInPlace: deliveryInPlace,
     };
 
+    // --- Scenario 5b: Search view survives background SSE burst without wiping unsent query ---
+    if (profile.isMobile) {
+      await press(page.locator('#mobile-tab-bar [data-mobile-tab="search"]'));
+    } else {
+      await press(page.locator("#header-search-btn"));
+    }
+    await page.waitForSelector('.search-view input[type="search"]');
+    await page.evaluate(() => {
+      const inp = document.querySelector('.search-view input[type="search"]');
+      inp.focus();
+      inp.value = "unsent query draft";
+      window.__searchInputRef = inp;
+    });
+    mock.emitSseBurst({ targetThreadId: "t-ux-3", appendMessage: false });
+    await page.waitForTimeout(450);
+    metrics.searchSseSurvival = await page.evaluate(() => {
+      const inp = document.querySelector('.search-view input[type="search"]');
+      return {
+        inputPreserved: Boolean(inp && inp === window.__searchInputRef),
+        focusSurvived: Boolean(document.activeElement === window.__searchInputRef),
+        draftSurvived: Boolean(inp && inp.value === "unsent query draft"),
+      };
+    });
+
+    // --- Scenario 8b (mobile): Offline/Reconnecting sync pill visible, >= 44px, and 0px layout shift ---
+    if (profile.isMobile) {
+      const beforeSync = await captureLandmarks(page, ["header.topbar", "#workspace-pane"]);
+      await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+      await page.waitForSelector("#mobile-sync-pill:not([hidden])");
+      const duringSync = await captureLandmarks(page, ["header.topbar", "#workspace-pane"]);
+      const syncPillBox = await page.evaluate(() => {
+        const el = document.getElementById("mobile-sync-pill");
+        const r = el.getBoundingClientRect();
+        return {
+          text: el.textContent.trim(),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+          syncAttr: el.dataset.sync,
+        };
+      });
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await page.waitForTimeout(250);
+      metrics.mobileSyncPill = {
+        visibleOffline: syncPillBox.text.includes("Offline"),
+        heightPx: syncPillBox.height,
+        workspaceShiftPx: maxShiftPx(beforeSync, duringSync).maxPx,
+      };
+    }
+
     // Capture Settings screenshot on iPhone if requested
     if (SHOTS_DIR && profile.shots && profile.isMobile) {
       if (hasBottomTabs) {
@@ -1481,8 +1564,27 @@ function evaluateGates(results) {
     check(r.toastShowDismiss.dismissVgsPx <= 0.5, `${p}: Toast dismiss VGS = ${r.toastShowDismiss.dismissVgsPx}px (expected 0px)`);
 
     // Media Load Stability
+    check(
+      r.mediaLoad.imgWasPendingAtCapture === true,
+      `${p}: Delayed image was already complete before capture (media VGS test did not measure pending load)`,
+    );
     check(r.mediaLoad.formTopShiftPx <= 1, `${p}: Delayed image load shifted form by ${r.mediaLoad.formTopShiftPx}px (expected <= 1px)`);
     check(r.mediaLoad.mermaidCount >= 1, `${p}: Mermaid diagram missing`);
+
+    // Late-arriving older message chronological ordering
+    check(
+      r.mailLateOlderOrder?.orderedFirst === true,
+      `${p}: Late older message out of chronological order: ${JSON.stringify(r.mailLateOlderOrder?.ids)}`,
+    );
+    check(
+      r.mailLateOlderOrder?.existingNodePreserved === true,
+      `${p}: Late older message insertion recreated existing message node`,
+    );
+
+    // Search view SSE survival
+    check(r.searchSseSurvival?.inputPreserved === true, `${p}: Search input destroyed by background SSE`);
+    check(r.searchSseSurvival?.focusSurvived === true, `${p}: Search focus lost on background SSE`);
+    check(r.searchSseSurvival?.draftSurvived === true, `${p}: Search unsent draft wiped on background SSE`);
 
     // Form Submit
     check(r.formSubmit.workspaceShiftPx <= 0.5, `${p}: Form submit shifted workspace by ${r.formSubmit.workspaceShiftPx}px`);
@@ -1496,6 +1598,9 @@ function evaluateGates(results) {
         r.mobileScrollRestore && r.mobileScrollRestore.deltaPx <= 1,
         `${p}: Mobile Back scroll delta = ${r.mobileScrollRestore?.deltaPx}px (expected <= 1px)`,
       );
+      check(r.mobileSyncPill?.visibleOffline === true, `${p}: Mobile sync pill not visible when offline`);
+      check((r.mobileSyncPill?.heightPx || 0) >= 44, `${p}: Mobile sync pill height ${r.mobileSyncPill?.heightPx}px < 44px`);
+      check((r.mobileSyncPill?.workspaceShiftPx || 0) <= 0.5, `${p}: Mobile sync pill shifted workspace by ${r.mobileSyncPill?.workspaceShiftPx}px`);
     }
   }
   return failures;

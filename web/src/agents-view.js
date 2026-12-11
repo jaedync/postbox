@@ -1421,6 +1421,7 @@ function buildAgentChip(
   }
 
   chip.append(mainRow, footer);
+  chip._activitySpan = activitySpan;
   chip.addEventListener("click", () => onToggleAgent?.(handle));
   return chip;
 }
@@ -1438,10 +1439,12 @@ function attachFleetCarousel(
   stripWrap,
   track,
   primaryGroup,
-  livePeers,
-  highlightedAgent,
+  initialLivePeers,
+  initialHighlightedAgent,
   buildCloneGroup,
 ) {
+  let livePeers = initialLivePeers;
+  let highlightedAgent = initialHighlightedAgent;
   let cState = createCarouselState();
   const activePauseReasons = new Set();
   let rafId = null;
@@ -1751,6 +1754,14 @@ function attachFleetCarousel(
   }
 
   container._fleetCarouselCleanup = cleanup;
+  return {
+    cleanup,
+    updatePeers(nextLivePeers, nextHighlightedAgent) {
+      livePeers = Array.isArray(nextLivePeers) ? nextLivePeers : [];
+      highlightedAgent = nextHighlightedAgent || null;
+      syncCarouselBounds();
+    },
+  };
 }
 
 function buildAvatarStack(handles = [], size = 24, maxCount = 2, { profileTriggers = false } = {}) {
@@ -1775,6 +1786,22 @@ function removeChildSafe(parent, child) {
   if (parent && Array.isArray(parent.children)) {
     const idx = parent.children.indexOf(child);
     if (idx >= 0) parent.children.splice(idx, 1);
+  }
+}
+
+function insertChildAtSafe(parent, child, idx) {
+  if (!parent || !child) return;
+  if (typeof parent.insertBefore === "function") {
+    const ref = parent.children[idx] || null;
+    if (ref !== child) parent.insertBefore(child, ref);
+    return;
+  }
+  if (Array.isArray(parent.children)) {
+    const curIdx = parent.children.indexOf(child);
+    if (curIdx === idx) return;
+    if (curIdx >= 0) parent.children.splice(curIdx, 1);
+    const bounded = Math.max(0, Math.min(idx, parent.children.length));
+    parent.children.splice(bounded, 0, child);
   }
 }
 
@@ -1978,37 +2005,43 @@ function reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
     ? (tid, msgId, emoji) => callbacks.onToggleReaction?.(tid, msgId, emoji)
     : null;
 
-  for (const entry of timeline) {
+  for (let i = 0; i < timeline.length; i += 1) {
+    const entry = timeline[i];
     const existing = streamMap.get(entry.key);
+    let node;
     if (existing && existing.sig === entry.sig) {
-      continue;
-    }
-    let nextNode;
-    if (entry.kind === "message") {
-      nextNode = renderForumMessagePost(entry.data, {
-        peerIndex,
-        readers: entry.readers || [],
-        threadId: topic.threadId,
-        onToggleReaction,
-      });
-    } else if (entry.kind === "audit") {
-      nextNode = renderAuditDivider(entry.data);
+      node = existing.node;
     } else {
-      nextNode = renderActivityCard(entry.data, { onOpenThread, peerIndex });
-    }
-    nextNode.dataset.timelineKey = entry.key;
-
-    if (existing) {
-      if (typeof existing.node.replaceWith === "function") {
-        existing.node.replaceWith(nextNode);
+      if (entry.kind === "message") {
+        node = renderForumMessagePost(entry.data, {
+          peerIndex,
+          readers: entry.readers || [],
+          threadId: topic.threadId,
+          onToggleReaction,
+        });
+      } else if (entry.kind === "audit") {
+        node = renderAuditDivider(entry.data);
       } else {
-        removeChildSafe(stream, existing.node);
-        stream.append(nextNode);
+        node = renderActivityCard(entry.data, { onOpenThread, peerIndex });
       }
-      streamMap.set(entry.key, { node: nextNode, sig: entry.sig });
-    } else {
-      streamMap.set(entry.key, { node: nextNode, sig: entry.sig });
-      stream.append(nextNode);
+      node.dataset.timelineKey = entry.key;
+
+      if (existing) {
+        if (typeof existing.node.replaceWith === "function") {
+          existing.node.replaceWith(node);
+        } else {
+          const curIdx = Array.isArray(stream.children) ? stream.children.indexOf(existing.node) : -1;
+          removeChildSafe(stream, existing.node);
+          if (curIdx >= 0) insertChildAtSafe(stream, node, curIdx);
+          else stream.append(node);
+        }
+      }
+      streamMap.set(entry.key, { node, sig: entry.sig });
+    }
+
+    // Enforce chronological DOM order without moving already-ordered nodes
+    if (stream.children[i] !== node) {
+      insertChildAtSafe(stream, node, i);
     }
   }
 }
@@ -2054,9 +2087,8 @@ function renderForumTopicStage(
     "mono-meta",
     topic.postCount > 0 ? `${topic.postCount} ${topic.postCount === 1 ? "post" : "posts"}` : "",
   );
-  if (topic.postCount > 0) {
-    headActions.append(postCountEl);
-  }
+  postCountEl.hidden = topic.postCount <= 0;
+  headActions.append(postCountEl);
   if (topic.source === "thread" && topic.threadId && typeof callbacks.onOpenThread === "function") {
     const openBtn = el("button", "btn btn-quiet agent-forum-open-mail", "Open in Mail");
     openBtn.type = "button";
@@ -2306,7 +2338,9 @@ export function renderAgentsWorkspace(
 
     if (livePeers.length === 0) {
       st.fleetSection.replaceChildren(el("p", "meta-text fleet-empty", "No live agents right now."));
+      st.strip = null;
       st.primaryGroup = null;
+      st.carouselCtrl = null;
     } else {
       const strip = el("div", "fleet-strip");
       const primaryGroup = el("div", "fleet-carousel-group");
@@ -2319,6 +2353,7 @@ export function renderAgentsWorkspace(
       }
       strip.append(primaryGroup);
       st.fleetSection.replaceChildren(strip);
+      st.strip = strip;
       st.primaryGroup = primaryGroup;
 
       const buildCloneGroup = () => {
@@ -2333,7 +2368,7 @@ export function renderAgentsWorkspace(
         return cloneGroup;
       };
 
-      attachFleetCarousel(
+      st.carouselCtrl = attachFleetCarousel(
         container,
         st.fleetSection,
         strip,
@@ -2344,17 +2379,34 @@ export function renderAgentsWorkspace(
       );
     }
   } else if (st.primaryGroup) {
-    // Patch activity stats, tiers, and highlight pulse IN PLACE without restarting carousel!
+    // Patch activity stats, tiers, datasets, and highlight pulse IN PLACE across primary AND clones!
+    const peerByHandle = new Map();
     for (const peer of livePeers) {
       const handle = String(peer.handle || peer.name || peer.address || "agent");
-      const card = findPrimaryAgentCard(st.primaryGroup, handle);
-      if (!card) continue;
-      const tier = classifyAgentActivityTier(peer, nowSecs);
-      if (card.dataset.activityTier !== tier) card.dataset.activityTier = tier;
-      if (highlightedAgent === handle) {
-        card.classList.add("is-activity-pulse");
+      peerByHandle.set(handle, peer);
+    }
+    const groups = st.strip ? [...(st.strip.children || [])] : [st.primaryGroup];
+    for (const grp of groups) {
+      for (const card of grp.children || []) {
+        const handle = card?.dataset?.agentHandle;
+        if (!handle) continue;
+        const peer = peerByHandle.get(handle);
+        if (!peer) continue;
+        const tier = classifyAgentActivityTier(peer, nowSecs);
+        if (card.dataset.activityTier !== tier) card.dataset.activityTier = tier;
+        const span = card._activitySpan || (typeof card.querySelector === "function" ? card.querySelector("[data-last-activity-at]") : null);
+        if (span) {
+          const nextTs = Number(peer.last_activity_at) > 0 ? String(peer.last_activity_at) : "";
+          const nextStatus = String(peer.status || "online");
+          const nextText = formatActivityStat(peer, nowSecs);
+          if (span.dataset.lastActivityAt !== nextTs) span.dataset.lastActivityAt = nextTs;
+          if (span.dataset.peerStatus !== nextStatus) span.dataset.peerStatus = nextStatus;
+          if (span.textContent !== nextText) span.textContent = nextText;
+        }
+        setClassToggle(card, "is-activity-pulse", highlightedAgent === handle);
       }
     }
+    st.carouselCtrl?.updatePeers(livePeers, highlightedAgent);
   }
 
   // 2. Reconcile Mode Bar
@@ -2441,8 +2493,12 @@ export function renderAgentsWorkspace(
     if (showStage && fs.stage) {
       if (activeTopic && fs.stageCtrl && fs.stageCtrl.topicKey === activeTopic.key) {
         // Patch active topic stream IN PLACE — preserves .agent-forum-input focus & draft 100%!
-        if (fs.stageCtrl.postCountEl && activeTopic.postCount > 0) {
-          const nextTxt = `${activeTopic.postCount} ${activeTopic.postCount === 1 ? "post" : "posts"}`;
+        if (fs.stageCtrl.postCountEl) {
+          const hasPosts = activeTopic.postCount > 0;
+          fs.stageCtrl.postCountEl.hidden = !hasPosts;
+          const nextTxt = hasPosts
+            ? `${activeTopic.postCount} ${activeTopic.postCount === 1 ? "post" : "posts"}`
+            : "";
           if (fs.stageCtrl.postCountEl.textContent !== nextTxt) {
             fs.stageCtrl.postCountEl.textContent = nextTxt;
           }

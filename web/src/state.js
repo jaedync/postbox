@@ -146,9 +146,75 @@ export function createInitialState(overrides = {}) {
 
 export function isBulkSelecting(state) {
   if (!state) return false;
-  const filter = activeMailFilter(state);
-  if (filter === "trash") return false;
-  return state.bulkMode?.tag === "Selecting" || (state.selectedIds?.length || 0) > 0;
+  if (state.view?.tag !== "Mail" || state.view?.filter === "trash") return false;
+  return state.bulkMode?.tag === "Selecting";
+}
+
+function canBulkSelectInState(state) {
+  if (!state || state.view?.tag !== "Mail" || state.view?.filter === "trash") return false;
+  return visibleThreads(state).length > 0;
+}
+
+function enforceBulkInvariant(next) {
+  if (!canBulkSelectInState(next)) {
+    if (next.bulkMode?.tag === "Off" && (!next.selectedIds || next.selectedIds.length === 0)) {
+      return next;
+    }
+    return { ...next, bulkMode: { tag: "Off" }, selectedIds: [] };
+  }
+  const list = visibleThreads(next);
+  const validIds = new Set(list.map((t) => t.id));
+  const selectedIds = (next.selectedIds || []).filter((id) => validIds.has(id));
+  const bulkMode =
+    selectedIds.length > 0 || next.bulkMode?.tag === "Selecting"
+      ? { tag: "Selecting" }
+      : { tag: "Off" };
+  return { ...next, bulkMode, selectedIds };
+}
+
+export function transitionBulkMode(state, action) {
+  if (!state || !action || typeof action.type !== "string") return state;
+  switch (action.type) {
+    case "BULK_MODE_ENTER": {
+      if (!canBulkSelectInState(state)) return enforceBulkInvariant(state);
+      return state.bulkMode?.tag === "Selecting"
+        ? state
+        : { ...state, bulkMode: { tag: "Selecting" } };
+    }
+    case "BULK_MODE_EXIT":
+    case "BULK_CLEAR": {
+      if (state.bulkMode?.tag === "Off" && (state.selectedIds?.length || 0) === 0) return state;
+      return { ...state, bulkMode: { tag: "Off" }, selectedIds: [] };
+    }
+    case "BULK_TOGGLE": {
+      if (!action.id || !canBulkSelectInState(state)) return enforceBulkInvariant(state);
+      const list = visibleThreads(state);
+      if (!list.some((t) => t.id === action.id)) return state;
+      const exists = state.selectedIds.includes(action.id);
+      const selectedIds = exists
+        ? state.selectedIds.filter((id) => id !== action.id)
+        : [...state.selectedIds, action.id];
+      return {
+        ...state,
+        selectedIds,
+        bulkMode:
+          selectedIds.length > 0 || state.bulkMode?.tag === "Selecting"
+            ? { tag: "Selecting" }
+            : { tag: "Off" },
+      };
+    }
+    case "BULK_SELECT_ALL": {
+      if (!canBulkSelectInState(state)) return enforceBulkInvariant(state);
+      const list = visibleThreads(state);
+      return {
+        ...state,
+        selectedIds: list.map((t) => t.id),
+        bulkMode: { tag: "Selecting" },
+      };
+    }
+    default:
+      return enforceBulkInvariant(state);
+  }
 }
 
 export function syncDisplayOf(sync) {
@@ -322,51 +388,44 @@ function updateThreadById(threads, id, updater) {
 
 function syncQueueSelection(next, preferActiveId = true) {
   const list = visibleThreads(next);
-  const validIds = new Set(list.map((t) => t.id));
-  const selectedIds = (next.selectedIds || []).filter((id) => validIds.has(id));
-
   const heldId = heldThreadId(next);
   if (heldId) {
     const heldExists = next.threads.some((t) => t.id === heldId && t.trashed_at == null);
     if (heldExists) {
       const heldIdx = list.findIndex((t) => t.id === heldId);
-      return {
+      return enforceBulkInvariant({
         ...next,
         selectedIndex: heldIdx >= 0 ? heldIdx : clampIndex(next.selectedIndex, list.length),
         activeThreadId: heldId,
-        selectedIds,
-      };
+      });
     }
   }
 
   if (list.length === 0) {
-    return {
+    return enforceBulkInvariant({
       ...next,
       selectedIndex: 0,
       activeThreadId: null,
-      selectedIds,
-    };
+    });
   }
 
   if (preferActiveId && next.activeThreadId) {
     const idx = list.findIndex((t) => t.id === next.activeThreadId);
     if (idx >= 0) {
-      return {
+      return enforceBulkInvariant({
         ...next,
         selectedIndex: idx,
         activeThreadId: list[idx].id,
-        selectedIds,
-      };
+      });
     }
   }
 
   const clamped = clampIndex(next.selectedIndex, list.length);
-  return {
+  return enforceBulkInvariant({
     ...next,
     selectedIndex: clamped,
     activeThreadId: list[clamped].id,
-    selectedIds,
-  };
+  });
 }
 
 export function reduce(state, action) {
@@ -571,6 +630,7 @@ export function reduce(state, action) {
           drawerOpen: false,
           palette: { tag: "Closed" },
           composerOpen: false,
+          selectedIds: [],
           bulkMode: { tag: "Off" },
         };
       }
@@ -601,6 +661,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        selectedIds: [],
         bulkMode: { tag: "Off" },
       };
     }
@@ -670,6 +731,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        selectedIds: [],
         bulkMode: { tag: "Off" },
       };
       const list = visibleThreads(next);
@@ -688,6 +750,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        selectedIds: [],
         bulkMode: { tag: "Off" },
       };
     }
@@ -715,6 +778,7 @@ export function reduce(state, action) {
         drawerOpen: false,
         palette: { tag: "Closed" },
         composerOpen: false,
+        selectedIds: [],
         bulkMode: { tag: "Off" },
       };
     }
@@ -787,45 +851,12 @@ export function reduce(state, action) {
       };
     }
 
-    case "BULK_MODE_ENTER": {
-      if (activeMailFilter(state) === "trash") return state;
-      return state.bulkMode?.tag === "Selecting" ? state : { ...state, bulkMode: { tag: "Selecting" } };
-    }
-
-    case "BULK_MODE_EXIT": {
-      if (state.bulkMode?.tag === "Off" && state.selectedIds.length === 0) return state;
-      return { ...state, bulkMode: { tag: "Off" }, selectedIds: [] };
-    }
-
-    case "BULK_TOGGLE": {
-      if (!action.id) return state;
-      const exists = state.selectedIds.includes(action.id);
-      const selectedIds = exists
-        ? state.selectedIds.filter((id) => id !== action.id)
-        : [...state.selectedIds, action.id];
-      return {
-        ...state,
-        selectedIds,
-        bulkMode: selectedIds.length > 0 || state.bulkMode?.tag === "Selecting"
-          ? { tag: "Selecting" }
-          : { tag: "Off" },
-      };
-    }
-
-    case "BULK_SELECT_ALL": {
-      const list = visibleThreads(state);
-      return {
-        ...state,
-        selectedIds: list.map((t) => t.id),
-        bulkMode: list.length > 0 ? { tag: "Selecting" } : { tag: "Off" },
-      };
-    }
-
-    case "BULK_CLEAR": {
-      return state.selectedIds.length === 0 && state.bulkMode?.tag === "Off"
-        ? state
-        : { ...state, selectedIds: [], bulkMode: { tag: "Off" } };
-    }
+    case "BULK_MODE_ENTER":
+    case "BULK_MODE_EXIT":
+    case "BULK_TOGGLE":
+    case "BULK_SELECT_ALL":
+    case "BULK_CLEAR":
+      return transitionBulkMode(state, action);
 
     case "SET_LIST_WIDTH": {
       return { ...state, listWidth: clampListWidth(action.width) };
