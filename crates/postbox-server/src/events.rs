@@ -161,6 +161,10 @@ pub enum ResponseEventKind {
         #[serde(default)]
         gate_decision: GateDecision,
         answers: BTreeMap<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unanswered: Vec<String>,
     },
     ThreadReply {
         thread_id: String,
@@ -238,6 +242,26 @@ pub enum ResponseEventKind {
 }
 
 impl ResponseEventKind {
+    /// Live publication and durable replay use the same answer envelope.
+    pub(crate) fn form_answered(
+        answer: postbox_store::artifacts::StoredFormAnswer,
+        thread_id: Option<String>,
+        gate_decision: GateDecision,
+    ) -> Self {
+        Self::FormAnswered {
+            artifact_id: answer.artifact_id,
+            thread_id,
+            via: answer.via,
+            principal_id: answer.principal_id,
+            server_rev: answer.server_rev,
+            artifact_rev: Some(answer.artifact_rev),
+            gate_decision,
+            answers: answer.answers,
+            feedback: answer.feedback.map(String::into_boxed_str),
+            unanswered: answer.unanswered,
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             ResponseEventKind::FormAnswered { .. } => "form_answered",
@@ -1087,6 +1111,8 @@ mod tests {
                 gate_decision: GateDecision::Unchanged,
                 server_rev: 1,
                 answers: BTreeMap::from([("ok".into(), serde_json::json!(true))]),
+                feedback: None,
+                unanswered: Vec::new(),
             },
             10,
         );
@@ -1404,6 +1430,8 @@ mod tests {
                 gate_decision: GateDecision::Unchanged,
                 server_rev: 1,
                 answers: BTreeMap::new(),
+                feedback: None,
+                unanswered: Vec::new(),
             },
             10,
         );
@@ -1427,6 +1455,8 @@ mod tests {
                 gate_decision: GateDecision::Unchanged,
                 server_rev: 2,
                 answers: BTreeMap::new(),
+                feedback: None,
+                unanswered: Vec::new(),
             },
             11,
         );
@@ -1442,6 +1472,8 @@ mod tests {
                 gate_decision: GateDecision::Unchanged,
                 server_rev: 1,
                 answers: BTreeMap::from([("ok".into(), serde_json::json!(true))]),
+                feedback: None,
+                unanswered: Vec::new(),
             },
             12,
         );
@@ -1475,6 +1507,8 @@ mod tests {
                 gate_decision: GateDecision::Unchanged,
                 server_rev: 3,
                 answers: BTreeMap::new(),
+                feedback: None,
+                unanswered: Vec::new(),
             },
             13,
         );
@@ -1508,6 +1542,8 @@ mod tests {
                         gate_decision: GateDecision::Unchanged,
                         server_rev: i,
                         answers: BTreeMap::from([("n".into(), serde_json::json!(i))]),
+                        feedback: None,
+                        unanswered: Vec::new(),
                     },
                     100 + i,
                 );

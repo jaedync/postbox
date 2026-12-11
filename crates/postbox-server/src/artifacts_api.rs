@@ -2,7 +2,6 @@
 //! image gallery decisions, anchored inline comments, link-preview cards,
 //! offline HTML export, FTS5 search, and Web Push subscriptions.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -19,7 +18,8 @@ use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetad
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
 use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
-    AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput,
+    AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput, StoredFormAnswer,
+    SubmitAnswerInput,
 };
 use postbox_store::{
     form_consent, ActivityKind, ActivityStatus, FormConsent, NewActivity,
@@ -195,15 +195,6 @@ struct GetArtifactQuery {
     rev: Option<u64>,
     page: Option<usize>,
     page_size: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct SubmitAnswerBody {
-    #[serde(alias = "server_rev")]
-    expected_rev: u64,
-    #[serde(default, alias = "artifact_rev")]
-    expected_artifact_rev: Option<u64>,
-    answers: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -483,8 +474,9 @@ fn format_answer_value(val: &serde_json::Value) -> String {
 fn format_form_answer_summary(
     title: &str,
     payload: &serde_json::Value,
-    answers: &BTreeMap<String, serde_json::Value>,
+    stored: &StoredFormAnswer,
 ) -> String {
+    let answers = &stored.answers;
     let mut lines = vec![format!("Submitted answers for \"{title}\":")];
     let mut emitted = std::collections::HashSet::new();
 
@@ -501,6 +493,12 @@ fn format_form_answer_summary(
             lines.push(format!("- {key}: {}", format_answer_value(val)));
         }
     }
+    if !stored.unanswered.is_empty() {
+        lines.push(format!("Unanswered: {}", stored.unanswered.join(", ")));
+    }
+    if let Some(feedback) = &stored.feedback {
+        lines.push(format!("Feedback: {feedback}"));
+    }
     lines.join("\n")
 }
 
@@ -515,7 +513,7 @@ async fn post_answers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Json(body): Json<SubmitAnswerBody>,
+    Json(body): Json<SubmitAnswerInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = auth_principal(&state, &headers)?;
     let at = now_secs();
@@ -525,14 +523,7 @@ async fn post_answers(
     let (stored, thread_id, completion) = {
         let mut store = lock_store(&state)?;
         let stored = store
-            .submit_form_answer(
-                &id,
-                body.expected_rev,
-                body.expected_artifact_rev,
-                body.answers,
-                &principal,
-                at,
-            )
+            .submit_form_response(&id, body, &principal, at)
             .map_err(map_artifact_err)?;
         let fetched = store.get_artifact(&id, None).ok();
         let thread_id = fetched.as_ref().and_then(|a| a.artifact.thread_id.clone());
@@ -549,13 +540,12 @@ async fn post_answers(
             let internal = |e: StoreError| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             // An answer decides the pending gate only when it is in the gate's scope: the
             // newest live form of the thread, at a version that had no human answer before
-            // the gate opened. Only explicit `true` on every confirm field, with the
-            // revision binding, is consent. Every other in-scope answer closes the gate as a
+            // the gate opened. Consent requires a complete, revision-bound answer with
+            // `true` on every confirm field. Every other in-scope answer closes the gate as a
             // plain answer or a decline. Out-of-scope answers leave the gate pending.
-            let consent = if fetched.is_some() {
-                form_consent(payload, &stored.answers)
-            } else {
-                FormConsent::NoConsent
+            let consent = match form_consent(payload, &stored.answers) {
+                FormConsent::Approved if !stored.unanswered.is_empty() => FormConsent::NoConsent,
+                decision => decision,
             };
             let gate_pending = before_thread.record.approval.pending;
             let in_scope = store
@@ -641,7 +631,7 @@ async fn post_answers(
                 }
             }
 
-            let summary_body = format_form_answer_summary(title, payload, &stored.answers);
+            let summary_body = format_form_answer_summary(title, payload, &stored);
             if let Err(e) = store.append_message(tid, &principal, "form_answer", &summary_body, at)
                 && !matches!(e, StoreError::ThreadNotFound(_))
             {
@@ -680,23 +670,14 @@ async fn post_answers(
         (stored, thread_id, completion)
     };
 
-    // Publish FormAnswered FIRST so `/api/wait` on artifact_id or thread_id matches it cleanly.
-    let ev = state.event_journal.publish(
-        ResponseEventKind::FormAnswered {
-            artifact_id: stored.artifact_id.clone(),
-            thread_id,
-            via: stored.via.clone(),
-            principal_id: stored.principal_id.clone(),
-            server_rev: stored.server_rev,
-            artifact_rev: Some(stored.artifact_rev),
-            gate_decision,
-            answers: stored.answers.clone(),
-        },
-        at,
-    );
-
     let mut out = serde_json::to_value(&stored)
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "answer encoding failed"))?;
+    let actor = stored.principal_id.clone();
+    // Publish FormAnswered FIRST so `/api/wait` on artifact_id or thread_id matches it cleanly.
+    let ev = state.event_journal.publish(
+        ResponseEventKind::form_answered(stored, thread_id, gate_decision),
+        at,
+    );
     out["event_seq"] = serde_json::json!(ev.seq);
     out["gate_decision"] = serde_json::json!(gate_decision);
     if let Some(comp) = completion {
@@ -706,7 +687,7 @@ async fn post_answers(
             ResponseEventKind::ThreadStateChanged {
                 thread_id: comp.thread_id.clone(),
                 phase: comp.phase.clone(),
-                actor: Some(stored.principal_id.clone()),
+                actor: Some(actor),
                 deliveries: comp.deliveries.clone(),
             },
             at,

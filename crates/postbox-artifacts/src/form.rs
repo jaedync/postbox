@@ -211,6 +211,16 @@ impl FormSchema {
         &self,
         answers: &BTreeMap<String, serde_json::Value>,
     ) -> Result<(), ArtifactError> {
+        self.validate_submission(answers, false).map(|_| ())
+    }
+
+    /// Validate supplied values even for a partial submission. Return the missing
+    /// required field IDs in the order in which the human saw them.
+    pub fn validate_submission(
+        &self,
+        answers: &BTreeMap<String, serde_json::Value>,
+        allow_partial: bool,
+    ) -> Result<Vec<String>, ArtifactError> {
         let known: HashSet<&str> = self.fields.iter().map(FormField::id).collect();
         for key in answers.keys() {
             if !known.contains(key.as_str()) {
@@ -219,20 +229,35 @@ impl FormSchema {
                 )));
             }
         }
+        let mut unanswered = Vec::new();
         for field in &self.fields {
-            match answers.get(field.id()) {
-                None | Some(serde_json::Value::Null) => {
-                    if field.required() {
-                        return Err(ArtifactError::Validation(format!(
-                            "missing required field `{}`",
-                            field.id()
-                        )));
-                    }
+            let answer = answers.get(field.id());
+            if let Some(value) = answer.filter(|v| !v.is_null()) {
+                validate_field_value(field, value)?;
+            }
+            if field.required() && is_unanswered(answer) {
+                if !allow_partial {
+                    return Err(ArtifactError::Validation(format!(
+                        "missing required field `{}`",
+                        field.id()
+                    )));
                 }
-                Some(val) => validate_field_value(field, val)?,
+                unanswered.push(field.id().to_owned());
             }
         }
-        Ok(())
+        Ok(unanswered)
+    }
+}
+
+/// Only apply this after type validation. Explicit `false` and numeric zero are answers.
+pub fn is_unanswered(answer: Option<&serde_json::Value>) -> bool {
+    match answer {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        Some(serde_json::Value::Array(items)) => items.iter().all(|v| {
+            v.as_str().is_some_and(|s| s.trim().is_empty())
+        }),
+        _ => false,
     }
 }
 

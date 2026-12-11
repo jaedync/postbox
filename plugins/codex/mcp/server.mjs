@@ -1021,9 +1021,7 @@ function formatFormAnswerLines(answers) {
     return ["- (empty)"];
   }
   const entries = Object.entries(answers);
-  if (entries.length === 0) {
-    return ["- (empty)"];
-  }
+  if (entries.length === 0) return [];
   const nonEmptyLines = [];
   for (const [field, value] of entries) {
     if (isEmptyAnswerValue(value)) continue;
@@ -1050,10 +1048,18 @@ export function formatEventSummary(ev) {
       const meta = [];
       if (nonEmptyText(ev?.artifact_id)) meta.push(`artifact: ${ev.artifact_id}`);
       if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
-      if (typeof ev?.server_rev === "number") meta.push(`rev ${ev.server_rev}`);
+      if (Number.isSafeInteger(ev.artifact_rev)) meta.push('form rev ' + ev.artifact_rev);
+      if (Number.isSafeInteger(ev.server_rev)) meta.push('answer rev ' + ev.server_rev);
+      if (ev.via === 'human' && ['approved','declined','answered','withdrawn','unchanged'].includes(ev.gate_decision)) {
+        meta.push('gate: ' + ev.gate_decision);
+      }
       meta.push(`#${seq}`);
       const header = `Postbox form answered by ${trustLabel} [${meta.join(", ")}]`;
-      return [header, ...formatFormAnswerLines(ev?.answers)].join("\n");
+      const lines = formatFormAnswerLines(ev.answers);
+      if (Array.isArray(ev.unanswered) && ev.unanswered.length) lines.push('Unanswered: ' + JSON.stringify(ev.unanswered));
+      if (nonEmptyText(ev.feedback)) lines.push('Feedback: ' + JSON.stringify(ev.feedback));
+      if (!lines.length) lines.push('- (empty)');
+      return [header, ...lines].join("\n");
     }
     case "thread_reply": {
       const sender = formatSenderLabel(ev);
@@ -1108,12 +1114,10 @@ export function formatEventSummary(ev) {
 }
 
 async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
-  if (!event || (event.kind !== "form_answered" && event.kind !== "thread_reply")) {
-    return;
-  }
+  if (event?.kind !== 'form_answered' || !Number.isSafeInteger(event.server_rev)) return;
   const threadId = nonEmptyText(event.thread_id);
-  if (!threadId) return;
   const artifactId = nonEmptyText(event.artifact_id);
+  if (!threadId || !artifactId) return;
   try {
     await httpJsonRequest({
       baseUrl: conn.serverUrl,
@@ -1122,7 +1126,7 @@ async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
       displayName,
       method: "POST",
       routePath: `/api/threads/${encodeURIComponent(threadId)}/delivery/ack`,
-      body: { stage: "picked_up", artifact_id: artifactId },
+      body: { stage: "picked_up", artifact_id: artifactId, server_rev: event.server_rev },
       timeoutMs: 3_000,
     });
   } catch (err) {

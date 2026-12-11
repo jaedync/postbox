@@ -57,8 +57,7 @@ impl Store {
             AnswerTarget::Thread(id) => ("a.thread_id", id),
         };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT e.seq, e.decision_json, a.thread_id, f.id, f.artifact_id, f.artifact_rev,
-                    f.server_rev, f.via, f.principal_id, f.answers_json, f.created_at
+            "SELECT e.seq, e.decision_json, a.thread_id, f.*
              FROM form_answer_events e JOIN artifact_form_answers f ON f.id = e.answer_id
              JOIN artifacts a ON a.id = f.artifact_id LEFT JOIN threads t ON t.id = a.thread_id
              WHERE {column} = ?1 AND e.seq > ?2 AND e.seq <= ?3
@@ -72,12 +71,7 @@ impl Store {
                 seq: row.get(0)?,
                 gate_decision: serde_json::from_str(&row.get::<_, String>(1)?)?,
                 thread_id: row.get(2)?,
-                answer: StoredFormAnswer {
-                    id: row.get(3)?, artifact_id: row.get(4)?, artifact_rev: row.get(5)?,
-                    server_rev: row.get(6)?, via: row.get(7)?, principal_id: row.get(8)?,
-                    answers: serde_json::from_str(&row.get::<_, String>(9)?)?,
-                    created_at: row.get(10)?,
-                },
+                answer: StoredFormAnswer::from_row(row)?,
             });
         }
         Ok(events)

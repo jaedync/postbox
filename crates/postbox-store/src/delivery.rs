@@ -308,16 +308,16 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
 /// their text says ("Yes", "Deploy", "ok"): the server never guesses consent from strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormConsent {
-    /// At least one confirm field, and every confirm field is JSON `true`.
+    /// All required fields have answers, and at least one confirm exists, all JSON `true`.
     Approved,
     /// At least one confirm field is JSON `false`.
     Declined,
-    /// No confirm field, or a confirm field that is missing or not a boolean.
+    /// An incomplete answer, no confirm field, or a missing or non-boolean confirm.
     NoConsent,
 }
 
-/// Classify a form answer. Fails closed: anything that is not explicit `true` on every
-/// confirm field is not consent.
+/// Consent needs a complete answer and explicit `true` on every confirm field.
+/// An explicit decline takes precedence even on an incomplete form.
 pub fn form_consent(
     payload: &serde_json::Value,
     answers: &BTreeMap<String, serde_json::Value>,
@@ -333,15 +333,17 @@ pub fn form_consent(
             .or_else(|| field.get("kind"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let value = field.get("id").and_then(|v| v.as_str()).and_then(|id| answers.get(id));
+        if field.get("required").and_then(|v| v.as_bool()) == Some(true)
+            && postbox_artifacts::form::is_unanswered(value)
+        {
+            all_true = false;
+        }
         if ftype != "confirm" {
             continue;
         }
-        let Some(fid) = field.get("id").and_then(|v| v.as_str()) else {
-            all_true = false;
-            continue;
-        };
         confirms += 1;
-        match answers.get(fid) {
+        match value {
             Some(serde_json::Value::Bool(false)) => return FormConsent::Declined,
             Some(serde_json::Value::Bool(true)) => {}
             _ => all_true = false,
@@ -952,6 +954,13 @@ mod tests {
         assert_eq!(form_consent(&two, &ans(serde_json::json!({"a":true,"b":"true"}))), FormConsent::NoConsent);
         assert_eq!(form_consent(&two, &ans(serde_json::json!({"a":true,"b":false}))), FormConsent::Declined);
         assert_eq!(form_consent(&serde_json::Value::Null, &ans(serde_json::json!({"a":true}))), FormConsent::NoConsent);
+        let mixed = serde_json::json!({"fields":[
+            {"type":"text","id":"reason","required":true}, {"type":"confirm","id":"go"}
+        ]});
+        for missing in [serde_json::json!({"go":true}), serde_json::json!({"go":true,"reason":" "})] {
+            assert_eq!(form_consent(&mixed, &ans(missing)), FormConsent::NoConsent);
+        }
+        assert_eq!(form_consent(&mixed, &ans(serde_json::json!({"go":false}))), FormConsent::Declined);
     }
 
     #[test]

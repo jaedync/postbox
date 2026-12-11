@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS artifact_form_answers (
     via TEXT NOT NULL CHECK (via = 'human'),
     principal_id TEXT NOT NULL,
     answers_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    feedback TEXT,
+    unanswered_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_form_answers_artifact ON artifact_form_answers(artifact_id, server_rev DESC);
 
@@ -215,6 +217,15 @@ fn migrate_gallery_decisions_rev_pk(conn: &Connection) -> Result<(), StoreError>
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(ARTIFACT_SCHEMA)?;
+    if !table_has_column(conn, "artifact_form_answers", "feedback")? {
+        conn.execute("ALTER TABLE artifact_form_answers ADD COLUMN feedback TEXT", [])?;
+    }
+    if !table_has_column(conn, "artifact_form_answers", "unanswered_json")? {
+        conn.execute(
+            "ALTER TABLE artifact_form_answers ADD COLUMN unanswered_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
     migrate_push_token_column(conn)?;
     migrate_revisions_private_column(conn)?;
     migrate_hunk_reviews_rev_pk(conn)?;

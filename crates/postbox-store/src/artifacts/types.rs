@@ -109,6 +109,19 @@ pub struct ArtifactSearchHit {
     pub snippet: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SubmitAnswerInput {
+    #[serde(alias = "server_rev")]
+    pub expected_rev: u64,
+    #[serde(default, alias = "artifact_rev")]
+    pub expected_artifact_rev: Option<u64>,
+    pub answers: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub feedback: String,
+    #[serde(default)]
+    pub allow_partial: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredFormAnswer {
     pub id: i64,
@@ -118,6 +131,10 @@ pub struct StoredFormAnswer {
     pub via: String,
     pub principal_id: String,
     pub answers: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered: Vec<String>,
     pub created_at: u64,
 }
 

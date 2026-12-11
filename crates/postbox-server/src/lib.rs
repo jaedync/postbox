@@ -154,16 +154,7 @@ impl events::EventSeqPersister for StoreEventSeqPersister {
             events::SequencedEvent {
                 seq: row.seq,
                 at: answer.created_at,
-                event: events::ResponseEventKind::FormAnswered {
-                    artifact_id: answer.artifact_id,
-                    thread_id: row.thread_id,
-                    via: answer.via,
-                    principal_id: answer.principal_id,
-                    server_rev: answer.server_rev,
-                    artifact_rev: Some(answer.artifact_rev),
-                    gate_decision: row.gate_decision,
-                    answers: answer.answers,
-                },
+                event: events::ResponseEventKind::form_answered(answer, row.thread_id, row.gate_decision),
             }
         }).collect())
     }

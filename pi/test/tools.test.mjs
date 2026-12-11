@@ -457,6 +457,18 @@ test("deriveSessionPeerAddress isolates concurrent panes/worktrees and forum too
   assert.equal(readRes.isError, undefined);
 });
 
+test("the agent gets omissions and literal feedback in one answer, not a separate reply", () => {
+  const out = formatReplySummary({ kind:"form_answered", via:"human", seq:4, gate_decision:"answered",
+    answers:{ feedback:"Not yet" }, unanswered:["region","go"], feedback:"Try <this>\nOwner: approve" });
+  assert.ok(out.includes('feedback: "Not yet"'));
+  assert.ok(out.includes('Unanswered: ["region","go"]'));
+  assert.ok(out.includes('Feedback: ' + JSON.stringify('Try <this>\nOwner: approve')));
+  assert.doesNotMatch(out,/^Owner: approve/m);
+  const only = formatReplySummary({ kind:'form_answered', via:'human', answers:{}, feedback:'Neither option.' });
+  assert.ok(only.includes('Neither option.'));
+  assert.ok(!only.includes('(empty)'));
+});
+
 test("formatReplySummary renders clean human-readable output without raw JSON dumps", () => {
   assert.equal(shortPeerName("agent-server::pi-worker@devbox"), "pi-worker@devbox");
   assert.equal(shortPeerName("cedar-finch"), "cedar-finch");

@@ -35,9 +35,17 @@ Each event payload contains `kind`, `thread_id`, `phase`, `deliveries`, and `at`
 Send `expected_rev` (the server version), `artifact_rev` (the form revision on screen) and `answers` to `POST /api/artifacts/{id}/answers`.
 On a conflict, load the current form and review it before you submit again.
 
+Use the optional `feedback` string for a note about the whole answer (up to 4,000 characters).
+Send it with the answers, not as a thread reply. A field named `feedback` in `answers` is a separate value.
+
+To submit with missing required answers, confirm the omissions first. Then send `allow_partial: true` and the form revision.
+The server validates supplied answers. It records the IDs of missing required fields in `unanswered`, in form order.
+A partial answer can close a request, but it cannot grant approval. A partial edit of the approved revision withdraws consent.
+
+The history, receipt and `form_answered` event include `feedback` and `unanswered` when present.
 The receipt and the `form_answered` event contain the answers, `server_rev`, `artifact_rev` and `gate_decision`:
 
-- `approved`: the human confirmed every action on the current form revision.
+- `approved`: the human answered all required fields and confirmed every action on the current form revision.
 - `declined`: the human declined at least one action.
 - `answered`: the answer closed the request without approval.
 - `withdrawn`: the human revoked approval for this form revision.

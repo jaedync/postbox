@@ -101,9 +101,7 @@ function formatFormAnswerLines(answers) {
     return ["- (empty)"];
   }
   const entries = Object.entries(answers);
-  if (entries.length === 0) {
-    return ["- (empty)"];
-  }
+  if (entries.length === 0) return [];
   const nonEmptyLines = [];
   for (const [field, value] of entries) {
     if (isEmptyAnswerValue(value)) continue;
@@ -142,6 +140,9 @@ export function formatReplySummary(ev) {
       meta.push(`#${seq}`);
       const header = `${prefix}Postbox form answered by ${sender} [${meta.join(", ")}]`;
       const lines = formatFormAnswerLines(ev?.answers);
+      if (Array.isArray(ev.unanswered) && ev.unanswered.length) lines.push('Unanswered: ' + jsonLine(ev.unanswered));
+      if (nonEmptyString(ev.feedback)) lines.push('Feedback: ' + jsonLine(ev.feedback));
+      if (!lines.length) lines.push('- (empty)');
       return [header, ...lines].join("\n");
     }
     case "thread_reply": {

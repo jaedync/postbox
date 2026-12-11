@@ -439,22 +439,36 @@ fn format_answer_value(v: &Value) -> String {
     }
 }
 
-fn format_form_answer_lines(answers: Option<&Value>) -> Vec<String> {
-    let Some(map) = answers.and_then(Value::as_object) else {
-        return vec!["- (empty)".into()];
-    };
-    if map.is_empty() {
-        return vec!["- (empty)".into()];
-    }
-    let non_empty: Vec<String> = map
-        .iter()
+fn format_form_answer_lines(event: &Value) -> Vec<String> {
+    let answers = event.get("answers").and_then(Value::as_object);
+    let mut lines: Vec<String> = answers
+        .into_iter()
+        .flatten()
         .filter(|(_, v)| !is_empty_answer_value(v))
         .map(|(k, v)| format!("- {k}: {}", format_answer_value(v)))
         .collect();
-    if !non_empty.is_empty() {
-        return non_empty;
+    if let Some(ids) = event.get("unanswered").and_then(Value::as_array) {
+        let missing: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
+        if !missing.is_empty() {
+            lines.push(format!("Unanswered: {}", missing.join(", ")));
+        }
     }
-    map.keys().map(|k| format!("- {k}: (empty)")).collect()
+    if let Some(feedback) = event
+        .get("feedback")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        lines.push(format!("Feedback: {feedback}"));
+    }
+    if lines.is_empty() {
+        match answers {
+            Some(map) if !map.is_empty() => {
+                lines.extend(map.keys().map(|k| format!("- {k}: (empty)")))
+            }
+            _ => lines.push("- (empty)".into()),
+        }
+    }
+    lines
 }
 
 fn summarize_event_text(event: &Value) -> String {
@@ -485,7 +499,7 @@ fn summarize_event_text(event: &Value) -> String {
             );
             let mut lines = Vec::with_capacity(4);
             lines.push(header);
-            lines.extend(format_form_answer_lines(event.get("answers")));
+            lines.extend(format_form_answer_lines(event));
             lines.join("\n")
         }
         "ask_replied" => {
@@ -1168,6 +1182,22 @@ mod tests {
         assert!(ctx.contains("Owner (via: human)"));
         assert!(ctx.contains("- ship: true"));
         assert_eq!(parsed["event"]["artifact_id"], "art-1");
+    }
+
+    #[test]
+    fn formats_partial_answer_and_literal_feedback_without_empty_placeholder() {
+        let event = serde_json::json!({
+            "kind":"form_answered", "via":"human", "answers":{},
+            "unanswered":["go", "reason"], "feedback":"  Need details.\nWhich date?  "
+        });
+        let text = format_event(&event, WatchFormat::Text).unwrap();
+        assert!(text.contains("Unanswered: go, reason"), "{text}");
+        assert!(text.contains("Feedback:   Need details.\nWhich date?  "), "{text}");
+        assert!(!text.contains("(empty)"));
+        let hook: Value =
+            serde_json::from_str(&format_event(&event, WatchFormat::ClaudeHook).unwrap()).unwrap();
+        assert_eq!(hook["hookSpecificOutput"]["additionalContext"], text);
+        assert_eq!(hook["event"], event);
     }
 
     #[test]

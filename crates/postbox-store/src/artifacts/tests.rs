@@ -7,6 +7,27 @@ use crate::Store;
 use super::*;
 
 #[test]
+fn migration_keeps_legacy_answer_keys_and_wire_shape() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE artifact_form_answers (
+            id INTEGER PRIMARY KEY, artifact_id TEXT, artifact_rev INTEGER, server_rev INTEGER,
+            via TEXT, principal_id TEXT, answers_json TEXT, created_at INTEGER
+        );
+        INSERT INTO artifact_form_answers VALUES
+            (1, 'form', 1, 1, 'human', 'owner', '{"feedback":"old field","unanswered":false}', 10);"#,
+    ).unwrap();
+    migrate(&db).unwrap();
+    migrate(&db).unwrap();
+    let old = db.query_row("SELECT * FROM artifact_form_answers", [], StoredFormAnswer::from_row).unwrap();
+    let wire = serde_json::to_value(&old).unwrap();
+    assert_eq!(wire["answers"], serde_json::json!({"feedback":"old field", "unanswered":false}));
+    assert!(wire.get("feedback").is_none());
+    assert!(wire.get("unanswered").is_none());
+    serde_json::from_value::<StoredFormAnswer>(wire).unwrap();
+}
+
+#[test]
 fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human = Principal::Human { id: "owner".into() };

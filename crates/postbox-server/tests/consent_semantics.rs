@@ -101,6 +101,163 @@ fn confirm(required: bool) -> Value {
     json!([{ "type":"confirm", "id":"go", "label":"Approve deploy?", "required": required }])
 }
 
+fn mixed_form() -> Value {
+    json!([
+        {"type":"confirm", "id":"go", "label":"Approve?", "required":true},
+        {"type":"text", "id":"z_note", "label":"Reason", "required":true, "max_length":10},
+        {"type":"text", "id":"feedback", "label":"Optional note"},
+        {"type":"multi", "id":"a_tags", "label":"Tags", "required":true, "options":["a", "b"]}
+    ])
+}
+
+#[tokio::test]
+async fn partial_answer_requires_a_bound_human_and_valid_values() {
+    let g = gate().await;
+    let (id, rev) = publish(&g, "decision", mixed_form()).await;
+    let url = format!("/api/artifacts/{id}/answers");
+    let partial = json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true}, "allow_partial":true});
+    let (status, _) = req(&g.app, "POST", &url, &g.agent, Some(partial.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (key, value) in [("artifact_rev", rev + 1), ("server_rev", 1)] {
+        let mut stale = partial.clone();
+        stale[key] = json!(value);
+        let (status, _) = req(&g.app, "POST", &url, &g.human, Some(stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    for invalid in [
+        json!({"server_rev":0, "answers":{}, "allow_partial":true}),
+        json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true}}),
+        json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true,"z_note":" ","a_tags":["a"]}}),
+        json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true,"z_note":"OK","a_tags":[]}, "allow_partial":false}),
+    ] {
+        let (status, _) = req(&g.app, "POST", &url, &g.human, Some(invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    for invalid in [
+        json!({"unknown":null}), json!({"go":"yes"}), json!({"go":""}), json!({"z_note":[]}),
+        json!({"z_note":"too long for this field"}), json!({"a_tags":["c"]}), json!({"a_tags":["a", "a"]}),
+    ] {
+        let mut body = partial.clone();
+        body["answers"] = invalid.clone();
+        let (status, _) = req(&g.app, "POST", &url, &g.human, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    for (key, value) in [("feedback", json!(true)), ("feedback", Value::Null), ("allow_partial", json!("true"))] {
+        let mut body = partial.clone();
+        body[key] = value;
+        let (status, _) = req(&g.app, "POST", &url, &g.human, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(record(&g).await["approval"]["pending"], true);
+    let (_, history) = req(&g.app, "GET", &url, &g.agent, None).await;
+    assert_eq!(history["server_rev"], 0);
+    assert_eq!(history["answers"], json!([]));
+}
+
+#[tokio::test]
+async fn partial_answer_reports_only_required_omissions_and_does_not_approve() {
+    let g = gate().await;
+    let (id, rev) = publish(&g, "decision", mixed_form()).await;
+    let url = format!("/api/artifacts/{id}/answers");
+    let feedback = "  See <draft>\n  **before** launch.  ";
+    let body = json!({
+        "server_rev":0, "artifact_rev":rev, "allow_partial":true, "unanswered":[],
+        "answers":{"go":true, "feedback":"field", "z_note":" \t", "a_tags":[]}, "feedback":feedback
+    });
+    let (status, saved) = req(&g.app, "POST", &url, &g.human, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["gate_decision"], "answered");
+    assert_answered_not_approved(&record(&g).await);
+    let (_, history) = req(&g.app, "GET", &url, &g.agent, None).await;
+    let since = saved["event_seq"].as_u64().unwrap() - 1;
+    let path = format!("/api/wait?artifact_id={id}&since={since}&timeout_ms=1");
+    let (_, live) = req(&g.app, "GET", &path, &g.agent, None).await;
+    for entry in [&saved, &history["answers"][0], &live["event"]] {
+        assert_eq!(entry["answers"], json!({"go":true,"feedback":"field"}));
+        assert_eq!(entry["unanswered"], json!(["z_note", "a_tags"]));
+        assert_eq!(entry["feedback"], feedback);
+        assert!(entry.get("allow_partial").is_none());
+    }
+    let (_, timeline) = req(&g.app, "GET", &format!("/api/threads/{}/timeline", g.tid), &g.agent, None).await;
+    let messages = timeline["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["kind"], "form_answer");
+    let summary = messages[0]["body"].as_str().unwrap();
+    assert!(summary.contains("Unanswered: z_note, a_tags"), "{summary}");
+    assert!(summary.contains(&format!("Feedback: {feedback}")), "{summary}");
+
+    // A separate approval command cannot promote the closed gate after a partial answer.
+    let command = format!("/api/threads/{}/command", g.tid);
+    let (status, _) = req(&g.app, "POST", &command, &g.human, Some(json!({"action":"approve"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_answered_not_approved(&record(&g).await);
+}
+
+#[tokio::test]
+async fn partial_answer_can_be_empty_feedback_only_or_an_explicit_decline() {
+    for (answers, feedback, decision, missing) in [
+        (json!({}), "", "answered", json!(["go", "z_note", "a_tags"])),
+        (json!({}), "Approved", "answered", json!(["go", "z_note", "a_tags"])),
+        (json!({"go":false,"z_note":null}), " \n", "declined", json!(["z_note", "a_tags"])),
+    ] {
+        let g = gate().await;
+        let (id, rev) = publish(&g, "decision", mixed_form()).await;
+        let body = json!({
+            "server_rev":0, "artifact_rev":rev, "answers":answers, "allow_partial":true,
+            "feedback":feedback, "unanswered":["feedback"]
+        });
+        let (status, saved) = req(&g.app, "POST", &format!("/api/artifacts/{id}/answers"), &g.human, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["gate_decision"], decision);
+        assert_eq!(saved["unanswered"], missing);
+        assert_eq!(saved.get("feedback").and_then(Value::as_str), (!feedback.trim().is_empty()).then_some(feedback));
+        assert_answered_not_approved(&record(&g).await);
+    }
+}
+
+#[tokio::test]
+async fn partial_flag_does_not_override_gate_scope_or_a_complete_answer() {
+    let g = gate().await;
+    let (old, _) = publish(&g, "old", confirm(true)).await;
+    let (current, rev) = publish(&g, "current", json!([
+        {"type":"confirm", "id":"go", "label":"Approve?", "required":true},
+        {"type":"scale", "id":"risk", "label":"Risk", "required":true, "min":0, "max":10}
+    ])).await;
+    let mut body = json!({"expected_rev":0, "expected_artifact_rev":rev, "allow_partial":true, "answers":{}});
+    let (_, earlier) = req(&g.app, "POST", &format!("/api/artifacts/{old}/answers"), &g.human, Some(body.clone())).await;
+    assert_eq!(earlier["gate_decision"], "unchanged");
+    assert_eq!(record(&g).await["approval"]["pending"], true);
+
+    body["answers"] = json!({"go":true, "risk":0});
+    body["unanswered"] = json!(["risk"]);
+    let (_, current) = req(&g.app, "POST", &format!("/api/artifacts/{current}/answers"), &g.human, Some(body)).await;
+    assert_eq!(current["gate_decision"], "approved");
+    assert!(current.get("unanswered").is_none());
+}
+
+#[tokio::test]
+async fn feedback_limit_counts_characters_and_omits_absent_data() {
+    let g = gate().await;
+    let (id, rev) = publish(&g, "decision", confirm(true)).await;
+    let url = format!("/api/artifacts/{id}/answers");
+    let max = "ą".repeat(4000);
+    let mut body = json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true}, "feedback":format!("{max} ")});
+    let (status, _) = req(&g.app, "POST", &url, &g.human, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    body["feedback"] = json!(max);
+    let (status, saved) = req(&g.app, "POST", &url, &g.human, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["feedback"], max);
+    assert_eq!(saved["gate_decision"], "approved");
+    assert!(saved.get("unanswered").is_none());
+    let (_, edited) = answer_at(&g, &id, 1, rev, json!({"go":true})).await;
+    let (_, history) = req(&g.app, "GET", &url, &g.agent, None).await;
+    for entry in [&edited, &history["answers"][1]] {
+        assert!(entry.get("feedback").is_none());
+        assert!(entry.get("unanswered").is_none());
+    }
+}
+
 #[tokio::test]
 async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction() {
     use postbox_server::events::{DEFAULT_RING_CAPACITY, ResponseEventKind};
@@ -113,9 +270,19 @@ async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction
     let state = AppState::new(store);
     let g = Gate { app: router(state.clone()), human, agent: agent.clone(), tid: tid.clone() };
     ask(&g).await;
-    let (id, rev) = publish(&g, "decision", confirm(true)).await;
-    let (_, first) = answer_at(&g, &id, 0, rev, json!({"go":true})).await;
-    let (_, second) = answer_at(&g, &id, 1, rev, json!({"go":false})).await;
+    let (id, rev) = publish(&g, "decision", mixed_form()).await;
+    let (_, first) = answer_at(&g, &id, 0, rev, json!({"go":true, "z_note":"OK", "a_tags":["a"]})).await;
+    let path = format!("/api/artifacts/{id}/answers");
+    let mut edit = json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true},
+        "allow_partial":true, "feedback":"Recheck\nthese two."});
+    let (status, _) = req(&g.app, "POST", &path, &g.human, Some(edit.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(record(&g).await["approval"]["approved_by"], "human");
+    edit["server_rev"] = json!(1);
+    let (status, second) = req(&g.app, "POST", &path, &g.human, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["gate_decision"], "withdrawn");
+    assert_answered_not_approved(&record(&g).await);
     let first_seq = first["event_seq"].as_u64().unwrap();
     let second_seq = second["event_seq"].as_u64().unwrap();
     let path = format!("/api/wait?artifact_id={id}&since={}&timeout_ms=1", first_seq - 1);
@@ -133,6 +300,8 @@ async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction
         assert_eq!(reply["event"]["seq"], first_seq);
         assert_eq!(reply["event"]["answers"]["go"], true);
         assert_eq!(reply["event"]["gate_decision"], "approved");
+        assert!(reply["event"].get("feedback").is_none());
+        assert!(reply["event"].get("unanswered").is_none());
     }
     let (_, rows) = req(&app, "GET", "/api/threads", &agent, None).await;
     assert_eq!(rows[0]["delivery"]["stage"], "sent", "old replay must not deliver the edit");
@@ -140,7 +309,9 @@ async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction
     let path = format!("/api/wait?thread_id={tid}&since={first_seq}&timeout_ms=1");
     let (_, next) = req(&app, "GET", &path, &agent, None).await;
     assert_eq!(next["event"]["seq"], second_seq);
-    assert_eq!(next["event"]["answers"]["go"], false);
+    assert_eq!(next["event"]["answers"], json!({"go":true}));
+    assert_eq!(next["event"]["unanswered"], json!(["z_note", "a_tags"]));
+    assert_eq!(next["event"]["feedback"], "Recheck\nthese two.");
     assert_eq!(next["event"]["gate_decision"], "withdrawn");
     let (_, rows) = req(&app, "GET", "/api/threads", &agent, None).await;
     assert_eq!(rows[0]["delivery"]["stage"], "delivered");

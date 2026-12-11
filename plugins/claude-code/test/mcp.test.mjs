@@ -855,6 +855,9 @@ test("two concurrent MCP sessions sharing one agent token get distinct handles, 
 });
 
 test("formatEventSummary formats events cleanly and MCP watch/ask_human automatically ack delivery", async (t) => {
+  const partial = formatEventSummary({ kind:'form_answered', via:'human', answers:{}, feedback:'Neither option.' });
+  assert.ok(partial.includes('Neither option.'));
+  assert.ok(!partial.includes('(empty)'));
   const peerSummary = formatEventSummary({
     seq: 8,
     kind: "peer_message",
@@ -870,6 +873,7 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-ack-"));
   const ackRequests = [];
+  let separateReply = false;
   const mockHub = http.createServer((req, res) => {
     let raw = "";
     req.setEncoding("utf8");
@@ -916,13 +920,17 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
         res.end(
           JSON.stringify({
             matched: true,
-            event: {
+            event: separateReply ? { seq: 45, kind: 'thread_reply', thread_id: 'thr-ack-1', via: 'human', body:'Thanks' } : {
               seq: 44,
               kind: "form_answered",
               artifact_id: "art-ack-1",
               thread_id: "thr-ack-1",
               via: "human",
-              server_rev: 1,
+              server_rev: 3,
+              artifact_rev: 2,
+              unanswered: ['target'],
+              gate_decision: 'answered',
+              feedback: 'Try a different target.\nNot this one.',
               answers: { approve: true, notes: "" },
             },
           }),
@@ -988,7 +996,10 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
   assert.match(watchData.summary, /- approve: true/);
   assert.equal(watchData.summary.includes("notes"), false);
   assert.equal(ackRequests.length, 1);
-  assert.deepEqual(ackRequests[0], { stage: "picked_up", artifact_id: "art-ack-1" });
+  assert.match(watchData.summary, /gate: answered/);
+  assert.ok(watchData.summary.includes('Unanswered: ["target"]'));
+  assert.ok(watchData.summary.includes('Feedback: ' + JSON.stringify(watchData.event.feedback)));
+  assert.deepEqual(ackRequests[0], { stage: "picked_up", artifact_id: "art-ack-1", server_rev: 3 });
 
   // 3. postbox_ask_human(wait: true) also fires picked_up delivery ack and returns clean summary.
   const waitResp = await mcp.request("tools/call", {
@@ -1005,7 +1016,13 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
   assert.match(waitData.summary, /Owner \(via: human\)/);
   assert.match(waitData.summary, /- approve: true/);
   assert.equal(ackRequests.length, 2);
-  assert.deepEqual(ackRequests[1], { stage: "picked_up", artifact_id: "art-ack-1" });
+  assert.deepEqual(ackRequests[1], { stage: "picked_up", artifact_id: "art-ack-1", server_rev: 3 });
+  separateReply = true;
+  const reply = await mcp.request('tools/call', {
+    name:'postbox_watch', arguments:{thread_id:'thr-ack-1',since:44,timeout_ms:2000},
+  });
+  assert.equal(JSON.parse(reply.result.content[0].text).event.kind, 'thread_reply');
+  assert.equal(ackRequests.length, 2, 'A separate reply must not mark an answer as picked up');
 });
 
 test("MCP deriveSessionDisplayName enforces priority order, home-dir skip, reserved names, and client fallback", () => {
