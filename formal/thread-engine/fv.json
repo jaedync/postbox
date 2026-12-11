@@ -4,10 +4,11 @@
   "invariants": [
     "claimExclusivity",
     "humanAuthorityOnly",
+    "noStaleConsent",
     "antiStormBounded",
     "stateConsistency"
   ],
-  "syncCommit": "f6b1869",
+  "syncCommit": "8108fef",
   "covers": [
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -17,7 +18,7 @@
   "checks": [
     {
       "name": "faithful",
-      "why": "Verify all four core safety invariants across every interleaving within bounds.",
+      "why": "Verify all five core safety invariants across every interleaving within bounds.",
       "expect": "pass"
     },
     {
@@ -43,6 +44,18 @@
         }
       ],
       "expect": { "violates": "humanAuthorityOnly" }
+    },
+    {
+      "name": "mutant-reask-keeps-stale-consent",
+      "base": "faithful",
+      "mirrors": "crates/postbox-core/src/machine.rs AgentAskHuman without clearing approved_by",
+      "replace": [
+        {
+          "from": "approval_pending' = true,\n    approved_by' = \"\",",
+          "to": "approval_pending' = true,\n    approved_by' = approved_by,"
+        }
+      ],
+      "expect": { "violates": "noStaleConsent" }
     },
     {
       "name": "mutant-allow-self-wake",

@@ -179,7 +179,7 @@ module postbox {
     lease_until' = 0,
     wake_at' = 0,
     approval_pending' = true,
-    approved_by' = approved_by,
+    approved_by' = "",
     hop_count' = hop_count,
     subs' = subs,
     wakes' = wakes,
@@ -315,7 +315,55 @@ module postbox {
     hop_cap_downgraded_seen' = hop_cap_downgraded_seen,
   }
 
+  // Human answers the pending gate without consent: a plain answer or an explicit decline
+  // (crates/postbox-core/src/machine.rs:apply::HumanAnswer). Never stamps approved_by.
+  action humanAnswer: bool = all {
+    approval_pending,
+    phase' = phase,
+    owner' = owner,
+    target' = target,
+    lease_until' = lease_until,
+    wake_at' = wake_at,
+    approval_pending' = false,
+    approved_by' = "",
+    hop_count' = hop_count,
+    subs' = subs,
+    wakes' = wakes,
+    digests' = digests,
+    clock' = clock,
+    self_wakes' = self_wakes,
+    double_claims' = double_claims,
+    lease_expired_seen' = lease_expired_seen,
+    snooze_woke_seen' = snooze_woke_seen,
+    hop_cap_downgraded_seen' = hop_cap_downgraded_seen,
+  }
+
+  // Human withdraws earlier consent, for example a later decline on the approved request
+  // (crates/postbox-core/src/machine.rs:apply::HumanRevoke).
+  action humanRevoke: bool = all {
+    approved_by == "human",
+    not(approval_pending),
+    phase' = phase,
+    owner' = owner,
+    target' = target,
+    lease_until' = lease_until,
+    wake_at' = wake_at,
+    approval_pending' = false,
+    approved_by' = "",
+    hop_count' = hop_count,
+    subs' = subs,
+    wakes' = wakes,
+    digests' = digests,
+    clock' = clock,
+    self_wakes' = self_wakes,
+    double_claims' = double_claims,
+    lease_expired_seen' = lease_expired_seen,
+    snooze_woke_seen' = snooze_woke_seen,
+    hop_cap_downgraded_seen' = hop_cap_downgraded_seen,
+  }
+
   // Human settles thread from any non-settled phase (crates/postbox-core/src/machine.rs:apply::HumanSettle).
+  // Settling closes a pending gate but is not consent.
   action humanSettle: bool = all {
     phase != "settled",
     phase' = "settled",
@@ -324,7 +372,7 @@ module postbox {
     lease_until' = 0,
     wake_at' = 0,
     approval_pending' = false,
-    approved_by' = if (approval_pending) "human" else approved_by,
+    approved_by' = approved_by,
     hop_count' = 0,
     subs' = subs,
     wakes' = wakes,
@@ -383,6 +431,8 @@ module postbox {
     nondet a = AGENTS.oneOf()
     agentAck(a),
     humanApprove,
+    humanAnswer,
+    humanRevoke,
     nondet t = TARGETS.oneOf()
     humanHandoff(t),
     humanSnooze,
@@ -401,6 +451,9 @@ module postbox {
     approved_by == "" or approved_by == "human",
     phase == "settled" implies not(approval_pending),
   }
+
+  // A live gate never carries consent from an earlier gate.
+  val noStaleConsent = approval_pending implies approved_by == ""
 
   val antiStormBounded = all {
     self_wakes == 0,

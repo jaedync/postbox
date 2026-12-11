@@ -186,6 +186,8 @@ fn command_from_state(st: &Value, prev_clock: u64) -> Command {
             agent: pick_str(picks, "a"),
         },
         "humanApprove" => Command::HumanApprove { principal: human },
+        "humanAnswer" => Command::HumanAnswer { principal: human },
+        "humanRevoke" => Command::HumanRevoke { principal: human },
         "humanHandoff" => Command::HumanHandoff {
             principal: human,
             next_target: parse_target(&pick_str(picks, "t")),

@@ -164,7 +164,18 @@ pub enum Command {
     AgentAck {
         agent: String,
     },
+    /// Explicit human consent for the pending gate. Only this command stamps `approved_by`.
     HumanApprove {
+        principal: Principal,
+    },
+    /// Human answers the pending gate without consent (a plain answer or an explicit decline).
+    /// Closes the gate (`pending = false`) and never stamps `approved_by`.
+    HumanAnswer {
+        principal: Principal,
+    },
+    /// Human withdraws consent that an earlier `HumanApprove` stamped (for example a later
+    /// decline on the same request). Needs `approved_by` set and no pending gate.
+    HumanRevoke {
         principal: Principal,
     },
     HumanHandoff {
@@ -355,6 +366,8 @@ pub fn apply(
             ThreadState::Working { owner, .. } if owner == agent => {
                 next.state = ThreadState::Inbox;
                 next.approval.pending = true;
+                // A new gate needs new consent: never carry an earlier approval forward.
+                next.approval.approved_by = None;
             }
             _ => {
                 return Err(TransitionError::NotActiveOwner {
@@ -387,6 +400,21 @@ pub fn apply(
             next.approval.pending = false;
             next.approval.approved_by = Some("human".to_string());
             next.hop_count = 0;
+        }
+        Command::HumanAnswer { principal } => {
+            require_human(principal)?;
+            if !current.approval.pending {
+                return Err(TransitionError::InvalidState);
+            }
+            next.approval.pending = false;
+            next.approval.approved_by = None;
+        }
+        Command::HumanRevoke { principal } => {
+            require_human(principal)?;
+            if current.approval.pending || current.approval.approved_by.is_none() {
+                return Err(TransitionError::InvalidState);
+            }
+            next.approval.approved_by = None;
         }
         Command::HumanHandoff {
             principal,
@@ -424,10 +452,8 @@ pub fn apply(
                 return Err(TransitionError::InvalidState);
             }
             next.state = ThreadState::Settled;
-            if current.approval.pending {
-                next.approval.pending = false;
-                next.approval.approved_by = Some("human".to_string());
-            }
+            // Settling closes a pending gate but is not consent: approved_by stays unchanged.
+            next.approval.pending = false;
             next.hop_count = 0;
         }
         Command::Tick { now } => {
@@ -519,6 +545,117 @@ mod tests {
         assert_eq!(r3.approval.approved_by.as_deref(), Some("human"));
     }
 
+    fn asked(cfg: Config) -> ThreadRecord {
+        let r0 = ThreadRecord::new(["a1".into(), "a2".into()]);
+        let r1 = apply(&r0, &Command::AgentClaim { agent: "a1".into() }, cfg)
+            .unwrap()
+            .next;
+        apply(&r1, &Command::AgentAskHuman { agent: "a1".into() }, cfg)
+            .unwrap()
+            .next
+    }
+
+    fn human() -> Principal {
+        Principal::Human { id: "owner".into() }
+    }
+
+    #[test]
+    fn human_answer_closes_gate_without_granting_consent() {
+        let cfg = Config::default();
+        let r = asked(cfg);
+        let out = apply(&r, &Command::HumanAnswer { principal: human() }, cfg)
+            .unwrap()
+            .next;
+        assert!(!out.approval.pending);
+        assert_eq!(out.approval.approved_by, None);
+        assert_eq!(out.state, ThreadState::Inbox);
+        // A second answer without a new gate is not a valid transition.
+        assert_eq!(
+            apply(&out, &Command::HumanAnswer { principal: human() }, cfg).unwrap_err(),
+            TransitionError::InvalidState
+        );
+    }
+
+    #[test]
+    fn human_answer_requires_human_principal() {
+        let cfg = Config::default();
+        let r = asked(cfg);
+        for (p, via) in [
+            (Principal::Agent { id: "a2".into() }, "agent"),
+            (Principal::Public, "public"),
+        ] {
+            assert_eq!(
+                apply(&r, &Command::HumanAnswer { principal: p }, cfg).unwrap_err(),
+                TransitionError::HumanAuthorityRequired(via)
+            );
+        }
+    }
+
+    #[test]
+    fn reask_clears_stale_approval() {
+        let cfg = Config::default();
+        let r = asked(cfg);
+        let approved = apply(&r, &Command::HumanApprove { principal: human() }, cfg)
+            .unwrap()
+            .next;
+        assert_eq!(approved.approval.approved_by.as_deref(), Some("human"));
+        let reopened = apply(
+            &approved,
+            &Command::HumanHandoff {
+                principal: human(),
+                next_target: Target::Any,
+            },
+            cfg,
+        )
+        .unwrap()
+        .next;
+        let claimed = apply(&reopened, &Command::AgentClaim { agent: "a1".into() }, cfg)
+            .unwrap()
+            .next;
+        let reasked = apply(&claimed, &Command::AgentAskHuman { agent: "a1".into() }, cfg)
+            .unwrap()
+            .next;
+        assert!(reasked.approval.pending);
+        assert_eq!(reasked.approval.approved_by, None, "old consent must not cover a new gate");
+    }
+
+    #[test]
+    fn human_revoke_withdraws_consent_only_after_approval() {
+        let cfg = Config::default();
+        let r = asked(cfg);
+        // No consent while the gate is pending.
+        assert_eq!(
+            apply(&r, &Command::HumanRevoke { principal: human() }, cfg).unwrap_err(),
+            TransitionError::InvalidState
+        );
+        let approved = apply(&r, &Command::HumanApprove { principal: human() }, cfg)
+            .unwrap()
+            .next;
+        assert_eq!(
+            apply(&approved, &Command::HumanRevoke { principal: Principal::Agent { id: "a1".into() } }, cfg)
+                .unwrap_err(),
+            TransitionError::HumanAuthorityRequired("agent")
+        );
+        let revoked = apply(&approved, &Command::HumanRevoke { principal: human() }, cfg)
+            .unwrap()
+            .next;
+        assert_eq!(revoked.approval.approved_by, None);
+        assert_eq!(revoked.state, approved.state);
+        assert!(!revoked.approval.pending);
+    }
+
+    #[test]
+    fn human_settle_never_grants_consent() {
+        let cfg = Config::default();
+        let r = asked(cfg);
+        let settled = apply(&r, &Command::HumanSettle { principal: human() }, cfg)
+            .unwrap()
+            .next;
+        assert_eq!(settled.state, ThreadState::Settled);
+        assert!(!settled.approval.pending);
+        assert_eq!(settled.approval.approved_by, None);
+    }
+
     #[test]
     fn randomized_property_fuzz_1000_sequences() {
         let cfg = Config {
@@ -537,7 +674,7 @@ mod tests {
                     0 => Target::Any,
                     i => Target::Agent(agents[i - 1].to_string()),
                 };
-                let cmd = match rng.random_range(0..12) {
+                let cmd = match rng.random_range(0..14) {
                     0 => Command::SetSubscription {
                         agent: a,
                         mode: match rng.random_range(0..3) {
@@ -569,9 +706,16 @@ mod tests {
                     10 => Command::HumanSettle {
                         principal: Principal::Human { id: "h".into() },
                     },
+                    11 => Command::HumanAnswer {
+                        principal: Principal::Human { id: "h".into() },
+                    },
+                    12 => Command::HumanRevoke {
+                        principal: Principal::Human { id: "h".into() },
+                    },
                     _ => Command::Tick { now: rec.clock + 1 },
                 };
 
+                let prev_by = rec.approval.approved_by.clone();
                 if let Ok(outcome) = apply(&rec, &cmd, cfg) {
                     // Check every invariant after every valid step.
                     if let Command::AgentHandoff { ref agent, .. } = cmd {
@@ -589,6 +733,18 @@ mod tests {
                         || rec.approval.approved_by.as_deref() == Some("human"));
                     if rec.state == ThreadState::Settled {
                         assert!(!rec.approval.pending);
+                    }
+                    // A live gate never carries consent from an earlier gate.
+                    if rec.approval.pending {
+                        assert!(rec.approval.approved_by.is_none());
+                    }
+                    // Only HumanApprove may stamp consent.
+                    if rec.approval.approved_by.is_some() {
+                        assert!(
+                            matches!(cmd, Command::HumanApprove { .. })
+                                || prev_by.is_some(),
+                            "consent appeared without HumanApprove: {cmd:?}"
+                        );
                     }
                     if let ThreadState::Working { lease_until, .. } = rec.state {
                         assert!(lease_until > rec.clock);

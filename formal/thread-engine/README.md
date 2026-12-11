@@ -11,8 +11,9 @@
 
 1. **`claimExclusivity`:** At most one agent holds `Working`, its `lease_until > clock`, and non-`Working` states have empty `owner` and `lease_until == 0`.
 2. **`humanAuthorityOnly`:** `approved_by` is either empty or `"human"`, and no `Settled` thread has `approval_pending == true`.
-3. **`antiStormBounded`:** `self_wakes == 0`, `hop_count <= MAX_HOPS`, and each agent receives at most `MAX_WAKES` wakeups.
-4. **`stateConsistency`:** Every closed phase carries valid associated fields (`target` only in `waiting_agent`, `wake_at > clock` only in `snoozed`).
+3. **`noStaleConsent`:** A pending gate never carries `approved_by` from an earlier gate. `agentAskHuman` clears consent, `humanAnswer` (plain answer or decline) closes the gate without consent, and `humanSettle` never grants consent. Only `humanApprove` stamps `approved_by`. `humanRevoke` withdraws consent after a later decline on the approved request. The scope rule (which form answer may decide which gate) lives in `crates/postbox-store` and `crates/postbox-server` and is covered by `crates/postbox-server/tests/consent_semantics.rs`, not by this model.
+4. **`antiStormBounded`:** `self_wakes == 0`, `hop_count <= MAX_HOPS`, and each agent receives at most `MAX_WAKES` wakeups.
+5. **`stateConsistency`:** Every closed phase carries valid associated fields (`target` only in `waiting_agent`, `wake_at > clock` only in `snoozed`).
 
 ## Bounds and What They Leave Out
 
@@ -23,9 +24,10 @@
 
 | Check | Expected | Result |
 |---|---|---|
-| `faithful` | `pass` | `pass` (all 4 invariants hold across every reachable state within bounds) |
+| `faithful` | `pass` | `pass` (all 5 invariants hold across every reachable state within bounds) |
 | `mutant-skip-cas-claim` | `violates claimExclusivity` | `violates claimExclusivity` |
 | `mutant-agent-settles-pending-approval` | `violates humanAuthorityOnly` | `violates humanAuthorityOnly` |
+| `mutant-reask-keeps-stale-consent` | `violates noStaleConsent` | `violates noStaleConsent` |
 | `mutant-allow-self-wake` | `violates antiStormBounded` | `violates antiStormBounded` |
 | `mutant-skip-hop-cap` | `violates antiStormBounded` | `violates antiStormBounded` |
 | `mutant-keep-owner-on-expire` | `violates claimExclusivity` | `violates claimExclusivity` |
