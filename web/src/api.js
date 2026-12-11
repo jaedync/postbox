@@ -1,5 +1,7 @@
 // Postbox HTTP + SSE API client with deterministic ?demo=1 fixture mode.
 
+import { missingAnswers } from './decisions.js';
+
 const TOKEN_STORAGE_KEY = "postbox_api_token";
 
 const SSE_EVENT_NAMES = [
@@ -150,6 +152,8 @@ export function normalizeArtifact(raw, extras = {}) {
       media: Array.isArray(payload.media) ? payload.media : [],
       fields,
       answers: latest?.answers ? { ...latest.answers } : {},
+      feedback: latest?.feedback ?? '',
+      unanswered: latest?.unanswered ?? [],
       submittedAt: latest?.created_at ?? null,
       conflict: null,
     };
@@ -1141,6 +1145,8 @@ export function createApiClient({
                   artifact_id: t.artifact.id,
                   server_rev: t.artifact.server_rev,
                   answers: structuredClone(t.artifact.answers || {}),
+                  feedback: t.artifact.feedback,
+                  unanswered: t.artifact.unanswered,
                   via: "human",
                   created_at: t.artifact.submittedAt,
                 },
@@ -1405,9 +1411,13 @@ export function createApiClient({
         if (expectedRev !== t.artifact.server_rev || (payload.artifact_rev != null && payload.artifact_rev !== (t.artifact.artifact_rev ?? 1))) {
           return { conflict: true, server_rev: t.artifact.server_rev };
         }
+        const unanswered = missingAnswers(t.artifact.fields, payload.answers).map(field => field.id);
+        if (unanswered.length && !payload.allow_partial) throw new Error('Review the unanswered questions.');
         const now = Math.floor(Date.now() / 1000);
         t.artifact.server_rev += 1;
         t.artifact.answers = { ...payload.answers };
+        t.artifact.feedback = payload.feedback ?? '';
+        t.artifact.unanswered = unanswered;
         t.artifact.submittedAt = now;
         t.record = {
           state: { phase: "waiting_agent", target: "any" },
@@ -1432,6 +1442,8 @@ export function createApiClient({
             via: "human",
             principal_id: "you",
             answers: structuredClone(payload.answers),
+            feedback: t.artifact.feedback,
+            unanswered,
             created_at: now,
           },
           artifact: structuredClone(t.artifact),
@@ -1823,6 +1835,8 @@ export function createApiClient({
       if (payload.artifact_rev != null) {
         body.artifact_rev = payload.artifact_rev;
       }
+      if (payload.feedback?.trim()) body.feedback = payload.feedback;
+      if (payload.allow_partial === true) body.allow_partial = true;
       const res = await doFetch(`${baseUrl}/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
         method: "POST",
         credentials: "same-origin",

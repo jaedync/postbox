@@ -12,21 +12,52 @@ export function hasDrafts() {
   return drafts.size > 0;
 }
 
-export function saveDraft(form, values) {
+export function saveDraft(form, values, feedback = '') {
   if (!form.id) return;
   const fields = new Map(form.fields.map(field => [field.id, JSON.stringify(field)]));
-  drafts.set(form.id, { fields, revision: revisionOf(form), version: form.server_rev, values: { ...values } });
+  drafts.set(form.id, { fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback });
 }
 
 export function draftFor(form) {
   const saved = drafts.get(form.id);
   if (!saved) return { changed: false, values: {} };
   const changed = saved.revision !== revisionOf(form) || saved.version !== form.server_rev;
-  if (!changed) return { changed, values: { ...saved.values } };
+  if (!changed) return { changed, values: { ...saved.values }, feedback: saved.feedback };
   const retained = form.fields.filter(field =>
     kindOf(field) !== 'confirm' && Object.hasOwn(saved.values, field.id) &&
     saved.fields.get(field.id) === JSON.stringify(field));
   return { changed, values: Object.fromEntries(retained.map(field => [field.id, saved.values[field.id]])) };
+}
+
+// An override is a separate action. Repeating Submit or typing in the form cannot authorize one.
+const submitTransitions = Object.freeze({
+  editing: { complete: 'sending', incomplete: 'review' },
+  review: { cancel: 'editing', input: 'editing', complete: 'sending', override: 'sending' },
+  sending: { finish: 'editing' },
+});
+
+export function transitionSubmission(mode, event) {
+  const transitions = submitTransitions[mode];
+  return Object.hasOwn(transitions, event) ? transitions[event] : mode;
+}
+
+export function canReplyToThread(thread) {
+  if (!thread || thread.trashed_at != null) return false;
+  if (thread.artifact_kind !== 'form' && thread.artifact?.kind !== 'form') return true;
+  if (thread.record?.approval?.pending || thread.artifact?.editing || thread.artifact?.conflict) return false;
+  const stage = deliveryFor(thread)?.stage;
+  if (stage === 'waiting_human') return false;
+  return !!thread.artifact?.submittedAt || ['sent', 'delivered', 'picked_up'].includes(stage);
+}
+
+export function missingAnswers(fields, answers) {
+  return fields.filter(field => {
+    if (!field.required) return false;
+    const value = Object.hasOwn(answers,field.id) ? answers[field.id] : null;
+    if (kindOf(field) === 'confirm') return typeof value !== 'boolean';
+    if (kindOf(field) === 'multi') return !Array.isArray(value) || !value.length;
+    return value == null || !String(value).trim();
+  });
 }
 
 export function answerRows(fields, answers) {

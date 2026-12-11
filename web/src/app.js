@@ -51,7 +51,7 @@ import {
   visibleThreads,
 } from "./state.js";
 import { initPush, mountPushSettings } from "./push.js";
-import { deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
+import { canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -109,9 +109,9 @@ function writeStoredTheme(theme) {
 function readStoredThemePreset() {
   try {
     const val = window.localStorage.getItem(THEME_PRESET_STORAGE_KEY);
-    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "harbor";
+    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "postmark";
   } catch {
-    return "harbor";
+    return "postmark";
   }
 }
 
@@ -435,15 +435,14 @@ function applyThemeAttribute() {
   } catch {
     resolved = resolveActiveTheme({
       mode: "system",
-      presetId: "warm-paper",
+      presetId: "postmark",
       customScheme: null,
       systemPrefersDark: darkMedia.matches,
     });
     document.documentElement.dataset.theme = "system";
     applyThemeTokens(document.documentElement, resolved.compiled);
   }
-  const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) {
+  for (const metaTheme of document.querySelectorAll('meta[name="theme-color"]')) {
     metaTheme.setAttribute("content", resolved.compiled["--bg"]);
   }
 }
@@ -1762,7 +1761,7 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
     const agent = thread.owner_handle || thread.record?.state?.owner ||
       thread.participants?.find(person => person.via === "agent")?.handle;
     if (agent) metaItems.push(["meta-status meta-status-agent", agent]);
-    if (state.skipped.includes(thread.id) && isRequest(thread)) metaItems.push(["meta-text skipped-label", "Skipped"]);
+
     const delivery = formatDeliveryStatus(deliveryFor(thread));
     if (filter !== "inbox" && delivery) metaItems.push(["meta-text", delivery.label]);
     else if (!agent || !isRequest(thread)) {
@@ -1949,6 +1948,8 @@ async function submitDecision(thread, artifact, payload) {
       server_rev: result.server_rev,
       submittedAt: result.answer?.created_at ?? Math.floor(now / 1000),
       answers: { ...(result.answer?.answers ?? payload.answers) },
+      feedback: result.answer?.feedback ?? '',
+      unanswered: result.answer?.unanswered ?? [],
       editing: false, reloaded: false, conflict: null,
     };
     const here = activeThreadOf(state)?.id === thread.id && (isWideViewport() || state.view.tag === "Thread");
@@ -1982,14 +1983,7 @@ function requestAuthor(thread, art) {
 
 function renderDecision(thread, art) {
   const action = receiptAction(thread.id);
-  if (state.skipped.includes(thread.id) && isRequest(thread)) {
-    const box = el("section", "skipped-request");
-    const resume = el("button", "btn btn-secondary", "Return to request");
-    resume.type = "button";
-    resume.addEventListener("click", () => dispatch({ type: "SELECT_THREAD", id: thread.id }));
-    box.append(el("p", "meta-text", "Skipped for now"), resume);
-    return box;
-  }
+
   const update = artifact => {
     const latest = state.threads.find(t => t.id === thread.id);
     if (!latest || latest.artifact_id !== art.id || supersededLoad(thread, latest)) return;
@@ -2000,7 +1994,7 @@ function renderDecision(thread, art) {
     requester: requestAuthor(thread, art),
     previousRequest: Boolean(art.submittedAt && thread.record?.approval?.pending),
     onNext: () => receiptAction(thread.id).run(), nextLabel: action.label,
-    onSkip: isRequest(thread) ? () => dispatch({type:"SKIP_REQUEST", id:thread.id, wide:isWideViewport()}) : null,
+
     onEdit: () => update({ ...art, editing: true }),
     onSubmit: payload => submitDecision(thread, art, payload),
     onReload: async () => {
@@ -2453,7 +2447,7 @@ function artifactDetailSigOf(thread) {
     art.kind === "form" && heldThreadId(state) === thread.id ? state.afterSend.tag : "Idle";
   return [
     artifactMetaSigOf(art),
-    state.skipped.includes(thread.id),
+
     Boolean(art.submittedAt && thread.record?.approval?.pending),
     commentsLen,
     decisionsSig,
@@ -2523,7 +2517,7 @@ function patchMountedThreadDetail(thread) {
   const m = mountedDetail;
   if (!m || m.threadId !== thread.id) return false;
   const isTrashed = thread.trashed_at != null;
-  if (m.isTrashed !== isTrashed) return false;
+  if (m.isTrashed !== isTrashed || m.canReply !== canReplyToThread(thread)) return false;
   m.wrap.classList.toggle("has-decision", thread.artifact_kind === "form" || thread.artifact?.kind === "form");
 
   if (m.sender.textContent !== threadOrigin(thread)) {
@@ -2684,8 +2678,9 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   }
   wrap.append(stream);
 
-  // Multi-line Markdown Forum Composer (untouched by live SSE updates!)
-  if (!isTrashed) {
+  // While a form is open, feedback belongs to the answer, not the discussion.
+  const canReply = canReplyToThread(thread);
+  if (canReply) {
     const composer = el("form", "forum-composer");
     const viewerHandle = state.viewer?.handle || "owner";
     const viewerVia = state.viewer?.via || "human";
@@ -2700,10 +2695,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
     replyInput.rows = 1;
-    replyInput.placeholder = thread.artifact_kind === "form" ? "Add a comment" : "Write a reply";
+    replyInput.placeholder = "Write a reply";
     replyInput.setAttribute("aria-label", "Reply to thread");
 
     const submitReply = async () => {
+      if (!composer.isConnected || !canReplyToThread(activeThreadOf(state))) return;
       const text = replyInput.value.trim();
       if (!text) return;
       try {
@@ -2758,6 +2754,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   const phase = thread.record?.state?.phase || "inbox";
   mountedDetail = {
     threadId: thread.id,
+    canReply,
     isTrashed,
     wide: isWideViewport(),
     wrap,
@@ -3385,7 +3382,7 @@ function renderSettingsAdminSlots() {
   if (stSlot) renderStatusSlot(stSlot);
 }
 
-const featuredThemes = ["harbor", "honey", "ink", "warm-paper"];
+const featuredThemes = ["postmark", "honey", "ink", "warm-paper"];
 
 function themeFamily(id) {
   return Object.keys(THEME_PAIRS).find(key => Object.values(THEME_PAIRS[key]).includes(id));

@@ -4,7 +4,7 @@
 import { earlierRevision, lineDiff, revisionText } from "./diff.js";
 import { renderMermaidSvg } from "./mermaid.js";
 import { formatDeliveryStatus } from "./state.js";
-import { answerRows, draftFor, saveDraft } from "./decisions.js";
+import { answerRows, draftFor, saveDraft, missingAnswers, transitionSubmission } from "./decisions.js";
 
 const SAFE_URL_RE = /^(https?:\/\/\S+|\/(?![/\\])\S*)$/i;
 const MAX_CALLOUT_DEPTH = 3;
@@ -581,40 +581,25 @@ export function renderFormMediaList(mediaItems) {
   return count > 0 ? list : null;
 }
 
-export function validateFormSubmission(schema, values) {
-  const errors = [];
-  const fields = Array.isArray(schema?.fields) ? schema.fields : [];
-  for (const field of fields) {
-    const kind = field.kind ?? field.type;
-    const val = values[field.id];
-    if (!field.required) continue;
-    const label = field.label || field.id;
-    if (kind === "confirm" && typeof val !== "boolean") {
-      errors.push({ field: field.id, label, message: "Choose whether to approve." });
-    } else if (kind === "multi" && (!Array.isArray(val) || val.length === 0)) {
-      errors.push({ field: field.id, label, message: "Select at least one option." });
-    } else if (kind !== "confirm" && kind !== "multi" && (val === undefined || val === null || String(val).trim() === "")) {
-      errors.push({ field: field.id, label, message: "Value required." });
-    }
-  }
-  if (errors.length > 0) {
+export function validateFormSubmission(schema, values, { feedback = '', allowPartial = false } = {}) {
+  const fields = schema.fields ?? [];
+  const missing = missingAnswers(fields, values);
+  if (missing.length && !allowPartial) {
+    const errors = missing.map(field => ({ field: field.id, label: field.label || field.id }));
     return { ok: false, errors };
   }
-  const confirmations = fields.filter((f) => (f.kind ?? f.type) === "confirm");
+  const confirmations = fields.filter(field => (field.kind ?? field.type) === 'confirm');
+  const answered = value => value != null && (Array.isArray(value) ? value.length : String(value).trim());
   const payload = {
     server_rev: schema.server_rev ?? 1,
-    answers: Object.fromEntries(Object.entries(values).filter(([, value]) => value != null && value !== "")),
-    human_confirmed: confirmations.length > 0 && confirmations.every(f => values[f.id] === true),
+    answers: Object.fromEntries(Object.entries(values).filter(([, value]) => answered(value))),
+    human_confirmed: !missing.length && confirmations.length > 0 && confirmations.every(f => values[f.id] === true),
   };
-  const artifactRev = schema?.artifact_rev ?? schema?.rev;
-  if (artifactRev != null) {
-    payload.artifact_rev = artifactRev;
-  }
-  return {
-    ok: true,
-    errors: [],
-    payload,
-  };
+  if (feedback.trim()) payload.feedback = feedback;
+  if (missing.length) payload.allow_partial = true;
+  const revision = schema.artifact_rev ?? schema.rev;
+  if (revision != null) payload.artifact_rev = revision;
+  return { ok: true, errors: [], payload };
 }
 
 export function applyDiffDecision(decisions, hunkId, decision) {
@@ -991,21 +976,26 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
 
 function renderAnswer(artifact, {delivery, onNext, onEdit, nextLabel, status, previousRequest, requester}) {
   const receipt = makeEl("section", "artifact artifact-form answer-receipt");
-  const title = previousRequest ? "Previous answer" : "Your answer";
+  const partialConsent = artifact.unanswered?.length && artifact.fields.some(f => (f.kind ?? f.type) === 'confirm');
+  const title = previousRequest ? "Previous answer" : partialConsent ? "No approval granted" : "Your answer";
   receipt.setAttribute("aria-label", title);
   if (previousRequest) {
-    receipt.append(makeEl("p", "banner banner-warn", "This request is still open. Ask the agent for a new form in the thread."));
+    receipt.append(makeEl("p", "banner banner-warn", "This request needs a new form from the agent."));
   }
   receipt.tabIndex = -1;
   const record = makeEl("dl", "receipt-values");
   const rows = answerRows(artifact.fields, artifact.answers);
   for (const row of rows) {
-    const redundant = rows.length === 1 && /^(your decision|your answer|approval|decision)$/i.test(row.label);
-    record.append(makeEl("dt", redundant ? "sr-only" : null, row.label));
+    const redundant = !partialConsent && rows.length === 1 && /^(your decision|your answer|approval|decision)$/i.test(row.label);
+    const label = partialConsent && /^approval$/i.test(row.label) ? 'Your selection' : row.label;
+    record.append(makeEl("dt", redundant ? "sr-only" : null, label));
     for (const value of row.values) record.append(makeEl("dd", null, value));
   }
-  if (!rows.length) record.append(makeEl("dt", null, "No selection"));
-  const heading = makeEl("h3", "receipt-heading", !previousRequest && requester ? "Your answer to " + requester : title);
+  if (!rows.length && !artifact.feedback && !artifact.unanswered?.length) {
+    record.append(makeEl('dt', null, 'No selection'));
+  }
+  const showRequester = !partialConsent && !previousRequest && requester;
+  const heading = makeEl('h3', 'receipt-heading', showRequester ? 'Your answer to ' + requester : title);
   const at = new Date(artifact.submittedAt * 1000);
   const revision = artifact.artifact_rev ?? artifact.rev ?? 1;
   const saved = makeEl("p", "receipt-saved");
@@ -1017,8 +1007,19 @@ function renderAnswer(artifact, {delivery, onNext, onEdit, nextLabel, status, pr
   const version = makeEl("span", null, "Revision " + revision);
   version.hidden = revision === 1;
   saved.append(version, time);
-  const slip = makeEl("div", "answer-slip");
+  const slip = makeEl('div', partialConsent ? 'answer-slip incomplete-consent' : 'answer-slip');
   slip.append(heading, record, saved);
+  if (!rows.length && !record.children.length) record.hidden = true;
+  if (artifact.feedback) {
+    const feedback = makeEl('div', 'receipt-note');
+    if (rows.length) feedback.append(makeEl('span', null, 'Additional feedback'));
+    feedback.append(makeEl('p', 'receipt-feedback', artifact.feedback));
+    slip.append(feedback);
+  }
+  if (artifact.unanswered?.length) {
+    const names = artifact.unanswered.map(id => artifact.fields.find(f => f.id === id)?.label || id);
+    slip.append(makeEl('p', 'receipt-unanswered', 'Unanswered: ' + names.join(', ')));
+  }
   receipt.append(slip);
 
   const timeline = makeEl("div", "form-submit-status form-delivery-bar");
@@ -1064,57 +1065,106 @@ function initialValues(fields, draft, previous) {
   return values;
 }
 
-function attachSendBar(form, artifact, values, errorBox, { onSubmit, onSkip }) {
-  const actions = makeEl("div", "form-actions");
-  const summary = makeEl("span", "answer-summary");
-  const submit = makeEl("button", "btn btn-primary", "Send answer");
-  submit.type = "submit";
-  let skip;
-  if (onSkip) {
-    skip = makeEl("button", "btn btn-secondary form-skip", "Skip for now");
-    skip.type = "button";
-    skip.title = "Keep this request in your inbox";
-    skip.addEventListener("click", onSkip);
-    actions.append(skip);
-  }
-  actions.append(summary, submit);
+function addFeedback(form, value) {
+  const label = makeEl('label', 'form-feedback');
+  const title = makeEl('span', 'form-label', 'Additional feedback');
+  title.append(makeEl('span', 'optional-label', 'Optional'));
+  const area = makeEl('textarea', 'text-area');
+  area.rows = 2;
+  area.maxLength = 4000;
+  area.value = value;
+  label.append(title, area);
+  form.append(label);
+  return area;
+}
+
+function addSendControls(form) {
+  const actions = makeEl('div', 'form-actions');
+  const notice = makeEl('p', 'partial-notice');
+  notice.setAttribute('role', 'alert');
+  const submit = makeEl('button', 'btn btn-primary', 'Submit');
+  submit.type = 'submit';
+  const review = makeEl('button', 'btn btn-primary', 'Review');
+  const override = makeEl('button', 'btn btn-secondary', 'Send anyway');
+  review.type = override.type = 'button';
+  notice.hidden = override.hidden = review.hidden = true;
+  actions.append(notice, override, review, submit);
   form.append(actions);
-  const update = () => {
-    const check = validateFormSubmission(artifact, values);
-    const count = check.ok ? 0 : check.errors.length;
-    if (count > 0) {
-      summary.textContent = artifact.fields.length > 1 ? count + " left" : "";
-    } else {
-      const selections = answerRows(artifact.fields, values);
-      summary.textContent = selections.length === 1 ? selections[0].values.join(", ") : "";
+  return {actions, submit, notice, review, override};
+}
+
+function updateControls(form, {submit, notice, review, override}, feedback, mode) {
+  const busy = mode === 'sending';
+  const warning = mode === 'review';
+  notice.hidden = override.hidden = review.hidden = !warning;
+  submit.hidden = warning;
+  submit.disabled = feedback.disabled = busy;
+  submit.textContent = busy ? 'Sending…' : 'Submit';
+  for (const group of form.querySelectorAll('fieldset')) group.disabled = busy;
+}
+
+function showOmissions(form, {actions, notice, review}, feedback, count, fields) {
+  const consent = fields.some(f => (f.kind ?? f.type) === 'confirm');
+  notice.textContent = (count === 1 ? '1 question is unanswered.' : count + ' questions are unanswered.') +
+    (consent ? ' Sending now will not grant approval.' : '');
+  review.focus();
+  // Move only enough to clear the sticky actions. Do not expose the discussion
+  // below the form, or scroll to the end of a long questionnaire.
+  const field = feedback.getBoundingClientRect();
+  const bar = actions.getBoundingClientRect();
+  if (field.top < bar.bottom && field.bottom > bar.top) form.scrollIntoView({ block: 'end' });
+}
+
+function attachSendBar(form, artifact, values, draft, { onSubmit }) {
+  const feedback = addFeedback(form, draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : ''));
+  const controls = addSendControls(form);
+  const { submit, review, override } = controls;
+  let mode = 'editing';
+  const changeMode = event => {
+    mode = transitionSubmission(mode, event);
+    updateControls(form, controls, feedback, mode);
+  };
+  const changed = () => {
+    if (mode === 'review') changeMode('input');
+    saveDraft(artifact, values, feedback.value);
+  };
+  form.addEventListener('input', changed);
+  // Moving focus to Review commits a textarea change event. Only fresh input
+  // should cancel review. Radio and checkbox values update on change.
+  form.addEventListener('change', event => {
+    if (event.target.type === 'radio' || event.target.type === 'checkbox') changed();
+  });
+  review.addEventListener('click', () => {
+    changeMode('cancel');
+    const [first] = missingAnswers(artifact.fields, values);
+    const group = form.querySelectorAll('fieldset')[artifact.fields.indexOf(first)];
+    group?.querySelector('input, textarea')?.focus();
+    group?.scrollIntoView({block: 'center'});
+  });
+  async function send(allowPartial) {
+    if (mode === 'sending' || (allowPartial && mode !== 'review')) return;
+    const check = validateFormSubmission(artifact, values, { feedback: feedback.value, allowPartial });
+    if (!check.ok) {
+      changeMode('incomplete');
+      showOmissions(form, controls, feedback, check.errors.length, artifact.fields);
+      return;
     }
-    submit.disabled = !check.ok;
-  };
-  update();
-  const change = () => {
-    saveDraft(artifact, values);
-    errorBox.hidden = true;
-    update();
-  };
-  form.addEventListener("input", change);
-  form.addEventListener("change", change);
-  form.addEventListener("submit", async event => {
-    event.preventDefault();
-    if (submit.disabled) return;
-    const check = validateFormSubmission(artifact, values);
-    if (!check.ok) return;
-    submit.disabled = true;
-    submit.textContent = "Sending…";
-    if (skip) skip.disabled = true;
-    for (const group of form.querySelectorAll("fieldset")) group.disabled = true;
+    changeMode(allowPartial ? 'override' : 'complete');
     try {
       await onSubmit?.(check.payload);
     } finally {
-      for (const group of form.querySelectorAll("fieldset")) group.disabled = false;
-      submit.textContent = "Send answer";
-      if (skip) skip.disabled = false;
-      update();
+      changeMode('finish');
     }
+  }
+  override.addEventListener('click', () => void send(true));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void send(false);
+  });
+  form.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
+    event.preventDefault();
+    if (mode === 'editing' && !event.repeat) submit.click();
   });
 }
 
@@ -1169,12 +1219,6 @@ export function renderFormArtifact(artifact, options = {}) {
   }
   root.append(conflictBox);
   if (artifact.conflict) return root;
-
-  const errorBox = makeEl("div", "banner banner-error");
-  errorBox.hidden = true;
-  root.append(errorBox);
-
-
 
   const form = makeEl("form", "postbox-form");
 
@@ -1300,7 +1344,7 @@ export function renderFormArtifact(artifact, options = {}) {
     form.append(group);
   }
 
-  attachSendBar(form, artifact, values, errorBox, options);
+  attachSendBar(form, artifact, values, draft, options);
   root.append(form);
   return root;
 }

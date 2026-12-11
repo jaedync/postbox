@@ -100,11 +100,11 @@ async function fixture(t) {
     assert.ok(cookies.some(c => c.name === "postbox_session" && c.httpOnly));
     return page;
   }
-  async function send() {
+  async function send(action = 'Submit') {
     const url = `${origin}/api/artifacts/${form.id}/answers`;
     const [res] = await Promise.all([
       page.waitForResponse(r => r.url() === url && r.request().method() === "POST"),
-      page.getByRole("button", { name: "Send answer" }).click(),
+      page.getByRole('button', { name: action, exact: true }).click(),
     ]);
     assert.equal(res.status(), 200);
     const request = res.request();
@@ -112,6 +112,7 @@ async function fixture(t) {
     assert.ok(!(await request.headerValue("authorization")), "The browser must not send a bearer token");
     assert.equal(request.postDataJSON().artifact_rev, form.current_rev);
     await page.locator(".answer-receipt").waitFor();
+    return res.json();
   }
   async function verify({ pending = false, approvedBy = null, saved = [] }) {
     const thread = (await api("/api/threads")).find(row => row.id === id);
@@ -123,7 +124,8 @@ async function fixture(t) {
       saved.map(([rev, decision]) => ["human", rev, { decision }]),
     );
   }
-  return { ask, publish, open, send, verify, id };
+  const history = () => api('/api/artifacts/' + form.id + '/answers');
+  return { ask, publish, open, send, verify, id, history };
 }
 
 async function receipt(page, label, value, revision) {
@@ -156,13 +158,42 @@ test("No is a human answer, never an approval, including after reopening from Al
 
 const confirm = scope => ({ type: "confirm", label: `Publish ${scope}?`, statement: `I agree to publish ${scope}.` });
 
+test('feedback alone closes the request once, without approval, and survives reopening', async t => {
+  const { ask, open, send, id, history } = await fixture(t);
+  await ask(confirm('the summary'));
+  const page = await open();
+  assert.equal(await page.locator('.forum-composer, .form-skip').count(),0);
+  const feedback = 'Propose another option.\n<no markup>';
+  const input = page.getByRole('textbox',{ name:/Additional feedback/ });
+  await input.fill(feedback);
+  const submit = page.getByRole('button',{name:'Submit', exact:true});
+  await submit.click();
+  assert.deepEqual((await history()).answers,[]);
+  await page.getByRole('button',{ name:'Review', exact:true }).click();
+  assert.equal(await input.inputValue(),feedback);
+  await submit.click();
+  const sent = await send('Send anyway');
+  assert.deepEqual(sent.answers,{});
+  assert.deepEqual(sent.unanswered,['decision']);
+  assert.equal(sent.feedback,feedback);
+  assert.equal(sent.gate_decision,'answered');
+  assert.deepEqual(sent.thread.record.approval,{pending:false,approved_by:null});
+  assert.equal((await history()).answers.length,1);
+  await page.reload();
+  await page.locator('[data-mail-filter="all"]').click();
+  await page.locator('[data-thread-id="' + id + '"] .thread-row-main').click();
+  assert.equal(await page.locator('.receipt-feedback').innerText(),feedback);
+  assert.match(await page.locator('.receipt-unanswered').innerText(),/Publish the summary/);
+  assert.equal(await page.locator('.forum-post-human').count(),0);
+});
+
 for (const decision of [true, false]) {
   test(`Explicit confirmation: ${decision}`, async t => {
     const { ask, open, send, verify } = await fixture(t);
     const field = confirm("the summary");
     const revision = await ask(field);
     const page = await open();
-    assert.ok(await page.getByRole("button", { name: "Send answer" }).isDisabled());
+    assert.ok(await page.getByRole("button", { name: "Submit" }).isEnabled());
     const option = page.locator(decision ? ".confirm-item" : ".decline-item");
     const displayed = await option.innerText();
     await option.click();
@@ -204,7 +235,7 @@ test("A new revision of the same form does not inherit consent", async t => {
   await page.reload();
   await page.getByText(revised.label, { exact: true }).waitFor();
   assert.equal(await page.locator(".answer-receipt, .postbox-form :checked").count(), 0);
-  assert.ok(await page.getByRole("button", { name: "Send answer" }).isDisabled());
+  assert.ok(await page.getByRole("button", { name: "Submit" }).isEnabled());
   await verify({ pending: true, saved: [[1, true]] });
   await page.locator(".decline-item").click();
   await send();
@@ -218,13 +249,18 @@ test("An SSE revision clears an unsent confirmation without a page reload", asyn
   const page = await open();
   await page.locator('#sync-status[data-sync="live"]').waitFor({ state: "attached" });
   await page.locator(".confirm-item").click();
-  const submit = page.getByRole("button", { name: "Send answer" });
+  const submit = page.getByRole('button', { name: 'Submit', exact:true });
   assert.ok(await submit.isEnabled());
+  const feedback = page.locator('.form-feedback textarea');
+  await feedback.fill('This note only applies to the summary.');
   const revised = confirm("the full report");
   assert.equal((await publish(revised)).rev, 2);
   await page.getByText(revised.label, { exact: true }).waitFor();
   assert.equal(await page.locator(".postbox-form :checked").count(), 0);
-  assert.ok(await submit.isDisabled());
+  assert.equal(await feedback.inputValue(), '');
+  assert.ok(await submit.isEnabled());
+  await submit.click();
+  assert.ok(await page.getByRole('button', { name: 'Send anyway' }).isVisible());
   await verify({ pending: true });
   await page.locator(".decline-item").click();
   await send();

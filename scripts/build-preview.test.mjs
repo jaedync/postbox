@@ -72,10 +72,13 @@ test("the CLI refuses a missing destination or a nonempty directory", () => {
   assert.equal(readFileSync(marker, "utf8"), "keep");
 });
 
-test("the export is one self-contained document with a single classic script", () => {
+before(() => {
   execFileSync(process.execPath, [cli, output]);
-  assert.deepEqual(readdirSync(output), ["index.html"]);
   html = readFileSync(join(output, "index.html"), "utf8");
+});
+
+test("the export is one self-contained document with a single classic script", () => {
+  assert.deepEqual(readdirSync(output), ["index.html"]);
   assert.equal(html.match(/<script\b/gi)?.length, 1);
   assert.ok(html.includes("<script>") && html.includes("</script>"));
   assert.ok(html.includes("<title>Postbox · Demo</title>"));
@@ -133,33 +136,41 @@ for (const framed of [false, true]) {
       assert.deepEqual(problems, []);
       const select = async locator => mobile ? locator.tap() : locator.click();
       assert.equal(await view.locator('#new-thread-btn, #new-thread-modal').count(), 0);
-      assert.equal(await view.locator('html').getAttribute('data-theme-id'), 'harbor-light');
       assert.equal(await view.locator('.forum-header:visible').count(), mobile ? 0 : 1);
-      if (!mobile) {
-        assert.equal(await view.locator('.thread-origin .forum-jump-link').count(), 1);
-        const comment = view.getByRole('textbox', { name: 'Reply to thread' });
-        assert.equal(await view.locator('.reply-shortcut').isVisible(), false);
-        await comment.focus();
-        const keys = view.locator('.reply-shortcut kbd');
-        assert.deepEqual(await keys.allTextContents(), ['⌘', 'Enter']);
-        assert.ok(await keys.evaluateAll(([cmd, key]) =>
-          key.getBoundingClientRect().left - cmd.getBoundingClientRect().right >= 6));
-        await comment.blur();
-      }
+      if (!mobile) assert.equal(await view.locator('.thread-origin .forum-jump-link').count(), 1);
       const rows = view.locator(".thread-row-main");
       await rows.first().waitFor();
       assert.ok(await view.getByText(/Demo/).first().count());
       assert.equal(await view.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       await select(rows.filter({ hasText: "Deploy release 0.6?" }));
       const form = view.locator(".postbox-form");
-      await select(form.getByText("No", { exact: true }));
-      await select(form.getByRole("button", { name: "Skip for now", exact: true }));
-      await view.getByRole("heading", {name:"Which map should open first?"}).waitFor();
+      assert.equal(await view.locator('.form-skip, .forum-composer').count(), 0);
+      assert.equal(await view.locator('html').getAttribute('data-theme-id'), 'postmark-light');
+      const submit = form.getByRole('button', {name:'Submit', exact:true});
+      const feedback = form.getByRole('textbox',{name:/Additional feedback/});
+      const note = 'Use version 0.5.\n<keep this literal>';
+      await feedback.fill(note);
+      assert.ok(await submit.isEnabled());
+      const submitRect = await submit.boundingBox();
+      await select(submit);
+      const override = form.getByRole('button',{name:'Send anyway'});
+      assert.ok(await override.isVisible());
+      const inputRect = await feedback.boundingBox();
+      const actionsRect = await form.locator('.form-actions').boundingBox();
+      const reviewRect = await form.getByRole('button', {name:'Review'}).boundingBox();
+      if (mobile) assert.ok(Math.abs(reviewRect.y - submitRect.y) <= 1, 'Keep the main action in place');
+      assert.ok(inputRect.y + inputRect.height <= actionsRect.y, 'The override cannot obscure the feedback');
+      assert.equal(await view.locator('.answer-receipt').count(), 0);
+      await select(form.getByRole('button',{name:'Review'}));
+      assert.ok(!await override.isVisible());
+      await select(form.getByText('No', {exact:true}));
+      if (!mobile) await select(rows.filter({hasText:'Which map should open first?'}));
       assert.equal(await view.locator(".answer-receipt").count(), 0);
       if (mobile) await select(view.locator("#mobile-back-btn"));
       assert.equal(await view.locator(".request-row").count(), 8);
       await select(rows.filter({hasText:"Deploy release 0.6?"}));
       assert.equal(await form.locator('input:checked').inputValue(), "No");
+      assert.equal(await feedback.inputValue(), note);
       await select(form.getByText("Yes", { exact: true }));
       const bounds = await form.evaluate(el => {
         const option = el.querySelector('.choice-item');
@@ -183,11 +194,50 @@ for (const framed of [false, true]) {
       await select(form.locator('button[type="submit"]'));
       await view.getByText(/answer sent|sent, waiting|sent to|answer recorded/i).first().waitFor();
       const record = view.locator(".answer-slip");
-      assert.equal(await record.locator("dd").innerText(), "No");
+      assert.equal(await record.locator('dd').innerText(), 'No');
+      assert.equal(await record.locator('.receipt-feedback').innerText(), note);
       assert.equal(await record.locator(".receipt-heading").innerText(), "Your answer to release");
       assert.equal(await record.locator(".delivery-pill").count(), 1);
       assert.ok(await record.locator("time").isVisible());
       assert.equal(await record.locator(".receipt-saved span").isVisible(), false);
+      if (!mobile) {
+        const comment = view.getByRole('textbox', { name: 'Reply to thread' });
+        assert.equal(await view.locator('.reply-shortcut').isVisible(), false);
+        await comment.focus();
+        const keys = view.locator('.reply-shortcut kbd');
+        assert.deepEqual(await keys.allTextContents(), ['⌘', 'Enter']);
+        assert.ok(await keys.evaluateAll(([cmd, key]) =>
+          key.getBoundingClientRect().left - cmd.getBoundingClientRect().right >= 6));
+        await comment.blur();
+      }
+      await select(view.locator('.form-edit'));
+      assert.equal(await feedback.inputValue(), note);
+      assert.equal(await view.locator('.forum-composer').count(), 0);
+      await feedback.fill('');
+      await select(submit);
+      await record.waitFor();
+      assert.equal(await record.locator('.receipt-feedback').count(), 0);
+      await select(view.locator('.form-next'));
+      await feedback.fill('I need a third option.');
+      await feedback.press('Control+Enter');
+      assert.ok(await override.isVisible(), 'Leaving the feedback box must not cancel the override');
+      await feedback.press('Control+Enter');
+      assert.equal(await record.count(), 0, 'The shortcut must not confirm an incomplete send');
+      await select(override);
+      await record.waitFor();
+      assert.equal(await record.locator('.receipt-feedback').innerText(), 'I need a third option.');
+      assert.match(await record.locator('.receipt-unanswered').innerText(), /Default layer/);
+      assert.equal(await view.locator('.form-next').count(),1);
+      if (mobile) await select(view.locator('#mobile-back-btn'));
+      await select(rows.filter({hasText:'Approve a Harbor Ledger update?'}));
+      await select(form.locator('.confirm-item'));
+      await select(submit);
+      assert.match(await form.locator('.partial-notice').innerText(), /will not grant approval/);
+      await select(override);
+      await record.waitFor();
+      assert.equal(await record.locator('.receipt-heading').innerText(),'No approval granted');
+      assert.match(await record.locator('.receipt-unanswered').innerText(),/Deployment target/);
+      assert.equal(await record.locator('dd').innerText(), 'Approve the update for the selected target');
       await page.reload();
       const fresh = framed ? page.frames()[1] : page.mainFrame();
       await select(fresh.locator(mobile ? '[data-mobile-tab="settings"]' : "#nav-settings-btn"));

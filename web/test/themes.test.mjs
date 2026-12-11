@@ -56,7 +56,7 @@ const REQUIRED_CSS_VARS = [
 ];
 
 const EXPECTED_BUILTIN_IDS = [
-  "harbor-light", "harbor-dark", "honey-light", "honey-dark",
+  "postmark-light", "postmark-dark", "harbor-light", "harbor-dark", "honey-light", "honey-dark",
   "ink-light",
   "ink-dark",
   "warm-paper-light",
@@ -103,6 +103,16 @@ test("pure color math utilities compute accurate sRGB luminance, mixing, and WCA
 
   const nudgedDark = ensureContrast("#445566", "#141312", 7.0);
   assert.ok(contrastRatio(nudgedDark, "#141312") >= 7.0);
+});
+
+test("Postmark separates the warm primary action from selected text in both modes", () => {
+  for (const mode of ["light", "dark"]) {
+    const { compiled: tokens, presetId } = resolveActiveTheme({ mode });
+    assert.equal(presetId, "postmark-" + mode);
+    assert.ok(contrastRatio(tokens["--accent-on-fill"], tokens["--accent-fill"]) >= 7);
+    assert.notEqual(tokens["--accent-ink"], tokens["--accent-fill"]);
+    assert.ok(contrastRatio(tokens["--fg-2"], tokens["--accent-tint"]) >= 4.5);
+  }
 });
 
 test("all curated built-in terminal themes exist, have valid 16-color palettes, and pass strict WCAG contrast", () => {
@@ -395,7 +405,7 @@ test("resolveActiveTheme handles system/light/dark modes, paired families, expli
 
   // Invalid custom / unknown preset falls back cleanly
   const fallback = resolveActiveTheme({ mode: "dark", presetId: "nonexistent" });
-  assert.equal(fallback.presetId, "warm-paper-dark");
+  assert.equal(fallback.presetId, "postmark-dark");
 });
 
 test("applyThemeTokens sets CSS variables, color-scheme, and data-theme-id cleanly", () => {
@@ -478,7 +488,7 @@ test("resolveActiveTheme is immune to Object.prototype property names", () => {
       presetId: dangerous,
       systemPrefersDark: false,
     });
-    assert.equal(resolved.presetId, "warm-paper-light");
+    assert.equal(resolved.presetId, "postmark-light");
     assert.equal(resolved.appearance, "light");
   }
 });
@@ -541,7 +551,7 @@ test("every built-in theme declares frozen OSI-approved permissive license metad
       typeof scheme.license.upstream === "string" && scheme.license.upstream.trim().length > 0,
       `${scheme.id} missing upstream`,
     );
-    if (/^(warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
+    if (/^(postmark|warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
       assert.ok(
         scheme.license.upstream.includes("Postbox"),
         `${scheme.id} must declare Postbox origin`,

@@ -4782,14 +4782,47 @@ mark.find-mark.is-current {
 .request-row .unread-dot { display: none; }
 .request-row .thread-row-top { align-items: center; }
 .request-row .thread-row-meta { margin-top: 2px; gap: 12px; }
-.request-row .meta-status-agent, .skipped-label { font: 400 14px/18px var(--font-sans); color: var(--fg-2); }
-.skipped-label { margin-left: auto; }
+.request-row .meta-status-agent { font: 400 14px/18px var(--font-sans); color: var(--fg-2); }
 .thread-row.is-selected > .thread-row-top-wrap { background: var(--accent-tint); box-shadow: inset 3px 0 var(--accent); }
 .thread-row.is-selected .thread-title { color: var(--accent-ink); }
 @media (min-width: 1024px) {
   .thread-row.request-row .thread-row-main { padding-block: 12px; }
   .request-row .thread-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; }
 }
+
+/* The same ink rail anchors desktop navigation and the phone tab bar. */
+:root[data-theme-id^="postmark-"] :is(.sidebar, .mobile-tab-bar) {
+  --bg: #222440;
+  --bg-subtle: #222440;
+  --bg-hover: #323555;
+  --bg-active: #404368;
+  --fg: #fffdf8;
+  --fg-2: #fffdf8;
+  --fg-3: #c4c6e2;
+  --line: #393c5d;
+  --accent: #ffbf46;
+  --accent-ink: #ffca64;
+  --accent-tint: #393c60;
+  background: var(--bg);
+  color: var(--fg);
+}
+:root[data-theme-id="postmark-dark"] :is(.sidebar, .mobile-tab-bar) {
+  --bg: #0e0f1a;
+  --bg-subtle: #0e0f1a;
+  --accent-tint: #292c46;
+  --line: #2b2d41;
+}
+:root[data-theme-id^="postmark-"] :is(.queue-heading, .thread-row .meta-status-agent) { color: var(--fg-2); }
+:root[data-theme-id^="postmark-"] .request-row .queue-heading { color: var(--fg); }
+:root[data-theme-id^="postmark-"] .request-row .section-count {
+  font-weight: 600; color: var(--accent-on-fill); background: var(--accent-fill);
+  text-align: center; min-width: 20px; border-radius: 6px; padding-inline: 6px;
+}
+:root[data-theme-id="postmark-light"] .btn-primary { border-color: #ad6b00; }
+:root[data-theme-id^="postmark-"] .btn-primary { box-shadow: inset 0 -2px 0 rgb(67 38 0 / 14%); }
+:root[data-theme-id^="postmark-"] .btn-primary:active { box-shadow: none; }
+:root[data-theme-id^="postmark-"] .thread-row.is-selected > .thread-row-top-wrap { box-shadow: inset 4px 0 var(--accent); }
+:root[data-theme-id^="postmark-"] .has-decision .choice-item:not(.is-checked) { background: var(--bg); }
 
 /* Keep the sender and secondary commands outside the question. */
 .thread-origin, .sender-identity { display: flex; align-items: center; gap: 8px; }
@@ -4844,21 +4877,30 @@ mark.find-mark.is-current {
   position: sticky; bottom: 0; padding: 12px 0; gap: 12px; background: var(--bg); z-index: 2;
   border-top: 1px solid var(--line);
 }
-.answer-summary { order: -1; min-width: 0; margin-inline-end: auto; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 15px; font-weight: 500; color: var(--fg); }
-.answer-summary:empty { display: none; }
+.form-feedback { display: block; }
+.form-feedback .form-label { display: block; margin-bottom: 8px; font-weight: 600; }
+.form-feedback .text-area { display: block; padding: 10px 12px; border-color: color-mix(in srgb, var(--fg) 54%, var(--bg)); }
+.form-actions:has(.partial-notice:not([hidden])) { flex-wrap: wrap; }
+.partial-notice { flex: 1 0 100%; margin: 0; line-height: 1.4; font-size: 15px; font-weight: 500; }
+.receipt-note, .receipt-unanswered { grid-column: 1 / -1; margin: 0; font-size: 15px; color: var(--fg-2); }
+.receipt-feedback { margin: 4px 0 0; color: var(--fg); font-size: 16px; white-space: pre-wrap; }
+.answer-slip.incomplete-consent .receipt-heading { font-size: 18px; font-weight: 600; color: var(--fg); }
+.answer-slip.incomplete-consent .receipt-values dd { margin-top: 4px; font: 400 16px/1.45 var(--font-sans); letter-spacing: normal; }
+.receipt-note .receipt-feedback:only-child { margin: 0; font-size: 18px; }
 .has-decision :is(.form-actions,.receipt-actions) .btn { min-height: 48px; font-size: 16px; font-weight: 600; border-radius: 10px; padding-inline: 20px; }
-.has-decision :is(.form-actions,.receipt-actions) .btn-secondary { color: var(--fg); font-weight: 500; border-color: var(--line-strong); }
+.has-decision :is(.form-actions,.receipt-actions) .btn-secondary {
+  color: var(--fg); font-weight: 500; border-color: color-mix(in srgb, var(--fg) 54%, var(--bg));
+}
 .has-decision :is(.form-actions,.receipt-actions) .btn-primary { min-width: 148px; }
 .has-decision .btn-primary:disabled { opacity: 1; background: var(--bg-subtle); border-color: var(--line); color: var(--fg-2); }
 :root[data-theme-id=harbor-dark] .has-decision .btn-primary:enabled { background: #117469; color: #fff; }
 @media (max-width: 767.98px) {
-  .has-decision .answer-summary { display: none; }
   .has-decision :is(.form-actions,.receipt-actions) .btn-primary { flex: 1 0 auto; }
   .has-decision :is(.form-actions,.receipt-actions) .btn-secondary { min-width: 38%; }
 }
 .btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-fill) 92%, var(--fg)); opacity: 1; }
 .btn-primary:active:not(:disabled) { transform: translateY(1px); }
-.skipped-request { padding-block: 12px; }
+
 
 /* One answer record, followed by delivery and work status. */
 .answer-receipt:focus { outline: none; }
@@ -4921,6 +4963,8 @@ mark.find-mark.is-current {
 @media (max-width: 767.98px) {
   .detail-pane:has(.has-decision) { container-type: size; }
   .has-decision .request-surface { min-height: calc(100cqh - 8px); }
+  .has-decision .postbox-form { gap: 20px; }
+  .has-decision .form-brief { margin-bottom: 16px; }
   .has-decision :is(.thread-artifact-slot,.artifact-form,.postbox-form) {
     display: flex;
     flex: 1 0 auto;

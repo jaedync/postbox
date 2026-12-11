@@ -156,6 +156,13 @@ test("submitArtifactAnswers sends expected_rev and artifact_rev, handles 409 cur
   assert.equal(ok.approved_by, undefined);
   assert.equal(ok.approval, undefined);
 
+  await api.submitArtifactAnswers('art-form-1', {
+    server_rev: 4, artifact_rev: 2, answers: {}, feedback: 'Neither option.', allow_partial: true,
+    unanswered: ['forged'], human_confirmed: true,
+  });
+  assert.deepEqual(sent[1].body, {
+    expected_rev: 4, artifact_rev: 2, answers: {}, feedback: 'Neither option.', allow_partial: true,
+  });
   mode = "conflict";
   const conflict = await api.submitArtifactAnswers("art-form-1", {
     server_rev: 3,

@@ -1645,6 +1645,23 @@ test("conversations omit empty work, claims, and unrelated thread traffic withou
   });
 });
 
+test("a new form in an open agent conversation suspends replies until the answer arrives", () => {
+  withForumDOM(({ container, walk }) => {
+    const thread = {id:'q',title:'Plan',messages:[{id:1,author_handle:'qa',via:'agent',body:'Context',created_at:1}]};
+    const canReply = change => {
+      renderAgentsWorkspace(container, {threads:[{...thread,...change}],onPostForumReply:()=>{}});
+      return walk(container).some(n=>n.classList.contains('agent-forum-input'));
+    };
+    assert.equal(canReply({}),true);
+    const form = {artifact_kind:'form',artifact_id:'a'};
+    assert.equal(canReply(form),false);
+    const answered = {...form,delivery:{artifact_id:'a',stage:'sent'}};
+    assert.equal(canReply(answered),true);
+    assert.equal(canReply({...answered,record:{approval:{pending:true}}}),false);
+    assert.equal(canReply({...answered,artifact_id:'b'}),false);
+  });
+});
+
 test("adjacent authors share one heading, without crossing an audit or principal boundary", () => {
   withForumDOM(({ container, walk }) => {
     const now = new Date(2026, 7, 10, 12).getTime() / 1000;

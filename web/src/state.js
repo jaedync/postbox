@@ -114,12 +114,11 @@ export function createInitialState(overrides = {}) {
     afterSend: { tag: "Idle" },
     notice: { tag: "None" },
     palette: { tag: "Closed" },
-    skipped: [],
     drawerOpen: false,
     theme,
     themePreset: typeof overrides.themePreset === "string" && overrides.themePreset.trim()
       ? overrides.themePreset.trim()
-      : "warm-paper",
+      : "postmark",
     customTheme: overrides.customTheme || null,
     listWidth: clampListWidth(overrides.listWidth),
     viewer: null,
@@ -335,7 +334,7 @@ export function isRequest(thread) {
 }
 
 export function nextRequest(state, currentId) {
-  return visibleThreads(state).find(t => t.id !== currentId && isRequest(t) && !state.skipped.includes(t.id)) ?? null;
+  return visibleThreads(state).find(t => t.id !== currentId && isRequest(t)) ?? null;
 }
 
 export function visibleThreads(state) {
@@ -483,11 +482,7 @@ export function reduce(state, action) {
             };
           })
         : [];
-      const skipped = threads.filter(t => {
-        if (!state.skipped.includes(t.id) || !isRequest(t)) return false;
-        const prior = prevById.get(t.id);
-        return prior && prior.artifact_id === t.artifact_id && prior.artifact_rev === t.artifact_rev;
-      }).map(t => t.id);
+
       const heldId = heldThreadId(state);
       const afterSend =
         heldId && !threads.some((t) => t.id === heldId && t.trashed_at == null)
@@ -496,7 +491,6 @@ export function reduce(state, action) {
       const next = {
         ...state,
         threads,
-        skipped,
         afterSend,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
@@ -711,15 +705,6 @@ export function reduce(state, action) {
       };
     }
 
-    case "SKIP_REQUEST": {
-      const row = activeThreadOf(state);
-      if (row?.id !== action.id || !isRequest(row) || state.skipped.includes(row.id)) return state;
-      const skipped = [...state.skipped, row.id];
-      const moved = { ...state, skipped, afterSend: { tag: "Idle" } };
-      const next = nextRequest(moved, row.id);
-      if (next) return reduce(moved, { type: action.wide ? "SELECT_THREAD" : "OPEN_THREAD", id: next.id });
-      return reduce(moved, { type: "NAVIGATE_MAIL", filter: "inbox" });
-    }
 
     case "SELECT_THREAD": {
       if (!action.id) return state;
@@ -735,7 +720,6 @@ export function reduce(state, action) {
         afterSend,
         selectedIndex: idx,
         activeThreadId: action.id,
-        skipped: state.skipped.filter(id => id !== action.id),
         drawerOpen: false,
       };
     }
@@ -762,7 +746,6 @@ export function reduce(state, action) {
         lastMailFilter: nextFilter,
         afterSend,
         activeThreadId: action.id,
-        skipped: state.skipped.filter(id => id !== action.id),
         drawerOpen: false,
         palette: { tag: "Closed" },
         selectedIds: [],
@@ -922,7 +905,7 @@ export function reduce(state, action) {
       return {
         ...state,
         customTheme: scheme,
-        themePreset: scheme ? "custom" : state.themePreset === "custom" ? "warm-paper" : state.themePreset,
+        themePreset: scheme ? "custom" : state.themePreset === "custom" ? "postmark" : state.themePreset,
       };
     }
 

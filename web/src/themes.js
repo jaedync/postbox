@@ -201,7 +201,7 @@ export function detectAppearance(backgroundHex) {
 }
 
 // ---------------------------------------------------------------------------
-// 15 Curated Built-In Terminal Schemes (Exact Official Palettes)
+// Original Postbox palettes and curated terminal themes
 // ---------------------------------------------------------------------------
 
 function defineLicense({ spdx, author, copyright, upstream }) {
@@ -292,6 +292,18 @@ function defineScheme(raw) {
 }
 
 export const BUILTIN_THEMES = Object.freeze([
+  defineScheme({
+    id: "postmark-light", name: "Postmark Light", appearance: "light",
+    background: "#fffdf8", foreground: "#202238", cursor: "#242b49",
+    selectionBackground: "#e4e8ef", accent: "#ffb52e",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "postmark-dark", name: "Postmark Dark", appearance: "dark",
+    background: "#181a26", foreground: "#f8f4ea", cursor: "#e6eaf6",
+    selectionBackground: "#343e54", accent: "#ffbf46",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
   defineScheme({
     id: "harbor-light", name: "Harbor Light", appearance: "light",
     background: "#fbfcf9", foreground: "#142d2d", cursor: "#00675c",
@@ -564,6 +576,8 @@ export const BUILTIN_THEME_BY_ID = Object.freeze(
 
 const LICENSE_FAMILY_LABEL_BY_ID = Object.freeze(
   Object.assign(Object.create(null), {
+    "postmark-light": "Postbox Postmark",
+    "postmark-dark": "Postbox Postmark",
     "harbor-light": "Postbox Harbor",
     "harbor-dark": "Postbox Harbor",
     "honey-light": "Postbox Honey",
@@ -624,6 +638,7 @@ export const BUILTIN_THEME_LICENSES = buildThemeLicenseSummaries(BUILTIN_THEMES)
 
 export const THEME_PAIRS = Object.freeze(
   Object.assign(Object.create(null), {
+    postmark: Object.freeze({ light: "postmark-light", dark: "postmark-dark" }),
     harbor: Object.freeze({ light: "harbor-light", dark: "harbor-dark" }),
     honey: Object.freeze({ light: "honey-light", dark: "honey-dark" }),
     ink: Object.freeze({ light: "ink-light", dark: "ink-dark" }),
@@ -791,9 +806,13 @@ export function compileTerminalTheme(rawScheme) {
   const fg3 = ensureContrastDual(mixHex(fg, bg, isDark ? 0.34 : 0.35), bgSubtle, bg, 4.5);
 
   const accentBase = pickAccentColor(scheme);
-  const accentTint = mixHex(bg, accentBase, isDark ? 0.15 : 0.10);
-  const accent = ensureContrast(accentBase, bg, 3.0);
-  const accentInk = ensureContrastDual(accentBase, accentTint, bg, 4.5);
+  // Postmark uses amber for actions and ink for location. Do not turn text brown
+  // by forcing the action fill to pass a text contrast check on white paper.
+  const postmark = THEME_PAIRS.postmark[scheme.appearance] === scheme.id;
+  const selection = postmark ? scheme.cursor : accentBase;
+  const accentTint = postmark ? scheme.selectionBackground : mixHex(bg, selection, isDark ? 0.15 : 0.10);
+  const accent = ensureContrast(selection, bg, 3.0);
+  const accentInk = ensureContrastDual(selection, accentTint, bg, 4.5);
   const { fill: accentFill, onFill: accentOnFill } = pickFillPair(accentBase, bg, isDark);
 
   const agentBase = isDark ? scheme.ansi[14] : scheme.ansi[6];
@@ -1251,7 +1270,7 @@ const STRICT_HEX6_RE = /^#[0-9a-fA-F]{6}$/;
 
 export function resolveActiveTheme({
   mode = "system",
-  presetId = "warm-paper",
+  presetId = "postmark",
   customScheme = null,
   systemPrefersDark = false,
 } = {}) {
@@ -1291,7 +1310,7 @@ export function resolveActiveTheme({
   }
 
   if (!scheme) {
-    const defaultId = THEME_PAIRS["warm-paper"][effectiveAppearance];
+    const defaultId = THEME_PAIRS.postmark[effectiveAppearance];
     scheme = BUILTIN_THEME_BY_ID[defaultId];
     source = "builtin";
   }

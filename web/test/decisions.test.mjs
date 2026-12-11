@@ -21,30 +21,55 @@ test('eight requests precede the 32 newer informational items, only in Inbox', (
   assert.equal(nextRequest(inbox(queue.slice(0, 33)), 't-32'), null);
 });
 
-test('skip advances once per request, never answers, and leaves the skipped rows available', () => {
-  for (const wide of [true, false]) {
-    let s = inbox(queue);
-    if (!wide) s = reduce(s, {type:'OPEN_THREAD', id:'t-32'});
-    for (let i=32;i<40;i++) {
-      const id = 't-' + i;
-      assert.equal(s.activeThreadId, id);
-      const before = s.threads;
-      s = reduce(s, { type:'SKIP_REQUEST', id, wide });
-      assert.equal(s.threads, before);
-      assert.deepEqual(s.threads.map(t=>t.record), queue.map(t=>t.record));
-      assert.equal(visibleThreads(s).filter(isRequest).length, 8);
-      assert.equal(s.skipped.length, i-31);
-      s = reduce(s, {type:'THREADS_LOADED',threads:queue});
-      assert.equal(nextRequest(s,null)?.id, i === 39 ? undefined : 't-'+(i+1));
-    }
-    assert.equal(s.view.tag, 'Mail');
-    s = reduce(s, {type:wide?'SELECT_THREAD':'OPEN_THREAD',id:'t-32'});
-    assert.ok(!s.skipped.includes('t-32'));
-    assert.equal(nextRequest(s,'t-32'),null);
-    const changed=queue.map(t=>t.id==='t-33'?{...t,artifact_rev:9}:t);
-    s=reduce(s,{type:'THREADS_LOADED',threads:changed});
-    assert.equal(nextRequest(s,'t-32').id,'t-33');
+test('only the explicit override sends an incomplete answer, never a repeated submit or a stale review', async () => {
+  const {transitionSubmission: step} = await import('../src/decisions.js');
+  let mode = 'editing';
+  let seed = 73;
+  for (let i = 0; i < 1000; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const event = ['input','complete','incomplete','override','cancel','finish'][seed % 6];
+    const next = step(mode,event);
+    assert.ok(['editing','review','sending'].includes(next));
+    if (mode === 'sending') assert.equal(next,event === 'finish' ? 'editing' : 'sending');
+    else if (next === 'sending') assert.ok(event === 'complete' || (event === 'override' && mode === 'review'));
+    else if (event === 'incomplete') assert.equal(next,'review');
+    else if (event === 'input' || event === 'cancel') assert.equal(next,'editing');
+    mode = next;
   }
+  assert.equal(step(step('editing','incomplete'),'override'),'sending');
+});
+
+test('a submit override covers only unanswered required fields, never approval', () => {
+  const schema = { ...form, fields: [fields[0], {...fields[1],required:true}, fields[2],
+    {kind:'multi',id:'tags',required:true}, {kind:'scale',id:'score',required:true}] };
+  const input = {target:'No', why:'   ', ok:true, tags:[], score:0};
+  const feedback = 'Not this version.\nUse <draft> instead.';
+  const first = validateFormSubmission(schema,input,{feedback});
+  assert.deepEqual(first.errors.map(e=>e.field),['why','tags']);
+  assert.equal(first.payload,undefined);
+  const send = validateFormSubmission(schema,input,{feedback,allowPartial:true});
+  assert.equal(send.ok,true);
+  assert.deepEqual(send.payload,{ server_rev:5, artifact_rev:3, answers:{target:'No',ok:true,score:0},
+    feedback, allow_partial:true, human_confirmed:false });
+  const full = validateFormSubmission(schema,{...input,why:'later',tags:['start']},{feedback:'  ',allowPartial:true});
+  assert.equal(full.payload.allow_partial,undefined);
+  assert.equal(full.payload.feedback,undefined);
+  assert.equal(full.payload.human_confirmed,true);
+});
+
+test('free feedback stays separate from a named answer in drafts, edits and history', () => {
+  const request = { ...form, fields: [{kind:'text',id:'feedback',label:'Test outcome'}] };
+  const answers = {feedback:'Not ready'};
+  saveDraft(request, answers, 'Please retry.');
+  assert.equal(draftFor(request).feedback,'Please retry.');
+  assert.equal(draftFor({...request,artifact_rev:4}).feedback,undefined);
+  assert.deepEqual(draftFor(request).values,answers);
+  dropDrafts(request.id);
+  const raw = {artifact:{id:'a',kind:'form',current_rev:3},revision:{rev:3,payload:request}};
+  const saved = {answers,artifact_rev:3,feedback:'Try again',unanswered:['target'],created_at:20};
+  const loaded = normalizeArtifact(raw,{answersEnvelope:{server_rev:6,answers:[saved]}});
+  assert.equal(loaded.feedback,saved.feedback);
+  assert.deepEqual(loaded.unanswered,saved.unanswered);
 });
 
 test('an unread update and a delivered answer are not requests', () => {

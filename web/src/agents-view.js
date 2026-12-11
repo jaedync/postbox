@@ -5,6 +5,7 @@ import { createAvatarNode } from "./avatars.js";
 import { playDitherSend } from "./motion.js";
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
+import { canReplyToThread } from "./decisions.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ACTIVE_TIER_MAX_SECS = 300;
@@ -2099,6 +2100,10 @@ function updateForumHeading(headMain, topic) {
   headMain.append(people);
 }
 
+function canReplyToTopic(topic, callbacks) {
+  return topic.source === 'thread' && canReplyToThread(topic.thread) && typeof callbacks.onPostForumReply === 'function';
+}
+
 function renderForumTopicStage(
   stage,
   topic,
@@ -2155,7 +2160,7 @@ function renderForumTopicStage(
   stage.append(stream);
 
   let composer = null;
-  if (topic.source === "thread" && topic.thread && typeof callbacks.onPostForumReply === "function") {
+  if (canReplyToTopic(topic, callbacks)) {
     composer = renderForumComposer(topic.threadId, () => callbacks.onPostForumReply);
     stage.append(composer);
   }
@@ -2517,7 +2522,8 @@ export function renderAgentsWorkspace(
       buildForumRailContent(fs.rail, topics, activeTopic, selectedAgent, st.callbacks);
     }
     if (showStage && fs.stage) {
-      if (fs.stageCtrl?.topicKey === activeTopic.key) {
+      if (fs.stageCtrl?.topicKey === activeTopic.key &&
+          Boolean(fs.stageCtrl.composer) === canReplyToTopic(activeTopic, st.callbacks)) {
         const headingSig = JSON.stringify([activeTopic.title, activeTopic.participants]);
         if (fs.stageCtrl.headingSig !== headingSig) {
           updateForumHeading(fs.stageCtrl.headMain, activeTopic);
