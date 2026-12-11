@@ -1,0 +1,317 @@
+use super::*;
+use axum::body::Body;
+use postbox_core::{Command, Config, Principal, Target};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tower::ServiceExt;
+use web_push_native::jwt_simple::prelude::{ECDSAP256PublicKeyLike, NoCustomClaims};
+use web_push_native::p256::{elliptic_curve::Generate, SecretKey};
+
+const ENDPOINT: &str = "https://fcm.googleapis.com/fcm/send/opaque-device-id";
+const SUBJECT: &str = "mailto:admin@example.org";
+const AUTH: [u8; 16] = [7; 16];
+
+fn config() -> ConfigKeys {
+    let pair = ES256KeyPair::generate();
+    ConfigKeys::parse("owner", SUBJECT, &public_key(&pair), &B64::encode_string(&pair.to_bytes())).unwrap()
+}
+
+fn subscription(device: &SecretKey) -> Value {
+    json!({
+        "endpoint": ENDPOINT,
+        "p256dh": B64::encode_string(&device.public_key().to_sec1_bytes()),
+        "auth_key": B64::encode_string(&AUTH)
+    })
+}
+
+#[test]
+fn config_rejects_incomplete_and_mismatched_keys() {
+    let pair = ES256KeyPair::generate();
+    let secret = B64::encode_string(&pair.to_bytes());
+    let public = public_key(&pair);
+    for (owner, subject, key, scalar) in [
+        ("", SUBJECT, public.as_str(), secret.as_str()),
+        ("owner", "", &public, &secret),
+        ("owner", "mailto:invalid", &public, &secret),
+        ("owner", "mailto:a@example.org\r\n", &public, &secret),
+        ("owner", SUBJECT, "", &secret),
+        ("owner", SUBJECT, &public, ""),
+        ("owner", SUBJECT, &public, "not-a-key"),
+        ("owner", SUBJECT, &public_key(&ES256KeyPair::generate()), &secret),
+    ] {
+        assert!(ConfigKeys::parse(owner, subject, key, scalar).is_none());
+    }
+}
+
+#[test]
+fn endpoint_allowlist_rejects_authority_and_path_confusion() {
+    for url in [ENDPOINT, "https://updates.push.services.mozilla.com/wpush/v2/token-1_", "https://web.push.apple.com/Qwerty123"] {
+        assert!(endpoint(url).is_some());
+    }
+    for url in ["http://fcm.googleapis.com/fcm/send/token", "https://localhost/path", "https://[::1]/", "https://fcm.googleapis.com.evil.example/fcm/send/token", "https://fcm.googleapis.com@evil.example/fcm/send/token", "https://fcm.googleapis.com:8443/fcm/send/token", "https://fcm.googleapis.com/fcm/send/../path", "https://fcm.googleapis.com/fcm/send/", "https://fcm.googleapis.com/other", "https://web.push.apple.com/%2e%2e", "https://web.push.apple.com/id?x", "https://web.push.apple.com/id#x", "https://web.push.apple.com/id\\more"] {
+        assert!(endpoint(url).is_none(), "{url}");
+    }
+    assert!(endpoint(&format!("{ENDPOINT}{}", "a".repeat(2048))).is_none());
+}
+
+struct Fake {
+    sent: mpsc::UnboundedSender<Request<Vec<u8>>>,
+    status: StatusCode,
+}
+
+impl Transport for Fake {
+    fn send(&self, req: Request<Vec<u8>>) -> BoxFuture<'_, Result<StatusCode, ()>> {
+        Box::pin(async move {
+            self.sent.send(req).unwrap();
+            Ok(self.status)
+        })
+    }
+}
+
+struct Fixture {
+    state: Arc<AppState>,
+    human: String,
+    agent: String,
+    other: String,
+    device: SecretKey,
+    tid: String,
+    sent: mpsc::UnboundedReceiver<Request<Vec<u8>>>,
+}
+
+impl Fixture {
+    fn new(status: StatusCode) -> Self {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let (_, human) = store.issue_scoped_token("human", "owner", "one", 1).unwrap();
+        let (_, other) = store.issue_scoped_token("human", "other", "two", 1).unwrap();
+        let (_, agent) = store.issue_scoped_token("agent", "worker", "agent", 1).unwrap();
+        let tid = store.create_thread("approval", "Private title", Store::target_any(), [], 1).unwrap().id;
+        let mut state = AppState::new(store);
+        let (tx, sent) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut state).unwrap().push = Some(Service::new(config(), Arc::new(Fake { sent: tx, status })));
+        Self { state, human, other, agent, tid, device: SecretKey::generate(), sent }
+    }
+
+    async fn req(&self, token: &str, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder().method(method).uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())).unwrap();
+        let resp = crate::router(self.state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn enroll(&self) -> String {
+        let (status, body) = self.req(&self.human, "POST", "/api/push/subscriptions", subscription(&self.device)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        body["id"].as_str().unwrap().into()
+    }
+
+    async fn ask(&self) {
+        for action in ["claim", "ask_human"] {
+            let (status, _) = self.req(&self.agent, "POST", &format!("/api/threads/{}/command", self.tid), json!({"action":action})).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+
+    async fn drain(&self) {
+        let service = self.state.push.as_ref().unwrap();
+        let _all = service.outstanding.acquire_many(MAX_OUTSTANDING).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disabled_and_other_humans_cannot_enroll() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    for disabled in [false, true] {
+        let token = if disabled {
+            Arc::get_mut(&mut f.state).unwrap().push = None;
+            &f.human
+        } else { &f.other };
+        let (_, info) = f.req(token, "GET", "/api/push/vapid-public-key", Value::Null).await;
+        assert_eq!(info, json!({"enabled":false,"public_key":null}));
+        let (status, _) = f.req(token, "POST", "/api/push/subscriptions", subscription(&f.device)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    f.ask().await;
+    assert!(f.sent.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn reject_bad_keys_and_endpoints_without_echoing_inputs() {
+    let f = Fixture::new(StatusCode::CREATED);
+    for (field, bad) in [("endpoint", "https://example.org/private".to_owned()), ("auth_key", "wrong-key".to_owned()), ("p256dh", B64::encode_string(&[4u8;65])), ("p256dh", "not-valid".to_owned())] {
+        let mut input = subscription(&f.device);
+        input[field] = json!(bad);
+        let (status, body) = f.req(&f.human, "POST", "/api/push/subscriptions", input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!body.to_string().contains(&bad));
+    }
+}
+
+#[tokio::test]
+async fn burst_keeps_one_notification_per_pending_request_when_all_workers_are_busy() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    f.enroll().await;
+    let busy = Arc::clone(&f.state.push.as_ref().unwrap().slots)
+        .acquire_many_owned(MAX_BATCHES).await.unwrap();
+    let mut expected = std::collections::BTreeSet::new();
+    for n in 0..100 {
+        f.tid = f.state.store.lock().unwrap()
+            .create_thread(&format!("request-{n}"), "Decision", Store::target_any(), [], 1)
+            .unwrap().id;
+        expected.insert(f.tid.clone());
+        f.ask().await;
+    }
+    assert!(f.sent.try_recv().is_err());
+    drop(busy);
+    f.drain().await;
+    while let Ok(request) = f.sent.try_recv() {
+        let body = web_push_native::decrypt(request.into_body(), &f.device, &AUTH).unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert!(expected.remove(payload["thread_id"].as_str().unwrap()));
+    }
+    assert_eq!(expected.len(), 0, "undelivered pending requests");
+}
+
+#[tokio::test]
+async fn signed_and_encrypted_only_for_new_human_requests() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    assert_eq!(f.enroll().await, f.enroll().await);
+    let (status, _) = f.req(&f.agent, "POST", &format!("/api/threads/{}/messages", f.tid), json!({"kind":"comment","body":"private message"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    f.drain().await;
+    assert!(f.sent.try_recv().is_err());
+    f.ask().await;
+    f.drain().await;
+    let request = f.sent.try_recv().unwrap();
+    assert!(f.sent.try_recv().is_err());
+    assert_eq!(request.method(), "POST");
+    assert_eq!(request.uri(), ENDPOINT);
+    assert_eq!(request.headers()["content-encoding"], "aes128gcm");
+    assert_eq!(request.headers()["ttl"], "60");
+    let auth = request.headers()["authorization"].to_str().unwrap();
+    let (jwt, key) = auth.strip_prefix("vapid t=").unwrap().split_once(", k=").unwrap();
+    let config = &f.state.push.as_ref().unwrap().keys;
+    assert_eq!(key, config.public);
+    let claims = config.pair.public_key().verify_token::<NoCustomClaims>(jwt, None).unwrap();
+    assert_eq!(claims.subject.as_deref(), Some(SUBJECT));
+    assert_eq!(serde_json::to_value(claims).unwrap()["aud"], "https://fcm.googleapis.com");
+    let payload = web_push_native::decrypt(request.into_body(), &f.device, &AUTH).unwrap();
+    let value: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(value, json!({"thread_id": f.tid, "url": format!("/#thread/{}", f.tid)}));
+}
+
+#[tokio::test]
+async fn gone_expires_but_failure_does_not_duplicate_or_drop_subscription() {
+    for status in [StatusCode::NOT_FOUND, StatusCode::GONE, StatusCode::TOO_MANY_REQUESTS, StatusCode::INTERNAL_SERVER_ERROR] {
+        let mut f = Fixture::new(status);
+        let id = f.enroll().await;
+        f.ask().await;
+        f.drain().await;
+        assert!(f.sent.try_recv().is_ok());
+        {
+            let mut store = f.state.store.lock().unwrap();
+            assert!(store.reserve_pushes(&f.tid, "owner").unwrap().is_empty());
+        }
+        let path = format!("/api/push/subscriptions/{id}");
+        let (result, _) = f.req(&f.human, "DELETE", &path, Value::Null).await;
+        assert_eq!(result, if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) { StatusCode::NOT_FOUND } else { StatusCode::OK });
+    }
+}
+
+#[tokio::test]
+async fn duplicate_events_same_second_reasks_and_stale_jobs() {
+    let f = Fixture::new(StatusCode::CREATED);
+    f.enroll().await;
+    let mut store = f.state.store.lock().unwrap();
+    let human = Principal::Human { id: "owner".into() };
+    let agent = Principal::Agent { id: "worker".into() };
+    let mut old = Vec::new();
+    let at = now_secs();
+    for iteration in 0..8 {
+        if iteration != 0 {
+            store.apply_command(&f.tid, &Command::HumanHandoff { principal: human.clone(), next_target: Target::Any }, &human, at).unwrap();
+        }
+        store.apply_command(&f.tid, &Command::AgentClaim { agent: "worker".into() }, &agent, at).unwrap();
+        assert!(store.reserve_pushes(&f.tid, "owner").unwrap().is_empty());
+        store.apply_command(&f.tid, &Command::AgentAskHuman { agent: "worker".into() }, &agent, at).unwrap();
+        assert!(store.reserve_pushes(&f.tid, "other").unwrap().is_empty());
+        let mut jobs = store.reserve_pushes(&f.tid, "owner").unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.pop().unwrap();
+        assert!(store.push_target(&job).unwrap().is_some());
+        assert!(store.reserve_pushes(&f.tid, "owner").unwrap().is_empty());
+        for previous in old.iter().rev() {
+            assert!(store.push_target(previous).unwrap().is_none());
+        }
+        old.push(job);
+        store.apply_command(&f.tid, &Command::HumanApprove { principal: human.clone() }, &human, at).unwrap();
+        assert!(store.push_target(old.last().unwrap()).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn revocation_or_decision_before_worker_runs_cancels_delivery() {
+    for revoke in [true, false] {
+        let mut f = Fixture::new(StatusCode::CREATED);
+        f.enroll().await;
+        f.ask().await;
+        {
+            let mut store = f.state.store.lock().unwrap();
+            if revoke {
+                let id = store.authenticate_scoped(&f.human).unwrap().id;
+                store.revoke_token(&id, now_secs()).unwrap();
+            } else {
+                let human = Principal::Human { id: "owner".into() };
+                store.apply_command(&f.tid, &Command::HumanApprove { principal: human.clone() }, &human, now_secs()).unwrap();
+            }
+        }
+        f.drain().await;
+        assert!(f.sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn cookie_enrollment_requires_same_origin_proof() {
+    let f = Fixture::new(StatusCode::CREATED);
+    for (site, expected) in [("cross-site", StatusCode::FORBIDDEN), ("same-origin", StatusCode::CREATED)] {
+        let req = Request::builder().method("POST").uri("/api/push/subscriptions")
+            .header("cookie", format!("postbox_session={}", f.human))
+            .header("sec-fetch-site", site)
+            .header("content-type", "application/json")
+            .body(Body::from(subscription(&f.device).to_string())).unwrap();
+        let resp = crate::router(f.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected, "{site}");
+    }
+}
+
+#[tokio::test]
+async fn transport_error_and_disabled_service_send_nothing_twice() {
+    struct Broken(mpsc::UnboundedSender<()>);
+    impl Transport for Broken {
+        fn send(&self, _req: Request<Vec<u8>>) -> BoxFuture<'_, Result<StatusCode, ()>> {
+            Box::pin(async move {
+                self.0.send(()).unwrap();
+                Err(())
+            })
+        }
+    }
+    let mut f = Fixture::new(StatusCode::CREATED);
+    let id = f.enroll().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    Arc::get_mut(&mut f.state).unwrap().push.as_mut().unwrap().transport = Arc::new(Broken(tx));
+    f.ask().await;
+    f.drain().await;
+    assert!(calls.try_recv().is_ok());
+    assert!(calls.try_recv().is_err());
+    // The subscription stays after a transport error, and the same request is not sent again.
+    let service = f.state.push.as_ref().unwrap();
+    service.notify(f.state.clone(), f.tid.clone());
+    f.drain().await;
+    assert!(calls.try_recv().is_err());
+    let (status, _) = f.req(&f.human, "DELETE", &format!("/api/push/subscriptions/{id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+}

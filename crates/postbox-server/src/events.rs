@@ -143,6 +143,8 @@ impl SubscriptionTarget {
     }
 }
 
+pub use postbox_store::artifacts::GateDecision;
+
 /// Closed response event payload emitted into [`EventJournal`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -154,6 +156,10 @@ pub enum ResponseEventKind {
         via: String,
         principal_id: String,
         server_rev: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_rev: Option<u64>,
+        #[serde(default)]
+        gate_decision: GateDecision,
         answers: BTreeMap<String, serde_json::Value>,
     },
     ThreadReply {
@@ -351,6 +357,16 @@ impl Drop for AskWatcherGuard {
 /// Durable persistence hook for advancing the monotonic event journal sequence counter.
 pub trait EventSeqPersister: Send + Sync {
     fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String>;
+
+    fn persist_event(&self, seq: u64, at: u64, _event: &ResponseEventKind) -> Result<(), String> {
+        self.persist_seq(seq, at)
+    }
+
+    fn earlier_answers(
+        &self, _target: &SubscriptionTarget, _since: u64, _through: u64, _limit: usize,
+    ) -> Result<Vec<SequencedEvent>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// Active subscription handle created by [`EventJournal::subscribe`].
@@ -515,7 +531,7 @@ impl EventJournal {
             inner.next_seq
         };
         if let Some(ref persister) = self.persister
-            && let Err(err) = persister.persist_seq(seq, at)
+            && let Err(err) = persister.persist_event(seq, at, &event)
         {
             tracing::error!(seq, error = %err, "failed to persist monotonic event_seq");
         }
@@ -562,7 +578,9 @@ impl EventJournal {
             .expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
         let head = inner.next_seq.saturating_sub(1);
-        let (replayed, initial_cursor, cursor_reset) = match since {
+        let through = inner.buffer.front().map_or(head, |ev| ev.seq.saturating_sub(1));
+        let capacity = inner.capacity;
+        let (mut replayed, mut initial_cursor, cursor_reset) = match since {
             Some(cursor) if cursor > head => (VecDeque::new(), head, true),
             Some(cursor) => {
                 let matches: VecDeque<SequencedEvent> = inner
@@ -577,6 +595,23 @@ impl EventJournal {
             None => (VecDeque::new(), head, false),
         };
         drop(inner);
+
+        // The receiver is already attached. Read only the missing prefix, with no journal
+        // lock during database access. Live and buffered records cannot overlap this range.
+        if let (Some(cursor), Some(store)) = (since, &self.persister)
+            && cursor < through
+        {
+            match store.earlier_answers(&target, cursor, through, capacity) {
+                Ok(earlier) if !earlier.is_empty() => {
+                    initial_cursor = cursor;
+                    for event in earlier.into_iter().rev() {
+                        replayed.push_front(event);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "failed to recover form answer history"),
+            }
+        }
 
         JournalSubscription {
             target,
@@ -753,11 +788,13 @@ pub async fn wait_handler(
                 let agent_pid =
                     crate::federation::resolve_effective_principal_key(principal_id, effective_peer);
                 let at = crate::now_secs();
-                let form_answered_tid = match &event.event {
+                let answer = match &event.event {
                     ResponseEventKind::FormAnswered {
                         thread_id: Some(tid),
+                        artifact_id,
+                        server_rev,
                         ..
-                    } => Some(tid.clone()),
+                    } => Some((tid, artifact_id, *server_rev)),
                     _ => None,
                 };
                 let event_tid = match &event.event {
@@ -779,11 +816,13 @@ pub async fn wait_handler(
                         .upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
                         .ok();
                     let _ = store.record_principal_activity(&agent_pid, at);
-                    let delivery = match (form_answered_tid.as_deref(), handle.as_deref()) {
-                        (Some(tid), Some(h)) => store
-                            .mark_delivery_delivered(tid, &agent_pid, h, at)
-                            .ok()
-                            .flatten(),
+                    let delivery = match (answer, handle.as_deref()) {
+                        (Some((tid, aid, rev)), Some(h)) => store
+                            .mark_delivery_delivered(tid, aid, rev, &agent_pid, h, at)
+                            .unwrap_or_else(|err| {
+                                tracing::warn!(%err, "could not record form delivery");
+                                None
+                            }),
                         _ => None,
                     };
                     (delivery, handle)
@@ -794,7 +833,7 @@ pub async fn wait_handler(
                     state.sync_registered_peer_handle(peer_header, principal_id, handle, at);
                 }
                 state.broadcast_peer_activity_for(event_tid, resolved_handle, at);
-                if let (Some(tid), Some(delivery)) = (form_answered_tid, updated) {
+                if let (Some((tid, _, _)), Some(delivery)) = (answer, updated) {
                     state.event_journal.publish(
                         ResponseEventKind::DeliveryUpdated {
                             thread_id: tid.clone(),
@@ -805,7 +844,7 @@ pub async fn wait_handler(
                     );
                     let _ = state.events.send(HubEvent {
                         kind: "thread_updated".into(),
-                        thread_id: Some(tid),
+                        thread_id: Some(tid.clone()),
                         phase: None,
                         actor_handle: None,
                         deliveries: Vec::new(),
@@ -1044,6 +1083,8 @@ mod tests {
                 thread_id: Some("thr-1".into()),
                 via: "human".into(),
                 principal_id: "owner".into(),
+                artifact_rev: Some(1),
+                gate_decision: GateDecision::Unchanged,
                 server_rev: 1,
                 answers: BTreeMap::from([("ok".into(), serde_json::json!(true))]),
             },
@@ -1359,6 +1400,8 @@ mod tests {
                 thread_id: None,
                 via: "human".into(),
                 principal_id: "owner".into(),
+                artifact_rev: Some(1),
+                gate_decision: GateDecision::Unchanged,
                 server_rev: 1,
                 answers: BTreeMap::new(),
             },
@@ -1380,6 +1423,8 @@ mod tests {
                 thread_id: None,
                 via: "human".into(),
                 principal_id: "owner".into(),
+                artifact_rev: Some(1),
+                gate_decision: GateDecision::Unchanged,
                 server_rev: 2,
                 answers: BTreeMap::new(),
             },
@@ -1393,6 +1438,8 @@ mod tests {
                 thread_id: None,
                 via: "human".into(),
                 principal_id: "owner".into(),
+                artifact_rev: Some(1),
+                gate_decision: GateDecision::Unchanged,
                 server_rev: 1,
                 answers: BTreeMap::from([("ok".into(), serde_json::json!(true))]),
             },
@@ -1424,6 +1471,8 @@ mod tests {
                 thread_id: None,
                 via: "human".into(),
                 principal_id: "owner".into(),
+                artifact_rev: Some(1),
+                gate_decision: GateDecision::Unchanged,
                 server_rev: 3,
                 answers: BTreeMap::new(),
             },
@@ -1455,6 +1504,8 @@ mod tests {
                         thread_id: None,
                         via: "human".into(),
                         principal_id: "owner".into(),
+                        artifact_rev: Some(1),
+                        gate_decision: GateDecision::Unchanged,
                         server_rev: i,
                         answers: BTreeMap::from([("n".into(), serde_json::json!(i))]),
                     },

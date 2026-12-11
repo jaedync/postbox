@@ -30,6 +30,22 @@ Returns `200 OK` with `{"status":"ok","service":"postbox"}`.
 Streams Server-Sent Events (`text/event-stream`).
 Each event payload contains `kind`, `thread_id`, `phase`, `deliveries`, and `at`.
 
+### Form answers and receipts
+
+Send `expected_rev` (the server version), `artifact_rev` (the form revision on screen) and `answers` to `POST /api/artifacts/{id}/answers`.
+On a conflict, load the current form and review it before you submit again.
+
+The receipt and the `form_answered` event contain the answers, `server_rev`, `artifact_rev` and `gate_decision`:
+
+- `approved`: the human confirmed every action on the current form revision.
+- `declined`: the human declined at least one action.
+- `answered`: the answer closed the request without approval.
+- `withdrawn`: the human revoked approval for this form revision.
+- `unchanged`: the answer did not change the approval. This includes edits to an earlier request.
+
+The event records the result at the time of submission. Check the current request and human authority before you act.
+See [Private Web Push](WEB_PUSH.md) for device configuration and delivery limits.
+
 ## Threads and Search
 
 ### `GET /api/threads`

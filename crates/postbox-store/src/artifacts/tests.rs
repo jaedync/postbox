@@ -84,21 +84,40 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].source_kind, "comment");
 
+    let token = |store: &mut Store, principal: &Principal| {
+        let raw = store.issue_token(principal, "browser", 129).unwrap();
+        store.authenticate_scoped(&raw).unwrap()
+    };
+    let owner = token(&mut store, &human);
+    let worker = token(&mut store, &agent);
     let sub = store
         .upsert_push_subscription(
             "https://push.example.org/sub/1",
             "p256dh-key",
             "auth-secret",
             Some("PostboxTest/1.0"),
-            &human,
+            &owner,
             130,
         )
         .unwrap();
     assert!(matches!(
-        store.delete_push_subscription(&sub.id, &agent),
+        store.delete_push_subscription(&sub.id, &worker),
         Err(ArtifactStoreError::Forbidden(_))
     ));
-    store.delete_push_subscription(&sub.id, &human).unwrap();
+    let other = token(&mut store, &Principal::Human { id: "other".into() });
+    assert!(matches!(
+        store.upsert_push_subscription(&sub.endpoint, "other", "other", None, &other, 131),
+        Err(ArtifactStoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.delete_push_subscription(&sub.id, &other),
+        Err(ArtifactStoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.upsert_push_subscription(&sub.endpoint, "agent", "agent", None, &worker, 132),
+        Err(ArtifactStoreError::Forbidden(_))
+    ));
+    store.delete_push_subscription(&sub.id, &owner).unwrap();
 }
 
 #[test]

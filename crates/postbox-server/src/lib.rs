@@ -32,6 +32,7 @@ pub mod federation;
 pub mod forum_api;
 pub mod liveness;
 pub mod password_auth;
+mod push;
 pub mod trash_api;
 pub mod web_assets;
 
@@ -41,14 +42,6 @@ pub mod web_assets;
 pub enum ServerMode {
     Local,
     Hub,
-}
-
-/// Optional Web Push VAPID public key read from `POSTBOX_VAPID_PUBLIC_KEY`.
-pub fn vapid_public_key_from_env() -> Option<String> {
-    std::env::var("POSTBOX_VAPID_PUBLIC_KEY")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
 }
 
 pub fn now_secs() -> u64 {
@@ -135,6 +128,45 @@ impl events::EventSeqPersister for StoreEventSeqPersister {
             .map(|_| ())
             .map_err(|err| err.to_string())
     }
+
+    fn persist_event(&self, seq: u64, at: u64, event: &events::ResponseEventKind) -> Result<(), String> {
+        let events::ResponseEventKind::FormAnswered { artifact_id, server_rev, gate_decision, .. } = event else {
+            return self.persist_seq(seq, at);
+        };
+        self.store.lock().map_err(|_| "store mutex poisoned".to_string())?
+            .index_answer_event(seq, at, artifact_id, *server_rev, *gate_decision)
+            .map_err(|err| err.to_string())
+    }
+
+    fn earlier_answers(
+        &self, target: &events::SubscriptionTarget, since: u64, through: u64, limit: usize,
+    ) -> Result<Vec<events::SequencedEvent>, String> {
+        use postbox_store::artifacts::AnswerTarget;
+        let filter = match target {
+            events::SubscriptionTarget::Artifact { artifact_id } => AnswerTarget::Artifact(artifact_id),
+            events::SubscriptionTarget::Thread { thread_id } => AnswerTarget::Thread(thread_id),
+            _ => return Ok(Vec::new()),
+        };
+        let rows = self.store.lock().map_err(|_| "store mutex poisoned".to_string())?
+            .replay_answers(filter, since, through, limit).map_err(|err| err.to_string())?;
+        Ok(rows.into_iter().map(|row| {
+            let answer = row.answer;
+            events::SequencedEvent {
+                seq: row.seq,
+                at: answer.created_at,
+                event: events::ResponseEventKind::FormAnswered {
+                    artifact_id: answer.artifact_id,
+                    thread_id: row.thread_id,
+                    via: answer.via,
+                    principal_id: answer.principal_id,
+                    server_rev: answer.server_rev,
+                    artifact_rev: Some(answer.artifact_rev),
+                    gate_decision: row.gate_decision,
+                    answers: answer.answers,
+                },
+            }
+        }).collect())
+    }
 }
 
 pub struct AppState {
@@ -149,6 +181,8 @@ pub struct AppState {
     pub mode: ServerMode,
     pub started_at: u64,
     pub(crate) last_handle_sweep_at: AtomicU64,
+    /// Private Web Push. `None` unless the full push configuration is valid.
+    pub(crate) push: Option<push::Service>,
 }
 
 impl AppState {
@@ -222,6 +256,7 @@ impl AppState {
             mode,
             started_at: now,
             last_handle_sweep_at: AtomicU64::new(now),
+            push: push::Service::from_env(),
         })
     }
 
@@ -701,6 +736,7 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
             (StatusCode::FORBIDDEN, err.to_string())
         }
         StoreError::Transition(_)
+        | StoreError::StaleDelivery
         | StoreError::TokenAlreadyRevoked(_)
         | StoreError::HumanTokenAlreadyExists
         | StoreError::Trash(_) => (StatusCode::CONFLICT, err.to_string()),
@@ -1050,6 +1086,9 @@ async fn post_command(
         let outcome = store
             .apply_command(&id, &cmd, &effective, at)
             .map_err(map_store_err)?;
+        if let (Command::AgentAskHuman { .. }, Some(push)) = (&cmd, state.push.as_ref()) {
+            push.notify(Arc::clone(&state), id.clone());
+        }
         let delivery_update = if let Command::AgentClaim { ref agent } = cmd {
             let handle = match synced_handle.as_deref() {
                 Some(h) => h.to_string(),

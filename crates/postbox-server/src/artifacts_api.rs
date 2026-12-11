@@ -22,11 +22,12 @@ use postbox_store::artifacts::{
     AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput,
 };
 use postbox_store::{
-    ActivityKind, ActivityStatus, DeliveryView, NewActivity, StoreError,
+    form_consent, ActivityKind, ActivityStatus, FormConsent, NewActivity,
+    StoreError,
 };
 use serde::Deserialize;
 
-use crate::events::ResponseEventKind;
+use crate::events::{GateDecision, ResponseEventKind};
 use crate::{now_secs, AppState, HubEvent};
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -238,14 +239,6 @@ struct GalleryDecideBody {
 #[derive(Deserialize)]
 struct CardQuery {
     format: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CreatePushSubscriptionBody {
-    endpoint: String,
-    p256dh: String,
-    auth_key: String,
-    user_agent: Option<String>,
 }
 
 async fn publish_artifact(
@@ -511,37 +504,11 @@ fn format_form_answer_summary(
     lines.join("\n")
 }
 
-fn form_has_rejected_confirm(
-    payload: &serde_json::Value,
-    answers: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> bool {
-    let Some(fields) = payload.get("fields").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    for field in fields {
-        let ftype = field
-            .get("type")
-            .or_else(|| field.get("kind"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if ftype != "confirm" {
-            continue;
-        }
-        let Some(fid) = field.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if matches!(answers.get(fid), Some(serde_json::Value::Bool(false))) {
-            return true;
-        }
-    }
-    false
-}
-
 struct ThreadFormCompletion {
+    thread: serde_json::Value,
     thread_id: String,
     phase: String,
     deliveries: Vec<DeliveryEvent>,
-    delivery: DeliveryView,
 }
 
 async fn post_answers(
@@ -552,6 +519,9 @@ async fn post_answers(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = auth_principal(&state, &headers)?;
     let at = now_secs();
+    // Consent needs a revision binding: the client must name the revision it showed.
+    let rev_bound = body.expected_artifact_rev.is_some();
+    let mut gate_decision = GateDecision::Unchanged;
     let (stored, thread_id, completion) = {
         let mut store = lock_store(&state)?;
         let stored = store
@@ -570,97 +540,142 @@ async fn post_answers(
         let mut completion: Option<ThreadFormCompletion> = None;
         if matches!(principal, Principal::Human { .. })
             && let Some(ref tid) = thread_id
+            && let Ok(before_thread) = store.get_thread(tid)
         {
-            let delivery = store
-                .mark_delivery_sent(tid, &stored.artifact_id, at)
-                .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let (title, payload) = match fetched.as_ref() {
+                Some(a) => (a.artifact.title.as_str(), &a.revision.payload),
+                None => ("Form", &serde_json::Value::Null),
+            };
+            let internal = |e: StoreError| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            // An answer decides the pending gate only when it is in the gate's scope: the
+            // newest live form of the thread, at a version that had no human answer before
+            // the gate opened. Only explicit `true` on every confirm field, with the
+            // revision binding, is consent. Every other in-scope answer closes the gate as a
+            // plain answer or a decline. Out-of-scope answers leave the gate pending.
+            let consent = if fetched.is_some() {
+                form_consent(payload, &stored.answers)
+            } else {
+                FormConsent::NoConsent
+            };
+            let gate_pending = before_thread.record.approval.pending;
+            let in_scope = store
+                .answer_in_gate_scope(tid, &stored.artifact_id, stored.artifact_rev, stored.id)
+                .map_err(internal)?;
+            let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
+            let mut deliveries = Vec::new();
 
-            if let Ok(before_thread) = store.get_thread(tid) {
-                let (title, payload) = match fetched.as_ref() {
-                    Some(a) => (a.artifact.title.as_str(), &a.revision.payload),
-                    None => ("Form", &serde_json::Value::Null),
+            if gate_pending && in_scope {
+                let explicit_consent = rev_bound && consent == FormConsent::Approved;
+                let gate_cmd = if explicit_consent {
+                    Command::HumanApprove {
+                        principal: principal.clone(),
+                    }
+                } else {
+                    Command::HumanAnswer {
+                        principal: principal.clone(),
+                    }
                 };
-                let confirm_rejected = form_has_rejected_confirm(payload, &stored.answers);
-                let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
-                let mut approval_cleared = false;
-                let mut deliveries = Vec::new();
-
-                if !confirm_rejected {
-                    match store.apply_command(
-                        tid,
-                        &Command::HumanApprove {
-                            principal: principal.clone(),
-                        },
-                        &principal,
-                        at,
-                    ) {
-                        Ok(out) => {
-                            approval_cleared = true;
-                            deliveries.extend(out.deliveries);
-                        }
-                        Err(StoreError::Transition(TransitionError::InvalidState)) => {}
-                        Err(e) => {
-                            return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                match store.apply_command(tid, &gate_cmd, &principal, at) {
+                    Ok(out) => {
+                        gate_decision = match consent {
+                            FormConsent::Approved if rev_bound => GateDecision::Approved,
+                            FormConsent::Declined => GateDecision::Declined,
+                            _ => GateDecision::Answered,
+                        };
+                        deliveries.extend(out.deliveries);
+                        if explicit_consent {
+                            store
+                                .record_approval_scope(tid, &stored.artifact_id, stored.artifact_rev)
+                                .map_err(internal)?;
                         }
                     }
+                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                    Err(e) => return Err(internal(e)),
                 }
-
-                if was_inbox || approval_cleared {
-                    match store.apply_command(
-                        tid,
-                        &Command::HumanHandoff {
-                            principal: principal.clone(),
-                            next_target: Target::Any,
-                        },
-                        &principal,
-                        at,
-                    ) {
-                        Ok(out) => deliveries.extend(out.deliveries),
-                        Err(StoreError::Transition(TransitionError::InvalidState)) => {}
-                        Err(e) => {
-                            return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-                        }
+            } else if !gate_pending
+                && before_thread.record.approval.approved_by.is_some()
+                && consent != FormConsent::Approved
+                && store.approval_scope(tid).map_err(internal)?
+                    == Some((stored.artifact_id.clone(), stored.artifact_rev))
+            {
+                // A later answer on the approved form version that is not explicit consent
+                // withdraws the earlier consent.
+                match store.apply_command(
+                    tid,
+                    &Command::HumanRevoke {
+                        principal: principal.clone(),
+                    },
+                    &principal,
+                    at,
+                ) {
+                    Ok(out) => {
+                        gate_decision = GateDecision::Withdrawn;
+                        deliveries.extend(out.deliveries);
                     }
+                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                    Err(e) => return Err(internal(e)),
                 }
-
-                let summary_body = format_form_answer_summary(title, payload, &stored.answers);
-                if let Err(e) = store.append_message(tid, &principal, "form_answer", &summary_body, at)
-                    && !matches!(e, StoreError::ThreadNotFound(_))
-                {
-                    return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-                }
-                let _ = store.record_activity(NewActivity {
-                    kind: ActivityKind::FormAnswered,
-                    correlation_id: Some(stored.artifact_id.clone()),
-                    from_peer: stored.principal_id.clone(),
-                    from_handle: "you".to_string(),
-                    to_peer: None,
-                    to_handle: None,
-                    thread_id: Some(tid.clone()),
-                    thread_title: Some(before_thread.title.clone()),
-                    body: summary_body,
-                    status: ActivityStatus::Sent,
-                    latency_ms: None,
-                    created_at: at,
-                });
-
-                let phase = store
-                    .get_thread(tid)
-                    .ok()
-                    .and_then(|t| {
-                        serde_json::to_value(&t.record.state)
-                            .ok()
-                            .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from))
-                    })
-                    .unwrap_or_else(|| "waiting_agent".to_string());
-
-                completion = Some(ThreadFormCompletion {
-                    thread_id: tid.clone(),
-                    phase,
-                    deliveries,
-                    delivery,
-                });
             }
+            // Out of inbox only when the gate closed, or when no gate was pending.
+            let reopen = if gate_pending {
+                gate_decision != GateDecision::Unchanged
+            } else {
+                was_inbox
+            };
+
+            if reopen {
+                match store.apply_command(
+                    tid,
+                    &Command::HumanHandoff {
+                        principal: principal.clone(),
+                        next_target: Target::Any,
+                    },
+                    &principal,
+                    at,
+                ) {
+                    Ok(out) => deliveries.extend(out.deliveries),
+                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                    Err(e) => {
+                        return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                    }
+                }
+            }
+
+            let summary_body = format_form_answer_summary(title, payload, &stored.answers);
+            if let Err(e) = store.append_message(tid, &principal, "form_answer", &summary_body, at)
+                && !matches!(e, StoreError::ThreadNotFound(_))
+            {
+                return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            let _ = store.record_activity(NewActivity {
+                kind: ActivityKind::FormAnswered,
+                correlation_id: Some(stored.artifact_id.clone()),
+                from_peer: stored.principal_id.clone(),
+                from_handle: "you".to_string(),
+                to_peer: None,
+                to_handle: None,
+                thread_id: Some(tid.clone()),
+                thread_title: Some(before_thread.title.clone()),
+                body: summary_body,
+                status: ActivityStatus::Sent,
+                latency_ms: None,
+                created_at: at,
+            });
+
+            // Return the committed state with the answer. A saved answer does not
+            // necessarily close the current gate (for example, an old form edit).
+            let thread = serde_json::to_value(store.get_thread(tid).map_err(internal)?)
+                .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "thread encoding failed"))?;
+            let phase = thread["record"]["state"]["phase"].as_str()
+                .ok_or_else(|| err_json(StatusCode::INTERNAL_SERVER_ERROR, "missing thread phase"))?
+                .to_owned();
+
+            completion = Some(ThreadFormCompletion {
+                thread,
+                thread_id: tid.clone(),
+                phase,
+                deliveries,
+            });
         }
         (stored, thread_id, completion)
     };
@@ -673,13 +688,20 @@ async fn post_answers(
             via: stored.via.clone(),
             principal_id: stored.principal_id.clone(),
             server_rev: stored.server_rev,
+            artifact_rev: Some(stored.artifact_rev),
+            gate_decision,
             answers: stored.answers.clone(),
         },
         at,
     );
 
-    let delivery_view = completion.as_ref().map(|c| c.delivery.clone());
+    let mut out = serde_json::to_value(&stored)
+        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "answer encoding failed"))?;
+    out["event_seq"] = serde_json::json!(ev.seq);
+    out["gate_decision"] = serde_json::json!(gate_decision);
     if let Some(comp) = completion {
+        out["delivery"] = comp.thread["delivery"].clone();
+        out["thread"] = comp.thread;
         state.event_journal.publish(
             ResponseEventKind::ThreadStateChanged {
                 thread_id: comp.thread_id.clone(),
@@ -700,16 +722,6 @@ async fn post_answers(
         state.broadcast_peer_activity(Some(comp.thread_id), at);
     }
 
-    let mut out = serde_json::to_value(stored).unwrap_or_default();
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
-        if let Some(delivery) = delivery_view {
-            obj.insert(
-                "delivery".into(),
-                serde_json::to_value(delivery).unwrap_or_default(),
-            );
-        }
-    }
     Ok(Json(out))
 }
 
@@ -952,57 +964,6 @@ async fn get_card(
     }
 }
 
-async fn get_vapid_public_key(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    if matches!(principal, Principal::Public) {
-        return Err(err_json(StatusCode::UNAUTHORIZED, "authentication required"));
-    }
-    let public_key = crate::vapid_public_key_from_env();
-    Ok(Json(serde_json::json!({
-        "enabled": public_key.is_some(),
-        "public_key": public_key,
-    })))
-}
-
-async fn post_push_subscription(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<CreatePushSubscriptionBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let mut store = lock_store(&state)?;
-    let sub = store
-        .upsert_push_subscription(
-            &body.endpoint,
-            &body.p256dh,
-            &body.auth_key,
-            body.user_agent.as_deref(),
-            &principal,
-            now_secs(),
-        )
-        .map_err(map_artifact_err)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(sub).unwrap_or_default()),
-    ))
-}
-
-async fn delete_push_subscription(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let mut store = lock_store(&state)?;
-    store
-        .delete_push_subscription(&id, &principal)
-        .map_err(map_artifact_err)?;
-    Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
-}
-
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/artifacts", get(list_artifacts).post(publish_artifact))
@@ -1029,10 +990,10 @@ pub fn router() -> Router<Arc<AppState>> {
             post(post_gallery_decide),
         )
         .route("/api/artifacts/{id}/card", get(get_card))
-        .route("/api/push/vapid-public-key", get(get_vapid_public_key))
-        .route("/api/push/subscriptions", post(post_push_subscription))
+        .route("/api/push/vapid-public-key", get(crate::push::get_vapid_public_key))
+        .route("/api/push/subscriptions", post(crate::push::post_subscription))
         .route(
             "/api/push/subscriptions/{id}",
-            delete(delete_push_subscription),
+            delete(crate::push::delete_subscription),
         )
 }

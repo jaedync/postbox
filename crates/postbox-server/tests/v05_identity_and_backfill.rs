@@ -163,13 +163,14 @@ async fn pre_v04_answered_forms_backfill_on_open_and_are_idempotent() {
 
     let sent = list.iter().find(|t| t["id"] == "legacy-sent").unwrap();
     assert_eq!(sent["record"]["approval"]["pending"], false);
-    assert_eq!(sent["record"]["approval"]["approved_by"], "human");
+    // Legacy answers close the stale gate but never grant consent.
+    assert!(sent["record"]["approval"]["approved_by"].is_null());
     assert_eq!(sent["record"]["state"]["phase"], "waiting_agent");
     assert_eq!(sent["delivery"]["stage"], "sent");
 
     let picked = list.iter().find(|t| t["id"] == "legacy-picked").unwrap();
     assert_eq!(picked["record"]["approval"]["pending"], false);
-    assert_eq!(picked["record"]["approval"]["approved_by"], "human");
+    assert!(picked["record"]["approval"]["approved_by"].is_null());
     assert_eq!(picked["record"]["state"]["phase"], "waiting_agent");
     assert_eq!(picked["delivery"]["stage"], "picked_up");
     assert_eq!(picked["delivery"]["picked_up_by_handle"], "crucible-soak");

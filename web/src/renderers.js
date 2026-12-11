@@ -4,6 +4,7 @@
 import { earlierRevision, lineDiff, revisionText } from "./diff.js";
 import { renderMermaidSvg } from "./mermaid.js";
 import { formatDeliveryStatus } from "./state.js";
+import { answerRows, draftFor, saveDraft } from "./decisions.js";
 
 const SAFE_URL_RE = /^(https?:\/\/\S+|\/(?![/\\])\S*)$/i;
 const MAX_CALLOUT_DEPTH = 3;
@@ -588,8 +589,8 @@ export function validateFormSubmission(schema, values) {
     const val = values[field.id];
     if (!field.required) continue;
     const label = field.label || field.id;
-    if (kind === "confirm" && val !== true) {
-      errors.push({ field: field.id, label, message: "Confirmation required." });
+    if (kind === "confirm" && typeof val !== "boolean") {
+      errors.push({ field: field.id, label, message: "Choose whether to approve." });
     } else if (kind === "multi" && (!Array.isArray(val) || val.length === 0)) {
       errors.push({ field: field.id, label, message: "Select at least one option." });
     } else if (kind !== "confirm" && kind !== "multi" && (val === undefined || val === null || String(val).trim() === "")) {
@@ -599,11 +600,11 @@ export function validateFormSubmission(schema, values) {
   if (errors.length > 0) {
     return { ok: false, errors };
   }
-  const confirmField = fields.find((f) => (f.kind ?? f.type) === "confirm");
+  const confirmations = fields.filter((f) => (f.kind ?? f.type) === "confirm");
   const payload = {
     server_rev: schema.server_rev ?? 1,
-    answers: { ...values },
-    human_confirmed: confirmField ? Boolean(values[confirmField.id]) : true,
+    answers: Object.fromEntries(Object.entries(values).filter(([, value]) => value != null && value !== "")),
+    human_confirmed: confirmations.length > 0 && confirmations.every(f => values[f.id] === true),
   };
   const artifactRev = schema?.artifact_rev ?? schema?.rev;
   if (artifactRev != null) {
@@ -988,52 +989,148 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
   return root;
 }
 
-// 2. Interactive Form renderer with delivery status badge and optimistic server_rev conflict handling
-function makeStatusCheckSvg() {
-  if (typeof document.createElementNS !== "function") return null;
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "form-submit-check");
-  svg.setAttribute("width", "15");
-  svg.setAttribute("height", "15");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("aria-hidden", "true");
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", "M3.2 8.4L6.4 11.6L13 4.8");
-  path.setAttribute("fill", "none");
-  path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "2.2");
-  path.setAttribute("stroke-linecap", "round");
-  path.setAttribute("stroke-linejoin", "round");
-  svg.append(path);
-  return svg;
+function renderAnswer(artifact, {delivery, onNext, onEdit, nextLabel, status, previousRequest, requester}) {
+  const receipt = makeEl("section", "artifact artifact-form answer-receipt");
+  const title = previousRequest ? "Previous answer" : "Your answer";
+  receipt.setAttribute("aria-label", title);
+  if (previousRequest) {
+    receipt.append(makeEl("p", "banner banner-warn", "This request is still open. Ask the agent for a new form in the thread."));
+  }
+  receipt.tabIndex = -1;
+  const record = makeEl("dl", "receipt-values");
+  const rows = answerRows(artifact.fields, artifact.answers);
+  for (const row of rows) {
+    const redundant = rows.length === 1 && /^(your decision|your answer|approval|decision)$/i.test(row.label);
+    record.append(makeEl("dt", redundant ? "sr-only" : null, row.label));
+    for (const value of row.values) record.append(makeEl("dd", null, value));
+  }
+  if (!rows.length) record.append(makeEl("dt", null, "No selection"));
+  const heading = makeEl("h3", "receipt-heading", !previousRequest && requester ? "Your answer to " + requester : title);
+  const at = new Date(artifact.submittedAt * 1000);
+  const revision = artifact.artifact_rev ?? artifact.rev ?? 1;
+  const saved = makeEl("p", "receipt-saved");
+  if (rows.length === 1) receipt.className += " one-answer";
+  const today = at.toDateString() === new Date().toDateString();
+  const time = makeEl("time", null, at.toLocaleString(undefined, today ? {timeStyle:"short"} : {dateStyle:"medium", timeStyle:"short"}));
+  time.title = at.toLocaleString();
+  time.dateTime = at.toISOString();
+  const version = makeEl("span", null, "Revision " + revision);
+  version.hidden = revision === 1;
+  saved.append(version, time);
+  const slip = makeEl("div", "answer-slip");
+  slip.append(heading, record, saved);
+  receipt.append(slip);
+
+  const timeline = makeEl("div", "form-submit-status form-delivery-bar");
+  timeline.setAttribute("role", "status");
+  const info = formatDeliveryStatus(delivery);
+  if (info && info.stage !== "waiting_human") {
+    const pill = makeEl("span", "delivery-pill delivery-pill-" + info.tone, info.label);
+    pill.dataset.deliveryStage = info.stage;
+    timeline.append(pill);
+  }
+  const work = makeEl("span", "receipt-work", status || "");
+  work.hidden = !status;
+  timeline.append(work);
+  slip.append(timeline);
+  const actions = makeEl("div", "receipt-actions");
+  if (onEdit && !previousRequest) {
+    const edit = makeEl("button", "btn btn-secondary form-edit", "Edit answer");
+    edit.type = "button";
+    edit.addEventListener("click", onEdit);
+    actions.append(edit);
+  }
+  if (onNext) {
+    const next = makeEl("button", "btn btn-primary form-next", nextLabel || "Next request");
+    next.type = "button";
+    next.addEventListener("click", onNext);
+    actions.append(next);
+  }
+  receipt.append(actions);
+  return receipt;
 }
 
-export function renderFormArtifact(
-  artifact,
-  { delivery = null, hideWaitingHumanPill = false, afterSend = null, onStay = null, onSubmit, onReload } = {},
-) {
-  const root = makeEl("section", "artifact artifact-form");
-  const afterSendTag =
-    afterSend?.tag === "Holding" || afterSend?.tag === "Staying" ? afterSend.tag : "Idle";
-  const showAfterSend =
-    (afterSendTag === "Holding" || afterSendTag === "Staying") &&
-    !artifact.conflict &&
-    !artifact.submitFailed &&
-    !artifact.reloaded;
-  const values = { ...(artifact.answers || {}) };
-  for (const f of artifact.fields || []) {
-    const fKind = f.kind ?? f.type;
-    if (values[f.id] === undefined) {
-      if (fKind === "multi") values[f.id] = Array.isArray(f.default) ? [...f.default] : [];
-      else if (fKind === "scale") values[f.id] = f.default ?? f.min ?? 1;
-      else if (fKind === "confirm") values[f.id] = false;
-      else values[f.id] = f.default ?? "";
+function initialValues(fields, draft, previous) {
+  const values = Object.create(null);
+  for (const field of fields) {
+    const kind = field.kind ?? field.type;
+    const initial = Object.hasOwn(draft.values, field.id) ? draft.values[field.id] :
+      previous && Object.hasOwn(previous, field.id) ? previous[field.id] : field.default;
+    if (kind === "confirm") values[field.id] = draft.values[field.id] ?? null;
+    else if (kind === "multi") values[field.id] = Array.isArray(initial) ? [...initial] : [];
+    else if (kind === "scale") values[field.id] = initial ?? field.min ?? 1;
+    else values[field.id] = initial ?? "";
+  }
+  return values;
+}
+
+function attachSendBar(form, artifact, values, errorBox, { onSubmit, onSkip }) {
+  const actions = makeEl("div", "form-actions");
+  const summary = makeEl("span", "answer-summary");
+  const submit = makeEl("button", "btn btn-primary", "Send answer");
+  submit.type = "submit";
+  let skip;
+  if (onSkip) {
+    skip = makeEl("button", "btn btn-secondary form-skip", "Skip for now");
+    skip.type = "button";
+    skip.title = "Keep this request in your inbox";
+    skip.addEventListener("click", onSkip);
+    actions.append(skip);
+  }
+  actions.append(summary, submit);
+  form.append(actions);
+  const update = () => {
+    const check = validateFormSubmission(artifact, values);
+    const count = check.ok ? 0 : check.errors.length;
+    if (count > 0) {
+      summary.textContent = artifact.fields.length > 1 ? count + " left" : "";
+    } else {
+      const selections = answerRows(artifact.fields, values);
+      summary.textContent = selections.length === 1 ? selections[0].values.join(", ") : "";
     }
+    submit.disabled = !check.ok;
+  };
+  update();
+  const change = () => {
+    saveDraft(artifact, values);
+    errorBox.hidden = true;
+    update();
+  };
+  form.addEventListener("input", change);
+  form.addEventListener("change", change);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const check = validateFormSubmission(artifact, values);
+    if (!check.ok) return;
+    submit.disabled = true;
+    submit.textContent = "Sending…";
+    if (skip) skip.disabled = true;
+    for (const group of form.querySelectorAll("fieldset")) group.disabled = true;
+    try {
+      await onSubmit?.(check.payload);
+    } finally {
+      for (const group of form.querySelectorAll("fieldset")) group.disabled = false;
+      submit.textContent = "Send answer";
+      if (skip) skip.disabled = false;
+      update();
+    }
+  });
+}
+
+export function renderFormArtifact(artifact, options = {}) {
+  const {delivery, hideWaitingHumanPill, onReload} = options;
+  if (artifact.submittedAt && (options.previousRequest || (!artifact.conflict && !artifact.editing))) return renderAnswer(artifact, options);
+  const root = makeEl("section", "artifact artifact-form");
+  const draft = draftFor(artifact);
+  const values = initialValues(artifact.fields || [], draft, artifact.editing ? artifact.answers : null);
+  if (draft.changed || artifact.reloaded) {
+    root.append(makeEl("p", "banner banner-warn", "This request changed. Review the current choices before you send."));
   }
 
+
   const deliveryInfo = formatDeliveryStatus(delivery);
-  if (deliveryInfo && !(hideWaitingHumanPill && deliveryInfo.stage === "waiting_human")) {
+  if (deliveryInfo && !artifact.editing && !(hideWaitingHumanPill && deliveryInfo.stage === "waiting_human")) {
     const statusRow = makeEl("div", "form-delivery-bar");
     statusRow.dataset.deliveryStage = deliveryInfo.stage;
     statusRow.append(
@@ -1041,12 +1138,18 @@ export function renderFormArtifact(
     );
     root.append(statusRow);
   }
-
   if (artifact.description) {
     const brief = makeEl("div", "form-description form-brief");
     brief.append(renderMarkdownFragment(artifact.description));
-    root.append(brief);
+    if (artifact.description.length > 360 && !artifact.fields.some(field => (field.type ?? field.kind) === "confirm")) {
+      const context = makeEl("details", "form-background");
+      context.append(makeEl("summary", null, "Read background"), brief);
+      root.append(context);
+    } else {
+      root.append(brief);
+    }
   }
+
 
   const formMedia = renderFormMediaList(artifact.media);
   if (formMedia) {
@@ -1065,23 +1168,13 @@ export function renderFormArtifact(
     conflictBox.append(reloadBtn);
   }
   root.append(conflictBox);
+  if (artifact.conflict) return root;
 
   const errorBox = makeEl("div", "banner banner-error");
   errorBox.hidden = true;
   root.append(errorBox);
 
-  const submittedBox = makeEl("div", "banner banner-ok");
-  submittedBox.hidden =
-    !artifact.submittedAt ||
-    showAfterSend ||
-    Boolean(artifact.conflict) ||
-    Boolean(artifact.submitFailed) ||
-    Boolean(artifact.reloaded) ||
-    Boolean(deliveryInfo && deliveryInfo.stage !== "waiting_human");
-  if (artifact.submittedAt) {
-    submittedBox.textContent = "Response recorded.";
-  }
-  root.append(submittedBox);
+
 
   const form = makeEl("form", "postbox-form");
 
@@ -1090,6 +1183,7 @@ export function renderFormArtifact(
     const group = makeEl("fieldset", "form-group");
     const legend = makeEl("legend", "form-label");
     appendInline(legend, field.label || "", { allowImages: false });
+    if (!field.required && !/optional\)?$/i.test(field.label)) legend.append(makeEl("span", "optional-label", "Optional"));
     group.append(legend);
 
     if (field.description) {
@@ -1158,7 +1252,7 @@ export function renderFormArtifact(
       range.className = "scale-input";
       range.min = String(min);
       range.max = String(max);
-      range.step = "1";
+      range.step = String(field.step ?? 1);
       range.value = String(values[field.id]);
       range.setAttribute("aria-label", field.label);
       const readout = makeEl("span", "meta-text scale-value", `${values[field.id]} / ${max}`);
@@ -1170,7 +1264,8 @@ export function renderFormArtifact(
       group.append(row);
     } else if (fieldKind === "text") {
       const area = makeEl("textarea", "text-area");
-      area.rows = 3;
+      area.rows = 2;
+      if (field.max_length) area.maxLength = field.max_length;
       area.value = String(values[field.id] || "");
       area.placeholder = field.placeholder || "";
       area.setAttribute("aria-label", field.label);
@@ -1179,79 +1274,33 @@ export function renderFormArtifact(
       });
       group.append(area);
     } else if (fieldKind === "confirm") {
-      const isChecked = Boolean(values[field.id]);
-      const label = makeEl("label", `choice-item confirm-item ${isChecked ? "is-checked" : ""}`);
-      const input = document.createElement("input");
-      input.type = "checkbox";
-      input.checked = isChecked;
-      input.addEventListener("change", () => {
-        values[field.id] = input.checked;
-        label.classList.toggle("is-checked", input.checked);
-      });
-      const stmtSpan = makeEl("span", "choice-label");
-      appendInline(stmtSpan, formatConfirmStatement(field.statement), { allowImages: false });
-      label.append(input, stmtSpan);
-      group.append(label);
+      const options = makeEl("div", "choice-list confirm-options");
+      for (const answer of [true, false]) {
+        const selected = values[field.id] === answer;
+        const label = makeEl("label", "choice-item " + (answer ? "confirm-item" : "decline-item"));
+        label.classList.toggle("is-checked", selected);
+        const input = document.createElement("input");
+        input.name = "field-" + field.id;
+        input.type = "radio";
+        input.checked = selected;
+        input.value = String(answer);
+        input.addEventListener("change", () => {
+          values[field.id] = answer;
+          for (const option of options.children) option.classList.toggle("is-checked", option === label);
+        });
+        // Consent text must match the receipt. Do not interpret it as Markdown or strip suffixes.
+        const text = answer ? (field.statement || formatConfirmStatement("")) : "Decline";
+        const span = makeEl("span", "choice-label", text);
+        label.append(input, span);
+        options.append(label);
+      }
+      group.append(options);
     }
 
     form.append(group);
   }
 
-  const actions = makeEl("div", "form-actions");
-  const submitBtn = makeEl(
-    "button",
-    `btn ${showAfterSend ? "btn-secondary" : "btn-primary"}`,
-    "Submit answer",
-  );
-  submitBtn.type = "submit";
-  actions.append(submitBtn);
-
-  if (showAfterSend) {
-    const statusBox = makeEl("div", "form-submit-status");
-    statusBox.dataset.afterSend = afterSendTag.toLowerCase();
-
-    const checkIcon = makeStatusCheckSvg();
-    if (checkIcon) statusBox.append(checkIcon);
-    statusBox.append(makeEl("span", "form-submit-confirm", "Answer sent."));
-
-    if (deliveryInfo && deliveryInfo.stage !== "waiting_human") {
-      const dPill = makeEl(
-        "span",
-        `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`,
-        deliveryInfo.label,
-      );
-      dPill.dataset.deliveryStage = deliveryInfo.stage;
-      statusBox.append(dPill);
-    }
-
-    actions.append(statusBox);
-
-    if (afterSendTag === "Holding") {
-      const stayBtn = makeEl("button", "btn btn-secondary form-stay-btn", "Stay");
-      stayBtn.type = "button";
-      stayBtn.addEventListener("click", () => onStay?.());
-      actions.append(stayBtn);
-    }
-  }
-  form.append(actions);
-
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const check = validateFormSubmission(artifact, values);
-    if (!check.ok) {
-      errorBox.textContent = check.errors.map((err) => `${err.label || err.field}: ${err.message}`).join(" ");
-      errorBox.hidden = false;
-      return;
-    }
-    errorBox.hidden = true;
-    submitBtn.disabled = true;
-    try {
-      await onSubmit?.(check.payload);
-    } finally {
-      submitBtn.disabled = false;
-    }
-  });
-
+  attachSendBar(form, artifact, values, errorBox, options);
   root.append(form);
   return root;
 }

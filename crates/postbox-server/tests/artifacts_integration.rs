@@ -547,7 +547,8 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
     assert_eq!(revs_st, StatusCode::OK);
     assert_eq!(revs["revisions"].as_array().unwrap().len(), 1);
 
-    // Push subscriptions create + delete.
+    // Push is off without the full server configuration: enrollment is refused,
+    // and no invalid input is echoed back.
     let (sub_st, sub) = h
         .json_req(
             "POST",
@@ -560,19 +561,18 @@ async fn adversarial_5_diff_hunks_gallery_pagination_fts_export_card_and_push() 
             })),
         )
         .await;
-    assert_eq!(sub_st, StatusCode::CREATED);
-    let sub_id = sub["id"].as_str().unwrap();
+    assert_eq!(sub_st, StatusCode::FORBIDDEN);
+    assert!(!sub.to_string().contains("push.example.org"));
 
-    let (del_st, del_body) = h
+    let (del_st, _) = h
         .json_req(
             "DELETE",
-            &format!("/api/push/subscriptions/{sub_id}"),
+            "/api/push/subscriptions/unknown-id",
             Some(&h.human_tok),
             None,
         )
         .await;
-    assert_eq!(del_st, StatusCode::OK);
-    assert_eq!(del_body["deleted"], true);
+    assert_eq!(del_st, StatusCode::NOT_FOUND);
 
     // 4. Dashboard, Motion, Card, HTML, and Markdown multi-revision round-trips.
     let (dash_st, dash) = h

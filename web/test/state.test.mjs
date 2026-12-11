@@ -2,9 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  AFTER_SEND_LATE_MS,
-  AFTER_SEND_SCROLL_SLACK_PX,
-  AFTER_SEND_WAIT_MS,
+
   AGENTS_MODES,
   BUCKETS,
   DEFAULT_LIST_WIDTH,
@@ -100,9 +98,7 @@ test("initial state has closed Mail view, Agents defaults, password status, calm
   assert.deepEqual(s.sync, { tag: "Idle" });
   assert.deepEqual(s.afterSend, { tag: "Idle" });
   assert.deepEqual(s.palette, { tag: "Closed" });
-  assert.equal(AFTER_SEND_WAIT_MS, 1500);
-  assert.equal(AFTER_SEND_SCROLL_SLACK_PX, 48);
-  assert.equal(AFTER_SEND_LATE_MS, 2000);
+
   assert.equal(s.drawerOpen, false);
   assert.equal(s.theme, "system");
   assert.equal(s.activeThreadId, null);
@@ -468,7 +464,7 @@ test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s///Escape a
   assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Backspace" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
-  assert.deepEqual(mapKeyToAction(s, { key: "c" }), { type: "COMPOSER_OPEN" });
+  assert.equal(mapKeyToAction(s, { key: "c" }), null, "No shortcut to create a thread");
   assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
   assert.equal(mapKeyToAction(s, { key: "e" }), null);
   assert.deepEqual(mapKeyToAction(s, { key: "/" }), { type: "OPEN_SEARCH", query: "" });
@@ -558,11 +554,8 @@ test("afterSend closed lifecycle holds submitted form through THREAD_UPSERT, THR
     { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 5000 },
   );
   assert.deepEqual(held, { tag: "Holding", threadId: "t-1", submittedAt: 5000 });
-  const stayed = transitionAfterSend(held, { type: "AFTER_SEND_STAY", threadId: "t-1" });
-  assert.deepEqual(stayed, { tag: "Staying", threadId: "t-1" });
-  // Stale release after Stay must be a no-op
-  assert.deepEqual(transitionAfterSend(stayed, { type: "AFTER_SEND_RELEASE", threadId: "t-1" }), stayed);
-  assert.deepEqual(transitionAfterSend(stayed, { type: "AFTER_SEND_CLEAR" }), { tag: "Idle" });
+  assert.deepEqual(transitionAfterSend(held, { type: "AFTER_SEND_RELEASE", threadId: "other" }), held);
+  assert.deepEqual(transitionAfterSend(held, { type: "AFTER_SEND_CLEAR" }), { tag: "Idle" });
 
   // Submit t-1 in inbox (t-2 also in inbox)
   let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
@@ -631,7 +624,7 @@ test("afterSend holds last inbox item open through Inbox Zero and advances to In
   assert.equal(activeThreadOf(s), null);
 });
 
-test("AFTER_SEND_STAY keeps form open indefinitely past release until user navigates away", () => {
+test("receipt persists across updates until the reader navigates away", () => {
   let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
   s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 30_000 });
   s = reduce(s, {
@@ -640,13 +633,8 @@ test("AFTER_SEND_STAY keeps form open indefinitely past release until user navig
     state: { phase: "waiting_agent", target: "any" },
     approval: { pending: false, approved_by: "human" },
   });
-  s = reduce(s, { type: "AFTER_SEND_STAY", threadId: "t-1" });
-  assert.deepEqual(s.afterSend, { tag: "Staying", threadId: "t-1" });
-
-  // Late release timer firing must NOT dismiss a Stayed form
-  s = reduce(s, { type: "AFTER_SEND_RELEASE", threadId: "t-1" });
-  assert.deepEqual(s.afterSend, { tag: "Staying", threadId: "t-1" });
   assert.equal(activeThreadOf(s)?.id, "t-1");
+  assert.equal(s.afterSend.tag, "Holding");
 
   // Navigating to another thread clears Staying
   s = reduce(s, { type: "SELECT_THREAD", id: "t-2" });
@@ -697,7 +685,7 @@ test("mobile Thread view opened from inbox advances to next inbox thread or inbo
   assert.equal(activeThreadOf(s), null);
 });
 
-test("keyboard shortcuts during Holding/Staying target open held thread, never unseen inbox item, and L6 guards hold/trash", () => {
+test("keyboard shortcuts during Holding target open held thread, never unseen inbox item, and L6 guards hold/trash", () => {
   let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
 
   // L6: AFTER_SEND_HOLD ignores missing or trashed thread IDs
@@ -723,10 +711,6 @@ test("keyboard shortcuts during Holding/Staying target open held thread, never u
   assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "x" }), { type: "BULK_TOGGLE", id: "t-2" });
 
-  // Same guarantee in Staying state
-  s = reduce(s, { type: "AFTER_SEND_STAY", threadId: "t-1" });
-  assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
-  assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
 
   // L6: THREAD_UPSERT with trashed_at clears afterSend for held thread
   const trashedT1 = { ...s.threads.find((t) => t.id === "t-1"), trashed_at: 9999 };
@@ -741,7 +725,7 @@ test("state machine stays invariant under randomized action sequences (property 
   const validModes = new Set(AGENTS_MODES);
   const validCalms = new Set(["Hidden", "Loading", "Ready", "Fallback"]);
   const validSyncs = new Set(["Idle", "Connecting", "Reconnecting", "Live", "AuthRequired", "Offline", "Error"]);
-  const validAfterSends = new Set(["Idle", "Holding", "Staying"]);
+  const validAfterSends = new Set(["Idle", "Holding"]);
   const validThemes = new Set(["system", "light", "dark"]);
   const validPalettes = new Set(["Closed", "Open"]);
   const validBulkModes = new Set(["Off", "Selecting"]);
@@ -797,7 +781,7 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "CALM_FALLBACK", painting: { id: "p-1" } },
     { type: "CALM_HIDE" },
     { type: "AFTER_SEND_HOLD", threadId: "t-1", submittedAt: 50_000 },
-    { type: "AFTER_SEND_STAY", threadId: "t-1" },
+
     { type: "AFTER_SEND_RELEASE", threadId: "t-1" },
     { type: "AFTER_SEND_CLEAR" },
   ];
@@ -820,9 +804,7 @@ test("state machine stays invariant under randomized action sequences (property 
       assert.equal(typeof s.afterSend.threadId, "string");
       assert.ok(s.afterSend.threadId.length > 0);
       assert.ok(Number.isFinite(s.afterSend.submittedAt));
-    } else if (s.afterSend.tag === "Staying") {
-      assert.equal(typeof s.afterSend.threadId, "string");
-      assert.ok(s.afterSend.threadId.length > 0);
+
     }
     assert.ok(validThemes.has(s.theme));
     assert.ok(validPalettes.has(s.palette.tag));

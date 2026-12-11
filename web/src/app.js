@@ -29,9 +29,8 @@ import {
   renderMarkdownFragment,
 } from "./renderers.js";
 import {
-  AFTER_SEND_LATE_MS,
-  AFTER_SEND_SCROLL_SLACK_PX,
-  AFTER_SEND_WAIT_MS,
+  isRequest,
+  nextRequest,
   DEFAULT_LIST_WIDTH,
   MAIL_FILTERS,
   MAX_LIST_WIDTH,
@@ -51,9 +50,12 @@ import {
   syncDisplayOf,
   visibleThreads,
 } from "./state.js";
+import { initPush, mountPushSettings } from "./push.js";
+import { deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
+  THEME_PAIRS,
   BUILTIN_THEME_LICENSES,
   applyThemeTokens,
   loadCustomTheme,
@@ -107,9 +109,9 @@ function writeStoredTheme(theme) {
 function readStoredThemePreset() {
   try {
     const val = window.localStorage.getItem(THEME_PRESET_STORAGE_KEY);
-    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "warm-paper";
+    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "harbor";
   } catch {
-    return "warm-paper";
+    return "harbor";
   }
 }
 
@@ -201,6 +203,23 @@ function setText(node, text) {
   }
 }
 
+function discussionIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "20");
+  svg.setAttribute("height", "20");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.append(path);
+  return svg;
+}
+
 function makeCheckSvg() {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -225,7 +244,7 @@ const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
 const uiVersion = createUiVersionController({
   demoMode,
-  hasDraft: () => state.composerOpen || hasUnsavedFormDraft(document),
+  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document),
   onUpdatePending: () => {
     dispatch({
       type: "NOTICE_INFO",
@@ -331,8 +350,7 @@ let mintedSecret = null;
 let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
 let lastNoticeSig = "";
-let afterSendTimer = null;
-let afterSendScrollBaseline = null;
+let threadReadSequence = 0;
 const formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
 let pendingSseNeedsActivity = false;
@@ -370,7 +388,7 @@ const dom = {
   mobileTabMailBadge: document.getElementById("mobile-tab-mail-badge"),
   mobileTabAgentsBadge: document.getElementById("mobile-tab-agents-badge"),
   mobileTabSettingsDot: document.getElementById("mobile-tab-settings-dot"),
-  newThreadBtn: document.getElementById("new-thread-btn"),
+
   headerPaletteBtn: document.getElementById("header-palette-btn"),
   headerSearchBtn: document.getElementById("header-search-btn"),
   syncBadge: document.getElementById("sync-status"),
@@ -392,14 +410,7 @@ const dom = {
   paletteInput: document.getElementById("palette-input"),
   paletteList: document.getElementById("palette-list"),
   paletteCloseBtn: document.getElementById("palette-close-btn"),
-  composerBackdrop: document.getElementById("new-thread-modal"),
-  composerForm: document.getElementById("new-thread-form"),
-  composerTitle: document.getElementById("new-thread-title"),
-  composerRoute: document.getElementById("new-thread-route"),
-  composerBody: document.getElementById("new-thread-body"),
-  composerCloseBtn: document.getElementById("new-thread-close-btn"),
-  composerCancelBtn: document.getElementById("new-thread-cancel-btn"),
-  composerSubmitBtn: document.getElementById("new-thread-submit-btn"),
+
 };
 
 function currentResolvedTheme() {
@@ -503,16 +514,7 @@ function ensureSidebarOwnerButton() {
 }
 
 function buildPaletteCommands() {
-  const cmds = [
-    {
-      id: "act-new-thread",
-      group: "Actions",
-      title: "New thread",
-      shortcut: "c",
-      keywords: "compose create post topic",
-      run: () => dispatch({ type: "COMPOSER_OPEN" }),
-    },
-  ];
+  const cmds = [];
   for (const filter of MAIL_FILTERS) {
     cmds.push({
       id: `mail-${filter}`,
@@ -611,95 +613,6 @@ const palette = createPaletteController({
   },
 });
 
-function syncComposerModal() {
-  if (!dom.composerBackdrop) return;
-  const wasHidden = dom.composerBackdrop.hidden;
-  dom.composerBackdrop.hidden = !state.composerOpen;
-  if (state.composerOpen && wasHidden) {
-    // Populate route select with live peers.
-    const opts = [
-      { value: "waiting_agent:any", label: "Assign to any available agent" },
-      { value: "inbox:human", label: "Keep in Inbox" },
-    ];
-    for (const p of state.peers || []) {
-      const handle = p.handle || p.name || p.address;
-      opts.push({
-        value: `waiting_agent:${p.address}`,
-        label: `Assign to ${handle} (${p.status})`,
-      });
-    }
-    dom.composerRoute.replaceChildren(
-      ...opts.map((o) => {
-        const opt = document.createElement("option");
-        opt.value = o.value;
-        opt.textContent = o.label;
-        return opt;
-      }),
-    );
-    dom.composerTitle.focus();
-  }
-}
-
-function currentDetailScrollY() {
-  return (dom.detailPane?.scrollTop || 0) + (window.scrollY || 0);
-}
-
-function clearAfterSendTimer() {
-  if (afterSendTimer !== null) {
-    window.clearTimeout(afterSendTimer);
-    afterSendTimer = null;
-  }
-  afterSendScrollBaseline = null;
-}
-
-function stayOnForm(threadId) {
-  if (state.afterSend.tag !== "Holding") return;
-  if (threadId && state.afterSend.threadId !== threadId) return;
-  clearAfterSendTimer();
-  const targetId = state.afterSend.threadId;
-  dispatch({ type: "AFTER_SEND_STAY", threadId: targetId });
-  if (state.notice.tag === "Info" && state.notice.undo?.kind === "after_send_stay") {
-    dispatch({ type: "NOTICE_INFO", text: "Answer sent." });
-  }
-}
-
-function reopenSubmittedThread(threadId) {
-  const thread = state.threads.find((t) => t.id === threadId);
-  if (!thread) {
-    dispatch({ type: "NOTICE_CLEAR" });
-    return;
-  }
-  if (isWideViewport()) {
-    const filter = mailFilterOfThread(thread);
-    dispatch({ type: "NAVIGATE_MAIL", filter });
-    dispatch({ type: "SELECT_THREAD", id: threadId });
-  } else {
-    dispatch({ type: "OPEN_THREAD", id: threadId });
-  }
-  dispatch({ type: "NOTICE_CLEAR" });
-}
-
-function scheduleAfterSendRelease(threadId, submittedAt) {
-  clearAfterSendTimer();
-  afterSendScrollBaseline = currentDetailScrollY();
-  afterSendTimer = window.setTimeout(() => {
-    afterSendTimer = null;
-    if (state.afterSend.tag !== "Holding" || state.afterSend.threadId !== threadId) return;
-    if (
-      document.visibilityState === "hidden" ||
-      Date.now() - submittedAt > AFTER_SEND_WAIT_MS + AFTER_SEND_LATE_MS
-    ) {
-      stayOnForm(threadId);
-      return;
-    }
-    dispatch({ type: "AFTER_SEND_RELEASE", threadId });
-    dispatch({
-      type: "NOTICE_INFO",
-      text: "Answer sent.",
-      undo: { kind: "reopen_thread", threadId },
-    });
-  }, AFTER_SEND_WAIT_MS);
-}
 
 function deliverySigOf(delivery) {
   if (!delivery || typeof delivery !== "object") return "";
@@ -708,91 +621,49 @@ function deliverySigOf(delivery) {
 
 function artifactMetaSigOf(artifact) {
   if (!artifact || typeof artifact !== "object") return "";
-  return `${artifact.id || ""}:${artifact.kind || ""}:${artifact.server_rev ?? ""}:${Boolean(artifact.conflict)}:${Boolean(artifact.submitFailed)}:${Boolean(artifact.reloaded)}:${artifact.submittedAt ?? ""}`;
+  return `${artifact.id || ""}:${artifact.kind || ""}:${artifact.server_rev ?? ""}:${artifact.artifact_rev ?? ""}:${Boolean(artifact.editing)}:${Boolean(artifact.conflict)}:${Boolean(artifact.submitFailed)}:${Boolean(artifact.reloaded)}:${artifact.submittedAt ?? ""}`;
 }
 
-function syncFormAfterSendDom() {
-  const formEl = dom.mainContent?.querySelector(".artifact-form");
-  if (!formEl) return;
-  const statusEl = formEl.querySelector(".form-submit-status");
-  if (statusEl && state.afterSend.tag === "Staying") {
-    statusEl.dataset.afterSend = "staying";
-  }
-  const stayBtn = formEl.querySelector(".form-stay-btn");
-  if (stayBtn && state.afterSend.tag !== "Holding") {
-    stayBtn.remove();
-  }
+function receiptAction(threadId) {
+  const next = nextRequest(state, threadId);
+  if (!next) return { label: "Back to inbox", run: () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }) };
+  return {
+    label: "Next request",
+    run: () => {
+      if (activeThreadOf(state)?.id !== threadId) return;
+      const current = nextRequest(state, threadId);
+      if (current) dispatch({ type: isWideViewport() ? "SELECT_THREAD" : "OPEN_THREAD", id: current.id });
+      else dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" });
+    },
+  };
 }
 
 function syncThreadDeliveryDom(thread) {
-  syncFormAfterSendDom();
-  const detailEl = dom.mainContent?.querySelector(".thread-detail");
-  if (!detailEl || !thread) return;
-
-  const deliveryInfo = formatDeliveryStatus(thread.delivery);
-  const phaseStrip = detailEl.querySelector(".forum-phase-strip");
-  if (phaseStrip) {
-    if (thread.record?.approval?.approved_by === "human") {
-      let phaseTag = phaseStrip.querySelector(".phase-tag");
-      if (!phaseTag) {
-        phaseTag = el("span", "phase-tag phase-tag-ok", "Approved");
-        phaseStrip.prepend(phaseTag);
-      } else {
-        if (phaseTag.className !== "phase-tag phase-tag-ok") phaseTag.className = "phase-tag phase-tag-ok";
-        setText(phaseTag, "Approved");
-      }
-    }
-    if (deliveryInfo) {
-      const nextCls = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
-      let pill = phaseStrip.querySelector(".delivery-pill");
-      if (!pill) {
-        pill = el("span", nextCls, deliveryInfo.label);
-        phaseStrip.append(pill);
-      } else {
-        if (pill.className !== nextCls) pill.className = nextCls;
-        setText(pill, deliveryInfo.label);
-      }
-      if (pill.dataset.deliveryStage !== deliveryInfo.stage) {
-        pill.dataset.deliveryStage = deliveryInfo.stage;
-      }
-    }
+  const receipt = dom.mainContent.querySelector(".answer-receipt");
+  if (!receipt) return;
+  const next = receipt.querySelector(".form-next");
+  if (next) {
+    const action = receiptAction(thread.id);
+    setText(next, action.label);
   }
-
-  const formEl = detailEl.querySelector(".artifact-form");
-  if (!formEl || !deliveryInfo || deliveryInfo.stage === "waiting_human") return;
-
-  const barPillCls = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
-  let deliveryBar = formEl.querySelector(".form-delivery-bar");
-  if (!deliveryBar) {
-    deliveryBar = el("div", "form-delivery-bar");
-    deliveryBar.append(el("span", barPillCls, deliveryInfo.label));
-    formEl.prepend(deliveryBar);
-  } else {
-    const barPill = deliveryBar.querySelector(".delivery-pill");
-    if (barPill) {
-      if (barPill.className !== barPillCls) barPill.className = barPillCls;
-      setText(barPill, deliveryInfo.label);
-    }
+  const work = receipt.querySelector(".receipt-work");
+  const status = workStatus(thread);
+  work.hidden = !status;
+  setText(work, status);
+  const info = formatDeliveryStatus(deliveryFor(thread));
+  let pill = receipt.querySelector(".delivery-pill");
+  if (!info || info.stage === "waiting_human") {
+    if (pill) pill.hidden = true;
+    return;
   }
-  if (deliveryBar.dataset.deliveryStage !== deliveryInfo.stage) {
-    deliveryBar.dataset.deliveryStage = deliveryInfo.stage;
+  if (!pill) {
+    pill = el("span");
+    work.before(pill);
   }
-
-  const statusEl = formEl.querySelector(".form-submit-status");
-  if (statusEl) {
-    const statusPillCls = `delivery-pill delivery-pill-${deliveryInfo.tone} form-submit-delivery`;
-    let statusPill = statusEl.querySelector(".form-submit-delivery");
-    if (!statusPill) {
-      statusPill = el("span", statusPillCls, deliveryInfo.label);
-      statusEl.append(statusPill);
-    } else {
-      if (statusPill.className !== statusPillCls) statusPill.className = statusPillCls;
-      setText(statusPill, deliveryInfo.label);
-    }
-    if (statusPill.dataset.deliveryStage !== deliveryInfo.stage) {
-      statusPill.dataset.deliveryStage = deliveryInfo.stage;
-    }
-  }
+  pill.hidden = false;
+  pill.className = "delivery-pill delivery-pill-" + info.tone;
+  pill.dataset.deliveryStage = info.stage;
+  setText(pill, info.label);
 }
 
 function saveScrollForState(s) {
@@ -836,14 +707,8 @@ function dispatch(action) {
 
   state = next;
 
-  if (prev.afterSend.tag === "Holding" && state.afterSend.tag !== "Holding") {
-    clearAfterSendTimer();
-    if (state.notice.tag === "Info" && state.notice.undo?.kind === "after_send_stay") {
-      state =
-        state.afterSend.tag === "Staying"
-          ? reduce(state, { type: "NOTICE_INFO", text: "Answer sent." })
-          : reduce(state, { type: "NOTICE_CLEAR" });
-    }
+  if (action.type === "SYNC_AUTH_REQUIRED" || (prev.viewer && state.viewer?.handle !== prev.viewer.handle)) {
+    dropDrafts();
   }
 
   if (state.theme !== prev.theme) {
@@ -878,7 +743,6 @@ function dispatch(action) {
     palette.close();
   }
 
-  syncComposerModal();
   render();
   syncCalm();
 
@@ -893,9 +757,6 @@ function dispatch(action) {
     }
   }
 
-  if (state.afterSend.tag === "Holding" && prev.afterSend !== state.afterSend) {
-    scheduleAfterSendRelease(state.afterSend.threadId, state.afterSend.submittedAt);
-  }
 
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
     void loadAdminConsoleData();
@@ -946,7 +807,7 @@ async function loadNormalizedArtifact(artifactId) {
       comments = Array.isArray(cRes?.comments) ? cRes.comments : [];
       if (Array.isArray(rRes?.revisions) && rRes.revisions.length > 0) revisions = rRes.revisions;
     } else if (kind === "form") {
-      const [aRes, rRes] = await Promise.all([api.getArtifactAnswers(artifactId).catch(() => null), revPromise]);
+      const [aRes, rRes] = await Promise.all([api.getArtifactAnswers(artifactId), revPromise]);
       answersEnvelope = aRes;
       if (Array.isArray(rRes?.revisions) && rRes.revisions.length > 0) revisions = rRes.revisions;
     } else {
@@ -999,6 +860,7 @@ async function ensureThreadArtifact(threadId) {
   if (!needsArtifact && !needsMessages) return;
 
   artifactLoadsInFlight.add(threadId);
+  let retryCurrent = false;
   try {
     const timelinePromise = needsMessages
       ? api
@@ -1028,6 +890,15 @@ async function ensureThreadArtifact(threadId) {
       state.threads.find((t) => t.id === threadId) ||
       state.trashedThreads.find((t) => t.id === threadId) ||
       current;
+    if (latest === current && !state.threads.includes(latest) && !state.trashedThreads.includes(latest)) return;
+    if (state.sync.tag === "AuthRequired") return;
+    if (supersededLoad(current, latest)) {
+      messagesLoadedFor.delete(threadId);
+      retryCurrent = activeThreadOf(state)?.id === threadId;
+      return;
+    }
+    if (latest.artifact_id && latest.artifact_id !== artifactId) return;
+    if (!needsArtifact || (latest.artifact && latest.artifact !== current.artifact)) loaded = latest.artifact;
     const hydratedMessages = Array.isArray(timeline?.messages) ? timeline.messages : null;
     const hydratedEvents = Array.isArray(timeline?.events) ? timeline.events : null;
     const hydratedReads = Array.isArray(timeline?.reads) ? timeline.reads : null;
@@ -1040,7 +911,7 @@ async function ensureThreadArtifact(threadId) {
     const eventsChanged =
       Array.isArray(hydratedEvents) &&
       JSON.stringify(hydratedEvents) !== JSON.stringify(latest.events || []);
-    const artifactChanged = Boolean(needsArtifact && loaded);
+    const artifactChanged = Boolean(needsArtifact && loaded && loaded !== latest.artifact);
     if (!artifactChanged && !messagesChanged && !eventsChanged) return;
 
     dispatch({
@@ -1060,6 +931,7 @@ async function ensureThreadArtifact(threadId) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to load thread details." });
   } finally {
     artifactLoadsInFlight.delete(threadId);
+    if (retryCurrent) void ensureThreadArtifact(threadId);
   }
 }
 
@@ -1260,13 +1132,19 @@ async function refreshActivity() {
 
 async function refreshThreads() {
   try {
+    const sequence = ++threadReadSequence;
     const threads = await api.listThreads();
+    if (sequence !== threadReadSequence) return;
     if (formSubmitsInFlight.size > 0) {
       pendingSseRefresh = true;
       return;
     }
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
+    if (!demoMode) {
+      const completed = new Set(threads.filter(t => !isRequest(t)).map(t => t.id));
+      void initPush({ api }).reconcile(completed);
+    }
     // If HTTP succeeded while the sync indicator was Offline/Error/Reconnecting, heal it immediately.
     if (
       state.sync.tag === "Offline" ||
@@ -1436,7 +1314,7 @@ function reconnectEvents() {
 }
 
 function renderSidebar() {
-  const counts = mailFilterCounts(state.threads, state.trashedThreads);
+  const counts = { inbox: state.threads.filter(isRequest).length };
   const mailActive = state.view.tag === "Mail" || state.view.tag === "Thread";
   if (dom.mailNavBtn) {
     dom.mailNavBtn.classList.toggle("is-active", mailActive);
@@ -1603,7 +1481,7 @@ function renderMailFilterBar() {
     const entry = nodes.pills.get(filter);
     if (!entry) continue;
     const active = current === filter;
-    const count = counts[filter] || 0;
+    const count = filter === "snoozed" ? counts.snoozed : 0;
     entry.btn.classList.toggle("is-active", active);
     entry.btn.setAttribute("aria-selected", active ? "true" : "false");
     if (count > 0) {
@@ -1630,7 +1508,7 @@ function renderHeader() {
   const filter = activeMailFilter(state);
   const mobileThread = state.view.tag === "Thread" && !isWideViewport();
   const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
-  const hideCompose = mobileThread || authGate || state.view.tag === "Settings" || state.view.tag === "Search";
+
 
   if (dom.mobileBackBtn) {
     dom.mobileBackBtn.hidden = !mobileThread;
@@ -1642,9 +1520,7 @@ function renderHeader() {
   if (dom.menuBtn) {
     dom.menuBtn.hidden = mobileThread || authGate;
   }
-  if (dom.newThreadBtn) {
-    dom.newThreadBtn.hidden = hideCompose;
-  }
+
   if (dom.headerPaletteBtn) {
     dom.headerPaletteBtn.hidden = authGate;
   }
@@ -1653,11 +1529,11 @@ function renderHeader() {
   }
 
   dom.toZeroCounter.hidden = true;
-  let nextTitle = "Mail";
+  let nextTitle = "Inbox";
   if (authGate) {
     nextTitle = "Sign in";
   } else if (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport())) {
-    nextTitle = "Mail";
+    nextTitle = isWideViewport() ? (MAIL_FILTER_LABELS[filter] || "Inbox") : "Postbox";
   } else if (state.view.tag === "Thread") {
     nextTitle = "";
   } else if (state.view.tag === "Agents") {
@@ -1692,22 +1568,7 @@ function renderHeader() {
       undoBtn.type = "button";
       undoBtn.addEventListener("click", () => void runRestoreThreads(undoIds));
       actions.append(undoBtn);
-    } else if (
-      state.notice.tag === "Info" &&
-      state.notice.undo?.kind === "after_send_stay" &&
-      state.afterSend.tag === "Holding"
-    ) {
-      const targetId = state.notice.undo.threadId;
-      const stayBtn = el("button", "btn btn-secondary notice-undo-btn notice-stay-btn", "Stay");
-      stayBtn.type = "button";
-      stayBtn.addEventListener("click", () => stayOnForm(targetId));
-      actions.append(stayBtn);
-    } else if (state.notice.tag === "Info" && state.notice.undo?.kind === "reopen_thread") {
-      const targetId = state.notice.undo.threadId;
-      const backBtn = el("button", "btn btn-secondary notice-undo-btn notice-back-btn", "Back");
-      backBtn.type = "button";
-      backBtn.addEventListener("click", () => reopenSubmittedThread(targetId));
-      actions.append(backBtn);
+
     } else if (state.notice.tag === "Info" && state.notice.undo?.kind === "reload_ui") {
       const reloadBtn = el("button", "btn btn-primary notice-undo-btn", "Refresh now");
       reloadBtn.type = "button";
@@ -1847,10 +1708,13 @@ function buildThreadRowEntry(threadId) {
 
   mainBtn.append(top, metaEl, summaryEl);
   topWrap.append(mainBtn);
-  li.append(topWrap);
+  const heading = el("h2", "queue-heading");
+  heading.hidden = true;
+  li.append(heading, topWrap);
 
   return {
     li,
+    heading,
     topWrap,
     checkBtn: null,
     mainBtn,
@@ -1895,27 +1759,15 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   if (filter === "trash") {
     metaItems.push(["meta-status meta-status-danger", formatPurgeCountdown(thread.purge_at)]);
   } else {
-    const deliveryInfo = formatDeliveryStatus(thread.delivery);
-    if (deliveryInfo) {
-      const cls =
-        deliveryInfo.stage === "waiting_human"
-          ? "meta-status meta-status-approval"
-          : `meta-status delivery-row-status delivery-row-${deliveryInfo.tone}`;
-      metaItems.push([cls, deliveryInfo.label]);
-    } else if (thread.record?.approval?.pending) {
-      metaItems.push(["meta-status meta-status-approval", "Needs approval"]);
-    } else if (thread.record?.state?.phase === "waiting_agent") {
-      const tgt = thread.record.state.target;
-      const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
-      metaItems.push(["meta-status meta-status-agent", `Waiting: ${tgtLabel}`]);
-    }
-    const ownerLabel = thread.owner_handle || thread.record?.state?.owner;
-    if (ownerLabel) {
-      metaItems.push(["meta-status meta-status-agent", ownerLabel]);
-    }
-    const msgCount = thread.message_count ?? (thread.messages?.length || 0);
-    if (msgCount > 0) {
-      metaItems.push(["meta-text", `${msgCount} ${msgCount === 1 ? "post" : "posts"}`]);
+    const agent = thread.owner_handle || thread.record?.state?.owner ||
+      thread.participants?.find(person => person.via === "agent")?.handle;
+    if (agent) metaItems.push(["meta-status meta-status-agent", agent]);
+    if (state.skipped.includes(thread.id) && isRequest(thread)) metaItems.push(["meta-text skipped-label", "Skipped"]);
+    const delivery = formatDeliveryStatus(deliveryFor(thread));
+    if (filter !== "inbox" && delivery) metaItems.push(["meta-text", delivery.label]);
+    else if (!agent || !isRequest(thread)) {
+      const count = thread.message_count ?? thread.messages?.length ?? 0;
+      if (count) metaItems.push(["meta-text", count + (count === 1 ? " post" : " posts")]);
     }
   }
   const nextMetaSig = metaItems.map(([c, t]) => `${c}:${t}`).join("|");
@@ -1938,7 +1790,7 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
     }
   }
 
-  const previewText = thread.summary || thread.last_message_preview || "";
+  const previewText = isRequest(thread) ? "" : thread.summary || thread.last_message_preview || "";
   if (previewText) {
     if (entry.summaryEl.hidden) entry.summaryEl.hidden = false;
     setText(entry.summaryEl, previewText);
@@ -2040,6 +1892,7 @@ function renderThreadList(filter) {
   const isSelecting = filter !== "trash" && isBulkSelecting(state);
   threadListUl.classList.toggle("is-selecting", isSelecting);
 
+  const requests = filter === "inbox" ? list.filter(isRequest).length : 0;
   const nextIds = new Set(list.map((t) => t.id));
   for (const [id, entry] of threadRowMap) {
     if (!nextIds.has(id)) {
@@ -2049,13 +1902,22 @@ function renderThreadList(filter) {
   }
 
   list.forEach((thread, idx) => {
-    const isSelected = active ? active.id === thread.id : idx === state.selectedIndex;
+    const isSelected = isWideViewport() && active?.id === thread.id;
     const isChecked = checkedSet.has(thread.id);
     let entry = threadRowMap.get(thread.id);
     if (!entry) {
       entry = buildThreadRowEntry(thread.id);
       threadRowMap.set(thread.id, entry);
     }
+    const group = filter !== "inbox" ? null : idx === 0 && requests
+      ? ["Needs you", requests] : idx === requests ? ["Updates", list.length - requests] : null;
+    if (group && entry.heading.dataset.section !== group.join(":")) {
+      entry.heading.dataset.section = group.join(":");
+      entry.heading.replaceChildren(el("span", null, group[0]), el("span", "section-count", String(group[1])));
+    }
+    entry.heading.hidden = !group;
+    entry.li.classList.toggle("request-row", isRequest(thread));
+    entry.mainBtn.setAttribute("aria-current", isSelected ? "true" : "false");
     patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isSelecting });
 
     // Reorder only when position actually differs (0 DOM ops when order is unchanged!)
@@ -2063,6 +1925,93 @@ function renderThreadList(filter) {
     if (currentAtIdx !== entry.li) {
       threadListUl.insertBefore(entry.li, currentAtIdx || null);
     }
+  });
+}
+
+async function submitDecision(thread, artifact, payload) {
+  if (formSubmitsInFlight.has(thread.id)) return;
+  const id = artifact.id;
+  formSubmitsInFlight.add(thread.id);
+  try {
+    const result = await api.submitArtifactAnswers(id, payload);
+    threadReadSequence += 1;
+    const latest = state.threads.find(t => t.id === thread.id);
+    if (!latest || latest.artifact_id !== id || state.sync.tag === "AuthRequired") return;
+    if (result.conflict) {
+      const conflict = { server_rev: result.server_rev };
+      dispatch({ type: "THREAD_UPSERT", thread: { ...latest, artifact: { ...artifact, conflict } } });
+      return;
+    }
+    dropDrafts(id);
+    const now = Date.now();
+    const saved = {
+      ...artifact,
+      server_rev: result.server_rev,
+      submittedAt: result.answer?.created_at ?? Math.floor(now / 1000),
+      answers: { ...(result.answer?.answers ?? payload.answers) },
+      editing: false, reloaded: false, conflict: null,
+    };
+    const here = activeThreadOf(state)?.id === thread.id && (isWideViewport() || state.view.tag === "Thread");
+    if (here) dispatch({ type: "AFTER_SEND_HOLD", threadId: thread.id, submittedAt: now });
+    dispatch({ type: "THREAD_UPSERT", thread: {
+      ...latest, ...result.thread, artifact: saved,
+      delivery: result.delivery ?? result.thread?.delivery ?? { stage: "sent", artifact_id: id },
+    } });
+    if (here) {
+      dom.detailPane.scrollTop = 0;
+      dom.mainContent.querySelector(".answer-receipt")?.focus({ preventScroll: true });
+    }
+    uiVersion.flushPendingIfIdle();
+  } catch (err) {
+    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
+  } finally {
+    formSubmitsInFlight.delete(thread.id);
+    if (!formSubmitsInFlight.size) {
+      pendingSseRefresh = false;
+      pendingSseNeedsActivity = false;
+      void refreshThreads();
+    }
+  }
+}
+
+function requestAuthor(thread, art) {
+  const agents = thread.participants?.filter(p => p.via === "agent") ?? [];
+  const author = agents.find(p => p.handle === art.author);
+  return author?.handle ?? (art.via === "agent" && agents.length === 1 ? agents[0].handle : null);
+}
+
+function renderDecision(thread, art) {
+  const action = receiptAction(thread.id);
+  if (state.skipped.includes(thread.id) && isRequest(thread)) {
+    const box = el("section", "skipped-request");
+    const resume = el("button", "btn btn-secondary", "Return to request");
+    resume.type = "button";
+    resume.addEventListener("click", () => dispatch({ type: "SELECT_THREAD", id: thread.id }));
+    box.append(el("p", "meta-text", "Skipped for now"), resume);
+    return box;
+  }
+  const update = artifact => {
+    const latest = state.threads.find(t => t.id === thread.id);
+    if (!latest || latest.artifact_id !== art.id || supersededLoad(thread, latest)) return;
+    dispatch({ type: "THREAD_UPSERT", thread: { ...latest, artifact } });
+  };
+  return renderFormArtifact(art, {
+    delivery: deliveryFor(thread), status: workStatus(thread), hideWaitingHumanPill: true,
+    requester: requestAuthor(thread, art),
+    previousRequest: Boolean(art.submittedAt && thread.record?.approval?.pending),
+    onNext: () => receiptAction(thread.id).run(), nextLabel: action.label,
+    onSkip: isRequest(thread) ? () => dispatch({type:"SKIP_REQUEST", id:thread.id, wide:isWideViewport()}) : null,
+    onEdit: () => update({ ...art, editing: true }),
+    onSubmit: payload => submitDecision(thread, art, payload),
+    onReload: async () => {
+      try {
+        const fresh = await loadNormalizedArtifact(art.id);
+        if (!fresh) throw new Error("The request is unavailable. Open the inbox and try again.");
+        update({ ...fresh, reloaded: true });
+      } catch (err) {
+        dispatch({ type: "NOTICE_ERROR", text: err.message });
+      }
+    },
   });
 }
 
@@ -2102,184 +2051,8 @@ function renderArtifactForThread(thread) {
     });
   }
 
-  if (art.kind === "form") {
-    const formAfterSend = heldThreadId(state) === thread.id ? state.afterSend : { tag: "Idle" };
-    return renderFormArtifact(art, {
-      delivery: thread.delivery || null,
-      hideWaitingHumanPill: true,
-      afterSend: formAfterSend,
-      onStay: () => stayOnForm(thread.id),
-      onSubmit: async (payload) => {
-        if (state.afterSend.tag === "Holding" && state.afterSend.threadId === thread.id) {
-          stayOnForm(thread.id);
-        }
-        formSubmitsInFlight.add(thread.id);
-        try {
-          const submitPayload = {
-            ...payload,
-            artifact_rev: payload.artifact_rev ?? artifactRev,
-          };
-          const result = await api.submitArtifactAnswers(artifactId, submitPayload);
-          formSubmitsInFlight.delete(thread.id);
-          if (result.conflict) {
-            const latest = state.threads.find((t) => t.id === thread.id) || thread;
-            lastDetailSig = null;
-            dispatch({
-              type: "THREAD_UPSERT",
-              thread: {
-                ...latest,
-                artifact: {
-                  ...(latest.artifact || art),
-                  conflict: { server_rev: result.server_rev },
-                  submitFailed: false,
-                  reloaded: false,
-                },
-              },
-            });
-            dispatch({
-              type: "NOTICE_ERROR",
-              text: "This form changed before you submitted. Review the updated version and submit again.",
-            });
-            if (pendingSseRefresh && formSubmitsInFlight.size === 0) {
-              const incAct = pendingSseNeedsActivity;
-              pendingSseRefresh = false;
-              pendingSseNeedsActivity = false;
-              scheduleSseRefresh(incAct);
-            }
-            return;
-          }
+  if (art.kind === "form") return renderDecision(thread, art);
 
-          const shouldHold =
-            (state.view.tag === "Mail" &&
-              state.view.filter === "inbox" &&
-              activeThreadOf(state)?.id === thread.id) ||
-            (state.view.tag === "Thread" &&
-              state.view.id === thread.id &&
-              state.lastMailFilter === "inbox");
-          const submittedMs = Date.now();
-          const submittedAt = result.answer?.created_at ?? Math.floor(submittedMs / 1000);
-          const latestBeforeRefresh = state.threads.find((t) => t.id === thread.id) || result.thread || thread;
-          const nextDelivery =
-            result.delivery ??
-            result.thread?.delivery ??
-            latestBeforeRefresh.delivery ?? {
-              stage: "sent",
-              artifact_id: artifactId,
-              updated_at: submittedAt,
-            };
-          const immediateArtifact = {
-            ...(latestBeforeRefresh.artifact || art),
-            server_rev: result.server_rev ?? latestBeforeRefresh.artifact?.server_rev ?? art.server_rev,
-            answers: { ...payload.answers },
-            submittedAt,
-            conflict: null,
-            submitFailed: false,
-            reloaded: false,
-          };
-
-          if (shouldHold) {
-            dispatch({ type: "AFTER_SEND_HOLD", threadId: thread.id, submittedAt: submittedMs });
-            dispatch({
-              type: "NOTICE_INFO",
-              text: "Answer sent.",
-              undo: { kind: "after_send_stay", threadId: thread.id },
-            });
-          } else {
-            dispatch({ type: "NOTICE_INFO", text: "Answer sent." });
-          }
-
-          lastDetailSig = null;
-          dispatch({
-            type: "THREAD_UPSERT",
-            thread: {
-              ...latestBeforeRefresh,
-              ...(result.thread || {}),
-              delivery: nextDelivery,
-              artifact_id: artifactId,
-              artifact: immediateArtifact,
-            },
-          });
-
-          pendingSseRefresh = false;
-          pendingSseNeedsActivity = false;
-          const [freshArtifact] = await Promise.all([
-            loadNormalizedArtifact(artifactId).catch(() => null),
-            refreshThreads(),
-          ]);
-
-          if (freshArtifact) {
-            const latest = state.threads.find((t) => t.id === thread.id);
-            if (latest) {
-              const mergedDelivery =
-                latest.delivery && latest.delivery.stage !== "waiting_human"
-                  ? latest.delivery
-                  : nextDelivery;
-              dispatch({
-                type: "THREAD_UPSERT",
-                thread: {
-                  ...latest,
-                  delivery: mergedDelivery,
-                  artifact_id: artifactId,
-                  artifact: {
-                    ...freshArtifact,
-                    submittedAt,
-                    conflict: null,
-                    submitFailed: false,
-                    reloaded: false,
-                  },
-                },
-              });
-            }
-          }
-          uiVersion.flushPendingIfIdle();
-        } catch (err) {
-          formSubmitsInFlight.delete(thread.id);
-          const latest = state.threads.find((t) => t.id === thread.id);
-          if (latest && (heldThreadId(state) === thread.id || latest.artifact?.submittedAt)) {
-            lastDetailSig = null;
-            dispatch({
-              type: "THREAD_UPSERT",
-              thread: {
-                ...latest,
-                artifact: { ...(latest.artifact || art), submitFailed: true },
-              },
-            });
-          }
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Form submission failed." });
-          if (pendingSseRefresh && formSubmitsInFlight.size === 0) {
-            const incAct = pendingSseNeedsActivity;
-            pendingSseRefresh = false;
-            pendingSseNeedsActivity = false;
-            scheduleSseRefresh(incAct);
-          }
-        } finally {
-          formSubmitsInFlight.delete(thread.id);
-        }
-      },
-      onReload: async () => {
-        const reloadId = thread.artifact_id || thread.artifact?.id;
-        if (!reloadId) return;
-        try {
-          const fresh = await loadNormalizedArtifact(reloadId);
-          if (fresh) {
-            const latest = state.threads.find((t) => t.id === thread.id) || thread;
-            lastDetailSig = null;
-            dispatch({
-              type: "THREAD_UPSERT",
-              thread: {
-                ...latest,
-                artifact_id: reloadId,
-                artifact: { ...fresh, conflict: null, submitFailed: false, reloaded: true },
-              },
-            });
-            dispatch({ type: "NOTICE_CLEAR" });
-          }
-        } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to reload artifact." });
-        }
-      },
-    });
-  }
 
   if (art.kind === "diff") {
     return renderDiffArtifact(art, {
@@ -2400,7 +2173,8 @@ let mountedDetail = null;
 
 function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
   const phase = thread.record?.state?.phase || "inbox";
-  const deliveryInfo = isTrashed ? null : formatDeliveryStatus(thread.delivery);
+  const answered = thread.artifact?.kind === "form" && thread.artifact.submittedAt;
+  const deliveryInfo = isTrashed || answered ? null : formatDeliveryStatus(deliveryFor(thread));
 
   // 1. Primary phase tag
   let tagCls = null;
@@ -2408,12 +2182,11 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
   if (isTrashed) {
     tagCls = "phase-tag phase-tag-danger";
     tagText = formatPurgeCountdown(thread.purge_at);
-  } else if (thread.record?.approval?.approved_by === "human") {
-    tagCls = "phase-tag phase-tag-ok";
-    tagText = "Approved";
+  } else if (answered && !thread.record?.approval?.pending) {
+    // A receipt has its own status. A legacy thread flag cannot prove consent.
   } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
     tagCls = "phase-tag phase-tag-human";
-    tagText = "Approval required";
+    tagText = "Waiting on you";
   } else if (phase === "inbox" && deliveryInfo?.stage !== "waiting_human") {
     tagCls = "phase-tag phase-tag-human";
     tagText = "Inbox";
@@ -2466,18 +2239,20 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
   }
 
   // 3. Jump link post count (patched text node in place -> 0 removed nodes on SSE reply!)
-  const postCount = (thread.messages || []).length;
+  const postCount = discussionMessages(thread).length;
   const showJump = Boolean(thread.artifact && postCount > 0);
   let jumpLink = phaseStrip.querySelector(".forum-jump-link");
   if (showJump) {
-    const jumpText = `${postCount} ${postCount === 1 ? "post" : "posts"} ↓`;
+    const jumpText = String(postCount);
     if (!jumpLink) {
-      jumpLink = el("a", "meta-text forum-jump-link", jumpText);
+      jumpLink = el("a", "meta-text forum-jump-link");
+      jumpLink.append(discussionIcon(), el("span", null, jumpText));
       jumpLink.href = "#forum-stream";
       phaseStrip.append(jumpLink);
     } else {
-      setText(jumpLink, jumpText);
+      setText(jumpLink.lastElementChild, jumpText);
     }
+    jumpLink.setAttribute("aria-label", postCount === 1 ? "1 post" : postCount + " posts");
   } else if (jumpLink) {
     jumpLink.remove();
   }
@@ -2556,9 +2331,18 @@ function participantsOfThread(thread) {
   return [...map.entries()].map(([handle, via]) => ({ handle, via }));
 }
 
+function discussionMessages(thread) {
+  const messages = thread.messages || [];
+  const saved = thread.artifact?.submittedAt;
+  if (!saved || thread.artifact.editing) return messages;
+  // The current receipt already shows the latest answer. Preserve earlier edits and replies.
+  const last = messages.findLastIndex(m => m.kind === "form_answer" && m.via === "human" && m.created_at === saved);
+  return last < 0 ? messages : messages.filter((_, index) => index !== last);
+}
+
 function timelineItemsOfThread(thread) {
   const items = [];
-  for (const m of thread.messages || []) {
+  for (const m of discussionMessages(thread)) {
     items.push({
       key: `msg:${m.id || `${m.created_at}:${(m.body || "").slice(0, 24)}`}`,
       kind: "message",
@@ -2669,6 +2453,8 @@ function artifactDetailSigOf(thread) {
     art.kind === "form" && heldThreadId(state) === thread.id ? state.afterSend.tag : "Idle";
   return [
     artifactMetaSigOf(art),
+    state.skipped.includes(thread.id),
+    Boolean(art.submittedAt && thread.record?.approval?.pending),
     commentsLen,
     decisionsSig,
     gallerySig,
@@ -2738,7 +2524,12 @@ function patchMountedThreadDetail(thread) {
   if (!m || m.threadId !== thread.id) return false;
   const isTrashed = thread.trashed_at != null;
   if (m.isTrashed !== isTrashed) return false;
+  m.wrap.classList.toggle("has-decision", thread.artifact_kind === "form" || thread.artifact?.kind === "form");
 
+  if (m.sender.textContent !== threadOrigin(thread)) {
+    setText(m.sender, threadOrigin(thread));
+    m.sender.previousElementSibling.replaceWith(createAvatarNode(threadOrigin(thread), "agent", 32));
+  }
   if (m.titleEl.textContent !== (thread.title || "")) {
     m.titleEl.textContent = thread.title || "";
   }
@@ -2752,7 +2543,7 @@ function patchMountedThreadDetail(thread) {
   const phase = thread.record?.state?.phase || "inbox";
   const nextPhaseSig = [
     isTrashed ? `trash:${thread.purge_at || 0}` : phase,
-    thread.record?.approval?.approved_by || "",
+    Boolean(thread.artifact?.submittedAt),
     Boolean(thread.record?.approval?.pending),
     thread.owner_handle || thread.record?.state?.owner || "",
     typeof thread.record?.state?.target === "string"
@@ -2773,30 +2564,12 @@ function patchMountedThreadDetail(thread) {
     buildParticipantsContent(m.pStrip, participants);
   }
 
-  // Artifact slot: patch in place for delivery/afterSend transitions, rebuild only on true structural change!
   const nextArtSig = artifactDetailSigOf(thread);
-  const prevArtSig = m.artifactSig;
-  if (nextArtSig !== prevArtSig) {
-    const prevParts = prevArtSig.split("|");
-    const nextParts = nextArtSig.split("|");
-    const onlyAfterSendHoldToStay =
-      thread.artifact?.kind === "form" &&
-      prevParts.slice(0, 4).join("|") === nextParts.slice(0, 4).join("|") &&
-      prevParts[4] === "Holding" &&
-      nextParts[4] === "Staying";
+  if (nextArtSig !== m.artifactSig) {
     m.artifactSig = nextArtSig;
-    if (onlyAfterSendHoldToStay) {
-      syncThreadDeliveryDom(thread);
-    } else {
-      const artNode = renderArtifactForThread(thread);
-      if (artNode) {
-        m.artifactSlot.hidden = false;
-        m.artifactSlot.replaceChildren(artNode);
-      } else {
-        m.artifactSlot.hidden = true;
-        m.artifactSlot.replaceChildren();
-      }
-    }
+    const artNode = renderArtifactForThread(thread);
+    m.artifactSlot.hidden = !artNode;
+    m.artifactSlot.replaceChildren(...(artNode ? [artNode] : []));
   } else {
     syncThreadDeliveryDom(thread);
   }
@@ -2804,6 +2577,11 @@ function patchMountedThreadDetail(thread) {
   // Incremental timeline reconciliation (appends new SSE messages without removing existing nodes!)
   reconcileThreadStream(m.stream, m.emptyPlaceholder, m.streamItemMap, thread, isTrashed, m.onToggleReaction);
   return true;
+}
+
+function threadOrigin(thread) {
+  const authors = thread.participants?.filter(p => p.via === "agent").map(p => p.handle) ?? [];
+  return thread.owner_handle || thread.record?.state?.owner || authors[0] || "Thread";
 }
 
 function renderThreadDetailIntoMain(thread, { showBackButton }) {
@@ -2823,6 +2601,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   }
 
   const wrap = el("div", "thread-detail");
+  wrap.classList.toggle("has-decision", thread.artifact_kind === "form" || thread.artifact?.kind === "form");
   wrap.dataset.threadId = thread.id;
   const isTrashed = thread.trashed_at != null;
 
@@ -2834,8 +2613,17 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
 
   const cmdGroup = el("div", "thread-commands");
   buildThreadCommandsContent(cmdGroup, thread, isTrashed);
-  toolbar.append(cmdGroup);
-  header.append(toolbar);
+  const tools = el("details", "thread-tools");
+  const summary = el("summary", "btn btn-quiet");
+  summary.append(el("span", "sr-only", "Actions"), el("span", "more-icon"));
+  summary.title = "Thread actions";
+  tools.append(summary, cmdGroup);
+  const byline = el("div", "thread-origin");
+  const sender = el("span", "origin-label", threadOrigin(thread));
+  const author = el("span", "sender-identity");
+  author.append(createAvatarNode(threadOrigin(thread), "agent", 32), sender);
+  byline.append(author, tools);
+  header.append(byline, toolbar);
 
   // Forum Phase & Participant Strip
   const metaRow = el("div", "forum-header-meta");
@@ -2846,9 +2634,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   const pStrip = el("div", "participant-strip");
   const participants = participantsOfThread(thread);
   buildParticipantsContent(pStrip, participants);
-  metaRow.append(pStrip);
-  header.append(metaRow);
-  wrap.append(header);
+  tools.append(pStrip);
+  byline.insertBefore(metaRow, tools);
+  const surface = el("div", "request-surface");
+  surface.append(header);
+  wrap.append(surface);
 
   // Artifact Slot
   const artifactSlot = el("div", "thread-artifact-slot");
@@ -2858,7 +2648,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   } else {
     artifactSlot.hidden = true;
   }
-  wrap.append(artifactSlot);
+  surface.append(artifactSlot);
 
   // Chronological Forum Stream (keyed incremental reconciliation)
   const stream = el("section", "forum-stream");
@@ -2909,8 +2699,8 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
 
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
-    replyInput.rows = 3;
-    replyInput.placeholder = "Write a reply";
+    replyInput.rows = 1;
+    replyInput.placeholder = thread.artifact_kind === "form" ? "Add a comment" : "Write a reply";
     replyInput.setAttribute("aria-label", "Reply to thread");
 
     const submitReply = async () => {
@@ -2931,6 +2721,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
           },
         });
         replyInput.value = "";
+        replyBtn.disabled = true;
         uiVersion.flushPendingIfIdle();
       } catch (err) {
         dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reply failed." });
@@ -2945,8 +2736,13 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     });
 
     const composerFoot = el("div", "forum-composer-foot");
-    composerFoot.append(el("span", "mono-meta", "⌘Enter to send"));
-    const replyBtn = el("button", "btn btn-primary", "Reply");
+    const keys = el("span", "reply-shortcut");
+    keys.setAttribute("aria-label", "Command and Enter to send");
+    keys.append(el("kbd", null, "⌘"), el("kbd", null, "Enter"));
+    composerFoot.append(keys);
+    const replyBtn = el("button", "btn btn-secondary", "Reply");
+    replyBtn.disabled = true;
+    replyInput.addEventListener("input", () => { replyBtn.disabled = !replyInput.value.trim(); });
     replyBtn.type = "submit";
     composerFoot.append(replyBtn);
 
@@ -2965,13 +2761,14 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     isTrashed,
     wide: isWideViewport(),
     wrap,
+    sender,
     titleEl,
     cmdGroup,
     cmdSig: `${isTrashed ? 1 : 0}:${pendingPurgeId === thread.id ? 1 : 0}`,
     phaseStrip,
     phaseSig: [
       isTrashed ? `trash:${thread.purge_at || 0}` : phase,
-      thread.record?.approval?.approved_by || "",
+      Boolean(thread.artifact?.submittedAt),
       Boolean(thread.record?.approval?.pending),
       thread.owner_handle || thread.record?.state?.owner || "",
       typeof thread.record?.state?.target === "string"
@@ -2995,7 +2792,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (dom.detailPane) {
     dom.detailPane.scrollTop = 0;
   }
-  animateEnter(wrap, { variant: "fade-in", durationMs: 120 });
+  // Keep the reading surface opaque when navigating between requests.
 }
 
 function makeBrandMarkSvg(size = 28) {
@@ -3588,6 +3385,48 @@ function renderSettingsAdminSlots() {
   if (stSlot) renderStatusSlot(stSlot);
 }
 
+const featuredThemes = ["harbor", "honey", "ink", "warm-paper"];
+
+function themeFamily(id) {
+  return Object.keys(THEME_PAIRS).find(key => Object.values(THEME_PAIRS[key]).includes(id));
+}
+
+function updateColorSample(button, resolved) {
+  const family = button.dataset.family;
+  const appearance = resolved.mode === "system" ? (darkMedia.matches ? "dark" : "light") : resolved.mode;
+  const id = THEME_PAIRS[family][appearance];
+  const scheme = BUILTIN_THEMES.find(item => item.id === id);
+  const selected = resolved.source === "builtin" && id === resolved.presetId;
+  button.dataset.themePreset = id;
+  button.setAttribute("aria-pressed", String(selected));
+  button.style.setProperty("--sample-bg", scheme.background);
+  button.style.setProperty("--sample-fg", scheme.foreground);
+  button.style.setProperty("--sample-accent", scheme.accent);
+  button.style.setProperty("--sample-mark", scheme.selectionBackground);
+}
+
+function colorSamples(resolved) {
+  const group = el("div", "color-samples");
+  for (const family of featuredThemes) {
+    const button = el("button", "color-sample");
+    button.type = "button";
+    button.dataset.family = family;
+    const sample = el("span", "sample-page");
+    sample.setAttribute("aria-hidden", "true");
+    const tab = el("span", "sample-list");
+    tab.append(el("i"), el("i"), el("i"));
+    const pane = el("span", "sample-pane");
+    pane.append(el("strong", null, "Aa"), el("i"), el("i"));
+    sample.append(tab, pane);
+    const name = family === "warm-paper" ? "Paper" : family[0].toUpperCase() + family.slice(1);
+    button.append(sample, el("span", "sample-label", name));
+    updateColorSample(button, resolved);
+    button.addEventListener("click", () => dispatch({ type: "SET_THEME_PRESET", presetId: family }));
+    group.append(button);
+  }
+  return group;
+}
+
 function renderSettingsView() {
   dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
@@ -3605,6 +3444,7 @@ function renderSettingsView() {
       btn.className = `btn btn-quiet theme-option-btn ${active ? "is-active" : ""}`;
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
+    document.querySelectorAll(".color-sample").forEach(btn => updateColorSample(btn, activeResolved));
     document.querySelectorAll(".theme-preset-card").forEach((btn) => {
       const pid = btn.dataset.themePreset;
       const active =
@@ -3624,6 +3464,13 @@ function renderSettingsView() {
 
   lastDetailSig = "settings";
   const wrap = el("div", "settings-view");
+  if (!demoMode && state.sync.tag !== "AuthRequired") {
+    const push = el("section", "settings-card");
+    const controls = el("div", "push-controls");
+    push.append(el("h3", "section-heading", "Decision alerts"), controls);
+    wrap.append(push);
+    mountPushSettings(controls, { api });
+  }
 
   // 1. Password
   const pwSection = el("section", "settings-card");
@@ -3733,25 +3580,8 @@ function renderSettingsView() {
     btn.dataset.themeOption = t;
     btn.setAttribute("aria-pressed", state.theme === t ? "true" : "false");
     btn.addEventListener("click", () => {
-      // Switch mode cleanly and align paired terminal themes when user chooses Light/Dark/System.
-      if (state.themePreset !== "custom") {
-        const cur = BUILTIN_THEMES.find((b) => b.id === state.themePreset);
-        if (cur) {
-          const familyBase = cur.id.replace(/-(light|dark|latte|mocha|day|dawn|lotus|wave)$/, "");
-          const PAIR_FAMILY_BY_PREFIX = {
-            "warm-paper": "warm-paper",
-            catppuccin: "catppuccin",
-            "tokyo-night": "tokyo-night-pair",
-            "rose-pine": "rose-pine-pair",
-            gruvbox: "gruvbox",
-            kanagawa: "kanagawa",
-            solarized: "solarized",
-          };
-          if (Object.hasOwn(PAIR_FAMILY_BY_PREFIX, familyBase)) {
-            dispatch({ type: "SET_THEME_PRESET", presetId: PAIR_FAMILY_BY_PREFIX[familyBase] });
-          }
-        }
-      }
+      const family = themeFamily(state.themePreset);
+      if (family) dispatch({ type: "SET_THEME_PRESET", presetId: family });
       dispatch({ type: "SET_THEME", theme: t });
     });
     themeGroup.append(btn);
@@ -3760,13 +3590,16 @@ function renderSettingsView() {
   themeSection.append(themeSub);
 
   const presetSub = el("div", "settings-sub");
-  presetSub.append(el("span", "settings-sub-label", "Terminal color scheme"));
   const activeResolved = currentResolvedTheme();
+  presetSub.append(colorSamples(activeResolved));
+  const moreSchemes = el("details", "more-schemes");
+  moreSchemes.append(el("summary", null, "More colors"));
   const presetGrid = el("div", "theme-preset-grid");
   const allSchemes = state.customTheme ? [state.customTheme, ...BUILTIN_THEMES] : BUILTIN_THEMES;
   for (const scheme of allSchemes) {
     const isCustomCard = state.customTheme && scheme === state.customTheme;
     const pid = isCustomCard ? "custom" : scheme.id;
+    if (!isCustomCard && featuredThemes.includes(themeFamily(pid))) continue;
     const isActive = isCustomCard
       ? activeResolved.source === "custom"
       : activeResolved.source === "builtin" && activeResolved.presetId === scheme.id;
@@ -3793,7 +3626,8 @@ function renderSettingsView() {
     });
     presetGrid.append(card);
   }
-  presetSub.append(presetGrid);
+  moreSchemes.append(presetGrid);
+  presetSub.append(moreSchemes);
 
   const importRow = el("div", "theme-import-row");
   const fileInput = document.createElement("input");
@@ -3831,7 +3665,7 @@ function renderSettingsView() {
     });
     importRow.append(resetCustomBtn);
   }
-  presetSub.append(importRow);
+  moreSchemes.append(importRow);
 
   const licensesDetails = document.createElement("details");
   licensesDetails.className = "theme-licenses-disclosure";
@@ -3865,7 +3699,7 @@ function renderSettingsView() {
   presetSub.append(licensesDetails);
 
   themeSection.append(presetSub);
-  wrap.append(themeSection);
+  wrap.prepend(themeSection);
 
   // 2. Pending Device Logins
   const devSection = el("section", "settings-card");
@@ -4036,7 +3870,7 @@ function renderSettingsView() {
   const keysSection = el("section", "settings-card");
   keysSection.append(el("h3", "section-heading", "Keyboard shortcuts"));
   const shortcuts = [
-    ["⌘K / Ctrl+K", "Command palette"],
+    ["⌘ K / Ctrl + K", "Command palette"],
     ["j / k", "Move selection"],
     ["x", "Toggle bulk select"],
     ["Enter", "Open thread"],
@@ -4153,51 +3987,6 @@ dom.mobileTabBar?.addEventListener("click", (e) => {
 dom.headerSearchBtn.addEventListener("click", () => dispatch({ type: "OPEN_SEARCH", query: "" }));
 dom.headerPaletteBtn.addEventListener("click", () => dispatch({ type: "PALETTE_OPEN" }));
 dom.paletteCloseBtn.addEventListener("click", () => dispatch({ type: "PALETTE_CLOSE" }));
-dom.newThreadBtn?.addEventListener("click", () => dispatch({ type: "COMPOSER_OPEN" }));
-dom.composerCloseBtn?.addEventListener("click", () => dispatch({ type: "COMPOSER_CLOSE" }));
-dom.composerCancelBtn?.addEventListener("click", () => dispatch({ type: "COMPOSER_CLOSE" }));
-dom.composerBackdrop?.addEventListener("click", (e) => {
-  if (e.target === dom.composerBackdrop) dispatch({ type: "COMPOSER_CLOSE" });
-});
-let composerSubmitting = false;
-dom.composerForm?.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (composerSubmitting) return;
-  const title = dom.composerTitle.value.trim();
-  const body = dom.composerBody.value.trim();
-  const route = dom.composerRoute.value || "waiting_agent:any";
-  if (!title) return;
-  const [phasePart, targetPart] = route.split(":");
-  const initial_phase = phasePart === "inbox" ? "inbox" : "waiting_agent";
-  const target =
-    initial_phase === "waiting_agent"
-      ? targetPart && targetPart !== "any"
-        ? { agent: targetPart }
-        : "any"
-      : null;
-  composerSubmitting = true;
-  if (dom.composerSubmitBtn) dom.composerSubmitBtn.disabled = true;
-  try {
-    const created = await api.createThread({ title, body, target, initial_phase });
-    dom.composerTitle.value = "";
-    dom.composerBody.value = "";
-    dispatch({ type: "COMPOSER_CLOSE" });
-    dispatch({ type: "THREAD_UPSERT", thread: created });
-    const nextFilter = mailFilterOfThread(created);
-    dispatch({ type: "NAVIGATE_MAIL", filter: nextFilter });
-    if (isWideViewport()) {
-      dispatch({ type: "SELECT_THREAD", id: created.id });
-    } else {
-      dispatch({ type: "OPEN_THREAD", id: created.id });
-    }
-    dispatch({ type: "NOTICE_INFO", text: "Created thread." });
-  } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to create thread." });
-  } finally {
-    composerSubmitting = false;
-    if (dom.composerSubmitBtn) dom.composerSubmitBtn.disabled = false;
-  }
-});
 
 dom.settingsNavBtn.addEventListener("click", () => dispatch({ type: "OPEN_SETTINGS" }));
 function handleSyncStatusClick() {
@@ -4266,6 +4055,7 @@ if (!demoMode) {
 
 window.addEventListener("keydown", (e) => {
   if (e.defaultPrevented) return;
+  if (e.key === "Enter" && e.target instanceof Element && e.target.closest("button, a, summary")) return;
   const inEditable = isEditableElement(e.target);
   const action = mapKeyToAction(state, {
     key: e.key,
@@ -4318,55 +4108,21 @@ darkMedia.addEventListener("change", () => {
 
 window.addEventListener("hashchange", () => {
   pendingDeepLink = parseDeepLink();
-  void applyPendingDeepLink();
+  if (pendingDeepLink) void refreshThreads();
 });
 
-function onDetailScroll() {
-  if (state.afterSend.tag !== "Holding" || afterSendScrollBaseline === null) return;
-  if (Math.abs(currentDetailScrollY() - afterSendScrollBaseline) > AFTER_SEND_SCROLL_SLACK_PX) {
-    stayOnForm(state.afterSend.threadId);
-  }
-}
-
-function onMainFormInteract(e) {
-  if (state.afterSend.tag !== "Holding") return;
-  const target = e.target instanceof Element ? e.target : null;
-  if (!target || target.closest(".form-stay-btn")) return;
-  if (target.closest(".artifact-form, .forum-composer")) {
-    stayOnForm(state.afterSend.threadId);
-  }
-}
-
-dom.detailPane?.addEventListener("scroll", onDetailScroll, { passive: true });
-window.addEventListener("scroll", onDetailScroll, { passive: true });
-dom.mainContent?.addEventListener("input", onMainFormInteract);
-dom.mainContent?.addEventListener("change", onMainFormInteract);
-dom.mainContent?.addEventListener("focusin", onMainFormInteract);
-dom.mainContent?.addEventListener("click", (e) => {
-  if (state.afterSend.tag !== "Holding") return;
-  const target = e.target instanceof Element ? e.target : null;
-  if (!target || target.closest(".form-stay-btn") || target.closest('button[type="submit"]')) return;
-  if (target.closest(".artifact-form, .forum-composer")) {
-    stayOnForm(state.afterSend.threadId);
-  }
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" && state.afterSend.tag === "Holding") {
-    stayOnForm(state.afterSend.threadId);
-  }
-});
 
 guardScrollTaps(dom.listContent);
 attachPaneResizer();
 
-if ("serviceWorker" in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register("./sw.js").catch(() => {
-    // Non-fatal in local/test contexts.
-  });
+
+// Keep the same navigation symbols in the sidebar and touch bar.
+for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavBtn], ["settings", dom.settingsNavBtn]]) {
+  const icon = dom.mobileTabBar.querySelector('[data-mobile-tab="' + tab + '"] svg').cloneNode(true);
+  icon.setAttribute("aria-hidden", "true");
+  button.prepend(icon);
 }
 
-// Initial boot
 applyThemeAttribute();
 applyListWidthStyle();
 render();

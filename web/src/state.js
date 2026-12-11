@@ -1,9 +1,6 @@
 // Explicit closed UI state machine for Postbox Web PWA (Mail + Interactive Agents Workspace).
 // All view, mail filter, agents mode, calm watercolor, sync, palette, afterSend, and notice lifecycles use tagged unions.
 
-export const AFTER_SEND_WAIT_MS = 1500;
-export const AFTER_SEND_SCROLL_SLACK_PX = 48;
-export const AFTER_SEND_LATE_MS = 2000;
 
 export const MAIL_FILTERS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
 export const HUMAN_BUCKETS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
@@ -67,7 +64,7 @@ export function formatDeliveryStatus(delivery) {
 
 export function heldThreadId(state) {
   const after = state?.afterSend;
-  return after && (after.tag === "Holding" || after.tag === "Staying") ? after.threadId : null;
+  return after?.tag === "Holding" ? after.threadId : null;
 }
 
 export function transitionAfterSend(current, action) {
@@ -86,11 +83,7 @@ export function transitionAfterSend(current, action) {
         : Date.now();
       return { tag: "Holding", threadId, submittedAt };
     }
-    case "AFTER_SEND_STAY": {
-      if (cur.tag !== "Holding") return cur;
-      if (action.threadId && cur.threadId !== action.threadId) return cur;
-      return { tag: "Staying", threadId: cur.threadId };
-    }
+
     case "AFTER_SEND_RELEASE": {
       if (cur.tag !== "Holding") return cur;
       if (action.threadId && cur.threadId !== action.threadId) return cur;
@@ -121,7 +114,7 @@ export function createInitialState(overrides = {}) {
     afterSend: { tag: "Idle" },
     notice: { tag: "None" },
     palette: { tag: "Closed" },
-    composerOpen: false,
+    skipped: [],
     drawerOpen: false,
     theme,
     themePreset: typeof overrides.themePreset === "string" && overrides.themePreset.trim()
@@ -333,6 +326,18 @@ export function activeMailFilter(state) {
   return state.view.tag === "Mail" ? state.view.filter : state.lastMailFilter;
 }
 
+export function isRequest(thread) {
+  if (!needsHumanAttention(thread)) return false;
+  if (thread.record.approval?.pending) return true;
+  const delivery = thread.delivery;
+  if (delivery?.artifact_id && thread.artifact_id && delivery.artifact_id !== thread.artifact_id) return false;
+  return delivery?.stage === "waiting_human";
+}
+
+export function nextRequest(state, currentId) {
+  return visibleThreads(state).find(t => t.id !== currentId && isRequest(t) && !state.skipped.includes(t.id)) ?? null;
+}
+
 export function visibleThreads(state) {
   const filter = activeMailFilter(state);
   if (filter === "trash") {
@@ -349,7 +354,13 @@ export function visibleThreads(state) {
   } else {
     filtered = active.filter((t) => bucketOfThread(t) === filter);
   }
-  return [...filtered].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+  return filtered.sort((a, b) => {
+    if (filter === "inbox") {
+      const priority = Number(isRequest(b)) - Number(isRequest(a));
+      if (priority) return priority;
+    }
+    return (b.updated_at || 0) - (a.updated_at || 0) || a.id.localeCompare(b.id);
+  });
 }
 
 export function activeThreadOf(state) {
@@ -428,6 +439,16 @@ function syncQueueSelection(next, preferActiveId = true) {
   });
 }
 
+function cachedArtifact(incoming, previous) {
+  if (incoming.artifact) return incoming.artifact;
+  const cached = previous.artifact;
+  if (!cached) return null;
+  if (incoming.artifact_id !== undefined && incoming.artifact_id !== cached.id) return null;
+  if (incoming.artifact_rev != null && incoming.artifact_rev !== cached.artifact_rev) return null;
+  if (incoming.artifact_server_rev != null && incoming.artifact_server_rev !== cached.server_rev) return null;
+  return cached;
+}
+
 export function reduce(state, action) {
   if (!action || typeof action.type !== "string") return state;
 
@@ -452,8 +473,8 @@ export function reduce(state, action) {
             if (!prev) return incoming;
             return {
               ...incoming,
-              artifact_id: incoming.artifact_id ?? prev.artifact_id,
-              artifact: incoming.artifact ?? prev.artifact,
+              artifact_id: incoming.artifact_id === undefined ? prev.artifact_id : incoming.artifact_id,
+              artifact: cachedArtifact(incoming, prev),
               messages: incoming.messages ?? prev.messages,
               events: incoming.events ?? prev.events,
               reads: incoming.reads ?? prev.reads,
@@ -462,6 +483,11 @@ export function reduce(state, action) {
             };
           })
         : [];
+      const skipped = threads.filter(t => {
+        if (!state.skipped.includes(t.id) || !isRequest(t)) return false;
+        const prior = prevById.get(t.id);
+        return prior && prior.artifact_id === t.artifact_id && prior.artifact_rev === t.artifact_rev;
+      }).map(t => t.id);
       const heldId = heldThreadId(state);
       const afterSend =
         heldId && !threads.some((t) => t.id === heldId && t.trashed_at == null)
@@ -470,6 +496,7 @@ export function reduce(state, action) {
       const next = {
         ...state,
         threads,
+        skipped,
         afterSend,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
@@ -612,7 +639,6 @@ export function reduce(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
-        composerOpen: false,
         selectedIndex: 0,
         activeThreadId: null,
         selectedIds: [],
@@ -629,7 +655,6 @@ export function reduce(state, action) {
           afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
           drawerOpen: false,
           palette: { tag: "Closed" },
-          composerOpen: false,
           selectedIds: [],
           bulkMode: { tag: "Off" },
         };
@@ -643,7 +668,6 @@ export function reduce(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
-        composerOpen: false,
         selectedIndex: 0,
         activeThreadId: null,
         selectedIds: [],
@@ -660,7 +684,6 @@ export function reduce(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
-        composerOpen: false,
         selectedIds: [],
         bulkMode: { tag: "Off" },
       };
@@ -688,6 +711,16 @@ export function reduce(state, action) {
       };
     }
 
+    case "SKIP_REQUEST": {
+      const row = activeThreadOf(state);
+      if (row?.id !== action.id || !isRequest(row) || state.skipped.includes(row.id)) return state;
+      const skipped = [...state.skipped, row.id];
+      const moved = { ...state, skipped, afterSend: { tag: "Idle" } };
+      const next = nextRequest(moved, row.id);
+      if (next) return reduce(moved, { type: action.wide ? "SELECT_THREAD" : "OPEN_THREAD", id: next.id });
+      return reduce(moved, { type: "NAVIGATE_MAIL", filter: "inbox" });
+    }
+
     case "SELECT_THREAD": {
       if (!action.id) return state;
       const list = visibleThreads(state);
@@ -702,6 +735,7 @@ export function reduce(state, action) {
         afterSend,
         selectedIndex: idx,
         activeThreadId: action.id,
+        skipped: state.skipped.filter(id => id !== action.id),
         drawerOpen: false,
       };
     }
@@ -728,9 +762,9 @@ export function reduce(state, action) {
         lastMailFilter: nextFilter,
         afterSend,
         activeThreadId: action.id,
+        skipped: state.skipped.filter(id => id !== action.id),
         drawerOpen: false,
         palette: { tag: "Closed" },
-        composerOpen: false,
         selectedIds: [],
         bulkMode: { tag: "Off" },
       };
@@ -749,7 +783,6 @@ export function reduce(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
-        composerOpen: false,
         selectedIds: [],
         bulkMode: { tag: "Off" },
       };
@@ -777,22 +810,12 @@ export function reduce(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
-        composerOpen: false,
         selectedIds: [],
         bulkMode: { tag: "Off" },
       };
     }
 
-    case "COMPOSER_OPEN":
-      return { ...state, composerOpen: true, drawerOpen: false, palette: { tag: "Closed" } };
-
-    case "COMPOSER_CLOSE":
-      return state.composerOpen ? { ...state, composerOpen: false } : state;
-
     case "CLOSE_OR_BACK": {
-      if (state.composerOpen) {
-        return { ...state, composerOpen: false };
-      }
       if (state.palette.tag === "Open") {
         return { ...state, palette: { tag: "Closed" } };
       }
@@ -865,7 +888,7 @@ export function reduce(state, action) {
     case "PALETTE_OPEN":
       return state.palette.tag === "Open"
         ? state
-        : { ...state, palette: { tag: "Open" }, drawerOpen: false, composerOpen: false };
+        : { ...state, palette: { tag: "Open" }, drawerOpen: false };
 
     case "PALETTE_CLOSE":
       return state.palette.tag === "Closed" ? state : { ...state, palette: { tag: "Closed" } };
@@ -875,7 +898,6 @@ export function reduce(state, action) {
         ...state,
         palette: state.palette.tag === "Open" ? { tag: "Closed" } : { tag: "Open" },
         drawerOpen: false,
-        composerOpen: false,
       };
 
     case "DRAWER_TOGGLE":
@@ -968,10 +990,6 @@ export function reduce(state, action) {
       return syncQueueSelection({ ...state, afterSend }, true);
     }
 
-    case "AFTER_SEND_STAY": {
-      const afterSend = transitionAfterSend(state.afterSend, action);
-      return afterSend === state.afterSend ? state : { ...state, afterSend };
-    }
 
     case "AFTER_SEND_CLEAR": {
       const afterSend = transitionAfterSend(state.afterSend, action);
@@ -1066,10 +1084,6 @@ export function mapKeyToAction(state, keyEvent) {
     return { type: "PALETTE_TOGGLE" };
   }
 
-  if (state.composerOpen) {
-    if (key === "Escape") return { type: "COMPOSER_CLOSE" };
-    return null;
-  }
 
   if (state.palette?.tag === "Open") {
     if (key === "Escape") return { type: "PALETTE_CLOSE" };
@@ -1092,9 +1106,7 @@ export function mapKeyToAction(state, keyEvent) {
   if (key === "/") {
     return { type: "OPEN_SEARCH", query: "" };
   }
-  if (key === "c") {
-    return { type: "COMPOSER_OPEN" };
-  }
+
 
   if (state.view.tag === "Mail") {
     const list = visibleThreads(state);

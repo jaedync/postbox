@@ -26,14 +26,14 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let row: Option<(String, i64, i64)> = tx
+        let row: Option<(String, i64, i64, Option<String>)> = tx
             .query_row(
-                "SELECT kind, current_rev, server_rev FROM artifacts WHERE id = ?1",
+                "SELECT kind, current_rev, server_rev, thread_id FROM artifacts WHERE id = ?1",
                 params![artifact_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let (kind, artifact_rev, current_server_rev) =
+        let (kind, artifact_rev, current_server_rev, thread_id) =
             row.ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))?;
         if kind != ArtifactKind::Form.as_str() {
             return Err(ArtifactStoreError::WrongKind(
@@ -80,6 +80,9 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        if let Some(tid) = thread_id {
+            crate::delivery::sync_form_delivery_on_conn(&tx, &tid, artifact_id)?;
+        }
         tx.commit()?;
 
         Ok(StoredFormAnswer {

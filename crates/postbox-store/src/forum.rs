@@ -310,7 +310,7 @@ pub fn candidate_agent_handle(principal_id: &str, attempt: u32) -> String {
     }
 }
 
-fn sanitize_human_handle(principal_id: &str) -> String {
+pub(crate) fn sanitize_human_handle(principal_id: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in principal_id.trim().chars() {

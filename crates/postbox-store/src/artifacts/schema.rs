@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_kind_updated ON artifacts(kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_artifacts_thread ON artifacts(thread_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS artifact_revisions (
     artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -45,6 +46,12 @@ CREATE TABLE IF NOT EXISTS artifact_form_answers (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_form_answers_artifact ON artifact_form_answers(artifact_id, server_rev DESC);
+
+CREATE TABLE IF NOT EXISTS form_answer_events (
+    seq INTEGER PRIMARY KEY,
+    answer_id INTEGER NOT NULL UNIQUE REFERENCES artifact_form_answers(id) ON DELETE CASCADE,
+    decision_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS artifact_hunk_reviews (
     artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -90,7 +97,15 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
     p256dh TEXT NOT NULL,
     auth_key TEXT NOT NULL,
     user_agent TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    token_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS push_deliveries (
+    subscription_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    request_seq INTEGER NOT NULL,
+    PRIMARY KEY (subscription_id, thread_id, request_seq)
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_artifacts USING fts5(
@@ -115,6 +130,14 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(cols.iter().any(|name| name == column))
+}
+
+/// Old subscriptions have no login token. They stay inert until the human subscribes again.
+fn migrate_push_token_column(conn: &Connection) -> Result<(), StoreError> {
+    if !table_has_column(conn, "push_subscriptions", "token_id")? {
+        conn.execute("ALTER TABLE push_subscriptions ADD COLUMN token_id TEXT", [])?;
+    }
+    Ok(())
 }
 
 fn migrate_revisions_private_column(conn: &Connection) -> Result<(), StoreError> {
@@ -192,6 +215,7 @@ fn migrate_gallery_decisions_rev_pk(conn: &Connection) -> Result<(), StoreError>
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(ARTIFACT_SCHEMA)?;
+    migrate_push_token_column(conn)?;
     migrate_revisions_private_column(conn)?;
     migrate_hunk_reviews_rev_pk(conn)?;
     migrate_gallery_decisions_rev_pk(conn)?;

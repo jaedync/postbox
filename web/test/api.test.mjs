@@ -182,7 +182,8 @@ test("demo mode submitArtifactAnswers does not fake thread approval", async () =
 
   const after = (await api.listThreads()).find((t) => t.id === "t-form");
   assert.equal(after.record.approval.approved_by, null);
-  assert.equal(after.record.approval.pending, true);
+  assert.equal(after.record.approval.pending, false);
+  assert.equal(after.record.state.phase, "waiting_agent");
 });
 
 test("subscribeEvents requests /api/events/ticket and falls back to /api/events on 404", async () => {
@@ -379,7 +380,7 @@ test("normalizeArtifact converts server ArtifactWithRevision payloads for form, 
     {
       answersEnvelope: {
         server_rev: 2,
-        answers: [{ answers: { env: "prod" }, created_at: 1700000001 }],
+        answers: [{ artifact_rev: 3, via: "human", answers: { env: "prod" }, created_at: 1700000001 }],
       },
     },
   );

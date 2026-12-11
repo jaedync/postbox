@@ -1,0 +1,233 @@
+// cargo build --offline --bin postbox && node --test web/test/decisions_live.mjs
+// As in webkit_check.mjs, PLAYWRIGHT_MODULE and WEBKIT_LAUNCHER are optional.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { join, resolve } from "node:path";
+import { after, before, test } from "node:test";
+
+const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, "../../target"));
+const binary = resolve(process.env.POSTBOX_BIN || join(target, "debug/postbox"));
+let browser;
+
+before(async () => {
+  assert.ok(existsSync(binary), "Build postbox or set POSTBOX_BIN before running this test");
+  mkdirSync(target, { recursive: true });
+  const pw = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
+  browser = await (pw.default || pw).webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
+});
+after(() => browser?.close());
+
+async function fixture(t) {
+  const dir = mkdtempSync(join(target, "decisions-live-"));
+  const password = randomBytes(24).toString("hex");
+  const env = { HOME: dir, POSTBOX_ADMIN_PASSWORD: password };
+  let hub, page;
+  t.after(async () => {
+    try {
+      await page?.close();
+    } finally {
+      if (hub?.pid && hub.exitCode === null && hub.signalCode === null) {
+        const exited = once(hub, "exit");
+        hub.kill();
+        await exited;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const boot = spawnSync(binary, [
+    "--data-dir", dir, "token", "bootstrap", "--principal", "owner", "--label", "live-test",
+  ], { env, encoding: "utf8" });
+  assert.equal(boot.status, 0, "Failed to bootstrap the isolated hub");
+  const human = JSON.parse(boot.stdout).token;
+  const socket = createServer().listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const addr = `127.0.0.1:${socket.address().port}`;
+  await new Promise((done, fail) => socket.close(err => err ? fail(err) : done()));
+  const origin = `http://${addr}`;
+  hub = spawn(binary, ["serve", "--mode", "hub", "--addr", addr, "--data-dir", dir], {
+    env, stdio: ["ignore", "pipe", "ignore"],
+  });
+  // Wait for the child to bind before sending any credentials to this port.
+  const [banner] = await once(hub.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+  assert.ok(banner.toString().includes(`listening (mode=hub) on ${origin}`));
+  async function api(path, body, token = agent) {
+    const res = await fetch(origin + path, {
+      method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(10_000),
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.ok(res.ok, `${path} returned ${res.status}`);
+    return res.json();
+  }
+  const { token: agent } = await api("/api/tokens", { scope: "agent", label: "editor" }, human);
+  const { id } = await api("/api/threads", { slug: "review", title: "Review the draft" });
+  let form;
+  async function publish(field) {
+    const { artifact, revision } = await api("/api/artifacts", {
+      title: "Publication", kind: "form", thread_id: id, artifact_id: form?.id,
+      payload: { fields: [{ id: "decision", required: true, ...field }] },
+    });
+    if (form) assert.equal(artifact.id, form.id);
+    form = artifact;
+    return revision;
+  }
+  async function ask(field) {
+    const command = `/api/threads/${id}/command`;
+    await api(command, { action: "claim" });
+    const revision = await publish(field);
+    await api(command, { action: "ask_human" });
+    if (revision.rev === 1) await verify({ pending: true });
+    return revision;
+  }
+  async function open() {
+    page = await browser.newPage({ viewport: { width: 1280, height: 860 }, serviceWorkers: "block" });
+    page.setDefaultTimeout(10_000);
+    await page.route(url => url.origin !== origin, route => route.abort());
+    await page.goto(origin);
+    // A Playwright fill error can contain the input value.
+    try {
+      await page.locator("#password-input").fill(password);
+    } catch {
+      throw new Error("Could not fill the hub sign-in form");
+    }
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.locator(".postbox-form").waitFor();
+    const cookies = await page.context().cookies(origin);
+    assert.ok(cookies.some(c => c.name === "postbox_session" && c.httpOnly));
+    return page;
+  }
+  async function send() {
+    const url = `${origin}/api/artifacts/${form.id}/answers`;
+    const [res] = await Promise.all([
+      page.waitForResponse(r => r.url() === url && r.request().method() === "POST"),
+      page.getByRole("button", { name: "Send answer" }).click(),
+    ]);
+    assert.equal(res.status(), 200);
+    const request = res.request();
+    // WebKit hides Cookie here. The hub must accept the HttpOnly session without a bearer token.
+    assert.ok(!(await request.headerValue("authorization")), "The browser must not send a bearer token");
+    assert.equal(request.postDataJSON().artifact_rev, form.current_rev);
+    await page.locator(".answer-receipt").waitFor();
+  }
+  async function verify({ pending = false, approvedBy = null, saved = [] }) {
+    const thread = (await api("/api/threads")).find(row => row.id === id);
+    assert.deepEqual(thread.record.approval, { pending, approved_by: approvedBy });
+    assert.equal(thread.record.state.phase, pending ? "inbox" : "waiting_agent");
+    const { answers } = await api(`/api/artifacts/${form.id}/answers`);
+    assert.deepEqual(
+      answers.map(a => [a.via, a.artifact_rev, a.answers]),
+      saved.map(([rev, decision]) => ["human", rev, { decision }]),
+    );
+  }
+  return { ask, publish, open, send, verify, id };
+}
+
+async function receipt(page, label, value, revision) {
+  const slip = page.locator(".answer-receipt");
+  await slip.waitFor();
+  assert.equal(await slip.locator("dt").innerText(), label);
+  assert.equal(await slip.locator("dd").innerText(), value);
+  assert.equal((await slip.locator(".receipt-saved span").innerText()).trim(), `Revision ${revision}`);
+  assert.ok(Number.isFinite(Date.parse(await slip.locator(".receipt-saved time").getAttribute("datetime"))));
+  assert.equal(await page.locator(".postbox-form").count(), 0);
+}
+
+test("No is a human answer, never an approval, including after reopening from All", async t => {
+  const { ask, open, send, verify, id } = await fixture(t);
+  const label = "Publish the draft?";
+  await ask({ type: "choice", label, options: ["Yes", "No"] });
+  const page = await open();
+  await page.getByRole("radio", { name: "No", exact: true }).check();
+  await send();
+  await verify({ saved: [[1, "No"]] });
+  await receipt(page, label, "No", 1);
+  assert.doesNotMatch(await page.locator("body").innerText(), /\bapproved\b/i);
+  await page.reload();
+  await page.locator('[data-mail-filter="all"]').click();
+  await page.locator(`[data-thread-id="${id}"] .thread-row-main`).click();
+  await receipt(page, label, "No", 1);
+  assert.doesNotMatch(await page.locator("body").innerText(), /\bapproved\b/i);
+  assert.equal(await page.locator(".forum-post-human").count(), 0, "Do not print the saved answer twice");
+});
+
+const confirm = scope => ({ type: "confirm", label: `Publish ${scope}?`, statement: `I agree to publish ${scope}.` });
+
+for (const decision of [true, false]) {
+  test(`Explicit confirmation: ${decision}`, async t => {
+    const { ask, open, send, verify } = await fixture(t);
+    const field = confirm("the summary");
+    const revision = await ask(field);
+    const page = await open();
+    assert.ok(await page.getByRole("button", { name: "Send answer" }).isDisabled());
+    const option = page.locator(decision ? ".confirm-item" : ".decline-item");
+    const displayed = await option.innerText();
+    await option.click();
+    await send();
+    await verify({ approvedBy: decision ? "human" : null, saved: [[1, decision]] });
+    await receipt(page, field.label, displayed, 1);
+    if (decision) {
+      assert.deepEqual(
+        { published: revision.payload.fields[0].statement, displayed },
+        { published: field.statement, displayed: field.statement },
+      );
+    } else {
+      assert.equal(displayed, "Decline");
+    }
+  });
+}
+
+test("The control and receipt preserve literal confirmation text", async t => {
+  const { ask, open, send } = await fixture(t);
+  const field = { ...confirm("the guide"), statement: "Approve `v2` (via: human)" };
+  await ask(field);
+  const page = await open();
+  const option = page.locator(".confirm-item");
+  assert.equal(await option.innerText(), field.statement);
+  await option.click();
+  await send();
+  await receipt(page, field.label, field.statement, 1);
+});
+
+test("A new revision of the same form does not inherit consent", async t => {
+  const { ask, open, send, verify } = await fixture(t);
+  assert.equal((await ask(confirm("the summary"))).rev, 1);
+  const page = await open();
+  await page.locator(".confirm-item").click();
+  await send();
+  await verify({ approvedBy: "human", saved: [[1, true]] });
+  const revised = confirm("the full report");
+  assert.equal((await ask(revised)).rev, 2);
+  await page.reload();
+  await page.getByText(revised.label, { exact: true }).waitFor();
+  assert.equal(await page.locator(".answer-receipt, .postbox-form :checked").count(), 0);
+  assert.ok(await page.getByRole("button", { name: "Send answer" }).isDisabled());
+  await verify({ pending: true, saved: [[1, true]] });
+  await page.locator(".decline-item").click();
+  await send();
+  await verify({ saved: [[1, true], [2, false]] });
+  await receipt(page, revised.label, "Decline", 2);
+});
+
+test("An SSE revision clears an unsent confirmation without a page reload", async t => {
+  const { ask, publish, open, send, verify } = await fixture(t);
+  await ask(confirm("the summary"));
+  const page = await open();
+  await page.locator('#sync-status[data-sync="live"]').waitFor({ state: "attached" });
+  await page.locator(".confirm-item").click();
+  const submit = page.getByRole("button", { name: "Send answer" });
+  assert.ok(await submit.isEnabled());
+  const revised = confirm("the full report");
+  assert.equal((await publish(revised)).rev, 2);
+  await page.getByText(revised.label, { exact: true }).waitFor();
+  assert.equal(await page.locator(".postbox-form :checked").count(), 0);
+  assert.ok(await submit.isDisabled());
+  await verify({ pending: true });
+  await page.locator(".decline-item").click();
+  await send();
+  await verify({ saved: [[2, false]] });
+  await receipt(page, revised.label, "Decline", 2);
+});

@@ -270,6 +270,24 @@ impl FederationState {
         store_mutex: &Mutex<Store>,
         headers: &HeaderMap,
     ) -> Result<AuthContext, StatusCode> {
+        match self.resolve_token(store_mutex, headers)? {
+            None => Ok(AuthContext::Public),
+            Some(rec) => {
+                let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;
+                Ok(AuthContext::Scoped {
+                    scope,
+                    principal_id: rec.principal_id,
+                })
+            }
+        }
+    }
+
+    /// Resolve the bearer or session cookie token record. `None` means no credential was sent.
+    pub(crate) fn resolve_token(
+        &self,
+        store_mutex: &Mutex<Store>,
+        headers: &HeaderMap,
+    ) -> Result<Option<postbox_store::StoredToken>, StatusCode> {
         let token: String = if let Some(raw_header) = headers.get(header::AUTHORIZATION) {
             let header_str = raw_header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
             let tok = header_str
@@ -284,22 +302,16 @@ impl FederationState {
         } else if let Some(cookie_tok) = extract_session_cookie(headers) {
             cookie_tok
         } else {
-            return Ok(AuthContext::Public);
+            return Ok(None);
         };
 
         let store = store_mutex
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        match store.authenticate_scoped(&token) {
-            Ok(rec) => {
-                let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;
-                Ok(AuthContext::Scoped {
-                    scope,
-                    principal_id: rec.principal_id,
-                })
-            }
-            Err(_) => Err(StatusCode::UNAUTHORIZED),
-        }
+        store
+            .authenticate_scoped(&token)
+            .map(Some)
+            .map_err(|_| StatusCode::UNAUTHORIZED)
     }
 
     /// Mint a short-lived SSE / `/api/wait` ticket bound to an authenticated principal.

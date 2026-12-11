@@ -515,7 +515,7 @@ async function runDesktopSuite(browser, baseUrl) {
   });
   assert.equal(sidebarCheck.items.length, 3, `Sidebar must have exactly 3 nav items, got ${JSON.stringify(sidebarCheck.items)}`);
   assert.equal(sidebarCheck.dotVisible, true, "Default password dot must be visible in demo mode");
-  assert.equal(sidebarCheck.mailBadge, "3");
+  assert.equal(sidebarCheck.mailBadge, "1", "The badge counts requests, not updates");
   assert.equal(sidebarCheck.agentsBadge, "3");
 
   // 2. Inline Mail filter bar (4 natural filters: Inbox, Snoozed, All, Trash) & single Waiting on you pill (no triple repetition)
@@ -535,7 +535,7 @@ async function runDesktopSuite(browser, baseUrl) {
   // Verify pure-vector avatars are present with zero <text>
   assert.ok((await page.locator(".avatar").count()) >= 3, "Mail thread must render vector avatars");
   assert.equal(await page.locator(".avatar text").count(), 0);
-  assert.ok(!/Needs you/i.test(await page.evaluate(() => document.body.innerText)), "No Needs you copy in Mail");
+  assert.equal(await page.locator(".queue-heading:visible").first().innerText().then(s => s.startsWith("Needs you")), true);
 
   // Opt-in Select button toggles checkboxes cleanly (no on-hover checkbox animation)
   assert.equal(await page.locator(".row-check-btn").count(), 0, "Checkboxes must not appear before opting into Select mode");
@@ -552,12 +552,12 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.screenshot({ path: path.join(SHOTS_DIR, "01-mail-desktop-light.png") });
 
   // Submit form -> immediately reflects Sent, waiting for agent (and restores .form-delivery-bar)
-  await page.locator(".confirm-item input[type='checkbox']").check();
+  await page.locator(".confirm-item input[type='radio']").check();
   await page.locator(".postbox-form button[type='submit']").click();
   await page.waitForFunction(
     () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent, waiting for agent",
   );
-  assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Sent, waiting for agent");
+  assert.equal(await page.locator(".thread-detail .delivery-pill").count(), 1);
 
   // Check All filter shows older settled thread with "Done" status tag and "Picked up by release-bot"
   await page.locator('[data-mail-filter="all"]').click();
@@ -738,7 +738,14 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
 
   // Verify terminal color scheme switcher + open-source theme licenses disclosure
-  assert.ok((await page.locator(".theme-preset-card").count()) >= 15, "Settings must list all built-in terminal color schemes");
+  assert.equal(await page.locator(".color-sample").count(), 4);
+  await page.locator('.color-sample[data-family="honey"]').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme-id'), 'honey-light');
+  await page.locator('.theme-option-btn[data-theme-option="dark"]').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme-id'), 'honey-dark');
+  await page.locator('.theme-option-btn[data-theme-option="light"]').click();
+  await page.locator('.more-schemes summary').click();
+  assert.ok((await page.locator("[data-theme-preset]").count()) >= 17, "All theme families are available");
   assert.equal(await page.locator(".theme-licenses-disclosure").count(), 1, "Settings must expose open-source theme licenses");
   await page.locator(".theme-licenses-summary").click();
   const licenseText = await page.locator(".theme-license-list").textContent();
@@ -779,6 +786,7 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(hoverState.paddingLeft, padBeforeHover, "Hovering a Mail row must not shift padding");
   assert.equal(hoverState.selectVisible, true, "Opt-in Select button must be visible in Mail filter bar");
   while ((await page.locator(".thread-row").count()) > 0) {
+    await page.locator(".thread-tools summary").click();
     await page.locator(".thread-commands button", { hasText: "Snooze" }).click();
     await page.waitForTimeout(260);
   }
@@ -906,8 +914,12 @@ async function runIphoneSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "iphone-agents-list-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "11-agents-iphone-touch.png") });
 
+  const chipWidths = await page.locator('[data-carousel-primary] .agent-chip').evaluateAll(nodes =>
+    nodes.map(node => Math.round(node.getBoundingClientRect().width)));
+  assert.ok(chipWidths.length > 0 && chipWidths.every(w => w === 244), "iPhone agent chips must remain 244px wide");
   await page.locator(".convo-row").first().tap();
   await page.waitForSelector(".agents-back-btn");
+  assert.equal(await page.locator(".fleet-strip-wrap").isVisible(), false, "Read the conversation without the directory above it");
   // Verify iPhone mobile bar separates < Back from title+avatars, and .exchange-handle never wraps mid-word
   const iphoneConvoCheck = await page.evaluate(() => {
     const mobileBar = document.querySelector(".agents-stage-mobile-bar");
@@ -917,15 +929,11 @@ async function runIphoneSuite(browser, baseUrl) {
     const wrappedHandles = [...document.querySelectorAll(".exchange-handle, .agent-forum-author")]
       .filter((el) => el.getClientRects().length > 1)
       .map((el) => el.textContent.trim());
-    const chipWidths = [...document.querySelectorAll('[data-carousel-primary] .agent-chip')].map((n) =>
-      Math.round(n.getBoundingClientRect().width),
-    );
     return {
       hasMobileBar: Boolean(mobileBar),
       hasBackInMobileBar: Boolean(backBtn),
       backInsideTitle,
       wrappedHandles,
-      chipWidths,
     };
   });
   assert.equal(iphoneConvoCheck.hasMobileBar, true, "iPhone Agents stage must render .agents-stage-mobile-bar");
@@ -936,10 +944,7 @@ async function runIphoneSuite(browser, baseUrl) {
     [],
     `Handles must never wrap to multiple lines on iPhone: ${JSON.stringify(iphoneConvoCheck.wrappedHandles)}`,
   );
-  assert.ok(
-    iphoneConvoCheck.chipWidths.every((w) => w === 244),
-    `iPhone agent chips must remain fixed 244px width, got ${JSON.stringify(iphoneConvoCheck.chipWidths)}`,
-  );
+
   await auditLayoutAndTouch(page, "iphone-agents-convo-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "12-agents-convo-iphone-touch.png") });
 
@@ -1056,7 +1061,7 @@ async function runLiveAuthAndDeliverySuite(browser) {
     }
 
     // Submit form -> Sent, waiting for agent
-    await page.locator(".confirm-item input[type='checkbox']").check();
+    await page.locator(".confirm-item input[type='radio']").check();
     await page.locator(".postbox-form button[type='submit']").click();
     await page.waitForFunction(
       () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent, waiting for agent",
@@ -1358,6 +1363,12 @@ function startFormPauseMockServer(rootDir) {
           }
         }
 
+        if (pathname === "/api/calm/current") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ available: false }));
+          return;
+        }
+
         if (pathname.endsWith("/timeline") || pathname.endsWith("/read")) {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ messages: [], events: [], reads: [], participants: [] }));
@@ -1463,94 +1474,31 @@ async function runFormSubmitPauseSuite(browser) {
         await press(page.locator(".confirm-item"));
         await press(page.locator('.postbox-form button[type="submit"]'));
 
-        // At ~300 ms: form 1 MUST STILL be visible with "Answer sent.", delivery status, and "Stay"
-        await page.waitForTimeout(300);
-        assert.equal(
-          await page.locator(".thread-detail-title").textContent(),
-          "Form pause check 1",
-          `${profile.name}: form must remain visible at 300ms after submit`,
-        );
-        const status300 = await page.locator(".form-submit-status").textContent();
-        assert.ok(status300.includes("Answer sent."), `${profile.name}: missing Answer sent. at 300ms: ${status300}`);
-        assert.ok(
-          status300.includes("Sent, waiting for agent"),
-          `${profile.name}: missing delivery status at 300ms: ${status300}`,
-        );
-        assert.equal(await page.locator(".form-stay-btn").isVisible(), true, `${profile.name}: Stay button must be visible at 300ms`);
-        await auditLayoutAndTouch(page, `pause-holding-${profile.name}`, { requireTouchSize: profile.hasTouch });
-        await page.screenshot({ path: path.join(SHOTS_DIR, `20-pause-holding-${profile.name}.png`) });
-
-        // Emit live SSE delivery update during the hold and confirm still visible at ~900 ms
-        mock.setDelivery("t-pause-1", {
-          stage: "delivered",
-          artifact_id: "art-pause-1",
-          delivered_to_handle: "release-bot",
-          updated_at: Math.floor(Date.now() / 1000),
+        await page.waitForSelector('.answer-receipt');
+        const receipt = page.locator('.answer-receipt');
+        assert.equal(await page.locator('.form-stay-btn, .notice-stay-btn, .postbox-form button[type=submit]').count(),0);
+        assert.equal(await page.locator('#notice-bar').isVisible(),false);
+        assert.equal(await page.locator('.thread-detail .delivery-pill').count(),1);
+        await auditLayoutAndTouch(page, 'receipt-'+profile.name, { requireTouchSize:profile.hasTouch });
+        await page.screenshot({path:path.join(SHOTS_DIR,'20-receipt-'+profile.name+'.png')});
+        mock.setDelivery('t-pause-1', {
+          stage: 'delivered', artifact_id:'art-pause-1', delivered_to_handle:'release-bot',
+          updated_at: Math.floor(Date.now()/1000),
         });
-        await page.waitForTimeout(600);
-        assert.equal(
-          await page.locator(".thread-detail-title").textContent(),
-          "Form pause check 1",
-          `${profile.name}: form must remain visible at 900ms after submit`,
-        );
-        const status900 = await page.locator(".form-submit-status").textContent();
-        assert.ok(
-          status900.includes("Delivered to release-bot"),
-          `${profile.name}: live delivery pill must update during hold at 900ms, got: ${status900}`,
-        );
-
-        // After > 1650 ms total without tapping Stay: advances cleanly to Form pause check 2 with "Answer sent." + "Back"
-        await page.waitForTimeout(850);
-        assert.equal(
-          await page.locator(".thread-detail-title").textContent(),
-          "Form pause check 2",
-          `${profile.name}: form must advance to next inbox thread after >1650ms`,
-        );
-        const noticeText = await page.locator("#notice-bar").textContent();
-        assert.ok(noticeText.includes("Answer sent."), `${profile.name}: notice must show Answer sent., got: ${noticeText}`);
-        assert.equal(await page.locator(".notice-back-btn").isVisible(), true, `${profile.name}: Back action must be visible`);
-        await auditLayoutAndTouch(page, `pause-released-${profile.name}`, { requireTouchSize: profile.hasTouch });
-
-        // Verify Back reopens submitted form 1, then return to Inbox -> form 2
-        await press(page.locator(".notice-back-btn"));
-        await page.waitForFunction(
-          () => document.querySelector(".thread-detail-title")?.textContent === "Form pause check 1",
-        );
-        if (profile.isMobile) {
-          await press(page.locator("#mobile-back-btn"));
-          await page.waitForSelector('[data-mail-filter="inbox"]');
-          await press(page.locator('[data-mail-filter="inbox"]'));
-          await page.waitForSelector('[data-thread-id="t-pause-2"] .thread-row-main');
-          await press(page.locator('[data-thread-id="t-pause-2"] .thread-row-main'));
-        } else {
-          await press(page.locator('[data-mail-filter="inbox"]'));
-        }
-        await page.waitForFunction(
-          () => document.querySelector(".thread-detail-title")?.textContent === "Form pause check 2",
-        );
-
-        // 2. Submit last inbox form (Form pause check 2) and tap Stay -> stays open past 2000 ms
-        await press(page.locator(".confirm-item"));
-        await press(page.locator('.postbox-form button[type="submit"]'));
-        await page.waitForTimeout(300);
-        assert.equal(
-          await page.locator(".thread-detail-title").textContent(),
-          "Form pause check 2",
-          `${profile.name}: last inbox form must stay visible at 300ms`,
-        );
-        await press(page.locator(".form-stay-btn"));
-        assert.equal(await page.locator(".form-stay-btn").count(), 0, `${profile.name}: Stay button must hide after Stay`);
-        await page.waitForTimeout(2100);
-        assert.equal(
-          await page.locator(".thread-detail-title").textContent(),
-          "Form pause check 2",
-          `${profile.name}: tapping Stay must keep form open past 2000ms`,
-        );
-        assert.equal(
-          await page.locator(".form-submit-status").getAttribute("data-after-send"),
-          "staying",
-          `${profile.name}: form status must reflect staying state`,
-        );
+        await receipt.getByText('Delivered to release-bot').waitFor();
+        // Advance beyond the old implicit timeout without pressing any control.
+        await page.clock.install();
+        await page.clock.fastForward(3000);
+        assert.equal(await page.locator('.thread-detail-title').textContent(), 'Form pause check 1');
+        await press(receipt.locator('.form-next'));
+        await page.getByText('Form pause check 2', {exact:true}).last().waitFor();
+        assert.equal(await page.locator('.thread-detail-title').textContent(), 'Form pause check 2');
+        await press(page.locator('.confirm-item'));
+        await press(page.locator('.postbox-form button[type=submit]'));
+        await receipt.waitFor();
+        assert.equal(await receipt.locator('.form-next').textContent(), 'Back to inbox');
+        await press(receipt.locator('.form-next'));
+        await page.waitForSelector('[data-mail-filter="inbox"]');
         assert.deepEqual(errors, [], `${profile.name}: unexpected console/page errors: ${JSON.stringify(errors)}`);
       } finally {
         await context.close();

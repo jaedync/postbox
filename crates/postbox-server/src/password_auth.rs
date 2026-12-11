@@ -16,7 +16,7 @@ use axum::{Json, Router};
 use postbox_store::auth_settings::{
     hash_password, validate_new_password, verify_password_against,
 };
-use postbox_store::DeliveryStage;
+use postbox_store::{DeliveryStage, DeliveryTarget};
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -372,6 +372,8 @@ struct DeliveryAckBody {
     stage: AckStage,
     #[serde(default)]
     artifact_id: Option<String>,
+    #[serde(default)]
+    server_rev: Option<u64>,
 }
 
 fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -701,6 +703,17 @@ async fn ack_delivery(
         }
     };
 
+    let target = match (body.artifact_id.as_deref().map(str::trim), body.server_rev) {
+        (None, None) => DeliveryTarget::Current,
+        (None | Some(""), _) => {
+            return Err((StatusCode::BAD_REQUEST, "a non-empty artifact_id is required".into()));
+        }
+        (Some(id), None) => DeliveryTarget::Artifact(id.to_owned()),
+        (Some(id), Some(server_rev)) => DeliveryTarget::Answer {
+            artifact_id: id.to_owned(),
+            server_rev,
+        },
+    };
     let target_stage = match body.stage {
         AckStage::Delivered => DeliveryStage::Delivered,
         AckStage::PickedUp => DeliveryStage::PickedUp,
@@ -720,7 +733,7 @@ async fn ack_delivery(
             .ack_delivery(
                 &thread_id,
                 target_stage,
-                body.artifact_id.as_deref(),
+                target,
                 &effective_pid,
                 &handle,
                 at,

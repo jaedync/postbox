@@ -7,7 +7,7 @@ This document lists each third-party component, its upstream source, its copyrig
 
 | Theme Family | Built-In Scheme IDs | License (SPDX) | Copyright / Author | Upstream Repository |
 | --- | --- | --- | --- | --- |
-| Warm Paper | `warm-paper-light`, `warm-paper-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palette) |
+| Postbox Harbor, Honey, Ink and Warm Paper | `harbor-light`, `harbor-dark`, `honey-light`, `honey-dark`, `ink-light`, `ink-dark`, `warm-paper-light`, `warm-paper-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palette) |
 | Catppuccin | `catppuccin-latte`, `catppuccin-mocha` | MIT | Copyright (c) 2021 Catppuccin | https://github.com/catppuccin/palette |
 | Tokyo Night | `tokyo-night` | MIT | Copyright (c) 2018-present Enkia | https://github.com/enkia/tokyo-night-vscode-theme |
 | Tokyo Night Day | `tokyo-night-day` | MIT AND Apache-2.0 | Copyright (c) 2018-present Enkia; Copyright (c) Folke Lemaitre | https://github.com/folke/tokyonight.nvim |
@@ -19,7 +19,7 @@ This document lists each third-party component, its upstream source, its copyrig
 
 ### Component Attributions
 
-#### Warm Paper
+#### Postbox Ink and Warm Paper
 - Built-in IDs: `warm-paper-light`, `warm-paper-dark`
 - License: MIT
 - Notice: `Copyright (c) Postbox Contributors`

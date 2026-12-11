@@ -247,7 +247,7 @@ fn write_artifact_rows(
     if input.kind == ArtifactKind::Form
         && let Some(ref tid) = target.thread_id
     {
-        crate::delivery::init_form_delivery_on_conn(tx, tid, &target.artifact_id, now)?;
+        crate::delivery::sync_form_delivery_on_conn(tx, tid, &target.artifact_id)?;
     }
     Ok(())
 }

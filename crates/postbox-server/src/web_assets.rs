@@ -18,6 +18,7 @@ const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const LANDING_HTML: &str = include_str!("../../../web/landing.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
+const AGENTS_CSS: &str = include_str!("../../../web/agents.css");
 const MANIFEST_JSON: &str = include_str!("../../../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../../../web/icon.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("../../../web/favicon.ico");
@@ -29,6 +30,8 @@ const ICON_MASKABLE_512_PNG: &[u8] = include_bytes!("../../../web/icon-maskable-
 const SW_JS: &str = include_str!("../../../web/sw.js");
 
 const SRC_APP_JS: &str = include_str!("../../../web/src/app.js");
+const SRC_DECISIONS_JS: &str = include_str!("../../../web/src/decisions.js");
+const SRC_PUSH_JS: &str = include_str!("../../../web/src/push.js");
 const SRC_API_JS: &str = include_str!("../../../web/src/api.js");
 const SRC_STATE_JS: &str = include_str!("../../../web/src/state.js");
 const SRC_RENDERERS_JS: &str = include_str!("../../../web/src/renderers.js");
@@ -55,7 +58,11 @@ pub fn ui_version() -> &'static str {
         for chunk in [
             INDEX_HTML,
             STYLES_CSS,
+            AGENTS_CSS,
             SRC_APP_JS,
+            SRC_DECISIONS_JS,
+            SRC_PUSH_JS,
+            SW_JS,
             SRC_API_JS,
             SRC_STATE_JS,
             SRC_RENDERERS_JS,
@@ -232,10 +239,18 @@ async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 }
 
 async fn styles_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+    private_css(&state, &headers, STYLES_CSS)
+}
+
+async fn agents_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    private_css(&state, &headers, AGENTS_CSS)
+}
+
+fn private_css(state: &Arc<AppState>, headers: &HeaderMap, css: &'static str) -> Response {
+    if is_web_auth_enforced(state) && !is_web_authenticated(state, headers) {
         return unauthorized_asset_response();
     }
-    let mut resp = static_response(STYLES_CSS, "text/css; charset=utf-8");
+    let mut resp = static_response(css, "text/css; charset=utf-8");
     apply_private_auth_cache_headers(&mut resp, "private, no-cache");
     resp
 }
@@ -296,6 +311,8 @@ async fn src_js(
     }
     let body = match name.as_str() {
         "app.js" => SRC_APP_JS,
+        "decisions.js" => SRC_DECISIONS_JS,
+        "push.js" => SRC_PUSH_JS,
         "api.js" => SRC_API_JS,
         "state.js" => SRC_STATE_JS,
         "renderers.js" => SRC_RENDERERS_JS,
@@ -412,6 +429,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/index.html", get(index_html))
         .route("/a/{id}", get(artifact_deep_link))
         .route("/styles.css", get(styles_css))
+        .route("/agents.css", get(agents_css))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/icon.svg", get(icon_svg))
         .route("/favicon.ico", get(favicon_ico))

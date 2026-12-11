@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::artifacts_api::map_artifact_err;
 use crate::events::ResponseEventKind;
 use crate::federation::require_human;
-use crate::{map_store_err, now_secs, vapid_public_key_from_env, AppState, HubEvent};
+use crate::{map_store_err, now_secs, AppState, HubEvent};
 
 type JsonErr = (StatusCode, Json<serde_json::Value>);
 
@@ -264,7 +264,7 @@ async fn admin_status(
     };
     let uptime_secs = now_secs().saturating_sub(state.started_at);
     let paintings_count = count_valid_paintings(state.paintings_dir.as_deref());
-    let push_enabled = vapid_public_key_from_env().is_some();
+    let push_enabled = state.push.is_some();
 
     Ok(Json(serde_json::json!({
         "mode": state.mode,

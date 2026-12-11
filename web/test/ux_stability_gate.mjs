@@ -1350,6 +1350,7 @@ async function runProfile(browser, mock, profile) {
     await press(page.locator('[data-mail-filter="all"]'));
     await page.waitForSelector('[data-thread-id="t-ux-working"]');
     await press(page.locator('[data-thread-id="t-ux-working"] .thread-row-main'));
+    await press(page.locator(".thread-tools summary"));
     await page.waitForSelector(".thread-commands button");
     await page.waitForTimeout(100);
 
@@ -1414,13 +1415,10 @@ async function runProfile(browser, mock, profile) {
       () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Sent, waiting for agent",
     );
     const afterSubmit = await captureLandmarks(page, ["header.topbar", "#workspace-pane"]);
-    // Tap Stay so we can verify in-place SSE delivery progression without form destruction
-    const stayBtn = page.locator(".form-stay-btn");
-    if ((await stayBtn.count()) > 0 && (await stayBtn.isVisible().catch(() => false))) {
-      await press(stayBtn);
-    }
+    assert.equal(await page.locator(".form-stay-btn, .notice-stay-btn").count(), 0);
+    assert.equal(await page.locator(".answer-receipt").count(), 1);
     await page.evaluate(() => {
-      window.__submitFormRef = document.querySelector(".postbox-form");
+      window.__receiptRef = document.querySelector(".answer-receipt");
     });
     mock.setDelivery("t-ux-2", {
       stage: "delivered",
@@ -1432,7 +1430,7 @@ async function runProfile(browser, mock, profile) {
       () => document.querySelector(".form-delivery-bar .delivery-pill")?.textContent === "Delivered to ui-checker",
     );
     const deliveryInPlace = await page.evaluate(
-      () => document.querySelector(".postbox-form") === window.__submitFormRef,
+      () => document.querySelector(".answer-receipt") === window.__receiptRef,
     );
     metrics.formSubmit = {
       workspaceShiftPx: maxShiftPx(beforeSubmit, afterSubmit).maxPx,

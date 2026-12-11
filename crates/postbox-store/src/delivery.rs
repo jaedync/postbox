@@ -1,4 +1,4 @@
-//! Closed, monotonic form-delivery state machine and SQLite persistence.
+//! Closed, monotonic delivery state machine per answer and SQLite persistence.
 //!
 //! Lifecycle: `WaitingHuman` -> `Sent` -> `Delivered` -> `PickedUp`
 //! enforced through a single pure transition function [`transition_delivery`].
@@ -11,10 +11,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Store, StoreError};
 
+// Both the gate check and the inbox must select the same form. An edit to an older
+// form, including a late answer, changes updated_at but not the decision scope.
+pub(crate) const LIVE_FORM_ORDER: &str =
+    "AND kind = 'form' AND trashed_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1";
+
 pub const FORM_DELIVERIES_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS form_deliveries (
     thread_id TEXT PRIMARY KEY,
     artifact_id TEXT NOT NULL,
+    server_rev INTEGER NOT NULL DEFAULT 0,
     stage TEXT NOT NULL,
     answered_at INTEGER,
     delivered_at INTEGER,
@@ -25,7 +31,31 @@ CREATE TABLE IF NOT EXISTS form_deliveries (
     picked_up_by_handle TEXT,
     updated_at INTEGER NOT NULL
 );
+-- Decision scope of the current human approval gate of a thread.
+-- answer_floor: MAX(artifact_form_answers.id) when the gate opened (agent_ask_human).
+-- approved_artifact_id/rev: the form version whose answer gave consent, if any.
+CREATE TABLE IF NOT EXISTS approval_scopes (
+    thread_id TEXT PRIMARY KEY,
+    answer_floor INTEGER NOT NULL,
+    approved_artifact_id TEXT,
+    approved_artifact_rev INTEGER
+);
 "#;
+
+/// Open a new decision scope for `thread_id` (call in the same transaction as
+/// `AgentAskHuman`). Answers recorded before this point cannot decide the new gate.
+pub(crate) fn open_approval_scope(conn: &Connection, thread_id: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO approval_scopes(thread_id, answer_floor, approved_artifact_id, approved_artifact_rev)
+         VALUES(?1, (SELECT COALESCE(MAX(id), 0) FROM artifact_form_answers), NULL, NULL)
+         ON CONFLICT(thread_id) DO UPDATE SET
+            answer_floor = excluded.answer_floor,
+            approved_artifact_id = NULL,
+            approved_artifact_rev = NULL",
+        params![thread_id],
+    )?;
+    Ok(())
+}
 
 /// Closed monotonic delivery lifecycle for a thread's interactive form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -72,6 +102,7 @@ impl DeliveryStage {
 pub struct DeliveryRecord {
     pub thread_id: String,
     pub artifact_id: String,
+    pub server_rev: u64,
     pub stage: DeliveryStage,
     pub answered_at: Option<u64>,
     pub delivered_at: Option<u64>,
@@ -88,6 +119,7 @@ impl DeliveryRecord {
         DeliveryView {
             stage: self.stage,
             artifact_id: self.artifact_id.clone(),
+            server_rev: self.server_rev,
             updated_at: self.updated_at,
             delivered_to_handle: self.delivered_to_handle.clone(),
             picked_up_by_handle: self.picked_up_by_handle.clone(),
@@ -100,11 +132,37 @@ impl DeliveryRecord {
 pub struct DeliveryView {
     pub stage: DeliveryStage,
     pub artifact_id: String,
+    #[serde(default)]
+    pub server_rev: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_to_handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked_up_by_handle: Option<String>,
+}
+
+/// A versioned acknowledgment cannot fall back to targeting a whole thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryTarget {
+    Current,
+    Artifact(String),
+    Answer {
+        artifact_id: String,
+        server_rev: u64,
+    },
+}
+
+impl DeliveryTarget {
+    fn matches(&self, rec: &DeliveryRecord) -> bool {
+        match self {
+            Self::Current => true,
+            Self::Artifact(id) => *id == rec.artifact_id,
+            Self::Answer {
+                artifact_id,
+                server_rev,
+            } => *artifact_id == rec.artifact_id && *server_rev == rec.server_rev,
+        }
+    }
 }
 
 /// Closed event set accepted by [`transition_delivery`].
@@ -113,175 +171,187 @@ pub enum DeliveryTransitionEvent {
     FormCreated {
         thread_id: String,
         artifact_id: String,
+        server_rev: u64,
         at: u64,
     },
     HumanSubmitted {
         thread_id: String,
         artifact_id: String,
+        server_rev: u64,
         at: u64,
     },
     AgentDelivered {
+        target: DeliveryTarget,
         principal_id: String,
         handle: String,
         at: u64,
     },
     AgentPickedUp {
+        target: DeliveryTarget,
         principal_id: String,
         handle: String,
         at: u64,
     },
 }
 
-/// Single pure monotonic transition function for form delivery tracking.
-///
-/// Guarantees:
-/// - Stages never regress (`WaitingHuman < Sent < Delivered < PickedUp`).
-/// - `AgentDelivered` and `AgentPickedUp` cannot fire before `HumanSubmitted`.
-/// - Once `PickedUp`, subsequent events never alter stage or pickup provenance.
+/// A publish or answer advances `server_rev` and starts a fresh lifecycle.
+/// The store selects the live form before it sends either event. Within one
+/// version, the stage is monotonic and a pickup locks its provenance.
 pub fn transition_delivery(
     current: Option<DeliveryRecord>,
     event: DeliveryTransitionEvent,
 ) -> Option<DeliveryRecord> {
-    match (current, event) {
-        (
-            None,
-            DeliveryTransitionEvent::FormCreated {
-                thread_id,
-                artifact_id,
-                at,
-            },
-        ) => Some(DeliveryRecord {
+    use DeliveryTransitionEvent::*;
+    let (thread_id, artifact_id, server_rev, at, stage) = match event {
+        FormCreated {
             thread_id,
             artifact_id,
-            stage: DeliveryStage::WaitingHuman,
-            answered_at: None,
-            delivered_at: None,
-            delivered_to: None,
-            delivered_to_handle: None,
-            picked_up_at: None,
-            picked_up_by: None,
-            picked_up_by_handle: None,
-            updated_at: at,
-        }),
-        (
-            Some(existing),
-            DeliveryTransitionEvent::FormCreated {
-                thread_id,
-                artifact_id,
-                at,
-            },
-        ) => {
-            if existing.artifact_id != artifact_id {
-                Some(DeliveryRecord {
-                    thread_id,
-                    artifact_id,
-                    stage: DeliveryStage::WaitingHuman,
-                    answered_at: None,
-                    delivered_at: None,
-                    delivered_to: None,
-                    delivered_to_handle: None,
-                    picked_up_at: None,
-                    picked_up_by: None,
-                    picked_up_by_handle: None,
-                    updated_at: at.max(existing.updated_at),
-                })
-            } else {
-                Some(existing)
-            }
-        }
-        (
-            None,
-            DeliveryTransitionEvent::HumanSubmitted {
-                thread_id,
-                artifact_id,
-                at,
-            },
-        ) => Some(DeliveryRecord {
+            server_rev,
+            at,
+        } => (
             thread_id,
             artifact_id,
-            stage: DeliveryStage::Sent,
-            answered_at: Some(at),
-            delivered_at: None,
-            delivered_to: None,
-            delivered_to_handle: None,
-            picked_up_at: None,
-            picked_up_by: None,
-            picked_up_by_handle: None,
-            updated_at: at,
-        }),
-        (
-            Some(mut rec),
-            DeliveryTransitionEvent::HumanSubmitted {
-                thread_id,
-                artifact_id,
-                at,
-            },
-        ) => {
-            if rec.artifact_id != artifact_id {
-                Some(DeliveryRecord {
-                    thread_id,
-                    artifact_id,
-                    stage: DeliveryStage::Sent,
-                    answered_at: Some(at),
-                    delivered_at: None,
-                    delivered_to: None,
-                    delivered_to_handle: None,
-                    picked_up_at: None,
-                    picked_up_by: None,
-                    picked_up_by_handle: None,
-                    updated_at: at.max(rec.updated_at),
-                })
-            } else {
-                if rec.stage <= DeliveryStage::Sent {
-                    rec.stage = DeliveryStage::Sent;
-                    rec.answered_at = Some(at);
-                    rec.updated_at = at.max(rec.updated_at);
-                }
-                Some(rec)
-            }
-        }
-        (
-            Some(mut rec),
-            DeliveryTransitionEvent::AgentDelivered {
-                principal_id,
-                handle,
-                at,
-            },
-        ) => {
-            if rec.stage == DeliveryStage::Sent {
+            server_rev,
+            at,
+            DeliveryStage::WaitingHuman,
+        ),
+        HumanSubmitted {
+            thread_id,
+            artifact_id,
+            server_rev,
+            at,
+        } => (thread_id, artifact_id, server_rev, at, DeliveryStage::Sent),
+        AgentDelivered {
+            target,
+            principal_id,
+            handle,
+            at,
+        } => {
+            let mut rec = current?;
+            if target.matches(&rec) && rec.stage == DeliveryStage::Sent {
                 rec.stage = DeliveryStage::Delivered;
                 rec.delivered_at = Some(at);
                 rec.delivered_to = Some(principal_id);
                 rec.delivered_to_handle = Some(handle);
                 rec.updated_at = at.max(rec.updated_at);
             }
-            Some(rec)
+            return Some(rec);
         }
-        (
-            Some(mut rec),
-            DeliveryTransitionEvent::AgentPickedUp {
-                principal_id,
-                handle,
-                at,
-            },
-        ) => {
-            if matches!(rec.stage, DeliveryStage::Sent | DeliveryStage::Delivered) {
+        AgentPickedUp {
+            target,
+            principal_id,
+            handle,
+            at,
+        } => {
+            let mut rec = current?;
+            if target.matches(&rec)
+                && matches!(rec.stage, DeliveryStage::Sent | DeliveryStage::Delivered)
+            {
                 rec.stage = DeliveryStage::PickedUp;
                 rec.picked_up_at = Some(at);
                 rec.picked_up_by = Some(principal_id);
                 rec.picked_up_by_handle = Some(handle);
                 rec.updated_at = at.max(rec.updated_at);
             }
-            Some(rec)
+            return Some(rec);
         }
-        (None, DeliveryTransitionEvent::AgentDelivered { .. })
-        | (None, DeliveryTransitionEvent::AgentPickedUp { .. }) => None,
+    };
+    if let Some(rec) = &current
+        && rec.artifact_id == artifact_id
+        && rec.server_rev >= server_rev
+    {
+        return current;
     }
+    Some(DeliveryRecord {
+        thread_id,
+        artifact_id,
+        server_rev,
+        stage,
+        answered_at: (stage == DeliveryStage::Sent).then_some(at),
+        delivered_at: None,
+        delivered_to: None,
+        delivered_to_handle: None,
+        picked_up_at: None,
+        picked_up_by: None,
+        picked_up_by_handle: None,
+        updated_at: current.map_or(at, |rec| at.max(rec.updated_at)),
+    })
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(FORM_DELIVERIES_SCHEMA)?;
+    let versioned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('form_deliveries') WHERE name = 'server_rev')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !versioned {
+        // Old rows could retain the first pickup across edits. Only carry it
+        // forward when exactly one answer could have received that pickup.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE form_deliveries ADD COLUMN server_rev INTEGER NOT NULL DEFAULT 0;
+             UPDATE form_deliveries AS d SET server_rev = (
+                 SELECT fa.server_rev FROM artifact_form_answers fa WHERE fa.artifact_id = d.artifact_id
+             ) WHERE d.answered_at IS NOT NULL AND 1 = (
+                 SELECT COUNT(*) FROM artifact_form_answers fa WHERE fa.artifact_id = d.artifact_id
+             );",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
+}
+
+/// What a submitted form says about consent for a gated action.
+///
+/// Only `confirm` fields carry consent. Choice, text and other fields are answers, whatever
+/// their text says ("Yes", "Deploy", "ok"): the server never guesses consent from strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormConsent {
+    /// At least one confirm field, and every confirm field is JSON `true`.
+    Approved,
+    /// At least one confirm field is JSON `false`.
+    Declined,
+    /// No confirm field, or a confirm field that is missing or not a boolean.
+    NoConsent,
+}
+
+/// Classify a form answer. Fails closed: anything that is not explicit `true` on every
+/// confirm field is not consent.
+pub fn form_consent(
+    payload: &serde_json::Value,
+    answers: &BTreeMap<String, serde_json::Value>,
+) -> FormConsent {
+    let Some(fields) = payload.get("fields").and_then(|v| v.as_array()) else {
+        return FormConsent::NoConsent;
+    };
+    let mut confirms = 0usize;
+    let mut all_true = true;
+    for field in fields {
+        let ftype = field
+            .get("type")
+            .or_else(|| field.get("kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if ftype != "confirm" {
+            continue;
+        }
+        let Some(fid) = field.get("id").and_then(|v| v.as_str()) else {
+            all_true = false;
+            continue;
+        };
+        confirms += 1;
+        match answers.get(fid) {
+            Some(serde_json::Value::Bool(false)) => return FormConsent::Declined,
+            Some(serde_json::Value::Bool(true)) => {}
+            _ => all_true = false,
+        }
+    }
+    if confirms > 0 && all_true {
+        FormConsent::Approved
+    } else {
+        FormConsent::NoConsent
+    }
 }
 
 fn form_has_rejected_confirm(
@@ -312,7 +382,8 @@ fn form_has_rejected_confirm(
 
 /// Idempotent migration for pre-v0.4.0 threads with human-answered form artifacts.
 ///
-/// Clears stale `approval.pending` (unless any `confirm` field is `false`), moves
+/// Clears stale `approval.pending` (unless any `confirm` field is `false`) without granting
+/// consent (`approved_by` is never stamped), moves
 /// legacy `inbox` threads to `waiting_agent`, and backfills missing `form_deliveries`
 /// rows (`picked_up` if an agent replied at/after the answer timestamp, otherwise `sent`).
 /// Returns the number of threads modified (`0` when already migrated).
@@ -369,6 +440,7 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
 
     struct DeliveryBackfill {
         artifact_id: String,
+        server_rev: u64,
         answered_at: u64,
         agent_reply: Option<(String, u64)>,
     }
@@ -376,46 +448,26 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
     struct WorkItem {
         thread_id: String,
         thread_update: Option<(String, &'static str)>,
-        delivery_insert: Option<DeliveryBackfill>,
+        delivery_insert: DeliveryBackfill,
     }
 
     let mut work_items = Vec::new();
     for mut cand in candidates {
-        let latest_answer: Option<(String, String, i64)> = conn
+        let latest_answer: Option<(String, String, i64, u64)> = conn
             .query_row(
-                "SELECT a.id, fa.answers_json, fa.created_at
-                 FROM artifacts a
+                &format!("SELECT a.id, fa.answers_json, fa.created_at, a.server_rev
+                 FROM (SELECT id, current_rev, server_rev FROM artifacts WHERE thread_id = ?1 {LIVE_FORM_ORDER}) a
                  JOIN artifact_form_answers fa ON fa.artifact_id = a.id
-                 WHERE a.thread_id = ?1
-                   AND a.kind = 'form'
-                   AND a.trashed_at IS NULL
-                   AND fa.via = 'human'
-                 ORDER BY fa.created_at DESC, fa.id DESC
-                 LIMIT 1",
+                   AND fa.artifact_rev = a.current_rev AND fa.server_rev = a.server_rev
+                   AND fa.via = 'human'"),
                 params![cand.thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((artifact_id, answers_json, fa_created_at_raw)) = latest_answer else {
+        let Some((artifact_id, answers_json, fa_created_at_raw, server_rev)) = latest_answer else {
             continue;
         };
         let fa_created_at = fa_created_at_raw.max(0) as u64;
-
-        // Verify no newer non-trashed form artifact was published after this answered form.
-        let latest_form_id: Option<String> = conn
-            .query_row(
-                "SELECT id
-                 FROM artifacts
-                 WHERE thread_id = ?1
-                   AND kind = 'form'
-                   AND trashed_at IS NULL
-                 ORDER BY created_at DESC, rowid DESC
-                 LIMIT 1",
-                params![cand.thread_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let is_latest_form = latest_form_id.as_deref() == Some(artifact_id.as_str());
 
         // Verify no `agent_ask_human` command was issued after this answer.
         let asked_after_answer: bool = conn
@@ -452,18 +504,19 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
         let parsed_answers =
             serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&answers_json).ok();
-        let can_approve = match (parsed_payload, parsed_answers) {
+        let can_close_gate = match (parsed_payload, parsed_answers) {
             (Some(payload), Some(answers)) => {
-                is_latest_form && !asked_after_answer && !form_has_rejected_confirm(&payload, &answers)
+                !asked_after_answer && !form_has_rejected_confirm(&payload, &answers)
             }
             _ => false,
         };
 
-        let thread_update = if can_approve {
+        // A legacy answer closes the stale gate but is never consent: the backfill cannot
+        // prove that the answer was bound to the current form revision.
+        let thread_update = if can_close_gate {
             let mut changed = false;
-            if cand.record.approval.pending || cand.record.approval.approved_by.is_none() {
+            if cand.record.approval.pending {
                 cand.record.approval.pending = false;
-                cand.record.approval.approved_by = Some("human".to_string());
                 changed = true;
             }
             if matches!(cand.record.state, ThreadState::Inbox) {
@@ -482,38 +535,26 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
             None
         };
 
-        let delivery_insert = if is_latest_form {
-            let earliest_agent_msg: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT author, created_at
-                     FROM messages
-                     WHERE thread_id = ?1
-                       AND via = 'agent'
-                       AND created_at >= ?2
-                     ORDER BY created_at ASC, rowid ASC
-                     LIMIT 1",
-                    params![cand.thread_id, fa_created_at_raw],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let agent_reply =
-                earliest_agent_msg.map(|(author, at)| (author, at.max(0) as u64));
-            Some(DeliveryBackfill {
+        let agent_reply = conn
+            .query_row(
+                "SELECT author, created_at
+                 FROM messages
+                 WHERE thread_id = ?1 AND via = 'agent' AND created_at >= ?2
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                params![cand.thread_id, fa_created_at_raw],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        work_items.push(WorkItem {
+            thread_id: cand.thread_id,
+            thread_update,
+            delivery_insert: DeliveryBackfill {
                 artifact_id,
+                server_rev,
                 answered_at: fa_created_at,
                 agent_reply,
-            })
-        } else {
-            None
-        };
-
-        if thread_update.is_some() || delivery_insert.is_some() {
-            work_items.push(WorkItem {
-                thread_id: cand.thread_id,
-                thread_update,
-                delivery_insert,
-            });
-        }
+            },
+        });
     }
 
     if work_items.is_empty() {
@@ -529,131 +570,115 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
                 params![next_json, next_phase, item.thread_id],
             )?;
         }
-        if let Some(DeliveryBackfill {
-            artifact_id,
-            answered_at,
-            agent_reply,
-        }) = item.delivery_insert
-        {
-            let rec = match agent_reply {
-                Some((author, msg_at)) => {
-                    let handle =
-                        crate::forum::ensure_handle_on_conn(&tx, &author, "agent", msg_at)?;
-                    DeliveryRecord {
-                        thread_id: item.thread_id.clone(),
-                        artifact_id,
-                        stage: DeliveryStage::PickedUp,
-                        answered_at: Some(answered_at),
-                        delivered_at: None,
-                        delivered_to: None,
-                        delivered_to_handle: None,
-                        picked_up_at: Some(msg_at),
-                        picked_up_by: Some(author),
-                        picked_up_by_handle: Some(handle),
-                        updated_at: msg_at,
-                    }
-                }
-                None => DeliveryRecord {
-                    thread_id: item.thread_id.clone(),
-                    artifact_id,
-                    stage: DeliveryStage::Sent,
-                    answered_at: Some(answered_at),
-                    delivered_at: None,
-                    delivered_to: None,
-                    delivered_to_handle: None,
-                    picked_up_at: None,
-                    picked_up_by: None,
-                    picked_up_by_handle: None,
-                    updated_at: answered_at,
+        let answer = item.delivery_insert;
+        let mut rec = transition_delivery(
+            None,
+            DeliveryTransitionEvent::HumanSubmitted {
+                thread_id: item.thread_id,
+                artifact_id: answer.artifact_id,
+                server_rev: answer.server_rev,
+                at: answer.answered_at,
+            },
+        );
+        if let Some((author, at)) = answer.agent_reply {
+            let handle = crate::forum::ensure_handle_on_conn(&tx, &author, "agent", at)?;
+            rec = transition_delivery(
+                rec,
+                DeliveryTransitionEvent::AgentPickedUp {
+                    target: DeliveryTarget::Current,
+                    principal_id: author,
+                    handle,
+                    at,
                 },
-            };
-            upsert_record(&tx, &rec)?;
+            );
         }
+        upsert_record(&tx, &rec.expect("HumanSubmitted creates a delivery"))?;
         modified += 1;
     }
     tx.commit()?;
     Ok(modified)
 }
 
-/// Initialize a `WaitingHuman` form delivery row inside an active transaction,
-/// or reset it when a newer distinct form artifact is published to the same thread.
-pub(crate) fn init_form_delivery_on_conn(
+/// Called inside the publish/answer transaction, after the new version is stored.
+/// An edit to a superseded form does not change the live form's delivery.
+pub(crate) fn sync_form_delivery_on_conn(
     conn: &Connection,
     thread_id: &str,
     artifact_id: &str,
-    now: u64,
-) -> Result<(), rusqlite::Error> {
-    conn.execute(
-        "INSERT INTO form_deliveries(
-            thread_id, artifact_id, stage, answered_at, delivered_at,
-            delivered_to, delivered_to_handle, picked_up_at, picked_up_by,
-            picked_up_by_handle, updated_at
-         ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?4)
-         ON CONFLICT(thread_id) DO UPDATE SET
-            artifact_id = excluded.artifact_id,
-            stage = excluded.stage,
-            answered_at = NULL,
-            delivered_at = NULL,
-            delivered_to = NULL,
-            delivered_to_handle = NULL,
-            picked_up_at = NULL,
-            picked_up_by = NULL,
-            picked_up_by_handle = NULL,
-            updated_at = CASE WHEN excluded.updated_at > form_deliveries.updated_at
-                              THEN excluded.updated_at
-                              ELSE form_deliveries.updated_at END
-         WHERE form_deliveries.artifact_id != excluded.artifact_id",
-        params![
-            thread_id,
-            artifact_id,
-            DeliveryStage::WaitingHuman.as_str(),
-            now as i64
-        ],
-    )?;
+) -> rusqlite::Result<()> {
+    if let Some(rec) = load_record(conn, thread_id)?
+        && rec.artifact_id == artifact_id
+    {
+        upsert_record(conn, &rec)?;
+    }
     Ok(())
 }
 
-fn load_record(conn: &Connection, thread_id: &str) -> Result<Option<DeliveryRecord>, StoreError> {
-    let row = conn
-        .query_row(
-            "SELECT thread_id, artifact_id, stage, answered_at, delivered_at,
-                    delivered_to, delivered_to_handle, picked_up_at, picked_up_by,
-                    picked_up_by_handle, updated_at
-             FROM form_deliveries
-             WHERE thread_id = ?1",
-            params![thread_id],
-            |r| {
-                let stage_raw: String = r.get(2)?;
-                let stage =
-                    DeliveryStage::parse(&stage_raw).unwrap_or(DeliveryStage::WaitingHuman);
-                Ok(DeliveryRecord {
-                    thread_id: r.get(0)?,
-                    artifact_id: r.get(1)?,
-                    stage,
-                    answered_at: r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
-                    delivered_at: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
-                    delivered_to: r.get(5)?,
-                    delivered_to_handle: r.get(6)?,
-                    picked_up_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-                    picked_up_by: r.get(8)?,
-                    picked_up_by_handle: r.get(9)?,
-                    updated_at: r.get::<_, i64>(10)?.max(0) as u64,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row)
+/// Only an exact match can supply delivery provenance. For a new version,
+/// a restored form or an unversioned legacy row, start from the stored facts.
+fn load_record(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<DeliveryRecord>> {
+    conn.prepare_cached(&format!(
+        "SELECT a.id, a.server_rev, d.stage, d.answered_at, d.delivered_at,
+                    d.delivered_to, d.delivered_to_handle, d.picked_up_at, d.picked_up_by,
+                    d.picked_up_by_handle, d.updated_at, a.updated_at, fa.created_at
+             FROM (SELECT id, current_rev, server_rev, updated_at FROM artifacts
+                   WHERE thread_id = ?1 {LIVE_FORM_ORDER}) a
+             LEFT JOIN form_deliveries d ON d.thread_id = ?1
+                AND d.artifact_id = a.id AND d.server_rev = a.server_rev
+             LEFT JOIN artifact_form_answers fa ON fa.artifact_id = a.id
+                AND fa.artifact_rev = a.current_rev AND fa.server_rev = a.server_rev
+                AND fa.via = 'human'"
+    ))?
+    .query_row(params![thread_id], |r| {
+        let thread_id = thread_id.to_owned();
+        let artifact_id = r.get(0)?;
+        let server_rev = r.get(1)?;
+        let Some(stage_raw) = r.get::<_, Option<String>>(2)? else {
+            let event = match r.get(12)? {
+                Some(at) => DeliveryTransitionEvent::HumanSubmitted {
+                    thread_id,
+                    artifact_id,
+                    server_rev,
+                    at,
+                },
+                None => DeliveryTransitionEvent::FormCreated {
+                    thread_id,
+                    artifact_id,
+                    server_rev,
+                    at: r.get(11)?,
+                },
+            };
+            return Ok(transition_delivery(None, event).expect("a form starts a delivery"));
+        };
+        let stage = DeliveryStage::parse(&stage_raw).ok_or(rusqlite::Error::InvalidQuery)?;
+        Ok(DeliveryRecord {
+            thread_id,
+            artifact_id,
+            server_rev,
+            stage,
+            answered_at: r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+            delivered_at: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+            delivered_to: r.get(5)?,
+            delivered_to_handle: r.get(6)?,
+            picked_up_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+            picked_up_by: r.get(8)?,
+            picked_up_by_handle: r.get(9)?,
+            updated_at: r.get::<_, i64>(10)?.max(0) as u64,
+        })
+    })
+    .optional()
 }
 
-fn upsert_record(conn: &Connection, rec: &DeliveryRecord) -> Result<(), StoreError> {
+fn upsert_record(conn: &Connection, rec: &DeliveryRecord) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO form_deliveries(
             thread_id, artifact_id, stage, answered_at, delivered_at,
             delivered_to, delivered_to_handle, picked_up_at, picked_up_by,
-            picked_up_by_handle, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            picked_up_by_handle, updated_at, server_rev
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(thread_id) DO UPDATE SET
             artifact_id = excluded.artifact_id,
+            server_rev = excluded.server_rev,
             stage = excluded.stage,
             answered_at = excluded.answered_at,
             delivered_at = excluded.delivered_at,
@@ -675,6 +700,7 @@ fn upsert_record(conn: &Connection, rec: &DeliveryRecord) -> Result<(), StoreErr
             rec.picked_up_by,
             rec.picked_up_by_handle,
             rec.updated_at as i64,
+            rec.server_rev,
         ],
     )?;
     Ok(())
@@ -686,86 +712,111 @@ impl Store {
         Ok(load_record(&self.conn, thread_id)?.map(|rec| rec.to_view()))
     }
 
-    /// Initialize a `WaitingHuman` delivery record if none exists yet for `thread_id`.
-    pub fn init_delivery_waiting_human(
-        &mut self,
+    /// True when the stored answer `answer_id` to form version (`artifact_id`, `artifact_rev`)
+    /// may decide the current gate of `thread_id`:
+    /// - the form is the newest live form of the thread, and
+    /// - no human answer to the same form version was recorded before the gate opened.
+    ///
+    /// A gate without a recorded scope (opened before this table existed) is handled
+    /// conservatively: any earlier answer to the same form version disqualifies it.
+    pub fn answer_in_gate_scope(
+        &self,
         thread_id: &str,
         artifact_id: &str,
-        now: u64,
-    ) -> Result<DeliveryView, StoreError> {
-        let tx = self
+        artifact_rev: u64,
+        answer_id: i64,
+    ) -> Result<bool, StoreError> {
+        if self.latest_live_form_id(thread_id)?.as_deref() != Some(artifact_id) {
+            return Ok(false);
+        }
+        let floor: Option<i64> = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_record(&tx, thread_id)?;
-        let next = transition_delivery(
-            current,
-            DeliveryTransitionEvent::FormCreated {
-                thread_id: thread_id.to_string(),
-                artifact_id: artifact_id.to_string(),
-                at: now,
-            },
-        )
-        .expect("FormCreated always produces a DeliveryRecord");
-        upsert_record(&tx, &next)?;
-        tx.commit()?;
-        Ok(next.to_view())
+            .query_row(
+                "SELECT answer_floor FROM approval_scopes WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let floor = floor.unwrap_or(answer_id - 1);
+        let earlier: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM artifact_form_answers
+                WHERE artifact_id = ?1 AND artifact_rev = ?2 AND id < ?3 AND id <= ?4
+             )",
+            params![artifact_id, artifact_rev as i64, answer_id, floor],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        Ok(!earlier)
     }
 
-    /// Advance delivery to `Sent` when the human submits form answers (never regresses).
-    pub fn mark_delivery_sent(
+    /// Record which form version gave consent for the current gate of `thread_id`.
+    pub fn record_approval_scope(
         &mut self,
         thread_id: &str,
         artifact_id: &str,
-        now: u64,
-    ) -> Result<DeliveryView, StoreError> {
-        let tx = self
+        artifact_rev: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO approval_scopes(thread_id, answer_floor, approved_artifact_id, approved_artifact_rev)
+             VALUES(?1, 0, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                approved_artifact_id = excluded.approved_artifact_id,
+                approved_artifact_rev = excluded.approved_artifact_rev",
+            params![thread_id, artifact_id, artifact_rev as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The form version whose answer gave the current consent of `thread_id`, if any.
+    pub fn approval_scope(&self, thread_id: &str) -> Result<Option<(String, u64)>, StoreError> {
+        let row: Option<(Option<String>, Option<i64>)> = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_record(&tx, thread_id)?;
-        let next = transition_delivery(
-            current,
-            DeliveryTransitionEvent::HumanSubmitted {
-                thread_id: thread_id.to_string(),
-                artifact_id: artifact_id.to_string(),
-                at: now,
-            },
-        )
-        .expect("HumanSubmitted always produces a DeliveryRecord");
-        upsert_record(&tx, &next)?;
-        tx.commit()?;
-        Ok(next.to_view())
+            .query_row(
+                "SELECT approved_artifact_id, approved_artifact_rev FROM approval_scopes WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(id), Some(rev))) => Some((id, rev.max(0) as u64)),
+            _ => None,
+        })
+    }
+
+    /// Id of the newest live (not trashed) form artifact linked to `thread_id`.
+    pub fn latest_live_form_id(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT id FROM artifacts WHERE thread_id = ?1 {LIVE_FORM_ORDER}"),
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Advance a `Sent` form delivery to `Delivered`. Returns `Some(view)` only if stage advanced.
     pub fn mark_delivery_delivered(
         &mut self,
         thread_id: &str,
+        artifact_id: &str,
+        server_rev: u64,
         principal_id: &str,
         handle: &str,
         now: u64,
     ) -> Result<Option<DeliveryView>, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(current) = load_record(&tx, thread_id)? else {
-            return Ok(None);
-        };
-        let prev_stage = current.stage;
-        let next = transition_delivery(
-            Some(current),
+        self.mark_if_current(
+            thread_id,
             DeliveryTransitionEvent::AgentDelivered {
-                principal_id: principal_id.to_string(),
-                handle: handle.to_string(),
+                target: DeliveryTarget::Answer {
+                    artifact_id: artifact_id.to_owned(),
+                    server_rev,
+                },
+                principal_id: principal_id.to_owned(),
+                handle: handle.to_owned(),
                 at: now,
             },
         )
-        .expect("AgentDelivered on Some record returns Some");
-        if next.stage == prev_stage {
-            return Ok(None);
-        }
-        upsert_record(&tx, &next)?;
-        tx.commit()?;
-        Ok(Some(next.to_view()))
     }
 
     /// Advance a `Sent` or `Delivered` form delivery to `PickedUp`. Returns `Some(view)` only if stage advanced.
@@ -776,6 +827,22 @@ impl Store {
         handle: &str,
         now: u64,
     ) -> Result<Option<DeliveryView>, StoreError> {
+        self.mark_if_current(
+            thread_id,
+            DeliveryTransitionEvent::AgentPickedUp {
+                target: DeliveryTarget::Current,
+                principal_id: principal_id.to_owned(),
+                handle: handle.to_owned(),
+                at: now,
+            },
+        )
+    }
+
+    fn mark_if_current(
+        &mut self,
+        thread_id: &str,
+        event: DeliveryTransitionEvent,
+    ) -> Result<Option<DeliveryView>, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -783,15 +850,8 @@ impl Store {
             return Ok(None);
         };
         let prev_stage = current.stage;
-        let next = transition_delivery(
-            Some(current),
-            DeliveryTransitionEvent::AgentPickedUp {
-                principal_id: principal_id.to_string(),
-                handle: handle.to_string(),
-                at: now,
-            },
-        )
-        .expect("AgentPickedUp on Some record returns Some");
+        let next = transition_delivery(Some(current), event)
+            .expect("agent event on Some record returns Some");
         if next.stage == prev_stage {
             return Ok(None);
         }
@@ -806,7 +866,7 @@ impl Store {
         &mut self,
         thread_id: &str,
         stage: DeliveryStage,
-        artifact_id_hint: Option<&str>,
+        target: DeliveryTarget,
         principal_id: &str,
         handle: &str,
         now: u64,
@@ -831,85 +891,33 @@ impl Store {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
 
-        let normalized_hint = artifact_id_hint.map(str::trim).filter(|s| !s.is_empty());
-
-        let current = match load_record(&tx, thread_id)? {
-            Some(rec) => {
-                if let Some(hint) = normalized_hint
-                    && hint != rec.artifact_id
-                {
-                    return Err(StoreError::InvalidInput(format!(
-                        "artifact `{hint}` does not match active form delivery for thread `{thread_id}`"
-                    )));
-                }
-                if rec.stage == DeliveryStage::WaitingHuman {
-                    return Err(StoreError::InvalidInput(format!(
-                        "form on thread `{thread_id}` has not been answered by a human yet"
-                    )));
-                }
-                rec
+        let Some(current) = load_record(&tx, thread_id)? else {
+            if matches!(target, DeliveryTarget::Answer { .. }) {
+                return Err(StoreError::StaleDelivery);
             }
-            None => {
-                // Only synthesize `Sent` for legacy pre-v0.4 threads when SQLite proves
-                // a `via = 'human'` answer exists for a non-trashed `kind = 'form'` artifact on this thread.
-                let verified_aid: Option<String> = match normalized_hint {
-                    Some(aid) => tx
-                        .query_row(
-                            "SELECT a.id
-                             FROM artifacts a
-                             JOIN artifact_form_answers fa ON fa.artifact_id = a.id
-                             WHERE a.thread_id = ?1
-                               AND a.id = ?2
-                               AND a.kind = 'form'
-                               AND a.trashed_at IS NULL
-                               AND fa.via = 'human'
-                             ORDER BY fa.created_at DESC
-                             LIMIT 1",
-                            params![thread_id, aid],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
-                    None => tx
-                        .query_row(
-                            "SELECT a.id
-                             FROM artifacts a
-                             JOIN artifact_form_answers fa ON fa.artifact_id = a.id
-                             WHERE a.thread_id = ?1
-                               AND a.kind = 'form'
-                               AND a.trashed_at IS NULL
-                               AND fa.via = 'human'
-                             ORDER BY fa.created_at DESC
-                             LIMIT 1",
-                            params![thread_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
-                };
-                let aid = verified_aid.ok_or_else(|| {
-                    StoreError::InvalidInput(format!(
-                        "thread `{thread_id}` has no human-answered form delivery record"
-                    ))
-                })?;
-                transition_delivery(
-                    None,
-                    DeliveryTransitionEvent::HumanSubmitted {
-                        thread_id: thread_id.to_string(),
-                        artifact_id: aid,
-                        at: now,
-                    },
-                )
-                .expect("HumanSubmitted produces a DeliveryRecord")
-            }
+            return Err(StoreError::InvalidInput(format!(
+                "thread `{thread_id}` has no human-answered form delivery record"
+            )));
         };
+        if !target.matches(&current) {
+            return Err(StoreError::StaleDelivery);
+        }
+        if current.stage == DeliveryStage::WaitingHuman {
+            return Err(StoreError::InvalidInput(format!(
+                "form on thread `{thread_id}` has not been answered by a human yet"
+            )));
+        }
 
         let prev_stage = current.stage;
         let event = match stage {
             DeliveryStage::Delivered => DeliveryTransitionEvent::AgentDelivered {
+                target,
                 principal_id: principal_id.to_string(),
                 handle: handle.to_string(),
                 at: now,
             },
             DeliveryStage::PickedUp => DeliveryTransitionEvent::AgentPickedUp {
+                target,
                 principal_id: principal_id.to_string(),
                 handle: handle.to_string(),
                 at: now,
@@ -929,6 +937,22 @@ impl Store {
 mod tests {
     use super::*;
     use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    #[test]
+    fn form_consent_needs_explicit_true_on_every_confirm_field() {
+        let ans = |v: serde_json::Value| -> BTreeMap<String, serde_json::Value> {
+            serde_json::from_value(v).unwrap()
+        };
+        let choice = serde_json::json!({"fields":[{"type":"choice","id":"d","options":["Yes","No"]}]});
+        let two = serde_json::json!({"fields":[{"type":"confirm","id":"a"},{"kind":"confirm","id":"b"}]});
+        assert_eq!(form_consent(&choice, &ans(serde_json::json!({"d":"Yes"}))), FormConsent::NoConsent);
+        assert_eq!(form_consent(&choice, &ans(serde_json::json!({"d":true}))), FormConsent::NoConsent);
+        assert_eq!(form_consent(&two, &ans(serde_json::json!({"a":true,"b":true}))), FormConsent::Approved);
+        assert_eq!(form_consent(&two, &ans(serde_json::json!({"a":true}))), FormConsent::NoConsent);
+        assert_eq!(form_consent(&two, &ans(serde_json::json!({"a":true,"b":"true"}))), FormConsent::NoConsent);
+        assert_eq!(form_consent(&two, &ans(serde_json::json!({"a":true,"b":false}))), FormConsent::Declined);
+        assert_eq!(form_consent(&serde_json::Value::Null, &ans(serde_json::json!({"a":true}))), FormConsent::NoConsent);
+    }
 
     #[test]
     fn randomized_monotonic_delivery_property_fuzz() {
@@ -953,6 +977,7 @@ mod tests {
                     0 => DeliveryTransitionEvent::FormCreated {
                         thread_id: format!("t-{seq}"),
                         artifact_id: format!("a-{seq}"),
+                        server_rev: 0,
                         at: clock,
                     },
                     1 => {
@@ -960,15 +985,18 @@ mod tests {
                         DeliveryTransitionEvent::HumanSubmitted {
                             thread_id: format!("t-{seq}"),
                             artifact_id: format!("a-{seq}"),
+                            server_rev: 1,
                             at: clock,
                         }
                     }
                     2 => DeliveryTransitionEvent::AgentDelivered {
+                        target: DeliveryTarget::Current,
                         principal_id: pid.into(),
                         handle: handle.into(),
                         at: clock,
                     },
                     _ => DeliveryTransitionEvent::AgentPickedUp {
+                        target: DeliveryTarget::Current,
                         principal_id: pid.into(),
                         handle: handle.into(),
                         at: clock,
@@ -1003,6 +1031,96 @@ mod tests {
                             );
                         } else {
                             locked_pickup = Some(current_pickup);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shuffled_edits_replays_and_pickups_are_bound_to_the_current_answer() {
+        use rand::seq::SliceRandom;
+        use DeliveryTransitionEvent::*;
+        let mut rng = StdRng::seed_from_u64(0xD311_7E42);
+        let mut events = Vec::new();
+        for rev in 1..=6 {
+            events.push(if rev % 3 == 0 {
+                FormCreated {
+                    thread_id: "t".into(),
+                    artifact_id: "a".into(),
+                    server_rev: rev,
+                    at: 1,
+                }
+            } else {
+                HumanSubmitted {
+                    thread_id: "t".into(),
+                    artifact_id: "a".into(),
+                    server_rev: rev,
+                    at: 1,
+                }
+            });
+            for id in ["a", "other"] {
+                let target = DeliveryTarget::Answer {
+                    artifact_id: id.into(),
+                    server_rev: rev,
+                };
+                let worker = format!("{id}-{rev}");
+                events.push(AgentDelivered {
+                    target: target.clone(),
+                    principal_id: worker.clone(),
+                    handle: worker.clone(),
+                    at: 1,
+                });
+                events.push(AgentPickedUp {
+                    target,
+                    principal_id: worker.clone(),
+                    handle: worker,
+                    at: 1,
+                });
+            }
+        }
+        for _ in 0..1000 {
+            events.shuffle(&mut rng);
+            let mut state: Option<DeliveryRecord> = None;
+            for event in &events {
+                let old = state.clone();
+                state = transition_delivery(state, event.clone());
+                match event {
+                    FormCreated { server_rev, .. } | HumanSubmitted { server_rev, .. } => {
+                        if old.as_ref().is_some_and(|r| r.server_rev >= *server_rev) {
+                            assert_eq!(state, old);
+                        } else {
+                            let rec = state.as_ref().unwrap();
+                            assert_eq!(rec.server_rev, *server_rev);
+                            assert_eq!(
+                                rec.stage,
+                                if server_rev % 3 == 0 {
+                                    DeliveryStage::WaitingHuman
+                                } else {
+                                    DeliveryStage::Sent
+                                }
+                            );
+                            assert!(rec.picked_up_by.is_none() && rec.delivered_to.is_none());
+                        }
+                    }
+                    AgentPickedUp { handle, .. } | AgentDelivered { handle, .. } => {
+                        let matches = old.as_ref().is_some_and(|r| {
+                            r.stage != DeliveryStage::WaitingHuman
+                                && *handle == format!("a-{}", r.server_rev)
+                        });
+                        if !matches {
+                            assert_eq!(state, old);
+                        } else {
+                            let min_stage = if matches!(event, AgentPickedUp { .. }) {
+                                DeliveryStage::PickedUp
+                            } else {
+                                DeliveryStage::Delivered
+                            };
+                            assert_eq!(
+                                state.as_ref().unwrap().stage,
+                                old.unwrap().stage.max(min_stage)
+                            );
                         }
                     }
                 }
@@ -1060,6 +1178,63 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_form_can_receive_an_acknowledgment() {
+        let mut store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        seed_legacy_answered_form(&store.conn, "t", "a", "{}", "{}", 100, None);
+        sync_form_delivery_on_conn(&store.conn, "t", "a").unwrap();
+        store.trash_artifact("a", "owner", 101, 3600).unwrap();
+        assert!(store.get_delivery("t").unwrap().is_none());
+        assert!(store
+            .mark_delivery_delivered("t", "a", 1, "worker", "worker", 102)
+            .unwrap()
+            .is_none());
+        store.restore_artifact("a", "owner", 103).unwrap();
+        assert_eq!(
+            store.get_delivery("t").unwrap().unwrap().stage,
+            DeliveryStage::Sent
+        );
+    }
+
+    #[test]
+    fn unversioned_pickup_migrates_only_when_the_answer_is_unambiguous() {
+        let store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        let conn = &store.conn;
+        conn.execute_batch("ALTER TABLE form_deliveries DROP COLUMN server_rev")
+            .unwrap();
+        for id in ["single", "edited", "republished"] {
+            seed_legacy_answered_form(conn, id, id, "{}", "{}", 100, None);
+            conn.execute(
+                "INSERT INTO form_deliveries(thread_id, artifact_id, stage, answered_at,
+                    picked_up_by_handle, updated_at) VALUES(?1, ?1, 'picked_up', 100, 'worker', 100)",
+                [id],
+            ).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE artifacts SET server_rev = 2 WHERE id IN ('edited', 'republished');
+             UPDATE artifacts SET current_rev = 2 WHERE id = 'republished';
+             INSERT INTO artifact_form_answers(artifact_id, artifact_rev, server_rev, via, principal_id, answers_json, created_at)
+             VALUES('edited', 1, 2, 'human', 'owner', '{}', 100);",
+        ).unwrap();
+        for _ in 0..2 {
+            init_schema(conn).unwrap();
+            let single = store.get_delivery("single").unwrap().unwrap();
+            assert_eq!(
+                (single.stage, single.server_rev),
+                (DeliveryStage::PickedUp, 1)
+            );
+            assert_eq!(single.picked_up_by_handle.as_deref(), Some("worker"));
+            for (id, stage) in [
+                ("edited", DeliveryStage::Sent),
+                ("republished", DeliveryStage::WaitingHuman),
+            ] {
+                let view = store.get_delivery(id).unwrap().unwrap();
+                assert_eq!((view.stage, view.server_rev), (stage, 2));
+                assert!(view.picked_up_by_handle.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn backfill_answered_forms_handles_sent_picked_up_rejected_confirm_and_idempotency() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy_backfill.db");
@@ -1108,7 +1283,8 @@ mod tests {
 
         let t_sent = store.get_thread("thr-sent").unwrap();
         assert!(!t_sent.record.approval.pending);
-        assert_eq!(t_sent.record.approval.approved_by.as_deref(), Some("human"));
+        // Backfill closes the stale gate but never grants consent.
+        assert_eq!(t_sent.record.approval.approved_by, None);
         assert_eq!(
             t_sent.record.state,
             ThreadState::WaitingAgent { target: Target::Any }
@@ -1119,10 +1295,7 @@ mod tests {
 
         let t_picked = store.get_thread("thr-picked").unwrap();
         assert!(!t_picked.record.approval.pending);
-        assert_eq!(
-            t_picked.record.approval.approved_by.as_deref(),
-            Some("human")
-        );
+        assert_eq!(t_picked.record.approval.approved_by, None);
         assert_eq!(
             t_picked.record.state,
             ThreadState::WaitingAgent { target: Target::Any }
@@ -1176,7 +1349,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            init_form_delivery_on_conn(conn, "thr-second-form", "art-form-b", 1100).unwrap();
+            sync_form_delivery_on_conn(conn, "thr-second-form", "art-form-b").unwrap();
 
             // Case 2 (High #2): Malformed payload_json with confirm:false answer -> MUST fail closed!
             seed_legacy_answered_form(

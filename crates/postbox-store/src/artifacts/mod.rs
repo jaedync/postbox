@@ -2,6 +2,7 @@
 //! form answers, diff hunk reviews, gallery decisions, anchored comments,
 //! and Web Push subscriptions.
 
+mod answer_events;
 mod comments;
 mod content;
 mod forms;
@@ -15,4 +16,6 @@ mod types;
 mod tests;
 
 pub(crate) use schema::migrate;
+pub use answer_events::{AnswerEvent, AnswerTarget, GateDecision};
+pub use push::{PushJob, PushTarget};
 pub use types::*;

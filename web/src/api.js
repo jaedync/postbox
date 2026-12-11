@@ -141,7 +141,8 @@ export function normalizeArtifact(raw, extras = {}) {
       : [];
     const env = extras.answersEnvelope || null;
     const answerList = Array.isArray(env?.answers) ? env.answers : [];
-    const latest = answerList.length > 0 ? answerList[answerList.length - 1] : null;
+    const latest = answerList.findLast(answer =>
+      (answer.artifact_rev ?? 1) === base.artifact_rev && (!answer.via || answer.via === "human")) ?? null;
     return {
       ...base,
       server_rev: env?.server_rev ?? base.server_rev,
@@ -1401,13 +1402,17 @@ export function createApiClient({
         const t = findThreadByArtifact(artifactId);
         if (!t?.artifact) throw new Error("Artifact not found");
         const expectedRev = payload.expected_rev ?? payload.server_rev;
-        if (expectedRev !== t.artifact.server_rev) {
+        if (expectedRev !== t.artifact.server_rev || (payload.artifact_rev != null && payload.artifact_rev !== (t.artifact.artifact_rev ?? 1))) {
           return { conflict: true, server_rev: t.artifact.server_rev };
         }
         const now = Math.floor(Date.now() / 1000);
         t.artifact.server_rev += 1;
         t.artifact.answers = { ...payload.answers };
         t.artifact.submittedAt = now;
+        t.record = {
+          state: { phase: "waiting_agent", target: "any" },
+          approval: { pending: false, approved_by: null },
+        };
         t.artifact.conflict = null;
         t.delivery = {
           stage: "sent",

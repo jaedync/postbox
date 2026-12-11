@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 axum = { workspace = true }
+base64ct = { version = "1.8.3", features = ["alloc"] }
 futures = { workspace = true }
 postbox-artifacts = { path = "../postbox-artifacts" }
 postbox-core = { path = "../postbox-core" }
 postbox-store = { path = "../postbox-store" }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -17,6 +19,7 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+web-push-native = { version = "0.6.0", default-features = false, features = ["vapid"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

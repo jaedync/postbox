@@ -103,6 +103,8 @@ pub enum FormField {
         id: String,
         label: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media: Vec<FormMedia>,
@@ -361,7 +363,13 @@ fn validate_field_definition(field: &FormField) -> Result<(), ArtifactError> {
                 )));
             }
         }
-        FormField::Confirm { .. } => {}
+        FormField::Confirm { id, statement, .. } => {
+            if statement.as_deref().is_some_and(|text| text.trim().is_empty()) {
+                return Err(ArtifactError::Validation(format!(
+                    "confirm field `{id}` requires a non-empty statement when supplied"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -532,6 +540,7 @@ mod tests {
                 FormField::Confirm {
                     id: "proceed".into(),
                     label: "Proceed?".into(),
+                    statement: None,
                     description: None,
                     media: Vec::new(),
                     required: true,
@@ -588,6 +597,20 @@ mod tests {
         let mut extra = good.clone();
         extra.insert("injected".into(), serde_json::json!("nope"));
         assert!(schema.validate_answers(&extra).is_err());
+    }
+
+    #[test]
+    fn confirmation_round_trip_keeps_the_statement_and_rejects_blank_scope() {
+        let mut body = serde_json::json!({"fields":[{
+            "type":"confirm", "id":"ok", "label":"Publish?", "required":true,
+            "statement":"I agree to publish the summary."
+        }]});
+        let schema: FormSchema = serde_json::from_value(body.clone()).unwrap();
+        schema.validate().unwrap();
+        assert_eq!(serde_json::to_value(schema).unwrap()["fields"][0], body["fields"][0]);
+        body["fields"][0]["statement"] = serde_json::json!("  ");
+        let blank: FormSchema = serde_json::from_value(body).unwrap();
+        assert!(blank.validate().is_err());
     }
 
     #[test]

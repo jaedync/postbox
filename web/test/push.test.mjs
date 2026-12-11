@@ -1,0 +1,325 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const workerSource = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
+const origin = "https://app.example";
+const configPath = "/api/push/vapid-public-key";
+const subscriptions = "/api/push/subscriptions";
+const point = Buffer.alloc(65, 4);
+const publicKey = point.toString("base64url");
+const keys = { p256dh: publicKey, auth: Buffer.alloc(16, 5).toString("base64url") };
+const endpoint = "https://push.example/sub";
+
+function worker(windows = []) {
+  const listeners = {};
+  // A notification with the same tag replaces the earlier notification in the browser.
+  const visible = new Map();
+  const opened = [];
+  const self = {
+    location: { origin },
+    addEventListener(type, handler) { listeners[type] = handler; },
+    clients: {
+      matchAll: async () => windows,
+      openWindow: async (url) => opened.push(url),
+    },
+    registration: {
+      showNotification: async (title, options) => visible.set(options.tag, { title, ...options }),
+    },
+  };
+  vm.runInNewContext(workerSource, { self, URL });
+  async function send(type, details = {}) {
+    let completion;
+    assert.equal(typeof listeners[type], "function", `missing worker listener: ${type}`);
+    listeners[type]({ ...details, waitUntil(p) { completion = p; } });
+    assert.ok(completion, `worker must keep ${type} alive`);
+    await completion;
+  }
+  return {
+    visible, opened, listeners, send,
+    push: (payload) => send("push", { data: { json: () => payload } }),
+  };
+}
+
+test("push displays only fixed copy and collapses retries, not different requests", async () => {
+  const w = worker();
+  const payload = { thread_id: "t-1", title: "sensitive", body: "sensitive", url: "https://other.example/sensitive" };
+  await Promise.all([w.push(payload), w.push(payload), w.push({ ...payload, thread_id: "t-2" })]);
+  assert.equal(w.visible.size, 2);
+  for (const [tag, n] of w.visible) {
+    assert.ok(tag);
+    assert.equal(n.title, "Postbox");
+    assert.ok(n.body);
+    assert.doesNotMatch(JSON.stringify(n), /sensitive|other\.example/);
+    assert.equal(n.renotify, false);
+  }
+});
+
+test("empty, malformed and adversarial payloads use a generic alert and open only the inbox", async () => {
+  const w = worker();
+  await w.send("push");
+  await w.send("push", { data: { json() { throw new SyntaxError(); } } });
+  for (const id of [null, 1, [], {}, "", "a/b", "x?y", "a#b", "x%23y", "javascript:bad", "a".repeat(129)]) {
+    await w.push({ thread_id: id, url: "https://other.example/" });
+    assert.equal(w.visible.size, 1);
+    const n = [...w.visible.values()][0];
+    assert.equal(n.title, "Postbox");
+    await w.send("notificationclick", { notification: { ...n, close() {} } });
+    assert.equal(w.opened.at(-1), `${origin}/`);
+  }
+  await w.send("notificationclick", { notification: { data: { threadId: "../", url: "//other.example" }, close() {} } });
+  assert.equal(w.opened.at(-1), `${origin}/`);
+});
+
+test("notification click closes the alert and opens a validated thread in a new context", async () => {
+  const w = worker(["https://other.example/", `${origin}/?demo=1`, `${origin}/api/artifacts/one`].map((url) => ({
+    url, focus: assert.fail, postMessage: assert.fail,
+  })));
+  for (const id of ["a", "a-B_c7", "z".repeat(128)]) {
+    await w.push({ thread_id: id });
+    const n = [...w.visible.values()].at(-1);
+    let closed = false;
+    await w.send("notificationclick", { notification: { ...n, close() { closed = true; } } });
+    assert.ok(closed);
+    assert.equal(w.opened.at(-1), `${origin}/#thread/${id}`);
+  }
+});
+
+test("worker does not cache authenticated requests, routes or sensitive query strings", () => {
+  const w = worker();
+  for (const path of ["/", "/api/push/subscriptions", "/src/push.js", "/icon.svg?private=1", "/fonts/arbitrary"]) {
+    w.listeners.fetch({ request: { method: "GET", url: origin + path }, respondWith: assert.fail });
+  }
+});
+
+function element() {
+  return {
+    ownerDocument: { createElement: element }, dataset: {}, attrs: {}, listeners: {},
+    setAttribute(key, value) { this.attrs[key] = String(value); },
+    removeAttribute(key) { delete this.attrs[key]; },
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+}
+
+function browser() {
+  const stored = new Map();
+  const calls = [];
+  const events = {};
+  const f = {
+    current: null, decision: "granted", config: { enabled: true, public_key: publicKey },
+    api: { isDemo: false }, container: element(), stored, calls, events,
+    sub: {
+      options: { applicationServerKey: point },
+      toJSON() { return { endpoint, keys }; },
+      async unsubscribe() { calls.push("unsubscribe"); f.current = null; return true; },
+    },
+  };
+  const manager = {
+    getSubscription: async () => f.current,
+    async subscribe(options) {
+      calls.push("subscribe");
+      assert.equal(options.userVisibleOnly, true);
+      assert.deepEqual(Buffer.from(options.applicationServerKey), point);
+      return (f.current = f.sub);
+    },
+  };
+  const registration = { active: {}, pushManager: manager };
+  f.env = {
+    isSecureContext: true, PushManager: class {}, location: { origin, hash: "" },
+    document: { visibilityState: "visible", addEventListener(type, fn) { events[type] = fn; } },
+    navigator: { serviceWorker: {
+      async register(path) { calls.push("register"); assert.equal(path, "./sw.js"); return registration; },
+      ready: Promise.resolve(registration),
+      addEventListener(type, fn) { events[type] = fn; },
+    } },
+    Notification: {
+      permission: "default",
+      async requestPermission() { calls.push("permission"); return (this.permission = f.decision); },
+    },
+    localStorage: {
+      getItem: (key) => stored.get(key) ?? null,
+      setItem: (key, value) => stored.set(key, String(value)),
+      removeItem: (key) => stored.delete(key),
+    },
+    async fetch(path, options) {
+      const key = `${options.method} ${path}`;
+      calls.push(key);
+      assert.equal(options.credentials, "same-origin");
+      assert.equal(options.cache, "no-store");
+      assert.equal(options.redirect, "error");
+      if (f.fail === key) return new Response("sensitive", { status: 503 });
+      if (key === `GET ${configPath}`) return Response.json(f.config);
+      if (key === `POST ${subscriptions}`) {
+        assert.deepEqual(JSON.parse(options.body), { endpoint, p256dh: keys.p256dh, auth_key: keys.auth });
+        return Response.json({ id: f.id ?? "sub-1" }, { status: 201 });
+      }
+      if (key === `DELETE ${subscriptions}/sub-1`) return Response.json({ deleted: true });
+      assert.fail(`unexpected request: ${key}`);
+    },
+  };
+  return f;
+}
+
+async function mount(f) {
+  const { mountPushSettings } = await import("../src/push.js");
+  const controller = mountPushSettings(f.container, f);
+  await controller.ready;
+  const [button, status] = f.container.children;
+  assert.equal(button.type, "button");
+  assert.equal(status.attrs.role, "status");
+  assert.ok(status.id);
+  assert.equal(button.attrs["aria-describedby"], status.id);
+  return { controller, button, status, click: async () => { button.listeners.click(); await controller.ready; } };
+}
+
+test("unsupported, insecure, demo, blocked and unconfigured browsers never prompt or subscribe", async () => {
+  for (const [state, configure] of [
+    ["Unsupported", (f) => { delete f.env.PushManager; }],
+    ["Unsupported", (f) => { f.env.isSecureContext = false; }],
+    ["Demo", (f) => { f.api.isDemo = true; }],
+    ["Blocked", (f) => { f.env.Notification.permission = "denied"; }],
+    ["Unconfigured", (f) => { f.config.enabled = false; }],
+  ]) {
+    const f = browser();
+    configure(f);
+    const { controller, button, status, click } = await mount(f);
+    assert.equal(controller.state, state);
+    assert.ok(button.disabled && status.textContent);
+    await click();
+    assert.equal(controller.state, state);
+    if (state !== "Unconfigured") assert.ok(f.calls.every((call) => call === "register"));
+    assert.ok(!f.calls.includes("permission") && !f.calls.includes("subscribe"));
+  }
+});
+
+test("denied and dismissed permission prompts never reach PushManager", async () => {
+  for (const [decision, state] of [["denied", "Blocked"], ["default", "Off"]]) {
+    const f = browser();
+    f.decision = decision;
+    const { controller, click } = await mount(f);
+    await click();
+    assert.equal(controller.state, state);
+    assert.equal(f.calls.at(-1), "permission");
+  }
+});
+
+test("only a gesture can opt in; repeated clicks cannot cross an in-flight transition", async () => {
+  const f = browser();
+  const { controller, button, click } = await mount(f);
+  assert.equal(controller.state, "Off");
+  assert.deepEqual(f.calls, ["register", `GET ${configPath}`]);
+  const first = click();
+  assert.equal(f.calls.at(-1), "permission", "request permission in the click handler");
+  assert.ok(button.disabled);
+  await Promise.all([first, click(), click()]);
+  assert.equal(controller.state, "On");
+  assert.deepEqual(f.calls.slice(2), ["permission", "subscribe", `POST ${subscriptions}`]);
+  assert.deepEqual([...f.stored.values()], ["sub-1"], "store only an opaque ID");
+  await Promise.all([click(), click(), click()]);
+  assert.equal(controller.state, "Off");
+  assert.deepEqual(f.calls.slice(-2), ["unsubscribe", `DELETE ${subscriptions}/sub-1`]);
+  assert.equal(f.stored.size, 0);
+});
+
+test("failed registration rolls back browser opt-in and can be retried", async () => {
+  for (const mode of ["network", "malformed"]) {
+    const f = browser();
+    const { controller, status, click } = await mount(f);
+    if (mode === "network") f.fail = `POST ${subscriptions}`;
+    else f.id = "../bad";
+    await click();
+    assert.equal(controller.state, "EnableFailed");
+    assert.doesNotMatch(status.textContent, /sensitive|bad/);
+    assert.equal(f.current, null);
+    assert.equal(f.stored.size, 0);
+    f.fail = f.id = null;
+    await click();
+    assert.equal(controller.state, "On");
+  }
+});
+
+test("a failed server delete stops local delivery and retries cleanup, never a new opt-in", async () => {
+  const f = browser();
+  const { controller, click } = await mount(f);
+  await click();
+  f.fail = `DELETE ${subscriptions}/sub-1`;
+  await click();
+  assert.equal(controller.state, "CleanupFailed");
+  assert.equal(f.current, null);
+  f.fail = null;
+  await click();
+  assert.equal(controller.state, "Off");
+  assert.equal(f.stored.size, 0);
+  assert.equal(f.calls.filter((call) => call === "subscribe").length, 1);
+});
+
+test("a live inbox closes only alerts for completed requests, including answers on another device", async () => {
+  const f = browser();
+  const { controller, click } = await mount(f);
+  await click();
+  const closed = [];
+  const worker = await f.env.navigator.serviceWorker.ready;
+  const alerts = ["complete", "pending", "missing"].map(threadId => ({
+    tag: "postbox-thread-" + threadId, data: { threadId }, close: () => closed.push(threadId),
+  }));
+  worker.getNotifications = async () => [...alerts, {tag: "other", close: assert.fail}];
+  await controller.reconcile(new Set(["complete"]));
+  assert.deepEqual(closed, ["complete"]);
+  let finish;
+  worker.getNotifications = () => new Promise(resolve => { finish = resolve; });
+  const stale = controller.reconcile(new Set(["pending"]));
+  await controller.reconcile(new Set());
+  finish(alerts);
+  await stale;
+  assert.deepEqual(closed, ["complete"], "a re-ask cancels stale cleanup");
+});
+
+test("startup does not query push permission before this browser opts in", async () => {
+  const { initPush } = await import("../src/push.js");
+  const f = browser();
+  let queried = 0;
+  const registration = await f.env.navigator.serviceWorker.ready;
+  registration.pushManager.getSubscription = async () => { queried++; return null; };
+  const controller = initPush(f);
+  await controller.ready;
+  assert.equal(queried, 0);
+  assert.equal(controller.state, "Idle");
+});
+
+test("startup refreshes a prior opt-in without another prompt; a new server ID retires the old record", async () => {
+  const { initPush } = await import("../src/push.js");
+  const f = browser();
+  const { click } = await mount(f);
+  await click();
+  f.calls.length = 0;
+  f.id = "sub-2";
+  const next = initPush({ api: {}, env: f.env });
+  await next.ready;
+  assert.equal(next.state, "On");
+  assert.deepEqual(f.calls, ["register", `GET ${configPath}`, `POST ${subscriptions}`, `DELETE ${subscriptions}/sub-1`]);
+  assert.deepEqual([...f.stored.values()], ["sub-2"]);
+});
+
+test("existing tab receives validated clicks without reloading a draft; worker requests subscription refresh", async () => {
+  const f = browser();
+  const { controller, click } = await mount(f);
+  await click();
+  f.calls.length = 0;
+  let focused = 0;
+  const w = worker([{
+    url: `${origin}/`,
+    postMessage(data) { f.events.message({ origin, data }); },
+    async focus() { focused++; },
+  }]);
+  await w.push({ thread_id: "t_3" });
+  await w.send("notificationclick", { notification: { ...[...w.visible.values()][0], close() {} } });
+  assert.equal(focused, 1);
+  assert.equal(f.env.location.hash, "#thread/t_3");
+  assert.deepEqual(w.opened, []);
+  await w.send("pushsubscriptionchange");
+  await controller.ready;
+  assert.equal(controller.state, "On");
+  assert.equal(f.calls.at(-1), `POST ${subscriptions}`);
+});

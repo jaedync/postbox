@@ -712,7 +712,7 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
     }
     assert!(ready, "hub server did not become healthy");
 
-    // Check GET /api/push/vapid-public-key returns enabled=true and the configured public_key.
+    // A public key alone cannot send push notifications.
     let vapid_resp = postbox_server::federation::http_request(
         "GET",
         &format!("{base_url}/api/push/vapid-public-key"),
@@ -724,11 +724,8 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
     .unwrap();
     assert_eq!(vapid_resp.status, 200);
     let vapid_json: serde_json::Value = serde_json::from_str(&vapid_resp.body).unwrap();
-    assert_eq!(vapid_json["enabled"], true);
-    assert_eq!(
-        vapid_json["public_key"],
-        "BEl62iUYgUivxIkv69yViEuiBIa-test-vapid"
-    );
+    assert_eq!(vapid_json["enabled"], false);
+    assert!(vapid_json["public_key"].is_null());
 
     // Wait briefly for the 1s background sweeper to purge the expired trash item.
     let mut swept = false;
@@ -745,7 +742,7 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
         assert_eq!(status_resp.status, 200);
         let status_json: serde_json::Value = serde_json::from_str(&status_resp.body).unwrap();
         assert_eq!(status_json["mode"], "hub");
-        assert_eq!(status_json["push_enabled"], true);
+        assert_eq!(status_json["push_enabled"], false);
         if status_json["trash_total"].as_u64() == Some(0) {
             swept = true;
             break;

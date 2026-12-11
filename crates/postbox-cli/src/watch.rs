@@ -267,7 +267,7 @@ pub struct WatchOptions {
     /// Output format: json, text, or claude-hook.
     #[arg(long, value_enum, default_value_t = WatchFormat::Json)]
     pub format: WatchFormat,
-    /// Send a best-effort delivery ack (`stage: delivered`) on matched thread/artifact events (default: enabled).
+    /// Send a best-effort delivery ack (`stage: delivered`) for each matched form answer (default: enabled).
     #[arg(long, overrides_with = "no_ack")]
     pub ack: bool,
     /// Disable automatic delivery acknowledgement on matched events.
@@ -281,24 +281,9 @@ pub struct WatchOptions {
 impl WatchOptions {
     /// Return true when a matched event should trigger a best-effort `POST /api/threads/{tid}/delivery/ack`.
     pub fn should_ack(&self, event: &Value) -> bool {
-        if self.no_ack {
-            return false;
-        }
-        let has_thread = event
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        if !has_thread {
-            return false;
-        }
-        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
-        if self.ack {
-            return matches!(kind, "form_answered" | "thread_reply" | "artifact_reviewed");
-        }
-        self.artifact.is_some()
-            || self.thread.is_some()
-            || matches!(kind, "form_answered" | "thread_reply")
+        // A replayed reply or status update is not proof that this watcher
+        // received the latest answer, even when it names the same artifact.
+        !self.no_ack && event["kind"] == "form_answered" && non_empty_str(event, "thread_id").is_some()
     }
 }
 
@@ -671,7 +656,13 @@ async fn send_delivery_ack(
     let Some(tid) = non_empty_str(event, "thread_id") else {
         return;
     };
-    let artifact_id = non_empty_str(event, "artifact_id");
+    let (Some(artifact_id), Some(server_rev)) = (
+        non_empty_str(event, "artifact_id"),
+        event["server_rev"].as_u64(),
+    ) else {
+        eprintln!("postbox watch: cannot acknowledge a form answer without its version");
+        return;
+    };
     let url = format!(
         "{}/api/threads/{}/delivery/ack",
         server.trim_end_matches('/'),
@@ -680,6 +671,7 @@ async fn send_delivery_ack(
     let body = serde_json::json!({
         "stage": "delivered",
         "artifact_id": artifact_id,
+        "server_rev": server_rev,
     });
     let extra = build_identity_headers(peer_header, name_header);
     match http_or_https_request_with_headers(
@@ -1251,6 +1243,10 @@ mod tests {
             "answers": { "ok": true }
         });
         assert!(parsed.watch.should_ack(&form_ev));
+        for kind in ["thread_reply", "thread_state_changed", "delivery_updated"] {
+            let replay = serde_json::json!({"thread_id":"thr-9", "kind":kind});
+            assert!(!parsed.watch.should_ack(&replay), "{kind} cannot acknowledge an answer");
+        }
 
         let no_ack_parsed = Wrapper::try_parse_from([
             "watch",
@@ -1572,6 +1568,8 @@ mod tests {
             "kind": "form_answered",
             "thread_id": "thr-ack-9",
             "artifact_id": "art-ack-9",
+            "server_rev": 17,
+            "artifact_rev": 3,
             "via": "human",
             "answers": { "ok": true }
         });
@@ -1590,6 +1588,7 @@ mod tests {
         assert!(raw_req.contains("X-Postbox-Name: crucible\r\n"));
         assert!(raw_req.contains("\"stage\":\"delivered\""));
         assert!(raw_req.contains("\"artifact_id\":\"art-ack-9\""));
+        assert!(raw_req.contains("\"server_rev\":17"));
     }
 
     #[test]

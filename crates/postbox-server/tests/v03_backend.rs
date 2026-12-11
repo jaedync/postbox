@@ -4,7 +4,7 @@
 //! - Artifact revision history completeness (`current_rev`, `rev ASC`, fields, privacy boundary)
 //! - Human-only `GET /api/auth/devices` (never exposing `device_code`)
 //! - Human-only `GET /api/admin/status`
-//! - Authenticated `GET /api/push/vapid-public-key`
+//! - Human-only Web Push enrollment
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -339,6 +339,8 @@ async fn security_regressions_for_trash_devices_admin_and_vapid() {
         ("DELETE", format!("/api/artifacts/{aid}")),
         ("GET", "/api/auth/devices".to_string()),
         ("GET", "/api/admin/status".to_string()),
+        ("GET", "/api/push/vapid-public-key".to_string()),
+        ("DELETE", "/api/push/subscriptions/unknown".to_string()),
     ];
 
     // 1. Unauthenticated callers get 401 Unauthorized on every route.
@@ -350,7 +352,8 @@ async fn security_regressions_for_trash_devices_admin_and_vapid() {
             "{method} {uri} unauth must be 401, got {st}: {body}"
         );
     }
-    let (st, _) = h.req("GET", "/api/push/vapid-public-key", None, None).await;
+    let sub = json!({"endpoint":"https://example.org/path", "p256dh":"invalid", "auth_key":"invalid"});
+    let (st, _) = h.req("POST", "/api/push/subscriptions", None, Some(sub.clone())).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // 2. Agent, read, and keep tokens MUST get 403 Forbidden on every human-only route.
@@ -367,13 +370,10 @@ async fn security_regressions_for_trash_devices_admin_and_vapid() {
                 "{label} token on {method} {uri} must get 403, got {st}: {body}"
             );
         }
-        // Authenticated tokens CAN read VAPID public key.
-        let (st, vapid) = h
-            .req("GET", "/api/push/vapid-public-key", Some(tok), None)
+        let (st, _) = h
+            .req("POST", "/api/push/subscriptions", Some(tok), Some(sub.clone()))
             .await;
-        assert_eq!(st, StatusCode::OK, "{label} token should read vapid key: {vapid}");
-        assert!(vapid.get("enabled").and_then(Value::as_bool).is_some());
-        assert!(vapid.get("public_key").is_some());
+        assert_eq!(st, StatusCode::FORBIDDEN);
     }
 }
 

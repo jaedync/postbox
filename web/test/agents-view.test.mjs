@@ -1521,7 +1521,7 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
   }
 });
 
-test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-activity-pulse, orders late older messages, and shows 0->1+ post count", () => {
+function withForumDOM(run) {
   class FakeNode {
     constructor(tag) {
       this.tagName = String(tag).toUpperCase();
@@ -1613,6 +1613,100 @@ test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-acti
       return out;
     };
 
+    run({ container, walk, now });
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
+test("conversations omit empty work, claims, and unrelated thread traffic without hiding real messages", () => {
+  withForumDOM(({ container, walk }) => {
+    const empty = { id: "lease", title: "Empty job", message_count: 0, record: { state: { phase: "working", owner: "qa" } } };
+    const activity = [
+      { id: "claim", kind: "claim", from_handle: "qa", thread_id: "lease", body: "Claimed" },
+      { id: "private", kind: "send", from_handle: "qa", to_handle: "docs", thread_id: "absent", body: "Private" },
+      { id: "blank", kind: "send", from_handle: "qa", to_handle: "docs", body: " " },
+    ];
+    const render = (opts) => renderAgentsWorkspace(container, { activity, threads: [empty], ...opts });
+    const rows = () => walk(container).filter(n => n.dataset.convoKey);
+    for (const wide of [false, true]) {
+      render({ wide });
+      assert.equal(rows().length, 0);
+      assert.equal(walk(container).filter(n => n.classList.contains("agents-empty")).length, 1);
+      assert.ok(!walk(container).some(n => n.classList.contains("agent-forum-stream")));
+    }
+    render({ threads: [empty, { id: "real", title: "New build", message_count: 2, last_message_preview: "Tests passed." }] });
+    assert.deepEqual(rows().map(n => n.dataset.convoKey), ["thread:real"]);
+    assert.ok(walk(rows()[0]).some(n => n.textContent === "Tests passed."));
+    assert.ok(!walk(rows()[0]).some(n => n.classList.contains("avatar")), "no made-up sender");
+    render({ selectedAgent: "qa", threadMessagesById: { lease: [{ id: "m", author_handle: "qa", body: "Progress", created_at: 22 }] } });
+    assert.equal(rows().length, 1, "cached posts count before the summary refreshes");
+    assert.ok(walk(rows()[0]).some(n => n.textContent === "Progress"));
+  });
+});
+
+test("adjacent authors share one heading, without crossing an audit or principal boundary", () => {
+  withForumDOM(({ container, walk }) => {
+    const now = new Date(2026, 7, 10, 12).getTime() / 1000;
+    const msg = (id, author_handle, via = "agent") => ({ id, author_handle, via, body: `Post ${id}`, created_at: now + id });
+    const messages = [msg(1, "qa"), msg(2, "qa"), msg(4, "qa"), msg(5, "qa", "human"), msg(6, "qa")];
+    const thread = { id: "t", title: "Build", messages, events: [{ id: "a", kind: "handoff", at: now + 3 }] };
+    const opts = { threads: [thread], onToggleReaction: () => {}, onPostForumReply: () => {} };
+    renderAgentsWorkspace(container, opts);
+    const all = cls => walk(container).filter(n => n.classList.contains(cls));
+    assert.equal(all("agent-forum-author").length, 4);
+    assert.equal(all("agent-forum-gutter").length, 4);
+    assert.equal(all("reaction-trigger-btn").length, 5);
+    const input = all("agent-forum-input")[0];
+    input.value = "Keep this draft";
+    const second = all("agent-forum-entry")[1];
+    renderAgentsWorkspace(container, {
+      ...opts,
+      threads: [{ ...thread, messages: messages.slice(1) }, { id: "other", messages: [msg(7, "newer")] }],
+    });
+    assert.equal(all("agent-forum-input")[0], input, "implicit selection survives reordering");
+    assert.equal(input.value, "Keep this draft");
+    assert.equal(all("agent-forum-entry")[0], second, "regroup without remounting a message");
+    assert.equal(all("agent-forum-author").length, 4);
+    renderAgentsWorkspace(container, { ...opts, threads: [{ ...thread, messages: [...messages, msg(86400, "qa")] }] });
+    assert.equal(all("agent-forum-author").length, 5, "a new calendar day starts another block");
+  });
+});
+
+test("direct messages order replies by the actual speaker's time and do not expose a thread composer", () => {
+  withForumDOM(({ container, walk }) => {
+    const activity = [
+      {
+        id: "ask", kind: "ask", from_handle: "docs", to_handle: "qa", body: "Check?", at: 1,
+        reply: { id: "r", from_handle: "qa", body: "Yes", at: 3 },
+      },
+      { id: "more", kind: "send", from_handle: "docs", to_handle: "qa", body: "Also this", at: 2 },
+      { id: "done", kind: "send", from_handle: "qa", to_handle: "docs", body: "Done", at: 4 },
+    ];
+    renderAgentsWorkspace(container, { activity, onPostForumReply: () => {} });
+    const stream = walk(container).find(n => n.classList.contains("agent-forum-stream"));
+    assert.deepEqual(stream.children.map(n => n.dataset.activityId), ["ask", "more", "r", "done"]);
+    assert.deepEqual(walk(stream).filter(n => n.classList.contains("agent-forum-author")).map(n => n.textContent), ["docs", "qa"]);
+    assert.equal(walk(container).some(n => n.classList.contains("agent-forum-input")), false);
+  });
+});
+
+test("a correlated reply from a thread cannot appear in the direct pair", () => {
+  const { items } = normalizeActivityPayload([
+    { id: "a", correlation_id: "x", kind: "ask", from_handle: "docs", to_handle: "qa", body: "Check?", at: 1 },
+    { id: "r", correlation_id: "x", kind: "reply", from_handle: "qa", to_handle: "docs", body: "Private", at: 2, thread_id: "t" },
+  ]);
+  const [dm] = groupPeerConversations(items);
+  assert.equal(dm.lastSnippet, "Check?");
+  assert.equal(dm.items[0].reply, null);
+  const nested = normalizeActivityPayload([
+    { ...dm.items[0], reply: { id: "r", from_handle: "qa", thread_id: "t", at: 2, body: "Private" } },
+  ]);
+  assert.equal(groupPeerConversations(nested.items)[0].lastSnippet, "Check?");
+});
+
+test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-activity-pulse, orders late older messages, and shows 0->1+ post count", () => {
+  withForumDOM(({ container, walk, now }) => {
     // 1. Initial mount: peer was active 1h ago (idle tier), topic has 0 messages initially
     const thread0 = {
       id: "t-ord",
@@ -1702,7 +1796,5 @@ test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-acti
       "late-arriving older message must be inserted chronologically before newer message",
     );
     assert.equal(stream.children[1], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
-  } finally {
-    globalThis.document = prevDoc;
-  }
+  });
 });

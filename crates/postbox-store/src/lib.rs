@@ -35,8 +35,8 @@ pub use auth_settings::{
     PBKDF2_ITERATIONS,
 };
 pub use delivery::{
-    backfill_answered_forms, transition_delivery, DeliveryRecord, DeliveryStage,
-    DeliveryTransitionEvent, DeliveryView,
+    backfill_answered_forms, form_consent, transition_delivery, DeliveryRecord, DeliveryStage,
+    DeliveryTarget, DeliveryTransitionEvent, DeliveryView, FormConsent,
 };
 pub use forum::{
     candidate_agent_handle, is_handle_unreferenced_on_conn, sanitize_agent_display_name,
@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS audit (
     action TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_audit_thread ON audit(thread_id, at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_search USING fts5(
     thread_id UNINDEXED,
@@ -134,6 +135,8 @@ pub enum StoreError {
     MessageNotFound(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("the acknowledgment does not match the current form and answer")]
+    StaleDelivery,
     #[error("token `{0}` not found")]
     TokenNotFound(String),
     #[error("token `{0}` is already revoked")]
@@ -184,8 +187,20 @@ pub struct ThreadSummary {
     pub record: ThreadRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_id: Option<String>,
+    /// Kind of the linked artifact (`artifact_id`), for example `form`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
+    /// Current immutable revision of the linked artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_rev: Option<u64>,
+    /// Current server revision of the linked artifact; form answers must send this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_server_rev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_handle: Option<String>,
+    /// Unique `{handle, via}` pairs, same rules as the timeline, plus live artifact authors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<ThreadParticipant>,
     #[serde(default)]
     pub message_count: u64,
     #[serde(default)]
@@ -220,6 +235,52 @@ pub struct SearchHit {
     pub thread_id: String,
     pub title: String,
     pub snippet: String,
+}
+
+enum SummaryScope<'a> {
+    All,
+    Phase(&'a str),
+    Thread(&'a str),
+}
+
+struct SummaryRow {
+    id: String,
+    slug: String,
+    title: String,
+    state_json: String,
+    artifact_id: Option<String>,
+    artifact_kind: Option<String>,
+    artifact_rev: Option<u64>,
+    artifact_server_rev: Option<u64>,
+    message_count: u64,
+    last_msg: Option<(String, String, String, i64)>,
+    human_read: Option<(Option<String>, i64)>,
+    created_at: u64,
+    updated_at: u64,
+}
+
+/// Unread flag and 140-character preview from the newest message and the human read cursor.
+fn summarize_last_message(
+    last_msg: Option<(String, String, String, i64)>,
+    human_last_read: Option<(Option<String>, i64)>,
+) -> (bool, Option<String>) {
+    match last_msg {
+        Some((msg_id, msg_via, body, msg_at)) => {
+            let unread = if msg_via == "human" {
+                false
+            } else {
+                match human_last_read {
+                    Some((Some(ref read_id), read_at)) => read_id != &msg_id && msg_at >= read_at,
+                    Some((None, read_at)) => msg_at >= read_at,
+                    None => true,
+                }
+            };
+            let trimmed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview: String = trimmed.chars().take(140).collect();
+            (unread, if preview.is_empty() { None } else { Some(preview) })
+        }
+        None => (false, None),
+    }
 }
 
 pub struct Store {
@@ -687,7 +748,11 @@ impl Store {
             title: title.to_string(),
             record: rec,
             artifact_id: None,
+            artifact_kind: None,
+            artifact_rev: None,
+            artifact_server_rev: None,
             owner_handle: None,
+            participants: Vec::new(),
             message_count: 0,
             unread_for_human: false,
             last_message_preview: None,
@@ -724,6 +789,10 @@ impl Store {
         }
 
         let outcome = apply(&current, cmd, self.cfg)?;
+        if matches!(cmd, Command::AgentAskHuman { .. }) {
+            // A new gate gets a new decision scope (old answers cannot decide it).
+            delivery::open_approval_scope(&tx, thread_id)?;
+        }
         let next_json = serde_json::to_string(&outcome.next)?;
         let next_phase = phase_label(&outcome.next.state);
 
@@ -847,155 +916,228 @@ impl Store {
         Ok(out)
     }
 
+    /// List live threads with linked artifact metadata and participants.
+    ///
+    /// Query count is constant in the number of threads: one summary query, one participants
+    /// query, one owner handle query, and one delivery lookup per thread (primary key).
     pub fn list_threads(&self, phase_filter: Option<&str>) -> Result<Vec<ThreadSummary>, StoreError> {
-        let mut out = Vec::new();
-        let mut stmt = match phase_filter {
-            Some(_) => self.conn.prepare(
-                "SELECT t.id, t.slug, t.title, t.state_json,
-                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id AND a.trashed_at IS NULL ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
-                        t.created_at, t.updated_at
-                 FROM threads t WHERE t.trashed_at IS NULL AND t.phase = ?1 ORDER BY t.updated_at DESC",
-            )?,
-            None => self.conn.prepare(
-                "SELECT t.id, t.slug, t.title, t.state_json,
-                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id AND a.trashed_at IS NULL ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
-                        t.created_at, t.updated_at
-                 FROM threads t WHERE t.trashed_at IS NULL ORDER BY t.updated_at DESC",
-            )?,
+        match phase_filter {
+            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p)),
+            None => self.load_thread_summaries(SummaryScope::All),
+        }
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
+        self.load_thread_summaries(SummaryScope::Thread(thread_id))?
+            .pop()
+            .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))
+    }
+
+    fn load_thread_summaries(&self, scope: SummaryScope<'_>) -> Result<Vec<ThreadSummary>, StoreError> {
+        let (filter, bind): (&str, Option<&str>) = match scope {
+            SummaryScope::All => ("t.trashed_at IS NULL", None),
+            SummaryScope::Phase(p) => ("t.trashed_at IS NULL AND t.phase = ?1", Some(p)),
+            SummaryScope::Thread(id) => ("t.trashed_at IS NULL AND t.id = ?1", Some(id)),
         };
+        let live_form_order = delivery::LIVE_FORM_ORDER;
+        let sql = format!(
+            "SELECT t.id, t.slug, t.title, t.state_json,
+                    a.id, a.kind, a.current_rev, a.server_rev,
+                    (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id),
+                    lm.id, lm.via, lm.body, lm.created_at,
+                    (SELECT r.last_read_message_id FROM thread_reads r
+                      WHERE r.thread_id = t.id AND r.via = 'human' ORDER BY r.read_at DESC LIMIT 1),
+                    (SELECT r.read_at FROM thread_reads r
+                      WHERE r.thread_id = t.id AND r.via = 'human' ORDER BY r.read_at DESC LIMIT 1),
+                    t.created_at, t.updated_at
+             FROM threads t
+             LEFT JOIN artifacts a ON a.id = COALESCE(
+                 CASE WHEN json_extract(t.state_json, '$.approval.pending') = 1 THEN
+                     (SELECT id FROM artifacts WHERE thread_id = t.id {live_form_order}) END,
+                 (SELECT a2.id FROM artifacts a2
+                  WHERE a2.thread_id = t.id AND a2.trashed_at IS NULL
+                  ORDER BY a2.updated_at DESC, a2.id DESC LIMIT 1))
+             LEFT JOIN messages lm ON lm.rowid = (
+                 SELECT m2.rowid FROM messages m2 WHERE m2.thread_id = t.id
+                 ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1)
+             WHERE {filter}
+             ORDER BY t.updated_at DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SummaryRow> {
+            Ok(SummaryRow {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                title: r.get(2)?,
+                state_json: r.get(3)?,
+                artifact_id: r.get(4)?,
+                artifact_kind: r.get(5)?,
+                artifact_rev: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+                artifact_server_rev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                message_count: r.get::<_, i64>(8)?.max(0) as u64,
+                last_msg: match r.get::<_, Option<String>>(9)? {
+                    Some(id) => Some((id, r.get(10)?, r.get(11)?, r.get(12)?)),
+                    None => None,
+                },
+                human_read: r
+                    .get::<_, Option<i64>>(14)?
+                    .map(|read_at| r.get::<_, Option<String>>(13).map(|id| (id, read_at)))
+                    .transpose()?,
+                created_at: r.get::<_, i64>(15)?.max(0) as u64,
+                updated_at: r.get::<_, i64>(16)?.max(0) as u64,
+            })
+        };
+        let rows: Vec<SummaryRow> = match bind {
+            Some(v) => stmt.query_map(params![v], map_row)?.collect::<Result<_, _>>()?,
+            None => stmt.query_map([], map_row)?.collect::<Result<_, _>>()?,
+        };
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut participants = self.load_participants(filter, bind)?;
+        let mut records = Vec::with_capacity(rows.len());
+        let mut owners: Vec<String> = Vec::new();
+        for row in &rows {
+            let record: ThreadRecord = serde_json::from_str(&row.state_json)?;
+            if let ThreadState::Working { owner, .. } = &record.state {
+                owners.push(owner.clone());
+            }
+            records.push(record);
+        }
+        let owner_handles = self.lookup_handles(&owners)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (row, record) in rows.into_iter().zip(records) {
+            let owner_handle = match &record.state {
+                ThreadState::Working { owner, .. } => Some(
+                    owner_handles
+                        .get(owner)
+                        .cloned()
+                        .unwrap_or_else(|| forum::candidate_agent_handle(owner, 0)),
+                ),
+                _ => None,
+            };
+            let (unread_for_human, last_message_preview) =
+                summarize_last_message(row.last_msg, row.human_read);
+            let delivery = self.get_delivery(&row.id)?;
+            out.push(ThreadSummary {
+                participants: participants.remove(&row.id).unwrap_or_default(),
+                id: row.id,
+                slug: row.slug,
+                title: row.title,
+                record,
+                artifact_id: row.artifact_id,
+                artifact_kind: row.artifact_kind,
+                artifact_rev: row.artifact_rev,
+                artifact_server_rev: row.artifact_server_rev,
+                owner_handle,
+                message_count: row.message_count,
+                unread_for_human,
+                last_message_preview,
+                delivery,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve server-assigned handles for many principals in one query.
+    fn lookup_handles(
+        &self,
+        principals: &[String],
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        let mut out = std::collections::HashMap::new();
+        if principals.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = vec!["?"; principals.len()].join(",");
+        let sql = format!("SELECT principal_id, handle FROM handles WHERE principal_id IN ({placeholders})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(principals.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// Participants of every thread in scope, in one query.
+    ///
+    /// Sources and first-seen `via` order match `thread_participants` (messages, then audit
+    /// actors, then read receipts). Authors of live linked artifacts come last, so a silent
+    /// agent that only published a form request is still listed. Participation never sets
+    /// `owner_handle`.
+    fn load_participants(
+        &self,
+        filter: &str,
+        bind: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<ThreadParticipant>>, StoreError> {
+        let sql = format!(
+            "SELECT thread_id, via, principal, mapped, src, k FROM (
+                 SELECT m.thread_id AS thread_id, m.via AS via, m.author AS principal,
+                        h.handle AS mapped, 0 AS src, MIN(m.created_at) AS k
+                 FROM messages m JOIN threads t ON t.id = m.thread_id
+                 LEFT JOIN handles h ON h.principal_id = m.author
+                 WHERE {filter} GROUP BY m.thread_id, m.author, m.via
+                 UNION ALL
+                 SELECT a.thread_id, a.via, a.actor, h.handle, 1, MIN(a.at)
+                 FROM audit a JOIN threads t ON t.id = a.thread_id
+                 LEFT JOIN handles h ON h.principal_id = a.actor
+                 WHERE {filter} GROUP BY a.thread_id, a.actor, a.via
+                 UNION ALL
+                 SELECT r.thread_id, r.via, r.principal_id, r.handle, 2, -r.read_at
+                 FROM thread_reads r JOIN threads t ON t.id = r.thread_id
+                 WHERE {filter}
+                 UNION ALL
+                 SELECT ar.thread_id, ar.via, ar.author, h.handle, 3, MIN(ar.created_at)
+                 FROM artifacts ar JOIN threads t ON t.id = ar.thread_id
+                 LEFT JOIN handles h ON h.principal_id = ar.author
+                 WHERE {filter} AND ar.trashed_at IS NULL GROUP BY ar.thread_id, ar.author, ar.via
+             ) ORDER BY thread_id, src, k"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)? as u64,
-                r.get::<_, i64>(6)? as u64,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
             ))
         };
-        let rows = if let Some(p) = phase_filter {
-            stmt.query_map(params![p], map_row)?
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            stmt.query_map([], map_row)?
-                .collect::<Result<Vec<_>, _>>()?
+        let rows: Vec<(String, String, String, Option<String>, i64)> = match bind {
+            Some(v) => stmt.query_map(params![v], map_row)?.collect::<Result<_, _>>()?,
+            None => stmt.query_map([], map_row)?.collect::<Result<_, _>>()?,
         };
-
-        for (id, slug, title, raw, artifact_id, created_at, updated_at) in rows {
-            let record: ThreadRecord = serde_json::from_str(&raw)?;
-            let summary = self.build_thread_summary(ThreadSummary {
-                id,
-                slug,
-                title,
-                record,
-                artifact_id,
-                owner_handle: None,
-                message_count: 0,
-                unread_for_human: false,
-                last_message_preview: None,
-                delivery: None,
-                created_at,
-                updated_at,
-            })?;
-            out.push(summary);
-        }
-        Ok(out)
-    }
-
-    fn build_thread_summary(&self, mut base: ThreadSummary) -> Result<ThreadSummary, StoreError> {
-        base.owner_handle = match &base.record.state {
-            ThreadState::Working { owner, .. } => Some(
-                self.lookup_handle(owner)?
-                    .unwrap_or_else(|| forum::candidate_agent_handle(owner, 0)),
-            ),
-            _ => None,
-        };
-        base.message_count = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
-                params![base.id],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as u64;
-        let last_msg: Option<(String, String, String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT id, via, body, created_at FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![base.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let human_last_read: Option<(Option<String>, i64)> = self
-            .conn
-            .query_row(
-                "SELECT last_read_message_id, read_at FROM thread_reads WHERE thread_id = ?1 AND via = 'human' ORDER BY read_at DESC LIMIT 1",
-                params![base.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (unread_for_human, last_message_preview) = match last_msg {
-            Some((msg_id, msg_via, body, msg_at)) => {
-                let unread = if msg_via == "human" {
-                    false
-                } else {
-                    match human_last_read {
-                        Some((Some(ref read_id), read_at)) => read_id != &msg_id && msg_at >= read_at,
-                        Some((None, read_at)) => msg_at >= read_at,
-                        None => true,
-                    }
-                };
-                let trimmed = body.split_whitespace().collect::<Vec<_>>().join(" ");
-                let preview: String = trimmed.chars().take(140).collect();
-                (unread, if preview.is_empty() { None } else { Some(preview) })
+        let mut seen: std::collections::HashMap<String, std::collections::BTreeMap<String, String>> =
+            std::collections::HashMap::new();
+        for (thread_id, via, principal, mapped, src) in rows {
+            let handle = match (src, mapped.filter(|h| !h.is_empty())) {
+                (_, Some(h)) => h,
+                // Read receipts store their handle in `mapped`; an empty one is skipped like the timeline.
+                (2, None) => continue,
+                (_, None) if via == "agent" => forum::candidate_agent_handle(&principal, 0),
+                (_, None) => forum::sanitize_human_handle(&principal),
+            };
+            if handle.is_empty() {
+                continue;
             }
-            None => (false, None),
-        };
-        base.unread_for_human = unread_for_human;
-        base.last_message_preview = last_message_preview;
-        base.delivery = self.get_delivery(&base.id)?;
-        Ok(base)
-    }
-
-    pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT t.id, t.slug, t.title, t.state_json,
-                        (SELECT a.id FROM artifacts a WHERE a.thread_id = t.id AND a.trashed_at IS NULL ORDER BY a.updated_at DESC, a.id DESC LIMIT 1),
-                        t.created_at, t.updated_at
-                 FROM threads t WHERE t.id = ?1 AND t.trashed_at IS NULL",
-                params![thread_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, i64>(5)? as u64,
-                        r.get::<_, i64>(6)? as u64,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
-        let record: ThreadRecord = serde_json::from_str(&row.3)?;
-        self.build_thread_summary(ThreadSummary {
-            id: row.0,
-            slug: row.1,
-            title: row.2,
-            record,
-            artifact_id: row.4,
-            owner_handle: None,
-            message_count: 0,
-            unread_for_human: false,
-            last_message_preview: None,
-            delivery: None,
-            created_at: row.5,
-            updated_at: row.6,
-        })
+            seen.entry(thread_id).or_default().entry(handle).or_insert(via);
+        }
+        Ok(seen
+            .into_iter()
+            .map(|(tid, m)| {
+                let list = m
+                    .into_iter()
+                    .map(|(handle, via)| ThreadParticipant { handle, via })
+                    .collect();
+                (tid, list)
+            })
+            .collect())
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StoreError> {

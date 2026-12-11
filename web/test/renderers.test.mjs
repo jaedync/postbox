@@ -89,7 +89,7 @@ test("validateFormSubmission enforces required fields and explicit via: human co
     ],
   };
 
-  const missing = validateFormSubmission(schema, { target: "staging", confirm: false });
+  const missing = validateFormSubmission(schema, { target: "staging" });
   assert.equal(missing.ok, false);
   assert.ok(missing.errors.some((e) => e.field === "confirm"));
 
@@ -638,123 +638,37 @@ test("adversarial regressions: c++ fence, empty heading, deeply nested callouts,
   }
 });
 
-test("renderFormArtifact renders inline Answer sent confirmation, live delivery status, and Stay button at form action bar", () => {
-  const prevDoc = globalThis.document;
+test("a saved answer is read-only with one live delivery status and an explicit next action", () => {
+  const prev = globalThis.document;
   globalThis.document = createFakeDom();
   try {
-    const formArt = {
-      id: "art-form-hold",
-      kind: "form",
-      server_rev: 2,
-      submittedAt: 1700000000,
-      fields: [{ id: "confirm", kind: "confirm", label: "Approval", required: true }],
-      answers: { confirm: true },
+    const schema = {
+      kind: "form", id: "answer", artifact_rev: 2, submittedAt: 1700000000,
+      fields: [{ id: "deploy", type: "choice", label: "Deploy?", options: ["Yes", "No"] }],
+      answers: { deploy: "No" },
     };
-
-    // 1. Holding state: shows Answer sent., live delivery pill, and clickable Stay button inside .form-actions
-    let stayed = 0;
-    const holdingEl = renderFormArtifact(formArt, {
-      delivery: { stage: "sent" },
-      hideWaitingHumanPill: true,
-      afterSend: { tag: "Holding", threadId: "t-1", submittedAt: 1000 },
-      onStay: () => {
-        stayed += 1;
-      },
-    });
-    const holdingActions = walkFake(holdingEl).find((n) => (n.className || "").includes("form-actions"));
-    assert.ok(holdingActions, "form must render .form-actions");
-    const holdingStatus = walkFake(holdingActions).find((n) => (n.className || "").includes("form-submit-status"));
-    assert.ok(holdingStatus, "Holding state must render .form-submit-status inside .form-actions");
-    assert.equal(holdingStatus.dataset.afterSend, "holding");
-    const holdingText = collectFakeText(holdingStatus);
-    assert.ok(holdingText.includes("Answer sent."), `Expected Answer sent. in status, got: ${holdingText}`);
-    assert.ok(
-      holdingText.includes("Sent, waiting for agent"),
-      `Expected live delivery label in status, got: ${holdingText}`,
-    );
-    const stayBtn = walkFake(holdingActions).find((n) => (n.className || "").includes("form-stay-btn"));
-    assert.ok(stayBtn, "Holding state must render .form-stay-btn inside .form-actions");
-    assert.equal(stayBtn.textContent, "Stay");
-    stayBtn.listeners.get("click")?.();
-    assert.equal(stayed, 1, "Clicking Stay must invoke onStay");
-
-    // 2. Holding state with live SSE delivered/picked_up delivery updates
-    const deliveredEl = renderFormArtifact(formArt, {
-      delivery: { stage: "delivered", delivered_to_handle: "release-bot" },
-      hideWaitingHumanPill: true,
-      afterSend: { tag: "Holding", threadId: "t-1", submittedAt: 1000 },
-    });
-    const deliveredActions = walkFake(deliveredEl).find((n) => (n.className || "").includes("form-actions"));
-    assert.ok(collectFakeText(deliveredActions).includes("Delivered to release-bot"));
-
-    // 3. Staying state: keeps Answer sent. and delivery status, omits Stay button
-    const stayingEl = renderFormArtifact(formArt, {
-      delivery: { stage: "picked_up", picked_up_by_handle: "release-bot" },
-      hideWaitingHumanPill: true,
-      afterSend: { tag: "Staying", threadId: "t-1" },
-    });
-    const stayingActions = walkFake(stayingEl).find((n) => (n.className || "").includes("form-actions"));
-    const stayingStatus = walkFake(stayingActions).find((n) => (n.className || "").includes("form-submit-status"));
-    assert.ok(stayingStatus, "Staying state must keep .form-submit-status");
-    assert.equal(stayingStatus.dataset.afterSend, "staying");
-    const stayingText = collectFakeText(stayingStatus);
-    assert.ok(stayingText.includes("Answer sent."));
-    assert.ok(stayingText.includes("Picked up by release-bot"));
-    assert.equal(
-      walkFake(stayingActions).some((n) => (n.className || "").includes("form-stay-btn")),
-      false,
-      "Staying state must omit Stay button",
-    );
-
-    // 4. Unsubmitted Idle form: omits .form-submit-status and .form-stay-btn
-    const idleEl = renderFormArtifact(
-      { ...formArt, submittedAt: null, answers: {} },
-      { delivery: { stage: "waiting_human" }, hideWaitingHumanPill: true, afterSend: { tag: "Idle" } },
-    );
-    assert.equal(
-      walkFake(idleEl).some((n) => (n.className || "").includes("form-submit-status")),
-      false,
-      "Unsubmitted Idle form must not show .form-submit-status",
-    );
-    assert.equal(
-      walkFake(idleEl).some((n) => (n.className || "").includes("form-stay-btn")),
-      false,
-      "Unsubmitted Idle form must not show .form-stay-btn",
-    );
-
-    // 5. L7: .form-submit-status must not duplicate aria-live (notice-bar is the single live region)
-    assert.equal(
-      holdingStatus.getAttribute("aria-live"),
-      null,
-      ".form-submit-status must not set aria-live to avoid duplicate announcements with #notice-bar",
-    );
-
-    // 6. H3: Conflict, failed re-submit, or reloaded form hides .form-submit-status and .form-stay-btn
-    for (const [label, patch] of [
-      ["conflict", { conflict: { server_rev: 3 } }],
-      ["submitFailed", { submitFailed: true }],
-      ["reloaded", { reloaded: true }],
-    ]) {
-      const hiddenEl = renderFormArtifact(
-        { ...formArt, ...patch },
-        {
-          delivery: { stage: "sent" },
-          hideWaitingHumanPill: true,
-          afterSend: { tag: "Staying", threadId: "t-1" },
-        },
-      );
-      assert.equal(
-        walkFake(hiddenEl).some((n) => (n.className || "").includes("form-submit-status")),
-        false,
-        `${label} must hide .form-submit-status`,
-      );
-      assert.equal(
-        walkFake(hiddenEl).some((n) => (n.className || "").includes("form-stay-btn")),
-        false,
-        `${label} must hide .form-stay-btn`,
-      );
+    for (const stage of ["sent", "delivered", "picked_up"]) {
+      const node = renderFormArtifact(schema, {
+        delivery: { stage, handle: "worker" }, onNext() {}, afterSend: { tag: "Holding", threadId: "t" },
+      });
+      const nodes = walkFake(node);
+      const withClass = (cls) => nodes.filter(n => n.className?.split(" ").includes(cls));
+      assert.equal(withClass("delivery-pill").length, 1);
+      assert.equal(withClass("answer-receipt").length, 1);
+      assert.equal(withClass("form-next").length, 1);
+      assert.equal(withClass("form-stay-btn").length, 0);
+      assert.ok(nodes.some(n => n.textContent === "No"));
+      assert.ok(!nodes.some(n => n.textContent === "Approved" || n.type === "submit"));
     }
+    const previous = walkFake(renderFormArtifact({ ...schema, editing: true }, {
+      previousRequest: true, onEdit: assert.fail, onNext() {},
+    }));
+    assert.ok(previous.some(n => n.textContent === "Previous answer"));
+    assert.ok(previous.some(n => n.textContent === "No"));
+    assert.ok(!previous.some(n => n.className?.includes("form-edit") || n.tagName === "FORM"));
+    const stale = renderFormArtifact({ ...schema, conflict: {server_rev:4} });
+    assert.ok(!walkFake(stale).some(n => n.type === "submit"));
   } finally {
-    globalThis.document = prevDoc;
+    globalThis.document = prev;
   }
 });

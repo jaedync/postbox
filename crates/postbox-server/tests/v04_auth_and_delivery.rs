@@ -476,6 +476,8 @@ async fn form_submit_auto_advances_inbox_and_tracks_delivery_monotonically() {
         None,
         Some(json!({
             "server_rev": 0,
+            // Explicit consent needs the revision the human saw.
+            "artifact_rev": 1,
             "answers": {
                 "ship": true,
                 "ring": "canary",
@@ -504,7 +506,8 @@ async fn form_submit_auto_advances_inbox_and_tracks_delivery_monotonically() {
         "thread must leave inbox after human submits linked form"
     );
 
-    // Thread is now `waiting_agent`, `approval.pending == false`, `approved_by == "human"`.
+    // Explicit confirm=true on the current bound form: `waiting_agent`, `approval.pending == false`,
+    // `approved_by == "human"`.
     let (st, all_threads) = json_request(
         &app,
         "GET",

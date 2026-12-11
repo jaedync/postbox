@@ -56,6 +56,9 @@ const REQUIRED_CSS_VARS = [
 ];
 
 const EXPECTED_BUILTIN_IDS = [
+  "harbor-light", "harbor-dark", "honey-light", "honey-dark",
+  "ink-light",
+  "ink-dark",
   "warm-paper-light",
   "warm-paper-dark",
   "catppuccin-latte",
@@ -136,6 +139,9 @@ test("all curated built-in terminal themes exist, have valid 16-color palettes, 
     }
 
     assert.ok(contrastRatio(c["--fg"], c["--bg"]) >= 7.0, `${scheme.id} --fg/--bg`);
+    const rail = { "harbor-light": "#eaf2ef", "harbor-dark": "#19292a" }[scheme.id] ?? c["--bg-subtle"];
+    assert.ok(contrastRatio(c["--fg"], rail) >= 7, `${scheme.id} sidebar title contrast`);
+    assert.ok(contrastRatio(c["--fg-2"], rail) >= 4.5, `${scheme.id} sidebar label contrast`);
     assert.ok(contrastRatio(c["--fg-2"], c["--bg"]) >= 4.5, `${scheme.id} --fg-2/--bg`);
     assert.ok(contrastRatio(c["--fg-2"], c["--bg-subtle"]) >= 4.5, `${scheme.id} --fg-2/--bg-subtle`);
     assert.ok(contrastRatio(c["--fg-3"], c["--bg"]) >= 4.5, `${scheme.id} --fg-3/--bg`);
@@ -535,7 +541,7 @@ test("every built-in theme declares frozen OSI-approved permissive license metad
       typeof scheme.license.upstream === "string" && scheme.license.upstream.trim().length > 0,
       `${scheme.id} missing upstream`,
     );
-    if (scheme.id.startsWith("warm-paper-")) {
+    if (/^(warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
       assert.ok(
         scheme.license.upstream.includes("Postbox"),
         `${scheme.id} must declare Postbox origin`,

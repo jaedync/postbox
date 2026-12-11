@@ -293,6 +293,42 @@ function defineScheme(raw) {
 
 export const BUILTIN_THEMES = Object.freeze([
   defineScheme({
+    id: "harbor-light", name: "Harbor Light", appearance: "light",
+    background: "#fbfcf9", foreground: "#142d2d", cursor: "#00675c",
+    selectionBackground: "#d1eee7", accent: "#00675c",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "harbor-dark", name: "Harbor Dark", appearance: "dark",
+    background: "#111e21", foreground: "#e2f0ec", cursor: "#72ddc2",
+    selectionBackground: "#1b4942", accent: "#72ddc2",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "honey-light", name: "Honey Light", appearance: "light",
+    background: "#fdfaf2", foreground: "#30291f", cursor: "#995000",
+    selectionBackground: "#ffe6ac", accent: "#995000",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "honey-dark", name: "Honey Dark", appearance: "dark",
+    background: "#201b16", foreground: "#f8edd8", cursor: "#ffbc55",
+    selectionBackground: "#533b18", accent: "#ffbc55",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "ink-light", name: "Ink Light", appearance: "light",
+    background: "#ffffff", foreground: "#111c2b", cursor: "#1949b6",
+    selectionBackground: "#dde9ff", accent: "#1949b6",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "ink-dark", name: "Ink Dark", appearance: "dark",
+    background: "#101620", foreground: "#eff4fc", cursor: "#9ebfff",
+    selectionBackground: "#21395a", accent: "#9ebfff",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
     id: "warm-paper-light",
     name: "Warm Paper Light",
     appearance: "light",
@@ -528,6 +564,12 @@ export const BUILTIN_THEME_BY_ID = Object.freeze(
 
 const LICENSE_FAMILY_LABEL_BY_ID = Object.freeze(
   Object.assign(Object.create(null), {
+    "harbor-light": "Postbox Harbor",
+    "harbor-dark": "Postbox Harbor",
+    "honey-light": "Postbox Honey",
+    "honey-dark": "Postbox Honey",
+    "ink-light": "Postbox Ink",
+    "ink-dark": "Postbox Ink",
     "warm-paper-light": "Warm Paper",
     "warm-paper-dark": "Warm Paper",
     "catppuccin-latte": "Catppuccin",
@@ -582,6 +624,9 @@ export const BUILTIN_THEME_LICENSES = buildThemeLicenseSummaries(BUILTIN_THEMES)
 
 export const THEME_PAIRS = Object.freeze(
   Object.assign(Object.create(null), {
+    harbor: Object.freeze({ light: "harbor-light", dark: "harbor-dark" }),
+    honey: Object.freeze({ light: "honey-light", dark: "honey-dark" }),
+    ink: Object.freeze({ light: "ink-light", dark: "ink-dark" }),
     "warm-paper": Object.freeze({ light: "warm-paper-light", dark: "warm-paper-dark" }),
     catppuccin: Object.freeze({ light: "catppuccin-latte", dark: "catppuccin-mocha" }),
     "tokyo-night-pair": Object.freeze({ light: "tokyo-night-day", dark: "tokyo-night" }),
@@ -734,8 +779,9 @@ export function compileTerminalTheme(rawScheme) {
   const bg = scheme.background;
   const isDark = scheme.appearance === "dark";
 
-  const fg = ensureContrast(scheme.foreground, bg, 7.0);
-  const bgSubtle = mixHex(bg, fg, isDark ? 0.042 : 0.034);
+  const baseFg = ensureContrast(scheme.foreground, bg, 7.0);
+  const bgSubtle = mixHex(bg, baseFg, isDark ? 0.042 : 0.034);
+  const fg = ensureContrastDual(baseFg, bg, bgSubtle, 7.0);
   const bgHover = mixHex(bg, fg, isDark ? 0.088 : 0.068);
   const bgActive = mixHex(bg, fg, isDark ? 0.132 : 0.102);
   const line = mixHex(bg, fg, isDark ? 0.12 : 0.11);

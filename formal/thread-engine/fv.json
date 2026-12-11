@@ -8,7 +8,7 @@
     "antiStormBounded",
     "stateConsistency"
   ],
-  "syncCommit": "8108fef",
+  "syncCommit": "f46f1635f293",
   "covers": [
     {
       "path": "crates/postbox-core/src/machine.rs",
