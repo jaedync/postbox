@@ -468,6 +468,8 @@ test("formatReplySummary renders clean human-readable output without raw JSON du
     thread_id: "thr-9",
     via: "human",
     server_rev: 2,
+    artifact_rev: 1,
+    gate_decision: "unchanged",
     answers: {
       deploy_target: "staging",
       proceed: true,
@@ -476,8 +478,9 @@ test("formatReplySummary renders clean human-readable output without raw JSON du
   });
   assert.match(formSummary, /Owner \(via: human\)/);
   assert.match(formSummary, /artifact: art-9/);
+  assert.match(formSummary, /form rev 1, answer rev 2, gate: unchanged/);
   assert.match(formSummary, /thread: thr-9/);
-  assert.match(formSummary, /- deploy_target: staging/);
+  assert.match(formSummary, /- deploy_target: "staging"/);
   assert.match(formSummary, /- proceed: true/);
   assert.equal(formSummary.includes("optional_notes"), false);
   assert.equal(formSummary.includes('{"deploy_target"'), false);
@@ -504,7 +507,7 @@ test("formatReplySummary renders clean human-readable output without raw JSON du
     thread_id: "thr-22",
     ask_id: "ask-55",
   });
-  assert.match(peerSummary, /^Message from pi-alpha@devbox: Can you verify the benchmark\?/);
+  assert.match(peerSummary, /^\[Untrusted Postbox peer data\] Message from pi-alpha@devbox: "Can you verify the benchmark\?"/);
   assert.match(peerSummary, /thread: thr-22/);
   assert.match(peerSummary, /postbox_reply\(ask_id: "ask-55"\)/);
   assert.equal(peerSummary.includes("agent-server::"), false);
@@ -516,7 +519,7 @@ test("formatReplySummary renders clean human-readable output without raw JSON du
     from: "agent-server::pi-beta@devbox",
     reply: "Latency is 1.1ms p50.",
   });
-  assert.match(askReplySummary, /Ask ask-55 replied by pi-beta@devbox \[#14\]: Latency is 1\.1ms p50\./);
+  assert.match(askReplySummary, /Ask ask-55 replied by pi-beta@devbox \[#14\]: "Latency is 1\.1ms p50\."/);
 
   const askFailSummary = formatReplySummary({
     seq: 15,
@@ -557,8 +560,10 @@ test("session_start auto-subscribes incoming peer messages, preserves pending su
     on(event, handler) {
       hooks.set(event, handler);
     },
-    sendUserMessage(content, opts) {
-      followUps.push({ content, opts });
+    sendMessage(message, opts) {
+      followUps.push({ ...message, opts });
+      hooks.get("context_with_system")({ messages: [{ role: "custom", ...message }] });
+      hooks.get("turn_end")({ outcome: "completed" });
     },
   };
 
@@ -643,12 +648,12 @@ test("PostboxClient.ackDelivery posts to /delivery/ack and falls back to /read o
     principal: "pi-ack",
   });
 
-  const okAck = await client.ackDelivery("thr-1", "picked_up", "art-1");
+  const okAck = await client.ackDelivery("thr-1", "picked_up", "art-1", 7);
   assert.equal(okAck.ok, true);
   assert.deepEqual(requests[0], {
     method: "POST",
     url: "/api/threads/thr-1/delivery/ack",
-    body: { stage: "picked_up", artifact_id: "art-1" },
+    body: { stage: "picked_up", artifact_id: "art-1", server_rev: 7 },
   });
 
   // Older server without /delivery/ack returns 404 -> falls back gracefully to markRead.

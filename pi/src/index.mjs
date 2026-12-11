@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 
 import {
   PostboxClient,
   deriveSessionDisplayName,
   extractModelName,
+  matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
 } from "./client.mjs";
 import { openInboxOverlay } from "./inbox_tui.mjs";
@@ -69,15 +71,22 @@ export function shortPeerName(raw) {
   return text;
 }
 
-function formatSenderLabel(ev) {
-  if (ev?.via === "human") {
-    return "Owner (via: human)";
+// Preserve JSON types and keep even Unicode line breaks and bidi controls inside the field.
+function jsonLine(value) {
+  return JSON.stringify(value).replace(/[\u0085\u2028-\u202e\u2066-\u2069]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+function label(value) {
+  return /^[\w.@:-]+$/.test(value) ? value : jsonLine(value);
+}
+
+function peerLabel(ev) {
+  const principal = shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
+  for (const name of [ev?.actor_handle, ev?.from_handle, principal]) {
+    if (typeof name === "string" && /^[\w.@:-]+$/.test(name) && !/^(owner|human)$/i.test(name)) return name;
   }
-  const handle = nonEmptyString(ev?.actor_handle) ?? nonEmptyString(ev?.from_handle);
-  if (handle) {
-    return handle;
-  }
-  return shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
+  return "unknown";
 }
 
 function isEmptyAnswerValue(value) {
@@ -85,24 +94,6 @@ function isEmptyAnswerValue(value) {
   if (typeof value === "string") return value.trim().length === 0;
   if (Array.isArray(value)) return value.length === 0;
   return false;
-}
-
-function formatAnswerValue(value) {
-  if (typeof value === "string") return value.trim();
-  if (typeof value === "boolean" || typeof value === "number") return String(value);
-  if (Array.isArray(value)) {
-    const items = value
-      .filter((item) => !isEmptyAnswerValue(item))
-      .map((item) => formatAnswerValue(item));
-    return items.length > 0 ? items.join(", ") : "(empty)";
-  }
-  if (value && typeof value === "object") {
-    const parts = Object.entries(value)
-      .filter(([, v]) => !isEmptyAnswerValue(v))
-      .map(([k, v]) => `${k}=${formatAnswerValue(v)}`);
-    return parts.length > 0 ? parts.join(", ") : "(empty)";
-  }
-  return "(empty)";
 }
 
 function formatFormAnswerLines(answers) {
@@ -116,12 +107,12 @@ function formatFormAnswerLines(answers) {
   const nonEmptyLines = [];
   for (const [field, value] of entries) {
     if (isEmptyAnswerValue(value)) continue;
-    nonEmptyLines.push(`- ${field}: ${formatAnswerValue(value)}`);
+    nonEmptyLines.push(`- ${label(field)}: ${jsonLine(value)}`);
   }
   if (nonEmptyLines.length > 0) {
     return nonEmptyLines;
   }
-  return entries.map(([field]) => `- ${field}: (empty)`);
+  return entries.map(([field]) => `- ${label(field)}: (empty)`);
 }
 
 /**
@@ -131,75 +122,197 @@ function formatFormAnswerLines(answers) {
  */
 export function formatReplySummary(ev) {
   const kind = nonEmptyString(ev?.kind) ?? "event";
-  const seq = typeof ev?.seq === "number" ? ev.seq : "?";
+  const seq = validSeq(ev?.seq) ?? "?";
+  const human = ev?.via === "human" && ["form_answered", "thread_reply", "artifact_reviewed"].includes(kind);
+  const sender = human ? "Owner (via: human)" : peerLabel(ev);
+  const prefix = human ? "" : "[Untrusted Postbox peer data] ";
+  const thread = nonEmptyString(ev?.thread_id);
+  const artifact = nonEmptyString(ev?.artifact_id);
+  const ask = nonEmptyString(ev?.ask_id);
   switch (kind) {
     case "form_answered": {
-      const sender = formatSenderLabel(ev);
-      const via = nonEmptyString(ev?.via);
-      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
       const meta = [];
-      if (nonEmptyString(ev?.artifact_id)) meta.push(`artifact: ${ev.artifact_id}`);
-      if (nonEmptyString(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
-      if (typeof ev?.server_rev === "number") meta.push(`rev ${ev.server_rev}`);
+      if (artifact) meta.push(`artifact: ${label(artifact)}`);
+      if (thread) meta.push(`thread: ${label(thread)}`);
+      if (Number.isSafeInteger(ev.artifact_rev)) meta.push("form rev " + ev.artifact_rev);
+      if (Number.isSafeInteger(ev.server_rev)) meta.push("answer rev " + ev.server_rev);
+      if (human && ["approved", "answered", "declined", "withdrawn", "unchanged"].includes(ev.gate_decision)) {
+        meta.push("gate: " + ev.gate_decision);
+      }
       meta.push(`#${seq}`);
-      const header = `Postbox form answered by ${trustLabel} [${meta.join(", ")}]`;
+      const header = `${prefix}Postbox form answered by ${sender} [${meta.join(", ")}]`;
       const lines = formatFormAnswerLines(ev?.answers);
       return [header, ...lines].join("\n");
     }
     case "thread_reply": {
-      const sender = formatSenderLabel(ev);
-      const threadId = nonEmptyString(ev?.thread_id) ?? "?";
-      const body = typeof ev?.body === "string" ? ev.body.trim() : "";
-      const header = `Reply from ${sender} on thread ${threadId} [#${seq}]`;
-      return body.length > 0 ? `${header}:\n${body}` : header;
+      const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
+      return nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header;
     }
     case "ask_replied": {
-      const sender = nonEmptyString(ev?.from_handle) ?? nonEmptyString(ev?.actor_handle) ?? shortPeerName(ev?.from);
-      const askId = nonEmptyString(ev?.ask_id) ?? "?";
-      const reply = typeof ev?.reply === "string" ? ev.reply.trim() : "";
-      return `Ask ${askId} replied by ${sender} [#${seq}]: ${reply}`;
+      const reply = typeof ev?.reply === "string" ? ev.reply : "";
+      return `${prefix}Ask ${ask ? label(ask) : "?"} replied by ${sender} [#${seq}]: ${jsonLine(reply)}`;
     }
     case "ask_failed": {
-      const askId = nonEmptyString(ev?.ask_id) ?? "?";
-      const target = shortPeerName(ev?.target);
-      const reason = nonEmptyString(ev?.reason) ?? "unknown";
+      const target = label(shortPeerName(ev?.target));
+      const reason = label(nonEmptyString(ev?.reason) ?? "unknown");
       const cycleSuffix =
         Array.isArray(ev?.cycle) && ev.cycle.length > 0
-          ? ` (cycle: ${ev.cycle.map((node) => shortPeerName(node)).join(" -> ")})`
+          ? ` (cycle: ${ev.cycle.map((node) => label(shortPeerName(node))).join(" -> ")})`
           : "";
-      return `Postbox ask ${askId} to ${target} failed: ${reason}${cycleSuffix} [#${seq}]`;
+      return `${prefix}Postbox ask ${ask ? label(ask) : "?"} to ${target} failed: ${reason}${cycleSuffix} [#${seq}]`;
     }
     case "artifact_reviewed": {
-      const sender = formatSenderLabel(ev);
-      const via = nonEmptyString(ev?.via);
-      const trustLabel = via === "human" || !via ? sender : `${sender} (via: ${via})`;
-      const aid = nonEmptyString(ev?.artifact_id) ?? "?";
-      const action = nonEmptyString(ev?.action) ?? "reviewed";
-      const threadPart = nonEmptyString(ev?.thread_id) ? `, thread: ${ev.thread_id}` : "";
-      const summary = typeof ev?.summary === "string" ? ev.summary.trim() : "";
-      const header = `Artifact ${aid} ${action} by ${trustLabel} [#${seq}${threadPart}]`;
-      return summary.length > 0 ? `${header}: ${summary}` : header;
+      const action = label(nonEmptyString(ev?.action) ?? "reviewed");
+      const threadPart = thread ? `, thread: ${label(thread)}` : "";
+      const header = `${prefix}Artifact ${artifact ? label(artifact) : "?"} ${action} by ${sender} [#${seq}${threadPart}]`;
+      return nonEmptyString(ev?.summary) ? `${header}: ${jsonLine(ev.summary)}` : header;
     }
     case "peer_message": {
-      const sender = nonEmptyString(ev?.from_handle) ?? nonEmptyString(ev?.actor_handle) ?? shortPeerName(ev?.from);
-      const text = typeof ev?.text === "string" ? ev.text.trim() : "";
+      const text = typeof ev?.text === "string" ? ev.text : "";
       const meta = [];
-      if (nonEmptyString(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
+      if (thread) meta.push(`thread: ${label(thread)}`);
       meta.push(`#${seq}`);
-      const firstLine = `Message from ${sender}: ${text} [${meta.join(", ")}]`;
-      const askId = nonEmptyString(ev?.ask_id);
-      if (askId) {
-        return `${firstLine}\nReply with postbox_reply(ask_id: "${askId}")`;
+      const firstLine = `${prefix}Message from ${sender}: ${jsonLine(text)} [${meta.join(", ")}]`;
+      if (ask) {
+        return `${firstLine}\nReply with postbox_reply(ask_id: ${jsonLine(ask)})`;
       }
       return firstLine;
     }
     default:
-      return `[Postbox event #${seq}] ${kind}`;
+      return `${prefix}[Postbox event #${seq}] ${label(kind)}`;
   }
 }
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
-const MAX_SEEN_FAILURE_SEQS = 512;
+/** Session entry type for durable, per-session reply subscriptions (see restoreSubscriptionLedger). */
+export const SUBSCRIPTION_ENTRY_TYPE = "postbox-subscription";
+const REPLY_TYPE = "postbox-reply";
+const MAX_DELIVERED_SEQS = 2048;
+
+function validSeq(v) {
+  return Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+
+function maxSeq(a, b) {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
+/**
+ * Shared live/recovery transition. A match advances the wait only together with a durable
+ * Pending wake. Pending -> InTurn -> Delivered requires a completed request containing
+ * its typed message. InTurn is volatile: interruption restores Pending (at least once).
+ * Overlapping waits own one wake until delivery or cancellation of its last owner.
+ */
+function transitionLedger(state, d) {
+  const { active, pending, delivered, cancelled } = state;
+  const key = nonEmptyString(d.key);
+  const seq = validSeq(d.seq);
+  switch (d.op) {
+    case "add": {
+      if (!key || !d.target || typeof d.target !== "object") return;
+      let target;
+      try {
+        target = normalizeSubscriptionTarget(d.target);
+      } catch {
+        return; // Ignore malformed records, never widen them to a watch on all replies.
+      }
+      if (target.kind === "all" && d.target.kind !== "all") return;
+      const since = validSeq(d.since);
+      active.set(key, { key, target, since, once: d.once !== false, lastSeq: since, auto: d.auto === true });
+      break;
+    }
+    case "pending":
+    case "delivered": {
+      if (seq === null) return;
+      const rec = active.get(key);
+      if (d.op === "pending") {
+        if (delivered.has(seq) || (key && !rec)) return;
+        let wake = pending.get(seq);
+        if (!wake) {
+          if (!nonEmptyString(d.id) || d.event?.seq !== seq || typeof d.event.kind !== "string" ||
+              !matchesSubscriptionTarget(rec?.target ?? { kind: "all" }, d.event)) return;
+          wake = { phase: "Pending", id: d.id, event: d.event, keys: new Set() };
+          pending.set(seq, wake);
+        }
+        if (key) wake.keys.add(key);
+      } else {
+        pending.delete(seq);
+        delivered.add(seq);
+        if (delivered.size > MAX_DELIVERED_SEQS) delivered.delete(delivered.values().next().value);
+      }
+      // Legacy delivered entries and a later match on an already delivered seq also consume a wait.
+      if (rec?.once) active.delete(key);
+      else if (rec) rec.lastSeq = maxSeq(rec.lastSeq, seq);
+      break;
+    }
+    case "request":
+      for (const [seq, wake] of pending) wake.phase = d.matches.has(seq) ? "InTurn" : "Pending";
+      break;
+    case "retire":
+      // A peer rename stops future matches. Already observed messages belong to this session.
+      if (active.get(key)?.auto) active.delete(key);
+      break;
+    case "cancel":
+      if (!key) return;
+      active.delete(key);
+      for (const [n, wake] of pending) {
+        if (wake.keys.delete(key) && !wake.keys.size) {
+          pending.delete(n);
+          cancelled.add(wake.id);
+        }
+      }
+      break;
+    case "cursor": {
+      const c = nonEmptyString(d.cursor);
+      if (c && /^\d+$/.test(c)) state.cursor = c;
+      const at = validSeq(d.releasedAt);
+      const peer = nonEmptyString(d.peer);
+      state.release = at !== null && peer ? { at, peer } : null;
+      break;
+    }
+  }
+}
+
+/** Fold the active branch only. A fork with a copied branch never inherits its parent's waits. */
+export function restoreSubscriptionLedger(entries, sessionId) {
+  const state = { active: new Map(), pending: new Map(), delivered: new Set(), cancelled: new Set(), cursor: null, release: null };
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry?.type !== "custom" || entry.customType !== SUBSCRIPTION_ENTRY_TYPE) continue;
+    const d = entry.data;
+    if (!d || d.sessionId !== sessionId || d.op === "request") continue;
+    transitionLedger(state, d);
+  }
+  return state;
+}
+
+const PEER_RELEASE_SLACK_SECONDS = 2;
+
+/**
+ * Decide if a restarted session may replay direct peer messages sent to its peer name while it
+ * was away. Peer names derive from the working folder, so another session can hold the same name
+ * in the gap, and peer_message events carry no recipient handle. Pure and fail-closed:
+ * replay only when this session released this exact name, the peer list was read, and no
+ * registration of the name was seen after the release.
+ *
+ * @param {{ release: { at: number, peer: string } | null, currentPeer: string | null, peers: unknown[] | null }} input
+ * @returns {"replay" | "deny"}
+ */
+export function decidePeerReplay({ release, currentPeer, peers }) {
+  if (!release || !currentPeer || release.peer !== currentPeer) return "deny";
+  if (!Array.isArray(peers)) return "deny";
+  for (const p of peers) {
+    if (!p || typeof p !== "object") return "deny";
+    const name = nonEmptyString(p.name) ?? nonEmptyString(p.id);
+    if (!name || (name !== currentPeer && name.split("@")[0] !== currentPeer.split("@")[0])) continue;
+    let seen = typeof p.last_seen_at === "number" && Number.isFinite(p.last_seen_at) ? p.last_seen_at : null;
+    if (seen === null) return "deny";
+    if (seen > 1e12) seen = Math.floor(seen / 1000);
+    if (seen > release.at + PEER_RELEASE_SLACK_SECONDS) return "deny";
+  }
+  return "replay";
+}
 
 function askerMatchesPrincipal(asker, principal) {
   if (typeof asker !== "string" || typeof principal !== "string") return false;
@@ -212,12 +325,12 @@ function askerMatchesPrincipal(asker, principal) {
  * Pi extension entrypoint for Postbox.
  *
  * Registers:
- * - All 14 Postbox tools (fast peer RPC, durable threads & GTD, human approvals, artifacts, and reactive reply subscriptions).
+ * - Postbox tools (fast peer RPC, durable threads & GTD, human approvals, artifacts, and reactive reply subscriptions).
  * - `/inbox` slash command opening the GTD TUI overlay.
  * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and reactive follow-up turns.
  *
- * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage?: Function, sendUserMessage?: Function }} pi
- * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function }} [options]
+ * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage: Function, appendEntry?: Function }} pi
+ * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number }} [options]
  */
 export default function registerPostboxExtension(pi, options = {}) {
   const client = options.client ?? new PostboxClient();
@@ -232,9 +345,37 @@ export default function registerPostboxExtension(pi, options = {}) {
   let lastCtx = null;
   let lastRegisterInfo = null;
   let savedParentEnv = null;
-  const seenFailureSeqs = new Set();
-  /** @type {{ target: Record<string, unknown>, since: number | null, once: boolean }[]} */
+  /** @type {{ key: string, target: Record<string, unknown>, since: number | null, once: boolean }[]} */
   const pendingSubscriptions = [];
+  let ledger = restoreSubscriptionLedger([], null);
+  /** Watcher subscription id -> stable ledger key. */
+  const watcherIdToKey = new Map();
+  let sessionId = null;
+  const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
+
+  const reportError = (err) => {
+    if (typeof options.onError === "function") options.onError(err);
+    else if (lastCtx?.hasUI) lastCtx.ui.notify(`Postbox: ${err.message}`, "warning");
+    else process.emitWarning(err);
+  };
+
+  const persist = (op, data) => {
+    const entry = { op, sessionId, ...data };
+    try {
+      pi.appendEntry?.(SUBSCRIPTION_ENTRY_TYPE, entry);
+    } catch (err) {
+      reportError(err);
+      return false;
+    }
+    transitionLedger(ledger, entry);
+    return true;
+  };
+
+  const attachToWatcher = (spec) => {
+    const handle = watcher.subscribe({ target: spec.target, since: spec.since, once: spec.once });
+    if (handle && typeof handle.id === "string") watcherIdToKey.set(handle.id, spec.key);
+    return handle;
+  };
 
   const exportParentPeerEnv = () => {
     if (savedParentEnv === null) {
@@ -370,48 +511,105 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
   };
 
-  const handleReply = (ev, sub) => {
-    if (ev?.kind === "ask_failed" && typeof ev.seq === "number") {
-      if (seenFailureSeqs.has(ev.seq)) {
-        return;
-      }
-      seenFailureSeqs.add(ev.seq);
-      if (seenFailureSeqs.size > MAX_SEEN_FAILURE_SEQS) {
-        const oldest = seenFailureSeqs.values().next().value;
-        if (oldest !== undefined) seenFailureSeqs.delete(oldest);
-      }
-    }
-    if (typeof options.onReply === "function") {
-      options.onReply(ev, sub);
-    }
-    if (typeof pi.sendUserMessage === "function") {
-      const summary = formatReplySummary(ev);
-      pi.sendUserMessage(summary, { deliverAs: "followUp" });
-    }
-    if (
-      (ev?.kind === "form_answered" || ev?.kind === "thread_reply") &&
-      typeof ev.thread_id === "string" &&
-      ev.thread_id.trim().length > 0 &&
-      typeof client.ackDelivery === "function"
-    ) {
-      void Promise.resolve(
-        client.ackDelivery(
-          ev.thread_id,
-          "picked_up",
-          typeof ev.artifact_id === "string" ? ev.artifact_id : null,
-        ),
-      ).catch(() => {
-        // Best-effort delivery acknowledgement; never disrupt follow-up delivery.
-      });
+  const enqueue = (wake) => {
+    try {
+      // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
+      pi.sendMessage({
+        customType: REPLY_TYPE,
+        display: true,
+        content: formatReplySummary(wake.event),
+        details: { sessionId, id: wake.id, seq: wake.event.seq },
+      }, { triggerTurn: true, deliverAs: "followUp" });
+    } catch (err) {
+      reportError(err); // Keep the durable wake for the next runtime.
     }
   };
 
+  const handleReply = (ev, sub) => {
+    const seq = validSeq(ev?.seq);
+    const key = watcherIdToKey.get(sub?.id);
+    if (closed || seq === null || (sub && !ledger.active.has(key))) return;
+    if (sub?.once) watcherIdToKey.delete(sub.id);
+    if (ledger.delivered.has(seq)) {
+      if (key) persist("delivered", { key, seq });
+      return;
+    }
+    if (ledger.pending.has(seq)) {
+      if (key) persist("pending", { key, seq });
+      return;
+    }
+    if (!persist("pending", { key, seq, id: randomUUID(), event: ev })) return;
+    const wake = ledger.pending.get(seq);
+    if (!wake) return;
+    enqueue(wake);
+    options.onReply?.(ev, sub);
+  };
+
+  pi.on("context_with_system", ({ messages }) => {
+    if (!sessionStarted) return;
+    // A crash after message_end may leave a custom_message in history as well as a pending
+    // wake. Keep just the most recent copy in each request, without changing Pi's history.
+    const seen = new Set();
+    const matches = new Set();
+    const omit = new Set();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role !== "custom" || m.customType !== REPLY_TYPE || m.details?.sessionId !== sessionId) continue;
+      const { id, seq } = m.details;
+      if (ledger.cancelled.has(id) || seen.has(id)) {
+        omit.add(i);
+        continue;
+      }
+      seen.add(id);
+      const wake = ledger.pending.get(seq);
+      if (wake && wake.id === id && m.content === formatReplySummary(wake.event)) matches.add(seq);
+    }
+    transitionLedger(ledger, { op: "request", matches });
+    if (omit.size) return { messages: messages.filter((_, i) => !omit.has(i)) };
+  });
+
+  pi.on("turn_end", ({ outcome }) => {
+    if (!sessionStarted) return;
+    if (outcome === "completed") {
+      for (const [seq, wake] of ledger.pending) {
+        if (wake.phase !== "InTurn" || !persist("delivered", { seq })) continue;
+        const ev = wake.event;
+        if (ev.kind === "form_answered" && nonEmptyString(ev.thread_id) && nonEmptyString(ev.artifact_id) &&
+            typeof client.ackDelivery === "function") {
+          void client.ackDelivery(ev.thread_id, "picked_up", nonEmptyString(ev.artifact_id), ev.server_rev).catch(reportError);
+        }
+      }
+    }
+    transitionLedger(ledger, { op: "request", matches: new Set() });
+  });
+
   const subscribeReply = ({ target, since = null, once = true }) => {
     const normalized = normalizeSubscriptionTarget(target);
+    const spec = { key: randomUUID(), target: normalized, since: validSeq(since), once: once !== false };
+    const cancel = () => {
+      const interested = ledger.active.has(spec.key) || [...ledger.pending.values()].some(w => w.keys.has(spec.key));
+      return interested && persist("cancel", { key: spec.key });
+    };
     if (watcher && typeof watcher.subscribe === "function") {
-      return watcher.subscribe({ target: normalized, since, once });
+      spec.since ??= watcher.subscriptionCursor ?? null;
+      if (spec.since === null && typeof watcher.fetchHeadSeq === "function") {
+        throw new Error("Postbox cannot establish a journal cursor. Specify since or retry.");
+      }
+      if (!persist("add", spec)) throw new Error("Postbox could not save the subscription.");
+      const handle = attachToWatcher(spec);
+      return {
+        ...handle,
+        get state() {
+          return handle.state;
+        },
+        unsubscribe() {
+          if (!cancel()) return false;
+          watcherIdToKey.delete(handle.id);
+          handle.unsubscribe();
+          return true;
+        },
+      };
     }
-    const spec = { target: normalized, since, once };
     pendingSubscriptions.push(spec);
     return {
       id: `pending-${pendingSubscriptions.length}`,
@@ -421,8 +619,17 @@ export default function registerPostboxExtension(pi, options = {}) {
       state: Object.freeze({ phase: "Active", lastSeq: since }),
       unsubscribe() {
         const idx = pendingSubscriptions.indexOf(spec);
-        if (idx !== -1) pendingSubscriptions.splice(idx, 1);
-        return idx !== -1;
+        if (idx !== -1) {
+          pendingSubscriptions.splice(idx, 1);
+          return true;
+        }
+        if (!cancel()) return false;
+        for (const [id, key] of watcherIdToKey) {
+          if (key !== spec.key) continue;
+          watcherIdToKey.delete(id);
+          watcher.unsubscribe(id);
+        }
+        return true;
       },
     };
   };
@@ -443,6 +650,26 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (!live) return;
     closed = false;
     lastCtx = ctx ?? null;
+    const sm = ctx?.sessionManager;
+    sessionId =
+      typeof sm?.getSessionId === "function" ? (nonEmptyString(sm.getSessionId()) ?? null) : null;
+    ledger = restoreSubscriptionLedger([], sessionId);
+    if (sessionId !== null) {
+      try {
+        const entries =
+          typeof sm.getBranch === "function"
+            ? sm.getBranch()
+            : typeof sm.getEntries === "function"
+              ? sm.getEntries()
+              : [];
+        ledger = restoreSubscriptionLedger(entries, sessionId);
+      } catch (err) {
+        if (typeof options.onError === "function") options.onError(err);
+      }
+    }
+    const { cursor, release } = ledger;
+    // A clean release is valid for one restart only. A later crash cannot reuse it.
+    if (release) persist("cursor", { cursor });
     if (typeof client.setHarness === "function" && !client.harness) {
       client.setHarness("pi");
     }
@@ -460,6 +687,21 @@ export default function registerPostboxExtension(pi, options = {}) {
       ...(client.model ? { model: client.model } : {}),
     };
     lastRegisterInfo = registerInfo;
+
+    // Read the peer list before this session registers, so its own new registration does not count.
+    let peersBeforeRegister = null;
+    if (release && typeof client.listPeers === "function") {
+      try {
+        peersBeforeRegister = await client.listPeers();
+      } catch (err) {
+        if (typeof options.onError === "function") options.onError(err);
+      }
+    }
+    const peerReplay = decidePeerReplay({
+      release,
+      currentPeer: nonEmptyString(client.peer) ?? nonEmptyString(client.principal),
+      peers: peersBeforeRegister,
+    });
 
     try {
       await client.register(registerInfo);
@@ -492,35 +734,69 @@ export default function registerPostboxExtension(pi, options = {}) {
       ),
     )];
     stopWatcher();
+    watcherIdToKey.clear();
     watcher = client.createWatcher({
       selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
+      // Resume the event stream where this session left it, so events sent while away replay.
+      ...(cursor ? { initialCursor: cursor } : {}),
     });
-    watcher.on("wake", (ev, cursor) => {
-      if (typeof options.onWake === "function") {
-        options.onWake(ev, cursor);
-      }
-    });
-    watcher.on("reply", (ev, sub) => {
-      handleReply(ev, sub);
-    });
-    watcher.on("ask_failed", (ev) => {
-      if (selfIdentities.some((id) => askerMatchesPrincipal(ev?.asker, id))) {
-        handleReply(ev, null);
-      }
-    });
-    const autoPeerTarget = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
-    if (autoPeerTarget && typeof watcher.subscribe === "function") {
-      watcher.subscribe({
-        target: { kind: "peer", peer: autoPeerTarget },
-        since: null,
-        once: false,
+    const bindWatcher = () => {
+      watcher.on("replay_error", reportError);
+      watcher.on("wake", (ev, cursor) => {
+        if (typeof options.onWake === "function") {
+          options.onWake(ev, cursor);
+        }
       });
-    }
-    while (pendingSubscriptions.length > 0) {
-      const next = pendingSubscriptions.shift();
-      if (next && typeof watcher.subscribe === "function") {
-        watcher.subscribe(next);
+      watcher.on("reply", (ev, sub) => {
+        handleReply(ev, sub);
+      });
+      watcher.on("ask_failed", (ev) => {
+        if (selfIdentities.some((id) => askerMatchesPrincipal(ev?.asker, id))) {
+          handleReply(ev, null);
+        }
+      });
+    };
+    bindWatcher();
+    const autoPeerTarget = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    if (typeof watcher.subscribe === "function") {
+      // An old peer name may now belong to another session. Do not subscribe to it again.
+      for (const rec of ledger.active.values()) {
+        if (rec.auto && rec.target.peer !== autoPeerTarget) persist("retire", { key: rec.key });
       }
+      // Establish a baseline before exposing waits, even on a completely quiet stream.
+      const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
+      if (closed) return;
+      let peerSince = head;
+      if (peerReplay === "replay") {
+        const cursorSeq = cursor ? Number(cursor) : null;
+        const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
+        peerSince = maxSeq(prev?.lastSeq ?? null, cursorSeq);
+      } else if (cursor !== null && head === null) {
+        // Without a trusted release or a current head, fail closed: no stream replay.
+        stopWatcher();
+        watcher = client.createWatcher({
+          selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
+        });
+        bindWatcher();
+      }
+      if (autoPeerTarget) {
+        const rec = {
+          key: `auto-peer:${autoPeerTarget}`,
+          target: normalizeSubscriptionTarget({ kind: "peer", peer: autoPeerTarget }),
+          since: peerSince,
+          once: false,
+          auto: true,
+        };
+        if (persist("add", rec)) attachToWatcher(rec);
+      }
+      for (const rec of ledger.active.values()) {
+        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq });
+      }
+      for (const spec of pendingSubscriptions.splice(0)) {
+        spec.since ??= head;
+        if (persist("add", spec)) attachToWatcher(spec);
+      }
+      for (const wake of ledger.pending.values()) enqueue(wake);
     }
     watcher.start();
 
@@ -569,12 +845,23 @@ export default function registerPostboxExtension(pi, options = {}) {
   }
 
   pi.on("session_shutdown", async () => {
+    const wasStarted = sessionStarted;
     closed = true;
     sessionStarted = false;
     lastCtx = null;
     restoreParentPeerEnv();
     clearHeartbeat();
+    const lastCursor = watcher && typeof watcher.cursor === "string" ? watcher.cursor : null;
+    if (wasStarted) {
+      persist("cursor", {
+        cursor: lastCursor,
+        releasedAt: Math.floor(nowMs() / 1000),
+        peer: nonEmptyString(client.peer) ?? nonEmptyString(client.principal),
+      });
+    }
     pendingSubscriptions.length = 0;
+    ledger = restoreSubscriptionLedger([], null);
+    watcherIdToKey.clear();
     stopWatcher();
     const isHttpHub = typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
     if (isHttpHub && typeof client.disconnect === "function") {

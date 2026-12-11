@@ -9,6 +9,45 @@ export * from "./tools.d.ts";
 
 export function formatReplySummary(ev: Record<string, unknown>): string;
 
+/** Session entry type for durable, per-session reply subscriptions. */
+export const SUBSCRIPTION_ENTRY_TYPE: "postbox-subscription";
+
+export interface RestoredSubscription {
+  readonly key: string;
+  readonly target: Record<string, unknown>;
+  readonly since: number | null;
+  readonly once: boolean;
+  lastSeq: number | null;
+  readonly auto: boolean;
+}
+
+export interface PendingWake {
+  readonly phase: "Pending" | "InTurn";
+  readonly id: string;
+  readonly event: Record<string, unknown> & { seq: number };
+  readonly keys: Set<string>;
+}
+
+/** Fold this session's subscription entries (ops add | pending | delivered | retire | cancel | cursor). Pure. */
+export function restoreSubscriptionLedger(
+  entries: readonly unknown[],
+  sessionId: string | null,
+): {
+  active: Map<string, RestoredSubscription>;
+  pending: Map<number, PendingWake>;
+  delivered: Set<number>;
+  cancelled: Set<string>;
+  cursor: string | null;
+  release: { at: number; peer: string } | null;
+};
+
+/** Fail-closed check: may a restarted session replay peer messages sent to its name while away? */
+export function decidePeerReplay(input: {
+  release: { at: number; peer: string } | null;
+  currentPeer: string | null;
+  peers: readonly unknown[] | null;
+}): "replay" | "deny";
+
 export interface PiExtensionApi {
   registerTool(tool: PiToolDefinition): void;
   registerCommand(
@@ -19,7 +58,13 @@ export interface PiExtensionApi {
     },
   ): void;
   on(event: string, handler: (...args: unknown[]) => unknown): void;
-  sendUserMessage?(content: string, options?: { deliverAs?: "followUp" | "steer" }): void;
+  appendEntry?(customType: string, data: unknown): void;
+  sendMessage(message: {
+    customType: "postbox-reply";
+    content: string;
+    display: true;
+    details: { sessionId: string | null; id: string; seq: number };
+  }, options: { triggerTurn: true; deliverAs: "followUp" }): void;
 }
 
 export interface RegisterPostboxOptions {
@@ -31,6 +76,8 @@ export interface RegisterPostboxOptions {
     sub: Omit<ReplySubscriptionHandle, "unsubscribe"> | null,
   ) => void;
   readonly onError?: (error: unknown) => void;
+  /** Clock in ms for the peer release time (tests). Default Date.now. */
+  readonly now?: () => number;
 }
 
 export default function registerPostboxExtension(

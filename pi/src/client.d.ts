@@ -274,11 +274,19 @@ export interface PostboxWatcherOptions {
   readonly initialCursor?: string | null;
   readonly filter?: Record<string, unknown> | null;
   readonly since?: number | null;
+  /** Reconnect when the SSE stream is silent this long (default 45000 ms; server keepalive is 15 s). */
+  readonly idleTimeoutMs?: number;
 }
 
 export declare class PostboxWatcher extends EventEmitter {
   constructor(options: PostboxWatcherOptions);
   readonly state: ConnectionState;
+  /** Last SSE event cursor seen, or null. */
+  readonly cursor: string | null;
+  /** Latest known journal baseline for waits without an explicit since. */
+  readonly subscriptionCursor: number | null;
+  /** Journal head seq from the 408 cursor_reset answer of /api/wait, or null. */
+  fetchHeadSeq(): Promise<number | null>;
   start(): void;
   stop(): void;
   subscribe(opts: {
@@ -365,6 +373,7 @@ export declare class PostboxClient {
     target?: string | { agent: string };
   }): Promise<ThreadSummary>;
   sendCommand(threadId: string, commandBody: ApiCommandBody): Promise<TransitionOutcome>;
+  ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
   postMessage(threadId: string, message: { kind: string; body: string }): Promise<StoredMessage>;
   publishArtifact(input: PublishArtifactOptions): Promise<PublishArtifactResult>;
   search(query: string, opts?: { limit?: number }): Promise<SearchHit[]>;
@@ -375,6 +384,7 @@ export declare class PostboxClient {
     backoff?: Partial<BackoffConfig>;
     filter?: Record<string, unknown> | null;
     since?: number | null;
+    idleTimeoutMs?: number;
   }): PostboxWatcher;
   httpJson<T = unknown>(method: string, routePath: string, body?: unknown, opts?: { timeoutMs?: number }): Promise<T>;
 }

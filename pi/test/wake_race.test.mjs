@@ -1,0 +1,158 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { PostboxWatcher } from "../src/index.mjs";
+import { sleep, startFakeHub, startInstance, waitUntil } from "./helpers/fake_hub.mjs";
+
+const peerMsg = (text, extra = {}) => ({ kind: "peer_message", to: "dev-2", from: "peer-x", text, ...extra });
+
+test("race: live events during a slow replay are not dropped and arrive in seq order", async () => {
+  const hub = await startFakeHub();
+  for (const t of ["m1", "m2", "m3"]) hub.emit(peerMsg(t));
+  hub.waitDelayMs = 60;
+  const watcher = new PostboxWatcher({ baseUrl: hub.baseUrl, selfPrincipal: "dev-2", backoff: { baseDelayMs: 10, maxDelayMs: 20 } });
+  const got = [];
+  watcher.on("reply", (ev) => got.push(ev.seq));
+  watcher.start();
+  await waitUntil(() => hub.streams.size === 1);
+  watcher.subscribe({ target: { kind: "peer", peer: "dev-2" }, since: 100, once: false });
+  await sleep(80);
+  hub.emit(peerMsg("live-1"));
+  hub.emit(peerMsg("live-2"));
+  await waitUntil(() => got.length >= 5, 3000);
+  await sleep(200);
+  watcher.stop();
+  assert.deepEqual(got, [101, 102, 103, 104, 105]);
+  await hub.close();
+});
+
+test("race property: random live/replay interleavings deliver every event once, in order", async () => {
+  let rnd = 7;
+  const next = () => ((rnd = (rnd * 1103515245 + 12345) % 2147483648) / 2147483648);
+  for (let run = 0; run < 8; run += 1) {
+    const hub = await startFakeHub();
+    const backlog = 1 + Math.floor(next() * 4);
+    for (let i = 0; i < backlog; i += 1) hub.emit(peerMsg("b" + i));
+    hub.waitDelayMs = 5 + Math.floor(next() * 30);
+    const watcher = new PostboxWatcher({ baseUrl: hub.baseUrl, selfPrincipal: "dev-2", backoff: { baseDelayMs: 10, maxDelayMs: 20 } });
+    const got = [];
+    watcher.on("reply", (ev) => got.push(ev.seq));
+    watcher.start();
+    await waitUntil(() => hub.streams.size === 1);
+    watcher.subscribe({ target: { kind: "peer", peer: "dev-2" }, since: 100, once: false });
+    const live = 1 + Math.floor(next() * 4);
+    for (let i = 0; i < live; i += 1) {
+      await sleep(Math.floor(next() * 40));
+      hub.emit(peerMsg("l" + i, next() < 0.25 ? { from: "dev-2" } : {}));
+    }
+    const expected = hub.journal.filter((e) => e.from !== "dev-2").map((e) => e.seq);
+    await waitUntil(() => got.length >= expected.length, 3000);
+    await sleep(100);
+    watcher.stop();
+    assert.deepEqual(got, expected, "run " + run);
+    await hub.close();
+  }
+});
+
+test("reused peer name: a resumed session does not read messages sent while another session held its name", async () => {
+  const hub = await startFakeHub();
+  const store = [];
+  let clock = 1_000;
+  const now = () => clock * 1000;
+  const a = startInstance(hub, store, { sessionId: "sess-A", now });
+  await a.start("startup");
+  await waitUntil(() => hub.streams.size === 1);
+  hub.emit(peerMsg("for A"));
+  await waitUntil(() => a.messages.length === 1);
+  await a.stop("quit");
+  clock = 1_100;
+  // Another session registers the same derived peer name and gets a message.
+  hub.peers = [{ id: "other", name: "dev-2", machine: "m", status: "online", cwd: "/work", last_seen_at: 1_090 }];
+  hub.emit(peerMsg("for B, secret"));
+  const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
+  await a2.start("resume");
+  await sleep(300);
+  assert.equal(a2.messages.length, 0, "must not replay the other session's message");
+  hub.emit(peerMsg("for A again"));
+  await waitUntil(() => a2.messages.length === 1);
+  assert.match(a2.messages[0], /for A again/);
+  await a2.stop();
+  await hub.close();
+});
+
+test("reused peer name: replay still works when nobody else held the name", async () => {
+  const hub = await startFakeHub();
+  const store = [];
+  let clock = 1_000;
+  const now = () => clock * 1000;
+  const a = startInstance(hub, store, { sessionId: "sess-A", now });
+  await a.start("startup");
+  await waitUntil(() => hub.streams.size === 1);
+  hub.emit(peerMsg("first"));
+  await waitUntil(() => a.messages.length === 1);
+  await a.stop("quit");
+  clock = 1_100;
+  hub.peers = [{ id: "old-a", name: "dev-2", machine: "m", status: "offline", cwd: "/work", last_seen_at: 999 }];
+  hub.emit(peerMsg("missed while away"));
+  const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
+  await a2.start("resume");
+  await waitUntil(() => a2.messages.length === 1);
+  assert.match(a2.messages[0], /missed while away/);
+  await a2.stop();
+  await hub.close();
+});
+
+test("reused peer name: fail closed when the peer list cannot be read, and never replay old names", async () => {
+  const hub = await startFakeHub();
+  const store = [];
+  let clock = 1_000;
+  const now = () => clock * 1000;
+  const a = startInstance(hub, store, { sessionId: "sess-A", principal: "old-name", now });
+  await a.start("startup");
+  await waitUntil(() => hub.streams.size === 1);
+  hub.emit({ kind: "peer_message", to: "old-name", from: "x", text: "hello old" });
+  await waitUntil(() => a.messages.length === 1);
+  await a.stop("quit");
+  clock = 1_100;
+  hub.peersError = true;
+  hub.emit({ kind: "peer_message", to: "old-name", from: "x", text: "for the new owner of old-name" });
+  hub.emit({ kind: "peer_message", to: "dev-2", from: "x", text: "sent while away" });
+  const a2 = startInstance(hub, store, { sessionId: "sess-A", principal: "dev-2", now });
+  await a2.start("resume");
+  await sleep(300);
+  assert.equal(a2.messages.length, 0);
+  await a2.stop();
+  await hub.close();
+});
+
+test("reused peer name: a new session that takes over the name gets no earlier messages", async () => {
+  const hub = await startFakeHub();
+  const store = [];
+  const a = startInstance(hub, store, { sessionId: "sess-A" });
+  await a.start("startup");
+  await waitUntil(() => hub.streams.size === 1);
+  hub.emit(peerMsg("old for A"));
+  await waitUntil(() => a.messages.length === 1);
+  await a.stop("quit");
+  hub.emit(peerMsg("sent in the gap"));
+  const b = startInstance(hub, store, { sessionId: "sess-B" });
+  await b.start("new");
+  await sleep(300);
+  assert.equal(b.messages.length, 0);
+  await b.stop();
+  await hub.close();
+});
+
+test("decidePeerReplay is fail-closed", async () => {
+  const { decidePeerReplay } = await import("../src/index.mjs");
+  const release = { at: 1000, peer: "dev-2" };
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [] }), "replay");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2", last_seen_at: 1001 }] }), "replay");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2", last_seen_at: 1003 }] }), "deny");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2@m", last_seen_at: 1_003_000 }] }), "deny");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2" }] }), "deny");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: null }), "deny");
+  assert.equal(decidePeerReplay({ release: null, currentPeer: "dev-2", peers: [] }), "deny");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-3", peers: [] }), "deny");
+  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "other", last_seen_at: 9999 }] }), "replay");
+});
