@@ -144,8 +144,7 @@ export function createInitialState(overrides = {}) {
     activeThreadId: null,
     selectedIds: [],
     bulkMode: { tag: "Off" },
-    search: {tag:'Idle',query:''},
-    searchResults: [],
+    lastSearch: { tag: "Search", phase: "Idle", query: "" },
     demoMode: Boolean(overrides.demoMode),
   };
 }
@@ -801,10 +800,10 @@ export function reduce(state, action) {
     }
 
     case 'OPEN_SEARCH': {
-      const query = action.query || state.search.query;
+      const query = typeof action.query === "string" ? action.query : "";
       return {
         ...state,
-        view: { tag: 'Search', query },
+        view: query ? { tag: "Search", phase: "Idle", query } : state.lastSearch,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
@@ -813,16 +812,28 @@ export function reduce(state, action) {
       };
     }
 
-    case 'SEARCH_QUERY_CHANGED': {
-      if (state.view.tag !== 'Search') return state;
-      const query = typeof action.query === 'string' ? action.query.trim() : '';
-      return { ...state, view:{tag:'Search',query}, search:{tag:query ? 'Loading' : 'Idle', query}, searchResults:[] };
+    // A search belongs to this visit. Editing or leaving drops the pending request ID.
+    case "SEARCH_QUERY_CHANGED":
+    case "SEARCH_SUBMITTED": {
+      if (state.view.tag !== "Search") return state;
+      const query = typeof action.query === "string" ? action.query : "";
+      const view = { tag: "Search", phase: "Idle", query };
+      if (action.type === "SEARCH_SUBMITTED" && query.trim() && Number.isSafeInteger(action.requestId)) {
+        return { ...state, lastSearch: view, view: { ...view, phase: "Loading", requestId: action.requestId } };
+      }
+      return { ...state, view, lastSearch: view };
     }
-    case 'SEARCH_FAILED':
-    case 'SEARCH_RESULTS_LOADED': {
-      if (state.search.tag !== 'Loading' || state.search.query !== action.query) return state;
-      const tag = action.type === 'SEARCH_FAILED' ? 'Failed' : 'Ready';
-      return { ...state, search:{tag,query:action.query}, searchResults: Array.isArray(action.results) ? [...action.results] : [] };
+
+    case "SEARCH_RESULTS_LOADED":
+    case "SEARCH_FAILED": {
+      const { tag, phase, query, requestId } = state.view;
+      if (tag !== "Search" || phase !== "Loading" || requestId !== action.requestId) return state;
+      if (action.type === "SEARCH_FAILED") {
+        return { ...state, view: { tag, query, phase: "Failed", error: String(action.error || "Search failed.") } };
+      }
+      const results = Array.isArray(action.results) ? [...action.results] : [];
+      const view = { tag, query, phase: "Ready", results };
+      return { ...state, view, lastSearch: view };
     }
 
     case "OPEN_SETTINGS": {
@@ -997,7 +1008,7 @@ export function reduce(state, action) {
         ...state,
         sync: { tag: "AuthRequired" },
         drawerOpen: false,
-        search: {tag:'Idle',query:''}, searchResults: [],
+        lastSearch: { tag: "Search", phase: "Idle", query: "" },
         view: state.view.tag === 'Search' ? {tag:'Search',query:''} : state.view,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
       };

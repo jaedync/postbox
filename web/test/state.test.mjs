@@ -120,6 +120,50 @@ function sampleTrash() {
   ];
 }
 
+test("Search scopes results and errors to the submitted query, including repeated queries and new visits", () => {
+  const start = reduce(createInitialState(), { type: "OPEN_SEARCH" });
+  const submit = (s, requestId) => reduce(s, { type: "SEARCH_SUBMITTED", query: "audit", requestId });
+  const finish = (s, requestId) => reduce(s, {
+    type: "SEARCH_RESULTS_LOADED", requestId, results: [{ thread_id: "t-2" }],
+  });
+  const fail = (s, requestId) => reduce(s, { type: "SEARCH_FAILED", requestId, error: "Try again" });
+  const first = submit(start, 1);
+  assert.equal(first.view.phase, "Loading");
+  const second = submit(first, 2);
+  assert.equal(finish(second, 1), second);
+  assert.equal(fail(second, 1), second);
+  const finished = finish(second, 2);
+  assert.equal(finished.view.phase, "Ready");
+  assert.deepEqual(finished.view.results, [{ thread_id: "t-2" }]);
+  const edit = { type: "SEARCH_QUERY_CHANGED", query: "new" };
+  assert.deepEqual(reduce(finished, edit).view, { tag: "Search", phase: "Idle", query: "new" });
+  const draft = reduce(first, edit);
+  assert.equal(finish(draft, 1), draft);
+  const failed = fail(second, 2);
+  assert.equal(failed.view.phase, "Failed");
+  assert.equal(failed.view.error, "Try again");
+  assert.equal(finish(failed, 2), failed);
+  const mail = reduce(first, { type: "CLOSE_OR_BACK" });
+  assert.equal(finish(mail, 1), mail);
+  const reopened = reduce(mail, { type: "OPEN_SEARCH" });
+  assert.equal(finish(reopened, 1), reopened);
+  assert.equal(fail(reopened, 1), reopened);
+  assert.deepEqual(reopened.view, start.view);
+  assert.equal(reduce(finished, { type: "SEARCH_SUBMITTED", query: "  ", requestId: 3 }).view.phase, "Idle");
+});
+
+test("a split-pane search hit selects the right Mail filter and keeps bulk selection available", () => {
+  const loaded = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  const searching = reduce(loaded, { type: "OPEN_SEARCH" });
+  for (const [id, filter] of [["t-2", "inbox"], ["t-4", "snoozed"], ["t-3", "all"]]) {
+    const selected = reduce(searching, { type: "OPEN_THREAD", id, split: true });
+    assert.deepEqual(selected.view, { tag: "Mail", filter });
+    assert.equal(activeThreadOf(selected)?.id, id);
+    assert.ok(isBulkSelecting(reduce(selected, { type: "BULK_MODE_ENTER" })));
+    assert.deepEqual(reduce(searching, { type: "OPEN_THREAD", id }).view, { tag: "Thread", id });
+  }
+});
+
 test("initial state has closed Mail view, Agents defaults, password status, calm, sync, and split-pane defaults", () => {
   const s = createInitialState();
   assert.deepEqual(s.view, { tag: "Mail", filter: "inbox" });
@@ -180,14 +224,15 @@ test('search restores a matching query and rejects results from a different quer
   let state = reduce(start, {type:'OPEN_SEARCH'});
   const results = [{thread_id:'a',title:'Trail'}];
   state = reduce(state, {type:'SEARCH_QUERY_CHANGED', query:'Trail'});
-  state = reduce(state, {type:'SEARCH_RESULTS_LOADED', query:'Trail',results});
+  state = reduce(state, {type:'SEARCH_SUBMITTED', query:'Trail',requestId:1});
+  state = reduce(state, {type:'SEARCH_RESULTS_LOADED', requestId:1,results});
   state = reduce(state, {type:'OPEN_SETTINGS'});
   state = reduce(state, {type:'OPEN_SEARCH',query:''});
   assert.equal(state.view.query,'Trail');
-  assert.deepEqual(state.searchResults,results);
+  assert.deepEqual(state.view.results,results);
   state = reduce(state, {type:'SEARCH_QUERY_CHANGED',query:'Garden'});
-  assert.deepEqual(state.searchResults,[]);
-  const stale = reduce(state, {type:'SEARCH_RESULTS_LOADED', query:'Trail',results});
+  assert.equal(state.view.results,undefined);
+  const stale = reduce(state, {type:'SEARCH_RESULTS_LOADED', requestId:1,results});
   assert.equal(stale,state);
   state = reduce(state, {type:'SYNC_AUTH_REQUIRED'});
   assert.equal(reduce(state,{type:'OPEN_SEARCH'}).view.query,'');

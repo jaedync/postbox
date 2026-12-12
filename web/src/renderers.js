@@ -475,6 +475,9 @@ function renderMarkdownBlockContent(blk, depth = 0) {
   }
   if (blk.type === "table") {
     const scroll = makeEl("div", "table-scroll");
+    scroll.tabIndex = 0;
+    scroll.setAttribute("role", "region");
+    scroll.setAttribute("aria-label", "Table");
     const table = makeEl("table", "data-table");
     const thead = document.createElement("thead");
     const htr = document.createElement("tr");
@@ -722,6 +725,7 @@ function createFindBar(contentRoot) {
   input.setAttribute("aria-label", "Find in document");
 
   const status = makeEl("span", "meta-text find-status", "");
+  status.setAttribute("role", "status");
   status.hidden = true;
 
   const prevBtn = makeEl("button", "btn btn-quiet find-nav-btn", "Prev");
@@ -737,11 +741,12 @@ function createFindBar(contentRoot) {
 
   function setCurrent(idx) {
     if (marks.length === 0) return;
+    marks[active]?.classList.remove("is-current");
     active = (idx + marks.length) % marks.length;
-    marks.forEach((m, i) => m.classList.toggle("is-current", i === active));
+    marks[active].classList.add("is-current");
     status.textContent = `${active + 1} of ${marks.length}`;
     if (typeof marks[active].scrollIntoView === "function") {
-      marks[active].scrollIntoView({ block: "nearest" });
+      marks[active].scrollIntoView({ block: "center", inline: "nearest" });
     }
   }
 

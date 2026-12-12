@@ -1152,7 +1152,8 @@ a {
   flex: 1;
   min-width: 0;
   min-height: 60px;
-  padding: 12px var(--gutter);
+  padding: 8px var(--gutter);
+  line-height: 1.35;
   border: 0;
   background: transparent;
   text-align: left;
@@ -1225,6 +1226,8 @@ a {
   overflow-wrap: anywhere;
   font: 400 14px/20px var(--font-sans);
   color: var(--fg-2);
+  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -1264,6 +1267,7 @@ a {
 
 .thread-detail-title {
   margin: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-sans);
   font-size: 22px;
   font-weight: 600;
@@ -1284,7 +1288,7 @@ a {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px 12px;
 }
 
 .forum-phase-strip {
@@ -1398,7 +1402,13 @@ a {
 .participant-strip {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.participant-strip .participant-avatars {
+  flex-wrap: wrap;
+  gap: 0;
 }
 
 .participant-avatars {
@@ -2104,6 +2114,8 @@ button.reaction-pill:active {
 }
 
 .convo-snippet {
+  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
   font-size: 13px;
   color: var(--fg-2);
   display: -webkit-box;
@@ -2399,7 +2411,6 @@ button.reaction-pill:active {
 
 .fleet-strip-wrap.is-carousel-active {
   scrollbar-width: none;
-  padding-bottom: 0;
   -webkit-mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
   mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
 }
@@ -2746,6 +2757,9 @@ button.reaction-pill:active {
 
 .agent-forum-participant-pill {
   display: inline-flex;
+  min-height: var(--ctrl-h-sm);
+  min-width: var(--ctrl-h-sm);
+  cursor: pointer;
   align-items: center;
   gap: 6px;
   padding: 2px 8px;
@@ -2757,12 +2771,17 @@ button.reaction-pill:active {
   max-width: 100%;
 }
 
+.agent-forum-participant-pill:hover {
+  background: var(--bg-hover);
+}
+
 .agent-forum-participant-handle {
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
   color: var(--fg);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .agent-role-badge {
@@ -3139,12 +3158,26 @@ button.reaction-pill:active {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-bottom: 16px;
+  padding-block: 8px;
+  margin: -8px 0 8px;
+  background: var(--bg-subtle);
+}
+
+/* Keep navigation in reach for long documents, but leave the page clear when not searching. */
+.artifact-find-bar:focus-within,
+.artifact-find-bar:has(.find-status:not([hidden])) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
 }
 
 .artifact-find-input {
   flex: 1;
-  min-width: 160px;
+  min-width: 112px;
+}
+
+.find-nav-btn {
+  padding-inline: 8px;
 }
 
 .find-status {
@@ -3154,7 +3187,6 @@ button.reaction-pill:active {
 mark.find-mark {
   background: var(--mark-bg);
   color: var(--mark-fg);
-  padding: 0 2px;
   border-radius: 2px;
 }
 
@@ -3175,6 +3207,22 @@ mark.find-mark.is-current {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+
+.md-block-row > :first-child {
+  min-width: 0;
+}
+
+.md-comment-btn {
+  flex: none;
+}
+
+/* Long identifiers can wrap in prose. Tables and preformatted lines scroll locally. */
+.md-heading,
+.md-p,
+.md-list,
+.md-comment-item {
+  overflow-wrap: anywhere;
 }
 
 .md-heading {
@@ -3288,7 +3336,7 @@ mark.find-mark.is-current {
 .choice-label code {
   font-family: var(--font-mono);
   font-size: 0.88em;
-  padding: 1px 5px;
+  padding: 1px 4px;
   border-radius: 4px;
   background: var(--bg-hover);
 }
@@ -4032,6 +4080,7 @@ mark.find-mark.is-current {
   overflow-wrap: anywhere;
   min-width: 0;
   display: flex;
+  overflow-wrap: anywhere;
   flex-direction: column;
   gap: 4px;
   min-height: 52px;
@@ -4525,6 +4574,15 @@ mark.find-mark.is-current {
   background: rgba(20, 19, 18, 0.48);
 }
 
+/* Small editable text triggers focus zoom in mobile Safari. */
+@media (pointer: coarse) {
+  .text-input,
+  .text-area,
+  .agent-forum-input {
+    font-size: 16px;
+  }
+}
+
 /* iPad Pro 12.9 & compact desktop (1024px - 1279px): calm persistent 3-pane layout */
 @media (max-width: 1279.98px) and (min-width: 1024px) {
   .app-shell {
@@ -4751,7 +4809,7 @@ mark.find-mark.is-current {
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--fg-2);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
     line-height: 1.2;
     cursor: pointer;

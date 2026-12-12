@@ -52,7 +52,7 @@ const FIXTURE_WEBP = Buffer.from(
   "base64",
 );
 
-async function loadPlaywright() {
+export async function loadPlaywright() {
   const modPath = process.env.PLAYWRIGHT_MODULE || "playwright-core";
   const specifier = modPath.startsWith("/") ? pathToFileURL(modPath).href : modPath;
   const mod = await import(specifier);
@@ -422,8 +422,7 @@ function makeRichMockData() {
   return { threads, trashedThreads, artifacts, timelines, peers, activity };
 }
 
-function startUxMockServer(rootDir) {
-  let data = makeRichMockData();
+export function startUxMockServer(rootDir, data = makeRichMockData()) {
   const validTokens = new Set(["pb_ux_tok"]);
   const sseClients = new Set();
   let msgSeq = 100;
@@ -506,6 +505,11 @@ function startUxMockServer(rootDir) {
           res.write(": connected\n\n");
           sseClients.add(res);
           req.on("close", () => sseClients.delete(res));
+          return;
+        }
+        if (pathname === "/api/calm/current") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ available: false }));
           return;
         }
         if (pathname === "/api/threads") {
@@ -761,6 +765,7 @@ function startUxMockServer(rootDir) {
       const addr = server.address();
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
+        emitSse,
         reset() {
           data = makeRichMockData();
         },
@@ -1679,7 +1684,6 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

@@ -1,0 +1,321 @@
+// Supplemental WebKit workflow gate. Uses the same synthetic HTTP/SSE server as ux_stability_gate.
+// PLAYWRIGHT_MODULE=... WEBKIT_LAUNCHER=... node web/test/touch_gate.mjs [output-directory]
+// TOUCH_WEB_ROOT can point at another checkout's web directory for a baseline run.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadPlaywright, startUxMockServer } from "./ux_stability_gate.mjs";
+import { TOUCH_COAST_MS } from "../src/tap-guard.js";
+
+const webRoot = process.env.TOUCH_WEB_ROOT || fileURLToPath(new URL("../", import.meta.url));
+const bytes = 70 * 1024;
+const nPeers = 25;
+
+function reportBody() {
+  const columns = Array.from({ length: 16 }, (_, i) => `Batch ${i + 1}`);
+  const row = (cells) => `| ${cells.join(" | ")} |\n`;
+  let body = "## Handoff summary\n\nCompare the last batch with the counts from the first run.\n\n";
+  body += row(columns) + row(columns.map(() => "---"));
+  body += row(columns.map((_, i) => (i === 15 ? "checkpoint" : `R${i + 1}A00004982`)));
+  body += `\nRecord: \`${"revision".repeat(14)}\`.\n\n`;
+  body += `\`\`\`\n${columns.join("     ")}\n\`\`\`\n\n`;
+  const final = "\n\n## Final checkpoint\n\nAll batches match.";
+  const block = "The export included records from the start of the window to the end of the shift. The receiving team compared the row counts with the previous run and recorded the result.\n\n";
+  body += block.repeat(180) + "## Middle checkpoint\n\n";
+  body += block.repeat(Math.ceil(bytes / block.length));
+  return body.slice(0, bytes - final.length) + final;
+}
+
+export function makeTouchData() {
+  const now = Math.floor(Date.now() / 1000);
+  const peers = Array.from({ length: nPeers }, (_, i) => ({
+    handle: `reviewer-${i + 1}`, status: "online", last_activity_at: now - 60 - i, last_seen_at: now - i,
+  }));
+  const artifacts = {};
+  const timelines = {};
+  const threads = Array.from({ length: 32 }, (_, i) => {
+    const id = `review-${i}`;
+    const title = i === 0 ? "Export audit: verify the handoff" : `Run ${i}: compare the export totals`;
+    const summary = i === 1 ? `Index: ${"Archive".repeat(16)}` : "Check the totals from both shifts before sending the report to the next reviewer.";
+    const owner = peers[i % nPeers].handle;
+    const participants = peers.slice(0, i === 0 ? 6 : 1).map(({ handle }) => ({ handle, via: "agent" }));
+    const messages = Array.from({ length: i === 0 ? 18 : 1 }, (_, j) => ({
+      id: `post-${j}`, author_handle: owner, via: "agent", body: `Run ${j}: ${summary}`, created_at: now - 800 + j, reactions: [],
+    }));
+    timelines[id] = { messages, participants, events: [], reads: [] };
+    artifacts[id] = {
+      artifact: { id, title, thread_id: id, kind: "markdown", current_rev: 1, server_rev: 1 },
+      revision: { rev: 1, body_text: i === 0 ? reportBody() : summary },
+    };
+    return {
+      id, title, summary, owner_handle: owner, participants, updated_at: now - 100 - i * 60,
+      artifact_id: id, artifact_kind: "markdown", message_count: messages.length,
+      record: { state: { phase: i < nPeers ? "inbox" : "snoozed" } },
+    };
+  });
+  const trashedThreads = threads.splice(-2).map((t) => ({ ...t, trashed_at: now, purge_at: now + 86400 }));
+  return { threads, trashedThreads, artifacts, timelines, peers, activity: [] };
+}
+
+// Check hit testing before Playwright can auto-scroll to a hidden target.
+function visibleAtCenter(node) {
+  const r = node.getBoundingClientRect();
+  return node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+}
+
+function listMetrics() {
+  const list = document.querySelector("#list-content");
+  const pane = list.getBoundingClientRect();
+  const rows = [...list.querySelectorAll(".thread-row")].map((n) => n.getBoundingClientRect());
+  const tabs = document.querySelector(".mail-filter-tabs");
+  return {
+    visibleRows: rows.filter((r) => r.top >= pane.top && r.bottom <= pane.bottom).length,
+    firstHeight: rows[0].height,
+    overflow: list.scrollWidth - list.clientWidth,
+    filterOverflow: tabs.scrollWidth - tabs.clientWidth,
+    minFilterWidth: Math.min(...[...tabs.children].map((n) => n.getBoundingClientRect().width)),
+  };
+}
+
+function detailMetrics() {
+  const pane = document.querySelector("#detail-pane");
+  const table = pane.querySelector(".table-scroll");
+  const avatar = pane.querySelector(".participant-strip [data-profile-handle]").getBoundingClientRect();
+  const field = pane.querySelector(".artifact-find-input");
+  const buttons = [...pane.querySelectorAll("button, input, a.forum-jump-link")].filter((node) => node.getClientRects().length);
+  return {
+    pageOverflow: document.documentElement.scrollWidth - innerWidth,
+    paneOverflow: pane.scrollWidth - pane.clientWidth,
+    tableOverflow: table.scrollWidth - table.clientWidth,
+    participantTarget: Math.min(avatar.width, avatar.height),
+    minButtonSize: Math.min(...buttons.map((node) => Math.min(node.offsetWidth, node.offsetHeight))),
+    inputSize: parseFloat(getComputedStyle(field).fontSize),
+  };
+}
+
+async function run(browser, profile, out) {
+  const data = makeTouchData();
+  const mock = await startUxMockServer(webRoot, data);
+  const { name, minRows, ...options } = profile;
+  const page = await browser.newPage({ ...options, serviceWorkers: "block" });
+  page.setDefaultTimeout(10000);
+  const metric = { name, viewport: options.viewport, failures: [], errors: [] };
+  const check = (condition, label) => { if (!condition) metric.failures.push(label); };
+  const press = async (selector) => {
+    const element = page.locator(selector).first();
+    if (options.hasTouch) await element.tap();
+    else await element.click();
+  };
+  const shot = async (label) => {
+    if (out) await page.screenshot({ path: path.join(out, `${name}-${label}.png`), scale: "css" });
+  };
+  page.on("pageerror", (err) => metric.errors.push(err.message));
+  page.on("response", (r) => { if (r.status() >= 400) metric.errors.push(`${r.status()} ${new URL(r.url()).pathname}`); });
+  const narrow = options.viewport.width < 1024;
+  const phone = options.viewport.width < 768;
+  const openSearch = () => press(phone ? '[data-mobile-tab="search"]' : "#header-search-btn");
+  const nav = async (dest) => {
+    if (narrow && !phone) await press("#menu-btn");
+    await press(phone ? `[data-mobile-tab="${dest}"]` : `#nav-${dest}-btn`);
+  };
+  try {
+    await page.addInitScript(() => {
+      window.touchStarts = 0;
+      addEventListener("touchstart", () => window.touchStarts++, { passive: true });
+    });
+    await page.goto(mock.url, { waitUntil: "networkidle" });
+    await page.waitForSelector('[data-sync="live"]', { state: "attached" });
+    await page.waitForSelector('.thread-row[data-thread-id="review-0"]');
+    await page.evaluate(() => document.fonts.ready);
+    metric.list = await page.evaluate(listMetrics);
+    check(metric.list.visibleRows >= minRows, "Too few complete Mail rows");
+    check(!metric.list.overflow, "Mail list overflow");
+    check(!metric.list.filterOverflow, "Mail filter clipping");
+    await shot("mail");
+    for (const [filter, count] of [["snoozed", 5], ["all", 30], ["trash", 2], ["inbox", nPeers]]) {
+      await press(`[data-mail-filter="${filter}"]`);
+      assert.equal(await page.locator(".thread-row").count(), count);
+    }
+    if (narrow) await press(".thread-row-main");
+    await page.waitForSelector(".artifact-markdown .data-table");
+    metric.detail = await page.evaluate(detailMetrics);
+    check(!metric.detail.pageOverflow && !metric.detail.paneOverflow, "Document overflow outside the table");
+    check(metric.detail.tableOverflow > 0, "Table does not scroll independently");
+    if (options.hasTouch) {
+      check(metric.detail.minButtonSize >= 44 && metric.detail.participantTarget >= 44, "Small document targets");
+      check(metric.detail.inputSize >= 16, "Small document input text");
+    }
+    await shot("report");
+    await press(".participant-strip [data-profile-handle]");
+    await page.waitForSelector(".profile-popover:not([hidden])");
+    await press(".artifact-find-input");
+    await page.locator(".artifact-find-input").fill("checkpoint");
+    const status = page.locator(".find-status");
+    const mark = page.locator("mark.is-current");
+    const next = page.locator(".find-nav-btn").last();
+    metric.find = [];
+    for (let i = 1; i <= 3; i++) {
+      assert.equal(await status.textContent(), `${i} of 3`);
+      const result = {
+        nextVisible: await next.evaluate(visibleAtCenter),
+        markVisible: await mark.evaluate(visibleAtCenter),
+        tableLeft: await page.locator(".table-scroll").evaluate((el) => el.scrollLeft),
+        paneLeft: await page.locator("#detail-pane").evaluate((el) => el.scrollLeft),
+      };
+      metric.find.push(result);
+      check(result.nextVisible && result.markVisible && !result.paneLeft, `Find ${i} lost the match or navigation`);
+      if (i === 1) check(result.tableLeft > 0, "Find did not reveal the last column");
+      if (i !== 2) await shot(`find-${i}`);
+      await press(".find-nav-btn:last-child");
+    }
+    check((await status.textContent()) === "1 of 3", "Find failed to wrap");
+    await press(".find-nav-btn");
+    check((await status.textContent()) === "3 of 3", "Find failed to wrap backwards");
+    if (narrow) await press("#mobile-back-btn");
+
+    // A visit with no query must not show an earlier visit's results.
+    await openSearch();
+    await page.locator(".search-form input").fill("Run");
+    await press(".search-form button");
+    await page.waitForSelector(".search-hit");
+    metric.search = await page.evaluate(() => {
+      const pane = document.querySelector("#detail-pane");
+      const input = pane.querySelector(".search-form input");
+      return { overflow: pane.scrollWidth - pane.clientWidth, inputSize: parseFloat(getComputedStyle(input).fontSize) };
+    });
+    check(!metric.search.overflow, "Search results overflow");
+    if (options.hasTouch) check(metric.search.inputSize >= 16, "Small search text");
+    await shot("search");
+    await press(".search-hit");
+    await page.waitForSelector('.thread-detail[data-thread-id="review-1"]');
+    if (narrow) await press("#mobile-back-btn");
+    await press(".mail-select-toggle-btn");
+    metric.search.canSelect = await page.locator(".row-check-btn").first().isVisible();
+    check(metric.search.canSelect, "Select stopped working after Search");
+    if (metric.search.canSelect) {
+      await press(".row-check-btn");
+      await press('#bulk-bar button:text("Clear")');
+    }
+    await openSearch();
+    metric.search.staleHits = await page.locator(".search-hit").count();
+    check(metric.search.staleHits === 0, "Stale results on returning to Search");
+
+    // Type below the fold, then send a real SSE batch. Fleet highlights must not scroll the page.
+    await nav("agents");
+    await page.waitForSelector(`.agent-chip[data-agent-handle="reviewer-${nPeers}"]`);
+    await shot("agents");
+    await press(".agent-chip");
+    await press(".agents-clear-filter-btn");
+    await press('.forum-topic-row[data-thread-id="review-0"]');
+    await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
+    const input = page.locator(".agent-forum-input");
+    await press(".agent-forum-input");
+    await input.fill("Count checked");
+    const initial = await input.evaluate((el) => {
+      window.originalInput = el;
+      return document.querySelector("#detail-pane").scrollTop;
+    });
+    assert.ok(initial > 0, "Composer must be below the fold");
+    const counts = {};
+    const countRequest = (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (["/api/peers", "/api/activity", "/api/threads"].includes(pathname)) {
+        counts[pathname] = (counts[pathname] || 0) + 1;
+      }
+    };
+    page.on("request", countRequest);
+    const update = page.waitForResponse("**/api/threads");
+    const stamp = Math.floor(Date.now() / 1000);
+    for (const [i, peer] of data.peers.entries()) {
+      peer.last_activity_at = stamp - i;
+      mock.emitSse("peer_activity", { actor_handle: peer.handle });
+    }
+    await update;
+    await page.waitForFunction((ts) => Number(document.querySelector(".agent-chip-last-seen").dataset.lastActivityAt) === ts, data.peers[0].last_activity_at);
+    await page.waitForLoadState("networkidle");
+    // Wait for the highlighted card to settle before measuring any ancestor scroll.
+    await page.waitForFunction(() => {
+      const pane = document.querySelector("#detail-pane");
+      const x = document.querySelector(".fleet-strip-wrap").scrollLeft;
+      const point = `${x}:${pane.scrollTop}`;
+      window.stableFrames = point === window.previousPoint ? window.stableFrames + 1 : 0;
+      window.previousPoint = point;
+      return window.stableFrames >= 5;
+    });
+    page.off("request", countRequest);
+    metric.burst = await input.evaluate((el) => ({
+      scroll: document.querySelector("#detail-pane").scrollTop,
+      preserved: el === window.originalInput && document.activeElement === el && el.value === "Count checked",
+    }));
+    metric.burst.requests = counts;
+    metric.burst.scrollDelta = metric.burst.scroll - initial;
+    check(metric.burst.preserved && Math.abs(metric.burst.scrollDelta) <= 1, "Peer activity disrupted the composer");
+    check(counts["/api/peers"] <= 2, "Peer activity caused a request per event");
+    await shot("draft");
+
+    // Keep the same row under the user's finger when 25 threads arrive above it.
+    await nav("mail");
+    const row = page.locator('.thread-row[data-thread-id="review-12"]');
+    await row.evaluate((el) => {
+      window.lastScrollAt = performance.now();
+      el.closest("#list-content").addEventListener("scroll", () => { window.lastScrollAt = performance.now(); });
+      el.scrollIntoView({ block: "center" });
+    });
+    await page.waitForFunction((ms) => performance.now() - window.lastScrollAt > ms, TOUCH_COAST_MS);
+    const beforeY = await row.evaluate((el) => el.getBoundingClientRect().top);
+    if (narrow) {
+      await press('.thread-row[data-thread-id="review-12"] .thread-row-main');
+      await page.waitForSelector('.thread-detail[data-thread-id="review-12"]');
+    }
+    for (const [i, peer] of data.peers.entries()) {
+      const id = `incoming-${i}`;
+      data.threads.unshift({
+        id, title: `New export ${i}`, owner_handle: peer.handle, updated_at: stamp + i,
+        record: { state: { phase: "inbox" } },
+      });
+      mock.emitSse("thread_updated", { thread_id: id, phase: "inbox" });
+    }
+    await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, 2 * nPeers);
+    if (narrow) await press("#mobile-back-btn");
+    await page.waitForFunction((n) => document.querySelectorAll(".thread-row").length === n, 2 * nPeers);
+    metric.list.burstShift = (await row.evaluate((el) => el.getBoundingClientRect().top)) - beforeY;
+    check(Math.abs(metric.list.burstShift) <= 1, "Thread burst displaced the visible Mail rows");
+    await shot("rows");
+    metric.touchStarts = await page.evaluate(() => window.touchStarts);
+    if (options.hasTouch) check(metric.touchStarts > 0, "No touch input");
+    check(!metric.errors.length, "Browser errors");
+    return metric;
+  } finally {
+    await page.close();
+    mock.closeAll();
+  }
+}
+
+async function main() {
+  const out = process.argv[2];
+  if (out) fs.mkdirSync(out, { recursive: true });
+  const { webkit, devices } = await loadPlaywright();
+  const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER, headless: true });
+  const audit = { engine: browser.version(), bytes: Buffer.byteLength(reportBody()), peers: nPeers, profiles: [] };
+  try {
+    const profiles = [
+      { name: "phone", minRows: 5, ...devices["iPhone 15"] },
+      { name: "tablet", minRows: 12, ...devices["iPad Pro 11"] },
+      { name: "large", minRows: 12, ...devices["iPad Pro 11"], viewport: { width: 1024, height: 1366 } },
+      { name: "desktop", minRows: 8, viewport: { width: 1440, height: 900 } },
+      { name: "dark", minRows: 8, viewport: { width: 1440, height: 900 }, colorScheme: "dark" },
+    ];
+    for (const profile of profiles) {
+      const metric = await run(browser, profile, out);
+      audit.profiles.push(metric);
+      console.log(JSON.stringify(metric));
+      if (out) fs.writeFileSync(path.join(out, "touch.json"), JSON.stringify(audit, null, 2));
+      if (metric.failures.length) process.exitCode = 1;
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

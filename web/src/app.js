@@ -697,11 +697,15 @@ function agentsScrollKey(s) {
   return topic ? `agents:topic:${topic}` : `agents:${s.agentsMode}`;
 }
 
-function saveScrollForState(s) {
+function saveScrollForState(s, next) {
   if (!s) return;
   if (s.view.tag === "Mail") {
     if (dom.listContent && !dom.listPane.hidden) {
-      scrollMemory.set(`mail-list:${s.view.filter}`, dom.listContent.scrollTop);
+      // The list is hidden on phones, so the browser cannot anchor it during a refresh.
+      const top = dom.listContent.scrollTop;
+      const row = top > 0 && next.view.tag === "Thread" ? threadRowMap.get(next.view.id)?.li : null;
+      const offset = row ? row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top : 0;
+      scrollMemory.set(`mail-list:${s.view.filter}`, { top, id: row?.dataset.threadId, offset });
     }
   } else if (s.view.tag === "Agents") {
     if (dom.detailPane && !dom.detailPane.hidden) {
@@ -718,13 +722,19 @@ function dispatch(action) {
   const prev = state;
   const next = reduce(state, action);
 
+  // Live events advance the cursor even when nothing on screen changed.
+  if (action.type === "SYNC_LIVE" && prev.sync.tag === "Live") {
+    state = next;
+    return;
+  }
+
   const viewChanged =
     prev.view.tag !== next.view.tag ||
     (prev.view.tag === "Mail" && next.view.tag === "Mail" && prev.view.filter !== next.view.filter) ||
     (prev.view.tag === "Agents" && next.view.tag === "Agents" && agentsScrollKey(prev) !== agentsScrollKey(next));
 
   if (viewChanged) {
-    saveScrollForState(prev);
+    saveScrollForState(prev, next);
     if (next.view.tag === "Mail") {
       pendingScrollRestore = { target: "list", key: `mail-list:${next.view.filter}` };
     } else if (next.view.tag === "Agents") {
@@ -798,7 +808,13 @@ function dispatch(action) {
     pendingScrollRestore = null;
     const saved = scrollMemory.get(restore.key);
     if (restore.target === "list" && dom.listContent && !dom.listPane.hidden) {
-      dom.listContent.scrollTop = typeof saved === "number" ? saved : 0;
+      const row = threadRowMap.get(saved?.id)?.li;
+      if (row) {
+        const offset = row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top;
+        dom.listContent.scrollTop += offset - saved.offset;
+      } else {
+        dom.listContent.scrollTop = saved?.top ?? 0;
+      }
     } else if (restore.target === "detail" && dom.detailPane && !dom.detailPane.hidden) {
       dom.detailPane.scrollTop = typeof saved === "number" ? saved : 0;
     }
@@ -1185,7 +1201,7 @@ async function refreshActivity() {
   }
 }
 
-async function refreshThreads() {
+async function refreshThreads({ withFleet = true } = {}) {
   try {
     const sequence = ++threadReadSequence;
     const threads = await api.listThreads();
@@ -1215,10 +1231,12 @@ async function refreshThreads() {
       }
     }
     void refreshTrash();
-    void refreshPeers();
+    if (withFleet) {
+      void refreshPeers();
+      void refreshActivity();
+    }
     void refreshViewer();
     void refreshPasswordStatus();
-    void refreshActivity();
     void applyPendingDeepLink();
   } catch (err) {
     if (err?.status === 401 || err?.status === 403) {
@@ -1297,10 +1315,12 @@ function scheduleSseRefresh(needsActivity) {
       sseRefreshNeedsActivity = false;
       return;
     }
-    const includeActivity = sseRefreshNeedsActivity;
+    // Coalesce peer updates with the thread burst. The fleet stays independent of a slow thread fetch.
+    const includeActivity = sseRefreshNeedsActivity || state.view.tag === "Agents";
     sseRefreshNeedsActivity = false;
-    void refreshThreads();
-    if (includeActivity || state.view.tag === "Agents") {
+    void refreshThreads({ withFleet: !includeActivity });
+    if (includeActivity) {
+      void refreshPeers();
       void refreshActivity();
     }
   }, 120);
@@ -1339,9 +1359,6 @@ function reconnectEvents() {
       }
     },
     onEvent: (_payload, eventName) => {
-      if (eventName === "peer_updated" || eventName === "peer_activity") {
-        void refreshPeers();
-      }
       if (eventName === "peer_activity") {
         const activeHandle = _payload?.actor_handle || _payload?.phase || null;
         if (typeof activeHandle === "string" && activeHandle.trim()) {
@@ -2379,9 +2396,11 @@ function buildParticipantsContent(pStrip, participants) {
   pStrip.hidden = false;
   const avatars = el("div", "participant-avatars");
   for (const p of participants.slice(0, 6)) {
-    const av = tagProfileTrigger(createAvatarNode(p.handle, p.via, 20), p.handle, p.via);
-    av.setAttribute("aria-label", `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`);
-    avatars.append(av);
+    const btn = tagProfileTrigger(el("button", "btn btn-quiet icon-btn"), p.handle, p.via);
+    btn.type = "button";
+    btn.setAttribute("aria-label", `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`);
+    btn.append(createAvatarNode(p.handle, p.via, 20));
+    avatars.append(btn);
   }
   pStrip.replaceChildren(
     avatars,
@@ -3151,19 +3170,24 @@ function renderWorkspaceQueueOrThread() {
 let searchSeq = 0;
 let mountedSearch = null;
 
-function patchSearchResults(resultsBox, query, results) {
-  if (query && results.length === 0) {
-    const message = state.search.tag === 'Loading' ? 'Searching…' :
-      state.search.tag === 'Failed' ? 'Search failed. Try again.' : 'No matching threads.';
-    resultsBox.replaceChildren(el('p', 'meta-text', message));
+function patchSearchResults(resultsBox, view) {
+  resultsBox.setAttribute("aria-busy", String(view.phase === "Loading"));
+  if (view.phase === "Idle" || view.phase === "Loading") {
+    resultsBox.replaceChildren();
+    return;
+  }
+  if (view.phase === "Failed" || view.results.length === 0) {
+    const message = el("p", "mono-meta", view.phase === "Failed" ? view.error : "No matching threads.");
+    message.setAttribute("role", "status");
+    resultsBox.replaceChildren(message);
     return;
   }
   const nodes = [];
-  for (const hit of results) {
+  for (const hit of view.results) {
     const btn = el("button", "search-hit");
     btn.type = "button";
     btn.append(el("strong", null, hit.title), el("span", "thread-summary", hit.snippet || ""));
-    btn.addEventListener("click", () => dispatch({ type: "OPEN_THREAD", id: hit.thread_id }));
+    btn.addEventListener("click", () => dispatch({ type: "OPEN_THREAD", id: hit.thread_id, split: isWideViewport() }));
     nodes.push(btn);
   }
   resultsBox.replaceChildren(...nodes);
@@ -3178,19 +3202,16 @@ function renderSearchView() {
   dom.mainContent.hidden = false;
   mountedDetail = null;
 
-  const nextResultsSig = `${state.search.tag}|${state.view.query}|${(state.searchResults || [])
-    .map((h) => `${h.thread_id}:${h.title}:${h.snippet || ""}`)
-    .join(";")}`;
-
   if (
     lastDetailSig === "search" &&
     mountedSearch &&
     mountedSearch.wrap.isConnected &&
     mountedSearch.wrap.parentNode === dom.mainContent
   ) {
-    if (mountedSearch.resultsSig !== nextResultsSig) {
-      mountedSearch.resultsSig = nextResultsSig;
-      patchSearchResults(mountedSearch.resultsBox, state.view.query, state.searchResults || []);
+    if (mountedSearch.view !== state.view) {
+      mountedSearch.view = state.view;
+      if (mountedSearch.input.value !== state.view.query) mountedSearch.input.value = state.view.query;
+      patchSearchResults(mountedSearch.resultsBox, state.view);
     }
     return;
   }
@@ -3202,40 +3223,36 @@ function renderSearchView() {
   const input = el("input", "text-input");
   input.type = "search";
   input.value = state.view.query;
-  input.placeholder = "Search threads and artifacts";
+  input.placeholder = "Thread title or message";
   input.setAttribute("aria-label", "Search query");
   const submit = el("button", "btn btn-primary", "Search");
   submit.type = "submit";
   form.append(input, submit);
 
-  const runSearch = async value => {
-    const query = value.trim();
-    const seq = ++searchSeq;
-    dispatch({ type: "SEARCH_QUERY_CHANGED", query });
-    if (!query) return;
+  const runSearch = async (query) => {
+    const requestId = ++searchSeq;
+    dispatch({ type: "SEARCH_SUBMITTED", query, requestId });
+    if (!query.trim()) return;
     try {
       const results = await api.search(query);
-      if (seq !== searchSeq) return;
-      dispatch({ type: "SEARCH_RESULTS_LOADED", query, results });
+      dispatch({ type: "SEARCH_RESULTS_LOADED", requestId, results });
     } catch (err) {
-      if (seq !== searchSeq) return;
-      dispatch({type:'SEARCH_FAILED', query});
-      if (state.view.tag === 'Search') dispatch({ type: "NOTICE_ERROR", text: err?.message || "Search failed." });
+      dispatch({ type: "SEARCH_FAILED", requestId, error: err?.message });
     }
   };
 
+  input.addEventListener("input", () => dispatch({ type: "SEARCH_QUERY_CHANGED", query: input.value }));
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     void runSearch(input.value);
   });
 
-  input.addEventListener('input', () => { if (!input.value) void runSearch(''); });
   const resultsBox = el("div", "search-results");
   resultsBox.setAttribute('aria-live', 'polite');
-  patchSearchResults(resultsBox, state.view.query, state.searchResults || []);
+  patchSearchResults(resultsBox, state.view);
 
   wrap.append(form, resultsBox);
-  mountedSearch = { wrap, input, resultsBox, resultsSig: nextResultsSig };
+  mountedSearch = { wrap, input, resultsBox, view: state.view };
   dom.mainContent.replaceChildren(wrap);
   input.focus();
 }
