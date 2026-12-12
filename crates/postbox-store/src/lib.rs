@@ -27,7 +27,7 @@ pub use rusqlite;
 pub use activity::{
     canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
     ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
-    ActivityItem, ActivityKind, ActivityStatus, ConversationSummary, NewActivity,
+    ActivityItem, ActivityKind, ActivityStatus, ConversationSummary, NewActivity, PeerActivity,
     ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
 };
 pub use auth_settings::{
@@ -505,7 +505,7 @@ impl Store {
         at: u64,
         event_json: &str,
         keep_from: u64,
-        traffic: Option<(&str, &NewActivity)>,
+        traffic: Option<(&str, PeerActivity<'_>)>,
     ) -> Result<bool, StoreError> {
         let tx = self
             .conn
@@ -546,7 +546,7 @@ impl Store {
         )?;
         if visible {
             if let Some((sender, activity)) = traffic {
-                activity::insert_activity_row(&tx, activity)?;
+                activity.insert(&tx, at)?;
                 forum::record_activity_on_conn(&tx, sender, at)?;
             }
             tx.execute(

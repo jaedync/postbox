@@ -601,21 +601,13 @@ pub(super) async fn peer_reply(
         body.text.clone(),
         at,
     ) {
-        record_reply_activity(
-            &state,
-            &principal,
+        let sender = resolve_sender_activity_key(&state, &principal, &body.from);
+        state.record_local_reply(
+            &sender,
             &body.correlation_id,
             &body.from,
             &body.text,
-            latency_ms,
-            at,
-        );
-        state.event_journal.publish(
-            ResponseEventKind::AskReplied {
-                ask_id: body.correlation_id.clone(),
-                from: body.from,
-                reply: body.text,
-            },
+            Some(latency_ms),
             at,
         );
         let _ = state.events.send(HubEvent {
@@ -667,31 +659,17 @@ pub(super) async fn peer_reply(
 
     // 3. Deliver directly if a live `postbox watch --ask` / `/api/wait` subscriber is waiting.
     if state.event_journal.has_ask_watcher(&body.correlation_id)
-        && state.liveness.claim_watched_reply(&body.correlation_id, &body.text, at)
+        && state
+            .liveness
+            .claim_watched_reply(&body.correlation_id, &body.text, at)
     {
-        let ask_created_at = state
-            .store
-            .lock()
-            .ok()
-            .and_then(|st| st.lookup_ask_created_at(&body.correlation_id).ok().flatten());
-        let latency_ms = ask_created_at
-            .map(|c| at.saturating_sub(c).saturating_mul(1000))
-            .unwrap_or(0);
-        record_reply_activity(
-            &state,
-            &principal,
+        let sender = resolve_sender_activity_key(&state, &principal, &body.from);
+        state.record_local_reply(
+            &sender,
             &body.correlation_id,
             &body.from,
             &body.text,
-            latency_ms,
-            at,
-        );
-        state.event_journal.publish(
-            ResponseEventKind::AskReplied {
-                ask_id: body.correlation_id.clone(),
-                from: body.from,
-                reply: body.text,
-            },
+            None,
             at,
         );
         return Ok(Json(serde_json::json!({

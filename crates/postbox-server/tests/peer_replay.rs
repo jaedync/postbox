@@ -231,6 +231,94 @@ async fn warm_peer_send_commits_the_journal_and_activity_once() {
 }
 
 #[tokio::test]
+async fn reply_updates_pending_activity_and_replay_in_one_commit() {
+    use postbox_core::rpc::{RpcRequest, RpcResponse};
+    use postbox_server::AppState;
+    use postbox_store::{ActivityFilter, ActivityStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ask.db");
+    let state = AppState::new(Store::open(&path, Config::default()).unwrap());
+    let mut ask = Box::pin(state.handle_rpc(RpcRequest::Ask {
+        from: "writer".into(),
+        to: "reader".into(),
+        text: "ready?".into(),
+        timeout_ms: 10_000,
+    }));
+    assert!(futures::poll!(&mut ask).is_pending());
+    let RpcResponse::Ok {
+        messages: Some(inbox),
+        ..
+    } = state
+        .handle_rpc(RpcRequest::PollInbox {
+            peer: "reader".into(),
+        })
+        .await
+    else {
+        panic!("expected a pending ask")
+    };
+    let before = wal_commits(&path);
+    let response = state
+        .handle_rpc(RpcRequest::Reply {
+            ask_id: inbox[0].ask_id.clone().unwrap(),
+            from: "reader".into(),
+            text: "yes".into(),
+        })
+        .await;
+    assert!(matches!(response, RpcResponse::Ok { .. }));
+    assert!(matches!(ask.await, RpcResponse::Ok { reply: Some(s), .. } if s == "yes"));
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.get_event_seq().unwrap(), 2);
+    let feed = store.query_activity(ActivityFilter::default()).unwrap();
+    assert_eq!(feed.items.len(), 2);
+    assert!(
+        feed.items
+            .iter()
+            .all(|row| row.status == ActivityStatus::Replied)
+    );
+    assert_eq!(feed.conversations[0].pending_asks, 0);
+    assert!(store.get_last_activity_map().unwrap()["reader"] > 1);
+    assert_eq!(wal_commits(&path) - before, 1);
+}
+
+#[tokio::test]
+async fn unavailable_activity_feed_preserves_durable_replay() {
+    use postbox_core::rpc::{RpcRequest, RpcResponse};
+    use postbox_server::AppState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fail.db");
+    let state = AppState::new(Store::open(&path, Config::default()).unwrap());
+    postbox_store::rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER unavailable_feed BEFORE INSERT ON peer_traffic
+         BEGIN SELECT RAISE(ABORT, 'activity unavailable'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        state
+            .handle_rpc(RpcRequest::Send {
+                from: "writer".into(),
+                to: "reader".into(),
+                text: "ready".into(),
+                thread_id: None,
+            })
+            .await,
+        RpcResponse::Ok { .. }
+    ));
+    drop(state);
+    let store = Store::open(&path, Config::default()).unwrap();
+    assert_eq!(store.get_event_seq().unwrap(), 1);
+    let events = store.replay_window(2, 2048).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&events[0]).unwrap()["text"],
+        "ready"
+    );
+}
+
+#[tokio::test]
 async fn concurrent_sends_and_exclusive_cursors_survive_daemon_restart() {
     let hub = Hub::new();
     let (mut peers, id) = seed(&hub.dir.path().join("postbox.db"), hub.addr);

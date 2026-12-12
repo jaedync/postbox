@@ -578,35 +578,14 @@ impl AppState {
                     || (self.event_journal.has_ask_watcher(&ask_id)
                         && self.liveness.claim_watched_reply(&ask_id, &text, at))
                 {
-                    let from_handle = self.resolve_peer_handle(&from, "agent", at);
                     let activity_key = federation::resolve_peer_effective_key(self, &from)
                         .unwrap_or_else(|| from.clone());
-                    if let Ok(mut store) = self.store.lock() {
-                        let latency_ms = maybe_latency.unwrap_or_else(|| {
-                            store
-                                .lookup_ask_created_at(&ask_id)
-                                .ok()
-                                .flatten()
-                                .map(|c| at.saturating_sub(c).saturating_mul(1000))
-                                .unwrap_or(0)
-                        });
-                        let _ = store.complete_ask_activity(
-                            &ask_id,
-                            &from,
-                            &from_handle,
-                            &text,
-                            latency_ms,
-                            at,
-                        );
-                        let _ = store.record_principal_activity(&activity_key, at);
-                    }
-                    self.broadcast_peer_activity_for(None, Some(from_handle), at);
-                    self.event_journal.publish(
-                        events::ResponseEventKind::AskReplied {
-                            ask_id: ask_id.clone(),
-                            from,
-                            reply: text,
-                        },
+                    self.record_local_reply(
+                        &activity_key,
+                        &ask_id,
+                        &from,
+                        &text,
+                        maybe_latency,
                         at,
                     );
                     RpcResponse::Ok {

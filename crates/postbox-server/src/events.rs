@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
 use postbox_core::{DeliveryEvent, DeliveryKind};
-use postbox_store::NewActivity;
+use postbox_store::{NewActivity, PeerActivity};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -638,31 +638,60 @@ impl AppState {
         event: Option<ResponseEventKind>,
     ) {
         let at = activity.created_at;
-        let thread_id = activity.thread_id.clone();
-        let handle = activity.from_handle.clone();
+        self.publish_traffic(sender, PeerActivity::Message(&activity), event, at);
+        self.broadcast_peer_activity_for(activity.thread_id, Some(activity.from_handle), at);
+    }
+
+    pub(crate) fn record_local_reply(
+        &self,
+        sender: &str,
+        ask_id: &str,
+        from: &str,
+        reply: &str,
+        latency_ms: Option<u64>,
+        at: u64,
+    ) {
+        let handle = self.resolve_peer_handle(from, "agent", at);
+        let activity = PeerActivity::Reply {
+            correlation_id: ask_id,
+            peer: from,
+            handle: &handle,
+            body: reply,
+            latency_ms,
+        };
+        let event = ResponseEventKind::AskReplied {
+            ask_id: ask_id.into(),
+            from: from.into(),
+            reply: reply.into(),
+        };
+        self.publish_traffic(sender, activity, Some(event), at);
+        self.broadcast_peer_activity_for(None, Some(handle), at);
+    }
+
+    fn publish_traffic(
+        &self,
+        sender: &str,
+        activity: PeerActivity<'_>,
+        event: Option<ResponseEventKind>,
+        at: u64,
+    ) {
         match event {
             Some(event) if matches!(self.event_journal.storage, JournalStorage::Wal(_)) => {
                 self.event_journal
-                    .publish_recorded(event, at, Some((sender, &activity)));
+                    .publish_recorded(event, at, Some((sender, activity)));
             }
-            // Forwarded sends have no local journal entry. Custom journals
-            // can also deliver events without owning the activity store.
+            // Custom journals do not own the activity store.
             other => {
-                {
-                    let mut store = self.store.lock().expect("store mutex poisoned");
-                    if let Err(err) = store.record_activity(activity) {
-                        tracing::warn!(error = %err, "cannot record peer activity");
-                    }
-                    if let Err(err) = store.record_principal_activity(sender, at) {
-                        tracing::warn!(error = %err, "cannot update sender activity");
-                    }
+                let mut store = self.store.lock().expect("store mutex poisoned");
+                if let Err(err) = store.record_peer_activity(sender, activity, at) {
+                    tracing::warn!(error = %err, "cannot record peer activity");
                 }
+                drop(store);
                 if let Some(event) = other {
                     self.event_journal.publish(event, at);
                 }
             }
         }
-        self.broadcast_peer_activity_for(thread_id, Some(handle), at);
     }
 }
 
@@ -772,7 +801,7 @@ impl EventJournal {
         &self,
         event: ResponseEventKind,
         at: u64,
-        traffic: Option<(&str, &NewActivity)>,
+        traffic: Option<(&str, PeerActivity<'_>)>,
     ) -> SequencedEvent {
         // Serialize publishers so seq allocation, durable persistence, ring-buffer insertion,
         // and broadcast stay strictly ordered without holding `inner` during SQLite I/O.

@@ -323,10 +323,7 @@ fn prune_if_needed(conn: &Connection) -> Result<usize, StoreError> {
     Ok(0)
 }
 
-pub(crate) fn insert_activity_row(
-    conn: &Connection,
-    input: &NewActivity,
-) -> Result<ActivityItem, StoreError> {
+fn insert_activity_row(conn: &Connection, input: &NewActivity) -> Result<ActivityItem, StoreError> {
     let id = Uuid::now_v7().to_string();
     conn.execute(
         "INSERT INTO peer_traffic(
@@ -607,7 +604,106 @@ fn build_graph(items: &[ActivityItem]) -> ActivityGraph {
     }
 }
 
+/// Writes that accompany a journal entry. A reply also closes its paired ask.
+#[derive(Clone, Copy)]
+pub enum PeerActivity<'a> {
+    Message(&'a NewActivity),
+    Reply {
+        correlation_id: &'a str,
+        peer: &'a str,
+        handle: &'a str,
+        body: &'a str,
+        latency_ms: Option<u64>,
+    },
+}
+
+impl PeerActivity<'_> {
+    pub(crate) fn insert(self, conn: &Connection, at: u64) -> Result<(), StoreError> {
+        match self {
+            Self::Message(activity) => {
+                insert_activity_row(conn, activity)?;
+                Ok(())
+            }
+            Self::Reply {
+                correlation_id,
+                peer,
+                handle,
+                body,
+                latency_ms,
+            } => insert_reply(conn, correlation_id, peer, handle, body, latency_ms, at),
+        }
+    }
+}
+
+fn insert_reply(
+    conn: &Connection,
+    correlation_id: &str,
+    reply_from_peer: &str,
+    reply_from_handle: &str,
+    reply_body: &str,
+    latency_ms: Option<u64>,
+    now: u64,
+) -> Result<(), StoreError> {
+    let ask = find_ask_row(conn, correlation_id)?;
+    let latency_ms = latency_ms.unwrap_or_else(|| {
+        ask.as_ref().map_or(0, |row| {
+            now.saturating_sub(row.created_at).saturating_mul(1000)
+        })
+    });
+    let (to_peer, to_handle, thread_id, thread_title) = if let Some(ask_row) = ask {
+        if let Some(next_status) =
+            transition_activity_status(ask_row.status, ActivityStatus::Replied)
+        {
+            conn.execute(
+                "UPDATE peer_traffic SET status = ?1, latency_ms = ?2 WHERE id = ?3",
+                params![next_status.as_str(), latency_ms as i64, ask_row.id],
+            )?;
+        }
+        (
+            Some(ask_row.from_peer),
+            Some(ask_row.from_handle),
+            ask_row.thread_id,
+            ask_row.thread_title,
+        )
+    } else {
+        (None, None, None, None)
+    };
+
+    let reply_input = NewActivity {
+        kind: ActivityKind::Reply,
+        correlation_id: Some(correlation_id.to_string()),
+        from_peer: reply_from_peer.to_string(),
+        from_handle: reply_from_handle.to_string(),
+        to_peer,
+        to_handle,
+        thread_id,
+        thread_title,
+        body: reply_body.to_string(),
+        status: ActivityStatus::Replied,
+        latency_ms: Some(latency_ms),
+        created_at: now,
+    };
+    insert_activity_row(conn, &reply_input)?;
+    Ok(())
+}
+
 impl Store {
+    /// Forwarded traffic has an activity record but no local journal entry.
+    pub fn record_peer_activity(
+        &mut self,
+        sender: &str,
+        activity: PeerActivity<'_>,
+        at: u64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        activity.insert(&tx, at)?;
+        crate::forum::record_activity_on_conn(&tx, sender, at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Persist one activity item and enforce the bounded retention cap.
     pub fn record_activity(&mut self, input: NewActivity) -> Result<ActivityItem, StoreError> {
         let tx = self
@@ -631,41 +727,15 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let ask = find_ask_row(&tx, correlation_id)?;
-        let (to_peer, to_handle, thread_id, thread_title) = if let Some(ask_row) = ask {
-            if let Some(next_status) =
-                transition_activity_status(ask_row.status, ActivityStatus::Replied)
-            {
-                tx.execute(
-                    "UPDATE peer_traffic SET status = ?1, latency_ms = ?2 WHERE id = ?3",
-                    params![next_status.as_str(), latency_ms as i64, ask_row.id],
-                )?;
-            }
-            (
-                Some(ask_row.from_peer),
-                Some(ask_row.from_handle),
-                ask_row.thread_id,
-                ask_row.thread_title,
-            )
-        } else {
-            (None, None, None, None)
-        };
-
-        let reply_input = NewActivity {
-            kind: ActivityKind::Reply,
-            correlation_id: Some(correlation_id.to_string()),
-            from_peer: reply_from_peer.to_string(),
-            from_handle: reply_from_handle.to_string(),
-            to_peer,
-            to_handle,
-            thread_id,
-            thread_title,
-            body: reply_body.to_string(),
-            status: ActivityStatus::Replied,
-            latency_ms: Some(latency_ms),
-            created_at: now,
-        };
-        insert_activity_row(&tx, &reply_input)?;
+        insert_reply(
+            &tx,
+            correlation_id,
+            reply_from_peer,
+            reply_from_handle,
+            reply_body,
+            Some(latency_ms),
+            now,
+        )?;
         tx.commit()?;
         Ok(())
     }
