@@ -867,7 +867,7 @@ export function compileTerminalTheme(rawScheme) {
   const selection = independentSelection ? scheme.cursor : accentBase;
   const accentTint = independentSelection ? scheme.selectionBackground : mixHex(bg, selection, isDark ? 0.15 : 0.10);
   const accent = ensureContrast(selection, bg, 3.0);
-  const accentInk = ensureContrastDual(selection, accentTint, bg, 4.5);
+  const accentInk = ensureContrastDual(ensureContrast(selection, bgActive, 4.5), accentTint, bg, 4.5);
   const { fill: accentFill, onFill: accentOnFill } = pickFillPair(accentBase, bg, isDark);
 
   const agentBase = isDark ? scheme.ansi[14] : scheme.ansi[6];

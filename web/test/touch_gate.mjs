@@ -64,6 +64,21 @@ function visibleAtCenter(node) {
   return node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
 }
 
+// Composite the foreground with its rendered opacity before applying WCAG relative luminance.
+function contrast([foreground, surface]) {
+  const style = getComputedStyle(document.querySelector(foreground));
+  const rgb = (value) => value.match(/[\d.]+/g).slice(0, 3).map(Number);
+  const bg = rgb(getComputedStyle(document.querySelector(surface)).backgroundColor);
+  const alpha = Number(style.opacity);
+  const fg = rgb(style.color).map((v, i) => alpha * v + (1 - alpha) * bg[i]);
+  function luminance(color) {
+    const [r, g, b] = color.map((v) => v / 255).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const [a, b] = [luminance(fg), luminance(bg)];
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
 function listMetrics() {
   const list = document.querySelector("#list-content");
   const pane = list.getBoundingClientRect();
@@ -114,6 +129,14 @@ async function run(browser, profile, out) {
   const shot = async (label) => {
     if (out) await page.screenshot({ path: path.join(out, `${name}-${label}.png`), scale: "css" });
   };
+  const scrollToRow = async (row) => {
+    // Do not race the app's scroll-vs-tap guard after an intentional scroll.
+    await row.evaluate((el) => {
+      window.lastScrollAt = performance.now();
+      el.scrollIntoView({ block: "center" });
+    });
+    await page.waitForFunction((ms) => performance.now() - window.lastScrollAt > ms, TOUCH_COAST_MS);
+  };
   page.on("pageerror", (err) => metric.errors.push(err.message));
   page.on("response", (r) => { if (r.status() >= 400) metric.errors.push(`${r.status()} ${new URL(r.url()).pathname}`); });
   const narrow = options.viewport.width < 1024;
@@ -132,7 +155,12 @@ async function run(browser, profile, out) {
     await page.waitForSelector('[data-sync="live"]', { state: "attached" });
     await page.waitForSelector('.thread-row[data-thread-id="review-0"]');
     await page.evaluate(() => document.fonts.ready);
+    await page.locator("#list-content").evaluate((el) => {
+      el.addEventListener("scroll", () => { window.lastScrollAt = performance.now(); });
+    });
     metric.list = await page.evaluate(listMetrics);
+    metric.list.titleContrast = await page.evaluate(contrast, [".thread-row.is-selected .thread-title", ".thread-row.is-selected"]);
+    check(metric.list.titleContrast >= 4.5, "Selected title lacks contrast");
     check(metric.list.visibleRows >= minRows, "Too few complete Mail rows");
     check(!metric.list.overflow, "Mail list overflow");
     check(!metric.list.filterOverflow, "Mail filter clipping");
@@ -144,6 +172,8 @@ async function run(browser, profile, out) {
     if (narrow) await press(".thread-row-main");
     await page.waitForSelector(".artifact-markdown .data-table");
     metric.detail = await page.evaluate(detailMetrics);
+    metric.detail.reactionContrast = await page.evaluate(contrast, [".forum-post .reaction-trigger-btn", "#detail-pane"]);
+    check(metric.detail.reactionContrast >= 3, "Add reaction icon lacks contrast");
     check(!metric.detail.pageOverflow && !metric.detail.paneOverflow, "Document overflow outside the table");
     check(metric.detail.tableOverflow > 0, "Table does not scroll independently");
     if (options.hasTouch) {
@@ -180,7 +210,14 @@ async function run(browser, profile, out) {
       };
       metric.find.push(result);
       check(result.nextVisible && result.markVisible && !result.paneLeft, `Find ${i} lost the match or navigation`);
-      if (i === 1) check(result.tableLeft > 0, "Find did not reveal the last column");
+      if (i === 1) {
+        check(result.tableLeft > 0, "Find did not reveal the last column");
+        metric.detail.edgeGap = await mark.evaluate((node) => {
+          const table = node.closest(".table-scroll");
+          return table.getBoundingClientRect().right - node.getBoundingClientRect().right;
+        });
+        check(metric.detail.edgeGap >= 7.5, "Last column match is against the scroll edge");
+      }
       if (i !== 2) await shot(`find-${i}`);
       await press(".find-nav-btn:last-child");
     }
@@ -236,14 +273,17 @@ async function run(browser, profile, out) {
     check(!metric.search.overflow, "Search results overflow");
     if (options.hasTouch) check(metric.search.inputSize >= 16, "Small search text");
     await shot("search");
-    await press(".search-hit");
-    await page.waitForSelector('.thread-detail[data-thread-id="review-1"]');
+    await press('.search-hit:has-text("Run 24:")');
+    await page.waitForSelector('.thread-detail[data-thread-id="review-24"]');
     if (narrow) await press("#mobile-back-btn");
+    metric.search.selectionVisible = await page.locator('.thread-row.is-selected[data-thread-id="review-24"]').evaluate(visibleAtCenter);
+    check(metric.search.selectionVisible, "Search opened a thread with its Mail selection off screen");
     await press(".mail-select-toggle-btn");
     metric.search.canSelect = await page.locator(".row-check-btn").first().isVisible();
     check(metric.search.canSelect, "Select stopped working after Search");
     if (metric.search.canSelect) {
-      await press(".row-check-btn");
+      await scrollToRow(page.locator(".thread-row.is-selected"));
+      await press(".thread-row.is-selected .row-check-btn");
       await press('#bulk-bar button:text("Clear")');
     }
     await openSearch();
@@ -259,6 +299,15 @@ async function run(browser, profile, out) {
     // A wide view already shows the first topic. Do not click it before starting a draft.
     if (narrow) await press('.forum-topic-row[data-thread-id="review-0"]');
     await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
+    metric.topic = await page.locator(".agents-stage-title-group [data-profile-handle]").evaluateAll((nodes) => {
+      const rects = nodes.map((el) => el.getBoundingClientRect());
+      return {
+        count: nodes.length,
+        minSize: Math.min(...rects.map((r) => Math.min(r.width, r.height))),
+        overlap: rects.some((r, i) => i && r.left < rects[i - 1].right),
+      };
+    });
+    check(metric.topic.count === 3 && metric.topic.minSize >= 44 && !metric.topic.overlap, "Topic avatars overlap or are too small");
     if (options.hasTouch) {
       const pill = await page.locator(".agent-forum-participant-pill").first().boundingBox();
       check(pill.height >= 44 && pill.width >= 44, "Small forum participant target");
@@ -317,31 +366,31 @@ async function run(browser, profile, out) {
 
     // Keep the same row under the user's finger when 25 threads arrive above it.
     await nav("mail");
-    const row = page.locator('.thread-row[data-thread-id="review-12"]');
-    await row.evaluate((el) => {
-      window.lastScrollAt = performance.now();
-      el.closest("#list-content").addEventListener("scroll", () => { window.lastScrollAt = performance.now(); });
-      el.scrollIntoView({ block: "center" });
-    });
-    await page.waitForFunction((ms) => performance.now() - window.lastScrollAt > ms, TOUCH_COAST_MS);
-    const beforeY = await row.evaluate((el) => el.getBoundingClientRect().top);
-    if (narrow) {
-      await press('.thread-row[data-thread-id="review-12"] .thread-row-main');
-      await page.waitForSelector('.thread-detail[data-thread-id="review-12"]');
+    for (const [batch, key] of (narrow ? [0, 12] : [12]).entries()) {
+      const target = `.thread-row[data-thread-id="review-${key}"]`;
+      const row = page.locator(target);
+      await scrollToRow(row);
+      const beforeY = await row.evaluate((el) => el.getBoundingClientRect().top);
+      if (narrow) {
+        await press(`${target} .thread-row-main`);
+        await page.waitForSelector(`.thread-detail[data-thread-id="review-${key}"]`);
+      }
+      for (const [i, peer] of data.peers.entries()) {
+        const id = `incoming-${batch}-${i}`;
+        data.threads.unshift({
+          id, title: `New export ${i}`, owner_handle: peer.handle, updated_at: stamp + batch * nPeers + i,
+          record: { state: { phase: "inbox" } },
+        });
+        mock.emitSse("thread_updated", { thread_id: id, phase: "inbox" });
+      }
+      const expected = (batch + 2) * nPeers;
+      await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, expected);
+      if (narrow) await press("#mobile-back-btn");
+      await page.waitForFunction((n) => document.querySelectorAll(".thread-row").length === n, expected);
+      const shift = (await row.evaluate((el) => el.getBoundingClientRect().top)) - beforeY;
+      metric.list[key === 0 ? "topBurstShift" : "burstShift"] = shift;
+      check(Math.abs(shift) <= 1, `Thread burst displaced Mail row ${key}`);
     }
-    for (const [i, peer] of data.peers.entries()) {
-      const id = `incoming-${i}`;
-      data.threads.unshift({
-        id, title: `New export ${i}`, owner_handle: peer.handle, updated_at: stamp + i,
-        record: { state: { phase: "inbox" } },
-      });
-      mock.emitSse("thread_updated", { thread_id: id, phase: "inbox" });
-    }
-    await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, 2 * nPeers);
-    if (narrow) await press("#mobile-back-btn");
-    await page.waitForFunction((n) => document.querySelectorAll(".thread-row").length === n, 2 * nPeers);
-    metric.list.burstShift = (await row.evaluate((el) => el.getBoundingClientRect().top)) - beforeY;
-    check(Math.abs(metric.list.burstShift) <= 1, "Thread burst displaced the visible Mail rows");
     await shot("rows");
     metric.touchStarts = await page.evaluate(() => window.touchStarts);
     if (options.hasTouch) check(metric.touchStarts > 0, "No touch input");

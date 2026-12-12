@@ -1091,6 +1091,10 @@ a {
   box-shadow: inset 3px 0 var(--signal);
 }
 
+.thread-row.is-selected .thread-title {
+  color: var(--accent-ink);
+}
+
 .thread-row.is-checked {
   background: var(--accent-tint);
 }
@@ -1614,7 +1618,7 @@ button.reaction-pill:active {
   border-radius: 999px;
   background: transparent;
   color: var(--fg-2);
-  opacity: 0.45;
+  opacity: 0.85;
   cursor: pointer;
   transition: opacity 120ms var(--ease), background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease), transform 120ms var(--ease);
 }
@@ -1638,12 +1642,6 @@ button.reaction-pill:active {
 
 .reaction-trigger-btn:active {
   transform: scale(0.95);
-}
-
-@media (hover: none), (pointer: coarse) {
-  .reaction-trigger-btn {
-    opacity: 0.85;
-  }
 }
 
 @keyframes reaction-pop-in {
@@ -2236,6 +2234,11 @@ button.reaction-pill:active {
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.agents-stage-title-group .icon-btn {
+  width: 44px;
+  height: 44px;
 }
 
 .agents-stage-title {
@@ -4016,6 +4019,7 @@ mark.find-mark.is-current {
 
 .table-scroll {
   overflow-x: auto;
+  scroll-padding-inline: 8px;
   width: 100%;
 }
 

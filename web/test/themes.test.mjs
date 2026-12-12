@@ -176,6 +176,7 @@ test("all curated built-in terminal themes exist, have valid 16-color palettes, 
     assert.ok(contrastRatio(c["--fg-3"], c["--bg"]) >= 4.5, `${scheme.id} --fg-3/--bg`);
     assert.ok(contrastRatio(c["--fg-3"], c["--bg-subtle"]) >= 4.5, `${scheme.id} --fg-3/--bg-subtle`);
     assert.ok(contrastRatio(c["--accent-ink"], c["--bg"]) >= 4.5, `${scheme.id} --accent-ink/--bg`);
+    assert.ok(contrastRatio(c["--accent-ink"], c["--bg-active"]) >= 4.5, `${scheme.id} selected Mail title`);
     assert.ok(contrastRatio(c["--accent-ink"], c["--accent-tint"]) >= 4.5, `${scheme.id} --accent-ink/--accent-tint`);
     assert.ok(
       contrastRatio(c["--accent-on-fill"], c["--accent-fill"]) >= 4.5,

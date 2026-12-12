@@ -72,6 +72,14 @@ export function tagProfileTrigger(node, handle, via, { ignoreTap = false } = {})
   return node;
 }
 
+export function buildProfileAvatar(handle, via, size, label = `${handle} profile`) {
+  const button = tagProfileTrigger(el("button", "btn btn-quiet icon-btn"), handle, via);
+  button.type = "button";
+  button.setAttribute("aria-label", label);
+  button.append(createAvatarNode(handle, via, size));
+  return button;
+}
+
 // The avatar and name open the same profile. Use one touch target and one tab stop.
 export function buildPostAuthor(handle, via, nameClass) {
   const button = tagProfileTrigger(el("button", "post-author-btn"), handle, via);
@@ -1271,7 +1279,7 @@ function setMessageHeading(record, entry, startsRun) {
   const { handle, via, at } = entry;
   const main = node.children[0];
   const gutter = el("div", "agent-forum-gutter");
-  gutter.append(tagProfileTrigger(createAvatarNode(handle, via, 40), handle, via));
+  gutter.append(buildProfileAvatar(handle, via, 40));
   const head = el("div", "agent-forum-post-head");
   const name = tagProfileTrigger(el("span", "agent-forum-author", handle), handle, via);
   name.title = handle;
@@ -2078,7 +2086,8 @@ function updateForumHeading(headMain, topic) {
   people.setAttribute("aria-label", "Participants");
   for (const handle of topic.participants) {
     const via = isHumanHandle(handle) ? "human" : "agent";
-    const name = el("span", "agent-forum-participant-pill", handle);
+    const name = el("button", "agent-forum-participant-pill", handle);
+    name.type = "button";
     people.append(tagProfileTrigger(name, handle, via));
   }
   headMain.append(people);

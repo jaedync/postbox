@@ -9,6 +9,7 @@ import {
 } from "./api.js";
 import {
   buildPostAuthor,
+  buildProfileAvatar,
   buildReactionBar,
   closeActiveReactionPicker,
   isSuppressedAuditEvent,
@@ -704,7 +705,7 @@ function saveScrollForState(s, next) {
     if (dom.listContent && !dom.listPane.hidden) {
       // The list is hidden on phones, so the browser cannot anchor it during a refresh.
       const top = dom.listContent.scrollTop;
-      const row = top > 0 && next.view.tag === "Thread" ? threadRowMap.get(next.view.id)?.li : null;
+      const row = next.view.tag === "Thread" ? threadRowMap.get(next.view.id)?.li : null;
       const offset = row ? row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top : 0;
       scrollMemory.set(`mail-list:${s.view.filter}`, { top, id: row?.dataset.threadId, offset });
     }
@@ -736,6 +737,10 @@ function dispatch(action) {
 
   if (viewChanged) {
     saveScrollForState(prev, next);
+    if (prev.view.tag === "Search" && action.type === "OPEN_THREAD") {
+      // Reveal the hit in split Mail now, or when Back restores the list on smaller screens.
+      scrollMemory.set(`mail-list:${activeMailFilter(next)}`, { top: 0, id: action.id, offset: 0 });
+    }
     if (next.view.tag === "Mail") {
       pendingScrollRestore = { target: "list", key: `mail-list:${next.view.filter}` };
     } else if (next.view.tag === "Agents") {
@@ -2397,11 +2402,8 @@ function buildParticipantsContent(pStrip, participants) {
   pStrip.hidden = false;
   const avatars = el("div", "participant-avatars");
   for (const p of participants.slice(0, 6)) {
-    const btn = tagProfileTrigger(el("button", "btn btn-quiet icon-btn"), p.handle, p.via);
-    btn.type = "button";
-    btn.setAttribute("aria-label", `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`);
-    btn.append(createAvatarNode(p.handle, p.via, 20));
-    avatars.append(btn);
+    const label = `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`;
+    avatars.append(buildProfileAvatar(p.handle, p.via, 20, label));
   }
   pStrip.replaceChildren(
     avatars,
@@ -2785,11 +2787,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     const composer = el("form", "forum-composer");
     const viewerHandle = state.viewer?.handle || "owner";
     const viewerVia = state.viewer?.via || "human";
-    const composerAv = tagProfileTrigger(el("button", "btn btn-quiet icon-btn"), viewerHandle, viewerVia);
-    composerAv.type = "button";
-    composerAv.setAttribute("aria-label", `${viewerHandle} profile`);
-    composerAv.append(createAvatarNode(viewerHandle, viewerVia, 32));
-    composer.append(composerAv);
+    composer.append(buildProfileAvatar(viewerHandle, viewerVia, 32));
 
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
