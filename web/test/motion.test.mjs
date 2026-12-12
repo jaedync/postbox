@@ -566,7 +566,7 @@ test("animateRowExit slides left/right via GPU transform, validates direction, a
   assert.throws(() => animateRowExit(envLeft.targetEl, { direction: "up", win: envLeft.win }), RangeError);
 });
 
-test("animateEnter animates fade-up/fade-in/pop-in without stale inline styles or blocking pointer events", async () => {
+test("animateEnter animates fade-up/fade-in/pop-in without stale inline styles or blocking pointer events", async (t) => {
   assert.deepEqual(ENTER_VARIANTS, ["fade-up", "fade-in", "pop-in"]);
 
   for (const variant of ENTER_VARIANTS) {
@@ -582,7 +582,9 @@ test("animateEnter animates fade-up/fade-in/pop-in without stale inline styles o
     assert.equal(env.targetEl.style.willChange, "");
   }
 
-  // Fallback when WAAPI is absent leaves no stale inline styles
+  // The fallback timer is unref'ed. Drive it explicitly so an idle Node process
+  // cannot exit while the test still awaits cleanup.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const noWaapiEnv = createMockEnv({ supportWaapi: false });
   const pFallback = animateEnter(noWaapiEnv.targetEl, {
     variant: "fade-up",
@@ -590,7 +592,9 @@ test("animateEnter animates fade-up/fade-in/pop-in without stale inline styles o
     win: noWaapiEnv.win,
   });
   noWaapiEnv.stepFrame(5);
-  await pFallback;
+  assert.notEqual(noWaapiEnv.targetEl.style.transition, "");
+  t.mock.timers.runAll();
+  assert.equal((await pFallback).completed, true);
   assert.equal(noWaapiEnv.targetEl.style.transform, "");
   assert.equal(noWaapiEnv.targetEl.style.opacity, "");
   assert.equal(noWaapiEnv.targetEl.style.transition, "");
