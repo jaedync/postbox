@@ -145,6 +145,8 @@ export function formatReplySummary(ev) {
       if (!lines.length) lines.push('- (empty)');
       return [header, ...lines].join("\n");
     }
+    case "thread_state_changed":
+      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
     case "thread_reply": {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
       return nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header;
@@ -301,7 +303,7 @@ export function restoreSubscriptionLedger(entries, sessionId) {
 const PEER_RELEASE_SLACK_SECONDS = 2;
 
 /**
- * Decide if a restarted session may replay direct peer messages sent to its peer name while it
+ * Decide if a restarted session may replay peer messages and handoffs sent to its name while it
  * was away. Peer names derive from the working folder, so another session can hold the same name
  * in the gap, and peer_message events carry no recipient handle. Pure and fail-closed:
  * replay only when this session released this exact name, the peer list was read, and no
@@ -799,7 +801,10 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (autoPeerTarget) {
         const rec = {
           key: `auto-peer:${autoPeerTarget}`,
-          target: normalizeSubscriptionTarget({ kind: "peer", peer: autoPeerTarget }),
+          target: normalizeSubscriptionTarget({
+            kind: "peer", peer: autoPeerTarget,
+            wake_agent: nonEmptyString(client.canonicalPrincipal) ?? autoPeerTarget,
+          }),
           since: peerSince,
           once: false,
           auto: true,

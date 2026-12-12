@@ -5,6 +5,10 @@ import { PostboxWatcher } from "../src/index.mjs";
 import { sleep, startFakeHub, startInstance, waitUntil } from "./helpers/fake_hub.mjs";
 
 const peerMsg = (text, extra = {}) => ({ kind: "peer_message", to: "dev-2", from: "peer-x", text, ...extra });
+const handoff = {
+  kind: "thread_state_changed", thread_id: "task", phase: "waiting_agent", actor: "peer-x",
+  deliveries: [{ agent: "dev-2", kind: "wake" }],
+};
 
 test("race: live events during a slow replay are not dropped and arrive in seq order", async () => {
   const hub = await startFakeHub();
@@ -69,6 +73,7 @@ test("reused peer name: a resumed session does not read messages sent while anot
   // Another session registers the same derived peer name and gets a message.
   hub.peers = [{ id: "other", name: "dev-2", machine: "m", status: "online", cwd: "/work", last_seen_at: 1_090 }];
   hub.emit(peerMsg("for B, secret"));
+  hub.emit(handoff);
   const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
   await a2.start("resume");
   await sleep(300);
@@ -94,10 +99,12 @@ test("reused peer name: replay still works when nobody else held the name", asyn
   clock = 1_100;
   hub.peers = [{ id: "old-a", name: "dev-2", machine: "m", status: "offline", cwd: "/work", last_seen_at: 999 }];
   hub.emit(peerMsg("missed while away"));
+  hub.emit(handoff);
   const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
   await a2.start("resume");
-  await waitUntil(() => a2.messages.length === 1);
+  await waitUntil(() => a2.messages.length === 2);
   assert.match(a2.messages[0], /missed while away/);
+  assert.match(a2.messages[1], /handoff.*task/i);
   await a2.stop();
   await hub.close();
 });

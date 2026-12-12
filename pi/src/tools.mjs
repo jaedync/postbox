@@ -706,7 +706,7 @@ export function createPostboxTools(client, options = {}) {
           const since = typeof outcome?.event_seq === "number" ? outcome.event_seq : null;
           const target = p.artifact_id
             ? { kind: "artifact", artifact_id: p.artifact_id }
-            : { kind: "thread", thread_id: p.thread_id };
+            : { kind: "human_thread", thread_id: p.thread_id };
           subscription = options.subscribeReply({ target, since, once: true });
         }
         return okResult(`Requested human approval on thread ${p.thread_id}.`, {

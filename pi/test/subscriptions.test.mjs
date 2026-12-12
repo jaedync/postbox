@@ -350,8 +350,19 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   assert.equal(askThr.isError, undefined);
   assert.ok(askThr.details.subscription);
 
-  await humanClient.postMessage(thr2.id, { kind: "reply", body: "yes merge it" });
-  await waitUntil(() => followUps.some((f) => f.content.includes("yes merge it")));
+  // A separate, explicit thread watch still gets peer comments. A comment cannot
+  // consume the one-shot human wait, even when both watches see the same frame.
+  const general = await tools.get("postbox_subscribe_reply").execute("watch-comments", { thread_id: thr2.id });
+  const comment = await peerClient.postMessage(thr2.id, { kind: "reply", body: "Still checking" });
+  await waitUntil(() => general.details.subscription.state.phase === "Delivered");
+  const ownerReply = await humanClient.postMessage(thr2.id, { kind: "reply", body: "yes merge it" });
+  await waitUntil(() => askThr.details.subscription.state.phase === "Delivered" && Number(watcher.cursor) >= ownerReply.event_seq);
+  const humanSeq = askThr.details.subscription.state.seq;
+  t.diagnostic(`Thread-only human wait: peer=${comment.event_seq}, human=${ownerReply.event_seq}, matched=${humanSeq}`);
+  assert.equal(general.details.subscription.state.seq, comment.event_seq);
+  assert.equal(humanSeq, ownerReply.event_seq);
+  assert.equal(followUps.filter((f) => f.content.includes("Still checking")).length, 1);
+  assert.equal(followUps.filter((f) => f.content.includes("yes merge it")).length, 1);
 
   const thr3 = await agentClient.createThread({
     slug: "no-sub-thread",
@@ -536,6 +547,66 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.deepEqual(betaInbox.map((m) => m.text), ["before hub SSE", "hello over central hub"]);
   assert.equal(betaFollowUps.length, 2);
   assert.match(betaFollowUps[0].content, /before hub SSE/);
+
+  await t.test("only a targeted wake reaches Pi, once on the stream and once in a separate replay", async (t) => {
+    const start = betaFollowUps.length;
+    const handoffs = [];
+    for (const mode of ["digest", "silent", "wake"]) {
+      const thread = await alphaClient.createThread({
+        slug: `route-${mode}`, title: `Handoff ${mode}`,
+        subscribers: [[alphaClient.peer, "wake"], [betaClient.peer, mode]],
+      });
+      const claimed = await alphaClient.sendCommand(thread.id, { action: "claim" });
+      const sent = await alphaClient.sendCommand(thread.id, {
+        action: "handoff", next_target: { agent: betaClient.peer },
+      });
+      assert.deepEqual(sent.deliveries, mode === "silent" ? [] : [{ agent: betaClient.canonicalPrincipal, kind: mode }]);
+      handoffs.push({ thread, claimed, sent });
+    }
+    const { thread, claimed, sent } = handoffs.at(-1);
+    const journal = await betaClient.waitForReply({ peer: betaClient.peer, since: claimed.event_seq, timeoutMs: 1000 });
+    assert.equal(journal.event.kind, "thread_state_changed");
+    assert.equal(journal.event.seq, sent.event_seq);
+
+    // The second stream starts *after* the handoff. Only /api/wait can recover it.
+    const replay = betaClient.createWatcher({ initialCursor: String(sent.event_seq) });
+    t.after(() => replay.stop());
+    const inbox = betaExt.getWatcher().listSubscriptions().find((s) => s.target.peer === betaClient.peer);
+    const history = [];
+    replay.on("reply", (ev) => history.push(ev));
+    replay.subscribe({ target: inbox.target, since: claimed.event_seq, once: false });
+    replay.start();
+    await alphaClient.send({ to: betaClient.peer, text: "after handoff" });
+    await waitUntil(() => history.some((ev) => ev.text === "after handoff") &&
+      betaFollowUps.some((f) => f.content.includes("after handoff")) && Number(alphaExt.getWatcher().cursor) >= sent.event_seq);
+    const turns = betaFollowUps.slice(start, -1); // Exclude the final direct message.
+    const replayed = history.filter((ev) => ev.seq === sent.event_seq).length;
+    t.diagnostic(`Hub handoff: Wake=${sent.deliveries.length}, Pi turns=${turns.length}, replayed=${replayed}`);
+    assert.equal(alphaFollowUps.length, 0);
+    assert.deepEqual(turns.map((m) => m.details.seq), [sent.event_seq]);
+    assert.deepEqual(turns[0].opts, { triggerTurn: true, deliverAs: "followUp" });
+    assert.match(turns[0].content, /^\[Untrusted Postbox peer data\].*handoff/i);
+    assert.ok(turns[0].content.includes(thread.id));
+    assert.deepEqual(history.map((ev) => ev.kind), ["thread_state_changed", "peer_message"]);
+  });
+
+  await t.test("a thread reference on a private message does not make it a forum comment", async (t) => {
+    const third = new PostboxClient({ baseUrl, token: tokenBeta, principal: "third@desk", transport: "http" });
+    await third.register({ name: third.peer, cwd: tempDir });
+    t.after(() => third.close());
+    const thread = await alphaClient.createThread({ slug: "privacy", title: "Forum comments" });
+    const watch = () => betaExt.subscribeReply({ target: { thread_id: thread.id }, since: thread.event_seq });
+    const live = watch();
+    await third.send({ to: alphaClient.peer, text: "note for alpha", threadId: thread.id });
+    const comment = await alphaClient.postMessage(thread.id, { kind: "reply", body: "forum note" });
+    await waitUntil(() => Number(betaExt.getWatcher().cursor) >= comment.event_seq);
+    const replay = watch();
+    await waitUntil(() => live.state.phase === "Delivered" && replay.state.phase === "Delivered" &&
+      alphaFollowUps.some((f) => f.content.includes("note for alpha")));
+    assert.equal(live.state.seq, comment.event_seq);
+    assert.equal(replay.state.seq, comment.event_seq);
+    assert.ok(!betaFollowUps.some((f) => f.content.includes("note for alpha")));
+  });
 
   const askPromise = alphaClient.ask({
     to: "pi-beta",

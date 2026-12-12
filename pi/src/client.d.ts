@@ -216,9 +216,10 @@ export function encodeTarget(target: string | { agent: string } | null | undefin
 
 export type SubscriptionTarget =
   | { readonly kind: "thread"; readonly thread_id: string }
+  | { readonly kind: "human_thread"; readonly thread_id: string }
   | { readonly kind: "artifact"; readonly artifact_id: string }
   | { readonly kind: "ask"; readonly ask_id: string }
-  | { readonly kind: "peer"; readonly peer: string }
+  | { readonly kind: "peer"; readonly peer: string; readonly wake_agent?: string }
   | { readonly kind: "all" };
 
 export type ReplySubscriptionState =

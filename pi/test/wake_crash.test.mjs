@@ -18,13 +18,16 @@ async function lab(t) {
   const errors = [];
   const ledger = () => restoreSubscriptionLedger(store, "original");
   t.after(() => hub.close());
-  const open = async (sessionId = "original", peer = "dev-2") => {
+  const open = async (sessionId = "original", peer = "dev-2", canonicalPrincipal = null) => {
     const hooks = {};
+    const tools = new Map();
     const queue = [];
     const client = fakeClient(hub, peer);
+    client.canonicalPrincipal = canonicalPrincipal;
     const ctx = { mode: "rpc", sessionManager: { getSessionId: () => sessionId, getBranch: () => store } };
     const pi = {
-      registerTool() {}, registerCommand() {},
+      registerTool(tool) { tools.set(tool.name, tool); },
+      registerCommand() {},
       on(type, hook) { hooks[type] = hook; },
       appendEntry(customType, data) { store.push({ type: "custom", customType, data: structuredClone(data) }); },
       sendMessage(message, options) { queue.push({ message, options }); },
@@ -43,7 +46,7 @@ async function lab(t) {
     };
     const end = (outcome = "completed") => emit("turn_end", { outcome });
     return {
-      client, queue, ext, persist, request, end, emit,
+      client, queue, ext, persist, request, end, emit, tools,
       crash: () => watcher.stop(),
       quit: (reason = "quit") => emit("session_shutdown", { reason }),
     };
@@ -69,6 +72,76 @@ for (const history of [false, true]) {
     await b.quit();
   });
 }
+
+test("a thread-only human wait survives a restart and skips peer comments before a linked answer", async (t) => {
+  const { open, hub } = await lab(t);
+  const a = await open();
+  a.client.sendCommand = async () => ({ event_seq: 0 });
+  const asked = await a.tools.get("postbox_ask_human").execute("ask", { thread_id: "thr-1" });
+  assert.equal(asked.isError, undefined);
+  a.crash();
+  hub.emit({ kind: "thread_reply", thread_id: "thr-1", via: "agent", actor: "owner", body: "checking" });
+  hub.emit({ kind: "thread_reply", thread_id: "thr-1", actor: "human", body: "missing via" });
+  hub.emit({ kind: "artifact_reviewed", thread_id: "thr-1", via: "human", action: "reviewed" });
+  hub.emit({ ...answer("wrong thread"), thread_id: "other" });
+  const expected = hub.emit(answer("actual answer"));
+  const b = await open();
+  await waitUntil(() => b.queue.length > 0);
+  assert.deepEqual(b.queue.map((f) => f.message.details.seq), [expected.seq]);
+  assert.match(b.queue[0].message.content, /actual answer/);
+  await b.quit();
+});
+
+test("only an addressed wake queues a handoff, without consuming explicit reply watches", async (t) => {
+  const { open, hub, ledger } = await lab(t);
+  const peer = "worker@desk";
+  const canonical = `team::${peer}`;
+  const a = await open("original", peer, canonical);
+  const direct = { kind: "peer_message", to: peer, from: "other" };
+  hub.emit({ ...direct, text: "ready" });
+  await waitUntil(() => a.queue.length === 1);
+  a.request(a.queue.shift().message);
+  a.end();
+  const thread = a.ext.subscribeReply({ target: { thread_id: "thr-1" } });
+  const inbox = a.ext.subscribeReply({ target: { peer } });
+  const wrongInbox = a.ext.subscribeReply({ target: { kind: "peer", peer: "other", wake_agent: "other" } });
+  const state = {
+    kind: "thread_state_changed", thread_id: "thr-1", phase: "waiting_agent", actor: "team::other",
+    deliveries: [{ agent: canonical, kind: "wake" }],
+  };
+  hub.emit({ ...state, deliveries: [] });
+  hub.emit({ ...state, deliveries: [{ agent: canonical, kind: "digest" }, { agent: "other", kind: "wake" }] });
+  hub.emit({ ...state, deliveries: [{ agent: `foreign::${peer}`, kind: "wake" }] });
+  hub.emit({ ...state, deliveries: [{ agent: "worker@elsewhere", kind: "wake" }] });
+  hub.emit({ ...state, actor: canonical });
+  hub.emit({ ...state, actor: peer });
+  hub.emit({ ...state, kind: "thread_updated" });
+  const handoff = hub.emit(state);
+  hub.emit(handoff);
+  const comment = hub.emit({ kind: "thread_reply", thread_id: "thr-1", via: "agent", actor: "other", body: "note" });
+  const message = hub.emit({ ...direct, text: "done" });
+  await waitUntil(() => thread.state.phase === "Delivered" && inbox.state.phase === "Delivered");
+  assert.equal(thread.state.seq, comment.seq);
+  assert.equal(inbox.state.seq, message.seq);
+  assert.equal(wrongInbox.state.phase, "Active", "a supplied target is not the watcher identity");
+  wrongInbox.unsubscribe();
+  const queued = a.queue.map((f) => f.message.details.seq).sort((x, y) => x - y);
+  assert.deepEqual(queued, [handoff.seq, comment.seq, message.seq]);
+  const pending = a.queue.find((f) => f.message.details.seq === handoff.seq).message;
+  assert.match(pending.content, /handoff.*thr-1/i);
+  assert.doesNotMatch(pending.content, /team::|worker@desk/);
+  a.request(...a.queue.map((f) => f.message).filter((m) => m !== pending));
+  a.end();
+  a.crash();
+  hub.journal.length = 0;
+  const b = await open("original", peer, canonical);
+  assert.deepEqual(b.queue.map((f) => f.message), [pending]);
+  b.request(pending);
+  b.end();
+  assert.deepEqual(b.client.acks, []);
+  assert.equal(ledger().delivered.has(handoff.seq), true);
+  await b.quit();
+});
 
 test("ordinary thread replies wake the session but cannot confirm pickup of a form", async t => {
   const { open, hub } = await lab(t);

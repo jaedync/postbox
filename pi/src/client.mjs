@@ -13,6 +13,7 @@ import {
   DEFAULT_BACKOFF,
   createConnectionState,
   matchesSelfIdentity,
+  normalizeSelfSet,
   transition,
 } from "./connection.mjs";
 
@@ -551,7 +552,8 @@ function parseSseBlock(block) {
 
 /**
  * Normalize a subscription target into a closed discriminated union:
- * `{ kind: "thread", thread_id } | { kind: "artifact", artifact_id } | { kind: "ask", ask_id } | { kind: "peer", peer } | { kind: "all" }`.
+ * See SubscriptionTarget in client.d.ts. Preserve the distinction between
+ * explicit reply watches and the automatic inbox and human waits on restart.
  *
  * @param {Record<string, unknown> | null | undefined} raw
  */
@@ -561,6 +563,11 @@ export function normalizeSubscriptionTarget(raw) {
   }
   if (raw.kind === "all") {
     return Object.freeze({ kind: "all" });
+  }
+  if (raw.kind === "human_thread") {
+    const thread_id = nonEmptyTrimmed(raw.thread_id);
+    if (!thread_id) throw new Error("a human reply wait requires a thread_id");
+    return Object.freeze({ kind: "human_thread", thread_id });
   }
   if (raw.kind === "thread" && typeof raw.thread_id === "string" && raw.thread_id.trim()) {
     return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim() });
@@ -572,7 +579,8 @@ export function normalizeSubscriptionTarget(raw) {
     return Object.freeze({ kind: "ask", ask_id: raw.ask_id.trim() });
   }
   if (raw.kind === "peer" && typeof raw.peer === "string" && raw.peer.trim()) {
-    return Object.freeze({ kind: "peer", peer: raw.peer.trim() });
+    const wake_agent = nonEmptyTrimmed(raw.wake_agent);
+    return Object.freeze({ kind: "peer", peer: raw.peer.trim(), ...(wake_agent && { wake_agent }) });
   }
 
   const threadId = raw.threadId ?? raw.thread_id;
@@ -663,19 +671,32 @@ function peerNamesMatch(a, b) {
 /**
  * Check whether an event matches a normalized subscription target.
  *
- * @param {{ kind: string, thread_id?: string, artifact_id?: string, ask_id?: string, peer?: string }} target
+ * @param {import("./client.d.ts").SubscriptionTarget} target
  * @param {Record<string, unknown> | null | undefined} ev
  */
 export function matchesSubscriptionTarget(target, ev) {
   if (!ev || typeof ev !== "object") return false;
+  // Only the session inbox accepts journaled handoffs. Match the exact wire
+  // address or its authenticated key, never a short name or another namespace.
+  if (ev.kind === "thread_state_changed") {
+    return target.kind === "peer" && !!target.wake_agent &&
+      Number.isSafeInteger(ev.seq) && ev.seq > 0 && !!nonEmptyTrimmed(ev.thread_id) &&
+      Array.isArray(ev.deliveries) && ev.deliveries.some((d) =>
+        d?.kind === "wake" && (d.agent === target.peer || d.agent === target.wake_agent));
+  }
   if (typeof ev.kind === "string" && !REPLY_EVENT_KINDS.has(ev.kind)) {
     return false;
   }
   switch (target.kind) {
     case "all":
       return true;
+    case "human_thread":
+      return ev.thread_id === target.thread_id && ev.via === "human" &&
+        (ev.kind === "thread_reply" || ev.kind === "form_answered");
     case "thread":
-      return ev.thread_id === target.thread_id;
+      // A direct message can reference a thread, but belongs to the peer inbox.
+      return ev.thread_id === target.thread_id &&
+        (ev.kind === "thread_reply" || ev.kind === "form_answered" || ev.kind === "artifact_reviewed");
     case "artifact":
       return ev.artifact_id === target.artifact_id;
     case "ask":
@@ -694,7 +715,7 @@ function buildFilterSearchParams(filter, since, timeoutMs) {
   const params = new URLSearchParams();
   if (filter && typeof filter === "object") {
     const target = normalizeSubscriptionTarget(filter);
-    if (target.kind === "thread") params.set("thread_id", target.thread_id);
+    if (target.kind === "thread" || target.kind === "human_thread") params.set("thread_id", target.thread_id);
     if (target.kind === "artifact") params.set("artifact_id", target.artifact_id);
     if (target.kind === "ask") params.set("ask_id", target.ask_id);
     if (target.kind === "peer") params.set("peer", target.peer);
@@ -737,7 +758,7 @@ export class PostboxWatcher extends EventEmitter {
     super();
     this.#baseUrl = options.baseUrl;
     this.#token = options.token ?? null;
-    this.#selfPrincipal = options.selfPrincipal ?? null;
+    this.#selfPrincipal = normalizeSelfSet(options.selfPrincipal);
     this.#backoff = options.backoff ?? DEFAULT_BACKOFF;
     this.#filter = options.filter ? normalizeSubscriptionTarget(options.filter) : null;
     this.#initialSince =
@@ -882,8 +903,13 @@ export class PostboxWatcher extends EventEmitter {
   }
 
   #matchesReply(entry, payload) {
-    return entry.state.phase === "Active" && matchesSubscriptionTarget(entry.target, payload) &&
-      !matchesSelfIdentity(payload.actor, this.#selfPrincipal) &&
+    if (entry.state.phase !== "Active" || !matchesSubscriptionTarget(entry.target, payload)) return false;
+    // A supplied or restored inbox target cannot add another identity to this session.
+    if (payload.kind === "thread_state_changed" &&
+        (!this.#selfPrincipal.has(entry.target.peer) || !this.#selfPrincipal.has(entry.target.wake_agent))) {
+      return false;
+    }
+    return !matchesSelfIdentity(payload.actor, this.#selfPrincipal) &&
       !matchesSelfIdentity(payload.from, this.#selfPrincipal);
   }
 
@@ -925,7 +951,9 @@ export class PostboxWatcher extends EventEmitter {
     // A reset replaces the signal. Ignore any result from the old journal.
     while (entry.replay.phase === "Replaying" && entry.state.phase === "Active") {
       const params = buildFilterSearchParams(entry.target, entry.replay.after, 1);
-      params.set("replies_only", "true");
+      // The hub excludes handoffs from replies_only. The peer filter itself
+      // limits inbox replay to direct messages, failed asks and addressed wakes.
+      if (entry.target.kind !== "peer" || !entry.target.wake_agent) params.set("replies_only", "true");
       const url = new URL("/api/wait?" + params, this.#baseUrl);
       let result;
       try {

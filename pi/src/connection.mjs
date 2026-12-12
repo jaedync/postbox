@@ -48,7 +48,7 @@ export function computeBackoffDelay(attempt, backoff = DEFAULT_BACKOFF) {
   return Math.min(base * 2 ** exponent, max);
 }
 
-function normalizeSelfSet(selfPrincipal) {
+export function normalizeSelfSet(selfPrincipal) {
   const set = new Set();
   if (typeof selfPrincipal === "string" && selfPrincipal.length > 0) {
     set.add(selfPrincipal);
