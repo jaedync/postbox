@@ -4,106 +4,284 @@
   "invariants": [
     "claimExclusivity",
     "humanAuthorityOnly",
-    "noStaleConsent",
     "antiStormBounded",
-    "stateConsistency"
+    "stateConsistency",
+    "postPreservesThread",
+    "settleIdempotent",
+    "answersRouted"
   ],
-  "syncCommit": "f46f1635f293",
+  "syncCommit": "a1057cc2566f264f3ae96974494418883a2d1d63",
   "covers": [
     {
       "path": "crates/postbox-core/src/machine.rs",
-      "what": "ThreadState, Principal, SubMode, Command, apply"
+      "what": "ThreadState, Principal, SubMode, Command, ThreadRecord::new, apply and dispatch_deliveries"
+    },
+    {
+      "path": "crates/postbox-core/tests/support/mod.rs",
+      "what": "Test projections of a post and an active form answer at the current clock, not implicit store ticks or server delivery"
+    },
+    {
+      "path": "crates/postbox-core/tests/formal_conformance.rs",
+      "what": "Opening fixtures, command mapping and ITF replay"
     }
   ],
   "checks": [
     {
       "name": "faithful",
-      "why": "Verify all five core safety invariants across every interleaving within bounds.",
+      "why": "Check all seven safety invariants for every enabled order of events within bounds.",
       "expect": "pass"
+    },
+    {
+      "name": "mutant-post-clears-gate",
+      "base": "faithful",
+      "mirrors": "The projection of append_message at postbox-store/src/lib.rs:747-793 resets the pending gate",
+      "replace": [
+        {
+          "from": "update(rec, author, Posted)",
+          "to": "update({ ...rec, approval_pending: false }, author, Posted)"
+        }
+      ],
+      "expect": {
+        "violates": "postPreservesThread"
+      }
     },
     {
       "name": "mutant-skip-cas-claim",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs without phase == WaitingAgent CAS guard on AgentClaim",
+      "mirrors": "machine.rs:306-320 grants another claim while Working",
       "replace": [
         {
-          "from": "phase == \"waiting_agent\",\n    target == \"any\" or target == a,",
-          "to": "phase == \"waiting_agent\" or phase == \"working\","
+          "from": "if (rec.phase == WaitingAgent and (rec.target == \"any\" or rec.target == a))",
+          "to": "if (rec.phase == Working or rec.target == \"any\" or rec.target == a)"
         }
       ],
-      "expect": { "violates": "claimExclusivity" }
+      "expect": {
+        "violates": "claimExclusivity"
+      }
+    },
+    {
+      "name": "mutant-ignore-claim-target",
+      "base": "faithful",
+      "mirrors": "machine.rs:307-308 omits the target match before granting a lease",
+      "replace": [
+        {
+          "from": "rec.phase == WaitingAgent and (rec.target == \"any\" or rec.target == a)",
+          "to": "rec.phase == WaitingAgent"
+        }
+      ],
+      "expect": {
+        "violates": "claimExclusivity"
+      }
+    },
+    {
+      "name": "mutant-foreign-settle",
+      "base": "faithful",
+      "mirrors": "machine.rs:371-383 omits the ownership match on a working AgentSettle",
+      "replace": [
+        {
+          "from": "(rec.phase == Working and rec.owner == a) or rec.phase == Settled",
+          "to": "rec.phase == Working or rec.phase == Settled"
+        }
+      ],
+      "expect": {
+        "violates": "claimExclusivity"
+      }
     },
     {
       "name": "mutant-agent-settles-pending-approval",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs without !approval_pending guard on AgentSettle",
+      "mirrors": "machine.rs:371-378 skips the pending gate check on AgentSettle",
       "replace": [
         {
-          "from": "owner == a,\n    not(approval_pending),\n    phase' = \"settled\",",
-          "to": "owner == a,\n    phase' = \"settled\","
+          "from": "else if (rec.approval_pending) attempt(rec, Agent(a), Settle, ApprovalPending)",
+          "to": ""
         }
       ],
-      "expect": { "violates": "humanAuthorityOnly" }
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
     },
     {
-      "name": "mutant-reask-keeps-stale-consent",
+      "name": "mutant-claim-drops-gate",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs AgentAskHuman without clearing approved_by",
+      "mirrors": "machine.rs:309-312 resets the gate on a successful claim",
       "replace": [
         {
-          "from": "approval_pending' = true,\n    approved_by' = \"\",",
-          "to": "approval_pending' = true,\n    approved_by' = approved_by,"
+          "from": "phase: Working, owner: a, target: \"\",",
+          "to": "phase: Working, owner: a, target: \"\", approval_pending: false,"
         }
       ],
-      "expect": { "violates": "noStaleConsent" }
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
+    },
+    {
+      "name": "mutant-stale-approval",
+      "base": "faithful",
+      "mirrors": "machine.rs:356-364 keeps the previous stamp when opening a new gate",
+      "replace": [
+        {
+          "from": "approval_pending: true, approved_by: \"\"",
+          "to": "approval_pending: true, approved_by: rec.approved_by"
+        }
+      ],
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
     },
     {
       "name": "mutant-allow-self-wake",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs without p != sender self-wake filter in AgentHandoff",
+      "mirrors": "machine.rs:246 omits the sender filter in dispatch_deliveries",
       "replace": [
         {
-          "from": "p != a and (next_target == \"any\" or next_target == p)",
-          "to": "next_target == \"any\" or next_target == p"
+          "from": "sender != Agent(p) and (dest == \"any\" or dest == p)",
+          "to": "dest == \"any\" or dest == p"
         }
       ],
-      "expect": { "violates": "antiStormBounded" }
+      "expect": {
+        "violates": "antiStormBounded"
+      }
     },
     {
       "name": "mutant-skip-hop-cap",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs without hop_count < MAX_HOPS guard in AgentHandoff",
+      "mirrors": "machine.rs:240 allows an agent wake after the hop cap",
       "replace": [
         {
-          "from": "val can_wake_hop = hop_count < MAX_HOPS",
+          "from": "val can_wake_hop = human or old.hop_count < MAX_HOPS",
           "to": "val can_wake_hop = true"
         }
       ],
-      "expect": { "violates": "antiStormBounded" }
+      "expect": {
+        "violates": "antiStormBounded"
+      }
     },
     {
       "name": "mutant-keep-owner-on-expire",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs forgetting to clear owner on lease expiry in Tick",
+      "mirrors": "machine.rs:448-452 leaves an expired lease in place on Tick",
       "replace": [
         {
-          "from": "owner' = if (lease_exp) \"\" else owner,",
-          "to": "owner' = owner,"
+          "from": "owner: if (expired) \"\" else rec.owner,",
+          "to": "owner: rec.owner,"
         }
       ],
-      "expect": { "violates": "claimExclusivity" }
+      "expect": {
+        "violates": "claimExclusivity"
+      }
     },
     {
       "name": "mutant-keep-wake-on-snooze-end",
       "base": "faithful",
-      "mirrors": "crates/postbox-core/src/machine.rs forgetting to clear wake_at when snooze ends in Tick",
+      "mirrors": "machine.rs:453-455 leaves a snooze deadline after wake on Tick",
       "replace": [
         {
-          "from": "wake_at' = if (snooze_wake) 0 else wake_at,",
-          "to": "wake_at' = wake_at,"
+          "from": "wake_at: if (woke) 0 else rec.wake_at",
+          "to": "wake_at: rec.wake_at"
         }
       ],
-      "expect": { "violates": "stateConsistency" }
+      "expect": {
+        "violates": "stateConsistency"
+      }
+    },
+    {
+      "name": "mutant-commit-human-retry",
+      "base": "faithful",
+      "mirrors": "machine.rs:427-438 commits a repeated HumanSettle instead of returning InvalidState",
+      "replace": [
+        {
+          "from": "attempt(rec, Human, Settle, InvalidState)",
+          "to": "update(humanClose(rec), Human, Settle)"
+        }
+      ],
+      "expect": {
+        "violates": "settleIdempotent"
+      }
+    },
+    {
+      "name": "mutant-commit-agent-retry",
+      "base": "faithful",
+      "mirrors": "machine.rs:371-383 returns an unchanged Ok on a repeated AgentSettle",
+      "replace": [
+        {
+          "from": "attempt(rec, Agent(a), Settle, NotActiveOwner)",
+          "to": "update(rec, Agent(a), Settle)"
+        }
+      ],
+      "expect": {
+        "violates": "settleIdempotent"
+      }
+    },
+    {
+      "name": "mutant-drop-answer-handoff",
+      "base": "faithful",
+      "mirrors": "artifacts_api.rs:608-625 omits HumanHandoff after HumanApprove",
+      "replace": [
+        {
+          "from": "val route = (rec.phase == Inbox or rec.approval_pending) and decided.phase != Working",
+          "to": "val route = rec.phase == Inbox and not(rec.approval_pending)"
+        }
+      ],
+      "expect": {
+        "violates": "answersRouted"
+      }
+    },
+    {
+      "name": "mutant-approve-declined-answer",
+      "base": "faithful",
+      "mirrors": "artifacts_api.rs:588-606 treats a declined confirm as affirmative",
+      "replace": [
+        {
+          "from": "val consent = answer == Accept and rec.approval_pending",
+          "to": "val consent = rec.approval_pending"
+        }
+      ],
+      "expect": {
+        "violates": "answersRouted"
+      }
+    },
+    {
+      "name": "mutant-settle-grants-consent",
+      "base": "faithful",
+      "mirrors": "HumanSettle grants consent",
+      "replace": [
+        {
+          "from": "else update(humanClose(rec), Human, Settle)",
+          "to": "else update({ ...humanClose(rec), approved_by: \"human\" }, Human, Settle)"
+        }
+      ],
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
+    },
+    {
+      "name": "mutant-retain-revoked-consent",
+      "base": "faithful",
+      "mirrors": "HumanRevoke keeps the old approval",
+      "replace": [
+        {
+          "from": "update({ ...rec, approved_by: \"\" }, Human, Revoked)",
+          "to": "update(rec, Human, Revoked)"
+        }
+      ],
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
+    },
+    {
+      "name": "mutant-answer-grants-consent",
+      "base": "faithful",
+      "mirrors": "HumanAnswer grants consent",
+      "replace": [
+        {
+          "from": "approved_by: \"\" }, Human, PlainAnswer",
+          "to": "approved_by: \"human\" }, Human, PlainAnswer"
+        }
+      ],
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
     }
   ],
   "traces": {
@@ -113,10 +291,25 @@
     "steps": 25,
     "seed": "0x5eed",
     "witnesses": [
+      "witnessPostDuringGate",
       "witnessLeaseExpired",
+      "witnessLeaseExtended",
+      "witnessReclaimed",
+      "witnessBusyClaim",
+      "witnessBlockedSettle",
+      "witnessAgentRetry",
+      "witnessHumanRetry",
       "witnessSnoozeWoke",
       "witnessHumanApproved",
-      "witnessHopCapReached"
+      "witnessHopCapReached",
+      "witnessReasked",
+      "witnessAccepted",
+      "witnessDeclined",
+      "witnessAcceptedDuringLease",
+      "witnessGateWithOwner",
+      "witnessAgentSettledWithHops",
+      "witnessPlainAnswer",
+      "witnessRevoked"
     ]
   }
 }

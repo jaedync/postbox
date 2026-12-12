@@ -1,7 +1,7 @@
 //! Explicit thread state machine, atomic claim leases, human-authority trust
 //! boundary, and anti-storm subscription dispatch.
 //!
-//! Mirrors `formal/thread-engine/postbox.qnt` 1-to-1.
+//! `formal/thread-engine/postbox.qnt` models the bounded transitions.
 
 use std::collections::BTreeMap;
 
@@ -315,7 +315,9 @@ pub fn apply(
             next.digests_sent.entry(agent.clone()).or_insert(0);
         }
         Command::AgentClaim { agent } => match &current.state {
-            ThreadState::WaitingAgent { target } if target.matches(agent) => {
+            ThreadState::WaitingAgent { target }
+                if target.matches(agent) && cfg.lease_ttl > 0 && current.clock < u64::MAX =>
+            {
                 next.state = ThreadState::Working {
                     owner: agent.clone(),
                     lease_until: current.clock.saturating_add(cfg.lease_ttl),
@@ -365,9 +367,11 @@ pub fn apply(
         Command::AgentAskHuman { agent } => match &current.state {
             ThreadState::Working { owner, .. } if owner == agent => {
                 next.state = ThreadState::Inbox;
-                next.approval.pending = true;
-                // A new gate needs new consent: never carry an earlier approval forward.
-                next.approval.approved_by = None;
+                // A previous answer belongs to the previous request.
+                next.approval = ApprovalState {
+                    pending: true,
+                    approved_by: None,
+                };
             }
             _ => {
                 return Err(TransitionError::NotActiveOwner {
