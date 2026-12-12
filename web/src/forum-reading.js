@@ -1,7 +1,6 @@
-// The hub orders messages by time and insertion. Reverse both parts together,
-// without changing the array used for receipts, replay or latest-message cursors.
+// The topic list and activity feed use the reverse of conversation order.
 export function newestFirst(rows) {
-  return [...rows].sort((a,b) => a.at - b.at).reverse();
+  return [...rows].sort(byTime).reverse();
 }
 
 export function arrivals(previous, current) {
@@ -17,55 +16,61 @@ export function nextReading(state, following, count = 0) {
   return { tag: 'Reading', count: before + count };
 }
 
-const post = ':scope > article[data-timeline-key]';
-const streamSelector = '.agent-forum-stream, #forum-stream, .agents-feed-wrap .exchange-stream';
-const bodySelector = '.forum-post-body, .agent-forum-post-body, .exchange-body';
-const editorSelector = '.agent-forum-input, #reply-text';
-const readings = new WeakMap();
-
-function atLatest(stream, pane) {
-  // Ignore subpixel rounding at the top of a kinetic scroll.
-  return stream.getBoundingClientRect().top >= pane.getBoundingClientRect().top - 2;
+export function byTime(a, b) {
+  return a.at - b.at || (a.ordinal ?? 0) - (b.ordinal ?? 0);
 }
 
-function visibleAnchor(stream, pane) {
-  const frame = pane.getBoundingClientRect();
-  const editor = pane.querySelector(editorSelector);
-  const visible = node => {
-    const r = node.getBoundingClientRect();
-    return r.bottom > frame.top && r.top < frame.bottom;
-  };
-  if (editor && visible(editor) && editor === document.activeElement) return editor;
-  if (atLatest(stream, pane)) return null;
-  // Measure the text, not the group heading. A new post from the same writer
-  // moves the name to the new group head without moving the reader's text.
-  for (const item of stream.children) {
-    if (!item.hidden && visible(item)) return item.querySelector(bodySelector) || item;
+const streams = '.agent-forum-stream, #forum-stream, .agents-feed-wrap .exchange-stream';
+const readings = new WeakMap();
+const isFeed = stream => Boolean(stream.closest('.agents-feed-wrap'));
+const scroller = (pane, stream) => isFeed(stream) ? pane : stream;
+const atLatest = (pane, stream) => isFeed(stream)
+  ? stream.getBoundingClientRect().top >= pane.getBoundingClientRect().top - 2
+  : stream.scrollHeight - stream.clientHeight - stream.scrollTop <= 2;
+
+function latestFirst(stream) {
+  const nodes = Array.from(stream.querySelectorAll(':scope > article[data-timeline-key]'));
+  return isFeed(stream) ? nodes : nodes.reverse();
+}
+
+function showLatest(pane, stream) {
+  if (isFeed(stream)) {
+    pane.scrollTop += stream.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12;
+  } else {
+    stream.scrollTop = stream.scrollHeight;
   }
-  return editor && visible(editor) ? editor : null;
 }
 
 export function captureReading(pane) {
-  const stream = pane.querySelector(streamSelector);
+  const stream = pane.querySelector(streams);
   if (!stream || pane.hidden) return null;
-  const anchor = visibleAnchor(stream, pane);
-  return {
-    stream, anchor, y: anchor?.getBoundingClientRect().top,
+  const frame = scroller(pane, stream);
+  const following = atLatest(pane, stream);
+  const top = frame.getBoundingClientRect().top;
+  let anchor = null;
+  if (!following) {
+    for (const item of stream.children) {
+      if (!item.hidden && item.getBoundingClientRect().bottom > top) {
+        anchor = item.querySelector('.forum-post-body, .agent-forum-post-body, .exchange-body') || item;
+        break;
+      }
+    }
+  }
+  return {stream, frame, following, anchor,
+    y: anchor?.getBoundingClientRect().top,
     key: anchor?.closest('[data-timeline-key]')?.dataset.timelineKey,
-    following: !anchor && atLatest(stream, pane),
-    previous: stream.dataset.loading === 'true' ? null :
-      Array.from(stream.querySelectorAll(post), item => item.dataset.timelineKey),
+    previous: stream.dataset.loading === 'true' ? null : latestFirst(stream).map(n => n.dataset.timelineKey),
   };
 }
 
-function restoreAnchor(pane, before) {
+function restoreAnchor(before) {
   let node = before.anchor;
   if (!node) return;
   if (!node.isConnected && before.key) {
     const replacement = Array.from(before.stream.children).find(el => el.dataset.timelineKey === before.key);
-    node = replacement?.querySelector(bodySelector) || replacement;
+    node = replacement?.querySelector('.forum-post-body, .agent-forum-post-body, .exchange-body') || replacement;
   }
-  if (node?.isConnected) pane.scrollTop += node.getBoundingClientRect().top - before.y;
+  if (node?.isConnected) before.frame.scrollTop += node.getBoundingClientRect().top - before.y;
 }
 
 function showPending(pane, stream, state) {
@@ -83,8 +88,9 @@ function showPending(pane, stream, state) {
     const jump = document.createElement('button');
     jump.className = 'btn btn-primary new-posts';
     jump.type = 'button';
+    jump.dataset.direction = isFeed(stream) ? 'up' : 'down';
     jump.addEventListener('click', () => {
-      pane.scrollTop += stream.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12;
+      showLatest(pane,stream);
       stream.tabIndex = -1;
       stream.focus({ preventScroll: true });
       showPending(pane, stream, nextReading(state, true));
@@ -97,8 +103,8 @@ function showPending(pane, stream, state) {
 }
 
 export function resumeAtLatest(pane) {
-  const stream = pane.querySelector(streamSelector);
-  if (!stream || !readings.get(stream)?.count || !atLatest(stream, pane)) return false;
+  const stream = pane.querySelector(streams);
+  if (!stream || !readings.get(stream)?.count || !atLatest(pane, stream)) return false;
   showPending(pane, stream, nextReading(readings.get(stream), true));
   return true;
 }
@@ -108,21 +114,23 @@ export function readingHistory(stream) {
 }
 
 export function finishReading(pane, before) {
-  if (!before || !before.stream.isConnected || pane.hidden) {
+  const stream = pane.querySelector(streams);
+  if (!before || before.stream !== stream || pane.hidden) {
     document.querySelector('.post-catchup')?.remove();
+    if (stream && !isFeed(stream)) showLatest(pane, stream);
     return;
   }
-  const {stream, following, previous} = before;
-  const nodes = [...stream.querySelectorAll(post)];
-  const added = arrivals(previous, nodes.map(n => n.dataset.timelineKey));
-  const state = nextReading(readings.get(stream) || {tag:'Following'}, following, added.length);
+  const nodes = latestFirst(stream);
+  const added = arrivals(before.previous, nodes.map(n => n.dataset.timelineKey));
+  const state = nextReading(readings.get(stream) || {tag:'Following'}, before.following, added.length);
   showPending(pane, stream, state);
-  restoreAnchor(pane, before);
-  if (!following || !added.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  // Only animate the visible edge of a burst. Replacing a reaction is not a new post.
-  const bottom = pane.getBoundingClientRect().bottom;
+  if (!before.following) restoreAnchor(before);
+  else if (!isFeed(stream)) showLatest(pane, stream);
+  if (!before.following || !added.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const frame = before.frame.getBoundingClientRect();
   for (const node of nodes.slice(0, Math.min(3, added.length))) {
-    if (node.getBoundingClientRect().top >= bottom) break;
+    const r = node.getBoundingClientRect();
+    if (r.bottom <= frame.top || r.top >= frame.bottom) break;
     node.classList.add('post-arrived');
     node.addEventListener('animationend', () => node.classList.remove('post-arrived'), {once:true});
   }

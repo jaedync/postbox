@@ -183,10 +183,10 @@ test('Agents and Mail receive the same live replies without replacing a pending 
     await stream.getByText(text, {exact:true}).waitFor();
     assert.equal(await input.inputValue(), 'Hold the next change.');
   }
-  assert.equal(await stream.locator('.agent-forum-post-body').first().innerText(), 'Second report');
+  assert.equal(await stream.locator('.agent-forum-post-body').last().innerText(), 'Second report');
   await page.getByRole('button',{name:'Open in Mail'}).click();
   const reply = page.locator('.forum-composer textarea');
-  assert.equal(await page.locator('.forum-post-body').first().innerText(),'Second report');
+  assert.equal(await page.locator('.forum-post-body').last().innerText(),'Second report');
   assert.equal(await reply.inputValue(), 'Hold the next change.');
   await page.locator('.forum-composer button[type=submit]').click();
   for (const text of ['First report', 'Second report', 'Hold the next change.']) {
@@ -217,9 +217,11 @@ test('an incoming burst preserves older text, the draft and the read position', 
   await page.getByRole('radio',{name:'No',exact:true}).check();
   await send();
   for(let i=0;i<18;i++) await post('Report '+i);
-  const latest = page.locator('.forum-post-body').first();
+  const latest = page.locator('.forum-post-body').last();
   await page.locator('.forum-post-body').getByText('Report 17',{exact:true}).waitFor();
   assert.equal(await latest.innerText(),'Report 17');
+  assert.equal(await page.locator('.new-posts').count(), 0);
+  assert.ok(await page.locator('#forum-stream').evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop <= 1));
   const old = page.locator('.forum-post-body').nth(10);
   const initial = await old.evaluate(el=>{
     el.scrollIntoView({block:'center'});
@@ -243,13 +245,16 @@ test('an incoming burst preserves older text, the draft and the read position', 
   assert.equal(await latest.innerText(),data.messages.at(-1).body);
   assert.equal(await jump.count(),0);
   await page.locator('#nav-agents-btn').click();
-  await page.locator('.topic-reply').click();
+  const chat = page.locator('.agent-forum-stream');
+  await chat.getByText(data.messages.at(-1).body,{exact:true}).waitFor();
+  assert.ok(await chat.evaluate(el=>el.scrollHeight>el.clientHeight && el.scrollHeight-el.scrollTop-el.clientHeight<=1));
   const box=page.locator('.agent-forum-input');
   await box.fill('Wait for the survey.');
   const before=await box.evaluate(el=>{el.setSelectionRange(1,5);return el.getBoundingClientRect().top});
   await post('Review complete');
   await page.locator('.agent-forum-post-body').getByText('Review complete',{exact:true}).waitFor();
   assert.equal(await box.inputValue(),'Wait for the survey.');
+  assert.ok(await chat.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=1));
   assert.ok(await box.evaluate((el,y)=>document.activeElement===el && el.selectionStart===1 && el.selectionEnd===5 &&
     Math.abs(el.getBoundingClientRect().top-y)<1,before));
 });

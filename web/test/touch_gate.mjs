@@ -317,7 +317,7 @@ async function run(browser, profile, out) {
     if (narrow) await press('.forum-topic-row[data-thread-id="review-0"]');
     await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
     const roster = page.locator('.topic-roster > summary');
-    assert.match(await roster.innerText(), /1 contributor\b/);
+    assert.match(await roster.innerText(), /1 of 1 online/);
     await press('.topic-roster > summary');
     metric.topic = await page.locator(".agent-forum-participants [data-profile-handle]").evaluateAll((nodes) => {
       const rects = nodes.map((el) => el.getBoundingClientRect());
@@ -340,7 +340,10 @@ async function run(browser, profile, out) {
       window.originalInput = el;
       return document.querySelector("#detail-pane").scrollTop;
     });
-    assert.ok(initial > 0, "Composer must be below the fold");
+    const history = page.locator('.agent-forum-stream');
+    const position = await history.evaluate(el=>({height:el.clientHeight, gap:el.scrollHeight-el.scrollTop-el.clientHeight}));
+    assert.ok(initial === 0 && position.height >= 96 && position.gap <= 1, 'History scrolls, not the page');
+    check(await input.evaluate(visibleAtCenter), 'Composer must remain visible');
     const counts = {};
     const countRequest = (req) => {
       const pathname = new URL(req.url()).pathname;

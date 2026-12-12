@@ -1785,6 +1785,25 @@ test('an inactive topic uses the latest known server preview during hydration', 
   assert.equal(buildUnifiedForumTopics({threads:[thread]})[0].preview,'New');
 });
 
+test('a late reply moves its exchange to the top and takes the last byline', () => {
+  const raw = [
+    {id:'r',kind:'reply',correlation_id:'link',from_handle:'qa',to_handle:'maps',body:'Verified',at:2},
+    {id:'m',kind:'send',from_handle:'maps',to_handle:'qa',body:'Check the date',at:2},
+    {id:'a',kind:'ask',correlation_id:'link',from_handle:'maps',to_handle:'qa',body:'Check the map',at:1},
+  ];
+  const {items:activity}=normalizeActivityPayload(raw);
+  const [pair]=buildUnifiedForumTopics({activity});
+  assert.equal(pair.lastAuthor,'qa');
+  assert.equal(pair.preview,'Verified');
+  assert.equal(pair.contributors[0].handle,'qa');
+  withForumDOM(({container, walk})=>{
+    renderAgentsWorkspace(container,{mode:'feed', activity});
+    assert.equal(walk(container).find(n=>n.dataset.activityId)?.dataset.activityId,'a');
+    renderAgentsWorkspace(container,{mode:'conversations', activity});
+    assert.deepEqual(walk(container).filter(n=>n.dataset.activityId).map(n=>n.dataset.activityId),['a','m','r']);
+  });
+});
+
 test('current assignment and latest author stay separate in a busy topic', () => {
   withForumDOM(({container,walk})=>{
     const thread={id:'t',title:'Map',owner_handle:'editor',record:{state:{phase:'working'}},
@@ -1847,12 +1866,12 @@ test("a rail stack only counts writers, before and after hydration", () => {
   assert.deepEqual(pair.contributors,[{handle:'worker',via:'agent'}]);
 });
 
-test('same-second posts reverse storage order without mutating the source or using opaque IDs', () => {
+test('same-second posts keep storage order without mutating the source or using opaque IDs', () => {
   withForumDOM(({container,walk})=>{
     const messages = ['z','a','b'].map(id=>({id,created_at:3,author_handle:'team',via:'agent',body:id}));
     renderAgentsWorkspace(container,{threads:[{id:'t',messages}]});
     const posts=walk(container).filter(n=>n.classList.contains('agent-forum-entry'));
-    assert.deepEqual(posts.map(n=>n.dataset.messageId),['b','a','z']);
+    assert.deepEqual(posts.map(n=>n.dataset.messageId),['z','a','b']);
     assert.deepEqual(messages.map(m=>m.id),['z','a','b']);
   });
 });
@@ -1871,14 +1890,14 @@ test("adjacent authors share one heading, without crossing an audit or principal
     assert.equal(all("reaction-trigger-btn").length, 5);
     const input = all("agent-forum-input")[0];
     input.value = "Keep this draft";
-    const second = all("agent-forum-entry").at(-2);
+    const second = all("agent-forum-entry")[1];
     renderAgentsWorkspace(container, {
       ...opts,
       threads: [{ ...thread, messages: messages.slice(1) }, { id: "other", messages: [msg(7, "newer")] }],
     });
     assert.equal(all("agent-forum-input")[0], input, "implicit selection survives reordering");
     assert.equal(input.value, "Keep this draft");
-    assert.equal(all("agent-forum-entry").at(-1), second, "regroup without remounting a message");
+    assert.equal(all("agent-forum-entry")[0], second, "regroup without remounting a message");
     assert.equal(all("agent-forum-author").length, 4);
     renderAgentsWorkspace(container, { ...opts, threads: [{ ...thread, messages: [...messages, msg(86400, "qa")] }] });
     assert.equal(all("agent-forum-author").length, 5, "a new calendar day starts another block");
@@ -1897,8 +1916,8 @@ test("direct messages order replies by the actual speaker's time and do not expo
     ];
     renderAgentsWorkspace(container, { activity, onPostForumReply: () => {} });
     const stream = walk(container).find(n => n.classList.contains("agent-forum-stream"));
-    assert.deepEqual(stream.children.map(n => n.dataset.activityId), ["done", "r", "more", "ask"]);
-    assert.deepEqual(walk(stream).filter(n => n.classList.contains("agent-forum-author")).map(n => n.textContent), ["qa", "docs"]);
+    assert.deepEqual(stream.children.map(n => n.dataset.activityId), ["ask", "more", "r", "done"]);
+    assert.deepEqual(walk(stream).filter(n => n.classList.contains("agent-forum-author")).map(n => n.textContent), ["docs", "qa"]);
     assert.equal(walk(container).some(n => n.classList.contains("agent-forum-input")), false);
   });
 });
@@ -2004,9 +2023,9 @@ test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-acti
     assert.equal(headActions.children[0].textContent, "2 posts");
     assert.deepEqual(
       stream.children.map((c) => c.dataset?.timelineKey),
-      ["msg:m-2", "msg:m-1"],
-      "late history belongs below the newest message",
+      ["msg:m-1", "msg:m-2"],
+      "late history belongs above the newest message",
     );
-    assert.equal(stream.children[0], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
+    assert.equal(stream.children[1], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
   });
 });

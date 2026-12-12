@@ -2,7 +2,7 @@
 // Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
-import { newestFirst } from "./forum-reading.js";
+import { byTime, newestFirst } from "./forum-reading.js";
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
 import { bindReply, canReplyToThread } from "./decisions.js";
@@ -654,6 +654,7 @@ function normalizeRawItem(raw, idx) {
 
   return {
     id: String(raw.id || `act-${idx}`),
+    ordinal: -idx,
     kind,
     at,
     from_handle: fromHandle,
@@ -713,6 +714,7 @@ export function normalizeActivityPayload(raw, fallbackPeers = []) {
       parent.reply = {
         id: item.id,
         at: item.at,
+        ordinal: item.ordinal,
         from_handle: item.from_handle,
         from_via: item.from_via,
         body: item.body,
@@ -790,7 +792,9 @@ export function groupPeerConversations(items, agentHandle = null) {
     }
     convo.items.push(item);
     const itemLatestAt = Math.max(item.at || 0, item.reply?.at || 0);
-    if (itemLatestAt >= convo.lastAt) {
+    const ordinal = (item.reply ?? item).ordinal ?? 0;
+    if (itemLatestAt > convo.lastAt || (itemLatestAt === convo.lastAt && ordinal >= (convo.ordinal ?? -Infinity))) {
+      convo.ordinal = ordinal;
       convo.lastAt = itemLatestAt;
       convo.lastSnippet = stripMarkdownPreview(item.reply?.body || item.body);
       convo.lastAuthor = item.reply?.from_handle || item.from_handle;
@@ -843,7 +847,7 @@ function contributorsOf(thread, messages, items) {
   for (const item of items) {
     if (!isConversationMessage(item)) continue;
     for (const m of [item, item.reply]) {
-      if (m) authors.push({handle:m.from_handle, via:m.from_via || 'agent', at:m.at ?? item.at});
+      if (m) authors.push({handle:m.from_handle, via:m.from_via || 'agent', at:m.at ?? item.at, ordinal:m.ordinal});
     }
   }
   // A summary exists before the first visit, or while newer messages are loading.
@@ -1915,17 +1919,33 @@ function setClassToggle(node, cls, active) {
 
 function renderForumComposer(threadId, getOnPostForumReply) {
   const form = el("form", "agent-forum-composer");
+  form.dataset.threadId = threadId;
   const input = el("textarea", "text-area agent-forum-input");
-  input.rows = 2;
-  input.placeholder = "Reply as owner";
-  input.setAttribute("aria-label", "Reply to thread as owner");
+  input.rows = 1;
+  input.placeholder = "Write a message";
+  input.setAttribute("aria-label", "Message the conversation");
 
-  const foot = el("div", "agent-forum-composer-foot");
+  const row = el("div", "agent-forum-compose-row");
   const errEl = el("span", "agent-forum-composer-error");
   errEl.setAttribute("role", "alert");
 
-  const submitBtn = el("button", "btn btn-primary agent-forum-submit", "Post");
-  submitBtn.type = "submit";
+  const submitBtn = el('button','agent-forum-submit');
+  submitBtn.type = 'submit';
+  submitBtn.setAttribute('aria-label','Send message');
+  const icon = makeBackIcon();
+  icon.setAttribute('width','22');
+  icon.setAttribute('height','22');
+  icon.children[0].setAttribute('d','M12 20V4m-7 7 7-7 7 7');
+  submitBtn.append(icon);
+  const fit = () => {
+    if (!input.style || !input.isConnected) return;
+    const history = form.parentElement?.querySelector('.agent-forum-stream');
+    const bottom = history && history.scrollHeight - history.clientHeight - history.scrollTop <= 2;
+    input.style.height = 'auto';
+    input.style.height = input.scrollHeight + 'px';
+    if (bottom) history.scrollTop = history.scrollHeight;
+  };
+  input.addEventListener('input',fit);
 
   bindReply(form, input, submitBtn, {
     threadId,
@@ -1936,9 +1956,11 @@ function renderForumComposer(threadId, getOnPostForumReply) {
       await post(threadId, text);
     },
     onError: err => { errEl.textContent = err.message || 'Could not send the reply.'; },
+    onSaved: fit,
   });
-  foot.append(errEl, submitBtn);
-  form.append(input, foot);
+  row.append(input, submitBtn);
+  form.append(row, errEl);
+  if (input.value && typeof requestAnimationFrame === 'function') requestAnimationFrame(fit);
   return form;
 }
 
@@ -1946,7 +1968,7 @@ function messageEntry(key, kind, data, at, readers = []) {
   const handle = String(data.author_handle || data.author || data.from_handle || "unknown");
   const via = data.via || data.from_via || (isHumanHandle(handle) ? "human" : "agent");
   return {
-    key, kind, data, at, readers, handle, via,
+    key, kind, data, at, readers, handle, via, ordinal: data.ordinal,
     day: at > 0 ? new Date(at * 1000).toDateString() : null,
     sig: JSON.stringify([data, readers]),
   };
@@ -2031,7 +2053,7 @@ function buildForumTopicTimeline(topic, { threadMessagesById, onLoadThread, cont
       (item.kind === "form_answered" && auditEventKinds.has("form_answered"));
     if (!coveredByAudit) timeline.push({ key, kind: "activity", at, data: item, sig: JSON.stringify(item) });
   }
-  return { timeline: newestFirst(timeline), needsLoad };
+  return { timeline: timeline.sort(byTime), needsLoad };
 }
 
 function reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
@@ -2134,19 +2156,27 @@ function assignmentLabel(thread) {
   return forumStatusLabelForThread(thread);
 }
 
-function updateForumHeading(headMain, topic) {
+function rosterSignature(topic, peers) {
+  return JSON.stringify([topic.title, topic.participants, topic.contributors,
+    assignmentLabel(topic.thread), topic.participants.map(h => peers.get(h)?.status)]);
+}
+
+function updateForumHeading(headMain, topic, peers) {
   const expanded = Boolean(headMain.querySelector?.('.topic-roster')?.open);
   const titleRow = el("div", "agents-stage-title-group");
   titleRow.append(el("h2", "agents-stage-title agent-forum-title", topic.title));
   headMain.replaceChildren(titleRow);
-  if (topic.source !== "thread" || !topic.participants.length) return;
+  if (!topic.participants.length) return;
 
   const roster = el('details', 'topic-roster');
   roster.open = expanded;
   const summary = el('summary', 'topic-roster-toggle');
   const writers = topic.contributors;
   if (writers.length) {
-    summary.append(contributorStack(writers, true), el('span', null, writers.length === 1 ? '1 contributor' : writers.length + ' contributors'));
+    const agents = writers.filter(w=>w.via === 'agent');
+    const online = agents.filter(w=>peers.get(w.handle)?.status === 'online').length;
+    const label = agents.length ? online + ' of ' + agents.length + ' online' : 'Contributors';
+    summary.append(contributorStack(writers, true), el('span', null, label));
   } else {
     summary.append(el('span', null, 'Participants'));
   }
@@ -2161,7 +2191,11 @@ function updateForumHeading(headMain, topic) {
     const name = el("button", "agent-forum-participant-pill", handle);
     name.type = "button";
     name.prepend?.(createAvatarNode(handle, via, 24));
-    if (!writer) name.append(el('span','meta-text', 'Participant'));
+    const status = via === 'human' ? 'human' : peers.get(handle)?.status ?? 'unknown';
+    const labels = { human:'Human', online:'Online', offline:'Offline', stale:'Heartbeat overdue', unknown:'Unknown' };
+    const badge = el('span','topic-presence', labels[status] ?? 'Unknown');
+    badge.dataset.state = status;
+    name.append(badge);
     people.append(tagProfileTrigger(name, handle, via));
   }
   roster.append(summary, people);
@@ -2185,7 +2219,7 @@ function renderForumTopicStage(
 ) {
   const stageHead = el("header", "agents-stage-head agent-forum-head");
   const headMain = el("div", "agent-forum-head-main");
-  updateForumHeading(headMain, topic);
+  updateForumHeading(headMain, topic, peerIndex);
 
   const headActions = el("div", "agent-forum-head-actions");
   const postCountEl = el(
@@ -2200,17 +2234,6 @@ function renderForumTopicStage(
     openBtn.type = "button";
     openBtn.addEventListener("click", () => callbacks.onOpenThread?.(topic.threadId));
     headActions.append(openBtn);
-  }
-
-  if (canReplyToTopic(topic, callbacks)) {
-    const reply = el('button','btn btn-quiet topic-reply','Reply');
-    reply.type = 'button';
-    reply.addEventListener('click', () => {
-      const input = stage.querySelector('.agent-forum-input');
-      input.focus({preventScroll:true});
-      input.closest('form').scrollIntoView({block:'nearest'});
-    });
-    headActions.append(reply);
   }
 
   function layoutHeader(wide) {
@@ -2238,6 +2261,20 @@ function renderForumTopicStage(
     container,
   });
   stage.append(stream);
+  const pin = () => {
+    if (stream.isConnected && stream.dataset.follow === 'true') stream.scrollTop = stream.scrollHeight;
+  };
+  stream.addEventListener('scroll', () => {
+    stream.dataset.follow = String(stream.scrollHeight - stream.clientHeight - stream.scrollTop <= 2);
+  }, { passive:true });
+  stream.dataset.follow = 'true';
+  if (typeof ResizeObserver === 'function') {
+    const size = new ResizeObserver(() => {
+      if (!stream.isConnected) size.disconnect();
+      else pin();
+    });
+    size.observe(stream);
+  }
 
   let composer = null;
   if (canReplyToTopic(topic, callbacks)) {
@@ -2251,7 +2288,7 @@ function renderForumTopicStage(
     topicKey: topic.key,
     layoutHeader,
     headMain,
-    headingSig: JSON.stringify([topic.title, topic.participants, topic.contributors, assignmentLabel(topic.thread)]),
+    headingSig: rosterSignature(topic,peerIndex),
     postCountEl,
     headActions,
     stream,
@@ -2592,7 +2629,9 @@ export function renderAgentsWorkspace(
 
   // 3. Stream Mode
   if (mode === "feed") {
-    patchFeed(st, newestFirst(filterActivityByAgent(activity, selectedAgent)), selectedAgent, peerIndex);
+    const updates = filterActivityByAgent(activity, selectedAgent);
+    updates.sort((a, b) => byTime(b.reply ?? b, a.reply ?? a));
+    patchFeed(st, updates, selectedAgent, peerIndex);
     return;
   }
 
@@ -2661,9 +2700,9 @@ export function renderAgentsWorkspace(
   }
 
   if (resized) ctrl.layoutHeader(wide);
-  const headingSig = JSON.stringify([activeTopic.title, activeTopic.participants, activeTopic.contributors, assignmentLabel(activeTopic.thread)]);
+  const headingSig = rosterSignature(activeTopic,peerIndex);
   if (ctrl.headingSig !== headingSig) {
-    updateForumHeading(ctrl.headMain, activeTopic);
+    updateForumHeading(ctrl.headMain, activeTopic, peerIndex);
     ctrl.headingSig = headingSig;
   }
   const count = activeTopic.postCount;

@@ -18,7 +18,7 @@ import {
   tagProfileTrigger,
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
-import { captureReading, finishReading, newestFirst, readingHistory, resumeAtLatest } from "./forum-reading.js";
+import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
 import { createPaletteController } from "./palette.js";
@@ -911,11 +911,12 @@ async function markActiveThreadRead(thread) {
   if (msgs.length < (thread.message_count || 0)) return;
   const lastId = msgs.at(-1)?.id;
   if (!lastId || document.hidden || mountedDetail?.threadId !== thread.id) return;
-  const post = mountedDetail.stream.querySelector('.forum-post');
+  const post = mountedDetail.stream.querySelector('.forum-post:last-of-type');
   if (!post || post.dataset.messageId !== lastId) return;
   const frame = dom.detailPane.getBoundingClientRect();
   const body = post.querySelector('.forum-post-body').getBoundingClientRect();
-  if (body.bottom <= frame.top || body.top >= frame.bottom) return;
+  const history = mountedDetail.stream.getBoundingClientRect();
+  if (body.bottom <= Math.max(history.top, frame.top) || body.top >= Math.min(history.bottom, frame.bottom)) return;
   const key = thread.id + ':' + lastId;
   if (!thread.unread_for_human && readMarkedFor.has(key)) return;
   readMarkedFor.add(key);
@@ -2492,7 +2493,7 @@ function timelineItemsOfThread(thread) {
       data: ev,
     });
   }
-  return newestFirst(items);
+  return items.sort(byTime);
 }
 
 function messageFooterSig(m, isTrashed) {
@@ -2787,7 +2788,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   }
   surface.append(artifactSlot);
 
-  // Keep the decision and receipt above the newest discussion.
+  // Keep the decision above an independently scrolling discussion.
   const stream = el("section", "forum-stream");
   stream.id = "forum-stream";
   stream.setAttribute("aria-label", "Discussion");
@@ -4222,7 +4223,7 @@ dom.detailPane.addEventListener('scroll', () => {
     const active = activeThreadOf(state);
     if (active?.id === mountedDetail.threadId) void markActiveThreadRead(active);
   }
-}, {passive:true});
+}, {passive:true,capture:true});
 guardScrollTaps(dom.listContent);
 attachPaneResizer();
 
