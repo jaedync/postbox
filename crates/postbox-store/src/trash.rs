@@ -330,8 +330,7 @@ impl Store {
         let current = state_from_columns(t_at, p_at, t_by);
         let _ = transition_trash_state(&current, TrashCommand::Purge { force })?;
 
-        tx.execute("DELETE FROM fts_search WHERE thread_id = ?1", params![thread_id])?;
-        tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        purge_thread_rows(&tx, thread_id)?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,'human',?3,'purge_thread',?4)",
             params![now as i64, thread_id, actor, format!("force={force}")],
@@ -610,8 +609,7 @@ impl Store {
         for (id, t_at, p_at, t_by) in expired_threads {
             let st = state_from_columns(Some(t_at), Some(p_at), t_by);
             if transition_trash_state(&st, TrashCommand::SweepExpired { now }).is_ok() {
-                tx.execute("DELETE FROM fts_search WHERE thread_id = ?1", params![id])?;
-                tx.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
+                purge_thread_rows(&tx, &id)?;
                 purged_threads.push(id);
             }
         }
@@ -655,6 +653,14 @@ impl Store {
             purged_artifacts,
         })
     }
+}
+
+// Artifacts outlive the thread. A stale link would suppress their next journal event.
+fn purge_thread_rows(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    tx.execute("UPDATE artifacts SET thread_id = NULL WHERE thread_id = ?1", params![id])?;
+    tx.execute("DELETE FROM fts_search WHERE thread_id = ?1", params![id])?;
+    tx.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -769,7 +775,7 @@ mod tests {
                     kind: ArtifactKind::Markdown,
                     body: Some("uniquearttwo body".into()),
                     payload: None,
-                    thread_id: None,
+                    thread_id: Some(t1.id.clone()),
                     create_thread: false,
                     thread_slug: None,
                     policy: PublishPolicy::default(),
@@ -836,9 +842,11 @@ mod tests {
         let early = store.sweep_expired_trash(349).unwrap();
         assert!(early.purged_threads.is_empty());
         assert!(early.purged_artifacts.is_empty());
+        assert_eq!(store.get_artifact(&a2.artifact.id, None).unwrap().artifact.thread_id.as_ref(), Some(&t1.id));
 
         let due = store.sweep_expired_trash(350).unwrap();
         assert_eq!(due.purged_threads, vec![t1.id.clone()]);
+        assert!(store.get_artifact(&a2.artifact.id, None).unwrap().artifact.thread_id.is_none());
         assert_eq!(due.purged_artifacts, vec![a1.artifact.id.clone()]);
         assert!(store.list_trash().unwrap().threads.is_empty());
         assert!(store.list_trash().unwrap().artifacts.is_empty());

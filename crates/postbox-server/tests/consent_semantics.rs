@@ -259,6 +259,27 @@ async fn feedback_limit_counts_characters_and_omits_absent_data() {
 }
 
 #[tokio::test]
+async fn artifact_wait_receives_an_answer_after_thread_purge() {
+    let g = gate().await;
+    let (id, rev) = publish(&g, "surviving-form", choice()).await;
+    let path = format!("/api/threads/{}?now=1", g.tid);
+    let (status, body) = req(&g.app, "DELETE", &path, &g.human, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, saved) = answer_at(&g, &id, 0, rev, json!({"decision":"No"})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let seq = saved["event_seq"].as_u64().unwrap();
+    let wait = format!("/api/wait?artifact_id={id}&since={}&timeout_ms=1", seq - 1);
+    let (status, replay) = req(&g.app, "GET", &wait, &g.agent, None).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    let event = &replay["event"];
+    assert_eq!(event["kind"], "form_answered");
+    assert_eq!(event["seq"], seq);
+    assert_eq!(event["artifact_id"], id);
+    assert_eq!(event["answers"], json!({"decision":"No"}));
+    assert!(event["thread_id"].is_null());
+}
+
+#[tokio::test]
 async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction() {
     use postbox_server::events::{DEFAULT_RING_CAPACITY, ResponseEventKind};
     let temp = tempfile::tempdir().unwrap();
