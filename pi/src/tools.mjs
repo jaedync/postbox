@@ -64,6 +64,42 @@ function requireTarget(toolName, obj, field) {
   }
 }
 
+// Hub peers have a wire address. Unix registrations use the broker name,
+// except for hub peers mirrored into the broker with their address as id.
+function peerAddress(peer) {
+  const { address: wire, id, name, machine } = peer ?? {};
+  let address = wire ?? name;
+  if (!wire && typeof id === "string" && id.includes("@")) address = id;
+  if (!wire && !id && typeof name === "string" && !name.includes("@") && typeof machine === "string") {
+    address = `${name}@${machine}`;
+  }
+  if (typeof address !== "string" || !/^[\w.-]+(?:@[\w.-]+)?$/.test(address)) {
+    throw new Error("Invalid Postbox peer address. Refresh postbox_peers.");
+  }
+  return address;
+}
+
+async function resolveHandoff(client, target) {
+  // A canonical principal is already a routing key, not a directory alias.
+  if (target === "any" || /^\S+::[\w.-]+(?:@[\w.-]+)?$/.test(target.agent)) return target;
+  let peers;
+  try {
+    peers = await client.listPeers();
+  } catch (err) {
+    throw new Error(`Cannot verify the target. Retry postbox_peers. ${err.message}`, { cause: err });
+  }
+  const addresses = peers.map(peerAddress);
+  const matches = [...new Set(addresses.filter((addr) =>
+    addr === target.agent || addr.split("@")[0] === target.agent))];
+  if (matches.length !== 1) {
+    const reason = matches.length
+      ? `Ambiguous peer. Choose an address: ${matches.join(", ")}.`
+      : "Unknown peer. Choose an address from postbox_peers.";
+    throw new ToolValidationError("postbox_handoff", reason);
+  }
+  return { agent: matches[0] };
+}
+
 function validateSubscribers(toolName, raw) {
   if (raw === undefined || raw === null) {
     return [];
@@ -475,7 +511,7 @@ export function createPostboxTools(client, options = {}) {
       {
         name: "postbox_peers",
         label: "List Postbox peers",
-        description: "List peers registered on the local Postbox daemon.",
+        description: "List registered Postbox peer addresses and status.",
         parameters: {
           type: "object",
           properties: {},
@@ -487,7 +523,7 @@ export function createPostboxTools(client, options = {}) {
         const text =
           peers.length === 0
             ? "No peers registered."
-            : peers.map((peer) => `${peer.name} (${peer.status}, ${peer.machine})`).join("\n");
+            : peers.map((peer) => `${peerAddress(peer)} (${peer.status})`).join("\n");
         return okResult(text, { peers });
       },
     ),
@@ -562,18 +598,17 @@ export function createPostboxTools(client, options = {}) {
           type: "object",
           properties: {
             thread_id: { type: "string", description: "Thread ID to hand off." },
-            next_target: { description: 'Target agent ID string, { agent: string }, or "any".' },
+            next_target: { description: 'Address from postbox_peers, unique peer name, canonical agent ID, { agent: string }, or "any".' },
           },
           required: ["thread_id", "next_target"],
         },
       },
       client,
       async (p) => {
-        const outcome = await client.sendCommand(p.thread_id, {
-          action: "handoff",
-          next_target: p.next_target,
-        });
-        return okResult(`Handed off thread ${p.thread_id}.`, outcome);
+        const target = await resolveHandoff(client, p.next_target);
+        const outcome = await client.sendCommand(p.thread_id, { action: "handoff", next_target: target });
+        const recipient = target === "any" ? "any agent" : target.agent;
+        return okResult(`Handed off thread ${p.thread_id} to ${recipient}.`, outcome);
       },
     ),
 

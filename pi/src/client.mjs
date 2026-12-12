@@ -813,6 +813,11 @@ export class PostboxWatcher extends EventEmitter {
     }
   }
 
+  /** Refresh exact self identities after the session verifies /api/me. */
+  setSelfPrincipal(identities) {
+    this.#selfPrincipal = normalizeSelfSet(identities);
+  }
+
   /** Journal baseline for new waits. Unlike the stream cursor, this excludes pre-start history. */
   get subscriptionCursor() {
     return this.#subscriptionCursor;
@@ -1228,13 +1233,14 @@ export class PostboxWatcher extends EventEmitter {
  * - Local Unix domain socket (`local.sock`) for sub-10ms local peer RPC.
  * - HTTP + SSE for durable threads, GTD state commands, search, and push events.
  */
-export class PostboxClient {
+export class PostboxClient extends EventEmitter {
   #idleSockets = [];
 
   /**
    * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", requestTimeoutMs?: number, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, credentialsPath?: string | null, env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [options]
    */
   constructor(options = {}) {
+    super();
     const resolved = resolveClientConfig(options);
     this.socketPath = resolved.socketPath;
     this.baseUrl = resolved.baseUrl;
@@ -1508,6 +1514,7 @@ export class PostboxClient {
       }
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
+        if (this.peer !== peer.address) this.canonicalPrincipal = null;
         this.peer = peer.address;
       }
       if (peer && typeof peer.handle === "string" && peer.handle.length > 0) {
@@ -1530,13 +1537,15 @@ export class PostboxClient {
    * Fetch authenticated identity and server-assigned unique handle (`GET /api/me`).
    */
   async whoami() {
+    const peer = this.peer;
     const me = await this.httpJson("GET", "/api/me");
-    if (me && typeof me.handle === "string" && me.handle.length > 0) {
-      this.handle = me.handle;
+    const principal = nonEmptyTrimmed(me?.principal_id);
+    if (!principal || this.peer !== peer || (me.peer !== undefined && me.peer !== peer)) {
+      throw new Error("Postbox identity does not match the current peer.");
     }
-    if (me && typeof me.principal_id === "string" && me.principal_id.length > 0) {
-      this.canonicalPrincipal = me.principal_id;
-    }
+    if (typeof me.handle === "string" && me.handle.length > 0) this.handle = me.handle;
+    this.canonicalPrincipal = principal;
+    this.emit("identity", me);
     return me;
   }
 

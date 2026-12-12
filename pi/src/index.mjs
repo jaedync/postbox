@@ -255,6 +255,7 @@ function transitionLedger(state, d) {
       if (head === null) return;
       delivered.clear();
       for (const rec of active.values()) {
+        if (rec.since > head) rec.since = head;
         if (rec.lastSeq > head) rec.lastSeq = head;
       }
       state.cursor = String(head);
@@ -327,6 +328,43 @@ export function decidePeerReplay({ release, currentPeer, peers }) {
   return "replay";
 }
 
+// Retry once after startup, then on heartbeats. A concurrent whoami tool
+// call can settle the lookup first. Late responses cannot reopen a session.
+function recoverIdentity(client, peer, apply, reportError) {
+  /** @type {"Waiting" | "LookingUp" | "Closed"} */
+  let phase = "Waiting";
+  const verified = (me) => transition("identity", me);
+  function transition(event, value) {
+    if (phase === "Closed") return;
+    if (event === "retry") {
+      if (phase === "LookingUp") return;
+      phase = "LookingUp";
+      void client.whoami().then(verified, (err) => transition("error", err));
+      return;
+    }
+    if (event === "error") {
+      phase = "Waiting";
+      reportError(value);
+      return;
+    }
+    if (event === "identity") {
+      const agent = nonEmptyString(value?.principal_id);
+      if (!agent || (client.peer ?? client.principal) !== peer || (value.peer && value.peer !== peer)) {
+        transition("error", new Error("Postbox identity does not match the current peer."));
+        return;
+      }
+      if (!apply(agent)) {
+        phase = "Waiting";
+        return;
+      }
+    }
+    phase = "Closed";
+    client.off?.("identity", verified);
+  }
+  client.on?.("identity", verified);
+  return { retry: () => transition("retry"), stop: () => transition("stop") };
+}
+
 function askerMatchesPrincipal(asker, principal) {
   if (typeof asker !== "string" || typeof principal !== "string") return false;
   if (asker === principal) return true;
@@ -352,6 +390,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       ? options.heartbeatIntervalMs
       : DEFAULT_HEARTBEAT_INTERVAL_MS;
   let watcher = null;
+  let identityRecovery = null;
   let heartbeatTimer = null;
   let closed = false;
   let sessionStarted = false;
@@ -518,10 +557,32 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const stopWatcher = () => {
+    identityRecovery?.stop();
+    identityRecovery = null;
     if (watcher) {
       watcher.stop();
       watcher = null;
     }
+  };
+
+  const attachInbox = (rec, selfIdentities) => {
+    if (!persist("add", rec)) return;
+    const inbox = attachToWatcher(rec);
+    if (rec.target.wake_agent) return;
+    // Keep direct messages live during an identity outage. Once verified,
+    // replay from the registration boundary, not the latest direct message.
+    identityRecovery = recoverIdentity(client, rec.target.peer, (agent) => {
+      const current = ledger.active.get(rec.key);
+      const target = { ...rec.target, wake_agent: agent };
+      if (!current || !persist("add", { ...rec, target, since: current.lastSeq })) return false;
+      selfIdentities.push(agent);
+      watcher.setSelfPrincipal(selfIdentities);
+      inbox.unsubscribe();
+      watcherIdToKey.delete(inbox.id);
+      attachToWatcher({ ...rec, target, since: current.since });
+      identityRecovery = null;
+      return true;
+    }, reportError);
   };
 
   const enqueue = (wake) => {
@@ -542,6 +603,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     const seq = validSeq(ev?.seq);
     const key = watcherIdToKey.get(sub?.id);
     if (closed || seq === null || (sub && !ledger.active.has(key))) return;
+    // Identity recovery rewinds the inbox for handoffs only. Do not repeat
+    // direct messages, even after they fall out of the delivered-seq cache.
+    const rec = ledger.active.get(key);
+    if (rec?.auto && ev.kind !== "thread_state_changed" && seq <= rec.lastSeq) return;
     if (sub?.once) watcherIdToKey.delete(sub.id);
     options.onReply?.(ev, sub);
     if (ledger.delivered.has(seq)) {
@@ -735,18 +800,25 @@ export default function registerPostboxExtension(pi, options = {}) {
     exportParentPeerEnv();
     sessionStarted = true;
 
+    let wakeAgent = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     if (typeof client.whoami === "function") {
       try {
-        await client.whoami();
-      } catch {
-        // Older local daemons without /api/me remain supported.
+        const me = await client.whoami();
+        wakeAgent = nonEmptyString(me?.principal_id) ?? nonEmptyString(client.canonicalPrincipal) ?? wakeAgent;
+      } catch (err) {
+        // A legacy local daemon has no namespaced identities. A failed hub
+        // lookup, however, must not authorize any handoff until we verify it.
+        if (err?.status !== 404 || client.usesHttpTransport?.() !== false) {
+          wakeAgent = null;
+          reportError(err);
+        }
       }
     }
 
     if (closed) return;
 
     const selfIdentities = [...new Set(
-      [client.canonicalPrincipal, client.peer, client.principal].filter(
+      [wakeAgent, client.peer, client.principal].filter(
         (v) => typeof v === "string" && v.length > 0,
       ),
     )];
@@ -801,15 +873,12 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (autoPeerTarget) {
         const rec = {
           key: `auto-peer:${autoPeerTarget}`,
-          target: normalizeSubscriptionTarget({
-            kind: "peer", peer: autoPeerTarget,
-            wake_agent: nonEmptyString(client.canonicalPrincipal) ?? autoPeerTarget,
-          }),
+          target: normalizeSubscriptionTarget({ kind: "peer", peer: autoPeerTarget, wake_agent: wakeAgent }),
           since: peerSince,
           once: false,
           auto: true,
         };
-        if (persist("add", rec)) attachToWatcher(rec);
+        attachInbox(rec, selfIdentities);
       }
       for (const rec of ledger.active.values()) {
         if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq });
@@ -821,12 +890,16 @@ export default function registerPostboxExtension(pi, options = {}) {
       for (const wake of ledger.pending.values()) enqueue(wake);
     }
     watcher.start();
+    identityRecovery?.retry();
 
     clearHeartbeat();
     const isHttpHub = typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
-    if (isHttpHub) {
+    if (isHttpHub || identityRecovery) {
       heartbeatTimer = setInterval(() => {
         if (closed) return;
+        if (!isHttpHub && !identityRecovery) return clearHeartbeat();
+        identityRecovery?.retry();
+        if (!isHttpHub) return;
         syncSessionDisplayName(lastCtx, { sendHeartbeat: false });
         syncSessionModel(lastCtx, { sendHeartbeat: false });
         sendPeerHeartbeat();

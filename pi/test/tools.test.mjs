@@ -189,6 +189,58 @@ test("tool execute returns structured error payload on validation failure", asyn
   assert.equal(client.calls.length, 0);
 });
 
+test("peer listings and handoffs use the same registered address", async () => {
+  const client = createStubClient();
+  const peer = { address: "worker@desk", name: "worker", machine: "desk", status: "online" };
+  const peers = [peer];
+  client.listPeers = async () => peers;
+  const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));
+  const handoff = (next_target) => tools.get("postbox_handoff").execute("route", { thread_id: "thread", next_target });
+  const listing = await tools.get("postbox_peers").execute("list", {});
+  assert.match(listing.content[0].text, /worker@desk \(online\)/);
+  for (const target of ["worker", { agent: "worker" }, "worker@desk"]) {
+    const result = await handoff(target);
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(client.calls.pop(), ["sendCommand", "thread", { action: "handoff", next_target: { agent: peer.address } }]);
+    assert.match(result.content[0].text, /worker@desk/);
+  }
+  peers.push({ ...peer, address: "worker@lab", machine: "lab" });
+  for (const target of ["worker", { agent: "missing" }, "worker@elsewhere"]) {
+    const result = await handoff(target);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /postbox_peers|worker@desk.*worker@lab/);
+    assert.equal(client.calls.length, 0, "leave the lease intact");
+  }
+  assert.equal((await handoff("worker@lab")).isError, undefined);
+  assert.deepEqual(client.calls.pop()[2].next_target, { agent: "worker@lab" });
+  client.listPeers = async () => { throw new Error("directory unavailable"); };
+  const unavailable = await handoff("worker");
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.content[0].text, /postbox_peers/);
+  assert.equal(client.calls.length, 0);
+  for (const target of ["any", { agent: "team::worker@desk" }]) {
+    assert.equal((await handoff(target)).isError, undefined);
+    assert.deepEqual(client.calls.pop()[2].next_target, target);
+  }
+});
+
+test("a split hub name cannot silently become an unqualified routing key", async () => {
+  const client = createStubClient();
+  client.listPeers = async () => [{ name: "worker", machine: "desk", status: "online" }];
+  const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));
+  const result = await tools.get("postbox_handoff").execute("route", { thread_id: "thread", next_target: "worker" });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(client.calls.at(-1)[2].next_target, { agent: "worker@desk" });
+});
+
+test("a Unix broker peer keeps its registered local name", async () => {
+  const client = createStubClient();
+  const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));
+  const result = await tools.get("postbox_handoff").execute("route", { thread_id: "thread", next_target: "peer-1" });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(client.calls.at(-1)[2].next_target, { agent: "peer-1" });
+});
+
 test("tools dispatch validated requests to PostboxClient", async () => {
   const client = createStubClient();
   const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));
@@ -199,13 +251,13 @@ test("tools dispatch validated requests to PostboxClient", async () => {
 
   const handoffRes = await tools.get("postbox_handoff").execute("c2", {
     thread_id: "thr-1",
-    next_target: "agent-b",
+    next_target: "team::agent-b@desk",
   });
   assert.equal(handoffRes.isError, undefined);
   assert.deepEqual(client.calls[1], [
     "sendCommand",
     "thr-1",
-    { action: "handoff", next_target: { agent: "agent-b" } },
+    { action: "handoff", next_target: { agent: "team::agent-b@desk" } },
   ]);
 
   const askHumanRes = await tools.get("postbox_ask_human").execute("c3", {

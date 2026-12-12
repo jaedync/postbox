@@ -1,14 +1,39 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { PostboxWatcher } from "../src/index.mjs";
-import { sleep, startFakeHub, startInstance, waitUntil } from "./helpers/fake_hub.mjs";
+import registerPostboxExtension, { PostboxWatcher } from "../src/index.mjs";
+import { fakeClient, sleep, startFakeHub, startInstance, waitUntil } from "./helpers/fake_hub.mjs";
 
 const peerMsg = (text, extra = {}) => ({ kind: "peer_message", to: "dev-2", from: "peer-x", text, ...extra });
 const handoff = {
   kind: "thread_state_changed", thread_id: "task", phase: "waiting_agent", actor: "peer-x",
   deliveries: [{ agent: "dev-2", kind: "wake" }],
 };
+
+test("identity recovery continues after two failures without sending HTTP heartbeats on Unix", async (t) => {
+  const hub = await startFakeHub();
+  const client = fakeClient(hub, "dev-2");
+  const hooks = {};
+  let lookups = 0;
+  let heartbeats = 0;
+  client.heartbeat = async () => { heartbeats++; };
+  client.whoami = async () => {
+    if (++lookups <= 2) throw new Error("lookup failed");
+    return { principal_id: "team::dev-2", peer: "dev-2" };
+  };
+  const errors = [];
+  const ext = registerPostboxExtension({
+    registerTool() {}, registerCommand() {}, on(name, fn) { hooks[name] = fn; },
+  }, { client, heartbeatIntervalMs: 25, onError: (err) => errors.push(err.message) });
+  t.after(async () => {
+    await hooks.session_shutdown();
+    await hub.close();
+  });
+  await hooks.session_start({}, { mode: "rpc" });
+  await waitUntil(() => ext.getWatcher().listSubscriptions().some((s) => s.target.wake_agent === "team::dev-2"));
+  assert.deepEqual(errors, ["lookup failed", "lookup failed"]);
+  assert.equal(heartbeats, 0);
+});
 
 test("race: live events during a slow replay are not dropped and arrive in seq order", async () => {
   const hub = await startFakeHub();

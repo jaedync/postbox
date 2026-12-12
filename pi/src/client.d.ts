@@ -2,6 +2,7 @@ import type { EventEmitter } from "node:events";
 import type { BackoffConfig, ConnectionState, DeliveryEvent, WakeableEvent } from "./connection.d.ts";
 
 export interface PeerInfo {
+  readonly address?: string;
   readonly id: string;
   readonly name: string;
   readonly machine: string;
@@ -296,6 +297,7 @@ export declare class PostboxWatcher extends EventEmitter {
   readonly subscriptionCursor: number | null;
   /** Journal head seq from the 408 cursor_reset answer of /api/wait, or null. */
   fetchHeadSeq(): Promise<number | null>;
+  setSelfPrincipal(identities: string | readonly string[] | Set<string>): void;
   start(): void;
   stop(): void;
   subscribe(opts: {
@@ -341,11 +343,20 @@ export interface PostboxClientOptions {
   readonly onWarning?: (msg: string) => void;
 }
 
-export declare class PostboxClient {
+export interface PostboxIdentity {
+  readonly principal_id: string;
+  readonly peer?: string;
+  readonly handle?: string;
+  readonly via?: string;
+  readonly scope?: string;
+}
+
+export declare class PostboxClient extends EventEmitter {
   readonly socketPath: string | null;
   readonly baseUrl: string;
   readonly token: string | null;
   readonly principal: string;
+  canonicalPrincipal: string | null;
   peer: string;
   displayName: string | null;
   model: string | null;
@@ -370,6 +381,7 @@ export declare class PostboxClient {
   heartbeat(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
   heartbeatPeer(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
   disconnect(params?: { peer?: string; name?: string; machine?: string }): Promise<{ status: string; peer: string; failed_asks: number; at: number }>;
+  whoami(): Promise<PostboxIdentity>;
   listPeers(): Promise<PeerInfo[]>;
   send(params: { from?: string; to: string; text: string; threadId?: string }): Promise<RpcOkResponse>;
   pollInbox(peer?: string): Promise<PeerMessage[]>;

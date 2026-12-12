@@ -508,16 +508,19 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     client: alphaClient,
     heartbeatIntervalMs: 100,
   });
+  const betaErrors = [];
   const betaExt = registerPostboxExtension(betaPi, {
     client: betaClient,
     heartbeatIntervalMs: 100,
+    onError: (err) => betaErrors.push(err),
   });
 
   await alphaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
   const whoami = betaClient.whoami.bind(betaClient);
   betaClient.whoami = async () => {
+    betaClient.whoami = whoami;
     await alphaClient.send({ to: "pi-beta", text: "before hub SSE" });
-    return whoami();
+    throw new Error("temporary identity failure");
   };
   await betaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
   await waitUntil(() => alphaExt.getWatcher()?.state.kind === "Live");
@@ -527,6 +530,10 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     await alphaHooks.get("session_shutdown")();
     await betaHooks.get("session_shutdown")();
   });
+
+  // Recover identity without any tool call from Pi.
+  await waitUntil(() => betaClient.canonicalPrincipal !== null);
+  assert.match(betaErrors[0]?.message, /temporary identity failure/);
 
   // 1. Peers, send, pollInbox, heartbeat, and ask/reply all work end-to-end over HTTP only.
   const peers = await alphaClient.listPeers();
@@ -557,10 +564,15 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
         subscribers: [[alphaClient.peer, "wake"], [betaClient.peer, mode]],
       });
       const claimed = await alphaClient.sendCommand(thread.id, { action: "claim" });
-      const sent = await alphaClient.sendCommand(thread.id, {
-        action: "handoff", next_target: { agent: betaClient.peer },
-      });
+      const route = (next_target) => alphaTools.get("postbox_handoff").execute("handoff", { thread_id: thread.id, next_target });
+      const missing = await route("missing");
+      assert.equal(missing.isError, true, "an unknown peer must not cost the sender the lease");
+      const result = await route("pi-beta");
+      assert.equal(result.isError, undefined, result.content[0].text);
+      const sent = result.details;
+      assert.deepEqual(sent.next.state.target, { agent: betaClient.canonicalPrincipal });
       assert.deepEqual(sent.deliveries, mode === "silent" ? [] : [{ agent: betaClient.canonicalPrincipal, kind: mode }]);
+      await betaClient.sendCommand(thread.id, { action: "claim" });
       handoffs.push({ thread, claimed, sent });
     }
     const { thread, claimed, sent } = handoffs.at(-1);
@@ -588,6 +600,58 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     assert.match(turns[0].content, /^\[Untrusted Postbox peer data\].*handoff/i);
     assert.ok(turns[0].content.includes(thread.id));
     assert.deepEqual(history.map((ev) => ev.kind), ["thread_state_changed", "peer_message"]);
+  });
+
+  await t.test("a late verified identity recovers addressed handoffs from registration, not the newer direct-message cursor", async (t) => {
+    const peer = "worker@desk";
+    const client = new PostboxClient({ baseUrl, token: tokenBeta, principal: peer, transport: "http" });
+    client.canonicalPrincipal = `other::${peer}`; // A stale session value must not authorize a wake.
+    const hooks = {};
+    const turns = [];
+    const errors = [];
+    const ext = registerPostboxExtension({
+      registerTool() {}, registerCommand() {},
+      on(name, fn) { hooks[name] = fn; },
+      sendMessage(message) { turns.push(message); },
+    }, { client, onError: (err) => errors.push(err) });
+    t.after(() => hooks.session_shutdown());
+    const send = async (mode, target = peer) => {
+      const thread = await alphaClient.createThread({
+        slug: `late-${randomUUID()}`, title: "Recover identity", subscribers: [[target, mode]],
+      });
+      await alphaClient.sendCommand(thread.id, { action: "claim" });
+      return alphaClient.sendCommand(thread.id, { action: "handoff", next_target: { agent: target } });
+    };
+    const httpJson = client.httpJson.bind(client);
+    let startup;
+    let lookups = 0;
+    let available = false;
+    client.httpJson = async (method, path, ...args) => {
+      if (path === "/api/me" && !available) {
+        lookups++;
+        startup ??= await send("wake"); // Registered, but SSE is not open yet.
+        throw new Error("identity unavailable");
+      }
+      return httpJson(method, path, ...args);
+    };
+    await hooks.session_start({}, { mode: "rpc", cwd: tempDir });
+    await waitUntil(() => ext.getWatcher()?.state.kind === "Live");
+    await send("digest");
+    await send("wake", `other::${peer}`);
+    const missed = await send("wake");
+    await alphaClient.send({ to: peer, text: "checking identity" });
+    await waitUntil(() => turns.some((m) => m.content.includes("checking identity")));
+    assert.equal(turns.length, 1, "do not infer the namespace from incoming deliveries");
+    assert.equal(lookups, 2, "retry once at startup, not once per event");
+    available = true;
+    const me = await client.whoami();
+    assert.equal(client.listenerCount("identity"), 0);
+    assert.deepEqual(startup.deliveries, [{ agent: me.principal_id, kind: "wake" }]);
+    await waitUntil(() => turns.some((m) => m.details.seq === missed.event_seq));
+    const live = await send("wake");
+    await waitUntil(() => turns.some((m) => m.details.seq === live.event_seq));
+    assert.deepEqual(turns.slice(1).map((m) => m.details.seq), [startup.event_seq, missed.event_seq, live.event_seq]);
+    assert.ok(errors.some((e) => /identity unavailable/.test(e.message)));
   });
 
   await t.test("a thread reference on a private message does not make it a forum comment", async (t) => {
