@@ -1,9 +1,9 @@
-//! Thread list hydration: linked artifact metadata and participants on `list_threads`.
+//! Thread list hydration: linked artifact metadata, participants and contributors.
 use std::collections::BTreeMap;
 
 use postbox_artifacts::scanner::PublishPolicy;
 use postbox_artifacts::ArtifactKind;
-use postbox_core::{Command, Config, Principal, ThreadState};
+use postbox_core::{Command, Config, Principal, Target, ThreadState};
 use postbox_store::artifacts::PublishArtifactInput;
 use postbox_store::{Store, ThreadSummary};
 
@@ -45,10 +45,12 @@ fn new_thread_has_no_artifact_metadata_and_serializes_backward_compatible() {
     assert!(row.artifact_id.is_none() && row.artifact_kind.is_none());
     assert!(row.artifact_rev.is_none() && row.artifact_server_rev.is_none());
     assert!(row.participants.is_empty());
+    assert!(t.contributors.is_empty());
     let json = serde_json::to_value(&row).unwrap();
-    for key in ["artifact_kind", "artifact_rev", "artifact_server_rev", "participants"] {
+    for key in ["artifact_kind", "artifact_rev", "artifact_server_rev", "participants", "contributors"] {
         assert!(json.get(key).is_none(), "{key} must be omitted when empty");
     }
+    assert!(serde_json::from_value::<ThreadSummary>(json).unwrap().contributors.is_empty());
 }
 
 #[test]
@@ -65,6 +67,7 @@ fn silent_agent_form_lists_kind_revs_and_primary_sender_without_ownership() {
     let art = store.get_artifact(&res.artifact.id, None).unwrap();
     assert_eq!(row.artifact_server_rev, Some(art.artifact.server_rev));
     assert_eq!(handles(&row), vec!["silent-worker:agent".to_string()]);
+    assert!(serde_json::to_value(&row).unwrap().get("contributors").is_none());
     assert!(row.owner_handle.is_none(), "participation must not imply ownership");
     assert_eq!(row.message_count, 0);
 }
@@ -94,6 +97,7 @@ fn republish_and_answers_advance_revs_and_stale_answer_changes_nothing() {
     let v3 = find(&store, &tid).unwrap();
     assert_eq!(v3.artifact_server_rev, Some(ok.server_rev));
     assert_eq!(v3.artifact_rev, Some(2));
+    assert!(v3.contributors.is_empty(), "neither a publication nor a form answer is a post");
 }
 
 #[test]
@@ -104,11 +108,17 @@ fn authors_claimers_and_readers_become_participants_and_owner_stays_state_based(
     let t = store.create_thread("w", "Work", Store::target_any(), std::iter::empty(), 10).unwrap();
     store.append_message(&t.id, &human, "comment", "please run", 11).unwrap();
     store.apply_command(&t.id, &Command::AgentClaim { agent: "worker-1@host-a".into() }, &worker, 12).unwrap();
+    store.mark_thread_read(&t.id, "reader", "agent", None, 13).unwrap();
     let row = find(&store, &t.id).unwrap();
     let hs = handles(&row);
     assert!(hs.iter().any(|h| h.ends_with(":human")), "{hs:?}");
     assert!(hs.contains(&"worker-1:agent".to_string()), "silent claimer missing: {hs:?}");
+    assert!(hs.contains(&"reader:agent".to_string()), "silent reader missing: {hs:?}");
     assert_eq!(row.owner_handle.as_deref(), Some("worker-1"));
+    assert_eq!(
+        serde_json::to_value(&row.contributors).unwrap(),
+        serde_json::json!([{"handle": "owner", "via": "human"}])
+    );
     // Parity with the timeline participants of the same thread.
     let msgs = store.list_messages_enriched(&t.id, None).unwrap();
     let ev = store.list_thread_audit(&t.id).unwrap();
@@ -117,6 +127,54 @@ fn authors_claimers_and_readers_become_participants_and_owner_stays_state_based(
         assert!(row.participants.contains(&p), "timeline participant {p:?} missing");
     }
     assert_eq!(store.get_thread(&t.id).unwrap().participants, row.participants);
+}
+
+#[test]
+fn contributors_follow_latest_post_time_then_rowid_not_participant_order() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let target = Target::Agent("silent-target".into());
+    let t = store.create_thread("order", "Order", ThreadState::WaitingAgent { target }, [], 10).unwrap();
+    let human = Principal::Human { id: "owner".into() };
+    let a = Principal::Agent { id: "worker-a".into() };
+    let b = Principal::Agent { id: "worker-b".into() };
+    store.upsert_agent_handle("worker-a", Some("editor"), 10).unwrap();
+    store.append_message(&t.id, &b, "comment", "first", 11).unwrap();
+    store.append_message(&t.id, &a, "comment", "second", 12).unwrap();
+    store.append_message(&t.id, &human, "comment", "third", 12).unwrap();
+    store.append_message(&t.id, &b, "comment", "fourth", 12).unwrap();
+    // A backward clock step must not give the editor a newer tie-breaker for time 12.
+    store.append_message(&t.id, &a, "comment", "late insert", 11).unwrap();
+
+    let row = store.list_threads(Some("waiting_agent")).unwrap().pop().unwrap();
+    assert_eq!(row.last_message_preview.as_deref(), Some("fourth"));
+    assert_eq!(handles(&row), ["editor:agent", "owner:human", "worker-b:agent"]);
+    let expected = serde_json::json!([
+        {"handle": "worker-b", "via": "agent"},
+        {"handle": "owner", "via": "human"},
+        {"handle": "editor", "via": "agent"}
+    ]);
+    for summary in [row, store.get_thread(&t.id).unwrap(), find(&store, &t.id).unwrap()] {
+        assert_eq!(serde_json::to_value(summary).unwrap()["contributors"], expected);
+    }
+}
+
+#[test]
+fn contributors_keep_distinct_posting_roles_without_changing_first_seen_participation() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let t = store.create_thread("roles", "Roles", ThreadState::Inbox, [], 10).unwrap();
+    let human = Principal::Human { id: "editor".into() };
+    let agent = Principal::Agent { id: "editor".into() };
+    store.append_message(&t.id, &human, "comment", "first", 11).unwrap();
+    store.append_message(&t.id, &agent, "comment", "second", 12).unwrap();
+    let row = find(&store, &t.id).unwrap();
+    assert_eq!(handles(&row), ["editor:human"]);
+    assert_eq!(
+        serde_json::to_value(row.contributors).unwrap(),
+        serde_json::json!([
+            {"handle": "editor", "via": "agent"},
+            {"handle": "editor", "via": "human"}
+        ])
+    );
 }
 
 #[test]
@@ -140,6 +198,7 @@ fn unregistered_agent_gets_fallback_handle_not_raw_principal_id() {
     store.append_message(&t.id, &anon, "comment", "hi", 11).unwrap();
     let row = find(&store, &t.id).unwrap();
     assert_eq!(handles(&row), vec!["bench-soak:agent".to_string()]);
+    assert_eq!(row.contributors, row.participants);
     assert!(store.append_message(&t.id, &Principal::Public, "comment", "x", 12).is_err());
 }
 

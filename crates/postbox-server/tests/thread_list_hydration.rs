@@ -23,6 +23,28 @@ async fn call(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, 
 }
 
 #[tokio::test]
+async fn thread_creation_reports_only_the_opening_author_when_there_is_a_post() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let token = store.issue_token(&Principal::Human { id: "owner".into() }, "h", 1).unwrap();
+    let app = router(AppState::new(store));
+
+    let empty = json!({"slug": "empty", "title": "Empty"});
+    let (st, created) = call(&app, "POST", "/api/threads", Some(&token), Some(empty)).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(created.get("contributors").is_none(), "{created}");
+
+    let post = json!({"slug": "hello", "title": "Hello", "body": "First post"});
+    let (st, created) = call(&app, "POST", "/api/threads", Some(&token), Some(post)).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["contributors"], json!([{"handle": "owner", "via": "human"}]));
+
+    let (st, threads) = call(&app, "GET", "/api/threads", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let row = threads.as_array().unwrap().iter().find(|t| t["id"] == created["id"]).unwrap();
+    assert_eq!(row["contributors"], created["contributors"]);
+}
+
+#[tokio::test]
 async fn thread_list_hydrates_form_metadata_and_rejects_anonymous() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human_tok = store.issue_token(&Principal::Human { id: "owner".into() }, "h", 1).unwrap();

@@ -4,6 +4,8 @@
 //! `postbox_core::machine::apply`, enforcing atomic CAS claims, human-authority
 //! provenance (`via: human | agent | public`), and FTS5 search synchronization.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use postbox_core::{
@@ -208,9 +210,12 @@ pub struct ThreadSummary {
     pub artifact_server_rev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_handle: Option<String>,
-    /// Unique `{handle, via}` pairs, same rules as the timeline, plus live artifact authors.
+    /// One entry per handle, same rules as the timeline, plus live artifact authors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<ThreadParticipant>,
+    /// Distinct message authors (`handle`, `via`), most recent post first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributors: Vec<ThreadParticipant>,
     #[serde(default)]
     pub message_count: u64,
     #[serde(default)]
@@ -251,6 +256,29 @@ enum SummaryScope<'a> {
     All,
     Phase(&'a str),
     Thread(&'a str),
+}
+
+#[derive(Default)]
+struct SummaryPeople {
+    first_via: BTreeMap<String, String>,
+    last_post: HashMap<(String, String), i64>,
+}
+
+impl SummaryPeople {
+    fn into_lists(self) -> (Vec<ThreadParticipant>, Vec<ThreadParticipant>) {
+        let participants = self
+            .first_via
+            .into_iter()
+            .map(|(handle, via)| ThreadParticipant { handle, via })
+            .collect();
+        let mut posts: Vec<_> = self.last_post.into_iter().collect();
+        posts.sort_unstable_by_key(|(_, position)| Reverse(*position));
+        let contributors = posts
+            .into_iter()
+            .map(|((handle, via), _)| ThreadParticipant { handle, via })
+            .collect();
+        (participants, contributors)
+    }
 }
 
 struct SummaryRow {
@@ -892,6 +920,7 @@ impl Store {
             artifact_server_rev: None,
             owner_handle: None,
             participants: Vec::new(),
+            contributors: Vec::new(),
             message_count: 0,
             unread_for_human: false,
             last_message_preview: None,
@@ -1055,10 +1084,10 @@ impl Store {
         Ok(out)
     }
 
-    /// List live threads with linked artifact metadata and participants.
+    /// List live threads with linked artifact metadata, participants and contributors.
     ///
-    /// Query count is constant in the number of threads: one summary query, one participants
-    /// query, one owner handle query, and one delivery lookup per thread (primary key).
+    /// One summary query, one shared people query, an optional owner handle query,
+    /// and one delivery lookup per thread (primary key).
     pub fn list_threads(&self, phase_filter: Option<&str>) -> Result<Vec<ThreadSummary>, StoreError> {
         match phase_filter {
             Some(p) => self.load_thread_summaries(SummaryScope::Phase(p)),
@@ -1134,7 +1163,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut participants = self.load_participants(filter, bind)?;
+        let mut people = self.load_summary_people(filter, bind)?;
         let mut records = Vec::with_capacity(rows.len());
         let mut owners: Vec<String> = Vec::new();
         for row in &rows {
@@ -1160,8 +1189,10 @@ impl Store {
             let (unread_for_human, last_message_preview) =
                 summarize_last_message(row.last_msg, row.human_read);
             let delivery = self.get_delivery(&row.id)?;
+            let (participants, contributors) = people.remove(&row.id).unwrap_or_default().into_lists();
             out.push(ThreadSummary {
-                participants: participants.remove(&row.id).unwrap_or_default(),
+                participants,
+                contributors,
                 id: row.id,
                 slug: row.slug,
                 title: row.title,
@@ -1204,57 +1235,59 @@ impl Store {
         Ok(out)
     }
 
-    /// Participants of every thread in scope, in one query.
+    /// Participants and contributors of every thread in scope, in one query.
     ///
     /// Sources and first-seen `via` order match `thread_participants` (messages, then audit
     /// actors, then read receipts). Authors of live linked artifacts come last, so a silent
     /// agent that only published a form request is still listed. Participation never sets
     /// `owner_handle`.
-    fn load_participants(
+    ///
+    /// Number posts in timeline order before grouping by author. Independent maxima of
+    /// `created_at` and `rowid` can refer to different posts when the clock moves back.
+    fn load_summary_people(
         &self,
         filter: &str,
         bind: Option<&str>,
-    ) -> Result<std::collections::HashMap<String, Vec<ThreadParticipant>>, StoreError> {
+    ) -> Result<HashMap<String, SummaryPeople>, StoreError> {
         let sql = format!(
-            "SELECT thread_id, via, principal, mapped, src, k FROM (
-                 SELECT m.thread_id AS thread_id, m.via AS via, m.author AS principal,
-                        h.handle AS mapped, 0 AS src, MIN(m.created_at) AS k
+            "WITH posts AS (
+                 SELECT m.thread_id, m.author, m.via, m.created_at,
+                        ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.created_at, m.rowid) AS pos
                  FROM messages m JOIN threads t ON t.id = m.thread_id
-                 LEFT JOIN handles h ON h.principal_id = m.author
-                 WHERE {filter} GROUP BY m.thread_id, m.author, m.via
+                 WHERE {filter}
+             ), authors AS (
+                 SELECT thread_id, author, via, MIN(created_at) AS first_at, MAX(pos) AS last_post
+                 FROM posts GROUP BY thread_id, author, via
+             )
+             SELECT thread_id, via, principal, mapped, src, last_post FROM (
+                 SELECT a.thread_id, a.via, a.author AS principal,
+                        h.handle AS mapped, 0 AS src, a.first_at AS k, a.last_post
+                 FROM authors a LEFT JOIN handles h ON h.principal_id = a.author
                  UNION ALL
-                 SELECT a.thread_id, a.via, a.actor, h.handle, 1, MIN(a.at)
+                 SELECT a.thread_id, a.via, a.actor, h.handle, 1, MIN(a.at), NULL
                  FROM audit a JOIN threads t ON t.id = a.thread_id
                  LEFT JOIN handles h ON h.principal_id = a.actor
                  WHERE {filter} GROUP BY a.thread_id, a.actor, a.via
                  UNION ALL
-                 SELECT r.thread_id, r.via, r.principal_id, r.handle, 2, -r.read_at
+                 SELECT r.thread_id, r.via, r.principal_id, r.handle, 2, -r.read_at, NULL
                  FROM thread_reads r JOIN threads t ON t.id = r.thread_id
                  WHERE {filter}
                  UNION ALL
-                 SELECT ar.thread_id, ar.via, ar.author, h.handle, 3, MIN(ar.created_at)
+                 SELECT ar.thread_id, ar.via, ar.author, h.handle, 3, MIN(ar.created_at), NULL
                  FROM artifacts ar JOIN threads t ON t.id = ar.thread_id
                  LEFT JOIN handles h ON h.principal_id = ar.author
                  WHERE {filter} AND ar.trashed_at IS NULL GROUP BY ar.thread_id, ar.author, ar.via
              ) ORDER BY thread_id, src, k"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let map_row = |r: &rusqlite::Row<'_>| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        };
-        let rows: Vec<(String, String, String, Option<String>, i64)> = match bind {
-            Some(v) => stmt.query_map(params![v], map_row)?.collect::<Result<_, _>>()?,
-            None => stmt.query_map([], map_row)?.collect::<Result<_, _>>()?,
-        };
-        let mut seen: std::collections::HashMap<String, std::collections::BTreeMap<String, String>> =
-            std::collections::HashMap::new();
-        for (thread_id, via, principal, mapped, src) in rows {
+        let mut rows = stmt.query(rusqlite::params_from_iter(bind))?;
+        let mut seen: HashMap<String, SummaryPeople> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let thread_id: String = row.get(0)?;
+            let via: String = row.get(1)?;
+            let principal: String = row.get(2)?;
+            let mapped: Option<String> = row.get(3)?;
+            let src: i64 = row.get(4)?;
             let handle = match (src, mapped.filter(|h| !h.is_empty())) {
                 (_, Some(h)) => h,
                 // Read receipts store their handle in `mapped`; an empty one is skipped like the timeline.
@@ -1265,18 +1298,17 @@ impl Store {
             if handle.is_empty() {
                 continue;
             }
-            seen.entry(thread_id).or_default().entry(handle).or_insert(via);
+            let people = seen.entry(thread_id).or_default();
+            if let Some(position) = row.get::<_, Option<i64>>(5)? {
+                let latest = people
+                    .last_post
+                    .entry((handle.clone(), via.clone()))
+                    .or_default();
+                *latest = (*latest).max(position);
+            }
+            people.first_via.entry(handle).or_insert(via);
         }
-        Ok(seen
-            .into_iter()
-            .map(|(tid, m)| {
-                let list = m
-                    .into_iter()
-                    .map(|(handle, via)| ThreadParticipant { handle, via })
-                    .collect();
-                (tid, list)
-            })
-            .collect())
+        Ok(seen)
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StoreError> {
