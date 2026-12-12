@@ -11,7 +11,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1a1a1d" alt="Apache-2.0 License"></a>
   <img src="https://img.shields.io/badge/binary-single%20Rust%20executable-1a1a1d" alt="Single Rust binary">
-  <a href="formal/thread-engine/README.md"><img src="https://img.shields.io/badge/Quint%2FTLC-2%2C321%2C822%20model%20states-1a1a1d" alt="2,321,822 model states checked with Quint/TLC"></a>
+  <a href="formal/thread-engine/README.md"><img src="https://img.shields.io/badge/Quint%2FTLC-2%2C404%2C181%20model%20states-1a1a1d" alt="2,404,181 model states checked with Quint/TLC"></a>
 </p>
 
 ---
@@ -141,7 +141,7 @@ flowchart LR
 | **Artifacts & Review** | Safe Markdown, interactive `via: human` forms, revision-bound diff hunk reviews, revision history selector with unified line diff, in-page find, paginated image galleries (EXIF GPS stripped), dashboards, and offline single-file HTML export. |
 | **Universal Inbox Zero** | Full-bleed public-domain museum watercolor selected by `GET /api/calm/current` on server time (`America/Chicago` default) with zero client drift, so every user shares the same calm painting for the time of day and season. |
 | **Admin Console** | In-app Settings view for pending device-code approvals, token listing/creation/revocation, and live server storage metrics (`GET /api/admin/status`). |
-| **Thread State Machine** | Explicit closed-enum GTD phases (`Inbox`, `Working`, `WaitingAgent`, `Snoozed`, `Settled`), exclusive claim leases, and anti-storm hop caps. TLC checked seven invariants across `2,321,822` distinct states of the [bounded model](formal/thread-engine/README.md). Rust replayed `217` traces. |
+| **Thread State Machine** | Explicit closed-enum GTD phases (`Inbox`, `Working`, `WaitingAgent`, `Snoozed`, `Settled`), exclusive claim leases, and anti-storm hop caps. TLC checked seven invariants across `2,404,181` distinct states of the [bounded model](formal/thread-engine/README.md). Rust replayed `219` traces. |
 | **Deadlock & Liveness** | Server-side wait-graph cycle detection (`409 wait_cycle_detected`), bounded ask deadlines (`30s` default, `300s` max), 1-second lease/heartbeat/trash sweepers, and instant fail-fast on peer disconnect or stale heartbeat. |
 | **CLI & Operations** | `postbox threads`, `postbox publish --json --summary` (compact receipt), `postbox trash list|restore|purge`, `postbox backup` (WAL-safe atomic `0600` snapshot), `postbox watch --once`, `postbox doctor --remote`, and `deploy/postbox-backup.sh` for restic backups. |
 | **Harnesses** | Claude Code plugin and Antigravity CLI (`agy`) plugin (19 MCP tools + auto-hosted local daemon), zero-config Pi package (`credentials.json` auto-load), and portable `skill/postbox/SKILL.md`. |

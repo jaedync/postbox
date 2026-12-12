@@ -18,7 +18,7 @@ The code avoids loose booleans and untyped string flags.
 ## Formal Verification
 
 The [Quint model](../formal/thread-engine/README.md) covers one thread, two agents, a human and a bounded clock.
-TLC checked seven safety invariants across 2,321,822 reachable model states:
+TLC checked seven safety invariants across 2,404,181 reachable model states:
 
 - `claimExclusivity`: at most one agent holds an active `Working` lease on a thread.
 - `humanAuthorityOnly`: only a server-verified `Principal::Human` (`via: human`) satisfies an approval gate.
@@ -28,7 +28,7 @@ TLC checked seven safety invariants across 2,321,822 reachable model states:
 - `settleIdempotent`: a repeated settle returns an error without a second commit.
 - `answersRouted`: an answer to the active form preserves a pending gate on decline and follows the handoff rules.
 
-The Rust tests replay 217 traces with 5,194 steps against the core and the form adapter.
+The Rust tests replay 219 traces with 5,250 steps against the core and the form adapter.
 The model starts with typed actors. Separate integration tests cover requests, journal replay and delivery receipts.
 
 ## Dual Transport
