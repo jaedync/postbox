@@ -1,15 +1,18 @@
 // Drafts live only in this tab. A different user or a different request must never inherit consent.
 const drafts = new Map();
+let replies = new Map();
 const revisionOf = form => form.artifact_rev ?? form.rev ?? 1;
 const kindOf = field => field.kind ?? field.type;
 
 export function dropDrafts(id) {
-  if (id == null) drafts.clear();
-  else drafts.delete(id);
+  if (id != null) return drafts.delete(id);
+  drafts.clear();
+  replies.clear();
+  replies = new Map();
 }
 
 export function hasDrafts() {
-  return drafts.size > 0;
+  return drafts.size > 0 || replies.size > 0;
 }
 
 export function saveDraft(form, values, feedback = '') {
@@ -39,6 +42,69 @@ const submitTransitions = Object.freeze({
 export function transitionSubmission(mode, event) {
   const transitions = submitTransitions[mode];
   return Object.hasOwn(transitions, event) ? transitions[event] : mode;
+}
+
+// Only a pending send needs a reference to the latest mounted editor. A new
+// edit survives the send even if the user types the same words a second time.
+export function transitionReply(state, event) {
+  const sending = state.tag === 'Sending';
+  switch (event.type) {
+    case 'mount':
+      return sending ? { ...state, editor: event.editor } : state;
+    case 'input':
+      return sending ? { ...state, text: event.value, edited: true } : { tag: 'Editing', text: event.value };
+    case 'submit':
+      if (sending || !state.text.trim()) return state;
+      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor };
+    case 'saved':
+    case 'failed':
+      if (!sending) return state;
+      return { tag: 'Editing', text: event.type === 'saved' && !state.edited ? '' : state.text };
+    default:
+      return state;
+  }
+}
+
+export function bindReply(form, input, button, { threadId, send, onError, onSaved }) {
+  const session = replies;
+  const draft = session.get(threadId) ?? { state: { tag: 'Editing', text: input.value ?? '' } };
+  const sync = event => {
+    if (session !== replies) return;
+    const state = draft.state = transitionReply(draft.state, event);
+    if (input.value !== state.text) input.value = state.text;
+    button.disabled = state.tag === 'Sending' || !state.text.trim();
+    if (!threadId) return;
+    if (state.text.trim() || state.tag === 'Sending') session.set(threadId, draft);
+    else session.delete(threadId);
+  };
+  const editor = { sync, onError, onSaved };
+  const submit = async event => {
+    event.preventDefault();
+    if (session !== replies || draft.state.tag !== 'Editing' || !input.value?.trim()) return;
+    if (input.value !== draft.state.text) sync({ type: 'input', value: input.value });
+    sync({ type: 'submit', editor });
+    try {
+      await send(draft.state.text.trim());
+    } catch (error) {
+      if (session !== replies) return;
+      const current = draft.state.editor;
+      current.sync({ type: 'failed' });
+      current.onError(error ?? new Error('Could not send the reply.'));
+      return;
+    }
+    if (session !== replies) return;
+    const current = draft.state.editor;
+    current.sync({ type: 'saved' });
+    current.onSaved?.();
+  };
+  input.addEventListener('input', () => sync({ type: 'input', value: input.value }));
+  input.addEventListener('keydown', event => {
+    if (!(event.metaKey || event.ctrlKey) || event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    if (!event.repeat) void submit(event);
+  });
+  form.addEventListener('submit', submit);
+  sync({ type: 'mount', editor });
 }
 
 export function canReplyToThread(thread) {

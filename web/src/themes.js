@@ -291,7 +291,54 @@ function defineScheme(raw) {
   });
 }
 
+// The mark shows location, independently of button ink and semantic status.
+export const DEFAULT_FAMILY = 'letterpress';
+const surfaces = Object.freeze({
+  "letterpress-light": { signal: "#bc2d21", rail: "#edeee9", stock: "#f8f9f5", field: "#ffffff", keyline: "#818680" },
+  "letterpress-dark": { signal: "#ff8774", rail: "#121413", stock: "#171918", field: "#242724", keyline: "#7e837e" },
+  "carbon-light": { signal: "#1638cd", rail: "#eff2f5", stock: "#fafbfd", field: "#ffffff", keyline: "#818b9b" },
+  "carbon-dark": { signal: "#91a8ff", rail: "#0f1115", stock: "#13151a", field: "#1a1e26", keyline: "#717b8d" },
+  "cassis-light": { signal: "#981650", rail: "#eeeaf2", stock: "#faf8fb", field: "#ffffff", keyline: "#8f8291" },
+  "cassis-dark": { signal: "#ff9eba", rail: "#161118", stock: "#201a23", field: "#28222a", keyline: "#857789" },
+});
+
 export const BUILTIN_THEMES = Object.freeze([
+  defineScheme({
+    id: "letterpress-light", name: "Letterpress Light", appearance: "light",
+    background: "#fffefa", foreground: "#202421", cursor: "#262b28",
+    selectionBackground: "#e9ebe6", accent: "#262b28",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "letterpress-dark", name: "Letterpress Dark", appearance: "dark",
+    background: "#1c1e1d", foreground: "#f8f6ee", cursor: "#edece4",
+    selectionBackground: "#353935", accent: "#edece4",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "carbon-light", name: "Carbon Light", appearance: "light",
+    background: "#ffffff", foreground: "#16191f", cursor: "#193bc9",
+    selectionBackground: "#e8eeff", accent: "#193bc9",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "carbon-dark", name: "Carbon Dark", appearance: "dark",
+    background: "#16181d", foreground: "#f3f5f8", cursor: "#a6b9ff",
+    selectionBackground: "#242f4d", accent: "#3454e6",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "cassis-light", name: "Cassis Light", appearance: "light",
+    background: "#fffefd", foreground: "#241d29", cursor: "#8e164b",
+    selectionBackground: "#f8e6ed", accent: "#8e164b",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "cassis-dark", name: "Cassis Dark", appearance: "dark",
+    background: "#1c171e", foreground: "#f7f1f4", cursor: "#ffa7bf",
+    selectionBackground: "#482337", accent: "#ffa7bf",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
   defineScheme({
     id: "postmark-light", name: "Postmark Light", appearance: "light",
     background: "#fffdf8", foreground: "#202238", cursor: "#242b49",
@@ -576,6 +623,12 @@ export const BUILTIN_THEME_BY_ID = Object.freeze(
 
 const LICENSE_FAMILY_LABEL_BY_ID = Object.freeze(
   Object.assign(Object.create(null), {
+    "letterpress-light": "Postbox Letterpress",
+    "letterpress-dark": "Postbox Letterpress",
+    "carbon-light": "Postbox Carbon",
+    "carbon-dark": "Postbox Carbon",
+    "cassis-light": "Postbox Cassis",
+    "cassis-dark": "Postbox Cassis",
     "postmark-light": "Postbox Postmark",
     "postmark-dark": "Postbox Postmark",
     "harbor-light": "Postbox Harbor",
@@ -638,6 +691,9 @@ export const BUILTIN_THEME_LICENSES = buildThemeLicenseSummaries(BUILTIN_THEMES)
 
 export const THEME_PAIRS = Object.freeze(
   Object.assign(Object.create(null), {
+    letterpress: Object.freeze({ light: "letterpress-light", dark: "letterpress-dark" }),
+    carbon: Object.freeze({ light: "carbon-light", dark: "carbon-dark" }),
+    cassis: Object.freeze({ light: "cassis-light", dark: "cassis-dark" }),
     postmark: Object.freeze({ light: "postmark-light", dark: "postmark-dark" }),
     harbor: Object.freeze({ light: "harbor-light", dark: "harbor-dark" }),
     honey: Object.freeze({ light: "honey-light", dark: "honey-dark" }),
@@ -806,11 +862,10 @@ export function compileTerminalTheme(rawScheme) {
   const fg3 = ensureContrastDual(mixHex(fg, bg, isDark ? 0.34 : 0.35), bgSubtle, bg, 4.5);
 
   const accentBase = pickAccentColor(scheme);
-  // Postmark uses amber for actions and ink for location. Do not turn text brown
-  // by forcing the action fill to pass a text contrast check on white paper.
-  const postmark = THEME_PAIRS.postmark[scheme.appearance] === scheme.id;
-  const selection = postmark ? scheme.cursor : accentBase;
-  const accentTint = postmark ? scheme.selectionBackground : mixHex(bg, selection, isDark ? 0.15 : 0.10);
+  const roles = Object.hasOwn(surfaces, scheme.id) ? surfaces[scheme.id] : null;
+  const independentSelection = roles || THEME_PAIRS.postmark[scheme.appearance] === scheme.id;
+  const selection = independentSelection ? scheme.cursor : accentBase;
+  const accentTint = independentSelection ? scheme.selectionBackground : mixHex(bg, selection, isDark ? 0.15 : 0.10);
   const accent = ensureContrast(selection, bg, 3.0);
   const accentInk = ensureContrastDual(selection, accentTint, bg, 4.5);
   const { fill: accentFill, onFill: accentOnFill } = pickFillPair(accentBase, bg, isDark);
@@ -843,6 +898,11 @@ export function compileTerminalTheme(rawScheme) {
     name: scheme.name,
     appearance: scheme.appearance,
     colorScheme: scheme.appearance,
+    "--signal": roles?.signal ?? accentInk,
+    "--rail": roles?.rail ?? bgSubtle,
+    "--stock": roles?.stock ?? bg,
+    "--field": roles?.field ?? bg,
+    "--keyline": roles?.keyline ?? ensureContrast(lineStrong, bg, 3.1),
     "--bg": bg,
     "--bg-subtle": bgSubtle,
     "--bg-hover": bgHover,
@@ -1238,6 +1298,7 @@ export function parseTerminalThemeText(text, fallbackName = "Imported Theme") {
 // ---------------------------------------------------------------------------
 
 const ALLOWED_THEME_TOKEN_KEYS = Object.freeze([
+  "--rail", "--stock", "--field", "--keyline", "--signal",
   "--bg",
   "--bg-subtle",
   "--bg-hover",
@@ -1270,7 +1331,7 @@ const STRICT_HEX6_RE = /^#[0-9a-fA-F]{6}$/;
 
 export function resolveActiveTheme({
   mode = "system",
-  presetId = "postmark",
+  presetId = DEFAULT_FAMILY,
   customScheme = null,
   systemPrefersDark = false,
 } = {}) {
@@ -1310,7 +1371,7 @@ export function resolveActiveTheme({
   }
 
   if (!scheme) {
-    const defaultId = THEME_PAIRS.postmark[effectiveAppearance];
+    const defaultId = THEME_PAIRS[DEFAULT_FAMILY][effectiveAppearance];
     scheme = BUILTIN_THEME_BY_ID[defaultId];
     source = "builtin";
   }

@@ -7,6 +7,7 @@ This document lists each third-party component, its upstream source, its copyrig
 
 | Theme Family | Built-In Scheme IDs | License (SPDX) | Copyright / Author | Upstream Repository |
 | --- | --- | --- | --- | --- |
+| Postbox Letterpress, Carbon and Cassis | `letterpress-light`, `letterpress-dark`, `carbon-light`, `carbon-dark`, `cassis-light`, `cassis-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palettes) |
 | Postbox Postmark, Harbor, Honey, Ink and Warm Paper | `postmark-light`, `postmark-dark`, `harbor-light`, `harbor-dark`, `honey-light`, `honey-dark`, `ink-light`, `ink-dark`, `warm-paper-light`, `warm-paper-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palette) |
 | Catppuccin | `catppuccin-latte`, `catppuccin-mocha` | MIT | Copyright (c) 2021 Catppuccin | https://github.com/catppuccin/palette |
 | Tokyo Night | `tokyo-night` | MIT | Copyright (c) 2018-present Enkia | https://github.com/enkia/tokyo-night-vscode-theme |

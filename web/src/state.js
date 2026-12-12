@@ -30,6 +30,19 @@ export function clampListWidth(width) {
   return Math.round(Math.max(MIN_LIST_WIDTH, Math.min(MAX_LIST_WIDTH, num)));
 }
 
+// Two posts can share an updated_at second. A newer local reaction also changes
+// the message array without changing the count. Both views share that array.
+export function acceptsTimeline(expected, latest, messages) {
+  return !!expected && !!latest && expected.id === latest.id && Array.isArray(messages) &&
+    latest.updated_at === expected.updated_at && latest.message_count === expected.message_count &&
+    latest.messages === expected.messages && messages.length >= (latest.message_count ?? 0) &&
+    messages.length >= (latest.messages?.length ?? 0);
+}
+
+export function viewportForWidth(width = 768) {
+  return width >= 1024 ? "split" : width >= 768 ? "tablet" : "phone";
+}
+
 export function normalizeMailFilter(filter) {
   return MAIL_FILTER_SET.has(filter) ? filter : null;
 }
@@ -103,12 +116,12 @@ export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
   return {
     view: { tag: "Mail", filter: "inbox" },
+    viewport: viewportForWidth(overrides.viewportWidth),
     lastMailFilter: "inbox",
     agentsMode: "conversations",
     agentsFilterHandle: null,
     agentsSelectedConversation: null,
     highlightedAgent: null,
-    threadMessagesById: {},
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
     afterSend: { tag: "Idle" },
@@ -118,7 +131,7 @@ export function createInitialState(overrides = {}) {
     theme,
     themePreset: typeof overrides.themePreset === "string" && overrides.themePreset.trim()
       ? overrides.themePreset.trim()
-      : "postmark",
+      : "letterpress",
     customTheme: overrides.customTheme || null,
     listWidth: clampListWidth(overrides.listWidth),
     viewer: null,
@@ -131,6 +144,7 @@ export function createInitialState(overrides = {}) {
     activeThreadId: null,
     selectedIds: [],
     bulkMode: { tag: "Off" },
+    search: {tag:'Idle',query:''},
     searchResults: [],
     demoMode: Boolean(overrides.demoMode),
   };
@@ -623,6 +637,31 @@ export function reduce(state, action) {
       );
     }
 
+    case "VIEWPORT_CHANGED": {
+      if (!Number.isFinite(action.width) || action.width <= 0) return state;
+      const viewport = viewportForWidth(action.width);
+      if (viewport === state.viewport) return state;
+      const next = { ...state, viewport, drawerOpen: false };
+      if (viewport === "split" && state.view.tag === "Thread") {
+        // In split mode the list is live, not a backdrop to a Thread view.
+        const active = activeThreadOf(state);
+        const id = state.view.id;
+        const filter = active && !heldThreadId(state) && !visibleThreads(state).some(t => t.id === id)
+          ? mailFilterOfThread(active) : state.lastMailFilter;
+        return syncQueueSelection({
+          ...next, view: { tag: "Mail", filter, readingId: id }, lastMailFilter: filter, activeThreadId: id,
+        });
+      }
+      if (state.viewport === "split" && state.view.tag === "Mail" && !isBulkSelecting(state)) {
+        // A passive preview collapses to the list. Keep an explicit reader or editor open.
+        const active = activeThreadOf(state);
+        if (active && (action.reading || state.view.readingId === active.id || heldThreadId(state) === active.id)) {
+          return { ...next, view: { tag: "Thread", id: active.id } };
+        }
+      }
+      return next;
+    }
+
     case "NAVIGATE_MAIL": {
       const nextFilter = normalizeMailFilter(action.filter);
       if (!nextFilter) return state;
@@ -720,6 +759,8 @@ export function reduce(state, action) {
         afterSend,
         selectedIndex: idx,
         activeThreadId: action.id,
+        view: state.viewport === "split" && state.view.tag === "Mail"
+          ? { ...state.view, readingId: action.id } : state.view,
         drawerOpen: false,
       };
     }
@@ -730,19 +771,19 @@ export function reduce(state, action) {
         state.threads.find((t) => t.id === action.id) ||
         state.trashedThreads.find((t) => t.id === action.id) ||
         null;
-      const nextFilter =
-        state.lastMailFilter === "all" && found && found.trashed_at == null
-          ? "all"
-          : found
-            ? mailFilterOfThread(found)
-            : state.lastMailFilter;
+      // A stale search hit must not open the fallback row in the split reader.
+      if (!found && state.viewport === "split") return state;
+      const keepFilter = heldThreadId(state) === action.id || (state.lastMailFilter === "all" && found?.trashed_at == null);
+      const nextFilter = !found || keepFilter ? state.lastMailFilter : mailFilterOfThread(found);
       const afterSend =
         heldThreadId(state) !== action.id
           ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
           : state.afterSend;
       const next = {
         ...state,
-        view: { tag: "Thread", id: action.id },
+        view: state.viewport === "split"
+          ? { tag: "Mail", filter: nextFilter, readingId: action.id }
+          : { tag: "Thread", id: action.id },
         lastMailFilter: nextFilter,
         afterSend,
         activeThreadId: action.id,
@@ -759,10 +800,11 @@ export function reduce(state, action) {
       };
     }
 
-    case "OPEN_SEARCH": {
+    case 'OPEN_SEARCH': {
+      const query = action.query || state.search.query;
       return {
         ...state,
-        view: { tag: "Search", query: typeof action.query === "string" ? action.query : "" },
+        view: { tag: 'Search', query },
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },
@@ -771,19 +813,16 @@ export function reduce(state, action) {
       };
     }
 
-    case "SEARCH_QUERY_CHANGED": {
-      if (state.view.tag !== "Search") return state;
-      return {
-        ...state,
-        view: { tag: "Search", query: typeof action.query === "string" ? action.query : "" },
-      };
+    case 'SEARCH_QUERY_CHANGED': {
+      if (state.view.tag !== 'Search') return state;
+      const query = typeof action.query === 'string' ? action.query.trim() : '';
+      return { ...state, view:{tag:'Search',query}, search:{tag:query ? 'Loading' : 'Idle', query}, searchResults:[] };
     }
-
-    case "SEARCH_RESULTS_LOADED": {
-      return {
-        ...state,
-        searchResults: Array.isArray(action.results) ? [...action.results] : [],
-      };
+    case 'SEARCH_FAILED':
+    case 'SEARCH_RESULTS_LOADED': {
+      if (state.search.tag !== 'Loading' || state.search.query !== action.query) return state;
+      const tag = action.type === 'SEARCH_FAILED' ? 'Failed' : 'Ready';
+      return { ...state, search:{tag,query:action.query}, searchResults: Array.isArray(action.results) ? [...action.results] : [] };
     }
 
     case "OPEN_SETTINGS": {
@@ -884,6 +923,7 @@ export function reduce(state, action) {
       };
 
     case "DRAWER_TOGGLE":
+      if (state.viewport !== "tablet" || state.view.tag === "Thread" || state.palette.tag === "Open") return state;
       return { ...state, drawerOpen: !state.drawerOpen };
 
     case "DRAWER_CLOSE":
@@ -891,7 +931,7 @@ export function reduce(state, action) {
 
     case "SET_THEME": {
       if (!THEME_SET.has(action.theme)) return state;
-      return { ...state, theme: action.theme };
+      return { ...state, theme: action.theme, themePreset: action.presetId ?? state.themePreset };
     }
 
     case "SET_THEME_PRESET": {
@@ -905,7 +945,7 @@ export function reduce(state, action) {
       return {
         ...state,
         customTheme: scheme,
-        themePreset: scheme ? "custom" : state.themePreset === "custom" ? "postmark" : state.themePreset,
+        themePreset: scheme ? "custom" : state.themePreset === "custom" ? "letterpress" : state.themePreset,
       };
     }
 
@@ -915,15 +955,11 @@ export function reduce(state, action) {
     }
 
     case "THREAD_MESSAGES_LOADED": {
-      const tid = typeof action.threadId === "string" ? action.threadId : "";
-      if (!tid || !Array.isArray(action.messages)) return state;
-      return {
-        ...state,
-        threadMessagesById: {
-          ...state.threadMessagesById,
-          [tid]: [...action.messages],
-        },
-      };
+      const { threadId, expected, messages } = action;
+      const latest = state.threads.find(t => t.id === threadId);
+      if (state.sync.tag === 'AuthRequired' || !acceptsTimeline(expected, latest, messages)) return state;
+      const threads = updateThreadById(state.threads, threadId, t => ({ ...t, messages: [...messages] }));
+      return { ...state, threads };
     }
 
     case "CALM_LOADING":
@@ -960,6 +996,9 @@ export function reduce(state, action) {
       return {
         ...state,
         sync: { tag: "AuthRequired" },
+        drawerOpen: false,
+        search: {tag:'Idle',query:''}, searchResults: [],
+        view: state.view.tag === 'Search' ? {tag:'Search',query:''} : state.view,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
       };
 
@@ -1062,6 +1101,7 @@ export function mapKeyToAction(state, keyEvent) {
   if (!keyEvent) return null;
   const key = keyEvent.key;
   const mod = Boolean(keyEvent.metaKey || keyEvent.ctrlKey);
+  if (state.drawerOpen) return key === "Escape" ? { type: "DRAWER_CLOSE" } : null;
 
   if (mod && !keyEvent.altKey && !keyEvent.shiftKey && String(key || "").toLowerCase() === "k") {
     return { type: "PALETTE_TOGGLE" };
@@ -1101,6 +1141,7 @@ export function mapKeyToAction(state, keyEvent) {
     if (key === "Enter" && active) return { type: "OPEN_THREAD", id: active.id };
     if (!isTrash) {
       if (key === "x" && listActive) return { type: "BULK_TOGGLE", id: listActive.id };
+      if (isBulkSelecting(state) && !state.selectedIds.length) return null;
       if (active && active.trashed_at == null) {
         if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
         if (key === "Delete" || key === "Backspace" || key === "#") {

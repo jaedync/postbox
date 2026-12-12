@@ -488,6 +488,7 @@ test("buildUnifiedForumTopics merges durable threads and peer pairs, eliminates 
   assert.equal(threadsOnly.length, 2);
   assert.equal(threadsOnly[0].source, "thread");
   assert.equal(threadsOnly[0].threadId, "t-working");
+  assert.equal(threadsOnly[1].statusLabel, 'Waiting for agent');
   assert.equal(threadsOnly[0].postCount, 2);
   assert.equal(threadsOnly[0].preview, "Testing busy_timeout patch now.");
   assert.equal(threadsOnly[1].threadId, "t-waiting");
@@ -901,6 +902,9 @@ test("renderAgentsWorkspace supports mobile drill-down, threadMessagesById, onLo
     }
     removeEventListener(ev) {
       this.listeners.delete(ev);
+    }
+    scrollIntoView() {
+      assert.fail("Activity in the horizontal strip must not scroll the conversation pane");
     }
     getBoundingClientRect() {
       return { width: 800, height: 88 };
@@ -1642,6 +1646,103 @@ test("conversations omit empty work, claims, and unrelated thread traffic withou
     render({ selectedAgent: "qa", threadMessagesById: { lease: [{ id: "m", author_handle: "qa", body: "Progress", created_at: 22 }] } });
     assert.equal(rows().length, 1, "cached posts count before the summary refreshes");
     assert.ok(walk(rows()[0]).some(n => n.textContent === "Progress"));
+  });
+});
+
+test("filter changes preserve the directory, label the active filter and select only matching conversations", () => {
+  withForumDOM(({ container, walk, now }) => {
+    const handles = ["qa", "docs", "ops"];
+    const peers = handles.map(handle => ({ handle, status: "online", last_activity_at: now }));
+    const activity = handles.map((from_handle, i) => ({ id: i, kind: "send", from_handle, to_handle: "dev", body: "Ready", at: i }));
+    const cards = () => walk(container).filter(n => n.dataset.agentHandle);
+    const render = selectedAgent => renderAgentsWorkspace(container, { peers, activity, selectedAgent });
+    render(null);
+    const original = cards();
+    for (const a of [null, ...handles]) {
+      for (const b of [null, ...handles]) {
+        for (const selected of [a, b, null]) {
+          render(selected);
+          cards().forEach((card, i) => {
+            assert.equal(card, original[i], "do not drop keyboard focus by remounting a chip");
+            assert.equal(card.getAttribute("aria-pressed"), String(selected === card.dataset.agentHandle));
+            assert.equal(card.classList.contains("is-active"), selected === card.dataset.agentHandle);
+          });
+          const clear = walk(container).find(n => n.classList.contains("agents-clear-filter-btn"));
+          if (selected) assert.ok(walk(clear).some(n => n.textContent === selected));
+          else assert.equal(clear, undefined);
+          const rows = walk(container).filter(n => n.dataset.convoKey);
+          assert.equal(rows.length, selected ? 1 : handles.length);
+          if (selected) assert.ok(rows[0].dataset.convoKey.includes(selected));
+        }
+      }
+    }
+  });
+});
+
+test('a growing thread reloads missing replies and a stale cache cannot mask a full timeline', () => {
+  withForumDOM(({container, walk}) => {
+    const first = {id:'1', author_handle:'qa', body:'Initial post', created_at:1};
+    const second = {...first, id:'2', body:'Follow-up message', created_at:2};
+    const thread = {id:'t', title:'Thread', message_count:1, updated_at:5};
+    const loads = [];
+    const render = entry => renderAgentsWorkspace(container, {
+      threads:[entry], threadMessagesById:{t:[first]}, onLoadThread:id => loads.push(id),
+    });
+    render(thread);
+    assert.equal(loads.length, 0);
+    const more = {...thread, message_count:2};
+    render(more);
+    assert.deepEqual(loads, ['t']);
+    render({...more, messages:[first, second]});
+    assert.ok(walk(container).some(n => n.textContent === second.body));
+    assert.equal(loads.length, 1);
+  });
+});
+
+test('a reaction during a pending fetch starts one replacement fetch for the new timeline', () => {
+  withForumDOM(({container}) => {
+    const msg = {id:'1', author_handle:'qa', body:'Initial post', created_at:1};
+    const thread = {id:'t', title:'Thread', message_count:2, updated_at:5, messages:[msg]};
+    const pending = [];
+    const render = entry => renderAgentsWorkspace(container, {
+      threads:[entry], onLoadThread() {
+        const task = Promise.withResolvers();
+        pending.push(task);
+        return task.promise;
+      },
+    });
+    render(thread);
+    render({...thread});
+    assert.equal(pending.length, 1);
+    const reacted = {...thread, messages:[{...msg, reactions:[{emoji:'ok',count:1}]}]};
+    render(reacted);
+    render({...reacted});
+    assert.equal(pending.length, 2);
+    pending[0].resolve();
+    pending[1].resolve();
+  });
+});
+
+test("the selected agent's default conversation survives a newer topic and breakpoint changes", () => {
+  withForumDOM(({ container, walk }) => {
+    const thread = (id, updated_at) => ({ id, title: id, updated_at,
+      messages: [{ id, author_handle: "qa", body: "Update", created_at: 1 }] });
+    const opts = { threads: [thread("first", 2)], onPostForumReply() {} };
+    const find = cls => walk(container).find(n => n.classList.contains(cls));
+    renderAgentsWorkspace(container, opts);
+    opts.selectedAgent = "qa";
+    renderAgentsWorkspace(container, opts);
+    const draft = find("agent-forum-input");
+    draft.value = "Do not lose this";
+    opts.threads.push(thread("new", 3));
+    renderAgentsWorkspace(container, opts);
+    assert.equal(find("agent-forum-title").textContent, "first");
+    for (const wide of [false, false, true, false, true]) {
+      renderAgentsWorkspace(container, { ...opts, wide, selectedConversation: "thread:first" });
+      assert.equal(find("agent-forum-input"), draft);
+      assert.equal(Boolean(find("agents-back-btn")), !wide);
+      assert.equal(Boolean(find("agents-rail")), wide);
+    }
   });
 });
 

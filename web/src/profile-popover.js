@@ -439,6 +439,15 @@ export function createProfilePopoverController({
   function positionCard(anchorEl) {
     if (!anchorEl || typeof anchorEl.getBoundingClientRect !== "function") return;
     const anchorRect = anchorEl.getBoundingClientRect();
+    // A directory chip also filters the list. Keep the controls below it usable.
+    const controls = anchorEl.dataset?.profileTap === "ignore" &&
+      anchorEl.closest?.(".agents-workspace")?.querySelector(".agents-mode-bar");
+    const viewport = getViewport();
+    const bottom = controls ? controls.getBoundingClientRect().bottom : anchorRect.bottom;
+    if (card.style) {
+      const space = viewport.height - bottom - POPOVER_GAP_PX - VIEWPORT_MARGIN_PX;
+      card.style.maxHeight = controls ? `${Math.max(0, Math.floor(space))}px` : "";
+    }
     const popoverRect =
       typeof card.getBoundingClientRect === "function"
         ? card.getBoundingClientRect()
@@ -448,9 +457,9 @@ export function createProfilePopoverController({
       height: popoverRect.height > 0 ? popoverRect.height : 180,
     };
     const pos = computePopoverPosition({
-      anchorRect,
+      anchorRect: controls ? { ...anchorRect.toJSON(), bottom } : anchorRect,
       popoverRect: safePopoverRect,
-      viewport: getViewport(),
+      viewport,
     });
     card.dataset.placement = pos.placement;
     if (card.style) {
@@ -573,7 +582,7 @@ export function createProfilePopoverController({
       return;
     }
     const trigger = findTrigger(ev.target);
-    if (!trigger) return;
+    if (!trigger || trigger === findTrigger(ev.relatedTarget)) return;
     if (trigger === activeAnchor && (state.phase === "Open" || state.phase === "PendingClose")) {
       if (closeTimer != null) {
         clearTimeout(closeTimer);
@@ -630,7 +639,7 @@ export function createProfilePopoverController({
     if (!trigger) return;
     // Dedicated profile triggers (avatars, author handles, sidebar owner button) toggle cleanly on click/tap.
     // Interactive filter cards (e.g. .agent-chip with data-profile-tap="ignore") keep their native click action.
-    if (trigger.dataset?.profileTap === "ignore") return;
+    if (trigger.dataset?.profileTap === "ignore") return close();
     if (state.phase === "Open" && activeAnchor === trigger && state.triggerMode === "tap") {
       close();
     } else {
@@ -673,13 +682,15 @@ export function createProfilePopoverController({
     }
   };
 
+  // WebKit only synthesizes a tap on inline names and avatars with an element listener.
+  const clickRoot = root?.body || root;
   if (root && typeof root.addEventListener === "function") {
     root.addEventListener("pointerover", onPointerOver);
     root.addEventListener("pointerout", onPointerOut);
     root.addEventListener("focusin", onFocusIn);
     root.addEventListener("focusout", onFocusOut);
     root.addEventListener("pointerdown", onPointerDown);
-    root.addEventListener("click", onClick);
+    clickRoot.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeyDown, true);
     root.addEventListener("scroll", onScroll, true);
   }
@@ -698,7 +709,7 @@ export function createProfilePopoverController({
       root.removeEventListener("focusin", onFocusIn);
       root.removeEventListener("focusout", onFocusOut);
       root.removeEventListener("pointerdown", onPointerDown);
-      root.removeEventListener("click", onClick);
+      clickRoot.removeEventListener("click", onClick);
       root.removeEventListener("keydown", onKeyDown, true);
       root.removeEventListener("scroll", onScroll, true);
     }

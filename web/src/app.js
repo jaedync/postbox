@@ -17,7 +17,7 @@ import {
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
 import { createCalmController } from "./calm.js";
-import { animateEnter, animateRowExit, playDitherSend } from "./motion.js";
+import { animateEnter, animateRowExit } from "./motion.js";
 import { createPaletteController } from "./palette.js";
 import { createProfilePopoverController } from "./profile-popover.js";
 import {
@@ -36,6 +36,7 @@ import {
   MAX_LIST_WIDTH,
   MIN_LIST_WIDTH,
   THEMES,
+  acceptsTimeline,
   activeMailFilter,
   activeThreadOf,
   clampListWidth,
@@ -48,13 +49,16 @@ import {
   mapKeyToAction,
   reduce,
   syncDisplayOf,
+  viewportForWidth,
   visibleThreads,
 } from "./state.js";
 import { initPush, mountPushSettings } from "./push.js";
-import { canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
+  DEFAULT_FAMILY,
+  compileTerminalTheme,
   THEME_PAIRS,
   BUILTIN_THEME_LICENSES,
   applyThemeTokens,
@@ -68,7 +72,6 @@ import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js"
 const THEME_STORAGE_KEY = "postbox_theme";
 const THEME_PRESET_STORAGE_KEY = "postbox_theme_preset";
 const LIST_WIDTH_STORAGE_KEY = "postbox_list_width";
-const WIDE_BREAKPOINT = 1024;
 const RESIZE_KEY_STEP = 24;
 
 const MAIL_FILTER_LABELS = {
@@ -109,9 +112,9 @@ function writeStoredTheme(theme) {
 function readStoredThemePreset() {
   try {
     const val = window.localStorage.getItem(THEME_PRESET_STORAGE_KEY);
-    return typeof val === "string" && val.trim().length > 0 ? val.trim() : "postmark";
+    return typeof val === "string" && val.trim().length > 0 ? val.trim() : DEFAULT_FAMILY;
   } catch {
-    return "postmark";
+    return DEFAULT_FAMILY;
   }
 }
 
@@ -141,7 +144,7 @@ function writeStoredListWidth(width) {
 }
 
 function isWideViewport() {
-  return window.innerWidth >= WIDE_BREAKPOINT;
+  return state.viewport === "split";
 }
 
 function formatAge(epochSecs) {
@@ -203,7 +206,7 @@ function setText(node, text) {
   }
 }
 
-function discussionIcon() {
+function lineIcon(d) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -211,7 +214,8 @@ function discussionIcon() {
   svg.setAttribute("height", "20");
   svg.setAttribute("aria-hidden", "true");
   const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z");
+  path.setAttribute('d', d);
+  path.setAttribute('stroke-linecap', 'round');
   path.setAttribute("fill", "none");
   path.setAttribute("stroke", "currentColor");
   path.setAttribute("stroke-width", "1.6");
@@ -261,6 +265,7 @@ const api = createApiClient({
 const keyGuard = createKeyGuard();
 
 let state = createInitialState({
+  viewportWidth: window.innerWidth,
   theme: readStoredTheme(),
   themePreset: readStoredThemePreset(),
   customTheme: loadCustomTheme(),
@@ -270,7 +275,6 @@ let state = createInitialState({
 
 const artifactLoadsInFlight = new Set();
 const messagesLoadedFor = new Set();
-const forumThreadLoadsInFlight = new Set();
 let highlightAgentTimer = null;
 let pendingDeepLink = parseDeepLink();
 let unsubscribeEvents = null;
@@ -371,6 +375,7 @@ let adminState = {
 const readMarkedFor = new Set();
 
 const dom = {
+  mainColumn: document.querySelector(".main-column"),
   sidebar: document.getElementById("sidebar"),
   sidebarFoot: document.getElementById("sidebar-foot"),
   backdrop: document.getElementById("drawer-backdrop"),
@@ -435,7 +440,7 @@ function applyThemeAttribute() {
   } catch {
     resolved = resolveActiveTheme({
       mode: "system",
-      presetId: "postmark",
+      presetId: DEFAULT_FAMILY,
       customScheme: null,
       systemPrefersDark: darkMedia.matches,
     });
@@ -447,9 +452,17 @@ function applyThemeAttribute() {
   }
 }
 
-function applyListWidthStyle() {
-  dom.workspacePane.style.setProperty("--list-w", `${state.listWidth}px`);
-  dom.paneResizer.setAttribute("aria-valuenow", String(state.listWidth));
+function listWidthLimit() {
+  const percent = parseFloat(getComputedStyle(dom.workspacePane).getPropertyValue("--list-cap"));
+  if (!Number.isFinite(percent)) return MAX_LIST_WIDTH;
+  return clampListWidth(dom.workspacePane.getBoundingClientRect().width * percent / 100);
+}
+
+function applyListWidthStyle(width = state.listWidth, limit = listWidthLimit()) {
+  // Keep the saved preference when the grid temporarily caps the list.
+  dom.workspacePane.style.setProperty("--list-w", `${width}px`);
+  dom.paneResizer.setAttribute("aria-valuemax", String(limit));
+  dom.paneResizer.setAttribute("aria-valuenow", String(Math.min(width, limit)));
 }
 
 const calm = createCalmController({
@@ -532,26 +545,31 @@ function buildPaletteCommands() {
     run: () => dispatch({ type: "OPEN_AGENTS" }),
   });
 
+  // A checked set owns the action even when the keyboard cursor is elsewhere.
+  const bulk = isBulkSelecting(state);
   const active = activeThreadOf(state);
-  if (active && active.trashed_at == null) {
+  const ids = bulk ? [...state.selectedIds] : active && active.trashed_at == null ? [active.id] : [];
+  if (ids.length) {
+    const key = JSON.stringify([bulk, ...ids]);
+    const subtitle = ids.length > 1 ? ids.length + ' selected threads' : state.threads.find(t => t.id === ids[0])?.title;
     cmds.push(
       {
-        id: "act-snooze",
+        id: 'act-snooze-' + key,
         group: "Actions",
         title: "Snooze",
-        subtitle: active.title,
+        subtitle,
         shortcut: "s",
         keywords: "later defer",
-        run: () => void runThreadCommand(active.id, "snooze"),
+        run: () => void (bulk ? runBulkCommand(ids, 'snooze') : runThreadCommand(ids[0], 'snooze')),
       },
       {
-        id: "act-trash",
+        id: 'act-trash-' + key,
         group: "Actions",
         title: "Move to Trash",
-        subtitle: active.title,
+        subtitle,
         shortcut: "Del",
         keywords: "delete remove discard",
-        run: () => void runTrashThreads([active.id]),
+        run: () => void runTrashThreads(ids),
       },
     );
   }
@@ -582,7 +600,7 @@ function buildPaletteCommands() {
       title: `Theme: ${label}`,
       subtitle: state.theme === t ? "Active" : "",
       keywords: `theme color dark light system ${t}`,
-      run: () => dispatch({ type: "SET_THEME", theme: t }),
+      run: () => chooseMode(t),
     });
   }
   return cmds;
@@ -592,6 +610,13 @@ const palette = createPaletteController({
   backdropEl: dom.paletteBackdrop,
   inputEl: dom.paletteInput,
   listEl: dom.paletteList,
+  closeEl: dom.paletteCloseBtn,
+  focusFallback: () => {
+    const trigger = dom.headerPaletteBtn.getClientRects().length
+      ? dom.headerPaletteBtn
+      : dom.mobileTabBar.querySelector('[aria-current="page"]');
+    trigger?.focus({ preventScroll: true });
+  },
   getContext: () => ({
     commands: buildPaletteCommands(),
     threads: state.threads,
@@ -601,8 +626,10 @@ const palette = createPaletteController({
       const filter = mailFilterOfThread(thread);
       dispatch({ type: "NAVIGATE_MAIL", filter });
       dispatch({ type: "SELECT_THREAD", id: thread.id });
+      dom.listContent.querySelector('.thread-row-main[aria-current="true"]')?.focus();
     } else {
       dispatch({ type: "OPEN_THREAD", id: thread.id });
+      dom.mobileBackBtn.focus({ preventScroll: true });
     }
   },
   onClose: () => {
@@ -665,6 +692,11 @@ function syncThreadDeliveryDom(thread) {
   setText(pill, info.label);
 }
 
+function agentsScrollKey(s) {
+  const topic = !isWideViewport() && s.agentsMode === "conversations" && s.agentsSelectedConversation;
+  return topic ? `agents:topic:${topic}` : `agents:${s.agentsMode}`;
+}
+
 function saveScrollForState(s) {
   if (!s) return;
   if (s.view.tag === "Mail") {
@@ -673,7 +705,7 @@ function saveScrollForState(s) {
     }
   } else if (s.view.tag === "Agents") {
     if (dom.detailPane && !dom.detailPane.hidden) {
-      scrollMemory.set(`agents:${s.agentsMode}`, dom.detailPane.scrollTop);
+      scrollMemory.set(agentsScrollKey(s), dom.detailPane.scrollTop);
     }
   } else if (s.view.tag === "Settings" || s.view.tag === "Search") {
     if (dom.detailPane && !dom.detailPane.hidden) {
@@ -689,14 +721,14 @@ function dispatch(action) {
   const viewChanged =
     prev.view.tag !== next.view.tag ||
     (prev.view.tag === "Mail" && next.view.tag === "Mail" && prev.view.filter !== next.view.filter) ||
-    (prev.view.tag === "Agents" && next.view.tag === "Agents" && prev.agentsMode !== next.agentsMode);
+    (prev.view.tag === "Agents" && next.view.tag === "Agents" && agentsScrollKey(prev) !== agentsScrollKey(next));
 
   if (viewChanged) {
     saveScrollForState(prev);
     if (next.view.tag === "Mail") {
       pendingScrollRestore = { target: "list", key: `mail-list:${next.view.filter}` };
     } else if (next.view.tag === "Agents") {
-      pendingScrollRestore = { target: "detail", key: `agents:${next.agentsMode}` };
+      pendingScrollRestore = { target: "detail", key: agentsScrollKey(next) };
     } else if (next.view.tag === "Settings" || next.view.tag === "Search") {
       pendingScrollRestore = { target: "detail", key: next.view.tag.toLowerCase() };
     } else {
@@ -708,6 +740,10 @@ function dispatch(action) {
 
   if (action.type === "SYNC_AUTH_REQUIRED" || (prev.viewer && state.viewer?.handle !== prev.viewer.handle)) {
     dropDrafts();
+    if (mountedDetail) {
+      mountedDetail = null;
+      dom.mainContent.replaceChildren();
+    }
   }
 
   if (state.theme !== prev.theme) {
@@ -736,13 +772,25 @@ function dispatch(action) {
     profilePopover.close();
   }
 
-  if (state.palette.tag === "Open" && !palette.isOpen()) {
-    palette.open();
-  } else if (state.palette.tag === "Closed" && palette.isOpen()) {
+  if (state.palette.tag === "Open") {
+    if (!palette.isOpen()) {
+      palette.open();
+    } else if (
+      prev.threads !== state.threads || prev.trashedThreads !== state.trashedThreads ||
+      prev.activeThreadId !== state.activeThreadId || prev.theme !== state.theme ||
+      prev.bulkMode !== state.bulkMode || prev.selectedIds !== state.selectedIds
+    ) {
+      palette.refresh();
+    }
+  } else if (palette.isOpen()) {
     palette.close();
   }
 
+  const focused = document.activeElement;
   render();
+  if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
+    syncNavigationFocus(prev, focused);
+  }
   syncCalm();
 
   if (pendingScrollRestore) {
@@ -757,6 +805,16 @@ function dispatch(action) {
   }
 
 
+  if (action.type === 'OPEN_SEARCH' && state.view.tag === 'Search' && mountedSearch) {
+    dom.detailPane.scrollTop = 0;
+    mountedSearch.input.focus({ preventScroll: true });
+  }
+  if (action.type === 'OPEN_THREAD' && state.view.tag === 'Thread') dom.mobileBackBtn.focus({ preventScroll: true });
+  if ((action.type === 'MOVE_SELECTION' || action.type === 'OPEN_THREAD') && state.view.tag === 'Mail') {
+    const item = threadRowMap.get(state.activeThreadId)?.mainBtn;
+    item?.focus({ preventScroll:true });
+    item?.scrollIntoView({block:'nearest'});
+  }
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
     void loadAdminConsoleData();
   }
@@ -777,7 +835,7 @@ function syncCalm() {
   const filter = activeMailFilter(state);
   const hasHeldThread = Boolean(heldThreadId(state) && activeThreadOf(state));
   const shouldShow =
-    (state.view.tag === "Mail" || (isWideViewport() && state.view.tag === "Thread")) &&
+    state.view.tag === "Mail" &&
     filter === "inbox" &&
     counts.inbox === 0 &&
     !hasHeldThread &&
@@ -861,15 +919,10 @@ async function ensureThreadArtifact(threadId) {
   artifactLoadsInFlight.add(threadId);
   let retryCurrent = false;
   try {
-    const timelinePromise = needsMessages
-      ? api
-          .getThreadTimeline(threadId)
-          .then((tl) => {
-            messagesLoadedFor.add(threadId);
-            return tl;
-          })
-          .catch(() => null)
-      : Promise.resolve(null);
+    const timelinePromise = needsMessages ? api.getThreadTimeline(threadId).catch(error => {
+      dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
+      return null;
+    }) : Promise.resolve(null);
 
     let artifactId = current.artifact_id || null;
     let loaded = current.artifact || null;
@@ -884,7 +937,7 @@ async function ensureThreadArtifact(threadId) {
       }
     }
 
-    const timeline = await timelinePromise;
+    const response = await timelinePromise;
     const latest =
       state.threads.find((t) => t.id === threadId) ||
       state.trashedThreads.find((t) => t.id === threadId) ||
@@ -898,7 +951,10 @@ async function ensureThreadArtifact(threadId) {
     }
     if (latest.artifact_id && latest.artifact_id !== artifactId) return;
     if (!needsArtifact || (latest.artifact && latest.artifact !== current.artifact)) loaded = latest.artifact;
-    const hydratedMessages = Array.isArray(timeline?.messages) ? timeline.messages : null;
+    const timeline = acceptsTimeline(current, latest, response?.messages) ? response : null;
+    if (timeline) messagesLoadedFor.add(threadId);
+    else if (response && current !== latest) retryCurrent = activeThreadOf(state)?.id === threadId;
+    const hydratedMessages = timeline?.messages ?? null;
     const hydratedEvents = Array.isArray(timeline?.events) ? timeline.events : null;
     const hydratedReads = Array.isArray(timeline?.reads) ? timeline.reads : null;
     const hydratedParticipants = Array.isArray(timeline?.participants) ? timeline.participants : null;
@@ -1312,46 +1368,27 @@ function reconnectEvents() {
   });
 }
 
-function renderSidebar() {
-  const counts = { inbox: state.threads.filter(isRequest).length };
-  const mailActive = state.view.tag === "Mail" || state.view.tag === "Thread";
-  if (dom.mailNavBtn) {
-    dom.mailNavBtn.classList.toggle("is-active", mailActive);
-    dom.mailNavBtn.setAttribute("aria-current", mailActive ? "page" : "false");
-  }
-  if (dom.mailNavBadge) {
-    if (counts.inbox > 0) {
-      dom.mailNavBadge.hidden = false;
-      const nextText = String(counts.inbox);
-      if (dom.mailNavBadge.textContent !== nextText) dom.mailNavBadge.textContent = nextText;
-    } else {
-      dom.mailNavBadge.hidden = true;
-      if (dom.mailNavBadge.textContent !== "") dom.mailNavBadge.textContent = "";
-    }
-  }
+function showCount(badge, count, context) {
+  if (!badge) return;
+  badge.hidden = count === 0;
+  setText(badge, count ? String(count) : '');
+  badge.title = count ? count + ' ' + context : '';
+}
 
-  const onlinePeers = (state.peers || []).filter((p) => p.status === "online").length;
-  const agentsActive = state.view.tag === "Agents";
-  if (dom.agentsNavBtn) {
-    dom.agentsNavBtn.classList.toggle("is-active", agentsActive);
-    dom.agentsNavBtn.setAttribute("aria-current", agentsActive ? "page" : "false");
+function renderSidebar() {
+  const requests = state.threads.filter(isRequest).length;
+  const onlinePeers = state.peers.filter(peer => peer.status === 'online').length;
+  const mailActive = state.view.tag === 'Mail' || state.view.tag === 'Thread';
+  const agentsActive = state.view.tag === 'Agents';
+  for (const [button, active] of [[dom.mailNavBtn, mailActive], [dom.agentsNavBtn, agentsActive]]) {
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-current', active ? 'page' : 'false');
   }
-  if (dom.agentsNavBadge) {
-    if (onlinePeers > 0) {
-      dom.agentsNavBadge.hidden = false;
-      let countSpan = dom.agentsNavBadge.firstElementChild;
-      if (!countSpan) {
-        countSpan = el("span", "nav-count", String(onlinePeers));
-        dom.agentsNavBadge.append(countSpan);
-      } else if (countSpan.textContent !== String(onlinePeers)) {
-        countSpan.textContent = String(onlinePeers);
-      }
-    } else {
-      dom.agentsNavBadge.hidden = true;
-      if (dom.agentsNavBadge.firstElementChild) {
-        dom.agentsNavBadge.firstElementChild.textContent = "";
-      }
-    }
+  for (const badge of [dom.mailNavBadge, dom.mobileTabMailBadge]) {
+    showCount(badge, requests, requests === 1 ? 'request' : 'requests');
+  }
+  for (const badge of [dom.agentsNavBadge, dom.mobileTabAgentsBadge]) {
+    showCount(badge, onlinePeers, 'online');
   }
 
   const settingsActive = state.view.tag === "Settings";
@@ -1380,16 +1417,7 @@ function renderSidebar() {
       btn.classList.toggle("is-active", isCur);
       btn.setAttribute("aria-current", isCur ? "page" : "false");
     }
-    if (dom.mobileTabMailBadge) {
-      dom.mobileTabMailBadge.hidden = counts.inbox <= 0;
-      const t = counts.inbox > 0 ? String(counts.inbox) : "";
-      if (dom.mobileTabMailBadge.textContent !== t) dom.mobileTabMailBadge.textContent = t;
-    }
-    if (dom.mobileTabAgentsBadge) {
-      dom.mobileTabAgentsBadge.hidden = onlinePeers <= 0;
-      const t = onlinePeers > 0 ? String(onlinePeers) : "";
-      if (dom.mobileTabAgentsBadge.textContent !== t) dom.mobileTabAgentsBadge.textContent = t;
-    }
+
     if (dom.mobileTabSettingsDot) {
       dom.mobileTabSettingsDot.hidden = !state.isDefaultPassword;
     }
@@ -1419,10 +1447,27 @@ function renderSidebar() {
     dom.mobileSyncPill.hidden = !syncDisplay.visible;
   }
 
+  dom.mainColumn.inert = state.drawerOpen;
+  dom.sidebar.inert = !isWideViewport() && !state.drawerOpen;
   dom.sidebar.classList.toggle("is-open", state.drawerOpen);
-  dom.sidebar.setAttribute("aria-hidden", !isWideViewport() && !state.drawerOpen ? "true" : "false");
+  dom.sidebar.setAttribute("aria-hidden", String(dom.sidebar.inert));
   dom.backdrop.hidden = !state.drawerOpen;
   dom.menuBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
+}
+
+function syncNavigationFocus(prev, focused) {
+  if (state.palette.tag === "Open") return;
+  profilePopover.close();
+  if (state.drawerOpen) {
+    dom.drawerCloseBtn.focus({ preventScroll: true });
+    return;
+  }
+  if (!prev.drawerOpen && !dom.sidebar.contains(focused) && !dom.mobileTabBar.contains(focused) && focused !== dom.menuBtn) return;
+  if (isWideViewport() && dom.sidebar.contains(focused) && focused !== dom.drawerCloseBtn) return;
+  const target = state.viewport === "phone" ? dom.mobileTabBar.querySelector('[aria-current="page"]')
+    : state.viewport === "tablet" ? dom.menuBtn
+    : dom.sidebar.querySelector('[aria-current="page"]') || dom.headerSearchBtn;
+  target?.focus({ preventScroll: true });
 }
 
 // Keyed filter bar DOM cache (mounted once, patched in place — 0 nodes removed across switches/SSE)
@@ -1461,9 +1506,7 @@ function ensureMailFilterBarNodes() {
 function renderMailFilterBar() {
   if (!dom.mailFilterBar) return;
   const nodes = ensureMailFilterBarNodes();
-  const isMailContext =
-    state.sync.tag !== "AuthRequired" &&
-    (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport()));
+  const isMailContext = state.sync.tag !== "AuthRequired" && state.view.tag === "Mail";
   const current = activeMailFilter(state);
   const isSelecting = isBulkSelecting(state);
 
@@ -1505,7 +1548,7 @@ function renderMailFilterBar() {
 
 function renderHeader() {
   const filter = activeMailFilter(state);
-  const mobileThread = state.view.tag === "Thread" && !isWideViewport();
+  const mobileThread = state.view.tag === "Thread";
   const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
 
 
@@ -1531,7 +1574,7 @@ function renderHeader() {
   let nextTitle = "Inbox";
   if (authGate) {
     nextTitle = "Sign in";
-  } else if (state.view.tag === "Mail" || (state.view.tag === "Thread" && isWideViewport())) {
+  } else if (state.view.tag === "Mail") {
     nextTitle = isWideViewport() ? (MAIL_FILTER_LABELS[filter] || "Inbox") : "Postbox";
   } else if (state.view.tag === "Thread") {
     nextTitle = "";
@@ -1543,6 +1586,7 @@ function renderHeader() {
     nextTitle = "Settings";
   }
   dom.pageTitle.hidden = nextTitle === "";
+  dom.pageTitle.classList.toggle('show-mark', nextTitle === 'Postbox');
   if (dom.pageTitle.textContent !== nextTitle) {
     dom.pageTitle.textContent = nextTitle;
   }
@@ -1583,18 +1627,26 @@ function renderHeader() {
 }
 
 // Keyed bulk bar (mounted once inside #list-header, exact height swap with #mail-filter-bar)
+function selectionCommand(label, path) {
+  const button = el('button', 'btn btn-quiet bulk-command');
+  button.type = 'button';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.append(lineIcon(path), el('span', null, label));
+  return button;
+}
+
 let bulkBarNodes = null;
 function ensureBulkBarNodes() {
   if (bulkBarNodes) return bulkBarNodes;
   const countEl = el("span", "bulk-count", "Select threads");
   const actionsEl = el("div", "bulk-actions");
 
-  const snoozeBtn = el("button", "btn btn-secondary", "Snooze");
-  snoozeBtn.type = "button";
+  const snoozeBtn = selectionCommand('Snooze', 'M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9M12 7v5l3 2');
   snoozeBtn.addEventListener("click", () => void runBulkCommand([...state.selectedIds], "snooze"));
 
-  const trashBtn = el("button", "btn btn-danger", "Trash");
-  trashBtn.type = "button";
+  const trashBtn = selectionCommand('Trash', 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7');
+  trashBtn.classList.add('btn-danger');
   trashBtn.addEventListener("click", () => void runBulkCommand([...state.selectedIds], "trash"));
 
   const selectAllBtn = el("button", "btn btn-quiet", "Select all");
@@ -1645,7 +1697,12 @@ function renderBulkBar(bucket) {
   const allSelected = allVisible.length > 0 && state.selectedIds.length >= allVisible.length;
 
   const countText = hasSelection ? `${state.selectedIds.length} selected` : "Select threads";
-  if (nodes.countEl.textContent !== countText) nodes.countEl.textContent = countText;
+  if (nodes.countEl.textContent !== countText) {
+    const count = hasSelection ? String(state.selectedIds.length) : '';
+    nodes.countEl.replaceChildren(count, el('span', null, hasSelection ? ' selected' : countText));
+    nodes.countEl.setAttribute('aria-label', countText);
+    nodes.countEl.classList.toggle('has-count', hasSelection);
+  }
   nodes.syncButtons(hasSelection, allSelected);
 }
 
@@ -1678,12 +1735,10 @@ function buildThreadRowEntry(threadId) {
   const mainBtn = el("button", "thread-row-main");
   mainBtn.type = "button";
   mainBtn.addEventListener("click", () => {
-    if (isWideViewport()) {
-      if (state.view.tag === "Thread") {
-        dispatch({ type: "OPEN_THREAD", id: threadId });
-      } else {
-        dispatch({ type: "SELECT_THREAD", id: threadId });
-      }
+    if (isBulkSelecting(state)) {
+      dispatch({type: 'BULK_TOGGLE', id: threadId});
+    } else if (isWideViewport()) {
+      dispatch({ type: "SELECT_THREAD", id: threadId });
     } else {
       dispatch({ type: "OPEN_THREAD", id: threadId });
     }
@@ -1697,7 +1752,7 @@ function buildThreadRowEntry(threadId) {
   unreadDot.hidden = true;
   const ageEl = el("span", "meta-text");
   ageWrap.append(unreadDot, ageEl);
-  top.append(titleEl, ageWrap);
+  top.append(titleEl);
 
   const metaEl = el("div", "thread-row-meta");
   metaEl.hidden = true;
@@ -1705,7 +1760,9 @@ function buildThreadRowEntry(threadId) {
   const summaryEl = el("p", "thread-summary");
   summaryEl.hidden = true;
 
-  mainBtn.append(top, metaEl, summaryEl);
+  const details = el('div', 'thread-row-details');
+  details.append(metaEl, ageWrap);
+  mainBtn.append(top, details, summaryEl);
   topWrap.append(mainBtn);
   const heading = el("h2", "queue-heading");
   heading.hidden = true;
@@ -1737,9 +1794,11 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
       entry.checkBtn = createRowCheckBtn(thread.id, thread.title || "");
       entry.topWrap.prepend(entry.checkBtn);
     }
+    entry.mainBtn.setAttribute('aria-pressed', String(isChecked));
     entry.checkBtn.setAttribute("aria-checked", isChecked ? "true" : "false");
     entry.checkBtn.setAttribute("aria-label", `Select ${thread.title || ""}`);
   } else if (entry.checkBtn) {
+    entry.mainBtn.removeAttribute('aria-pressed');
     entry.checkBtn.remove();
     entry.checkBtn = null;
   }
@@ -1996,6 +2055,11 @@ function renderDecision(thread, art) {
     onNext: () => receiptAction(thread.id).run(), nextLabel: action.label,
 
     onEdit: () => update({ ...art, editing: true }),
+    onCancel: () => {
+      dropDrafts(art.id);
+      update({ ...art, editing: false });
+      dom.mainContent.querySelector('.form-edit')?.focus();
+    },
     onSubmit: payload => submitDecision(thread, art, payload),
     onReload: async () => {
       try {
@@ -2234,19 +2298,31 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
 
   // 3. Jump link post count (patched text node in place -> 0 removed nodes on SSE reply!)
   const postCount = discussionMessages(thread).length;
-  const showJump = Boolean(thread.artifact && postCount > 0);
+  const firstReply = postCount === 0 && thread.artifact?.kind === 'form' && canReplyToThread(thread);
+  const showJump = Boolean(thread.artifact && (postCount > 0 || firstReply));
   let jumpLink = phaseStrip.querySelector(".forum-jump-link");
   if (showJump) {
-    const jumpText = String(postCount);
+    const jumpText = firstReply ? 'Reply' : String(postCount);
     if (!jumpLink) {
       jumpLink = el("a", "meta-text forum-jump-link");
-      jumpLink.append(discussionIcon(), el("span", null, jumpText));
-      jumpLink.href = "#forum-stream";
+      const bubble = lineIcon('M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z');
+      jumpLink.append(bubble, el('span', null, jumpText));
+      jumpLink.addEventListener('click', event => {
+        event.preventDefault();
+        const wrap = jumpLink.closest('.thread-detail');
+        if (jumpLink.hash === '#reply-text') {
+          wrap.querySelector('.forum-composer textarea')?.focus({preventScroll:true});
+          wrap.querySelector('.forum-composer')?.scrollIntoView({block:'end'});
+        } else {
+          wrap.querySelector('.forum-stream')?.scrollIntoView({block:'start'});
+        }
+      });
       phaseStrip.append(jumpLink);
     } else {
       setText(jumpLink.lastElementChild, jumpText);
     }
-    jumpLink.setAttribute("aria-label", postCount === 1 ? "1 post" : postCount + " posts");
+    jumpLink.href = firstReply ? '#reply-text' : '#forum-stream';
+    jumpLink.setAttribute('aria-label', firstReply ? 'Reply to thread' : postCount === 1 ? '1 post' : postCount + ' posts');
   } else if (jumpLink) {
     jumpLink.remove();
   }
@@ -2573,6 +2649,20 @@ function patchMountedThreadDetail(thread) {
   return true;
 }
 
+async function postThreadReply(threadId, text) {
+  const current = () => state.threads.find(t => t.id === threadId);
+  if (!canReplyToThread(current())) throw new Error('Open the current request before you reply.');
+  const msg = await api.postMessage(threadId, text, 'comment');
+  const latest = current();
+  if (!latest) return;
+  // The live update can arrive before the HTTP response. Keep only one copy.
+  const append = (items = []) => items.some(item => item.id === msg.id) ? items : [...items, msg];
+  const messages = append(latest.messages);
+  const thread = { ...latest, messages, message_count: Math.max(latest.message_count || 0, messages.length) };
+  dispatch({ type: 'THREAD_UPSERT', thread });
+  void refreshThreads();
+}
+
 function threadOrigin(thread) {
   const authors = thread.participants?.filter(p => p.via === "agent").map(p => p.handle) ?? [];
   return thread.owner_handle || thread.record?.state?.owner || authors[0] || "Thread";
@@ -2694,42 +2784,10 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
 
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
+    replyInput.id = 'reply-text';
     replyInput.rows = 1;
     replyInput.placeholder = "Write a reply";
     replyInput.setAttribute("aria-label", "Reply to thread");
-
-    const submitReply = async () => {
-      if (!composer.isConnected || !canReplyToThread(activeThreadOf(state))) return;
-      const text = replyInput.value.trim();
-      if (!text) return;
-      try {
-        const msg = await api.postMessage(thread.id, text, "comment");
-        const ditherAnim = playDitherSend(box, { direction: "send-up", durationMs: 280 });
-        await ditherAnim.promise;
-        const latest = state.threads.find((t) => t.id === thread.id) || thread;
-        dispatch({
-          type: "THREAD_UPSERT",
-          thread: {
-            ...latest,
-            messages: [...(latest.messages || []), msg],
-            message_count: (latest.messages?.length || 0) + 1,
-            unread_for_human: false,
-          },
-        });
-        replyInput.value = "";
-        replyBtn.disabled = true;
-        uiVersion.flushPendingIfIdle();
-      } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reply failed." });
-      }
-    };
-
-    replyInput.addEventListener("keydown", (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        e.preventDefault();
-        void submitReply();
-      }
-    });
 
     const composerFoot = el("div", "forum-composer-foot");
     const keys = el("span", "reply-shortcut");
@@ -2737,16 +2795,16 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     keys.append(el("kbd", null, "⌘"), el("kbd", null, "Enter"));
     composerFoot.append(keys);
     const replyBtn = el("button", "btn btn-secondary", "Reply");
-    replyBtn.disabled = true;
-    replyInput.addEventListener("input", () => { replyBtn.disabled = !replyInput.value.trim(); });
-    replyBtn.type = "submit";
+    replyBtn.type = 'submit';
     composerFoot.append(replyBtn);
 
     box.append(replyInput, composerFoot);
     composer.append(box);
-    composer.addEventListener("submit", (e) => {
-      e.preventDefault();
-      void submitReply();
+    bindReply(composer, replyInput, replyBtn, {
+      threadId: thread.id,
+      send: text => postThreadReply(thread.id, text),
+      onError: err => dispatch({ type:'NOTICE_ERROR', text:err.message || 'Could not send the reply.' }),
+      onSaved: () => uiVersion.flushPendingIfIdle(),
     });
     wrap.append(composer);
   }
@@ -2756,7 +2814,6 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     threadId: thread.id,
     canReply,
     isTrashed,
-    wide: isWideViewport(),
     wrap,
     sender,
     titleEl,
@@ -2833,30 +2890,22 @@ function renderAgentsView() {
     selectedAgent: state.agentsFilterHandle,
     selectedConversation: state.agentsSelectedConversation,
     highlightedAgent: state.highlightedAgent,
-    threadMessagesById: state.threadMessagesById,
     wide: isWideViewport(),
     onToggleAgent: (handle) => dispatch({ type: "TOGGLE_AGENT_FILTER", handle }),
     onSetMode: (mode) => dispatch({ type: "SET_AGENTS_MODE", mode }),
     onSelectConversation: (key) => dispatch({ type: "SELECT_AGENT_CONVERSATION", key }),
-    onLoadThread: async (threadId) => {
-      if (!threadId || forumThreadLoadsInFlight.has(threadId)) return;
-      if (Array.isArray(state.threadMessagesById?.[threadId])) return;
-      forumThreadLoadsInFlight.add(threadId);
+    onLoadThread: async threadId => {
+      const expected = state.threads.find(t => t.id === threadId);
+      if (!expected) return;
       try {
-        const msgs = await api.listMessages(threadId);
-        dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: Array.isArray(msgs) ? msgs : [] });
-      } catch {
-        // Non-fatal: thread summary remains readable even if messages fail to load.
-      } finally {
-        forumThreadLoadsInFlight.delete(threadId);
+        const messages = await api.listMessages(threadId);
+        dispatch({ type: 'THREAD_MESSAGES_LOADED', threadId, expected, messages });
+      } catch (error) {
+        dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
+        throw error;
       }
     },
-    onPostForumReply: async (threadId, body) => {
-      await api.postMessage(threadId, body, "comment");
-      const msgs = await api.listMessages(threadId);
-      dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: Array.isArray(msgs) ? msgs : [] });
-      void refreshThreads();
-    },
+    onPostForumReply: postThreadReply,
     onToggleReaction: async (threadId, msgId, emoji) => {
       try {
         const res = await api.toggleReaction(threadId, msgId, emoji);
@@ -2869,13 +2918,6 @@ function renderAgentsView() {
             type: "THREAD_UPSERT",
             thread: { ...latest, messages: nextMsgs },
           });
-        }
-        const cached = state.threadMessagesById?.[threadId];
-        if (Array.isArray(cached)) {
-          const nextCached = cached.map((m) =>
-            m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
-          );
-          dispatch({ type: "THREAD_MESSAGES_LOADED", threadId, messages: nextCached });
         }
       } catch (err) {
         dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
@@ -3014,7 +3056,7 @@ function renderWorkspaceQueueOrThread() {
     filter === "inbox" &&
     list.length === 0 &&
     !hasHeldThread &&
-    !(state.view.tag === "Thread" && !wide);
+    state.view.tag === "Mail";
 
   // Full-bleed quiet calm watercolor when Inbox has zero items (desktop AND mobile).
   // Keep #list-pane visible in compact .is-calm header-only mode so #mail-filter-bar stays accessible above watercolor.
@@ -3041,7 +3083,7 @@ function renderWorkspaceQueueOrThread() {
 
   dom.workspacePane.classList.remove("is-calm");
 
-  const syncDetailPaneForThread = (thread, { showBackButton, isWide }) => {
+  const syncDetailPaneForThread = (thread, { showBackButton }) => {
     if (!thread) {
       if (mountedDetail || lastDetailSig !== "empty") {
         lastDetailSig = "empty";
@@ -3055,7 +3097,6 @@ function renderWorkspaceQueueOrThread() {
       mountedDetail &&
       mountedDetail.threadId === thread.id &&
       mountedDetail.isTrashed === (thread.trashed_at != null) &&
-      mountedDetail.wide === isWide &&
       mountedDetail.wrap.isConnected &&
       mountedDetail.wrap.parentNode === dom.mainContent;
 
@@ -3069,7 +3110,10 @@ function renderWorkspaceQueueOrThread() {
   };
 
   if (wide) {
-    dom.workspacePane.classList.add("is-split");
+    if (!dom.workspacePane.classList.contains("is-split")) {
+      dom.workspacePane.classList.add("is-split");
+      applyListWidthStyle();
+    }
     dom.listPane.hidden = false;
     dom.detailPane.hidden = false;
     renderThreadList(filter);
@@ -3078,7 +3122,7 @@ function renderWorkspaceQueueOrThread() {
     if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
 
-    syncDetailPaneForThread(active, { showBackButton: false, isWide: true });
+    syncDetailPaneForThread(active, { showBackButton: false });
     return;
   }
 
@@ -3090,7 +3134,7 @@ function renderWorkspaceQueueOrThread() {
     dom.calmMount.hidden = true;
     if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
-    syncDetailPaneForThread(active, { showBackButton: true, isWide: false });
+    syncDetailPaneForThread(active, { showBackButton: true });
     return;
   }
 
@@ -3098,7 +3142,7 @@ function renderWorkspaceQueueOrThread() {
   dom.detailPane.hidden = true;
   dom.calmMount.hidden = true;
   if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
-  mountedDetail = null;
+  // Invalidate other views, but keep the mounted reader for the same thread.
   lastDetailSig = null;
   lastRenderedDetailThreadId = null;
   renderThreadList(filter);
@@ -3109,7 +3153,9 @@ let mountedSearch = null;
 
 function patchSearchResults(resultsBox, query, results) {
   if (query && results.length === 0) {
-    resultsBox.replaceChildren(el("p", "mono-meta", "No matching threads."));
+    const message = state.search.tag === 'Loading' ? 'Searching…' :
+      state.search.tag === 'Failed' ? 'Search failed. Try again.' : 'No matching threads.';
+    resultsBox.replaceChildren(el('p', 'meta-text', message));
     return;
   }
   const nodes = [];
@@ -3132,7 +3178,7 @@ function renderSearchView() {
   dom.mainContent.hidden = false;
   mountedDetail = null;
 
-  const nextResultsSig = `${state.view.query}|${(state.searchResults || [])
+  const nextResultsSig = `${state.search.tag}|${state.view.query}|${(state.searchResults || [])
     .map((h) => `${h.thread_id}:${h.title}:${h.snippet || ""}`)
     .join(";")}`;
 
@@ -3162,16 +3208,19 @@ function renderSearchView() {
   submit.type = "submit";
   form.append(input, submit);
 
-  const runSearch = async (query) => {
+  const runSearch = async value => {
+    const query = value.trim();
     const seq = ++searchSeq;
     dispatch({ type: "SEARCH_QUERY_CHANGED", query });
+    if (!query) return;
     try {
       const results = await api.search(query);
       if (seq !== searchSeq) return;
-      dispatch({ type: "SEARCH_RESULTS_LOADED", results });
+      dispatch({ type: "SEARCH_RESULTS_LOADED", query, results });
     } catch (err) {
       if (seq !== searchSeq) return;
-      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Search failed." });
+      dispatch({type:'SEARCH_FAILED', query});
+      if (state.view.tag === 'Search') dispatch({ type: "NOTICE_ERROR", text: err?.message || "Search failed." });
     }
   };
 
@@ -3180,7 +3229,9 @@ function renderSearchView() {
     void runSearch(input.value);
   });
 
+  input.addEventListener('input', () => { if (!input.value) void runSearch(''); });
   const resultsBox = el("div", "search-results");
+  resultsBox.setAttribute('aria-live', 'polite');
   patchSearchResults(resultsBox, state.view.query, state.searchResults || []);
 
   wrap.append(form, resultsBox);
@@ -3382,7 +3433,13 @@ function renderSettingsAdminSlots() {
   if (stSlot) renderStatusSlot(stSlot);
 }
 
-const featuredThemes = ["postmark", "honey", "ink", "warm-paper"];
+const featuredThemes = [DEFAULT_FAMILY, 'carbon', 'cassis', 'postmark'];
+
+function chooseMode(theme) {
+  const pair = themeFamily(state.themePreset) ?? (THEME_PAIRS[state.themePreset] && state.themePreset);
+  const presetId = pair || (theme === currentResolvedTheme().appearance ? state.themePreset : DEFAULT_FAMILY);
+  dispatch({ type: 'SET_THEME', theme, presetId });
+}
 
 function themeFamily(id) {
   return Object.keys(THEME_PAIRS).find(key => Object.values(THEME_PAIRS[key]).includes(id));
@@ -3396,6 +3453,9 @@ function updateColorSample(button, resolved) {
   const selected = resolved.source === "builtin" && id === resolved.presetId;
   button.dataset.themePreset = id;
   button.setAttribute("aria-pressed", String(selected));
+  const tokens = compileTerminalTheme(scheme);
+  button.style.setProperty('--sample-rail', family === 'postmark' ? (appearance === 'light' ? '#222440' : '#0e0f1a') : tokens['--rail']);
+  button.style.setProperty('--sample-signal', family === 'postmark' ? '#ffbf46' : tokens['--signal']);
   button.style.setProperty("--sample-bg", scheme.background);
   button.style.setProperty("--sample-fg", scheme.foreground);
   button.style.setProperty("--sample-accent", scheme.accent);
@@ -3415,7 +3475,7 @@ function colorSamples(resolved) {
     const pane = el("span", "sample-pane");
     pane.append(el("strong", null, "Aa"), el("i"), el("i"));
     sample.append(tab, pane);
-    const name = family === "warm-paper" ? "Paper" : family[0].toUpperCase() + family.slice(1);
+    const name = family[0].toUpperCase() + family.slice(1);
     button.append(sample, el("span", "sample-label", name));
     updateColorSample(button, resolved);
     button.addEventListener("click", () => dispatch({ type: "SET_THEME_PRESET", presetId: family }));
@@ -3576,11 +3636,7 @@ function renderSettingsView() {
     btn.type = "button";
     btn.dataset.themeOption = t;
     btn.setAttribute("aria-pressed", state.theme === t ? "true" : "false");
-    btn.addEventListener("click", () => {
-      const family = themeFamily(state.themePreset);
-      if (family) dispatch({ type: "SET_THEME_PRESET", presetId: family });
-      dispatch({ type: "SET_THEME", theme: t });
-    });
+    btn.addEventListener('click', () => chooseMode(t));
     themeGroup.append(btn);
   }
   themeSub.append(themeGroup);
@@ -3619,7 +3675,7 @@ function renderSettingsView() {
     }
     card.append(el("span", "theme-preset-name", scheme.name), swatches);
     card.addEventListener("click", () => {
-      dispatch({ type: "SET_THEME_PRESET", presetId: pid });
+      dispatch({ type: 'SET_THEME', theme: scheme.appearance, presetId: themeFamily(pid) ?? pid });
     });
     presetGrid.append(card);
   }
@@ -3916,33 +3972,34 @@ function attachPaneResizer() {
   const handle = dom.paneResizer;
   if (!handle) return;
 
+  const renderedWidth = () => Math.round(dom.listPane.getBoundingClientRect().width);
   handle.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || !isWideViewport()) return;
+    if (!e.isPrimary || e.button !== 0 || !isWideViewport() || document.body.classList.contains("resizing")) return;
     e.preventDefault();
-    if (typeof handle.setPointerCapture === "function") {
-      handle.setPointerCapture(e.pointerId);
-    }
+    handle.setPointerCapture(e.pointerId);
     document.body.classList.add("resizing");
-    const left = dom.workspacePane.getBoundingClientRect().left;
-
-    const onMove = (ev) => {
-      const nextWidth = clampListWidth(ev.clientX - left);
-      dom.workspacePane.style.setProperty("--list-w", `${nextWidth}px`);
-      handle.setAttribute("aria-valuenow", String(nextWidth));
-    };
-
-    const onUp = (ev) => {
-      handle.removeEventListener("pointermove", onMove);
-      handle.removeEventListener("pointerup", onUp);
-      handle.removeEventListener("pointercancel", onUp);
+    const start = renderedWidth();
+    const limit = listWidthLimit();
+    const widthAt = event => Math.min(limit, clampListWidth(start + event.clientX - e.clientX));
+    const drag = new AbortController();
+    const options = { signal: drag.signal };
+    const finish = event => {
+      if (event.pointerId != null && event.pointerId !== e.pointerId) return;
+      drag.abort();
+      if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId);
       document.body.classList.remove("resizing");
-      const finalWidth = clampListWidth(ev.clientX - left);
-      dispatch({ type: "SET_LIST_WIDTH", width: finalWidth });
+      const width = event.type === "pointerup" ? widthAt(event) : start;
+      if (width === start) applyListWidthStyle();
+      else dispatch({ type: "SET_LIST_WIDTH", width });
     };
-
-    handle.addEventListener("pointermove", onMove);
-    handle.addEventListener("pointerup", onUp);
-    handle.addEventListener("pointercancel", onUp);
+    handle.addEventListener("pointermove", event => {
+      if (event.pointerId === e.pointerId) applyListWidthStyle(widthAt(event), limit);
+    }, options);
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      handle.addEventListener(name, finish, options);
+    }
+    window.addEventListener("resize", finish, options);
+    window.addEventListener("blur", finish, options);
   });
 
   handle.addEventListener("dblclick", () => {
@@ -3950,19 +4007,27 @@ function attachPaneResizer() {
   });
 
   handle.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      dispatch({ type: "SET_LIST_WIDTH", width: Math.max(MIN_LIST_WIDTH, state.listWidth - RESIZE_KEY_STEP) });
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault();
-      dispatch({ type: "SET_LIST_WIDTH", width: Math.min(MAX_LIST_WIDTH, state.listWidth + RESIZE_KEY_STEP) });
-    }
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const current = renderedWidth();
+    const delta = e.key === "ArrowLeft" ? -RESIZE_KEY_STEP : RESIZE_KEY_STEP;
+    const width = Math.min(listWidthLimit(), Math.max(MIN_LIST_WIDTH, current + delta));
+    if (width !== current) dispatch({ type: "SET_LIST_WIDTH", width });
   });
 }
 
 // Event bindings
 dom.mobileBackBtn?.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
 dom.menuBtn.addEventListener("click", () => dispatch({ type: "DRAWER_TOGGLE" }));
+dom.sidebar.addEventListener("keydown", event => {
+  if (!state.drawerOpen || event.key !== "Tab") return;
+  const buttons = [...dom.sidebar.querySelectorAll("button:enabled")].filter(button => button.getClientRects().length);
+  const first = buttons[0];
+  const last = buttons.at(-1);
+  if (event.target !== (event.shiftKey ? first : last)) return;
+  event.preventDefault();
+  (event.shiftKey ? last : first).focus();
+});
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.mailNavBtn?.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
@@ -4071,7 +4136,7 @@ window.addEventListener("keydown", (e) => {
       return;
     }
     e.preventDefault();
-    const targets = state.selectedIds.length > 0 ? state.selectedIds : [action.id];
+    const targets = isBulkSelecting(state) ? state.selectedIds : [action.id];
     void runTrashThreads(targets);
     return;
   }
@@ -4081,26 +4146,27 @@ window.addEventListener("keydown", (e) => {
   if (!action) return;
   e.preventDefault();
   if (action.type === "COMMAND_THREAD") {
-    void runThreadCommand(action.id, action.action);
+    if (isBulkSelecting(state)) void runBulkCommand(state.selectedIds, action.action);
+    else void runThreadCommand(action.id, action.action);
   } else {
     dispatch(action);
   }
 });
 
-let lastWide = isWideViewport();
 window.addEventListener("resize", () => {
-  const nowWide = isWideViewport();
-  if (nowWide !== lastWide) {
-    lastWide = nowWide;
-    lastDetailSig = null;
-    render();
-    syncCalm();
+  const width = window.innerWidth;
+  if (viewportForWidth(width) !== state.viewport) {
+    const reading = dom.detailPane.contains(document.activeElement) ||
+      dom.detailPane.scrollTop > 0 || hasUnsavedFormDraft(dom.detailPane);
+    dispatch({ type: "VIEWPORT_CHANGED", width, reading });
+  } else if (isWideViewport()) {
+    applyListWidthStyle();
   }
 });
 
 darkMedia.addEventListener("change", () => {
   applyThemeAttribute();
-  if (state.calm.tag !== "Hidden") render();
+  if (state.calm.tag !== "Hidden" || state.view.tag === 'Settings') render();
 });
 
 window.addEventListener("hashchange", () => {
@@ -4112,6 +4178,8 @@ window.addEventListener("hashchange", () => {
 guardScrollTaps(dom.listContent);
 attachPaneResizer();
 
+
+document.querySelector('.mobile-brand').append(makeBrandMarkSvg(20));
 
 // Keep the same navigation symbols in the sidebar and touch bar.
 for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavBtn], ["settings", dom.settingsNavBtn]]) {

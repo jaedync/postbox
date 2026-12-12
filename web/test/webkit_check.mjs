@@ -11,6 +11,7 @@
 //   SHOTS_DIR         - output directory for verification screenshots
 
 import assert from "node:assert/strict";
+import { checkFilterPositions, checkNavigation, checkSelectionBar } from './layout_contract.mjs';
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -517,6 +518,10 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(sidebarCheck.dotVisible, true, "Default password dot must be visible in demo mode");
   assert.equal(sidebarCheck.mailBadge, "1", "The badge counts requests, not updates");
   assert.equal(sidebarCheck.agentsBadge, "3");
+  await checkNavigation(page);
+  await checkFilterPositions(page);
+  await checkSelectionBar(page);
+  await page.locator('.artifact-form').waitFor();
 
   // 2. Inline Mail filter bar (4 natural filters: Inbox, Snoozed, All, Trash) & single Waiting on you pill (no triple repetition)
   const filterLabels = await page.locator(".mail-filter-pill .mail-filter-label").allTextContents();
@@ -702,7 +707,17 @@ async function runDesktopSuite(browser, baseUrl) {
   await auditLayoutAndTouch(page, "desktop-agents-forum-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "02-agents-desktop-light.png") });
 
-  // Click agent chip to filter, then toggle Stream view
+  // Keyboard filtering keeps focus. Re-entering the chip must not cover the mode controls.
+  const filter = page.locator('[data-carousel-primary] [data-agent-handle="release-bot"]');
+  await filter.press("Enter");
+  assert.equal(await filter.evaluate(n => n === document.activeElement && n.getAttribute("aria-pressed") === "true"), true);
+  assert.match(await page.locator(".agents-clear-filter-btn").innerText(), /release-bot/);
+  await filter.hover();
+  await page.waitForSelector(".profile-popover:not([hidden])");
+  assert.equal(await page.locator(".agents-mode-btn, .agents-clear-filter-btn").evaluateAll(buttons => buttons.every(button => {
+    const { x, y, width, height } = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  })), true, "The profile must leave every filter and mode control reachable");
   await page.locator('[data-carousel-primary] [data-agent-handle="crucible-soak"]').click();
   await page.waitForSelector(".agents-clear-filter-btn");
   assert.equal(await page.locator('[data-carousel-primary] .agent-chip.is-active').count(), 1);
@@ -739,10 +754,14 @@ async function runDesktopSuite(browser, baseUrl) {
 
   // Verify terminal color scheme switcher + open-source theme licenses disclosure
   assert.equal(await page.locator(".color-sample").count(), 4);
-  await page.locator('.color-sample[data-family="honey"]').click();
-  assert.equal(await page.locator('html').getAttribute('data-theme-id'), 'honey-light');
-  await page.locator('.theme-option-btn[data-theme-option="dark"]').click();
-  assert.equal(await page.locator('html').getAttribute('data-theme-id'), 'honey-dark');
+  for (const family of ['letterpress','carbon','cassis','postmark']) {
+    await page.locator('.color-sample[data-family="' + family + '"]').click();
+    for (const mode of ['light','dark']) {
+      await page.locator('.theme-option-btn[data-theme-option="' + mode + '"]').click();
+      assert.equal(await page.locator('html').getAttribute('data-theme-id'), family + '-' + mode);
+      assert.equal(await page.locator('.color-sample[aria-pressed=true]').count(), 1);
+    }
+  }
   await page.locator('.theme-option-btn[data-theme-option="light"]').click();
   await page.locator('.more-schemes summary').click();
   assert.ok((await page.locator("[data-theme-preset]").count()) >= 17, "All theme families are available");
@@ -750,6 +769,9 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.locator(".theme-licenses-summary").click();
   const licenseText = await page.locator(".theme-license-list").textContent();
   assert.ok(licenseText.includes("Apache-2.0") && licenseText.includes("MIT"), "Theme licenses must display MIT and Apache-2.0");
+  await page.locator('[data-theme-preset="honey-light"]').click();
+  await page.locator('.theme-option-btn[data-theme-option="dark"]').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme-id'), 'honey-dark');
   await page.locator('[data-theme-preset="catppuccin-mocha"]').click();
   const mochaCheck = await page.evaluate(() => ({
     id: document.documentElement.getAttribute("data-theme-id"),
@@ -761,6 +783,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.waitForSelector(".agents-workspace");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04b-agents-catppuccin-mocha.png") });
   await page.locator("#nav-settings-btn").click();
+  await page.locator('.more-schemes summary').click();
   await page.locator('[data-theme-preset="warm-paper-light"]').click();
 
   // 5. Clear all Inbox threads via Snooze -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
@@ -785,10 +808,15 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(hoverState.checkboxCount, 0, "Hovering a Mail row must not reveal checkboxes");
   assert.equal(hoverState.paddingLeft, padBeforeHover, "Hovering a Mail row must not shift padding");
   assert.equal(hoverState.selectVisible, true, "Opt-in Select button must be visible in Mail filter bar");
-  while ((await page.locator(".thread-row").count()) > 0) {
-    await page.locator(".thread-tools summary").click();
-    await page.locator(".thread-commands button", { hasText: "Snooze" }).click();
-    await page.waitForTimeout(260);
+  // An animation can still be in progress after a timer fires. Wait for the exact row.
+  const inboxRows = page.locator('.thread-row');
+  for (let remaining = await inboxRows.count(); remaining > 0; remaining--) {
+    const active = await page.locator('.thread-detail').getAttribute('data-thread-id');
+    const row = page.locator('.thread-row[data-thread-id="' + active + '"]');
+    await page.locator('.thread-tools summary').click();
+    await page.locator('.thread-commands button', { hasText: 'Snooze' }).click();
+    await row.waitFor({state:'detached'});
+    assert.equal(await inboxRows.count(), remaining - 1);
   }
   await page.waitForSelector('.calm[data-calm-state="Ready"]', { timeout: 8000 });
   await page.waitForSelector(".calm.done", { timeout: 4000 });
@@ -917,8 +945,23 @@ async function runIphoneSuite(browser, baseUrl) {
   const chipWidths = await page.locator('[data-carousel-primary] .agent-chip').evaluateAll(nodes =>
     nodes.map(node => Math.round(node.getBoundingClientRect().width)));
   assert.ok(chipWidths.length > 0 && chipWidths.every(w => w === 244), "iPhone agent chips must remain 244px wide");
+  const modeRects = () => page.locator(".agents-mode-btn").evaluateAll(ns => ns.map(n => {
+    const { x, width, height } = n.getBoundingClientRect();
+    return [x, width, height];
+  }));
+  const tabPositions = await modeRects();
+  await page.locator('[data-agents-mode="feed"]').tap();
+  assert.deepEqual(await modeRects(), tabPositions);
+  const pane = page.locator("#detail-pane");
+  await page.locator(".send-card .exchange-target .exchange-handle").first().evaluate(n => n.textContent = "agent".repeat(12));
+  await page.locator(".send-card .md-p").first().evaluate(n => n.textContent = "0123456789".repeat(16));
+  assert.equal(await pane.evaluate(n => n.scrollWidth - n.clientWidth), 0);
+  await page.locator('[data-agents-mode="conversations"]').tap();
+  const listScroll = await pane.evaluate(n => { n.scrollTop = 96; return n.scrollTop; });
+  assert.ok(listScroll > 0, "Use a scrollable list");
   await page.locator(".convo-row").first().tap();
   await page.waitForSelector(".agents-back-btn");
+  assert.equal(await pane.evaluate(n => n.scrollTop), 0);
   assert.equal(await page.locator(".fleet-strip-wrap").isVisible(), false, "Read the conversation without the directory above it");
   // Verify iPhone mobile bar separates < Back from title+avatars, and .exchange-handle never wraps mid-word
   const iphoneConvoCheck = await page.evaluate(() => {
@@ -945,11 +988,17 @@ async function runIphoneSuite(browser, baseUrl) {
     `Handles must never wrap to multiple lines on iPhone: ${JSON.stringify(iphoneConvoCheck.wrappedHandles)}`,
   );
 
+  const author = page.locator(".agent-forum-author").first();
+  await author.tap();
+  await page.waitForSelector(".profile-popover:not([hidden])", { timeout: 2500 });
+  await author.tap();
+  await page.waitForSelector(".profile-popover", { state: "hidden" });
   await auditLayoutAndTouch(page, "iphone-agents-convo-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "12-agents-convo-iphone-touch.png") });
 
   await page.locator(".agents-back-btn").tap();
   await page.waitForSelector(".convo-row");
+  assert.ok(Math.abs(await pane.evaluate(n => n.scrollTop) - listScroll) <= 1, "Back restores the conversation list position");
   await page.goto(`${baseUrl}/landing.html`, { waitUntil: "networkidle" });
   await auditLayoutAndTouch(page, "iphone-opaque-landing-touch", { requireTouchSize: true });
   await page.screenshot({ path: path.join(SHOTS_DIR, "15-opaque-landing-iphone.png") });

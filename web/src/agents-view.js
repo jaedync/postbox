@@ -2,10 +2,9 @@
 // Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
-import { playDitherSend } from "./motion.js";
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
-import { canReplyToThread } from "./decisions.js";
+import { bindReply, canReplyToThread } from "./decisions.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ACTIVE_TIER_MAX_SECS = 300;
@@ -860,8 +859,10 @@ function threadQualifiesForForum(thread, linkedItems) {
 function forumStatusLabelForThread(thread) {
   const phase = thread?.record?.state?.phase;
   if (phase === "working") return "Active";
-  if (phase === "waiting_agent") return "Waiting";
-  if (phase === "waiting_human" || phase === "needs_review") return "Needs review";
+  if (phase === "waiting_agent") return "Waiting for agent";
+  if (phase === "waiting_human") return "Waiting on you";
+  if (phase === "settled") return "Thread closed";
+  if (phase === "needs_review") return "Needs review";
   if (phase === "resolved") return "Resolved";
   return "";
 }
@@ -1025,14 +1026,14 @@ function resolveThreadTimeline(thread, threadMessagesById) {
       : threadMessagesById[thread.id];
   if (Array.isArray(entry)) {
     return {
-      messages: entry.length > 0 ? entry : fallbackMessages,
+      messages: entry.length > fallbackMessages.length ? entry : fallbackMessages,
       events: fallbackEvents,
       reads: fallbackReads,
     };
   }
   if (entry && typeof entry === "object") {
     return {
-      messages: Array.isArray(entry.messages) && entry.messages.length > 0 ? entry.messages : fallbackMessages,
+      messages: Array.isArray(entry.messages) && entry.messages.length > fallbackMessages.length ? entry.messages : fallbackMessages,
       events: Array.isArray(entry.events) && entry.events.length > 0 ? entry.events : fallbackEvents,
       reads: Array.isArray(entry.reads) && entry.reads.length > 0 ? entry.reads : fallbackReads,
     };
@@ -1581,17 +1582,11 @@ function attachFleetCarousel(
     if (!card) return;
     card.classList.add("is-activity-pulse");
     if (overflows && cState.phase === "ActiveHold" && activePauseReasons.size === 0) {
-      const reduced = prefersReducedMotion();
-      if (typeof card.scrollIntoView === "function") {
-        card.scrollIntoView({
-          behavior: reduced ? "auto" : "smooth",
-          block: "nearest",
-          inline: "nearest",
-        });
-      } else if (typeof stripWrap.scrollTo === "function" && typeof card.offsetLeft === "number") {
-        const target = Math.max(0, card.offsetLeft - 16);
-        stripWrap.scrollTo({ left: target, behavior: reduced ? "auto" : "smooth" });
-      }
+      // scrollIntoView would also move the reader back to the top of the conversation.
+      const strip = stripWrap.getBoundingClientRect();
+      const rect = card.getBoundingClientRect();
+      const left = Math.min(0, rect.left - strip.left) || Math.max(0, rect.right - strip.right);
+      if (left) stripWrap.scrollBy({ left, behavior: prefersReducedMotion() ? "auto" : "smooth" });
     }
   };
 
@@ -1866,41 +1861,16 @@ function renderForumComposer(threadId, getOnPostForumReply) {
   const submitBtn = el("button", "btn btn-primary agent-forum-submit", "Post");
   submitBtn.type = "submit";
 
-  let submitting = false;
-  const submit = async () => {
-    if (submitting) return;
-    const text = input.value.trim();
-    if (!text) return;
-    const fn = typeof getOnPostForumReply === "function" ? getOnPostForumReply() : getOnPostForumReply;
-    if (typeof fn !== "function") return;
-    submitting = true;
-    submitBtn.disabled = true;
-    errEl.textContent = "";
-    try {
-      await fn(threadId, text);
-      if (typeof form.getBoundingClientRect === "function" && typeof window !== "undefined") {
-        await playDitherSend(form, { direction: "send-up", durationMs: 280 }).promise;
-      }
-      input.value = "";
-    } catch (err) {
-      errEl.textContent = err?.message || "Failed to post reply.";
-    } finally {
-      submitting = false;
-      submitBtn.disabled = false;
-    }
-  };
-
-  form.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    void submit();
+  bindReply(form, input, submitBtn, {
+    threadId,
+    send: async text => {
+      const post = getOnPostForumReply();
+      if (!post) throw new Error('Open this conversation again to reply.');
+      errEl.textContent = '';
+      await post(threadId, text);
+    },
+    onError: err => { errEl.textContent = err.message || 'Could not send the reply.'; },
   });
-  input.addEventListener("keydown", (ev) => {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-      ev.preventDefault();
-      void submit();
-    }
-  });
-
   foot.append(errEl, submitBtn);
   form.append(input, foot);
   return form;
@@ -1923,18 +1893,23 @@ function buildForumTopicTimeline(topic, { threadMessagesById, onLoadThread, cont
   if (topic.source === "thread" && topic.thread) {
     const { messages, events, reads } = resolveThreadTimeline(topic.thread, threadMessagesById);
     needsLoad =
-      messages.length === 0 &&
-      Number(topic.thread.message_count || 0) > 0 &&
+      messages.length < Number(topic.thread.message_count || 0) &&
       typeof onLoadThread === "function";
 
     if (needsLoad) {
-      container._loadedForumThreads = container._loadedForumThreads || new Set();
-      const loadKey = `${topic.threadId}:${topic.thread.updated_at || 0}`;
-      if (!container._loadedForumThreads.has(loadKey)) {
-        container._loadedForumThreads.add(loadKey);
-        Promise.resolve(onLoadThread(topic.threadId)).catch(() => {
-          container._loadedForumThreads?.delete(loadKey);
-        });
+      const loads = container._loadedForumThreads ??= new Map();
+      const key = [topic.thread.updated_at, topic.thread.message_count, messages.length].join(':');
+      // A local reaction replaces the array without changing the post count.
+      // It invalidates the earlier response, so start a replacement now.
+      const pending = loads.get(topic.threadId);
+      if (pending?.key !== key || pending.messages !== topic.thread.messages) {
+        const request = { key, messages: topic.thread.messages };
+        loads.set(topic.threadId, request);
+        const release = () => {
+          if (loads.get(topic.threadId) === request) loads.delete(topic.threadId);
+        };
+        // The caller reports fetch errors. Let the next refresh retry an incomplete load.
+        Promise.resolve(onLoadThread(topic.threadId)).then(release, release);
       }
     }
 
@@ -2115,7 +2090,7 @@ function renderForumTopicStage(
     container,
   },
 ) {
-  const stageHead = el("header", `agents-stage-head agent-forum-head ${wide ? "" : "is-narrow"}`);
+  const stageHead = el("header", "agents-stage-head agent-forum-head");
   const headMain = el("div", "agent-forum-head-main");
   updateForumHeading(headMain, topic);
 
@@ -2134,7 +2109,9 @@ function renderForumTopicStage(
     headActions.append(openBtn);
   }
 
-  if (!wide) {
+  function layoutHeader(wide) {
+    setClassToggle(stageHead, "is-narrow", !wide);
+    if (wide) return stageHead.replaceChildren(headMain, headActions);
     const mobileBar = el("div", "agents-stage-mobile-bar");
     const backBtn = el("button", "btn btn-quiet agents-back-btn");
     backBtn.type = "button";
@@ -2142,10 +2119,9 @@ function renderForumTopicStage(
     backBtn.append(makeBackIcon(), el("span", null, "Back"));
     backBtn.addEventListener("click", () => callbacks.onSelectConversation?.(null));
     mobileBar.append(backBtn, headActions);
-    stageHead.append(mobileBar, headMain);
-  } else {
-    stageHead.append(headMain, headActions);
+    stageHead.replaceChildren(mobileBar, headMain);
   }
+  layoutHeader(wide);
   stage.append(stageHead);
 
   const stream = el("div", "exchange-stream agent-forum-stream");
@@ -2162,11 +2138,14 @@ function renderForumTopicStage(
   let composer = null;
   if (canReplyToTopic(topic, callbacks)) {
     composer = renderForumComposer(topic.threadId, () => callbacks.onPostForumReply);
+    // Editing the default desktop topic makes it an explicit selection before a resize.
+    if (wide) composer.addEventListener("focusin", () => callbacks.onSelectConversation?.(topic.key), { once: true });
     stage.append(composer);
   }
 
   return {
     topicKey: topic.key,
+    layoutHeader,
     headMain,
     headingSig: JSON.stringify([topic.title, topic.participants]),
     postCountEl,
@@ -2191,7 +2170,7 @@ function findSelectedTopic(topics, selectedConversation, wide) {
   return wide ? topics[0] || null : null;
 }
 
-function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbacks) {
+function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbacks, focusKey) {
   if (topics.length === 0) {
     const empty = el("div", "agents-empty");
     empty.setAttribute("role", "status");
@@ -2204,11 +2183,13 @@ function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbac
     return;
   }
   const list = el("div", "convo-list forum-topic-list");
+  let focusRow;
   for (const topic of topics) {
     const isCurrent = activeTopic?.key === topic.key;
     const row = el("button", `convo-row forum-topic-row ${isCurrent ? "is-selected" : ""}`);
     row.type = "button";
     row.dataset.convoKey = topic.key;
+    if (focusKey === topic.key) focusRow = row;
     row.dataset.topicSource = topic.source;
     if (topic.threadId) row.dataset.threadId = topic.threadId;
 
@@ -2238,6 +2219,7 @@ function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbac
     list.append(row);
   }
   rail.replaceChildren(list);
+  focusRow?.focus?.({ preventScroll: true });
 }
 
 /**
@@ -2355,14 +2337,12 @@ export function renderAgentsWorkspace(
     container._agentsState = st;
   }
 
-  // 1. Reconcile Live Fleet Strip (rebuild only when peer roster/selection/leases/model changes!)
-  const fleetStructSig = [
-    selectedAgent || "",
-    ...livePeers.map((p) => {
-      const h = String(p.handle || p.name || p.address || "agent");
-      return `${h}:${activeLeaseCountFor(p, threads)}:${p.model || ""}:${p.harness || ""}:${formatPeerPath(p)}:${p.machine || ""}`;
-    }),
-  ].join("|");
+  // Keep the focused filter chip mounted. Later carousel copies need the current selection.
+  st.selectedAgent = selectedAgent;
+  const fleetStructSig = livePeers.map((p) => {
+    const h = String(p.handle || p.name || p.address || "agent");
+    return `${h}:${activeLeaseCountFor(p, threads)}:${p.model || ""}:${p.harness || ""}:${formatPeerPath(p)}:${p.machine || ""}`;
+  }).join("|");
 
   if (fleetStructSig !== st.fleetStructSig) {
     st.fleetStructSig = fleetStructSig;
@@ -2397,7 +2377,7 @@ export function renderAgentsWorkspace(
         cloneGroup.setAttribute("aria-hidden", "true");
         for (const peer of livePeers) {
           cloneGroup.append(
-            buildAgentChip(peer, { selectedAgent, threads, onToggleAgent: onToggle, nowSecs, isClone: true }),
+            buildAgentChip(peer, { selectedAgent: st.selectedAgent, threads, onToggleAgent: onToggle, nowSecs, isClone: true }),
           );
         }
         return cloneGroup;
@@ -2427,6 +2407,9 @@ export function renderAgentsWorkspace(
         if (!handle) continue;
         const peer = peerByHandle.get(handle);
         if (!peer) continue;
+        const selected = handle === selectedAgent;
+        setClassToggle(card, "is-active", selected);
+        card.setAttribute("aria-pressed", String(selected));
         const tier = classifyAgentActivityTier(peer, nowSecs);
         if (card.dataset.activityTier !== tier) card.dataset.activityTier = tier;
         const span = card._activitySpan || (typeof card.querySelector === "function" ? card.querySelector("[data-last-activity-at]") : null);
@@ -2455,13 +2438,11 @@ export function renderAgentsWorkspace(
   if (nextMetaSig !== st.modeMetaSig) {
     st.modeMetaSig = nextMetaSig;
     if (selectedAgent) {
-      const clearBtn = el(
-        "button",
-        "btn btn-quiet agents-clear-filter-btn",
-        "Clear filter",
-      );
+      const clearBtn = el("button", "btn btn-quiet agents-clear-filter-btn");
       clearBtn.type = "button";
-      clearBtn.setAttribute("aria-label", `Clear filter for ${selectedAgent}`);
+      clearBtn.append(el("span", null, selectedAgent));
+      clearBtn.title = `Clear filter for ${selectedAgent}`;
+      clearBtn.setAttribute("aria-label", clearBtn.title);
       clearBtn.addEventListener("click", () => st.callbacks.onToggleAgent?.(null));
       st.rightMeta.replaceChildren(clearBtn);
     } else {
@@ -2507,96 +2488,60 @@ export function renderAgentsWorkspace(
     .map((t) => JSON.stringify([t.key, t.title, t.lastAuthor, t.pendingCount, t.statusLabel, t.lastAt, t.preview]))
     .join(";")}`;
 
-  const canReuseSplit = Boolean(
-    st.renderedMode === "conversations" &&
-      st.forumState &&
-      st.forumState.wide === wide &&
-      st.forumState.showRail === showRail &&
-      st.forumState.showStage === showStage,
-  );
+  // Resize around the active topic, never through its editor or message nodes.
+  if (!st.forumState) {
+    st.renderedMode = "conversations";
+    st.feedSig = null;
+    st.forumState = { split: el("div"), wide };
+    st.bodySlot.replaceChildren(st.forumState.split);
+  }
+  const fs = st.forumState;
+  const resized = fs.wide !== wide;
+  fs.wide = wide;
+  fs.selectedAgent = selectedAgent;
+  fs.split.className = `agents-split ${wide ? "is-wide" : "is-narrow"}`;
+  if (!showRail) {
+    removeChildSafe(fs.split, fs.rail);
+    fs.rail = null;
+  } else if (!fs.rail || fs.railSig !== nextRailSig) {
+    if (!fs.rail) {
+      fs.rail = el("aside", "agents-rail");
+      fs.rail.setAttribute("aria-label", "Conversations");
+      insertChildAtSafe(fs.split, fs.rail, 0);
+    }
+    const focusKey = !wide && !resized && fs.stageCtrl ? fs.stageCtrl.topicKey : document.activeElement?.dataset?.convoKey;
+    buildForumRailContent(fs.rail, topics, activeTopic, selectedAgent, st.callbacks, focusKey);
+    fs.railSig = nextRailSig;
+  }
 
-  if (canReuseSplit) {
-    const fs = st.forumState;
-    if (showRail && fs.rail && fs.railSig !== nextRailSig) {
-      fs.railSig = nextRailSig;
-      buildForumRailContent(fs.rail, topics, activeTopic, selectedAgent, st.callbacks);
+  if (!showStage) {
+    removeChildSafe(fs.split, fs.stage);
+    fs.stage = fs.stageCtrl = null;
+    return;
+  }
+  const ctrl = fs.stageCtrl;
+  const options = { wide, peerIndex, threadMessagesById, callbacks: st.callbacks, container };
+  if (ctrl?.topicKey !== activeTopic.key || Boolean(ctrl.composer) !== canReplyToTopic(activeTopic, st.callbacks)) {
+    if (!fs.stage) {
+      fs.stage = el("section", "agents-stage");
+      fs.stage.setAttribute("aria-label", "Conversation");
+      fs.split.append(fs.stage);
     }
-    if (showStage && fs.stage) {
-      if (fs.stageCtrl?.topicKey === activeTopic.key &&
-          Boolean(fs.stageCtrl.composer) === canReplyToTopic(activeTopic, st.callbacks)) {
-        const headingSig = JSON.stringify([activeTopic.title, activeTopic.participants]);
-        if (fs.stageCtrl.headingSig !== headingSig) {
-          updateForumHeading(fs.stageCtrl.headMain, activeTopic);
-          fs.stageCtrl.headingSig = headingSig;
-        }
-        if (fs.stageCtrl.postCountEl) {
-          const hasPosts = activeTopic.postCount > 0;
-          fs.stageCtrl.postCountEl.hidden = !hasPosts;
-          const nextTxt = hasPosts
-            ? `${activeTopic.postCount} ${activeTopic.postCount === 1 ? "post" : "posts"}`
-            : "";
-          if (fs.stageCtrl.postCountEl.textContent !== nextTxt) {
-            fs.stageCtrl.postCountEl.textContent = nextTxt;
-          }
-        }
-        reconcileForumStreamNodes(
-          fs.stageCtrl.stream,
-          fs.stageCtrl.streamMap,
-          fs.stageCtrl.emptyRef,
-          activeTopic,
-          { peerIndex, threadMessagesById, callbacks: st.callbacks, container },
-        );
-      } else {
-        fs.stage.replaceChildren();
-        fs.stageCtrl = renderForumTopicStage(fs.stage, activeTopic, {
-          wide,
-          peerIndex,
-          threadMessagesById,
-          callbacks: st.callbacks,
-          container,
-        });
-      }
-    }
+    fs.stage.replaceChildren();
+    fs.stageCtrl = renderForumTopicStage(fs.stage, activeTopic, options);
+    if (!wide && !ctrl) fs.stage.querySelector?.(".agents-back-btn")?.focus({ preventScroll: true });
     return;
   }
 
-  // Fresh split mount (switching mode, breakpoint, or narrow rail <-> stage)
-  st.renderedMode = "conversations";
-  st.feedSig = null;
-  const split = el("div", `agents-split ${wide ? "is-wide" : "is-narrow"}`);
-  let rail = null;
-  let stage = null;
-  let stageCtrl = null;
-
-  if (showRail) {
-    rail = el("aside", "agents-rail");
-    rail.setAttribute("aria-label", "Conversations");
-    buildForumRailContent(rail, topics, activeTopic, selectedAgent, st.callbacks);
-    split.append(rail);
+  if (resized) ctrl.layoutHeader(wide);
+  const headingSig = JSON.stringify([activeTopic.title, activeTopic.participants]);
+  if (ctrl.headingSig !== headingSig) {
+    updateForumHeading(ctrl.headMain, activeTopic);
+    ctrl.headingSig = headingSig;
   }
-
-  if (showStage) {
-    stage = el("section", "agents-stage");
-    stage.setAttribute("aria-label", "Conversation");
-    stageCtrl = renderForumTopicStage(stage, activeTopic, {
-      wide,
-      peerIndex,
-      threadMessagesById,
-      callbacks: st.callbacks,
-      container,
-    });
-    split.append(stage);
-  }
-
-  st.forumState = {
-    wide,
-    selectedAgent,
-    showRail,
-    showStage,
-    rail,
-    railSig: nextRailSig,
-    stage,
-    stageCtrl,
-  };
-  st.bodySlot.replaceChildren(split);
+  const count = activeTopic.postCount;
+  ctrl.postCountEl.hidden = count <= 0;
+  const text = count > 0 ? `${count} ${count === 1 ? "post" : "posts"}` : "";
+  if (ctrl.postCountEl.textContent !== text) ctrl.postCountEl.textContent = text;
+  reconcileForumStreamNodes(ctrl.stream, ctrl.streamMap, ctrl.emptyRef, activeTopic, options);
 }

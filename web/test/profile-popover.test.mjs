@@ -420,6 +420,19 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
     fakeRoot.dispatch("scroll", { target: ancestorScroller });
     assert.equal(controller.isOpen(), false, "ancestor scroll must close open popover");
 
+    // A filter activation must dismiss an open profile and cancel any queued hover.
+    const chip = new FakeEl("button");
+    chip.dataset = { profileHandle: "release-bot", profileTap: "ignore" };
+    const label = new FakeEl("span");
+    chip.append(label);
+    for (const event of ["focusin", "pointerover"]) {
+      fakeRoot.dispatch(event, { target: chip });
+      assert.notEqual(controller.getState().phase, "Closed");
+      fakeRoot.dispatch("click", { target: label });
+      fakeRoot.dispatch("pointerover", { target: label, relatedTarget: chip });
+      assert.equal(controller.getState().phase, "Closed");
+    }
+
     controller.dispose();
     assert.equal(controller.getState().phase, "Disposed");
   } finally {

@@ -74,9 +74,14 @@ export function filterPaletteEntries(commands, threads, query, { maxThreads = 10
     return groups;
   }
 
+  // Metadata can make an exact title (Snooze) rank below a prefix (Snoozed).
+  const exact = q.toLowerCase();
   const rank = (list, limit) =>
     list
-      .map((item) => ({ item, score: fuzzyScore(item.searchText, q) }))
+      .map(item => ({
+        item,
+        score: String(item.title).toLowerCase() === exact ? Number.MAX_SAFE_INTEGER : fuzzyScore(item.searchText, q),
+      }))
       .filter((r) => r.score > 0)
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
@@ -104,34 +109,38 @@ function makeEl(tag, cls, text) {
   return node;
 }
 
-export function createPaletteController({ backdropEl, inputEl, listEl, getContext, onSelectThread, onClose }) {
+function sameEntry(a, b) {
+  return a.kind === b?.kind && a.id === b.id;
+}
+
+export function createPaletteController({
+  backdropEl, inputEl, listEl, closeEl, getContext, onSelectThread, onClose, focusFallback,
+}) {
+  let modal = { tag: "Closed" };
   let flatEntries = [];
-  let activeIndex = 0;
-  let previouslyFocused = null;
-  let open = false;
+  let options = [];
+  let activeIndex = -1;
+  const isOpen = () => modal.tag === "Open";
 
   function setActive(index, scroll = true) {
-    if (flatEntries.length === 0) {
-      activeIndex = 0;
-      inputEl.removeAttribute("aria-activedescendant");
-      return;
-    }
-    activeIndex = Math.max(0, Math.min(index, flatEntries.length - 1));
-    const options = listEl.querySelectorAll(".palette-option");
+    activeIndex = options[index] ? index : -1;
     options.forEach((node, idx) => {
       node.setAttribute("aria-selected", idx === activeIndex ? "true" : "false");
     });
     const activeNode = options[activeIndex];
-    if (activeNode) {
-      inputEl.setAttribute("aria-activedescendant", activeNode.id);
-      if (scroll && typeof activeNode.scrollIntoView === "function") {
-        activeNode.scrollIntoView({ block: "nearest" });
-      }
+    if (!activeNode) {
+      inputEl.removeAttribute("aria-activedescendant");
+      return;
+    }
+    inputEl.setAttribute("aria-activedescendant", activeNode.id);
+    if (scroll) {
+      if (activeIndex === 0) listEl.scrollTop = 0;
+      else activeNode.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   }
 
   function executeEntry(entry) {
-    if (!entry) return;
+    if (!isOpen() || !entry) return;
     close();
     if (entry.kind === "thread") {
       onSelectThread?.(entry.thread);
@@ -140,11 +149,21 @@ export function createPaletteController({ backdropEl, inputEl, listEl, getContex
     }
   }
 
-  function renderList() {
+  function renderList({ refresh = false } = {}) {
     const ctx = getContext();
     const groups = filterPaletteEntries(ctx.commands, ctx.threads, inputEl.value);
+    const previous = flatEntries;
+    const selected = previous[activeIndex];
+    flatEntries = groups.flatMap(section => section.items);
+    // Refresh callbacks and thread data without interrupting scrolling or a pending click.
+    if (refresh && previous.length === flatEntries.length && flatEntries.every((entry, i) => {
+      const old = previous[i];
+      return sameEntry(entry, old) && entry.group === old.group && entry.title === old.title &&
+        entry.subtitle === old.subtitle && entry.shortcut === old.shortcut;
+    })) return;
+
     listEl.replaceChildren();
-    flatEntries = [];
+    options = [];
 
     for (const section of groups) {
       const groupWrap = makeEl("div", "palette-group");
@@ -155,14 +174,13 @@ export function createPaletteController({ backdropEl, inputEl, listEl, getContex
       groupWrap.append(heading);
 
       for (const entry of section.items) {
-        const idx = flatEntries.length;
-        flatEntries.push(entry);
-
+        const idx = options.length;
         const opt = makeEl("button", "palette-option");
+        options.push(opt);
         opt.type = "button";
+        opt.tabIndex = -1;
         opt.id = `pal-opt-${idx}`;
         opt.setAttribute("role", "option");
-        opt.setAttribute("aria-selected", idx === 0 ? "true" : "false");
 
         const body = makeEl("span", "palette-option-body");
         body.append(makeEl("span", "palette-option-title", entry.title));
@@ -175,10 +193,17 @@ export function createPaletteController({ backdropEl, inputEl, listEl, getContex
           opt.append(makeEl("kbd", "kbd-chip", entry.shortcut));
         }
 
-        opt.addEventListener("pointermove", () => {
+        opt.addEventListener("pointermove", event => {
+          if (!isOpen() || event.pointerType === "touch" || options[idx] !== opt) return;
+          // Scrolling a new result under a stationary pointer is not a selection.
+          if (modal.x === event.clientX && modal.y === event.clientY) return;
+          modal.x = event.clientX;
+          modal.y = event.clientY;
           if (activeIndex !== idx) setActive(idx, false);
         });
-        opt.addEventListener("click", () => executeEntry(entry));
+        opt.addEventListener("click", () => {
+          if (options[idx] === opt) executeEntry(flatEntries[idx]);
+        });
         groupWrap.append(opt);
       }
 
@@ -188,62 +213,81 @@ export function createPaletteController({ backdropEl, inputEl, listEl, getContex
     if (flatEntries.length === 0) {
       listEl.append(makeEl("div", "palette-empty", `No matches for "${inputEl.value.trim()}".`));
     }
-    setActive(0, false);
+    // A vanished result must not silently arm a different command for Enter.
+    if (refresh) setActive(flatEntries.findIndex(item => sameEntry(item, selected)));
+    else {
+      listEl.scrollTop = 0;
+      setActive(0, false);
+    }
   }
 
-  function openPalette() {
-    if (open) {
-      inputEl.select();
+  function onKeyDown(e) {
+    if (e.isComposing || e.keyCode === 229) {
+      e.stopPropagation();
       return;
     }
-    open = true;
-    previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    backdropEl.hidden = false;
-    inputEl.value = "";
-    renderList();
-    inputEl.focus();
-  }
-
-  function close() {
-    if (!open) return;
-    open = false;
-    backdropEl.hidden = true;
-    const toRestore = previouslyFocused;
-    previouslyFocused = null;
-    onClose?.();
-    if (toRestore && toRestore.isConnected) {
-      toRestore.focus();
-    }
-  }
-
-  inputEl.addEventListener("input", () => renderList());
-  inputEl.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      if (flatEntries.length > 0) setActive((activeIndex + 1) % flatEntries.length, true);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (flatEntries.length > 0) setActive((activeIndex - 1 + flatEntries.length) % flatEntries.length, true);
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      executeEntry(flatEntries[activeIndex]);
-    } else if (e.key === "Escape") {
+    if (e.key === "Escape" || e.key === "BrowserBack") {
       e.preventDefault();
       e.stopPropagation();
       close();
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      // Two stops in either direction. The combobox owns focus for every option.
+      (e.target === inputEl ? closeEl : inputEl).focus();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (e.target !== inputEl) inputEl.focus();
+      const count = flatEntries.length;
+      if (!count) return;
+      if (e.key === "ArrowDown") setActive((activeIndex + 1) % count);
+      else setActive((activeIndex > 0 ? activeIndex : count) - 1);
+    } else if (e.key === "Enter" && e.target === inputEl) {
+      e.preventDefault();
+      if (!e.repeat) executeEntry(flatEntries[activeIndex]);
     }
-  });
+  }
 
+  function transition(tag) {
+    if (modal.tag === tag) return;
+    if (tag === "Open") {
+      const siblings = [...backdropEl.parentElement.children].filter(node => node !== backdropEl && !node.inert);
+      const watcher = window.CloseWatcher ? new window.CloseWatcher() : null;
+      modal = { tag, siblings, watcher, returnTo: document.activeElement };
+      watcher?.addEventListener("close", close);
+      for (const node of siblings) node.inert = true;
+      window.addEventListener("keydown", onKeyDown, true);
+      backdropEl.hidden = false;
+      inputEl.value = "";
+      renderList();
+      inputEl.focus();
+      return;
+    }
+    const { siblings, watcher, returnTo } = modal;
+    modal = { tag: "Closed" };
+    watcher?.destroy();
+    window.removeEventListener("keydown", onKeyDown, true);
+    backdropEl.hidden = true;
+    for (const node of siblings) node.inert = false;
+    onClose?.();
+    if (returnTo?.isConnected && returnTo !== document.body) returnTo.focus({ preventScroll: true });
+    if (returnTo === document.body || document.activeElement !== returnTo) focusFallback?.();
+  }
+
+  const close = () => transition("Closed");
+  inputEl.addEventListener("input", () => renderList());
+  backdropEl.addEventListener("mousedown", e => {
+    if (e.target !== inputEl && !closeEl.contains(e.target)) e.preventDefault();
+  });
   backdropEl.addEventListener("click", (e) => {
     if (e.target === backdropEl) close();
   });
 
   return {
-    open: openPalette,
+    open: () => transition("Open"),
     close,
     refresh: () => {
-      if (open) renderList();
+      if (isOpen()) renderList({ refresh: true });
     },
-    isOpen: () => open,
+    isOpen,
   };
 }

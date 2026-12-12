@@ -1100,6 +1100,7 @@ async function runProfile(browser, mock, profile) {
       await press(threadTopic);
       await page.waitForSelector(".agent-forum-input");
     }
+    await page.locator('.agent-forum-stream').getByText('Tracking memory watermark every 30s.').waitFor();
     const agentsDraft = "Agents reply draft surviving live SSE";
     await page.evaluate((draft) => {
       const inp = document.querySelector(".agent-forum-input");
@@ -1134,6 +1135,7 @@ async function runProfile(browser, mock, profile) {
       };
     }, agentsDraft);
     metrics.agentsSseBurst = agentsBurst;
+    await page.locator('.agent-forum-stream').getByText(/Live SSE status note/).waitFor({timeout: 4000});
 
     // Return to Mail
     if (profile.isMobile) {

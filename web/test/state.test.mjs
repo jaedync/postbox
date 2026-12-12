@@ -29,6 +29,40 @@ import {
 import { createKeyGuard } from "../src/tap-guard.js";
 import { filterPaletteEntries, fuzzyScore } from "../src/palette.js";
 
+test('a delayed Mail timeline must not roll back newer replies or reactions in Agents', async () => {
+  const { acceptsTimeline } = await import('../src/state.js');
+  const before = {id:'t', updated_at:1, message_count:1, messages:[{id:'a'}]};
+  assert.equal(acceptsTimeline(before, {...before}, before.messages), true);
+  for (const next of [{message_count:2}, {updated_at:2}, {messages:[{id:'a',reactions:['ok']}]}, {id:'other'}]) {
+    assert.equal(acceptsTimeline(before, {...before, ...next}, before.messages), false);
+  }
+  assert.equal(acceptsTimeline(before, before, []), false);
+});
+
+test('stale message responses cannot replace a newer timeline, even within one second', () => {
+  let state = createInitialState();
+  const messages = [];
+  for (let i = 1; i <= 64; i++) {
+    const summary = {id:'activity', message_count:i, updated_at:7};
+    state = reduce(state, {type:'THREADS_LOADED', threads:[summary]});
+    const old = state.threads[0];
+    messages.push({id:i, body:String(i)});
+    const loaded = {type:'THREAD_MESSAGES_LOADED', threadId:old.id, expected:old, messages:[...messages]};
+    state = reduce(state, loaded);
+    assert.deepEqual(state.threads[0].messages, messages);
+    const updated = {...state.threads[0], messages: messages.map(m => ({...m, edited:true}))};
+    state = reduce(state, {type:'THREAD_UPSERT', thread:updated});
+    assert.equal(reduce(state, loaded), state);
+    assert.equal(reduce(state, {...loaded, expected:updated, messages:[]}), state);
+  }
+});
+
+test('an empty Mail selection cannot target a preview with a shortcut', () => {
+  const mail = reduce(createInitialState(), {type:'THREADS_LOADED', threads:sampleThreads()});
+  const empty = reduce(mail, {type:'BULK_MODE_ENTER'});
+  for (const key of ['s','Delete','Backspace','#']) assert.equal(mapKeyToAction(empty, {key}), null);
+});
+
 function sampleThreads() {
   return [
     {
@@ -139,6 +173,24 @@ test("formatDeliveryStatus formats all four stages and handles missing handles c
   });
   assert.equal(formatDeliveryStatus(null), null);
   assert.equal(formatDeliveryStatus({ stage: "unknown" }), null);
+});
+
+test('search restores a matching query and rejects results from a different query', () => {
+  const start = createInitialState();
+  let state = reduce(start, {type:'OPEN_SEARCH'});
+  const results = [{thread_id:'a',title:'Trail'}];
+  state = reduce(state, {type:'SEARCH_QUERY_CHANGED', query:'Trail'});
+  state = reduce(state, {type:'SEARCH_RESULTS_LOADED', query:'Trail',results});
+  state = reduce(state, {type:'OPEN_SETTINGS'});
+  state = reduce(state, {type:'OPEN_SEARCH',query:''});
+  assert.equal(state.view.query,'Trail');
+  assert.deepEqual(state.searchResults,results);
+  state = reduce(state, {type:'SEARCH_QUERY_CHANGED',query:'Garden'});
+  assert.deepEqual(state.searchResults,[]);
+  const stale = reduce(state, {type:'SEARCH_RESULTS_LOADED', query:'Trail',results});
+  assert.equal(stale,state);
+  state = reduce(state, {type:'SYNC_AUTH_REQUIRED'});
+  assert.equal(reduce(state,{type:'OPEN_SEARCH'}).view.query,'');
 });
 
 test("clampListWidth constrains split-pane width to [260, 520]", () => {
@@ -273,6 +325,69 @@ test("reducer transitions view, closes drawer on navigation, and preserves split
 
   s = reduce(s, { type: "CLOSE_OR_BACK" });
   assert.deepEqual(s.view, { tag: "Mail", filter: "all" });
+});
+
+test("resizing maps readers to split Mail without changing the filter, held receipt or active thread", () => {
+  const start = reduce(createInitialState({ viewportWidth: 834 }), { type: "THREADS_LOADED", threads: sampleThreads() });
+  for (const filter of ["inbox", "all"]) {
+    let s = reduce(start, { type: "NAVIGATE_MAIL", filter });
+    s = reduce(s, { type: "OPEN_THREAD", id: "t-2" });
+    s = reduce(s, { type: "VIEWPORT_CHANGED", width: 1024 });
+    assert.equal(s.view.tag, "Mail");
+    assert.equal(s.view.filter, filter);
+    assert.equal(activeThreadOf(s).id, "t-2");
+    assert.equal(isBulkSelecting(reduce(s, { type: "BULK_MODE_ENTER" })), true);
+    s = reduce(s, mapKeyToAction(s, { key: "Enter" }));
+    assert.equal(s.view.tag, "Mail");
+    assert.equal(isBulkSelecting(reduce(s, { type: "BULK_MODE_ENTER" })), true);
+    s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "t-2" });
+    s = reduce(s, { type: "THREAD_PHASE_CHANGED", id: "t-2", state: { phase: "waiting_agent" } });
+    for (const width of [1023, 767, 768, 1024, 1440, 320]) {
+      s = reduce(s, { type: "VIEWPORT_CHANGED", width });
+      assert.equal(s.view.tag, width >= 1024 ? "Mail" : "Thread");
+      assert.equal(s.lastMailFilter, filter);
+      assert.equal(activeThreadOf(s).id, "t-2");
+      assert.equal(heldThreadId(s), "t-2");
+    }
+  }
+});
+
+test("widening follows a reader that moved out of the filter without opening a different thread", () => {
+  let s = reduce(createInitialState({ viewportWidth: 390 }), { type: "THREADS_LOADED", threads: sampleThreads() });
+  s = reduce(s, { type: "OPEN_THREAD", id: "t-2" });
+  s = reduce(s, { type: "THREAD_PHASE_CHANGED", id: "t-2", state: { phase: "snoozed" } });
+  s = reduce(s, { type: "VIEWPORT_CHANGED", width: 1194 });
+  assert.equal(s.view.filter, "snoozed");
+  assert.equal(activeThreadOf(s).id, "t-2");
+  assert.equal(reduce(s, { type: "OPEN_THREAD", id: "not-loaded" }), s);
+  assert.equal(reduce(s, { type: "VIEWPORT_CHANGED", width: NaN }), s);
+});
+
+test("viewport sequences preserve selection, separate passive lists from readers and contain the drawer", () => {
+  const base = reduce(createInitialState({ viewportWidth: 1024 }), { type: "THREADS_LOADED", threads: sampleThreads() });
+  const widths = [390, 767, 768, 834, 1023, 1024, 1194];
+  for (const a of widths) for (const b of widths) for (const c of widths) {
+    for (const mode of ["list", "reader", "bulk"]) {
+      let s = mode === "bulk" ? reduce(base, { type: "BULK_TOGGLE", id: "t-2" }) : base;
+      for (const width of [a, b, c]) {
+        const tablet = width >= 768 && width < 1024;
+        const reader = mode === "reader" && width < 1024;
+        const keepDrawer = s.drawerOpen && tablet;
+        s = reduce(s, { type: "VIEWPORT_CHANGED", width, reading: mode !== "list" });
+        assert.equal(s.view.tag, reader ? "Thread" : "Mail");
+        assert.equal(s.drawerOpen, keepDrawer);
+        assert.deepEqual(s.selectedIds, mode === "bulk" ? ["t-2"] : []);
+        assert.equal(s.activeThreadId, base.activeThreadId);
+        assert.equal(s.selectedIndex, base.selectedIndex);
+        s = reduce(s, { type: "DRAWER_TOGGLE" });
+        assert.equal(s.drawerOpen, tablet && !reader && !keepDrawer);
+        if (s.drawerOpen) {
+          assert.equal(mapKeyToAction(s, { key: "Delete" }), null);
+          assert.equal(reduce(s, mapKeyToAction(s, { key: "Escape" })).drawerOpen, false);
+        }
+      }
+    }
+  }
 });
 
 test("bulk selection toggles, selects all, clears on Escape or filter switch", () => {

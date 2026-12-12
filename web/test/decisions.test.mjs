@@ -39,6 +39,97 @@ test('only the explicit override sends an incomplete answer, never a repeated su
   assert.equal(step(step('editing','incomplete'),'override'),'sending');
 });
 
+test('pending replies preserve later edits and a repeated shortcut cannot post twice', async () => {
+  const { bindReply } = await import('../src/decisions.js');
+  const calls = [];
+  const handle = new Map();
+  const listen = (name, cb) => handle.set(name, cb);
+  const form = { addEventListener:listen };
+  const input = { value:'', addEventListener:listen };
+  const button = {};
+  let pending;
+  const errors = [];
+  bindReply(form,input,button,{
+    send: body => { calls.push(body); pending = Promise.withResolvers(); return pending.promise; },
+    onError: err => errors.push(err.message),
+  });
+  const key = {ctrlKey:true,key:'Enter',preventDefault(){}};
+  for (let i = 0; i < 36; i++) {
+    input.value = 'Text ' + i;
+    handle.get('input')();
+    handle.get('keydown')({...key,repeat:true});
+    handle.get('keydown')({...key,isComposing:true});
+    assert.equal(calls.length,i);
+    const done = handle.get('submit')(key);
+    handle.get('keydown')(key);
+    assert.equal(calls.length,i+1);
+    assert.equal(button.disabled,true);
+    if (i%2) { input.value = 'Follow up'; handle.get('input')(); }
+    if (i%3) pending.resolve(); else pending.reject(new Error('Offline'));
+    await done;
+    assert.equal(input.value,i%2 ? 'Follow up' : i%3 ? '' : 'Text ' + i);
+    assert.equal(button.disabled,input.value === '');
+  }
+  assert.equal(errors.length,12);
+});
+
+test('remounts share pending replies, not edits after a send or a user change', async () => {
+  const { bindReply, hasDrafts } = await import('../src/decisions.js');
+  dropDrafts();
+  const request = Promise.withResolvers();
+  let count = 0;
+  const mount = (threadId = 'first') => {
+    const handlers = {};
+    const editor = {value: '', addEventListener(name, cb) { handlers[name] = cb; }};
+    const button = {};
+    bindReply(editor, editor, button, {threadId, send: () => { count++; return request.promise; }, onError:assert.fail});
+    return {editor, button, write(value) {editor.value = value; handlers.input();}, send: () => handlers.submit({preventDefault(){}})};
+  };
+  const past = mount();
+  past.write('Before');
+  const flight = past.send();
+  assert.ok(hasDrafts());
+  assert.equal(mount('second').editor.value, '');
+  const next = mount();
+  assert.equal(next.editor.value, 'Before');
+  assert.ok(next.button.disabled);
+  const repeated = next.send();
+  next.write('After');
+  request.resolve();
+  await Promise.all([flight, repeated]);
+  assert.equal(count, 1);
+  assert.equal(next.button.disabled, false);
+  assert.equal(mount().editor.value, 'After');
+  dropDrafts();
+  assert.equal(hasDrafts(), false);
+  assert.equal(mount().editor.value, '');
+});
+
+test('reply transitions preserve later input and permit only one pending send', async () => {
+  const { transitionReply } = await import('../src/decisions.js');
+  let state = { tag: 'Editing', text: '' };
+  let text = '', pending = false, edited = false, seed = 184;
+  for (let i = 0; i < 2048; i++) {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    const type = ['input', 'submit', 'input', 'saved', 'failed', 'submit', 'mount'][seed % 7];
+    const value = ['', 'Again', 'Again', 'Other', ' '][seed % 5];
+    if (type === 'input') {
+      text = value;
+      edited = true;
+    } else if (type === 'submit' && !pending && text.trim()) {
+      pending = true;
+      edited = false;
+    } else if (pending && (type === 'saved' || type === 'failed')) {
+      if (type === 'saved' && !edited) text = '';
+      pending = false;
+    }
+    state = transitionReply(state, {type, value, editor: i});
+    assert.equal(state.text, text);
+    assert.equal(state.tag, pending ? 'Sending' : 'Editing');
+    if (!pending) assert.equal(state.editor, undefined);
+  }
+});
+
 test('a submit override covers only unanswered required fields, never approval', () => {
   const schema = { ...form, fields: [fields[0], {...fields[1],required:true}, fields[2],
     {kind:'multi',id:'tags',required:true}, {kind:'scale',id:'score',required:true}] };

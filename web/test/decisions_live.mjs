@@ -133,7 +133,8 @@ async function fixture(t) {
     assert.equal(watch.status, 0, 'The CLI could not read the saved answer');
     return watch.stdout;
   }
-  return { ask, publish, open, send, verify, id, history, watchAnswer };
+  const post = body => api('/api/threads/' + id + '/messages', {kind:'comment',body});
+  return { ask, publish, open, send, verify, id, history, watchAnswer, post };
 }
 
 async function receipt(page, label, value, revision) {
@@ -165,6 +166,30 @@ test("No is a human answer, never an approval, including after reopening from Al
 });
 
 const confirm = scope => ({ type: "confirm", label: `Publish ${scope}?`, statement: `I agree to publish ${scope}.` });
+
+test('Agents and Mail receive the same live replies without replacing a pending draft', async t => {
+  const { ask, open, send, post } = await fixture(t);
+  await ask({type:'choice', label:'Publish?', options:['Yes','No']});
+  const page = await open();
+  await page.getByRole('radio', { name:'No', exact:true }).check();
+  await send();
+  await page.locator('#nav-agents-btn').click();
+  const stream = page.locator('.agent-forum-stream');
+  const input = page.locator('.agent-forum-input');
+  await input.fill('Hold the next change.');
+  for (const text of ['First report', 'Second report']) {
+    await post(text);
+    await stream.getByText(text, {exact:true}).waitFor();
+    assert.equal(await input.inputValue(), 'Hold the next change.');
+  }
+  await page.getByRole('button',{name:'Open in Mail'}).click();
+  const reply = page.locator('.forum-composer textarea');
+  assert.equal(await reply.inputValue(), 'Hold the next change.');
+  await page.locator('.forum-composer button[type=submit]').click();
+  for (const text of ['First report', 'Second report', 'Hold the next change.']) {
+    await page.locator('.forum-stream').getByText(text, {exact:true}).waitFor();
+  }
+});
 
 test('feedback alone closes the request once, without approval, and survives reopening', async t => {
   const { ask, open, send, id, history, watchAnswer } = await fixture(t);

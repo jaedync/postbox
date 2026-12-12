@@ -605,8 +605,8 @@ mod tests {
             .await
             .unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
-        assert_eq!(manifest["background_color"], "#faf8f5");
-        assert_eq!(manifest["theme_color"], "#faf8f5");
+        assert_eq!(manifest["background_color"], "#fffefa");
+        assert_eq!(manifest["theme_color"], "#fffefa");
         let icons = manifest["icons"].as_array().unwrap();
         assert_eq!(icons.len(), 4);
         assert!(icons

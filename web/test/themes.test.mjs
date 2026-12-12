@@ -56,6 +56,7 @@ const REQUIRED_CSS_VARS = [
 ];
 
 const EXPECTED_BUILTIN_IDS = [
+  "letterpress-light", "letterpress-dark", "carbon-light", "carbon-dark", "cassis-light", "cassis-dark",
   "postmark-light", "postmark-dark", "harbor-light", "harbor-dark", "honey-light", "honey-dark",
   "ink-light",
   "ink-dark",
@@ -105,9 +106,26 @@ test("pure color math utilities compute accurate sRGB luminance, mixing, and WCA
   assert.ok(contrastRatio(nudgedDark, "#141312") >= 7.0);
 });
 
+test('the default and two alternate families keep their own ink and surfaces in both modes', () => {
+  for (const mode of ['light', 'dark']) {
+    assert.equal(resolveActiveTheme({mode}).presetId, 'letterpress-' + mode);
+    const cards = ['letterpress','carbon','cassis'].map(presetId => resolveActiveTheme({mode,presetId}).compiled);
+    assert.equal(new Set(cards.map(card=>card['--accent-fill'])).size,3);
+    for(const card of cards) {
+      for(const surface of ['--rail','--stock','--accent-tint','--field']) {
+        assert.ok(contrastRatio(card['--fg'],card[surface]) >= 7, card.id + surface);
+        assert.ok(contrastRatio(card['--fg-2'],card[surface]) >= 4.5, card.id + surface);
+      }
+      assert.ok(contrastRatio(card['--keyline'],card['--field']) >= 3, card.id);
+      assert.ok(contrastRatio(card['--keyline'],card['--bg']) >= 3, card.id);
+      assert.ok(contrastRatio(card['--signal'],card['--stock']) >= 3, card.id);
+    }
+  }
+});
+
 test("Postmark separates the warm primary action from selected text in both modes", () => {
   for (const mode of ["light", "dark"]) {
-    const { compiled: tokens, presetId } = resolveActiveTheme({ mode });
+    const { compiled: tokens, presetId } = resolveActiveTheme({ mode, presetId:'postmark' });
     assert.equal(presetId, "postmark-" + mode);
     assert.ok(contrastRatio(tokens["--accent-on-fill"], tokens["--accent-fill"]) >= 7);
     assert.notEqual(tokens["--accent-ink"], tokens["--accent-fill"]);
@@ -148,6 +166,7 @@ test("all curated built-in terminal themes exist, have valid 16-color palettes, 
       assert.match(c[cssVar], /^#[0-9a-f]{6}$/, `${scheme.id} ${cssVar} must be normalized hex`);
     }
 
+    assert.ok(contrastRatio(c['--signal'], c['--bg']) >= 4.5, scheme.id + ' mobile count');
     assert.ok(contrastRatio(c["--fg"], c["--bg"]) >= 7.0, `${scheme.id} --fg/--bg`);
     const rail = { "harbor-light": "#eaf2ef", "harbor-dark": "#19292a" }[scheme.id] ?? c["--bg-subtle"];
     assert.ok(contrastRatio(c["--fg"], rail) >= 7, `${scheme.id} sidebar title contrast`);
@@ -405,7 +424,7 @@ test("resolveActiveTheme handles system/light/dark modes, paired families, expli
 
   // Invalid custom / unknown preset falls back cleanly
   const fallback = resolveActiveTheme({ mode: "dark", presetId: "nonexistent" });
-  assert.equal(fallback.presetId, "postmark-dark");
+  assert.equal(fallback.presetId, "letterpress-dark");
 });
 
 test("applyThemeTokens sets CSS variables, color-scheme, and data-theme-id cleanly", () => {
@@ -488,7 +507,7 @@ test("resolveActiveTheme is immune to Object.prototype property names", () => {
       presetId: dangerous,
       systemPrefersDark: false,
     });
-    assert.equal(resolved.presetId, "postmark-light");
+    assert.equal(resolved.presetId, "letterpress-light");
     assert.equal(resolved.appearance, "light");
   }
 });
@@ -551,7 +570,7 @@ test("every built-in theme declares frozen OSI-approved permissive license metad
       typeof scheme.license.upstream === "string" && scheme.license.upstream.trim().length > 0,
       `${scheme.id} missing upstream`,
     );
-    if (/^(postmark|warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
+    if (/^(letterpress|carbon|cassis|postmark|warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
       assert.ok(
         scheme.license.upstream.includes("Postbox"),
         `${scheme.id} must declare Postbox origin`,

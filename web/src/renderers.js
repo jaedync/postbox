@@ -1065,20 +1065,35 @@ function initialValues(fields, draft, previous) {
   return values;
 }
 
+const FEEDBACK_LIMIT = 4000;
+
 function addFeedback(form, value) {
   const label = makeEl('label', 'form-feedback');
   const title = makeEl('span', 'form-label', 'Additional feedback');
   title.append(makeEl('span', 'optional-label', 'Optional'));
   const area = makeEl('textarea', 'text-area');
   area.rows = 2;
-  area.maxLength = 4000;
+  // Native maxlength truncates pasted instructions without telling the sender.
   area.value = value;
-  label.append(title, area);
+  const error = makeEl('span', 'feedback-error');
+  error.setAttribute('role', 'alert');
+  error.id = 'feedback-limit';
+  area.setAttribute('aria-describedby', error.id);
+  function validate() {
+    const excess = Array.from(area.value).length - FEEDBACK_LIMIT;
+    error.hidden = excess <= 0;
+    error.textContent = excess > 0 ? 'Remove ' + excess + (excess === 1 ? ' character.' : ' characters.') : '';
+    area.setAttribute('aria-invalid', String(excess > 0));
+    return excess <= 0;
+  }
+  area.addEventListener('input', validate);
+  validate();
+  label.append(title, area, error);
   form.append(label);
-  return area;
+  return { area, validate };
 }
 
-function addSendControls(form) {
+function addSendControls(form, onCancel) {
   const actions = makeEl('div', 'form-actions');
   const notice = makeEl('p', 'partial-notice');
   notice.setAttribute('role', 'alert');
@@ -1088,16 +1103,23 @@ function addSendControls(form) {
   const override = makeEl('button', 'btn btn-secondary', 'Send anyway');
   review.type = override.type = 'button';
   notice.hidden = override.hidden = review.hidden = true;
+  const cancel = makeEl('button', 'btn btn-secondary cancel-edit', 'Cancel edit');
+  cancel.type = 'button';
+  if (onCancel) {
+    cancel.addEventListener('click', onCancel);
+    actions.append(cancel);
+  }
   actions.append(notice, override, review, submit);
   form.append(actions);
-  return {actions, submit, notice, review, override};
+  return {actions, submit, notice, review, override, cancel};
 }
 
-function updateControls(form, {submit, notice, review, override}, feedback, mode) {
+function updateControls(form, {submit, notice, review, override, cancel}, feedback, mode) {
   const busy = mode === 'sending';
   const warning = mode === 'review';
   notice.hidden = override.hidden = review.hidden = !warning;
   submit.hidden = warning;
+  cancel.hidden = warning || busy;
   submit.disabled = feedback.disabled = busy;
   submit.textContent = busy ? 'Sending…' : 'Submit';
   for (const group of form.querySelectorAll('fieldset')) group.disabled = busy;
@@ -1107,7 +1129,7 @@ function showOmissions(form, {actions, notice, review}, feedback, count, fields)
   const consent = fields.some(f => (f.kind ?? f.type) === 'confirm');
   notice.textContent = (count === 1 ? '1 question is unanswered.' : count + ' questions are unanswered.') +
     (consent ? ' Sending now will not grant approval.' : '');
-  review.focus();
+  review.focus({ preventScroll:true });
   // Move only enough to clear the sticky actions. Do not expose the discussion
   // below the form, or scroll to the end of a long questionnaire.
   const field = feedback.getBoundingClientRect();
@@ -1115,9 +1137,23 @@ function showOmissions(form, {actions, notice, review}, feedback, count, fields)
   if (field.top < bar.bottom && field.bottom > bar.top) form.scrollIntoView({ block: 'end' });
 }
 
-function attachSendBar(form, artifact, values, draft, { onSubmit }) {
-  const feedback = addFeedback(form, draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : ''));
-  const controls = addSendControls(form);
+function keepInputVisible(form, actions) {
+  form.addEventListener('focusin', ({target}) => {
+    if (target.tagName !== 'TEXTAREA') return;
+    // Finish scrolling before typing begins. A deferred adjustment moves an active selection.
+    const pane = form.closest('#detail-pane');
+    if (!pane || document.activeElement !== target) return;
+    const box = target.getBoundingClientRect();
+    const covered = box.bottom - actions.getBoundingClientRect().top;
+    if (covered > 0) pane.scrollTop += covered + 12;
+    else if (box.top < pane.getBoundingClientRect().top) target.scrollIntoView({block:'nearest'});
+  });
+}
+
+function attachSendBar(form, artifact, values, draft, { onSubmit, onCancel }) {
+  const {area: feedback, validate} = addFeedback(form, draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : ''));
+  const controls = addSendControls(form, artifact.editing && onCancel);
+  keepInputVisible(form, controls.actions);
   const { submit, review, override } = controls;
   let mode = 'editing';
   const changeMode = event => {
@@ -1143,6 +1179,10 @@ function attachSendBar(form, artifact, values, draft, { onSubmit }) {
   });
   async function send(allowPartial) {
     if (mode === 'sending' || (allowPartial && mode !== 'review')) return;
+    if (!validate()) {
+      feedback.focus();
+      return;
+    }
     const check = validateFormSubmission(artifact, values, { feedback: feedback.value, allowPartial });
     if (!check.ok) {
       changeMode('incomplete');
@@ -1162,6 +1202,12 @@ function attachSendBar(form, artifact, values, draft, { onSubmit }) {
     void send(false);
   });
   form.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing && mode !== 'sending' && (mode === 'review' || artifact.editing)) {
+      event.preventDefault();
+      if (mode === 'review') { changeMode('cancel'); submit.focus(); }
+      else onCancel?.();
+      return;
+    }
     if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
     event.preventDefault();
     if (mode === 'editing' && !event.repeat) submit.click();

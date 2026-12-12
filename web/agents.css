@@ -1,4 +1,6 @@
 /* Conversations share the app's palette and controls. Leave room for the messages. */
+.profile-popover { max-height: calc(100dvh - 24px); overflow: auto; }
+
 .agents-workspace .fleet-strip-wrap.is-carousel-active {
   padding: 0;
   -webkit-mask-image: none;
@@ -23,7 +25,6 @@
   color: var(--fg-2);
 }
 .agents-workspace .agent-chip[data-activity-tier] .agent-path-chip { font-family: var(--font-mono); }
-.agents-workspace .agent-chip[data-activity-tier="active"] .agent-chip-last-seen { color: var(--agent-fg); }
 
 .agents-workspace .agents-mode-bar { padding: 0; gap: 8px; }
 .agents-workspace .agents-mode-toggle {
@@ -39,18 +40,30 @@
   border-radius: 0;
   border-bottom: 2px solid transparent;
   font-size: 16px;
+  font-weight: 600;
 }
 .agents-workspace .agents-mode-btn.is-active {
   background: none;
   color: var(--fg);
-  border-color: var(--accent);
+  border-color: var(--signal);
 }
 .agents-workspace .agents-stat-item,
 .agents-workspace .mono-meta {
   font: 400 13px/20px var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
-.agents-workspace .agents-clear-filter-btn { padding: 0 4px; }
+.agents-workspace .agents-mode-meta { min-width: 0; }
+.agents-workspace .agents-clear-filter-btn { padding: 0 4px; max-width: 100%; }
+.agents-clear-filter-btn span { overflow: hidden; text-overflow: ellipsis; }
+.agents-clear-filter-btn::after { content: "×"; font-size: 18px; }
+
+.agents-feed-wrap, .agents-stage .activity-event-main, .agent-forum-composer-error { overflow-wrap: anywhere; }
+.agents-feed-wrap :is(.exchange-handle, .exchange-target), .agents-workspace .activity-thread-link {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .agents-workspace .agents-empty {
   padding: 24px 0;
@@ -65,6 +78,7 @@
 /* The rail shows the last actual sender, not an assignee or an anonymous avatar. */
 .agents-rail .forum-topic-list { border: 0; border-radius: 0; gap: 4px; }
 .agents-rail .forum-topic-row { border: 0; border-radius: var(--radius-sm); }
+.agents-rail .forum-topic-row.is-selected { box-shadow: inset 3px 0 var(--signal); }
 .agents-rail .forum-topic-row .avatar { margin-top: 4px; }
 .agents-rail .forum-topic-row[data-topic-source] .forum-topic-title {
   font: 600 16px/22px var(--font-sans);
@@ -80,6 +94,7 @@
   text-overflow: ellipsis;
 }
 .agents-rail :is(.convo-pending-pill, .forum-topic-status-pill) {
+  color: var(--fg);
   padding: 0;
   background: none;
   font: 500 13px/20px var(--font-sans);
@@ -162,9 +177,7 @@
 .agents-stage .agent-forum-input { font-size: 16px; }
 .agents-stage .agent-forum-submit { font-size: 14px; }
 
-/* On a phone the Back button returns to both conversations and the agent directory. */
-@media (max-width: 767.98px) {
-  .agents-workspace:has(.agents-split.is-narrow .agents-stage) :is(.fleet-strip-wrap,.agents-mode-bar) { display: none; }
-  .agents-stage .agent-forum-head.is-narrow { gap: 4px; }
-  .agents-stage .agents-back-btn { min-height: 44px; }
-}
+/* In a single column, Back returns to the directory and the conversation list. */
+.agents-workspace:has(.agents-split.is-narrow .agents-stage) :is(.fleet-strip-wrap,.agents-mode-bar) { display: none; }
+.agents-stage .agent-forum-head.is-narrow { gap: 4px; }
+.agents-stage .agents-back-btn { min-height: 44px; }

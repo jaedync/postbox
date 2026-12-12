@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from 'node:url';
 import { after, before, test } from "node:test";
 import { buildDemoFixtures } from "./preview-fixtures.mjs";
+import { checkFilterPositions, checkNavigation, checkSelectionBar } from '../web/test/layout_contract.mjs';
 
 const root = mkdtempSync(join(import.meta.dirname, ".preview-test-"));
 const cli = join(import.meta.dirname, "build-preview.mjs");
@@ -87,6 +89,272 @@ test("the export is one self-contained document with a single classic script", (
   assert.ok(!/\b(?:localStorage|sessionStorage|EventSource|indexedDB)\b|\.serviceWorker\.register\(|\/api\/|pb_demo_|\/paintings\b|\.webmanifest|\bhttps?:\/\/(?!www\.w3\.org\/2000\/svg)/i.test(html));
 });
 
+test('a second tap on Submit cannot send an incomplete response', async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport:{width:393,height:659}, hasTouch:true, isMobile:true, offline:true });
+  await page.goto(pathToFileURL(join(output, 'index.html')).href);
+  await page.locator('.request-row .thread-row-main').first().tap();
+  const submit = page.locator('.postbox-form button[type=submit]');
+  const rect = await submit.boundingBox();
+  const tap = () => page.touchscreen.tap(rect.x + rect.width / 4, rect.y + rect.height / 2);
+  await tap();
+  assert.equal(await page.locator('.form-actions').evaluate(n => n.scrollWidth - n.clientWidth), 0, 'Override must fit');
+  await tap();
+  assert.equal(await page.locator('.answer-receipt').count(), 0, 'Two taps in one place submitted an incomplete response');
+});
+
+test('the center of Reply stays clickable when the textarea loses focus', async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1280,height:850}, offline:true});
+  await page.goto(pathToFileURL(join(output, 'index.html')).href);
+  await page.locator('.choice-item').first().click();
+  await page.locator('.postbox-form button[type=submit]').click();
+  const area = page.getByRole('textbox',{ name:'Reply to thread' });
+  await area.fill('Check the offline map.');
+  const action = page.locator('.forum-composer button[type=submit]');
+  await action.scrollIntoViewIfNeeded();
+  const box = await action.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await page.waitForFunction(() => !document.querySelector('[data-postbox-motion="dither-send"]'));
+  assert.equal(await page.locator('.forum-post').filter({hasText:'Check the offline map.'}).count(),1);
+  assert.equal(await area.inputValue(),'');
+});
+
+async function openPreview(t) {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport:{width:390,height:720}, offline:true, isMobile:true, hasTouch:true });
+  await page.goto(pathToFileURL(join(output, 'index.html')).href);
+  return page;
+}
+
+test('Mail and Agents share one reply draft per conversation until it sends', async t => {
+  const page = await openPreview(t);
+  const tabs = name => page.locator('[data-mobile-tab=' + name + ']').tap();
+  await page.locator('.request-row .thread-row-main').first().tap();
+  await page.getByText('No', {exact:true}).tap();
+  await page.locator('.postbox-form button[type=submit]').tap();
+  const text = 'Wait for a dry run.';
+  await page.locator('.forum-composer textarea').fill(text);
+  await tabs('agents');
+  const discussion = page.locator('.convo-row').filter({hasText:'Deploy release'});
+  await discussion.tap();
+  const area = page.locator('.agent-forum-input');
+  assert.equal(await area.inputValue(), text);
+  await page.locator('.agents-back-btn').tap();
+  await page.locator('.convo-row').filter({hasText:'Which guide'}).tap();
+  assert.equal(await area.inputValue(), '');
+  await page.locator('.agents-back-btn').tap();
+  await discussion.tap();
+  assert.equal(await area.inputValue(), text);
+  await page.locator('.agent-forum-submit').tap();
+  await page.getByText(text, {exact:true}).first().waitFor();
+  await tabs('settings');
+  await tabs('agents');
+  assert.equal(await area.inputValue(), '');
+});
+
+test('a phone receipt offers a path to the first reply, then links to the discussion', async t => {
+  const page = await openPreview(t);
+  await page.locator('.request-row .thread-row-main').filter({hasText:'Which map'}).tap();
+  const jump = page.locator('.thread-origin .forum-jump-link');
+  assert.equal(await jump.count(), 0);
+  await page.getByText('Paths',{exact:true}).tap();
+  await page.locator('.postbox-form button[type=submit]').tap();
+  await page.locator('.answer-receipt').waitFor();
+  assert.equal(await jump.count(), 1);
+  assert.equal(await jump.innerText(), 'Reply');
+  const box = await jump.boundingBox();
+  assert.ok(box.width >= 44 && box.height >= 44);
+  await jump.tap();
+  const input = page.locator('.forum-composer textarea');
+  assert.ok(await input.evaluate(n => document.activeElement === n));
+  await page.keyboard.type('Use the two-mile loop.');
+  const send = page.locator('.forum-composer button[type=submit]');
+  const bounds = await send.boundingBox();
+  assert.ok(bounds.y + bounds.height <= (await page.locator('#mobile-tab-bar').boundingBox()).y);
+  await send.tap();
+  await page.locator('.forum-post').filter({hasText:'Use the two-mile loop.'}).waitFor();
+  assert.equal(await jump.getAttribute('aria-label'), '1 post');
+});
+
+test('the shortcut descriptions align on a phone', async t => {
+  const page = await openPreview(t);
+  await page.locator('[data-mobile-tab=settings]').tap();
+  const x = await page.locator('.shortcut-row dd').evaluateAll(items => items.map(item => item.getBoundingClientRect().left));
+  assert.equal(new Set(x).size, 1);
+});
+
+for (const [title, filter] of [['Move to Trash','trash'], ['Snooze','snoozed']]) {
+  test('Commands uses checked rows, not the keyboard cursor: ' + title, async t => {
+    const page = await openPreview(t);
+    await page.setViewportSize({width:1280,height:720});
+    const rows = page.locator('.thread-row-main');
+    const first = await rows.first().locator('.thread-title').innerText();
+    await rows.first().focus();
+    for (const key of ['x', 'j', 'Control+k']) await page.keyboard.press(key);
+    await page.locator('#palette-input').fill(title);
+    const selected = page.locator('.palette-option[aria-selected=true]');
+    const subtitle = await selected.locator('.palette-option-sub').textContent();
+    await page.keyboard.press('Enter');
+    await page.locator('[data-mail-filter=' + filter + ']').tap();
+    assert.equal(await rows.first().locator('.thread-title').innerText(), first);
+    assert.equal(subtitle, first);
+  });
+}
+
+test('Search reveals the destination and the query when reopening long results', async t => {
+  const page = await openPreview(t);
+  await page.setViewportSize({width:1024, height:700});
+  await page.locator('#header-search-btn').tap();
+  const input = page.locator('.search-form input');
+  await input.fill('a');
+  await input.press('Enter');
+  await page.locator('.search-hit').first().waitFor();
+  await page.locator('.search-hit').last().tap();
+  const row = page.locator('.thread-row-main[aria-current=true]');
+  for (const item of [row, input]) {
+    if (item === input) await page.keyboard.press('/');
+    await item.waitFor();
+    assert.ok(await item.evaluate(n => document.activeElement === n));
+    const box = await item.boundingBox();
+    assert.ok(box.y >= 0 && box.y + box.height <= 700, JSON.stringify(box));
+  }
+  assert.equal(await input.inputValue(), 'a');
+});
+
+test('keyboard selection moves focus and keeps the selected row on screen', async t => {
+  const page = await openPreview(t);
+  await page.setViewportSize({width:1280, height:720});
+  const rows = page.locator('.thread-row-main');
+  await rows.first().focus();
+  for (let i=1; i<=15; i++) {
+    await page.keyboard.press('j');
+    const box = await rows.nth(i).boundingBox();
+    const list = await page.locator('#list-content').boundingBox();
+    assert.ok(box.y >= list.y - 1 && box.y + box.height <= list.y + list.height + 1);
+    assert.equal(await rows.nth(i).evaluate(node => node === document.activeElement),true);
+  }
+  await page.keyboard.press('x');
+  assert.equal(await rows.nth(15).getAttribute('aria-pressed'),'true');
+});
+
+test('a short form and the edit path keep controls visible on a 320 px screen', async t => {
+  const page = await openPreview(t);
+  await page.setViewportSize({width:320,height:568});
+  await page.locator('.request-row .thread-row-main').first().tap();
+  const field = page.locator('.form-feedback textarea');
+  const footer = page.locator('.form-actions');
+  const before = await field.boundingBox();
+  assert.ok(before.y + before.height <= (await footer.boundingBox()).y, 'The short form is cut off');
+  await page.getByText('No',{exact:true}).tap();
+  await page.locator('.postbox-form button[type=submit]').tap();
+  await page.locator('.form-edit').tap();
+  assert.equal(await footer.evaluate(n=>n.scrollWidth - n.clientWidth),0);
+});
+
+test('oversize feedback stays editable and cannot send a truncated instruction', async t => {
+  const page = await openPreview(t);
+  await page.locator('.request-row .thread-row-main').first().tap();
+  const area = page.locator('.form-feedback textarea');
+  const text = 'X'.repeat(4001) + ' Do not release.';
+  await area.focus();
+  await page.keyboard.insertText(text);
+  assert.equal((await area.inputValue()).length,text.length);
+  await page.locator('.choice-item').first().tap();
+  await page.locator('.postbox-form button[type=submit]').tap();
+  assert.equal(await page.locator('.answer-receipt').count(),0);
+  assert.equal(await area.getAttribute('aria-invalid'),'true');
+  await area.fill('Do not release.');
+  await page.locator('.postbox-form button[type=submit]').tap();
+  assert.equal(await page.locator('.receipt-feedback').innerText(),'Do not release.');
+});
+
+test('cancel edit restores the saved answer without resubmitting', async t => {
+  const page = await openPreview(t);
+  await page.locator('.request-row .thread-row-main').first().tap();
+  await page.getByText('No',{exact:true}).tap();
+  await page.locator('.postbox-form button[type=submit]').tap();
+  for (const key of ['Escape','Cancel edit']) {
+    await page.locator('.form-edit').tap();
+    await page.getByText('Yes',{exact:true}).tap();
+    if (key==='Escape') await page.keyboard.press(key);
+    else await page.getByRole('button',{name:key}).tap();
+    assert.equal(await page.locator('.answer-receipt').count(),1);
+    assert.equal(await page.locator('.receipt-values dd').innerText(),'No');
+  }
+});
+
+test('System appearance updates every sample while Settings is open', async t => {
+  const page = await openPreview(t);
+  await page.locator('[data-mobile-tab=settings]').tap();
+  await page.locator('.color-sample').first().waitFor();
+  await page.emulateMedia({ colorScheme:'dark' });
+  await page.locator('html[data-theme-id$="-dark"]').waitFor();
+  const samples = await page.locator('.color-sample').evaluateAll(buttons => buttons.map(b => b.dataset.themePreset));
+  assert.ok(samples.every(id => id.endsWith('-dark')), samples.join(', '));
+  assert.equal(await page.locator('.color-sample[aria-pressed=true]').count(),1);
+});
+
+test('every mobile count stays legible on its actual background, including the Postmark rail', async t => {
+  const page = await openPreview(t);
+  await page.locator('[data-mobile-tab=settings]').tap();
+  await page.locator('.more-schemes summary').tap();
+  const colors = await page.evaluate(() => {
+    const count = document.getElementById('mobile-tab-mail-badge');
+    const read = button => {
+      button.click();
+      const style = getComputedStyle(count);
+      return [document.documentElement.dataset.themeId, style.backgroundColor, style.color];
+    };
+    const featured = mode => {
+      document.querySelector('[data-theme-option=' + mode + ']').click();
+      return [...document.querySelectorAll('.color-sample')].map(read);
+    };
+    return [...featured('light'), ...featured('dark'), ...[...document.querySelectorAll('.theme-preset-card')].map(read)];
+  });
+  const { BUILTIN_THEMES, contrastRatio } = await import('../web/src/themes.js');
+  assert.deepEqual(new Set(colors.map(([id]) => id)), new Set(BUILTIN_THEMES.map(s => s.id)));
+  const hex = rgb => '#' + rgb.match(/[0-9]+/g).slice(0,3).map(c => Number(c).toString(16).padStart(2,'0')).join('');
+  const ratios = colors.map(([id,bg,ink]) => [id,contrastRatio(hex(bg),hex(ink))]);
+  assert.deepEqual(ratios.filter(([, ratio]) => ratio < 4.5), []);
+  assert.ok(colors.some(([id]) => id === 'postmark-light'));
+});
+
+test('the checkmark is legible and tabbing through a long form keeps typing above Submit', async t => {
+  const page = await openPreview(t);
+  await page.locator('[data-mobile-tab=settings]').tap();
+  await page.locator('.color-sample[data-family=postmark]').tap();
+  await page.locator('[data-mobile-tab=mail]').tap();
+  await page.locator('.request-row .thread-row-main').last().tap();
+  const check = page.locator('.choice-item input[type=checkbox]').first();
+  await check.check();
+  const ratio = await check.evaluate(n => {
+    const light = value => value.match(/[0-9.]+/g).slice(0,3).reduce((sum,channel,index) => {
+      const c = Number(channel) / 255;
+      return sum + (c <= .04045 ? c/12.92 : ((c+.055)/1.055)**2.4)*[.2126,.7152,.0722][index];
+    }, 0);
+    const bg = light(getComputedStyle(n).backgroundColor);
+    const ink = light(getComputedStyle(n, '::after').borderRightColor);
+    return (Math.max(bg,ink)+.05)/(Math.min(bg,ink)+.05);
+  });
+  assert.ok(ratio >= 3, 'Checkbox contrast: ' + ratio);
+  await page.getByRole('radio',{name:'Hide',exact:true}).focus();
+  for (const area of await page.locator('.postbox-form textarea').all()) {
+    await page.keyboard.press('Tab');
+    await page.keyboard.type('Note');
+    assert.equal(await area.inputValue(),'Note');
+    const box = await area.boundingBox();
+    const bar = await page.locator('.form-actions').boundingBox();
+    assert.ok(box.y + box.height <= bar.y, 'Submit obscures text input');
+  }
+});
+
 // Route only the synthetic document. No HTTP server, live origin or browser profile.
 for (const framed of [false, true]) {
   for (const mobile of [false, true]) {
@@ -140,12 +408,15 @@ for (const framed of [false, true]) {
       if (!mobile) assert.equal(await view.locator('.thread-origin .forum-jump-link').count(), 1);
       const rows = view.locator(".thread-row-main");
       await rows.first().waitFor();
+      if (!mobile) await checkNavigation(view);
+      await checkFilterPositions(view);
+      await checkSelectionBar(view);
       assert.ok(await view.getByText(/Demo/).first().count());
       assert.equal(await view.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       await select(rows.filter({ hasText: "Deploy release 0.6?" }));
       const form = view.locator(".postbox-form");
       assert.equal(await view.locator('.form-skip, .forum-composer').count(), 0);
-      assert.equal(await view.locator('html').getAttribute('data-theme-id'), 'postmark-light');
+      assert.equal(await view.locator('html').getAttribute('data-theme-id'), 'letterpress-light');
       const submit = form.getByRole('button', {name:'Submit', exact:true});
       const feedback = form.getByRole('textbox',{name:/Additional feedback/});
       const note = 'Use version 0.5.\n<keep this literal>';
@@ -157,6 +428,10 @@ for (const framed of [false, true]) {
       assert.ok(await override.isVisible());
       const inputRect = await feedback.boundingBox();
       const actionsRect = await form.locator('.form-actions').boundingBox();
+      const sendRect = await override.boundingBox();
+      const separate = sendRect.y + sendRect.height <= submitRect.y || sendRect.y >= submitRect.y + submitRect.height ||
+        sendRect.x + sendRect.width <= submitRect.x || sendRect.x >= submitRect.x + submitRect.width;
+      assert.ok(separate, 'The override must never overlap the original Submit target');
       const reviewRect = await form.getByRole('button', {name:'Review'}).boundingBox();
       if (mobile) assert.ok(Math.abs(reviewRect.y - submitRect.y) <= 1, 'Keep the main action in place');
       assert.ok(inputRect.y + inputRect.height <= actionsRect.y, 'The override cannot obscure the feedback');
