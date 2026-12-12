@@ -170,7 +170,7 @@ function formatActivityLabel(peer, nowSecs = Math.floor(Date.now() / 1000)) {
 }
 
 export function isOwnerHandle(handle, via) {
-  if (via === "human") return true;
+  if (via) return via === "human";
   const clean = typeof handle === "string" ? handle.trim().toLowerCase() : "";
   return clean === "owner" || clean === "you";
 }
@@ -188,6 +188,9 @@ export function buildProfileCardData({
 } = {}) {
   const rawHandle = typeof handle === "string" && handle.trim() ? handle.trim() : "unknown";
   if (isOwnerHandle(rawHandle, via)) {
+    if (ownerSummary?.handle && rawHandle !== ownerSummary.handle && rawHandle !== 'you') {
+      return Object.freeze({kind:'human', handle:rawHandle, badge:'Human'});
+    }
     const authLabel =
       typeof ownerSummary?.authLabel === "string" && ownerSummary.authLabel.trim()
         ? ownerSummary.authLabel.trim()
@@ -305,7 +308,7 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
   const head = el("div", "profile-popover-head");
   const avatar =
     typeof createAvatarNode === "function"
-      ? createAvatarNode(data.handle, data.kind === "owner" ? "human" : "agent", 36)
+      ? createAvatarNode(data.handle, data.kind === "agent" ? "agent" : "human", 36)
       : null;
   if (avatar) head.append(avatar);
 
@@ -318,7 +321,7 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
       data.handle,
     ),
   );
-  if (data.kind === "owner") {
+  if (data.kind !== "agent") {
     nameRow.append(el("span", "profile-popover-badge is-owner", data.badge));
   } else {
     nameRow.append(
@@ -349,6 +352,7 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
 
   head.append(titleCol);
   card.append(head);
+  if (data.kind === 'human') return card;
 
   const details = el("dl", "profile-popover-details");
   if (data.kind === "owner") {

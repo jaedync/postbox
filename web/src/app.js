@@ -18,6 +18,7 @@ import {
   tagProfileTrigger,
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
+import { captureReading, finishReading, newestFirst, readingHistory, resumeAtLatest } from "./forum-reading.js";
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
 import { createPaletteController } from "./palette.js";
@@ -803,7 +804,9 @@ function dispatch(action) {
   }
 
   const focused = document.activeElement;
+  const reading = viewChanged ? null : captureReading(dom.detailPane);
   render();
+  finishReading(dom.detailPane, reading);
   if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
     syncNavigationFocus(prev, focused);
   }
@@ -848,7 +851,7 @@ function dispatch(action) {
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
     void ensureThreadArtifact(active.id);
-    void markActiveThreadRead(active);
+    if (!readingHistory(mountedDetail?.stream)) void markActiveThreadRead(active);
   }
 }
 
@@ -905,14 +908,21 @@ async function loadNormalizedArtifact(artifactId) {
 async function markActiveThreadRead(thread) {
   if (!thread || thread.trashed_at != null) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
-  const lastId = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
-  const key = `${thread.id}:${lastId || "empty"}`;
+  if (msgs.length < (thread.message_count || 0)) return;
+  const lastId = msgs.at(-1)?.id;
+  if (!lastId || document.hidden || mountedDetail?.threadId !== thread.id) return;
+  const post = mountedDetail.stream.querySelector('.forum-post');
+  if (!post || post.dataset.messageId !== lastId) return;
+  const frame = dom.detailPane.getBoundingClientRect();
+  const body = post.querySelector('.forum-post-body').getBoundingClientRect();
+  if (body.bottom <= frame.top || body.top >= frame.bottom) return;
+  const key = thread.id + ':' + lastId;
   if (!thread.unread_for_human && readMarkedFor.has(key)) return;
   readMarkedFor.add(key);
   try {
     const res = await api.markThreadRead(thread.id, lastId);
     const latest = state.threads.find((t) => t.id === thread.id);
-    if (!latest) return;
+    if (!latest || latest.messages?.at(-1)?.id !== lastId || latest.message_count > msgs.length) return;
     if (latest.unread_for_human || (Array.isArray(res?.reads) && res.reads.length > 0)) {
       dispatch({
         type: "THREAD_UPSERT",
@@ -923,8 +933,9 @@ async function markActiveThreadRead(thread) {
         },
       });
     }
-  } catch {
-    // Non-fatal if server version lacks read receipts.
+  } catch (err) {
+    readMarkedFor.delete(key);
+    console.warn('Could not mark the visible post as read.', err?.status);
   }
 }
 
@@ -1193,10 +1204,12 @@ async function refreshPasswordStatus() {
   }
 }
 
+let activityReadSequence = 0;
 async function refreshActivity() {
+  const sequence = ++activityReadSequence;
   try {
     const raw = await api.getActivity();
-    if (!raw) return;
+    if (!raw || sequence !== activityReadSequence || state.sync.tag === 'AuthRequired') return;
     const normalized = normalizeActivityPayload(raw, state.peers);
     if (Array.isArray(raw?.peers) && normalized.peers.length > 0) {
       dispatch({ type: "PEERS_LOADED", peers: normalized.peers });
@@ -1931,6 +1944,25 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   }
 }
 
+function mailInsertAnchors(list, nextIds) {
+  // Navigation restores its own position. At the top, show new arrivals.
+  if (pendingScrollRestore || !threadRowMap.size || !list.some(t => !threadRowMap.has(t.id))) return [];
+  if (dom.listContent.scrollTop <= 0) return [];
+
+  const pane = dom.listContent.getBoundingClientRect();
+  const anchors = [];
+  for (const li of threadListUl.children) {
+    const id = li.dataset.threadId;
+    if (!nextIds.has(id)) continue;
+    // Measure the content, not the section heading that may move to a new row.
+    const row = threadRowMap.get(id).topWrap;
+    const { top, bottom } = row.getBoundingClientRect();
+    if (top >= pane.bottom) break;
+    if (bottom > pane.top) anchors.push({ row, top });
+  }
+  return anchors;
+}
+
 function renderThreadList(filter) {
   const list = visibleThreads(state);
   renderBulkBar(filter);
@@ -1975,6 +2007,7 @@ function renderThreadList(filter) {
 
   const requests = filter === "inbox" ? list.filter(isRequest).length : 0;
   const nextIds = new Set(list.map((t) => t.id));
+  const anchors = mailInsertAnchors(list, nextIds);
   for (const [id, entry] of threadRowMap) {
     if (!nextIds.has(id)) {
       entry.li.remove();
@@ -2007,6 +2040,14 @@ function renderThreadList(filter) {
       threadListUl.insertBefore(entry.li, currentAtIdx || null);
     }
   });
+
+  if (anchors.length) {
+    // A reply can move one visible thread to the front. Follow the median shift instead.
+    const shifts = anchors.map(({ row, top }) => row.getBoundingClientRect().top - top);
+    shifts.sort((a, b) => a - b);
+    const delta = shifts[Math.floor(shifts.length / 2)];
+    if (delta) dom.listContent.scrollTop += delta;
+  }
 }
 
 async function submitDecision(thread, artifact, payload) {
@@ -2451,8 +2492,7 @@ function timelineItemsOfThread(thread) {
       data: ev,
     });
   }
-  items.sort((a, b) => a.at - b.at);
-  return items;
+  return newestFirst(items);
 }
 
 function messageFooterSig(m, isTrashed) {
@@ -2495,7 +2535,7 @@ function fillMessagePostFoot(foot, m, { isTrashed, onToggleReaction }) {
       onToggleReaction: isTrashed ? null : (emoji) => onToggleReaction(m.id, emoji),
     }),
   ];
-  const readers = Array.isArray(m.read_by) ? m.read_by : [];
+  const readers = (m.read_by || []).filter(r => r.handle !== (m.author_handle || m.author) || r.via !== m.via);
   if (readers.length > 0) {
     const readBox = el("div", "forum-read-receipts");
     const miniAvatars = el("span", "participant-avatars");
@@ -2546,6 +2586,7 @@ function artifactDetailSigOf(thread) {
 }
 
 function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTrashed, onToggleReaction) {
+  streamEl.dataset.loading = String((thread.messages?.length ?? 0) < (thread.message_count || 0) && itemMap.size === 0);
   const timelineItems = timelineItemsOfThread(thread);
   if (timelineItems.length === 0) {
     if (emptyPlaceholder.hidden) emptyPlaceholder.hidden = false;
@@ -2594,7 +2635,7 @@ function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTr
       }
     }
 
-    // Keep exact chronological DOM order without moving already-ordered nodes
+    // Prepend new posts without detaching controls in existing posts.
     const currentAtIdx = streamEl.children[i];
     if (currentAtIdx !== node) {
       streamEl.insertBefore(node, currentAtIdx || null);
@@ -2657,7 +2698,6 @@ function patchMountedThreadDetail(thread) {
     syncThreadDeliveryDom(thread);
   }
 
-  // Incremental timeline reconciliation (appends new SSE messages without removing existing nodes!)
   reconcileThreadStream(m.stream, m.emptyPlaceholder, m.streamItemMap, thread, isTrashed, m.onToggleReaction);
   return true;
 }
@@ -2747,7 +2787,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   }
   surface.append(artifactSlot);
 
-  // Chronological Forum Stream (keyed incremental reconciliation)
+  // Keep the decision and receipt above the newest discussion.
   const stream = el("section", "forum-stream");
   stream.id = "forum-stream";
   stream.setAttribute("aria-label", "Discussion");
@@ -2932,13 +2972,7 @@ function renderAgentsView() {
     },
     onOpenThread: (threadId) => {
       const thread = state.threads.find((t) => t.id === threadId);
-      if (isWideViewport() && thread) {
-        const filter = mailFilterOfThread(thread);
-        dispatch({ type: "NAVIGATE_MAIL", filter });
-        dispatch({ type: "SELECT_THREAD", id: threadId });
-      } else {
-        dispatch({ type: "OPEN_THREAD", id: threadId });
-      }
+      if (thread) dispatch({ type: "OPEN_THREAD", id: threadId });
     },
   });
 }
@@ -4182,6 +4216,13 @@ window.addEventListener("hashchange", () => {
 });
 
 
+dom.detailPane.addEventListener('scroll', () => {
+  resumeAtLatest(dom.detailPane);
+  if (mountedDetail && !readingHistory(mountedDetail.stream)) {
+    const active = activeThreadOf(state);
+    if (active?.id === mountedDetail.threadId) void markActiveThreadRead(active);
+  }
+}, {passive:true});
 guardScrollTaps(dom.listContent);
 attachPaneResizer();
 

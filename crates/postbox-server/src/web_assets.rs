@@ -43,6 +43,7 @@ const SRC_PALETTE_JS: &str = include_str!("../../../web/src/palette.js");
 const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
 const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
 const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
+const SRC_FORUM_READING_JS: &str = include_str!("../../../web/src/forum-reading.js");
 const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js");
 const SRC_THEMES_JS: &str = include_str!("../../../web/src/themes.js");
 const SRC_MOTION_JS: &str = include_str!("../../../web/src/motion.js");
@@ -74,6 +75,7 @@ pub fn ui_version() -> &'static str {
             SRC_DIFF_JS,
             SRC_TAP_GUARD_JS,
             SRC_AVATARS_JS,
+            SRC_FORUM_READING_JS,
             SRC_AGENTS_VIEW_JS,
             SRC_THEMES_JS,
             SRC_MOTION_JS,
@@ -324,6 +326,7 @@ async fn src_js(
         "diff.js" => SRC_DIFF_JS,
         "tap-guard.js" => SRC_TAP_GUARD_JS,
         "avatars.js" => SRC_AVATARS_JS,
+        "forum-reading.js" => SRC_FORUM_READING_JS,
         "agents-view.js" => SRC_AGENTS_VIEW_JS,
         "themes.js" => SRC_THEMES_JS,
         "motion.js" => SRC_MOTION_JS,

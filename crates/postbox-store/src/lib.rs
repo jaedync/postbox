@@ -4,7 +4,6 @@
 //! `postbox_core::machine::apply`, enforcing atomic CAS claims, human-authority
 //! provenance (`via: human | agent | public`), and FTS5 search synchronization.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -261,7 +260,7 @@ enum SummaryScope<'a> {
 #[derive(Default)]
 struct SummaryPeople {
     first_via: BTreeMap<String, String>,
-    last_post: HashMap<(String, String), i64>,
+    last_post: HashMap<(String, String), String>,
 }
 
 impl SummaryPeople {
@@ -272,7 +271,7 @@ impl SummaryPeople {
             .map(|(handle, via)| ThreadParticipant { handle, via })
             .collect();
         let mut posts: Vec<_> = self.last_post.into_iter().collect();
-        posts.sort_unstable_by_key(|(_, position)| Reverse(*position));
+        posts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         let contributors = posts
             .into_iter()
             .map(|((handle, via), _)| ThreadParticipant { handle, via })
@@ -947,9 +946,13 @@ impl Store {
         let next_json = serde_json::to_string(&outcome.next)?;
         let next_phase = phase_label(&outcome.next.state);
 
+        // Advancing an unchanged lease is not a new conversation. Expiration
+        // and snooze completion still move the topic when the state changes.
+        let quiet_tick = matches!(cmd, Command::Tick { .. }) && current.state == outcome.next.state;
         tx.execute(
-            "UPDATE threads SET state_json = ?1, phase = ?2, updated_at = ?3 WHERE id = ?4",
-            params![next_json, next_phase, now as i64, thread_id],
+            "UPDATE threads SET state_json = ?1, phase = ?2,
+                 updated_at = CASE WHEN ?5 THEN updated_at ELSE ?3 END WHERE id = ?4",
+            params![next_json, next_phase, now as i64, thread_id, quiet_tick],
         )?;
         let detail = serde_json::to_string(cmd)?;
         let actor_id = match actor {
@@ -1212,22 +1215,19 @@ impl Store {
     /// agent that only published a form request is still listed. Participation never sets
     /// `owner_handle`.
     ///
-    /// Number posts in timeline order before grouping by author. Independent maxima of
-    /// `created_at` and `rowid` can refer to different posts when the clock moves back.
+    /// A fixed-width timestamp and rowid compare as a pair. This avoids sorting
+    /// every post with a window function and keeps ties in insertion order.
     fn load_summary_people(
         &self,
         filter: &str,
         bind: Option<&str>,
     ) -> Result<HashMap<String, SummaryPeople>, StoreError> {
         let sql = format!(
-            "WITH posts AS (
-                 SELECT m.thread_id, m.author, m.via, m.created_at,
-                        ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.created_at, m.rowid) AS pos
+            "WITH authors AS (
+                 SELECT m.thread_id, m.author, m.via, MIN(m.created_at) AS first_at,
+                        MAX(printf('%016x%016x', m.created_at, m.rowid)) AS last_post
                  FROM messages m JOIN threads t ON t.id = m.thread_id
-                 WHERE {filter}
-             ), authors AS (
-                 SELECT thread_id, author, via, MIN(created_at) AS first_at, MAX(pos) AS last_post
-                 FROM posts GROUP BY thread_id, author, via
+                 WHERE {filter} GROUP BY m.thread_id, m.author, m.via
              )
              SELECT thread_id, via, principal, mapped, src, last_post FROM (
                  SELECT a.thread_id, a.via, a.author AS principal,
@@ -1237,7 +1237,10 @@ impl Store {
                  SELECT a.thread_id, a.via, a.actor, h.handle, 1, MIN(a.at), NULL
                  FROM audit a JOIN threads t ON t.id = a.thread_id
                  LEFT JOIN handles h ON h.principal_id = a.actor
-                 WHERE {filter} GROUP BY a.thread_id, a.actor, a.via
+                 WHERE {filter} AND NOT (a.actor = 'clock' AND a.via = 'human'
+                     AND CASE WHEN json_valid(a.detail)
+                         THEN json_extract(a.detail, '$.cmd') IS 'tick' ELSE 0 END)
+                 GROUP BY a.thread_id, a.actor, a.via
                  UNION ALL
                  SELECT r.thread_id, r.via, r.principal_id, r.handle, 2, -r.read_at, NULL
                  FROM thread_reads r JOIN threads t ON t.id = r.thread_id
@@ -1269,12 +1272,14 @@ impl Store {
                 continue;
             }
             let people = seen.entry(thread_id).or_default();
-            if let Some(position) = row.get::<_, Option<i64>>(5)? {
+            if let Some(position) = row.get::<_, Option<String>>(5)? {
                 let latest = people
                     .last_post
                     .entry((handle.clone(), via.clone()))
                     .or_default();
-                *latest = (*latest).max(position);
+                if position > *latest {
+                    *latest = position;
+                }
             }
             people.first_via.entry(handle).or_insert(via);
         }
@@ -1288,12 +1293,19 @@ impl Store {
                 "query must not be empty".into(),
             ));
         }
+        // Allocate the first slots across topics. FTS5 needs a live MATCH cursor
+        // for snippet(), so only generate snippets for the selected rows.
         let mut stmt = self.conn.prepare(
-            "SELECT fts_search.thread_id, fts_search.title, snippet(fts_search, 2, '[', ']', '...', 16)
-             FROM fts_search
-             JOIN threads t ON t.id = fts_search.thread_id
-             WHERE t.trashed_at IS NULL AND fts_search MATCH ?1
-             LIMIT ?2",
+            "WITH ranked AS (
+                 SELECT fts_search.rowid AS hit,
+                        ROW_NUMBER() OVER (PARTITION BY fts_search.thread_id ORDER BY fts_search.rowid DESC) AS turn
+                 FROM fts_search JOIN threads t ON t.id = fts_search.thread_id
+                 WHERE t.trashed_at IS NULL AND fts_search MATCH ?1
+                 ORDER BY turn, hit DESC LIMIT ?2
+             )
+             SELECT fts_search.thread_id, fts_search.title, snippet(fts_search, 2, '[', ']', '...', 16)
+             FROM ranked CROSS JOIN fts_search ON fts_search.rowid = ranked.hit
+             WHERE fts_search MATCH ?1 ORDER BY ranked.turn, ranked.hit DESC",
         )?;
         let rows = stmt
             .query_map(params![trimmed, limit as i64], |r| {

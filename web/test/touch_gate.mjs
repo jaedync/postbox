@@ -175,7 +175,16 @@ async function run(browser, profile, out) {
     await page.waitForSelector(".artifact-markdown .data-table");
     await press(".thread-tools > summary");
     metric.detail = await page.evaluate(detailMetrics);
-    if (!options.hasTouch) await page.locator(".forum-post .reaction-trigger-btn").first().focus();
+    if (!options.hasTouch) {
+      const trigger = page.locator(".forum-post .reaction-trigger-btn").first();
+      await trigger.focus();
+      // On fine pointers the icon fades in from zero opacity on focus.
+      const focused = await trigger.evaluate(async (button) => {
+        await Promise.all(button.getAnimations().map((animation) => animation.finished));
+        return document.activeElement === button;
+      });
+      check(focused, "Add reaction lost focus");
+    }
     metric.detail.reactionContrast = await page.evaluate(contrast, [".forum-post .reaction-trigger-btn", "#detail-pane"]);
     check(metric.detail.reactionContrast >= 3, "Add reaction icon lacks contrast");
     check(!metric.detail.pageOverflow && !metric.detail.paneOverflow, "Document overflow outside the table");
@@ -307,6 +316,9 @@ async function run(browser, profile, out) {
     // A wide view already shows the first topic. Do not click it before starting a draft.
     if (narrow) await press('.forum-topic-row[data-thread-id="review-0"]');
     await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
+    const roster = page.locator('.topic-roster > summary');
+    assert.match(await roster.innerText(), /1 contributor\b/);
+    await press('.topic-roster > summary');
     metric.topic = await page.locator(".agent-forum-participants [data-profile-handle]").evaluateAll((nodes) => {
       const rects = nodes.map((el) => el.getBoundingClientRect());
       return {
@@ -320,6 +332,7 @@ async function run(browser, profile, out) {
       const pill = await page.locator(".agent-forum-participant-pill").first().boundingBox();
       check(pill.height >= 44 && pill.width >= 44, "Small forum participant target");
     }
+    await press('.topic-roster > summary');
     const input = page.locator(".agent-forum-input");
     await press(".agent-forum-input");
     await input.fill("Count checked");
@@ -374,7 +387,11 @@ async function run(browser, profile, out) {
 
     // Keep the same row under the user's finger when 25 threads arrive above it.
     await nav("mail");
-    for (const [batch, key] of (narrow ? [0, 12] : [12]).entries()) {
+    const middle = { key: 12, measurement: "burstShift" };
+    const bursts = narrow
+      ? [{ key: 0, measurement: "topBurstShift" }, middle]
+      : [middle, { key: 12, measurement: "mixedBurstShift", promote: "review-14" }];
+    for (const [batch, { key, measurement, promote }] of bursts.entries()) {
       const target = `.thread-row[data-thread-id="review-${key}"]`;
       const row = page.locator(target);
       await scrollToRow(row);
@@ -382,6 +399,11 @@ async function run(browser, profile, out) {
       if (narrow) {
         await press(`${target} .thread-row-main`);
         await page.waitForSelector(`.thread-detail[data-thread-id="review-${key}"]`);
+      }
+      if (promote) {
+        // A visible neighbor also moves to the head of Updates in this batch.
+        check(await page.locator(`.thread-row[data-thread-id="${promote}"]`).evaluate(visibleAtCenter), "Neighbor not visible before burst");
+        data.threads.find((t) => t.id === promote).updated_at = stamp + nPeers;
       }
       for (const [i, peer] of data.peers.entries()) {
         const id = `incoming-${batch}-${i}`;
@@ -396,8 +418,12 @@ async function run(browser, profile, out) {
       if (narrow) await press("#mobile-back-btn");
       await page.waitForFunction((n) => document.querySelectorAll(".thread-row").length === n, expected);
       const shift = (await row.evaluate((el) => el.getBoundingClientRect().top)) - beforeY;
-      metric.list[key === 0 ? "topBurstShift" : "burstShift"] = shift;
-      check(Math.abs(shift) <= 1, `Thread burst displaced Mail row ${key}`);
+      metric.list[measurement] = shift;
+      check(Math.abs(shift) <= 1, `Thread burst displaced Mail row ${key} (${measurement})`);
+      if (promote) {
+        const newest = page.locator(".thread-row:not(.request-row)").first();
+        check(await newest.getAttribute("data-thread-id") === promote, "Neighbor did not move to the top of Updates");
+      }
     }
     await shot("rows");
     metric.touchStarts = await page.evaluate(() => window.touchStarts);

@@ -22,6 +22,41 @@ async fn call(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, 
     (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_replies_have_the_same_timeline_and_journal_order() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let topic = store.create_thread("guide", "Guide", Store::target_any(), [], 1).unwrap();
+    let path = format!("/api/threads/{}/messages", topic.id);
+    let mut writers = Vec::new();
+    for i in 0..6 {
+        let writer = Principal::Agent { id: format!("worker-{i}") };
+        writers.push(store.issue_token(&writer, "writer", 1).unwrap());
+    }
+    let app = router(AppState::new(store));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..96 {
+        let (app, path, writer) = (app.clone(), path.clone(), writers[index % writers.len()].clone());
+        tasks.spawn(async move {
+            let body = json!({"kind":"comment", "body":format!("Report {index}")});
+            let (status, msg) = call(&app, "POST", &path, Some(&writer), Some(body)).await;
+            assert!(status.is_success());
+            (msg["event_seq"].as_u64().unwrap(), msg["id"].clone())
+        });
+    }
+    let mut receipts = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        receipts.push(result.unwrap());
+    }
+    receipts.sort_by_key(|r| r.0);
+    let (status, messages) = call(&app, "GET", &path, Some(&writers[0]), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = messages.as_array().unwrap();
+    assert_eq!(rows.len(), 96);
+    for (i, (_, id)) in receipts.iter().enumerate() {
+        assert_eq!(id, &rows[i]["id"], "reply {i} has a different replay position");
+    }
+}
+
 #[tokio::test]
 async fn thread_creation_reports_only_the_opening_author_when_there_is_a_post() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();

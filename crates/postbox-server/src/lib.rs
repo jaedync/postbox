@@ -116,6 +116,7 @@ impl LocalBroker {
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub(crate) broker: AsyncMutex<LocalBroker>,
+    reply_order: AsyncMutex<()>,
     pub(crate) events: broadcast::Sender<HubEvent>,
     pub event_journal: events::EventJournal,
     pub federation: federation::FederationState,
@@ -184,6 +185,7 @@ impl AppState {
         Arc::new(Self {
             store,
             broker: AsyncMutex::new(LocalBroker::new()),
+            reply_order: AsyncMutex::new(()),
             events,
             event_journal,
             federation: federation::FederationState::new(),
@@ -1113,7 +1115,6 @@ async fn post_message(
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
-    let at = now_secs();
     let effective = forum_api::effective_message_principal(&principal, &headers);
     let preferred_name = extract_preferred_name(&headers, None);
     let peer_header = headers
@@ -1122,6 +1123,10 @@ async fn post_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    // The journal reacquires the store lock. Serialize replies across that gap
+    // so another writer cannot publish first or sample an earlier timestamp.
+    let order = state.reply_order.lock().await;
+    let at = now_secs();
     let (msg, delivery_update) = {
         let mut store = state
             .store
@@ -1162,6 +1167,7 @@ async fn post_message(
         },
         at,
     );
+    drop(order);
     if let Some(delivery) = delivery_update {
         state.event_journal.publish(
             events::ResponseEventKind::DeliveryUpdated {

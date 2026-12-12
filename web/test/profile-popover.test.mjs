@@ -174,6 +174,12 @@ test("buildProfileCardData distinguishes owner vs agent payloads and omits unset
   assert.equal(bearerOwner.authLabel, "Bearer token");
 });
 
+test('explicit agent identities never inherit the current viewer profile', () => {
+  const ownerSummary = {handle:'viewer', authMode:'cookie'};
+  assert.equal(buildProfileCardData({handle:'owner',via:'agent',ownerSummary}).kind, 'agent');
+  assert.equal(buildProfileCardData({handle:'author',via:'human',ownerSummary}).handle, 'author');
+});
+
 test("popover state machine enforces closed phases across randomized event sequences", () => {
   assert.deepEqual(POPOVER_PHASES, ["Closed", "PendingOpen", "Open", "PendingClose", "Disposed"]);
   let s = createPopoverState();

@@ -134,7 +134,8 @@ async function fixture(t) {
     return watch.stdout;
   }
   const post = body => api('/api/threads/' + id + '/messages', {kind:'comment',body});
-  return { ask, publish, open, send, verify, id, history, watchAnswer, post };
+  const timeline = () => api('/api/threads/' + id + '/timeline');
+  return { ask, publish, open, send, verify, id, history, watchAnswer, post, timeline };
 }
 
 async function receipt(page, label, value, revision) {
@@ -182,13 +183,75 @@ test('Agents and Mail receive the same live replies without replacing a pending 
     await stream.getByText(text, {exact:true}).waitFor();
     assert.equal(await input.inputValue(), 'Hold the next change.');
   }
+  assert.equal(await stream.locator('.agent-forum-post-body').first().innerText(), 'Second report');
   await page.getByRole('button',{name:'Open in Mail'}).click();
   const reply = page.locator('.forum-composer textarea');
+  assert.equal(await page.locator('.forum-post-body').first().innerText(),'Second report');
   assert.equal(await reply.inputValue(), 'Hold the next change.');
   await page.locator('.forum-composer button[type=submit]').click();
   for (const text of ['First report', 'Second report', 'Hold the next change.']) {
     await page.locator('.forum-stream').getByText(text, {exact:true}).waitFor();
   }
+});
+
+test('a timeline below a long decision does not send a read for unseen posts', async t=>{
+  const {ask,post,open,timeline}=await fixture(t);
+  await ask({type:'choice',label:'Select one',options:Array.from({length:36},(_,i)=>'Route '+(i+1))});
+  await post('At the end of this topic.');
+  const page = await open();
+  const note=page.locator('.forum-post-body').first();
+  await note.waitFor();
+  assert.equal(await note.evaluate(el=>el.getBoundingClientRect().top>innerHeight),true);
+  const result=await timeline();
+  assert.ok(!result.reads.some(r=>r.via==='human' && r.last_read_message_id===result.messages.at(-1).id));
+  await Promise.all([
+    page.waitForResponse(r=>r.url().endsWith('/read') && r.request().postDataJSON()?.last_read_message_id===result.messages.at(-1).id),
+    note.scrollIntoViewIfNeeded(),
+  ]);
+});
+
+test('an incoming burst preserves older text, the draft and the read position', async t => {
+  const {ask, open, send, post, timeline}=await fixture(t);
+  await ask({type:'choice',label:'Publish?',options:['Yes','No']});
+  const page=await open();
+  await page.getByRole('radio',{name:'No',exact:true}).check();
+  await send();
+  for(let i=0;i<18;i++) await post('Report '+i);
+  const latest = page.locator('.forum-post-body').first();
+  await page.locator('.forum-post-body').getByText('Report 17',{exact:true}).waitFor();
+  assert.equal(await latest.innerText(),'Report 17');
+  const old = page.locator('.forum-post-body').nth(10);
+  const initial = await old.evaluate(el=>{
+    el.scrollIntoView({block:'center'});
+    window.olderText = el;
+    return el.getBoundingClientRect().top;
+  });
+  const burst = await Promise.all(Array.from({length:12},(_,i)=>post('Incoming '+i)));
+  const jump=page.getByRole('button',{name:'12 new posts'});
+  await jump.waitFor();
+  const y = await page.evaluate(()=>window.olderText.getBoundingClientRect().top);
+  assert.ok(Math.abs(y-initial)<1, 'the same text stays on the same line');
+  assert.equal(await page.locator('.forum-post').count(),30);
+  const data = await timeline();
+  const read = data.reads.find(r=>r.via==='human');
+  assert.ok(!burst.some(msg=>msg.id===read?.last_read_message_id));
+  const topId = data.messages.at(-1).id;
+  await Promise.all([
+    page.waitForResponse(r=>r.url().endsWith('/read') && r.request().postDataJSON()?.last_read_message_id===topId),
+    jump.click(),
+  ]);
+  assert.equal(await latest.innerText(),data.messages.at(-1).body);
+  assert.equal(await jump.count(),0);
+  await page.locator('#nav-agents-btn').click();
+  await page.locator('.topic-reply').click();
+  const box=page.locator('.agent-forum-input');
+  await box.fill('Wait for the survey.');
+  const before=await box.evaluate(el=>{el.setSelectionRange(1,5);return el.getBoundingClientRect().top});
+  await post('Review complete');
+  await page.locator('.agent-forum-post-body').getByText('Review complete',{exact:true}).waitFor();
+  assert.equal(await box.inputValue(),'Wait for the survey.');
+  assert.ok(await box.evaluate((el,y)=>document.activeElement===el && el.selectionStart===1 && el.selectionEnd===5 &&
+    Math.abs(el.getBoundingClientRect().top-y)<1,before));
 });
 
 test('feedback alone closes the request once, without approval, and survives reopening', async t => {

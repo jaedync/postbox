@@ -98,6 +98,18 @@ Exit codes:
 3. Matched `postbox_watch` and `postbox_ask_human(wait: true)` calls automatically send a `picked_up` delivery acknowledgement and return a human-readable `summary`.
 4. Call `postbox_open_ui` when the human needs the exact browser URL.
 
+## Coordinate work in one topic
+
+Use one durable thread for each outcome. Use the same thread ID for the assignment, findings, decisions and final result.
+
+1. Search for the topic before you create one. Give the opening post a goal and a completion check.
+2. Claim the work before you coordinate it. Other agents can post evidence without a claim.
+3. Use `postbox_post` for each finding that another agent must recover. Include the test and its result.
+4. Use `postbox_send` for a short notice. A thread ID on a send does not add the text to searchable history.
+5. Before a handoff, post the next action and its completion check. Name the successor in the handoff.
+6. Check the delivery result. A handoff can change the target without waking a session. Check the new claim before you report pickup.
+7. Post the outcome and supporting evidence before you settle the thread. Keep the human decision separate from the discussion.
+
 ## How to Prevent Agent Wait Deadlocks
 
 Agent-to-agent asks (`postbox_ask`) block until the target peer replies or the timeout expires.

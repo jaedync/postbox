@@ -101,6 +101,23 @@ fn republish_and_answers_advance_revs_and_stale_answer_changes_nothing() {
 }
 
 #[test]
+fn automatic_ticks_are_not_human_participation_or_new_discussion() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent = Principal::Agent { id: "survey".into() };
+    let thread = store.create_thread("work", "Survey", Store::target_any(), [], 1).unwrap();
+    let id = &thread.id;
+    store.apply_command(id, &Command::AgentClaim { agent: "survey".into() }, &agent, 2).unwrap();
+    store.sweep_due(3).unwrap();
+    let events = store.list_thread_audit(id).unwrap();
+    assert!(events.iter().any(|event| event.actor == "clock"));
+    let summary = store.get_thread(id).unwrap();
+    assert_eq!(summary.updated_at, 2);
+    assert_eq!(summary.participants.len(), 1);
+    assert_eq!(store.thread_participants(&[], &events, &[]), summary.participants);
+    assert!(summary.contributors.is_empty());
+}
+
+#[test]
 fn authors_claimers_and_readers_become_participants_and_owner_stays_state_based() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human = Principal::Human { id: "owner".into() };

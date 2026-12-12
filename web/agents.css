@@ -1,7 +1,8 @@
 /* Conversations share the app's palette and controls. Leave room for the messages. */
 .profile-popover { max-height: calc(100dvh - 24px); overflow: auto; }
 
-.agents-workspace .fleet-strip-wrap.is-carousel-active {
+/* Reserve the same space while the fleet changes between idle and active. */
+.agents-workspace .fleet-strip-wrap {
   padding: 0;
   -webkit-mask-image: none;
   mask-image: none;
@@ -75,11 +76,10 @@
 .agents-empty p { margin: 0; }
 .agents-split .agents-rail:only-child { grid-column: 1 / -1; }
 
-/* The rail shows the last actual sender, not an assignee or an anonymous avatar. */
+/* The byline shows actual writers, not assignees or readers. */
 .agents-rail .forum-topic-list { border: 0; border-radius: 0; gap: 4px; }
 .agents-rail .forum-topic-row { border: 0; border-radius: var(--radius-sm); }
 .agents-rail .forum-topic-row.is-selected { box-shadow: inset 3px 0 var(--signal); }
-.agents-rail .forum-topic-row .avatar { margin-top: 4px; }
 .agents-rail .forum-topic-row[data-topic-source] .forum-topic-title {
   font: 600 16px/22px var(--font-sans);
   white-space: normal;
@@ -107,7 +107,6 @@
   overflow-wrap: anywhere;
 }
 .agents-stage .agent-forum-participants { gap: 4px; }
-.agents-stage .agent-forum-participant-pill:not(:last-child)::after { content: ","; }
 .agents-stage .agent-forum-participant-pill {
   display: inline-block;
   border: 0;
@@ -181,3 +180,61 @@
 .agents-workspace:has(.agents-split.is-narrow .agents-stage) :is(.fleet-strip-wrap,.agents-mode-bar) { display: none; }
 .agents-stage .agent-forum-head.is-narrow { gap: 4px; }
 .agents-stage .agents-back-btn { min-height: 44px; }
+
+/* A byline below the title keeps the left text edge fixed for one or many authors. */
+.topic-byline, .contributor-stack { display: inline-flex; align-items: center; min-width: 0; }
+.topic-byline { gap: 8px; min-height: 28px; color: var(--fg-2); font: 400 13px/20px var(--font-sans); }
+.contributor-stack { flex: none; isolation: isolate; }
+.contributor-stack .avatar {
+  margin: 0; border-radius: 6px; outline: 2px solid var(--bg); flex: none;
+}
+.agents-rail .forum-topic-row.is-selected .contributor-stack .avatar { outline-color: var(--bg-active); }
+.contributor-stack .avatar-human { border-radius: 50%; }
+.contributor-stack .avatar + .avatar { margin-left: -6px; }
+.contributor-stack .avatar:nth-child(1) { z-index: 3; }
+.contributor-stack .avatar:nth-child(2) { z-index: 2; }
+.contributor-overflow { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.topic-posts { flex: none; font-variant-numeric: tabular-nums; }
+.topic-byline .forum-topic-status-pill { margin-left: auto; min-width: 0; overflow-wrap: anywhere; text-align: right; }
+
+/* Use one explicit reading anchor, also on engines without native scroll anchoring. */
+.detail-pane:has(.agent-forum-stream, #forum-stream, .agents-feed-wrap) { overflow-anchor: none; }
+.post-catchup { display: inline-flex; flex: none; }
+.new-posts { min-height: 44px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 480px) {
+  .topbar-left:has(.post-catchup) :is(.page-title, .mobile-brand, .mobile-back-label) { display: none; }
+  .topbar-left:has(.post-catchup) { gap: 4px; }
+  .topbar-left .new-posts { padding-inline: 8px; font-size: 13px; }
+}
+.topic-preview-writer { font-weight: 600; color: var(--fg); }
+.topic-assignment { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+.topic-roster-toggle { flex-wrap: wrap; padding-block: 4px; }
+.topic-roster-toggle::after { flex: none; }
+.topic-roster-toggle .topic-assignment { order: 1; margin-left: 8px; }
+.new-posts::before { content: '↑'; margin-right: 4px; }
+@media (prefers-reduced-motion: no-preference) {
+  .post-arrived { animation: post-arrival 180ms cubic-bezier(.16,1,.3,1); }
+  @keyframes post-arrival { from { transform: translateY(-6px); opacity: .45; } }
+}
+
+.topic-roster-toggle {
+  display: inline-flex; gap: 8px; min-height: 44px; align-items: center; cursor: pointer;
+  color: var(--fg-2); font: 500 14px/20px var(--font-sans); list-style: none;
+}
+.topic-roster-toggle::-webkit-details-marker { display:none; }
+.topic-roster-toggle::after {
+  content: ''; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.topic-roster[open] .topic-roster-toggle::after { transform: translateY(2px) rotate(225deg); }
+.topic-roster-toggle:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+.agents-stage .topic-roster .agent-forum-participant-pill {
+  display: inline-flex; gap: 8px; align-items: center; min-height: 44px; padding-inline: 4px;
+}
+.topic-roster .agent-forum-participant-pill .avatar { flex: none; }
+.topic-roster .agent-forum-participant-pill:hover { background: var(--bg-hover); }
+.agent-forum-stream :is(.agent-forum-post-body, .agent-forum-post-foot) { margin-inline-start: 0; }
+.agent-forum-stream time, .forum-read-receipts, .forum-read-receipts .meta-text { line-height: 20px; }
+.forum-post-body :is(.md-p, .md-list) { line-height: 24px; }
+.agent-forum-head-actions .topic-reply { min-height: 44px; padding-inline: 4px; }
+.agent-forum-head-actions { flex-wrap: wrap; row-gap: 0; }

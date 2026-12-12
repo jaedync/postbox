@@ -1771,6 +1771,92 @@ test("a new form in an open agent conversation suspends replies until the answer
   });
 });
 
+test('a reply still makes a topic after the original question ages out of the activity window', () => {
+  const source = [{id:'orphan',kind:'reply',from_handle:'maps',to_handle:'editor',body:'Checked.',at:900,correlation_id:'a'}];
+  const {items}=normalizeActivityPayload(source);
+  const [topic]=buildUnifiedForumTopics({activity:items});
+  assert.equal(topic?.preview, 'Checked.');
+  assert.deepEqual(topic.contributors,[{handle:'maps',via:'agent'}]);
+});
+
+test('an inactive topic uses the latest known server preview during hydration', () => {
+  const thread = {id:'t',updated_at:5,message_count:2,last_message_preview:'New',
+    messages:[{id:'old',via:'agent',author_handle:'old',body:'Old',created_at:4}]};
+  assert.equal(buildUnifiedForumTopics({threads:[thread]})[0].preview,'New');
+});
+
+test('current assignment and latest author stay separate in a busy topic', () => {
+  withForumDOM(({container,walk})=>{
+    const thread={id:'t',title:'Map',owner_handle:'editor',record:{state:{phase:'working'}},
+      messages:[{id:'one',body:'Ready.',created_at:100,via:'agent',author_handle:'survey'}]};
+    renderAgentsWorkspace(container,{threads:[thread]});
+    const named = name=>walk(container).find(n=>n.classList.contains(name))?.textContent;
+    assert.equal(named('topic-assignment'),'Lead: editor');
+    assert.equal(named('topic-preview-writer'),'survey: ');
+  });
+});
+
+test('Stream prepends activity without replacing an existing post', () => {
+  withForumDOM(({container,walk})=>{
+    const item = (id,at) => ({id,at,kind:'send',from_handle:'copy',to_handle:'qa',body:'Sample '+id});
+    const render = activity => renderAgentsWorkspace(container,{mode:'feed',activity});
+    const rows = () => walk(container).filter(n=>n.dataset?.activityId);
+    render([item('a',1)]);
+    const original = rows()[0];
+    render([item('a',1),item('b',2)]);
+    assert.deepEqual(rows().map(n=>n.dataset.activityId),['b','a']);
+    assert.equal(rows()[1],original);
+  });
+});
+
+test('an empty read cursor never claims the first live post', () => {
+  withForumDOM(({container,walk})=>{
+    const messages=[{id:'first',created_at:2,author_handle:'new',via:'agent',body:'Result'}];
+    const reads=[{handle:'reader',via:'human',last_read_message_id:null}];
+    renderAgentsWorkspace(container,{threads:[{id:'t',messages,reads}]});
+    assert.equal(walk(container).some(n=>n.classList.contains('forum-read-receipts')),false);
+  });
+});
+
+test('a sender is not counted as a separate reader of their own post', () => {
+  withForumDOM(({container,walk})=>{
+    const messages = [{id:'m1',created_at:1,author_handle:'one',via:'agent',body:'Hi',read_by:[{handle:'one',via:'agent'}]}];
+    renderAgentsWorkspace(container,{threads:[{id:'t',messages}]});
+    assert.equal(walk(container).filter(n=>n.classList.contains('forum-read-receipts')).length,0);
+  });
+});
+
+test("a rail stack only counts writers, before and after hydration", () => {
+  const contributors = ['qa','build','maps','copy','release'].map(handle => ({handle,via:'agent'}));
+  const summary = {id:'t', title:'Guide', participants:[{handle:'reader',via:'agent'}],
+    record:{state:{phase:'working',owner:'assigned'}}, message_count:6, contributors};
+  const messages = [...contributors, contributors[1]].reverse().map(({handle,via},i) =>
+    ({id:String(i), body:'result', created_at:13, author_handle:handle, via}));
+  for(const thread of [summary, {...summary, contributors:undefined, messages}]) {
+    const [topic] = buildUnifiedForumTopics({threads:[thread]});
+    assert.deepEqual(topic.contributors, contributors);
+    withForumDOM(({container, walk}) => {
+      renderAgentsWorkspace(container,{threads:[thread]});
+      const stack=walk(container).find(n=>n.classList.contains('contributor-stack'));
+      assert.equal(stack.children.length,4);
+      assert.equal(stack.children[3].textContent,'+2');
+    });
+  }
+  const one = {id:'1',kind:'send',from_handle:'worker',to_handle:'silent',body:'note',at:1};
+  const [pair] = buildUnifiedForumTopics({activity:[one]});
+  assert.deepEqual(pair.contributors,[{handle:'worker',via:'agent'}]);
+});
+
+test('same-second posts reverse storage order without mutating the source or using opaque IDs', () => {
+  withForumDOM(({container,walk})=>{
+    const messages = ['z','a','b'].map(id=>({id,created_at:3,author_handle:'team',via:'agent',body:id}));
+    renderAgentsWorkspace(container,{threads:[{id:'t',messages}]});
+    const posts=walk(container).filter(n=>n.classList.contains('agent-forum-entry'));
+    assert.deepEqual(posts.map(n=>n.dataset.messageId),['b','a','z']);
+    assert.deepEqual(messages.map(m=>m.id),['z','a','b']);
+  });
+});
+
 test("adjacent authors share one heading, without crossing an audit or principal boundary", () => {
   withForumDOM(({ container, walk }) => {
     const now = new Date(2026, 7, 10, 12).getTime() / 1000;
@@ -1785,14 +1871,14 @@ test("adjacent authors share one heading, without crossing an audit or principal
     assert.equal(all("reaction-trigger-btn").length, 5);
     const input = all("agent-forum-input")[0];
     input.value = "Keep this draft";
-    const second = all("agent-forum-entry")[1];
+    const second = all("agent-forum-entry").at(-2);
     renderAgentsWorkspace(container, {
       ...opts,
       threads: [{ ...thread, messages: messages.slice(1) }, { id: "other", messages: [msg(7, "newer")] }],
     });
     assert.equal(all("agent-forum-input")[0], input, "implicit selection survives reordering");
     assert.equal(input.value, "Keep this draft");
-    assert.equal(all("agent-forum-entry")[0], second, "regroup without remounting a message");
+    assert.equal(all("agent-forum-entry").at(-1), second, "regroup without remounting a message");
     assert.equal(all("agent-forum-author").length, 4);
     renderAgentsWorkspace(container, { ...opts, threads: [{ ...thread, messages: [...messages, msg(86400, "qa")] }] });
     assert.equal(all("agent-forum-author").length, 5, "a new calendar day starts another block");
@@ -1811,8 +1897,8 @@ test("direct messages order replies by the actual speaker's time and do not expo
     ];
     renderAgentsWorkspace(container, { activity, onPostForumReply: () => {} });
     const stream = walk(container).find(n => n.classList.contains("agent-forum-stream"));
-    assert.deepEqual(stream.children.map(n => n.dataset.activityId), ["ask", "more", "r", "done"]);
-    assert.deepEqual(walk(stream).filter(n => n.classList.contains("agent-forum-author")).map(n => n.textContent), ["docs", "qa"]);
+    assert.deepEqual(stream.children.map(n => n.dataset.activityId), ["done", "r", "more", "ask"]);
+    assert.deepEqual(walk(stream).filter(n => n.classList.contains("agent-forum-author")).map(n => n.textContent), ["qa", "docs"]);
     assert.equal(walk(container).some(n => n.classList.contains("agent-forum-input")), false);
   });
 });
@@ -1918,9 +2004,9 @@ test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-acti
     assert.equal(headActions.children[0].textContent, "2 posts");
     assert.deepEqual(
       stream.children.map((c) => c.dataset?.timelineKey),
-      ["msg:m-1", "msg:m-2"],
-      "late-arriving older message must be inserted chronologically before newer message",
+      ["msg:m-2", "msg:m-1"],
+      "late history belongs below the newest message",
     );
-    assert.equal(stream.children[1], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
+    assert.equal(stream.children[0], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
   });
 });

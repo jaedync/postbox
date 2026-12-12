@@ -62,6 +62,8 @@ See [Private Web Push](WEB_PUSH.md) for device configuration and delivery limits
 ### `GET /api/threads`
 
 Lists durable threads ordered by `updated_at DESC`.
+Each thread with posts includes `contributors`. It lists distinct message authors by their most recent post.
+Each entry has a `handle` and `via`. The separate `participants` list also includes readers and other actors.
 Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
 
 ### `POST /api/threads`
@@ -109,6 +111,7 @@ Marks a thread as kept/pinned.
 ### `GET /api/search?q=<query>&limit=20`
 
 Searches thread titles and message bodies using SQLite FTS5.
+Results start with the most recently indexed match from each topic. Further matches follow in the same order of priority.
 
 ## Device-Code Login
 

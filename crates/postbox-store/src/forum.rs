@@ -1500,6 +1500,12 @@ impl Store {
             seen.entry(h).or_insert_with(|| m.via.clone());
         }
         for e in events {
+            // Preserve the timer in the audit log, not in the list of people.
+            if e.actor == "clock" && e.via == "human"
+                && matches!(serde_json::from_str::<postbox_core::Command>(&e.detail), Ok(postbox_core::Command::Tick { .. }))
+            {
+                continue;
+            }
             if !e.actor_handle.is_empty() {
                 seen.entry(e.actor_handle.clone())
                     .or_insert_with(|| e.via.clone());

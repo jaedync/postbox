@@ -1342,7 +1342,7 @@ async function runProfile(browser, mock, profile) {
       const ids = [...document.querySelectorAll("#forum-stream .forum-post")].map((n) => n.dataset.messageId);
       const m1Node = document.querySelector('#forum-stream .forum-post[data-message-id="m-ux-1"]');
       return {
-        orderedFirst: ids[0] === expOlderId && ids[1] === "m-ux-1",
+        olderLast: ids.at(-1) === expOlderId && ids.indexOf("m-ux-1") >= 0,
         existingNodePreserved: Boolean(m1Node && m1Node === window.__firstMsgRef),
         ids,
       };
@@ -1578,7 +1578,7 @@ function evaluateGates(results) {
 
     // Late-arriving older message chronological ordering
     check(
-      r.mailLateOlderOrder?.orderedFirst === true,
+      r.mailLateOlderOrder?.olderLast === true,
       `${p}: Late older message out of chronological order: ${JSON.stringify(r.mailLateOlderOrder?.ids)}`,
     );
     check(

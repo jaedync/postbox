@@ -2,6 +2,7 @@
 // Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
+import { newestFirst } from "./forum-reading.js";
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
 import { bindReply, canReplyToThread } from "./decisions.js";
@@ -58,7 +59,7 @@ export function closeActiveReactionPicker() {
 export function tagProfileTrigger(node, handle, via, { ignoreTap = false } = {}) {
   const cleanHandle = typeof handle === "string" ? handle.trim() : "";
   if (!node || !cleanHandle) return node;
-  const normVia = via === "human" || isHumanHandle(cleanHandle) ? "human" : "agent";
+  const normVia = via === "human" || (!via && isHumanHandle(cleanHandle)) ? "human" : "agent";
   if (node.dataset) {
     node.dataset.profileHandle = cleanHandle;
     node.dataset.profileVia = normVia;
@@ -293,7 +294,7 @@ export function parseAuditCommand(ev) {
  */
 export function isSuppressedAuditEvent(ev) {
   const cmd = parseAuditCommand(ev);
-  return SUPPRESSED_AUDIT_SET.has(cmd);
+  return cmd === 'tick' || SUPPRESSED_AUDIT_SET.has(cmd);
 }
 
 /**
@@ -732,7 +733,8 @@ export function normalizeActivityPayload(raw, fallbackPeers = []) {
     paired.push(item);
   }
 
-  paired.sort((a, b) => a.at - b.at);
+  // The activity API gives newest insertion first, even inside a single second.
+  paired.reverse().sort((a, b) => a.at - b.at);
   return { peers, items: paired };
 }
 
@@ -765,6 +767,7 @@ export function groupPeerConversations(items, agentHandle = null) {
       item.kind !== "ask" &&
       item.kind !== "ask_failed" &&
       item.kind !== "send" &&
+      item.kind !== "reply" &&
       item.kind !== "handoff"
     ) {
       continue;
@@ -830,6 +833,44 @@ function targetHandleOfThread(thread) {
     return tgt.agent.trim();
   }
   return null;
+}
+
+function contributorsOf(thread, messages, items) {
+  const authors = [];
+  for (const m of messages) {
+    authors.push({handle:m.author_handle || m.author, via:m.via || 'agent', at:Number(m.created_at) || 0});
+  }
+  for (const item of items) {
+    if (!isConversationMessage(item)) continue;
+    for (const m of [item, item.reply]) {
+      if (m) authors.push({handle:m.from_handle, via:m.from_via || 'agent', at:m.at ?? item.at});
+    }
+  }
+  // A summary exists before the first visit, or while newer messages are loading.
+  const summary = thread?.contributors ?? [];
+  const ranked = newestFirst(authors);
+  const pending = messages.length < (thread?.message_count ?? 0);
+  const seen = new Set();
+  const writers = [];
+  for (const {handle,via} of pending ? [...summary, ...ranked] : ranked) {
+    if (!handle || seen.has(via + ':' + handle)) continue;
+    seen.add(via + ':' + handle);
+    writers.push({handle,via});
+  }
+  return writers;
+}
+
+function contributorStack(writers, compact = false) {
+  const stack = el('span', 'contributor-stack');
+  const names = writers.map(w => w.handle).join(', ');
+  stack.setAttribute('role', 'img');
+  stack.setAttribute('aria-label', 'Posted by ' + names);
+  stack.title = names;
+  for (const {handle,via} of writers.slice(0,3)) {
+    stack.append(createAvatarNode(handle, via, 24));
+  }
+  if (writers.length > 3 && !compact) stack.append(el('span', 'contributor-overflow', '+' + (writers.length - 3)));
+  return stack;
 }
 
 function collectThreadParticipants(thread, linkedItems = []) {
@@ -927,6 +968,11 @@ export function buildUnifiedForumTopics({ threads = [], activity = [], selectedA
         lastAuthor = m.author_handle || m.author;
       }
     }
+    if (messages.length < thread.message_count && thread.last_message_preview) {
+      latestBody = thread.last_message_preview;
+      latestBodyAt = lastAt;
+      lastAuthor = thread.contributors?.[0]?.handle ?? null;
+    }
     for (const item of linked) {
       const itemAt = Math.max(Number(item.at || 0) || 0, Number(item.reply?.at || 0) || 0);
       if (itemAt > lastAt) lastAt = itemAt;
@@ -947,6 +993,7 @@ export function buildUnifiedForumTopics({ threads = [], activity = [], selectedA
       source: "thread",
       title: String(thread.title || "Untitled topic"),
       threadId: tid,
+      contributors: contributorsOf(thread, messages, linked),
       participants,
       postCount,
       lastAt,
@@ -968,6 +1015,7 @@ export function buildUnifiedForumTopics({ threads = [], activity = [], selectedA
       title: convo.title,
       threadId: null,
       participants: [...convo.handles],
+      contributors: contributorsOf(null, [], convo.items),
       postCount: countExchanges(convo.items),
       lastAt: convo.lastAt,
       lastAuthor: convo.lastAuthor,
@@ -1059,7 +1107,7 @@ function resolveThreadTimeline(thread, threadMessagesById) {
 }
 
 function renderWorkspaceBadge(handle, via, peerIndex) {
-  if (via === "human" || isHumanHandle(handle)) {
+  if (via === "human" || (!via && isHumanHandle(handle))) {
     return el("span", "agent-role-badge is-human", "Owner");
   }
   const peer = peerIndex.get(handle);
@@ -1167,7 +1215,7 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
     return card;
   }
 
-  if (item.kind === "send") {
+  if (item.kind === "send" || item.kind === 'reply') {
     const card = el("article", "send-card agent-forum-post");
     card.dataset.activityId = item.id;
 
@@ -1338,7 +1386,8 @@ function renderForumMessagePost(entry, { threadId, onToggleReaction }) {
   main.append(body);
 
   const reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
-  const mergedReaders = Array.isArray(msg.read_by) && msg.read_by.length > 0 ? msg.read_by : readers;
+  const allReaders = Array.isArray(msg.read_by) && msg.read_by.length > 0 ? msg.read_by : readers;
+  const mergedReaders = allReaders.filter(r => r.handle !== handle || r.via !== via);
   const canReact = Boolean(threadId && msg.id && typeof onToggleReaction === "function");
 
   if (reactions.length > 0 || mergedReaders.length > 0 || canReact) {
@@ -1931,9 +1980,8 @@ function buildForumTopicTimeline(topic, { threadMessagesById, onLoadThread, cont
     }
 
     const readersByMsgId = new Map();
-    const fallbackLastMsgId = messages.length > 0 ? messages[messages.length - 1]?.id : null;
     for (const r of reads) {
-      const targetMsgId = r?.last_read_message_id || fallbackLastMsgId;
+      const targetMsgId = r?.last_read_message_id;
       if (!targetMsgId) continue;
       let list = readersByMsgId.get(targetMsgId);
       if (!list) {
@@ -1983,8 +2031,7 @@ function buildForumTopicTimeline(topic, { threadMessagesById, onLoadThread, cont
       (item.kind === "form_answered" && auditEventKinds.has("form_answered"));
     if (!coveredByAudit) timeline.push({ key, kind: "activity", at, data: item, sig: JSON.stringify(item) });
   }
-  timeline.sort((a, b) => a.at - b.at);
-  return { timeline, needsLoad };
+  return { timeline: newestFirst(timeline), needsLoad };
 }
 
 function reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
@@ -1999,6 +2046,7 @@ function reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
     container,
   });
 
+  stream.dataset.loading = String(needsLoad && streamMap.size === 0);
   if (timeline.length === 0) {
     for (const [k, rec] of streamMap) {
       removeChildSafe(stream, rec.node);
@@ -2068,29 +2116,56 @@ function reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
       setMessageHeading(streamMap.get(entry.key), entry, startsRun);
     }
 
-    // Enforce chronological DOM order without moving already-ordered nodes
+    // Preserve focus in posts that did not move relative to each other.
     if (stream.children[i] !== node) {
       insertChildAtSafe(stream, node, i);
     }
   }
 }
 
+function assignmentLabel(thread) {
+  const phase = thread?.record?.state?.phase;
+  if (phase === 'working' && thread.owner_handle) return 'Lead: ' + thread.owner_handle;
+  if (phase === 'waiting_agent') {
+    const target = targetHandleOfThread(thread);
+    return target && target !== 'any' ? 'Next: ' + target : 'Unassigned';
+  }
+  if (phase === 'inbox' && thread.record.approval?.pending) return 'Needs you';
+  return forumStatusLabelForThread(thread);
+}
+
 function updateForumHeading(headMain, topic) {
+  const expanded = Boolean(headMain.querySelector?.('.topic-roster')?.open);
   const titleRow = el("div", "agents-stage-title-group");
   titleRow.append(el("h2", "agents-stage-title agent-forum-title", topic.title));
   headMain.replaceChildren(titleRow);
   if (topic.source !== "thread" || !topic.participants.length) return;
 
+  const roster = el('details', 'topic-roster');
+  roster.open = expanded;
+  const summary = el('summary', 'topic-roster-toggle');
+  const writers = topic.contributors;
+  if (writers.length) {
+    summary.append(contributorStack(writers, true), el('span', null, writers.length === 1 ? '1 contributor' : writers.length + ' contributors'));
+  } else {
+    summary.append(el('span', null, 'Participants'));
+  }
+  const label = assignmentLabel(topic.thread);
+  if (label) summary.append(el('span','topic-assignment',label));
   const people = el("div", "agent-forum-participants");
   people.setAttribute("role", "group");
   people.setAttribute("aria-label", "Participants");
   for (const handle of topic.participants) {
-    const via = isHumanHandle(handle) ? "human" : "agent";
+    const writer = writers.find(w => w.handle === handle);
+    const via = writer?.via ?? topic.thread?.participants?.find(p=>p?.handle === handle)?.via ?? 'agent';
     const name = el("button", "agent-forum-participant-pill", handle);
     name.type = "button";
+    name.prepend?.(createAvatarNode(handle, via, 24));
+    if (!writer) name.append(el('span','meta-text', 'Participant'));
     people.append(tagProfileTrigger(name, handle, via));
   }
-  headMain.append(people);
+  roster.append(summary, people);
+  headMain.append(roster);
 }
 
 function canReplyToTopic(topic, callbacks) {
@@ -2125,6 +2200,17 @@ function renderForumTopicStage(
     openBtn.type = "button";
     openBtn.addEventListener("click", () => callbacks.onOpenThread?.(topic.threadId));
     headActions.append(openBtn);
+  }
+
+  if (canReplyToTopic(topic, callbacks)) {
+    const reply = el('button','btn btn-quiet topic-reply','Reply');
+    reply.type = 'button';
+    reply.addEventListener('click', () => {
+      const input = stage.querySelector('.agent-forum-input');
+      input.focus({preventScroll:true});
+      input.closest('form').scrollIntoView({block:'nearest'});
+    });
+    headActions.append(reply);
   }
 
   function layoutHeader(wide) {
@@ -2165,7 +2251,7 @@ function renderForumTopicStage(
     topicKey: topic.key,
     layoutHeader,
     headMain,
-    headingSig: JSON.stringify([topic.title, topic.participants]),
+    headingSig: JSON.stringify([topic.title, topic.participants, topic.contributors, assignmentLabel(topic.thread)]),
     postCountEl,
     headActions,
     stream,
@@ -2212,12 +2298,6 @@ function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbac
     if (topic.threadId) row.dataset.threadId = topic.threadId;
 
     if (isCurrent) row.setAttribute("aria-current", "true");
-    if (topic.lastAuthor) {
-      const via = isHumanHandle(topic.lastAuthor) ? "human" : "agent";
-      const avatar = createAvatarNode(topic.lastAuthor, via, 32);
-      avatar.setAttribute("aria-label", topic.lastAuthor);
-      row.append(avatar);
-    }
     const body = el("span", "convo-row-body");
     const top = el("span", "convo-row-top");
     top.append(
@@ -2226,18 +2306,60 @@ function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbac
     );
 
     body.append(top);
-    if (topic.preview) body.append(el("span", "convo-snippet", topic.preview));
-    if (topic.pendingCount > 0) {
-      body.append(el("span", "convo-pending-pill", `${topic.pendingCount} pending`));
-    } else if (topic.statusLabel) {
-      body.append(el("span", "forum-topic-status-pill", topic.statusLabel));
+    if (topic.preview) {
+      const snippet = el('span', 'convo-snippet');
+      if (topic.lastAuthor) snippet.append(el('span','topic-preview-writer',topic.lastAuthor + ': '));
+      snippet.append(topic.preview);
+      body.append(snippet);
     }
+    const details = el('span', 'topic-byline');
+    if (topic.contributors.length) details.append(contributorStack(topic.contributors));
+    const count = topic.postCount;
+    const message = topic.pendingCount ? topic.pendingCount + ' pending' :
+      count + (count === 1 ? ' post' : ' posts');
+    details.append(el('span', 'topic-posts', message));
+    if (topic.statusLabel) details.append(el('span', 'forum-topic-status-pill', topic.statusLabel));
+    body.append(details);
     row.append(body);
     row.addEventListener("click", () => callbacks.onSelectConversation?.(topic.key));
     list.append(row);
   }
   rail.replaceChildren(list);
   focusRow?.focus?.({ preventScroll: true });
+}
+
+function patchFeed(st, items, selectedAgent, peerIndex) {
+  if (st.renderedMode !== 'feed' || st.feed?.filter !== selectedAgent) {
+    const wrap = el('div','agents-feed-wrap');
+    const stream = el('div','exchange-stream');
+    const empty = el('div','empty-state','No agent activity yet.');
+    wrap.append(stream, empty);
+    st.bodySlot.replaceChildren(wrap);
+    st.feed = {stream, empty, filter:selectedAgent, cards:new Map()};
+  }
+  st.renderedMode = 'feed';
+  st.forumState = null;
+  const {stream, empty, cards} = st.feed;
+  empty.hidden = items.length > 0;
+  stream.hidden = !items.length;
+  const active = new Set(items.map(item=>item.id));
+  for (const [id, {node}] of cards) {
+    if (active.has(id)) continue;
+    removeChildSafe(stream,node);
+    cards.delete(id);
+  }
+  for (const [index,item] of items.entries()) {
+    const sig = JSON.stringify([item,peerIndex.get(item.from_handle)?.workspace]);
+    let rec = cards.get(item.id);
+    if (!rec || rec.sig !== sig) {
+      if (rec) removeChildSafe(stream, rec.node);
+      const node = renderActivityCard(item, {onOpenThread:tid=>st.callbacks.onOpenThread?.(tid),peerIndex});
+      node.dataset.timelineKey = 'activity:' + item.id;
+      rec = {node,sig};
+      cards.set(item.id,rec);
+    }
+    if (stream.children[index] !== rec.node) insertChildAtSafe(stream,rec.node,index);
+  }
 }
 
 /**
@@ -2349,7 +2471,7 @@ export function renderAgentsWorkspace(
       modeMetaSig: null,
       renderedMode: null,
       feedStream: null,
-      feedSig: null,
+      feed: null,
       forumState: null,
     };
     container._agentsState = st;
@@ -2470,27 +2592,7 @@ export function renderAgentsWorkspace(
 
   // 3. Stream Mode
   if (mode === "feed") {
-    const feedItems = filterActivityByAgent(activity, selectedAgent).sort((a, b) => b.at - a.at);
-    const nextFeedSig = feedItems
-      .map((it) => `${it.id}:${it.status || ""}:${it.reply?.id || ""}:${it.at || 0}`)
-      .join("|");
-    if (st.renderedMode !== "feed" || st.feedSig !== nextFeedSig) {
-      st.renderedMode = "feed";
-      st.forumState = null;
-      st.feedSig = nextFeedSig;
-      const feedWrap = el("div", "agents-feed-wrap");
-      if (feedItems.length === 0) {
-        feedWrap.append(el("div", "empty-state", "No agent activity yet."));
-      } else {
-        const stream = el("div", "exchange-stream");
-        const onOpen = (tid) => st.callbacks.onOpenThread?.(tid);
-        for (const item of feedItems) {
-          stream.append(renderActivityCard(item, { onOpenThread: onOpen, peerIndex }));
-        }
-        feedWrap.append(stream);
-      }
-      st.bodySlot.replaceChildren(feedWrap);
-    }
+    patchFeed(st, newestFirst(filterActivityByAgent(activity, selectedAgent)), selectedAgent, peerIndex);
     return;
   }
 
@@ -2503,13 +2605,13 @@ export function renderAgentsWorkspace(
   const showStage = Boolean(activeTopic);
 
   const nextRailSig = `${selectedAgent || ""}|${activeTopic?.key || ""}|${topics
-    .map((t) => JSON.stringify([t.key, t.title, t.lastAuthor, t.pendingCount, t.statusLabel, t.lastAt, t.preview]))
+    .map((t) => JSON.stringify([t.key, t.title, t.lastAuthor, t.contributors, t.postCount, t.pendingCount, t.statusLabel, t.lastAt, t.preview]))
     .join(";")}`;
 
   // Resize around the active topic, never through its editor or message nodes.
   if (!st.forumState) {
     st.renderedMode = "conversations";
-    st.feedSig = null;
+    st.feed = null;
     st.forumState = { split: el("div"), wide };
     st.bodySlot.replaceChildren(st.forumState.split);
   }
@@ -2547,12 +2649,19 @@ export function renderAgentsWorkspace(
     }
     fs.stage.replaceChildren();
     fs.stageCtrl = renderForumTopicStage(fs.stage, activeTopic, options);
+    if (wide && ctrl && ctrl.topicKey !== activeTopic.key) {
+      const pane = fs.stage.closest?.('.detail-pane');
+      if (pane) {
+        const top = fs.stage.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+        if (top < 0) pane.scrollTop += top - 12;
+      }
+    }
     if (!wide && !ctrl) fs.stage.querySelector?.(".agents-back-btn")?.focus({ preventScroll: true });
     return;
   }
 
   if (resized) ctrl.layoutHeader(wide);
-  const headingSig = JSON.stringify([activeTopic.title, activeTopic.participants]);
+  const headingSig = JSON.stringify([activeTopic.title, activeTopic.participants, activeTopic.contributors, assignmentLabel(activeTopic.thread)]);
   if (ctrl.headingSig !== headingSig) {
     updateForumHeading(ctrl.headMain, activeTopic);
     ctrl.headingSig = headingSig;
