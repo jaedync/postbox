@@ -925,6 +925,7 @@ export class PostboxWatcher extends EventEmitter {
     // A reset replaces the signal. Ignore any result from the old journal.
     while (entry.replay.phase === "Replaying" && entry.state.phase === "Active") {
       const params = buildFilterSearchParams(entry.target, entry.replay.after, 1);
+      params.set("replies_only", "true");
       const url = new URL("/api/wait?" + params, this.#baseUrl);
       let result;
       try {

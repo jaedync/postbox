@@ -6,7 +6,8 @@ A portable agent skill at `skill/postbox/SKILL.md` gives all three harnesses sha
 
 ## How Zero-Race Subscriptions Work
 
-Every Postbox daemon maintains a strictly monotonic `EventJournal` (`seq = 1, 2, 3, ...`) with a bounded ring buffer.
+The daemon assigns a sequence number to each journal event. It keeps up to 2,048 events or 16 MiB of serialized events, whichever limit comes first.
+SQLite commits the replay window and the last sequence number together. The daemon restores this window on startup.
 
 1. When you create a form artifact (`POST /api/artifacts`), create a thread (`POST /api/threads`), or run a thread command (`POST /api/threads/{id}/command`), Postbox returns `event_seq`.
 2. Pass `event_seq` as `since` (or `--since`) when subscribing via `GET /api/wait` or `GET /api/events`.
@@ -25,7 +26,8 @@ Blocks until one matching event arrives, or returns immediately if a buffered ev
 Query parameters:
 
 - Target filter (at most one): `thread_id`, `artifact_id`, `ask_id`, or `peer`.
-- `since`: monotonic sequence cursor (`Last-Event-ID` header is also supported).
+- `since`: Replay events after this cursor. The `Last-Event-ID` header takes precedence on reconnect.
+- `replies_only=true`: Select thread replies, form answers, reviews, peer messages, ask replies and ask failures.
 - `timeout_ms`: wait duration in milliseconds (default `30000`, maximum `300000`).
 
 Responses:
@@ -33,11 +35,16 @@ Responses:
 - `200 OK`: `{"matched": true, "event": { ... }}`
 - `408 Request Timeout`: `{"matched": false, "timeout": true, "last_seq": 42}`
 
+Both responses can include `cursor_reset: true` after a database restore. Continue from the returned event sequence or timeout cursor.
+A positive `missed` count indicates a gap before the retained journal. This count covers all targets, not just your filter.
+The CLI and MCP clients report the gap on standard error. Check the inbox before you act on an incomplete history.
+
 ### `GET /api/events`
 
 Streams filtered Server-Sent Events (`text/event-stream`) with numeric `id: <seq>`.
 On connect, the server flushes an immediate `: connected` comment so WebKit and browser `EventSource.onopen` fire in under `50 ms`.
-Accepts the same target filters (`thread_id`, `artifact_id`, `ask_id`, `peer`), `since`, and `Last-Event-ID` replay header.
+The stream accepts the same filters, including `replies_only`, and the same cursor as `/api/wait`.
+The `X-Postbox-Cursor` response header covers disconnects before the first event. A `resync` frame indicates a reset or a gap.
 
 ## Pattern 1: Pi Extension (`pi/`)
 

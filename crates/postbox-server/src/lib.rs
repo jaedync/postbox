@@ -796,6 +796,15 @@ fn principal_actor(principal: &Principal) -> Option<String> {
     }
 }
 
+fn resolve_thread_target(state: &AppState, target: Target) -> Target {
+    match target {
+        Target::Agent(addr) => {
+            Target::Agent(federation::resolve_peer_effective_key(state, &addr).unwrap_or(addr))
+        }
+        Target::Any => Target::Any,
+    }
+}
+
 async fn create_thread(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -810,7 +819,7 @@ async fn create_thread(
     let init = match body.initial_phase.as_deref() {
         Some("inbox") => ThreadState::Inbox,
         _ => ThreadState::WaitingAgent {
-            target: body.target.unwrap_or(Target::Any),
+            target: resolve_thread_target(&state, body.target.unwrap_or(Target::Any)),
         },
     };
     let phase_name = match &init {
@@ -826,6 +835,15 @@ async fn create_thread(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    // Match the keys used by claims and handoffs, including self-wake suppression.
+    let subscribers: Vec<_> = body
+        .subscribers
+        .into_iter()
+        .map(|(addr, mode)| {
+            let key = federation::resolve_peer_effective_key(&state, &addr).unwrap_or(addr);
+            (key, mode)
+        })
+        .collect();
     let (summary, synced_handle, activity_handle) = {
         let mut store = state
             .store
@@ -843,7 +861,7 @@ async fn create_thread(
             None
         };
         let mut created = store
-            .create_thread(&body.slug, &body.title, init, body.subscribers, at)
+            .create_thread(&body.slug, &body.title, init, subscribers, at)
             .map_err(map_store_err)?;
         if let Some(opening_body) = body.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = store
@@ -999,18 +1017,7 @@ async fn post_command(
         Principal::Agent { id } => Some(id.as_str()),
         _ => None,
     };
-    let resolve_handoff_target = |target: Target| -> Target {
-        match target {
-            Target::Agent(ref peer_addr) => {
-                if let Some(canonical) = federation::resolve_peer_effective_key(&state, peer_addr) {
-                    Target::Agent(canonical)
-                } else {
-                    target
-                }
-            }
-            other => other,
-        }
-    };
+    let resolve_handoff_target = |target| resolve_thread_target(&state, target);
     let cmd = match (body, &effective) {
         (ApiCommandBody::SetSubscription { agent, mode }, Principal::Human { .. }) => {
             let normalized = federation::resolve_peer_effective_key(&state, &agent).unwrap_or(agent);

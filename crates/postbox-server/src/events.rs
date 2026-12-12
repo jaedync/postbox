@@ -127,6 +127,62 @@ impl SubscriptionTarget {
 }
 
 pub use postbox_store::artifacts::GateDecision;
+// Resolve the routing key once, before taking the journal lock. Stored
+// deliveries use that key, while peer messages use the wire address.
+struct JournalFilter {
+    target: SubscriptionTarget,
+    delivery_key: Option<String>,
+    replies_only: bool,
+}
+
+impl From<SubscriptionTarget> for JournalFilter {
+    fn from(target: SubscriptionTarget) -> Self {
+        Self {
+            target,
+            delivery_key: None,
+            replies_only: false,
+        }
+    }
+}
+
+impl JournalFilter {
+    fn for_request(state: &AppState, target: SubscriptionTarget, replies_only: bool) -> Self {
+        let delivery_key = match &target {
+            SubscriptionTarget::Peer { peer } => {
+                crate::federation::resolve_peer_effective_key(state, peer)
+            }
+            _ => None,
+        };
+        Self {
+            target,
+            delivery_key,
+            replies_only,
+        }
+    }
+
+    fn matches(&self, ev: &SequencedEvent) -> bool {
+        use ResponseEventKind::*;
+        if self.replies_only
+            && !matches!(
+                ev.event,
+                FormAnswered { .. }
+                    | ArtifactReviewed { .. }
+                    | ThreadReply { .. }
+                    | AskReplied { .. }
+                    | AskFailed { .. }
+                    | PeerMessage { .. }
+            )
+        {
+            return false;
+        }
+        if let (Some(key), ThreadStateChanged { deliveries, .. }) = (&self.delivery_key, &ev.event)
+            && deliveries.iter().any(|d| d.agent == *key)
+        {
+            return true;
+        }
+        self.target.matches(ev)
+    }
+}
 
 /// Closed response event payload emitted into [`EventJournal`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -377,13 +433,13 @@ impl JournalInner {
     fn replay_after(
         &self,
         cursor: u64,
-        target: &SubscriptionTarget,
+        filter: &JournalFilter,
         limit: usize,
     ) -> VecDeque<Arc<SequencedEvent>> {
         let start = self.buffer.partition_point(|(ev, _)| ev.seq <= cursor);
         self.buffer
             .range(start..)
-            .filter(|(ev, _)| target.matches(ev))
+            .filter(|(ev, _)| filter.matches(ev))
             .take(limit)
             .map(|(ev, _)| Arc::clone(ev))
             .collect()
@@ -458,7 +514,7 @@ pub trait EventSeqPersister: Send + Sync {
 
 /// Active subscription handle created by [`EventJournal::subscribe`].
 pub struct JournalSubscription {
-    target: SubscriptionTarget,
+    filter: JournalFilter,
     replayed: VecDeque<Arc<SequencedEvent>>,
     replay_through: u64,
     last_seq: u64,
@@ -506,7 +562,7 @@ impl JournalSubscription {
                         continue;
                     }
                     self.last_seq = ev.seq;
-                    if self.target.matches(&ev) {
+                    if self.filter.matches(&ev) {
                         return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                     }
                 }
@@ -515,7 +571,7 @@ impl JournalSubscription {
                     // loss, not a slow receiver that can still catch up in full.
                     let inner = self.inner.lock().expect("event journal mutex poisoned");
                     self.rx = self.rx.resubscribe();
-                    self.replayed = inner.replay_after(self.last_seq, &self.target, usize::MAX);
+                    self.replayed = inner.replay_after(self.last_seq, &self.filter, usize::MAX);
                     self.replay_through = inner.next_seq.saturating_sub(1);
                     let missed = inner.missed_after(self.last_seq);
                     if missed > 0 {
@@ -701,14 +757,15 @@ impl EventJournal {
 
     fn subscribe_with_limit(
         &self,
-        target: SubscriptionTarget,
+        filter: impl Into<JournalFilter>,
         since: Option<u64>,
         limit: usize,
     ) -> JournalSubscription {
+        let filter = filter.into();
         let inner = self.inner.lock().expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
         // A reply that observes a watcher must also have a live receiver.
-        let ask_guard = if let SubscriptionTarget::Ask { ref ask_id } = target {
+        let ask_guard = if let SubscriptionTarget::Ask { ref ask_id } = filter.target {
             if let Ok(mut map) = self.ask_watchers.lock() {
                 *map.entry(ask_id.clone()).or_insert(0) += 1;
             }
@@ -726,7 +783,7 @@ impl EventJournal {
         let cursor = since.unwrap_or(head);
         let cursor_reset = cursor > head;
         let missed = inner.missed_after(cursor);
-        let mut replayed = inner.replay_after(cursor, &target, limit);
+        let mut replayed = inner.replay_after(cursor, &filter, limit);
         let mut initial_cursor = if replayed.is_empty() { head } else { cursor };
         drop(inner);
 
@@ -735,7 +792,7 @@ impl EventJournal {
         if let (Some(cursor), Some(store)) = (since, &self.persister)
             && cursor < through
         {
-            match store.earlier_answers(&target, cursor, through, capacity) {
+            match store.earlier_answers(&filter.target, cursor, through, capacity) {
                 Ok(earlier) if !earlier.is_empty() => {
                     initial_cursor = cursor;
                     for event in earlier.into_iter().rev() {
@@ -749,7 +806,7 @@ impl EventJournal {
         }
 
         JournalSubscription {
-            target,
+            filter,
             replayed,
             replay_through: head,
             last_seq: initial_cursor,
@@ -776,7 +833,7 @@ impl JournalSubscription {
     async fn wait(&mut self, since: Option<u64>, timeout: Duration) -> WaitOutcome {
         let sub = self;
         let mut sub_state = WaitSubscriptionState::Subscribing {
-            target: sub.target.clone(),
+            target: sub.filter.target.clone(),
             since,
         };
         let cursor_reset = sub.cursor_reset();
@@ -827,6 +884,8 @@ impl JournalSubscription {
 
 #[derive(Debug, Deserialize)]
 pub struct EventsQuery {
+    #[serde(default)]
+    pub replies_only: bool,
     pub thread_id: Option<String>,
     pub artifact_id: Option<String>,
     pub ask_id: Option<String>,
@@ -910,7 +969,8 @@ pub async fn wait_handler(
         SubscriptionTarget::Peer { peer } => Some(peer.clone()),
         _ => None,
     };
-    let mut sub = state.event_journal.subscribe_with_limit(target, since, 1);
+    let filter = JournalFilter::for_request(&state, target, q.replies_only);
+    let mut sub = state.event_journal.subscribe_with_limit(filter, since, 1);
     let outcome = sub.wait(since, Duration::from_millis(timeout_ms)).await;
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
@@ -929,8 +989,10 @@ pub async fn wait_handler(
                     .filter(|s| !s.is_empty());
                 let effective_peer = peer_header.or(target_peer.as_deref());
                 let preferred_name = crate::extract_preferred_name(&headers, None);
-                let agent_pid =
-                    crate::federation::resolve_effective_principal_key(principal_id, effective_peer);
+                let agent_pid = crate::federation::resolve_effective_principal_key(
+                    principal_id,
+                    effective_peer,
+                );
                 let at = crate::now_secs();
                 let answer = match &event.event {
                     ResponseEventKind::FormAnswered {
@@ -1044,7 +1106,10 @@ pub async fn sse_events_handler(
     check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
 
     let since = resolve_since(q.since, &headers);
-    let mut journal_sub = state.event_journal.subscribe(target.clone(), since);
+    let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only);
+    let mut journal_sub = state
+        .event_journal
+        .subscribe_with_limit(filter, since, usize::MAX);
     // A reconnect can precede the first frame. The live head may already be
     // past unread events, so use the cursor captured by subscribe().
     let stream_cursor = journal_sub.last_seq();
@@ -1095,7 +1160,7 @@ pub async fn sse_events_handler(
                 hub_res = hub_rx.recv() => {
                     match hub_res {
                         Ok(hub_ev) => {
-                            if is_forwarded_hub_event(&hub_ev)
+                            if !q.replies_only && is_forwarded_hub_event(&hub_ev)
                                 && target.matches_federation_hub_event(&hub_ev)
                             {
                                 let data = serde_json::to_string(&hub_ev).unwrap_or_default();

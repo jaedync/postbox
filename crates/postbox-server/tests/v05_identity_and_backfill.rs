@@ -46,6 +46,145 @@ async fn json_request(
     (status, parsed)
 }
 
+fn agent_fixture() -> (Arc<AppState>, String) {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let token = store
+        .issue_token(
+            &postbox_core::Principal::Agent {
+                id: "worker".into(),
+            },
+            "test",
+            1,
+        )
+        .unwrap();
+    (AppState::new(store), token)
+}
+
+#[tokio::test]
+async fn registered_peers_can_claim_the_initial_target_and_receive_their_handoff() {
+    use serde_json::json;
+
+    let (state, token) = agent_fixture();
+    let app = router(state);
+    let first = "first@local";
+    let next = "next@local";
+    for peer in [first, next] {
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(&token),
+            Some(peer),
+            None,
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, created) = json_request(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&token),
+        Some(first),
+        None,
+        Some(json!({
+            "slug": "team", "title": "Team", "target": {"agent": first},
+            "subscribers": [[first, "wake"], [next, "wake"]]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let endpoint = format!("/api/threads/{}/command", created["id"].as_str().unwrap());
+    let (status, claimed) = json_request(
+        &app,
+        "POST",
+        &endpoint,
+        Some(&token),
+        Some(first),
+        None,
+        Some(json!({ "action": "claim" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let (status, handed) = json_request(
+        &app,
+        "POST",
+        &endpoint,
+        Some(&token),
+        Some(first),
+        None,
+        Some(json!({ "action": "handoff", "next_target": "any" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        handed["deliveries"],
+        json!([{ "agent": "worker::next@local", "kind": "wake" }])
+    );
+    let wait = format!(
+        "/api/wait?peer={next}&since={}&timeout_ms=1",
+        claimed["event_seq"]
+    );
+    let (status, result) =
+        json_request(&app, "GET", &wait, Some(&token), Some(next), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["event"]["seq"], handed["event_seq"]);
+}
+
+#[tokio::test]
+async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() {
+    use postbox_server::events::ResponseEventKind;
+    use postbox_store::DeliveryStage;
+
+    let (state, token) = agent_fixture();
+    let thread = state
+        .store
+        .lock()
+        .unwrap()
+        .create_thread("forms", "Forms", Store::target_any(), [], 1)
+        .unwrap();
+    let app = router(state.clone());
+    for id in ["previous", "current"] {
+        state
+            .store
+            .lock()
+            .unwrap()
+            .mark_delivery_sent(&thread.id, id, 2)
+            .unwrap();
+        state.event_journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: id.into(),
+                thread_id: Some(thread.id.clone()),
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 1,
+                answers: Default::default(),
+            },
+            2,
+        );
+    }
+    for (id, stage) in [
+        ("previous", DeliveryStage::Sent),
+        ("current", DeliveryStage::Delivered),
+    ] {
+        let wait = format!("/api/wait?artifact_id={id}&since=0&timeout_ms=1");
+        let (status, result) =
+            json_request(&app, "GET", &wait, Some(&token), None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["event"]["artifact_id"], id);
+        let current = state
+            .store
+            .lock()
+            .unwrap()
+            .get_delivery(&thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.artifact_id, "current");
+        assert_eq!(current.stage, stage);
+    }
+}
+
 fn insert_pre_v04_answered_form(
     conn: &Connection,
     thread_id: &str,

@@ -129,6 +129,59 @@ async fn publish_cursor_precedes_an_answer_triggered_by_the_first_notification()
 }
 
 #[tokio::test]
+async fn one_reply_wait_skips_a_full_window_of_read_receipts() {
+    use postbox_server::events::{DEFAULT_RING_CAPACITY, ResponseEventKind};
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let reader = store
+        .issue_token(
+            &Principal::Human {
+                id: "reader".into(),
+            },
+            "test",
+            1,
+        )
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(state.clone());
+    for _ in 1..DEFAULT_RING_CAPACITY {
+        state.event_journal.publish(
+            ResponseEventKind::ThreadRead {
+                thread_id: "topic".into(),
+                actor: "reader".into(),
+                actor_handle: None,
+                via: "human".into(),
+                last_read_message_id: None,
+            },
+            1,
+        );
+    }
+    let last = state.event_journal.publish(
+        ResponseEventKind::ThreadReply {
+            thread_id: "topic".into(),
+            actor: "reader".into(),
+            actor_handle: None,
+            via: "human".into(),
+            message_id: "answer".into(),
+            message_kind: "reply".into(),
+            body: "Ready".into(),
+        },
+        2,
+    );
+    for (filter, seq) in [("", 1), ("&replies_only=true", last.seq)] {
+        let request = Request::get(format!(
+            "/api/wait?thread_id=topic&since=0&timeout_ms=1{filter}"
+        ))
+        .header("authorization", format!("Bearer {reader}"))
+        .body(Body::empty())
+        .unwrap();
+        let (status, result) = json_response(app.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["event"]["seq"], seq, "filter: {filter}");
+    }
+}
+
+#[tokio::test]
 async fn test_1_zero_race_replay_form_answer_before_wait_connects() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human_tok = store

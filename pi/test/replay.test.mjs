@@ -150,7 +150,8 @@ test("a transient replay error retries the same cursor before accepting live rep
   const cursors = [];
   const watcher = await fixture(t, (req, res) => {
     if (req.url === "/api/events") return sse(res, 13);
-    cursors.push(new URL(req.url, "http://localhost").searchParams.get("since"));
+    const params = new URL(req.url, "http://localhost").searchParams;
+    cursors.push([params.get("since"), params.get("replies_only")]);
     if (cursors.length === 1) return res.writeHead(503).end();
     answer(res, reply(12));
   });
@@ -158,7 +159,7 @@ test("a transient replay error retries the same cursor before accepting live rep
   const matched = once(watcher, "reply");
   watcher.start();
   const [event] = await matched;
-  assert.deepEqual(cursors, ["10", "10"]);
+  assert.deepEqual(cursors, [["10", "true"], ["10", "true"]]);
   assert.equal(event.seq, 12);
 });
 
