@@ -1008,15 +1008,17 @@ export function reduce(state, action) {
     case "SYNC_LIVE":
       return { ...state, sync: { tag: "Live", cursor: Number(action.cursor) || 0 } };
 
-    case "SYNC_AUTH_REQUIRED":
+    case "SYNC_AUTH_REQUIRED": {
+      const idleSearch = { tag: "Search", phase: "Idle", query: "" };
       return {
         ...state,
         sync: { tag: "AuthRequired" },
         drawerOpen: false,
-        lastSearch: { tag: "Search", phase: "Idle", query: "" },
-        view: state.view.tag === 'Search' ? {tag:'Search',query:''} : state.view,
+        lastSearch: idleSearch,
+        view: state.view.tag === "Search" ? idleSearch : state.view,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
       };
+    }
 
     case "AFTER_SEND_HOLD": {
       const existsActive = state.threads.some(

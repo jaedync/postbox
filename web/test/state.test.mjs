@@ -242,6 +242,9 @@ test('search restores a matching query and rejects results from a different quer
   const stale = reduce(state, {type:'SEARCH_RESULTS_LOADED', requestId:1,results});
   assert.equal(stale,state);
   state = reduce(state, {type:'SYNC_AUTH_REQUIRED'});
+  assert.deepEqual(state.view, { tag: "Search", phase: "Idle", query: "" });
+  const reconnecting = reduce(state, { type: "SYNC_CONNECTING" });
+  assert.deepEqual(reconnecting.view, { tag: "Search", phase: "Idle", query: "" });
   assert.equal(reduce(state,{type:'OPEN_SEARCH'}).view.query,'');
 });
 
