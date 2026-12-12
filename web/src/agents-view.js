@@ -72,6 +72,15 @@ export function tagProfileTrigger(node, handle, via, { ignoreTap = false } = {})
   return node;
 }
 
+// The avatar and name open the same profile. Use one touch target and one tab stop.
+export function buildPostAuthor(handle, via, nameClass) {
+  const button = tagProfileTrigger(el("button", "post-author-btn"), handle, via);
+  button.type = "button";
+  button.setAttribute("aria-label", `${handle} profile`);
+  button.append(createAvatarNode(handle, via, 32), el("span", nameClass, handle));
+  return button;
+}
+
 export function createReactionSmileyIcon() {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("width", "16");

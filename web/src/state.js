@@ -803,7 +803,7 @@ export function reduce(state, action) {
       const query = typeof action.query === "string" ? action.query : "";
       return {
         ...state,
-        view: query ? { tag: "Search", phase: "Idle", query } : state.lastSearch,
+        view: query ? { tag: "Search", phase: "Idle", query } : state.view.tag === "Search" ? state.view : state.lastSearch,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },

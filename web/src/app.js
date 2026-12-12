@@ -8,6 +8,7 @@ import {
   saveStoredToken,
 } from "./api.js";
 import {
+  buildPostAuthor,
   buildReactionBar,
   closeActiveReactionPicker,
   isSuppressedAuditEvent,
@@ -2465,18 +2466,9 @@ function renderMessagePostNode(m, { threadId, isTrashed, onToggleReaction }) {
   post.dataset.messageId = m.id;
   post.dataset.footerSig = messageFooterSig(m, isTrashed);
 
-  const gutter = el("div", "forum-post-gutter");
-  const av = tagProfileTrigger(createAvatarNode(handle, m.via, 32), handle, m.via);
-  av.setAttribute("aria-label", `${handle} (${isHuman ? "Owner" : "Agent"})`);
-  gutter.append(av);
-
   const main = el("div", "forum-post-main");
   const head = el("div", "forum-post-head");
-  const authorNode = tagProfileTrigger(
-    el("span", `forum-author ${isHuman ? "" : "forum-author-agent"}`, handle),
-    handle,
-    m.via,
-  );
+  const authorNode = buildPostAuthor(handle, m.via, isHuman ? "forum-author" : "forum-author forum-author-agent");
   const ageNode = el("span", "mono-meta", formatAge(m.created_at));
   head.append(authorNode, ageNode);
 
@@ -2487,7 +2479,7 @@ function renderMessagePostNode(m, { threadId, isTrashed, onToggleReaction }) {
   fillMessagePostFoot(foot, m, { threadId, isTrashed, onToggleReaction });
 
   main.append(head, bodyNode, foot);
-  post.append(gutter, main);
+  post.append(main);
   post._ageNode = ageNode;
   post._footNode = foot;
   return post;
@@ -2793,12 +2785,10 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     const composer = el("form", "forum-composer");
     const viewerHandle = state.viewer?.handle || "owner";
     const viewerVia = state.viewer?.via || "human";
-    const composerAv = tagProfileTrigger(
-      createAvatarNode(viewerHandle, viewerVia, 32),
-      viewerHandle,
-      viewerVia,
-    );
+    const composerAv = tagProfileTrigger(el("button", "btn btn-quiet icon-btn"), viewerHandle, viewerVia);
+    composerAv.type = "button";
     composerAv.setAttribute("aria-label", `${viewerHandle} profile`);
+    composerAv.append(createAvatarNode(viewerHandle, viewerVia, 32));
     composer.append(composerAv);
 
     const box = el("div", "forum-composer-box");

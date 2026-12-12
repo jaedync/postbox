@@ -138,6 +138,9 @@ test("Search scopes results and errors to the submitted query, including repeate
   assert.deepEqual(reduce(finished, edit).view, { tag: "Search", phase: "Idle", query: "new" });
   const draft = reduce(first, edit);
   assert.equal(finish(draft, 1), draft);
+  for (const active of [draft, first, finished]) {
+    assert.equal(reduce(active, { type: "OPEN_SEARCH", query: "" }).view, active.view);
+  }
   const failed = fail(second, 2);
   assert.equal(failed.view.phase, "Failed");
   assert.equal(failed.view.error, "Try again");

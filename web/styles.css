@@ -1430,10 +1430,7 @@ a {
 }
 
 .forum-post {
-  display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
-  gap: 12px;
-  padding: 16px 0;
+  padding: 12px 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -1441,8 +1438,34 @@ a {
   border-bottom: 0;
 }
 
-.forum-post-gutter {
-  padding-top: 2px;
+.post-author-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--ctrl-h);
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.post-author-btn > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.post-author-btn:hover > span {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Align the post with its author name, after the 32px avatar and 12px gap. */
+.forum-post-body,
+.forum-post-foot,
+.agent-forum-post-body,
+.agent-forum-post-foot {
+  margin-inline-start: 44px;
 }
 
 .forum-post-main {
@@ -1455,7 +1478,7 @@ a {
 .forum-post-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
 }
 
@@ -1924,8 +1947,7 @@ button.reaction-pill:active {
 /* Multi-line Forum Reply Composer */
 .forum-composer {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
-  gap: 12px;
+  grid-template-columns: 44px minmax(0, 1fr);
   padding-top: 16px;
   border-top: 1px solid var(--line);
 }
@@ -2801,9 +2823,6 @@ button.reaction-pill:active {
 }
 
 .agent-forum-entry {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -2814,17 +2833,11 @@ button.reaction-pill:active {
   background: var(--bg-subtle);
 }
 
-.agent-forum-gutter {
-  flex: none;
-  padding-top: 2px;
-}
-
 .agent-forum-main {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-  flex: 1;
 }
 
 .agent-forum-post-head {
@@ -3169,6 +3182,11 @@ button.reaction-pill:active {
   position: sticky;
   top: 0;
   z-index: 1;
+}
+
+/* Reverse tabbing must reveal the focused Note or table, not leave it under Find. */
+.artifact-markdown:has(.artifact-body-host:focus-within) .artifact-find-bar {
+  position: static;
 }
 
 .artifact-find-input {

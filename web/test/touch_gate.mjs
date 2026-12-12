@@ -84,7 +84,11 @@ function detailMetrics() {
   const avatar = pane.querySelector(".participant-strip [data-profile-handle]").getBoundingClientRect();
   const field = pane.querySelector(".artifact-find-input");
   const buttons = [...pane.querySelectorAll("button, input, a.forum-jump-link")].filter((node) => node.getClientRects().length);
+  const profiles = [...pane.querySelectorAll(".forum-post .avatar, .forum-author, .forum-composer .avatar")];
+  const targets = profiles.map((el) => el.closest("[data-profile-handle]")?.getBoundingClientRect());
   return {
+    postProfiles: targets.length,
+    minPostTarget: Math.min(...targets.map((r) => r ? Math.min(r.width, r.height) : 0)),
     pageOverflow: document.documentElement.scrollWidth - innerWidth,
     paneOverflow: pane.scrollWidth - pane.clientWidth,
     tableOverflow: table.scrollWidth - table.clientWidth,
@@ -144,6 +148,7 @@ async function run(browser, profile, out) {
     check(metric.detail.tableOverflow > 0, "Table does not scroll independently");
     if (options.hasTouch) {
       check(metric.detail.minButtonSize >= 44 && metric.detail.participantTarget >= 44, "Small document targets");
+      check(metric.detail.postProfiles === 37 && metric.detail.minPostTarget >= 44, "Small post profile targets");
       check(metric.detail.inputSize >= 16, "Small document input text");
     }
     await shot("report");
@@ -187,11 +192,39 @@ async function run(browser, profile, out) {
       metric.detail.keyboardNext = await status.textContent();
       check(metric.detail.keyboardNext === "1 of 3", "Mail intercepted Enter on Next");
     }
+    // A sticky Find bar must not obscure the keyboard target when scrolling backwards.
+    const field = page.locator(".artifact-find-input");
+    await field.fill("");
+    await field.fill("checkpoint");
+    await field.press("Enter");
+    for (let i = 0; i < 32; i++) await page.keyboard.press("Tab");
+    const focus = { notes: 0, hidden: 0 };
+    for (let i = 0; i < 30; i++) {
+      await page.keyboard.press("Shift+Tab");
+      const note = page.locator(".md-comment-btn:focus");
+      if (await note.count()) {
+        focus.notes++;
+        if (!await note.evaluate(visibleAtCenter)) focus.hidden++;
+      }
+    }
+    metric.detail.reverseTab = focus;
+    check(focus.notes > 20 && !focus.hidden, "Find obscured a focused Note");
+    await press(".forum-post .avatar");
+    await page.waitForSelector('.profile-popover[aria-label="reviewer-1 profile"]');
+    await press(".forum-post .forum-author");
+    await press(".forum-composer .avatar");
+    await page.waitForSelector('.profile-popover[aria-label="owner profile"]');
+    await shot("profile");
     if (narrow) await press("#mobile-back-btn");
 
-    // A visit with no query must not show an earlier visit's results.
+    // A second tap is not a new visit. Leaving and returning is.
     await openSearch();
-    await page.locator(".search-form input").fill("Run");
+    const search = page.locator(".search-form input");
+    await search.fill("Draft");
+    await openSearch();
+    const retained = await search.inputValue() === "Draft";
+    check(retained, "Reselecting Search erased the draft");
+    await search.fill("Run");
     await press(".search-form button");
     await page.waitForSelector(".search-hit");
     metric.search = await page.evaluate(() => {
@@ -199,6 +232,7 @@ async function run(browser, profile, out) {
       const input = pane.querySelector(".search-form input");
       return { overflow: pane.scrollWidth - pane.clientWidth, inputSize: parseFloat(getComputedStyle(input).fontSize) };
     });
+    metric.search.draftRetained = retained;
     check(!metric.search.overflow, "Search results overflow");
     if (options.hasTouch) check(metric.search.inputSize >= 16, "Small search text");
     await shot("search");
