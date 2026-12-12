@@ -13,9 +13,12 @@ import { PostboxClient, PostboxWatcher } from "../src/client.mjs";
 import { openInboxOverlay } from "../src/inbox_tui.mjs";
 
 function findOrBuildPostboxBinary() {
+  if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
+    return process.env.POSTBOX_BIN;
+  }
   const targetDir =
     process.env.CARGO_TARGET_DIR ||
-    path.resolve(import.meta.dirname, "../../../.shared-target");
+    path.resolve(import.meta.dirname, "../../target");
   const binPath = path.join(targetDir, "debug", "postbox");
   if (fs.existsSync(binPath)) {
     return binPath;

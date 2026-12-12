@@ -22,6 +22,7 @@ export interface PeerMessage {
 
 export interface RpcOkResponse {
   readonly status: "ok";
+  readonly event_seq?: number;
   readonly message_id?: string;
   readonly reply?: string;
   readonly peers?: PeerInfo[];

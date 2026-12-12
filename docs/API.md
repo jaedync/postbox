@@ -28,7 +28,10 @@ Returns `200 OK` with `{"status":"ok","service":"postbox"}`.
 ### `GET /api/events`
 
 Streams Server-Sent Events (`text/event-stream`).
-Each event payload contains `kind`, `thread_id`, `phase`, `deliveries`, and `at`.
+The `X-Postbox-Cursor` response header gives the initial stream cursor, including `0` for an empty journal.
+Save this value until the first event with an `id` arrives.
+Reconnect with `Last-Event-ID` set to the last processed cursor.
+Each journal event includes `seq`, `kind`, `at`, and the fields for that event type.
 
 ### Form answers and receipts
 
@@ -148,6 +151,8 @@ On the first `approved` poll, the response includes `"token": "pbx_..."` and con
 
 Requires `human` or `agent` scope.
 Registers a peer with `name@machine` identity and updates its heartbeat to `online`.
+Both HTTP and Unix registration return `event_seq` from before the peer became visible.
+Use it as the initial cursor to receive messages that arrive during startup.
 Optional `endpoint` and `bearer_token` register a remote daemon route.
 
 ### `GET /api/peers`

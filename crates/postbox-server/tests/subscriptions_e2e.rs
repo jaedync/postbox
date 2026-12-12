@@ -772,6 +772,7 @@ async fn test_6_sse_flushes_initial_connected_comment_under_200ms_on_empty_journ
     stream.flush().await.unwrap();
 
     let mut reader = BufReader::new(stream);
+    let mut cursor = None;
     let mut status_ok = false;
     loop {
         let mut line = String::new();
@@ -780,6 +781,11 @@ async fn test_6_sse_flushes_initial_connected_comment_under_200ms_on_empty_journ
             .expect("timed out waiting for SSE HTTP headers")
             .unwrap();
         assert!(n > 0, "SSE connection closed before headers");
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("x-postbox-cursor")
+        {
+            cursor = Some(value.trim().to_string());
+        }
         if line.starts_with("HTTP/1.1 200") {
             status_ok = true;
         }
@@ -788,6 +794,7 @@ async fn test_6_sse_flushes_initial_connected_comment_under_200ms_on_empty_journ
         }
     }
     assert!(status_ok, "expected 200 OK from /api/events");
+    assert_eq!(cursor.as_deref(), Some("0"), "resume before the first event");
 
     // Read the very first body chunk on an empty journal; it must arrive in <200 ms.
     let mut first_comment = String::new();

@@ -324,6 +324,7 @@ impl AppState {
     pub async fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
         match req {
             RpcRequest::Ping => RpcResponse::Ok {
+                event_seq: None,
                 message_id: None,
                 reply: Some("pong".into()),
                 peers: None,
@@ -343,6 +344,8 @@ impl AppState {
                         cycle: None,
                     };
                 }
+                // The peer becomes visible when the broker lock is released.
+                let event_seq = self.event_journal.head_seq();
                 b.peers.insert(
                     name.clone(),
                     PeerInfo {
@@ -355,6 +358,7 @@ impl AppState {
                     },
                 );
                 RpcResponse::Ok {
+                    event_seq: Some(event_seq),
                     message_id: None,
                     reply: None,
                     peers: None,
@@ -366,6 +370,7 @@ impl AppState {
                 let mut peers: Vec<PeerInfo> = b.peers.values().cloned().collect();
                 peers.sort_by(|a, b| a.name.cmp(&b.name));
                 RpcResponse::Ok {
+                    event_seq: None,
                     message_id: None,
                     reply: None,
                     peers: Some(peers),
@@ -437,6 +442,7 @@ impl AppState {
                     at,
                 });
                 RpcResponse::Ok {
+                    event_seq: None,
                     message_id: Some(msg_id),
                     reply: None,
                     peers: None,
@@ -451,6 +457,7 @@ impl AppState {
                     .map(Vec::from)
                     .unwrap_or_default();
                 RpcResponse::Ok {
+                    event_seq: None,
                     message_id: None,
                     reply: None,
                     peers: None,
@@ -557,6 +564,7 @@ impl AppState {
                 );
                 match tokio::time::timeout(Duration::from_millis(clamped_ms), rx).await {
                     Ok(Ok(liveness::AskResolution::Replied { text, .. })) => RpcResponse::Ok {
+                        event_seq: None,
                         message_id: Some(ask_id),
                         reply: Some(text),
                         peers: None,
@@ -649,6 +657,7 @@ impl AppState {
                         at,
                     );
                     RpcResponse::Ok {
+                        event_seq: None,
                         message_id: Some(ask_id),
                         reply: None,
                         peers: None,

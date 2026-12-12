@@ -1206,7 +1206,9 @@ export class PostboxWatcher extends EventEmitter {
 
       this.#res = res;
       res.setEncoding("utf8");
-      this.#dispatch({ type: "CONNECTED", transport: "http", cursor });
+      const baseline = res.headers["x-postbox-cursor"];
+      const initial = typeof baseline === "string" && /^[0-9]+$/.test(baseline) ? baseline : null;
+      this.#dispatch({ type: "CONNECTED", transport: "http", cursor: cursor ?? initial });
       this.#armIdleTimer(req);
       if (this.#everConnected) {
         // Reconnect: a stream without a cursor cannot replay, so re-run each cursor-bound replay.
@@ -1569,7 +1571,7 @@ export class PostboxClient {
       if (peer && typeof peer.handle === "string" && peer.handle.length > 0) {
         this.handle = peer.handle;
       }
-      return { status: "ok", peer };
+      return { status: "ok", peer, event_seq: peer.event_seq };
     }
     return this.rpc({ op: "register", id, name, machine, cwd });
   }

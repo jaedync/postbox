@@ -64,6 +64,8 @@ pub struct PeerMessage {
 pub enum RpcResponse {
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]
+        event_seq: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reply: Option<String>,

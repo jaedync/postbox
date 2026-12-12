@@ -936,6 +936,9 @@ pub async fn sse_events_handler(
 
     let since = resolve_since(q.since, &headers);
     let mut journal_sub = state.event_journal.subscribe(target.clone(), since);
+    // A reconnect can precede the first frame. The live head may already be
+    // past unread events, so use the cursor captured by subscribe().
+    let stream_cursor = journal_sub.last_seq();
     let mut hub_rx = state.subscribe_events();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
@@ -1010,6 +1013,7 @@ pub async fn sse_events_handler(
             .text("keepalive"),
     );
     let mut resp_headers = HeaderMap::new();
+    resp_headers.insert("x-postbox-cursor", HeaderValue::from(stream_cursor));
     resp_headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-transform"),

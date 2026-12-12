@@ -214,11 +214,18 @@ pub(super) async fn deliver_local_message(
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct RegisteredPeer {
+    #[serde(flatten)]
+    peer: PeerView,
+    event_seq: u64,
+}
+
 pub(super) async fn register_peer(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<PeerRegisterBody>,
-) -> Result<Json<PeerView>, (StatusCode, String)> {
+) -> Result<Json<RegisteredPeer>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
     let (is_human, caller_id) = match principal {
         Principal::Human { id } => (true, id),
@@ -296,6 +303,8 @@ pub(super) async fn register_peer(
     let mut post_evict_active: HashSet<String> = HashSet::new();
     let mut handle_changed = false;
     let mut metadata_changed = false;
+    // Start replay before peers can discover the new address and send to it.
+    let event_seq = state.event_journal.head_seq();
     let view = {
         let mut inner = lock_inner(&state)?;
         evicted.extend(prune_expired_offline_peers(&mut inner, now));
@@ -449,7 +458,7 @@ pub(super) async fn register_peer(
         });
     }
 
-    Ok(Json(view))
+    Ok(Json(RegisteredPeer { peer: view, event_seq }))
 }
 
 pub(super) async fn list_peers(

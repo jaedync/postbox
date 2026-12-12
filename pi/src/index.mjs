@@ -704,8 +704,12 @@ export default function registerPostboxExtension(pi, options = {}) {
       peers: peersBeforeRegister,
     });
 
+    let initialCursor = null;
     try {
-      await client.register(registerInfo);
+      const registration = await client.register(registerInfo);
+      if (Number.isSafeInteger(registration?.event_seq) && registration.event_seq >= 0) {
+        initialCursor = String(registration.event_seq);
+      }
     } catch (err) {
       if (typeof options.onError === "function") {
         options.onError(err);
@@ -737,6 +741,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     stopWatcher();
     watcherIdToKey.clear();
     watcher = client.createWatcher({
+      initialCursor,
       selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
       // Resume the event stream where this session left it, so events sent while away replay.
       ...(cursor ? { initialCursor: cursor } : {}),
@@ -767,12 +772,12 @@ export default function registerPostboxExtension(pi, options = {}) {
       // Establish a baseline before exposing waits, even on a completely quiet stream.
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
       if (closed) return;
-      let peerSince = head;
+      let peerSince = initialCursor === null ? head : Number(initialCursor);
       if (peerReplay === "replay") {
         const cursorSeq = cursor ? Number(cursor) : null;
         const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
         peerSince = maxSeq(prev?.lastSeq ?? null, cursorSeq);
-      } else if (cursor !== null && head === null) {
+      } else if (cursor !== null && head === null && initialCursor === null) {
         // Without a trusted release or a current head, fail closed: no stream replay.
         stopWatcher();
         watcher = client.createWatcher({

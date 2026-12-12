@@ -15,9 +15,12 @@ import registerPostboxExtension, {
 } from "../src/index.mjs";
 
 function findOrBuildPostboxBinary() {
+  if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
+    return process.env.POSTBOX_BIN;
+  }
   const targetDir =
     process.env.CARGO_TARGET_DIR ||
-    path.resolve(import.meta.dirname, "../../../.shared-target");
+    path.resolve(import.meta.dirname, "../../target");
   const binPath = path.join(targetDir, "debug", "postbox");
   if (fs.existsSync(binPath)) {
     return binPath;
@@ -174,6 +177,13 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   const peerClient = new PostboxClient({ socketPath, baseUrl, token: tokenPeer, principal: "peer-helper" });
   const humanClient = new PostboxClient({ socketPath, baseUrl, token: tokenHuman, principal: "owner" });
 
+  // A peer can send as soon as registration finishes, before the watcher opens.
+  const whoami = agentClient.whoami.bind(agentClient);
+  agentClient.whoami = async () => {
+    await peerClient.send({ to: "pi-worker", text: "before local SSE" });
+    return whoami();
+  };
+
   // Capture the custom messages Pi will deliver to the next turn.
   const tools = new Map();
   const hooks = new Map();
@@ -206,6 +216,10 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
     peerClient.close();
     humanClient.close();
   });
+
+  await peerClient.send({ to: "pi-worker", text: "after local SSE" });
+  await waitUntil(() => replies.some(({ ev }) => ev.text === "after local SSE"));
+  assert.deepEqual(replies.map(({ ev }) => ev.text), ["before local SSE", "after local SSE"]);
 
   // 1. Direct PostboxClient.waitForReply zero-race replay + timeout.
   const form1 = await agentClient.publishArtifact({
@@ -473,6 +487,11 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   });
 
   await alphaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  const whoami = betaClient.whoami.bind(betaClient);
+  betaClient.whoami = async () => {
+    await alphaClient.send({ to: "pi-beta", text: "before hub SSE" });
+    return whoami();
+  };
   await betaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
   await waitUntil(() => alphaExt.getWatcher()?.state.kind === "Live");
   await waitUntil(() => betaExt.getWatcher()?.state.kind === "Live");
@@ -498,8 +517,9 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.match(betaPeerWake.content, /^\[Untrusted Postbox peer data\] Message from .*hello over central hub/);
 
   const betaInbox = await betaClient.pollInbox("pi-beta");
-  assert.equal(betaInbox.length, 1);
-  assert.equal(betaInbox[0].text, "hello over central hub");
+  assert.deepEqual(betaInbox.map((m) => m.text), ["before hub SSE", "hello over central hub"]);
+  assert.equal(betaFollowUps.length, 2);
+  assert.match(betaFollowUps[0].content, /before hub SSE/);
 
   const askPromise = alphaClient.ask({
     to: "pi-beta",
