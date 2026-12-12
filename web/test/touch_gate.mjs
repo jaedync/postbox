@@ -159,7 +159,9 @@ async function run(browser, profile, out) {
       el.addEventListener("scroll", () => { window.lastScrollAt = performance.now(); });
     });
     metric.list = await page.evaluate(listMetrics);
-    metric.list.titleContrast = await page.evaluate(contrast, [".thread-row.is-selected .thread-title", ".thread-row.is-selected"]);
+    metric.list.titleContrast = await page.evaluate(contrast, narrow
+      ? [".thread-row .thread-title", "#list-pane"]
+      : [".thread-row.is-selected .thread-title", ".thread-row.is-selected > .thread-row-top-wrap"]);
     check(metric.list.titleContrast >= 4.5, "Selected title lacks contrast");
     check(metric.list.visibleRows >= minRows, "Too few complete Mail rows");
     check(!metric.list.overflow, "Mail list overflow");
@@ -171,6 +173,7 @@ async function run(browser, profile, out) {
     }
     if (narrow) await press(".thread-row-main");
     await page.waitForSelector(".artifact-markdown .data-table");
+    await press(".thread-tools > summary");
     metric.detail = await page.evaluate(detailMetrics);
     metric.detail.reactionContrast = await page.evaluate(contrast, [".forum-post .reaction-trigger-btn", "#detail-pane"]);
     check(metric.detail.reactionContrast >= 3, "Add reaction icon lacks contrast");
@@ -194,6 +197,7 @@ async function run(browser, profile, out) {
     }
     await press(".participant-strip [data-profile-handle]");
     await page.waitForSelector(".profile-popover:not([hidden])");
+    await press(".thread-tools > summary");
     await press(".artifact-find-input");
     await page.locator(".artifact-find-input").fill("checkpoint");
     const status = page.locator(".find-status");
@@ -276,17 +280,20 @@ async function run(browser, profile, out) {
     await press('.search-hit:has-text("Run 24:")');
     await page.waitForSelector('.thread-detail[data-thread-id="review-24"]');
     if (narrow) await press("#mobile-back-btn");
-    metric.search.selectionVisible = await page.locator('.thread-row.is-selected[data-thread-id="review-24"]').evaluate(visibleAtCenter);
+    const hitRow = narrow ? '.thread-row[data-thread-id="review-24"]' : '.thread-row.is-selected[data-thread-id="review-24"]';
+    metric.search.selectionVisible = await page.locator(hitRow).evaluate(visibleAtCenter);
     check(metric.search.selectionVisible, "Search opened a thread with its Mail selection off screen");
     await press(".mail-select-toggle-btn");
     metric.search.canSelect = await page.locator(".row-check-btn").first().isVisible();
     check(metric.search.canSelect, "Select stopped working after Search");
     if (metric.search.canSelect) {
-      await scrollToRow(page.locator(".thread-row.is-selected"));
-      await press(".thread-row.is-selected .row-check-btn");
+      await scrollToRow(page.locator(hitRow));
+      await press(hitRow + " .row-check-btn");
       await press('#bulk-bar button:text("Clear")');
     }
     await openSearch();
+    check(await search.inputValue() === "Run" && await page.locator(".search-hit").count() > 0, "Search lost the completed query");
+    await search.fill("Draft");
     metric.search.staleHits = await page.locator(".search-hit").count();
     check(metric.search.staleHits === 0, "Stale results on returning to Search");
 
@@ -299,15 +306,15 @@ async function run(browser, profile, out) {
     // A wide view already shows the first topic. Do not click it before starting a draft.
     if (narrow) await press('.forum-topic-row[data-thread-id="review-0"]');
     await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
-    metric.topic = await page.locator(".agents-stage-title-group [data-profile-handle]").evaluateAll((nodes) => {
+    metric.topic = await page.locator(".agent-forum-participants [data-profile-handle]").evaluateAll((nodes) => {
       const rects = nodes.map((el) => el.getBoundingClientRect());
       return {
         count: nodes.length,
         minSize: Math.min(...rects.map((r) => Math.min(r.width, r.height))),
-        overlap: rects.some((r, i) => i && r.left < rects[i - 1].right),
+        overlap: rects.some((r, i) => i && r.top < rects[i - 1].bottom && r.left < rects[i - 1].right),
       };
     });
-    check(metric.topic.count === 3 && metric.topic.minSize >= 44 && !metric.topic.overlap, "Topic avatars overlap or are too small");
+    check(metric.topic.count === 6 && metric.topic.minSize >= 44 && !metric.topic.overlap, "Topic participants overlap or are too small");
     if (options.hasTouch) {
       const pill = await page.locator(".agent-forum-participant-pill").first().boundingBox();
       check(pill.height >= 44 && pill.width >= 44, "Small forum participant target");
@@ -379,12 +386,12 @@ async function run(browser, profile, out) {
         const id = `incoming-${batch}-${i}`;
         data.threads.unshift({
           id, title: `New export ${i}`, owner_handle: peer.handle, updated_at: stamp + batch * nPeers + i,
-          record: { state: { phase: "inbox" } },
+          record: { state: { phase: "inbox" }, approval: { pending: true } },
         });
         mock.emitSse("thread_updated", { thread_id: id, phase: "inbox" });
       }
       const expected = (batch + 2) * nPeers;
-      await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, expected);
+      await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, expected - nPeers);
       if (narrow) await press("#mobile-back-btn");
       await page.waitForFunction((n) => document.querySelectorAll(".thread-row").length === n, expected);
       const shift = (await row.evaluate((el) => el.getBoundingClientRect().top)) - beforeY;

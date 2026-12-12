@@ -27,12 +27,12 @@ export async function startFakeHub() {
       const since = Number(url.searchParams.get("since") ?? "-1");
       if (since > head()) {
         res.writeHead(408, { "content-type": "application/json" });
-        res.end(JSON.stringify({ matched: false, cursor_reset: true, last_seq: head() }));
+        res.end(JSON.stringify({ matched: false, timeout: true, cursor_reset: true, last_seq: head() }));
         return;
       }
       const ev = journal.find((e) => e.seq > since && matches(url.searchParams, e));
       res.writeHead(ev ? 200 : 408, { "content-type": "application/json" });
-      res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false }));
+      res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false, timeout: true, last_seq: head() }));
       return;
     }
     if (url.pathname === "/api/events") {

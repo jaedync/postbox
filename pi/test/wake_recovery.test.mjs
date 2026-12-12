@@ -10,7 +10,7 @@ const ENTRY_TYPE = "postbox-subscription";
 async function startFakeHub() {
   const journal = [];
   const streams = new Set();
-  const hub = { journal, streams, silent: false, sseConnects: [] };
+  const hub = { journal, streams, silent: false, sseConnects: [], replayed: new Set() };
   const matches = (q, ev) => {
     if (q.get("artifact_id")) return ev.artifact_id === q.get("artifact_id");
     if (q.get("thread_id")) return ev.thread_id === q.get("thread_id");
@@ -27,12 +27,13 @@ async function startFakeHub() {
       if (since > head) {
         // Same answer as the real server for a cursor past the journal head.
         res.writeHead(408, { "content-type": "application/json" });
-        res.end(JSON.stringify({ matched: false, cursor_reset: true, last_seq: head }));
+        res.end(JSON.stringify({ matched: false, timeout: true, cursor_reset: true, last_seq: head }));
         return;
       }
       const ev = journal.find((e) => e.seq > since && matches(url.searchParams, e));
       res.writeHead(ev ? 200 : 408, { "content-type": "application/json" });
-      res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false }));
+      res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false, timeout: true, last_seq: head }));
+      hub.replayed.add(url.searchParams.get("artifact_id"));
       return;
     }
     if (url.pathname === "/api/events") {
@@ -303,7 +304,8 @@ test("idle: a silent half-open SSE stream is detected and the missed answer is r
   await waitUntil(() => hub.streams.size === 1);
   // A real hub stream carries other traffic, so the watcher holds a cursor.
   hub.emit({ kind: "thread_reply", thread_id: "other", actor: "someone", body: "x" });
-  await waitUntil(() => a.ext.getWatcher()?.cursor !== null);
+  // The initial wait must finish before the outage, or it can recover the answer without SSE.
+  await waitUntil(() => a.ext.getWatcher()?.cursor === "101" && hub.replayed.has("art-1"));
   hub.silent = true;
   hub.emit(answer());
   await sleep(50);

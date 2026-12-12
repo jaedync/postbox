@@ -162,8 +162,9 @@ test("a split-pane search hit selects the right Mail filter and keeps bulk selec
   const loaded = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
   const searching = reduce(loaded, { type: "OPEN_SEARCH" });
   for (const [id, filter] of [["t-2", "inbox"], ["t-4", "snoozed"], ["t-3", "all"]]) {
-    const selected = reduce(searching, { type: "OPEN_THREAD", id, split: true });
-    assert.deepEqual(selected.view, { tag: "Mail", filter });
+    const split = reduce(searching, { type: "VIEWPORT_CHANGED", width: 1024 });
+    const selected = reduce(split, { type: "OPEN_THREAD", id });
+    assert.deepEqual(selected.view, { tag: "Mail", filter, readingId: id });
     assert.equal(activeThreadOf(selected)?.id, id);
     assert.ok(isBulkSelecting(reduce(selected, { type: "BULK_MODE_ENTER" })));
     assert.deepEqual(reduce(searching, { type: "OPEN_THREAD", id }).view, { tag: "Thread", id });

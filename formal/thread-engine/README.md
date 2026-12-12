@@ -74,9 +74,9 @@ Rust returned `Working` with a deadline equal to its clock. It now returns `NotC
 | Model | Clock | Safety checks | Generated states | Distinct states | Depth |
 |---|---:|---:|---:|---:|---:|
 | `2d07800` | 0 through 3 | 4 | 29,439,469 | 2,428,146 | 29 |
-| `e1518b0` | 0 through 5 | 7 | 48,022,086 | 2,404,181 | 26 |
+| `e1518b0` | 0 through 5 | 7 | 48,022,086 | 2,404,181 | 27 |
 
-Both searches passed their stated checks. State counts include more than the Rust record. The previous model kept permanent flags for past witness events. The current model keeps short observations and typed replies. It also excludes the stale stamp. The counts do not measure relative coverage.
+Both searches passed their stated checks. With parallel workers, TLC reported depth 26 or 27 for the same reachable states. State counts include more than the Rust record. The previous model kept permanent flags for past witness events. The current model keeps short observations and typed replies. It also excludes the stale stamp. The counts do not measure relative coverage.
 
 The [manifest](fv.json) defines each mutant as a single change to the model. All 19 checks gave the expected result. The unmodified model passed. Each of the 18 mutants violated the named invariant. The table omits the `mutant-` prefix.
 

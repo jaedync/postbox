@@ -218,7 +218,7 @@ test("the latest stream event floors new waits, even while replay starts", async
   await b.quit();
 });
 
-test("a reply between the initial /wait replay and the SSE connection is not lost", async (t) => {
+test("a reply between the initial /wait head check and the SSE connection is not lost", async (t) => {
   const hub = await startFakeHub();
   t.after(() => hub.close());
   const watcher = fakeClient(hub, "dev-2").createWatcher({});
@@ -231,10 +231,11 @@ test("a reply between the initial /wait replay and the SSE connection is not los
   const probe = new URLSearchParams(hub.waitCalls[0]);
   assert.ok(probe.has("artifact_id") && probe.get("artifact_id") !== target.artifact_id);
   watcher.subscribe({ target, since: head });
-  // The fake hub synchronously snapshots the journal when it records a wait.
-  await waitUntil(() => hub.waitCalls.some(q => q.includes("artifact_id=form-1")));
+  // The stream must attach before targeted replay so neither path can miss the gap.
+  assert.equal(hub.waitCalls.length, 1);
   const ev = hub.emit(answer("in the gap"));
   watcher.start();
+  await waitUntil(() => hub.waitCalls.some(q => q.includes("artifact_id=form-1")));
   await waitUntil(() => received.length > 0);
   assert.deepEqual(received, [ev.seq]);
 });

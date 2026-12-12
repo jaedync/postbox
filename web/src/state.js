@@ -819,7 +819,7 @@ export function reduce(state, action) {
       const query = typeof action.query === "string" ? action.query : "";
       const view = { tag: "Search", phase: "Idle", query };
       if (action.type === "SEARCH_SUBMITTED" && query.trim() && Number.isSafeInteger(action.requestId)) {
-        return { ...state, lastSearch: view, view: { ...view, phase: "Loading", requestId: action.requestId } };
+        return { ...state, view: { ...view, phase: "Loading", requestId: action.requestId } };
       }
       return { ...state, view, lastSearch: view };
     }
@@ -836,7 +836,7 @@ export function reduce(state, action) {
       if (!Array.isArray(action.results) || !action.results.every(validHit)) {
         return { ...state, view: { tag, query, phase: "Failed", error: "Invalid search results." } };
       }
-      const results = Array.isArray(action.results) ? [...action.results] : [];
+      const results = [...action.results];
       const view = { tag, query, phase: "Ready", results };
       return { ...state, view, lastSearch: view };
     }
