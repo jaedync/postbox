@@ -123,9 +123,8 @@ function sampleTrash() {
 test("Search scopes results and errors to the submitted query, including repeated queries and new visits", () => {
   const start = reduce(createInitialState(), { type: "OPEN_SEARCH" });
   const submit = (s, requestId) => reduce(s, { type: "SEARCH_SUBMITTED", query: "audit", requestId });
-  const finish = (s, requestId) => reduce(s, {
-    type: "SEARCH_RESULTS_LOADED", requestId, results: [{ thread_id: "t-2" }],
-  });
+  const results = [{ thread_id: "t-2", title: "Storage latency audit", snippet: "latency [audit]" }];
+  const finish = (s, requestId) => reduce(s, { type: "SEARCH_RESULTS_LOADED", requestId, results });
   const fail = (s, requestId) => reduce(s, { type: "SEARCH_FAILED", requestId, error: "Try again" });
   const first = submit(start, 1);
   assert.equal(first.view.phase, "Loading");
@@ -134,7 +133,7 @@ test("Search scopes results and errors to the submitted query, including repeate
   assert.equal(fail(second, 1), second);
   const finished = finish(second, 2);
   assert.equal(finished.view.phase, "Ready");
-  assert.deepEqual(finished.view.results, [{ thread_id: "t-2" }]);
+  assert.deepEqual(finished.view.results, results);
   const edit = { type: "SEARCH_QUERY_CHANGED", query: "new" };
   assert.deepEqual(reduce(finished, edit).view, { tag: "Search", phase: "Idle", query: "new" });
   const draft = reduce(first, edit);
@@ -143,6 +142,10 @@ test("Search scopes results and errors to the submitted query, including repeate
   assert.equal(failed.view.phase, "Failed");
   assert.equal(failed.view.error, "Try again");
   assert.equal(finish(failed, 2), failed);
+  for (const malformed of [null, [null], [{ title: "No thread ID" }], [{ thread_id: "t-2" }]]) {
+    const state = reduce(first, { type: "SEARCH_RESULTS_LOADED", requestId: 1, results: malformed });
+    assert.equal(state.view.phase, "Failed");
+  }
   const mail = reduce(first, { type: "CLOSE_OR_BACK" });
   assert.equal(finish(mail, 1), mail);
   const reopened = reduce(mail, { type: "OPEN_SEARCH" });

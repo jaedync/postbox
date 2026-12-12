@@ -831,6 +831,11 @@ export function reduce(state, action) {
       if (action.type === "SEARCH_FAILED") {
         return { ...state, view: { tag, query, phase: "Failed", error: String(action.error || "Search failed.") } };
       }
+      const validHit = (hit) => typeof hit?.thread_id === "string" && hit.thread_id.trim() &&
+        typeof hit.title === "string" && (hit.snippet == null || typeof hit.snippet === "string");
+      if (!Array.isArray(action.results) || !action.results.every(validHit)) {
+        return { ...state, view: { tag, query, phase: "Failed", error: "Invalid search results." } };
+      }
       const results = Array.isArray(action.results) ? [...action.results] : [];
       const view = { tag, query, phase: "Ready", results };
       return { ...state, view, lastSearch: view };

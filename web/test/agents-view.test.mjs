@@ -755,6 +755,8 @@ test("renderAgentsWorkspace renders path chips, contrast tiers, zero status dots
     );
     assert.ok(participantPills.length >= 1);
     assert.equal(participantPills[0].dataset.profileHandle, "crucible-soak");
+    assert.equal(participantPills[0].tagName, "BUTTON");
+    assert.equal(participantPills[0].type, "button");
     assert.equal(
       headNodes.some((n) => (n.className || "").includes("agent-path-chip")),
       false,
@@ -1474,13 +1476,15 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
       updated_at: now - 30,
     };
 
+    let selectedConversation = null;
     renderAgentsWorkspace(container, {
       peers: [{ handle: "release-bot", status: "online", last_activity_at: now - 20 }],
       threads: [baseThread],
       activity: [],
       mode: "conversations",
       wide: true,
-      selectedConversation: "thread:t-sse",
+      selectedConversation,
+      onSelectConversation: (key) => { selectedConversation = key; },
       onPostForumReply: async () => {},
     });
 
@@ -1489,12 +1493,16 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
     const firstPostBefore = beforeNodes.find((n) => n.dataset && n.dataset.messageId === "m-1");
     assert.ok(inputBefore);
     assert.ok(firstPostBefore);
+    const composer = beforeNodes.find((n) => n.className === "agent-forum-composer");
+    composer.listeners.get("focusin")?.({ target: inputBefore });
+    assert.equal(selectedConversation, "thread:t-sse", "starting a reply selects the default topic");
     inputBefore.value = "Draft surviving live SSE";
 
-    // Simulate live SSE burst: peer activity timestamp updates AND a new agent message appends
+    // Simulate a new top topic, a peer timestamp update, and a new message in the selected thread.
     renderAgentsWorkspace(container, {
       peers: [{ handle: "release-bot", status: "online", last_activity_at: now }],
       threads: [
+        { ...baseThread, id: "newer", title: "Another topic", updated_at: now + 1 },
         {
           ...baseThread,
           messages: [
@@ -1507,7 +1515,7 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
       activity: [],
       mode: "conversations",
       wide: true,
-      selectedConversation: "thread:t-sse",
+      selectedConversation,
       highlightedAgent: "release-bot",
       onPostForumReply: async () => {},
     });

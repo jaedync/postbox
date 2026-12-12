@@ -147,6 +147,16 @@ async function run(browser, profile, out) {
       check(metric.detail.inputSize >= 16, "Small document input text");
     }
     await shot("report");
+    if (!options.hasTouch) {
+      const table = page.locator(".table-scroll");
+      await table.focus();
+      metric.detail.tableFocusable = await table.evaluate((el) => document.activeElement === el);
+      check(metric.detail.tableFocusable, "Table not reachable from the keyboard");
+      if (metric.detail.tableFocusable) {
+        await page.keyboard.press("ArrowRight");
+        await page.waitForFunction(() => document.querySelector(".table-scroll").scrollLeft > 0);
+      }
+    }
     await press(".participant-strip [data-profile-handle]");
     await page.waitForSelector(".profile-popover:not([hidden])");
     await press(".artifact-find-input");
@@ -172,6 +182,11 @@ async function run(browser, profile, out) {
     check((await status.textContent()) === "1 of 3", "Find failed to wrap");
     await press(".find-nav-btn");
     check((await status.textContent()) === "3 of 3", "Find failed to wrap backwards");
+    if (!options.hasTouch) {
+      await next.press("Enter");
+      metric.detail.keyboardNext = await status.textContent();
+      check(metric.detail.keyboardNext === "1 of 3", "Mail intercepted Enter on Next");
+    }
     if (narrow) await press("#mobile-back-btn");
 
     // A visit with no query must not show an earlier visit's results.
@@ -207,8 +222,13 @@ async function run(browser, profile, out) {
     await shot("agents");
     await press(".agent-chip");
     await press(".agents-clear-filter-btn");
-    await press('.forum-topic-row[data-thread-id="review-0"]');
+    // A wide view already shows the first topic. Do not click it before starting a draft.
+    if (narrow) await press('.forum-topic-row[data-thread-id="review-0"]');
     await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
+    if (options.hasTouch) {
+      const pill = await page.locator(".agent-forum-participant-pill").first().boundingBox();
+      check(pill.height >= 44 && pill.width >= 44, "Small forum participant target");
+    }
     const input = page.locator(".agent-forum-input");
     await press(".agent-forum-input");
     await input.fill("Count checked");
@@ -253,6 +273,13 @@ async function run(browser, profile, out) {
     check(metric.burst.preserved && Math.abs(metric.burst.scrollDelta) <= 1, "Peer activity disrupted the composer");
     check(counts["/api/peers"] <= 2, "Peer activity caused a request per event");
     await shot("draft");
+    if (!narrow) {
+      data.threads[1].updated_at = stamp;
+      mock.emitSse("thread_updated", { thread_id: data.threads[1].id, phase: "inbox" });
+      await page.waitForFunction(() => document.querySelector(".forum-topic-row").dataset.threadId === "review-1");
+      metric.burst.draftAfterReorder = await input.evaluate((el) => el === window.originalInput && el.value === "Count checked");
+      check(metric.burst.draftAfterReorder, "Reordering the default topic cleared a reply draft");
+    }
 
     // Keep the same row under the user's finger when 25 threads arrive above it.
     await nav("mail");

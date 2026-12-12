@@ -4161,6 +4161,8 @@ window.addEventListener("keydown", (e) => {
   keyGuard.recordKey(e.key, { inEditable });
 
   if (!action) return;
+  // Enter belongs to the focused control, not the Mail selection behind it.
+  if (action.type === "OPEN_THREAD" && e.target instanceof Element && e.target.closest("button, a[href], summary")) return;
   e.preventDefault();
   if (action.type === "COMMAND_THREAD") {
     if (isBulkSelecting(state)) void runBulkCommand(state.selectedIds, action.action);
