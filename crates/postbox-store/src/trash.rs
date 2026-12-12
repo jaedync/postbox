@@ -337,6 +337,9 @@ impl Store {
             params![now as i64, thread_id, actor, format!("force={force}")],
         )?;
         tx.commit()?;
+        if let Some(notify) = &self.on_purge {
+            notify(crate::ReplayPurge::Thread(thread_id));
+        }
         Ok(())
     }
 
@@ -481,6 +484,9 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        if let Some(notify) = &self.on_purge {
+            notify(crate::ReplayPurge::Artifact(artifact_id));
+        }
         Ok(())
     }
 
@@ -636,6 +642,14 @@ impl Store {
         }
 
         tx.commit()?;
+        if let Some(notify) = &self.on_purge {
+            for id in &purged_threads {
+                notify(crate::ReplayPurge::Thread(id));
+            }
+            for id in &purged_artifacts {
+                notify(crate::ReplayPurge::Artifact(id));
+            }
+        }
         Ok(TrashSweepReport {
             purged_threads,
             purged_artifacts,

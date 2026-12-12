@@ -129,15 +129,6 @@ impl events::EventSeqPersister for StoreEventSeqPersister {
             .map_err(|err| err.to_string())
     }
 
-    fn persist_event(&self, seq: u64, at: u64, event: &events::ResponseEventKind) -> Result<(), String> {
-        let events::ResponseEventKind::FormAnswered { artifact_id, server_rev, gate_decision, .. } = event else {
-            return self.persist_seq(seq, at);
-        };
-        self.store.lock().map_err(|_| "store mutex poisoned".to_string())?
-            .index_answer_event(seq, at, artifact_id, *server_rev, *gate_decision)
-            .map_err(|err| err.to_string())
-    }
-
     fn earlier_answers(
         &self, target: &events::SubscriptionTarget, since: u64, through: u64, limit: usize,
     ) -> Result<Vec<events::SequencedEvent>, String> {
@@ -157,6 +148,28 @@ impl events::EventSeqPersister for StoreEventSeqPersister {
                 event: events::ResponseEventKind::form_answered(answer, row.thread_id, row.gate_decision),
             }
         }).collect())
+
+    }
+
+    fn persist_event(
+        &self,
+        event: &events::SequencedEvent,
+        json: &str,
+        keep_from: u64,
+    ) -> Result<(), String> {
+        self.store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?
+            .persist_replay_event(event.seq, event.at, json, keep_from)
+            .map_err(|err| err.to_string())
+    }
+
+    fn replay_window(&self, capacity: usize) -> Result<Vec<String>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?
+            .replay_window(capacity, events::MAX_REPLAY_BYTES)
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -234,6 +247,7 @@ impl AppState {
             initial_head_seq,
             Some(persister),
         );
+        event_journal.observe_purges(&mut store.lock().expect("store mutex poisoned"));
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store,

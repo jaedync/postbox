@@ -119,6 +119,15 @@ CREATE TABLE IF NOT EXISTS event_journal_meta (
     updated_at INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO event_journal_meta (id, last_seq, updated_at) VALUES (1, 0, 0);
+
+-- Link only existing objects. Peer traffic can refer to external threads, and
+-- the final `purged` notification is emitted after the thread row is gone.
+CREATE TABLE IF NOT EXISTS event_replay (
+    seq INTEGER PRIMARY KEY CHECK (seq > 0),
+    event_json TEXT NOT NULL CHECK (json_extract(event_json, '$.seq') IS seq),
+    thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    artifact_id TEXT REFERENCES artifacts(id) ON DELETE CASCADE
+);
 "#;
 
 #[derive(Debug, Error)]
@@ -282,10 +291,19 @@ fn summarize_last_message(
         None => (false, None),
     }
 }
+/// A committed deletion that also invalidates the daemon's in-memory replay cache.
+#[derive(Clone, Copy)]
+pub enum ReplayPurge<'a> {
+    Thread(&'a str),
+    Artifact(&'a str),
+}
+
+type ReplayPurgeHandler = Box<dyn Fn(ReplayPurge<'_>) + Send>;
 
 pub struct Store {
     conn: Connection,
     cfg: Config,
+    on_purge: Option<ReplayPurgeHandler>,
 }
 
 pub(crate) fn phase_label(state: &ThreadState) -> &'static str {
@@ -408,7 +426,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
-        Ok(Self { conn, cfg })
+        Ok(Self { conn, cfg, on_purge: None })
     }
 
     pub fn open_in_memory(cfg: Config) -> Result<Self, StoreError> {
@@ -423,7 +441,11 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
-        Ok(Self { conn, cfg })
+        Ok(Self { conn, cfg, on_purge: None })
+    }
+
+    pub fn on_replay_purge(&mut self, handler: impl Fn(ReplayPurge<'_>) + Send + 'static) {
+        self.on_purge = Some(Box::new(handler));
     }
 
     pub fn config(&self) -> Config {
@@ -458,6 +480,64 @@ impl Store {
             params![seq_i64, at_i64],
         )?;
         self.get_event_seq()
+    }
+
+    /// Commit the event, its inclusive replay floor and the head in one WAL transaction.
+    /// `keep_from > seq` records only the head for an event larger than the replay budget.
+    pub fn persist_replay_event(
+        &mut self,
+        seq: u64,
+        at: u64,
+        event_json: &str,
+        keep_from: u64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let advanced = tx.execute(
+            "UPDATE event_journal_meta SET last_seq = ?1, updated_at = MAX(updated_at, ?2)
+             WHERE id = 1 AND last_seq < ?1",
+            params![seq, at],
+        )?;
+        if advanced != 1 {
+            return Err(StoreError::InvalidInput("event sequence did not advance".into()));
+        }
+        tx.execute("DELETE FROM event_replay WHERE seq < ?1", params![keep_from])?;
+        if seq >= keep_from {
+            tx.execute(
+                "INSERT INTO event_replay(seq, event_json, thread_id, artifact_id)
+                 VALUES (?1, ?2,
+                     (SELECT id FROM threads WHERE id = json_extract(?2, '$.thread_id')),
+                     (SELECT id FROM artifacts WHERE id = json_extract(?2, '$.artifact_id')))",
+                params![seq, event_json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the newest retained events within both budgets, oldest first.
+    pub fn replay_window(
+        &self,
+        capacity: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT event_json FROM event_replay ORDER BY seq DESC LIMIT ?1")?;
+        let mut rows = stmt.query(params![capacity])?;
+        let mut left = max_bytes;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            let event: String = row.get(0)?;
+            let Some(remaining) = left.checked_sub(event.len()) else {
+                break;
+            };
+            left = remaining;
+            events.push(event);
+        }
+        events.reverse();
+        Ok(events)
     }
 
     /// Issue a durable scoped bearer token (`human`, `agent`, `read`, or `keep`) stored hashed in SQLite.
@@ -1466,6 +1546,26 @@ mod tests {
             store.get_thread(&t_due.id).unwrap().record.state,
             ThreadState::WaitingAgent { target: Target::Any }
         );
+    }
+
+    #[test]
+    fn replay_head_and_eviction_commit_together() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let first = r#"{"seq":1}"#;
+        let second = r#"{"seq":2}"#;
+        store.persist_replay_event(1, 10, first, 1).unwrap();
+        // Invalid event data must roll back both the eviction and the head update.
+        assert!(store.persist_replay_event(2, 20, first, 2).is_err());
+        assert_eq!(store.get_event_seq().unwrap(), 1);
+        assert_eq!(store.replay_window(10, 100).unwrap(), [first]);
+        store.persist_replay_event(2, 20, second, 1).unwrap();
+        assert_eq!(store.replay_window(10, 100).unwrap(), [first, second]);
+        assert_eq!(store.replay_window(1, 100).unwrap(), [second]);
+        assert_eq!(store.replay_window(10, second.len()).unwrap(), [second]);
+        assert!(store.persist_replay_event(1, 15, first, 1).is_err());
+        store.persist_replay_event(3, 30, r#"{"seq":3}"#, 4).unwrap();
+        assert_eq!(store.get_event_seq().unwrap(), 3);
+        assert!(store.replay_window(10, 100).unwrap().is_empty());
     }
 
     #[test]

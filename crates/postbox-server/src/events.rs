@@ -22,6 +22,8 @@ use tokio::sync::broadcast;
 use crate::{AppState, HubEvent};
 
 pub const DEFAULT_RING_CAPACITY: usize = 2048;
+/// Limit retained JSON independently of event count, both in memory and on disk.
+pub const MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 300_000;
 
@@ -83,26 +85,7 @@ impl SubscriptionTarget {
     pub fn matches(&self, ev: &SequencedEvent) -> bool {
         match self {
             SubscriptionTarget::All => true,
-            SubscriptionTarget::Thread { thread_id } => match &ev.event {
-                ResponseEventKind::ThreadReply { thread_id: tid, .. }
-                | ResponseEventKind::ThreadStateChanged { thread_id: tid, .. }
-                | ResponseEventKind::MessageReaction { thread_id: tid, .. }
-                | ResponseEventKind::ThreadRead { thread_id: tid, .. }
-                | ResponseEventKind::DeliveryUpdated { thread_id: tid, .. } => tid == thread_id,
-                ResponseEventKind::FormAnswered {
-                    thread_id: Some(tid),
-                    ..
-                }
-                | ResponseEventKind::ArtifactReviewed {
-                    thread_id: Some(tid),
-                    ..
-                }
-                | ResponseEventKind::PeerMessage {
-                    thread_id: Some(tid),
-                    ..
-                } => tid == thread_id,
-                _ => false,
-            },
+            SubscriptionTarget::Thread { thread_id } => ev.event.thread_id() == Some(thread_id),
             SubscriptionTarget::Artifact { artifact_id } => match &ev.event {
                 ResponseEventKind::FormAnswered {
                     artifact_id: aid, ..
@@ -262,6 +245,31 @@ impl ResponseEventKind {
         }
     }
 
+    fn thread_id(&self) -> Option<&str> {
+        match self {
+            Self::FormAnswered { thread_id, .. }
+            | Self::PeerMessage { thread_id, .. }
+            | Self::ArtifactReviewed { thread_id, .. } => thread_id.as_deref(),
+            Self::ThreadReply { thread_id, .. }
+            | Self::ThreadStateChanged { thread_id, .. }
+            | Self::MessageReaction { thread_id, .. }
+            | Self::ThreadRead { thread_id, .. }
+            | Self::DeliveryUpdated { thread_id, .. } => Some(thread_id),
+            Self::AskReplied { .. } | Self::AskFailed { .. } => None,
+        }
+    }
+
+    fn purged_by(&self, purge: postbox_store::ReplayPurge<'_>) -> bool {
+        match purge {
+            postbox_store::ReplayPurge::Thread(id) => self.thread_id() == Some(id),
+            postbox_store::ReplayPurge::Artifact(id) => matches!(self,
+                Self::FormAnswered { artifact_id, .. }
+                | Self::ArtifactReviewed { artifact_id, .. }
+                | Self::DeliveryUpdated { artifact_id, .. } if artifact_id == id
+            ),
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             ResponseEventKind::FormAnswered { .. } => "form_answered",
@@ -356,7 +364,33 @@ pub fn transition_wait_subscription(
 struct JournalInner {
     next_seq: u64,
     capacity: usize,
-    buffer: VecDeque<SequencedEvent>,
+    bytes: usize,
+    buffer: VecDeque<(Arc<SequencedEvent>, usize)>,
+}
+
+impl JournalInner {
+    /// Compute the new lower bound without evicting anything before the WAL commit.
+    fn keep_from(&self, new_bytes: usize) -> u64 {
+        let mut bytes = self.bytes + new_bytes;
+        for (i, (ev, size)) in self.buffer.iter().enumerate() {
+            if self.buffer.len() - i < self.capacity && bytes <= MAX_REPLAY_BYTES {
+                return ev.seq;
+            }
+            bytes -= size;
+        }
+        self.next_seq.saturating_add(u64::from(bytes > MAX_REPLAY_BYTES))
+    }
+
+    fn retain_event(&mut self, event: Arc<SequencedEvent>, size: usize, keep_from: u64) {
+        while self.buffer.front().is_some_and(|(ev, _)| ev.seq < keep_from) {
+            let (_, removed) = self.buffer.pop_front().expect("front was present");
+            self.bytes -= removed;
+        }
+        if event.seq >= keep_from {
+            self.bytes += size;
+            self.buffer.push_back((event, size));
+        }
+    }
 }
 
 struct AskWatcherGuard {
@@ -378,17 +412,26 @@ impl Drop for AskWatcherGuard {
     }
 }
 
-/// Durable persistence hook for advancing the monotonic event journal sequence counter.
+/// Durable journal hook. Counter-only implementations need not support replay.
 pub trait EventSeqPersister: Send + Sync {
     fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String>;
-
-    fn persist_event(&self, seq: u64, at: u64, _event: &ResponseEventKind) -> Result<(), String> {
-        self.persist_seq(seq, at)
-    }
 
     fn earlier_answers(
         &self, _target: &SubscriptionTarget, _since: u64, _through: u64, _limit: usize,
     ) -> Result<Vec<SequencedEvent>, String> {
+        Ok(Vec::new())
+    }
+
+    fn persist_event(
+        &self,
+        event: &SequencedEvent,
+        _json: &str,
+        _keep_from: u64,
+    ) -> Result<(), String> {
+        self.persist_seq(event.seq, event.at)
+    }
+
+    fn replay_window(&self, _capacity: usize) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
 }
@@ -396,10 +439,10 @@ pub trait EventSeqPersister: Send + Sync {
 /// Active subscription handle created by [`EventJournal::subscribe`].
 pub struct JournalSubscription {
     target: SubscriptionTarget,
-    replayed: VecDeque<SequencedEvent>,
+    replayed: VecDeque<Arc<SequencedEvent>>,
     last_seq: u64,
     cursor_reset: bool,
-    rx: broadcast::Receiver<SequencedEvent>,
+    rx: broadcast::Receiver<Arc<SequencedEvent>>,
     inner: Arc<Mutex<JournalInner>>,
     _ask_guard: Option<AskWatcherGuard>,
 }
@@ -427,7 +470,7 @@ impl JournalSubscription {
             if let Some(ev) = self.replayed.pop_front() {
                 if ev.seq > self.last_seq {
                     self.last_seq = ev.seq;
-                    return Some(JournalStreamItem::Event(ev));
+                    return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                 }
                 continue;
             }
@@ -439,13 +482,13 @@ impl JournalSubscription {
                     }
                     self.last_seq = ev.seq;
                     if self.target.matches(&ev) {
-                        return Some(JournalStreamItem::Event(ev));
+                        return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     // Recover any missed matching events still retained in the ring buffer.
                     if let Ok(inner) = self.inner.lock() {
-                        for ev in inner.buffer.iter() {
+                        for (ev, _) in &inner.buffer {
                             if ev.seq > self.last_seq && self.target.matches(ev) {
                                 self.replayed.push_back(ev.clone());
                             }
@@ -481,7 +524,7 @@ pub enum WaitOutcome {
 pub struct EventJournal {
     publish_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<JournalInner>>,
-    tx: broadcast::Sender<SequencedEvent>,
+    tx: broadcast::Sender<Arc<SequencedEvent>>,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
     persister: Option<Arc<dyn EventSeqPersister>>,
 }
@@ -509,17 +552,53 @@ impl EventJournal {
     ) -> Self {
         let cap = capacity.max(1);
         let (tx, _) = broadcast::channel(cap.max(256));
+        let mut inner = JournalInner {
+            next_seq: initial_head_seq.saturating_add(1),
+            capacity: cap,
+            bytes: 0,
+            buffer: VecDeque::with_capacity(cap.min(DEFAULT_RING_CAPACITY)),
+        };
+        if let Some(p) = &persister {
+            match p.replay_window(cap) {
+                Ok(rows) => {
+                    for row in rows {
+                        match serde_json::from_str::<SequencedEvent>(&row) {
+                            Ok(ev) if ev.seq <= initial_head_seq => {
+                                inner.bytes += row.len();
+                                inner.buffer.push_back((Arc::new(ev), row.len()));
+                            }
+                            Ok(ev) => tracing::warn!(seq = ev.seq, "event is ahead of the persisted head"),
+                            Err(err) => tracing::warn!(error = %err, "cannot restore replay event"),
+                        }
+                    }
+                }
+                Err(err) => tracing::error!(error = %err, "cannot restore event replay window"),
+            }
+        }
         Self {
             publish_gate: Arc::new(Mutex::new(())),
-            inner: Arc::new(Mutex::new(JournalInner {
-                next_seq: initial_head_seq.saturating_add(1),
-                capacity: cap,
-                buffer: VecDeque::with_capacity(cap.min(2048)),
-            })),
+            inner: Arc::new(Mutex::new(inner)),
             tx,
             ask_watchers: Arc::new(Mutex::new(HashMap::new())),
             persister,
         }
+    }
+
+    /// Mirror the WAL's cascading deletes, including automatic trash expiry. Only
+    /// capture the cache, never the persister (which itself holds the store).
+    pub(crate) fn observe_purges(&self, store: &mut postbox_store::Store) {
+        let inner = Arc::clone(&self.inner);
+        store.on_replay_purge(move |purge| {
+            let mut inner = inner.lock().expect("event journal mutex poisoned");
+            let JournalInner { buffer, bytes, .. } = &mut *inner;
+            buffer.retain(|(ev, size)| {
+                if ev.event.purged_by(purge) {
+                    *bytes -= size;
+                    return false;
+                }
+                true
+            });
+        });
     }
 
     /// Return the latest assigned sequence number (`0` before the first event).
@@ -554,10 +633,17 @@ impl EventJournal {
                 .expect("event journal mutex poisoned");
             inner.next_seq
         };
+        let sequenced = Arc::new(SequencedEvent { seq, at, event });
+        let json = serde_json::to_string(sequenced.as_ref()).expect("journal event is JSON");
+        let keep_from = self
+            .inner
+            .lock()
+            .expect("event journal mutex poisoned")
+            .keep_from(json.len());
         if let Some(ref persister) = self.persister
-            && let Err(err) = persister.persist_event(seq, at, &event)
+            && let Err(err) = persister.persist_event(&sequenced, &json, keep_from)
         {
-            tracing::error!(seq, error = %err, "failed to persist monotonic event_seq");
+            tracing::error!(seq, error = %err, "failed to persist journal event");
         }
         let mut inner = self
             .inner
@@ -565,14 +651,11 @@ impl EventJournal {
             .expect("event journal mutex poisoned");
         debug_assert_eq!(inner.next_seq, seq);
         inner.next_seq = seq.saturating_add(1);
-        let sequenced = SequencedEvent { seq, at, event };
-        inner.buffer.push_back(sequenced.clone());
-        while inner.buffer.len() > inner.capacity {
-            inner.buffer.pop_front();
-        }
+        inner.retain_event(Arc::clone(&sequenced), json.len(), keep_from);
         // Broadcast while holding the mutex so buffer order and broadcast order can never interleave.
-        let _ = self.tx.send(sequenced.clone());
-        sequenced
+        let _ = self.tx.send(Arc::clone(&sequenced));
+        drop(inner);
+        Arc::unwrap_or_clone(sequenced)
     }
 
     /// Race-free subscribe: subscribes to the broadcast channel FIRST under the journal lock,
@@ -602,16 +685,16 @@ impl EventJournal {
             .expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
         let head = inner.next_seq.saturating_sub(1);
-        let through = inner.buffer.front().map_or(head, |ev| ev.seq.saturating_sub(1));
+        let through = inner.buffer.front().map_or(head, |(ev, _)| ev.seq.saturating_sub(1));
         let capacity = inner.capacity;
         let (mut replayed, mut initial_cursor, cursor_reset) = match since {
             Some(cursor) if cursor > head => (VecDeque::new(), head, true),
             Some(cursor) => {
-                let matches: VecDeque<SequencedEvent> = inner
+                let matches: VecDeque<_> = inner
                     .buffer
                     .iter()
-                    .filter(|ev| ev.seq > cursor && target.matches(ev))
-                    .cloned()
+                    .filter(|(ev, _)| ev.seq > cursor && target.matches(ev))
+                    .map(|(ev, _)| Arc::clone(ev))
                     .collect();
                 let initial = if matches.is_empty() { head } else { cursor };
                 (matches, initial, false)
@@ -629,7 +712,7 @@ impl EventJournal {
                 Ok(earlier) if !earlier.is_empty() => {
                     initial_cursor = cursor;
                     for event in earlier.into_iter().rev() {
-                        replayed.push_front(event);
+                        replayed.push_front(Arc::new(event));
                     }
                 }
                 Ok(_) => {}
@@ -674,7 +757,7 @@ impl EventJournal {
                 sub_state,
                 WaitSubscriptionEvent::EventMatched { seq: ev.seq },
             );
-            return WaitOutcome::Matched(ev);
+            return WaitOutcome::Matched(Arc::unwrap_or_clone(ev));
         }
 
         sub_state = transition_wait_subscription(sub_state, WaitSubscriptionEvent::ReplayDrained);
@@ -821,19 +904,7 @@ pub async fn wait_handler(
                     } => Some((tid, artifact_id, *server_rev)),
                     _ => None,
                 };
-                let event_tid = match &event.event {
-                    ResponseEventKind::FormAnswered { thread_id, .. }
-                    | ResponseEventKind::PeerMessage { thread_id, .. }
-                    | ResponseEventKind::ArtifactReviewed { thread_id, .. } => thread_id.clone(),
-                    ResponseEventKind::ThreadReply { thread_id, .. }
-                    | ResponseEventKind::ThreadStateChanged { thread_id, .. }
-                    | ResponseEventKind::MessageReaction { thread_id, .. }
-                    | ResponseEventKind::ThreadRead { thread_id, .. }
-                    | ResponseEventKind::DeliveryUpdated { thread_id, .. } => Some(thread_id.clone()),
-                    ResponseEventKind::AskReplied { .. } | ResponseEventKind::AskFailed { .. } => {
-                        None
-                    }
-                };
+                let event_tid = event.event.thread_id().map(str::to_owned);
 
                 let (updated, resolved_handle) = if let Ok(mut store) = state.store.lock() {
                     let handle = store
@@ -1099,6 +1170,75 @@ mod tests {
         let sub = journal.subscribe(SubscriptionTarget::All, Some(0));
         let seqs: Vec<u64> = sub.replayed.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn byte_bound_applies_to_both_the_live_ring_and_wal_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.db");
+        let open = || AppState::new(postbox_store::Store::open(&path, Default::default()).unwrap());
+        let state = open();
+        // A small number of large replies can fill the byte budget before the event limit.
+        for at in 1..=17 {
+            state.event_journal.publish(
+                ResponseEventKind::AskReplied {
+                    ask_id: format!("a{at}"),
+                    from: "worker".into(),
+                    reply: "x".repeat(1024 * 1024),
+                },
+                at,
+            );
+        }
+        let check = |journal: &EventJournal| {
+            let sub = journal.subscribe(SubscriptionTarget::All, Some(0));
+            assert_eq!(sub.replayed.len(), 15, "16 MiB includes the JSON envelope");
+            assert_eq!(sub.replayed.front().unwrap().seq, 3);
+            assert_eq!(sub.replayed.back().unwrap().seq, 17);
+        };
+        check(&state.event_journal);
+        drop(state);
+        check(&open().event_journal);
+    }
+
+    #[test]
+    fn restart_never_replays_permanently_purged_content() {
+        use postbox_artifacts::{ArtifactKind, scanner::PublishPolicy};
+        use postbox_store::{Store, artifacts::PublishArtifactInput};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("purge.db");
+        let mut store = Store::open(&path, Default::default()).unwrap();
+        let tid = store.create_thread("t", "Thread", Store::target_any(), [], 1).unwrap().id;
+        let aid = store.publish_artifact(PublishArtifactInput {
+            artifact_id: None, slug: "doc".into(), title: "Title".into(), kind: ArtifactKind::Markdown,
+            body: Some("body".into()), payload: None, thread_id: None, create_thread: false,
+            thread_slug: None, policy: PublishPolicy::default(), custom_infra_patterns: vec![],
+        }, &postbox_core::Principal::Human { id: "owner".into() }, 1).unwrap().artifact.id;
+        let state = AppState::new(store);
+        state.event_journal.publish(ResponseEventKind::ThreadReply {
+            thread_id: tid.clone(), message_id: "m".into(), actor: "writer".into(),
+            actor_handle: None, via: "agent".into(), body: "old".into(), message_kind: "note".into(),
+        }, 2);
+        state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
+            artifact_id: aid.clone(), thread_id: None, actor: "owner".into(), via: "human".into(),
+            action: "comment".into(), summary: "old".into(),
+        }, 2);
+        state.event_journal.publish(ResponseEventKind::AskReplied {
+            ask_id: "a".into(), from: "worker".into(), reply: "kept".into(),
+        }, 2);
+        {
+            let mut store = state.store.lock().unwrap();
+            store.purge_thread(&tid, true, "owner", 3).unwrap();
+            store.trash_artifact(&aid, "owner", 3, 1).unwrap();
+            store.sweep_expired_trash(4).unwrap();
+        }
+        let check = |journal: &EventJournal| {
+            let sub = journal.subscribe(SubscriptionTarget::All, Some(0));
+            assert_eq!(sub.replayed.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3]);
+        };
+        check(&state.event_journal);
+        drop(state);
+        let state = AppState::new(Store::open(&path, Default::default()).unwrap());
+        check(&state.event_journal);
     }
 
     #[tokio::test]
