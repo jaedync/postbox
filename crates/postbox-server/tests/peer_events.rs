@@ -345,6 +345,35 @@ async fn incoming_relay_messages_wake_peer_subscribers_once_and_preserve_ask_typ
     );
 }
 
+#[tokio::test]
+async fn a_forwarded_peer_message_can_reference_a_thread_on_the_sending_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.db");
+    let open = || {
+        let mut store = Store::open(&path, Default::default()).unwrap();
+        let token = store
+            .issue_token(&Principal::Human { id: "test".into() }, "test", 1)
+            .unwrap();
+        let state = AppState::new(store);
+        Hub {
+            app: router(Arc::clone(&state)),
+            state,
+            token,
+        }
+    };
+    let hub = open();
+    let send = json!({
+        "kind": "peer_send", "from": "sender", "to": "remote@local",
+        "thread_id": "remote-thread", "correlation_id": "c", "text": "hello",
+    });
+    hub.json("/api/federation/forward", Some(send), 200).await;
+    let wait = "/api/wait?peer=remote@local&since=0&timeout_ms=1";
+    let resp = hub.json(wait, None, 200).await;
+    assert_eq!(resp["event"]["thread_id"], "remote-thread");
+    drop(hub);
+    assert_eq!(open().json(wait, None, 200).await, resp);
+}
+
 async fn read_local(hub: &Hub) -> Vec<String> {
     let result = hub
         .state

@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS event_replay (
     thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
     artifact_id TEXT REFERENCES artifacts(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_audit_thread_deletion ON audit(thread_id)
+    WHERE action IN ('trash_thread', 'purge_thread');
 "#;
 
 #[derive(Debug, Error)]
@@ -504,19 +506,31 @@ impl Store {
         if advanced != 1 {
             return Err(StoreError::InvalidInput("event sequence did not advance".into()));
         }
-        // A purge notification itself contains only metadata and follows deletion.
-        let (thread, artifact): (Option<String>, Option<String>) = tx.query_row(
-            "SELECT CASE WHEN json_extract(?1, '$.phase') = 'purged' THEN NULL
-                         ELSE json_extract(?1, '$.thread_id') END,
-                    json_extract(?1, '$.artifact_id')",
+        // Peer messages can refer to a thread on another hub. Distinguish an
+        // external ID from a deleted local ID using the durable audit trail.
+        // The initial trash action also covers automatic expiry. The final
+        // purge notification itself is metadata and follows the deletion.
+        let (thread, artifact, visible): (Option<String>, Option<String>, bool) = tx.query_row(
+            "WITH ev AS (
+                SELECT json_extract(?1, '$.thread_id') AS tid,
+                       json_extract(?1, '$.artifact_id') AS aid,
+                       json_extract(?1, '$.kind') AS kind,
+                       json_extract(?1, '$.phase') AS phase
+             )
+             SELECT t.id, a.id, CASE
+                WHEN ev.aid IS NOT NULL AND a.id IS NULL THEN 0
+                WHEN ev.tid IS NULL OR t.id IS NOT NULL THEN 1
+                WHEN ev.kind = 'thread_state_changed' AND ev.phase = 'purged' THEN 1
+                WHEN ev.kind = 'peer_message' THEN NOT EXISTS(
+                    SELECT 1 FROM audit WHERE thread_id = ev.tid
+                      AND action IN ('trash_thread', 'purge_thread')
+                )
+                ELSE 0 END
+             FROM ev
+             LEFT JOIN threads t ON t.id = ev.tid
+             LEFT JOIN artifacts a ON a.id = ev.aid",
             params![event_json],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let visible: bool = tx.query_row(
-            "SELECT (?1 IS NULL OR EXISTS(SELECT 1 FROM threads WHERE id = ?1))
-                AND (?2 IS NULL OR EXISTS(SELECT 1 FROM artifacts WHERE id = ?2))",
-            params![thread, artifact],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         if visible {
             tx.execute("DELETE FROM event_replay WHERE seq < ?1", params![keep_from])?;
@@ -1562,6 +1576,35 @@ mod tests {
             store.get_thread(&t_due.id).unwrap().record.state,
             ThreadState::WaitingAgent { target: Target::Any }
         );
+    }
+
+    #[test]
+    fn external_peer_thread_references_do_not_resurrect_purged_local_threads() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let mut seq = 0;
+        for automatic in [false, true] {
+            let id = store
+                .create_thread("local", "Local", Store::target_any(), [], 1)
+                .unwrap()
+                .id;
+            let payload = |seq| {
+                serde_json::json!({"kind": "peer_message", "thread_id": id, "seq": seq}).to_string()
+            };
+            seq += 1;
+            assert!(store.persist_replay_event(seq, 1, &payload(seq), 1).unwrap());
+            if automatic {
+                store.trash_thread(&id, "owner", 2, 1).unwrap();
+                store.sweep_expired_trash(3).unwrap();
+            } else {
+                store.purge_thread(&id, true, "owner", 2).unwrap();
+            }
+            seq += 1;
+            assert!(!store.persist_replay_event(seq, 4, &payload(seq), 1).unwrap());
+        }
+        assert!(store.replay_window(10, 1024).unwrap().is_empty());
+        let external = r#"{"kind":"peer_message","thread_id":"elsewhere","seq":5}"#;
+        assert!(store.persist_replay_event(5, 5, external, 1).unwrap());
+        assert_eq!(store.replay_window(10, 1024).unwrap(), [external]);
     }
 
     #[test]
