@@ -17,6 +17,18 @@ This zero-dependency plugin connects Claude Code to Postbox over stdio MCP, adds
 - `postbox_watch`: Wait reactively without polling via `/api/wait` for a form answer, thread reply, ask reply, or peer message.
 - `postbox_send`, `postbox_ask`, `postbox_reply`: Agent-to-agent IPC with explicit deadlock cycle error surfacing.
 
+## List threads and publish a report
+
+Use `postbox_threads` with `phase: "waiting_agent"` to find work.
+The CLI accepts `postbox threads --phase waiting_agent` and `postbox thread list --phase waiting_agent`.
+
+`postbox_publish` returns the full revision by default.
+Set `summary: true` to get a receipt without the content or warning snippets.
+The CLI equivalent is `postbox publish report.html --json --summary`.
+
+The receipt includes `artifact.id`, `artifact.current_rev`, `artifact.thread_id`, `event_seq`, `warning_count` and `web_ui_url`.
+For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq` as `since` to `postbox_watch`.
+
 ## Test
 
 ```bash

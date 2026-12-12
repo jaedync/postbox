@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Subcommand, ValueEnum};
 use postbox_core::Config;
 use postbox_store::Store;
+use postbox_store::artifacts::ArtifactRecord;
 
 use crate::client::{api_json, parse_duration_secs, url_encode};
 
@@ -73,6 +74,12 @@ pub enum TrashCmd {
     },
 }
 
+pub enum PublishOutput {
+    Text,
+    Json,
+    Summary,
+}
+
 pub struct PublishArgs {
     pub path: Option<PathBuf>,
     pub file: Option<PathBuf>,
@@ -81,7 +88,7 @@ pub struct PublishArgs {
     pub thread: Option<String>,
     pub private: bool,
     pub expires: String,
-    pub json: bool,
+    pub output: PublishOutput,
 }
 
 fn read_publish_source(
@@ -94,7 +101,8 @@ fn read_publish_source(
     let chosen = file.or(path);
     match chosen {
         Some(p) if p.as_os_str() != "-" => {
-            let content = std::fs::read_to_string(&p)?;
+            let content = std::fs::read_to_string(&p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
             let default_title = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -108,7 +116,9 @@ fn read_publish_source(
         }
         _ => {
             let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("cannot read artifact from stdin: {e}"))?;
             Ok((buf, "stdin-artifact".to_string(), None))
         }
     }
@@ -134,6 +144,42 @@ fn infer_publish_kind(ext: Option<&str>, content: &str) -> PublishKind {
     }
 }
 
+// Keep the same fields as MCP postbox_publish(summary: true). Select metadata
+// explicitly: revisions and warning snippets can contain the original input.
+fn publish_summary(
+    server: &str,
+    mut out: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    const INVALID: &str =
+        "invalid publish metadata from the server; check the inbox before publishing again";
+    let metadata = out.get_mut("artifact").ok_or(INVALID)?.take();
+    let artifact: ArtifactRecord = serde_json::from_value(metadata).map_err(|_| INVALID)?;
+    if artifact.id.is_empty() || artifact.current_rev == 0 {
+        return Err(INVALID);
+    }
+    let event_seq = out["event_seq"].as_u64().ok_or(INVALID)?;
+    let warning_count = out["warnings"].as_array().ok_or(INVALID)?.len();
+    let web_ui_url = format!(
+        "{}/a/{}",
+        server.trim_end_matches('/'),
+        url_encode(&artifact.id)
+    );
+    Ok(serde_json::json!({
+        "artifact": {
+            "id": artifact.id,
+            "kind": artifact.kind,
+            "title": artifact.title,
+            "private": artifact.private,
+            "current_rev": artifact.current_rev,
+            "server_rev": artifact.server_rev,
+            "thread_id": artifact.thread_id,
+        },
+        "event_seq": event_seq,
+        "warning_count": warning_count,
+        "web_ui_url": web_ui_url,
+    }))
+}
+
 pub async fn run_publish(
     server: &str,
     bearer: Option<&str>,
@@ -141,6 +187,9 @@ pub async fn run_publish(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let expires_secs = parse_duration_secs(&args.expires)?;
     let (content, default_title, ext) = read_publish_source(args.path, args.file)?;
+    if content.trim().is_empty() {
+        return Err("empty artifact: pass a non-empty file or pipe content to stdin".into());
+    }
     let kind = args
         .kind
         .unwrap_or_else(|| infer_publish_kind(ext.as_deref(), &content));
@@ -174,21 +223,34 @@ pub async fn run_publish(
     }
 
     let out = api_json("POST", server, "/api/artifacts", bearer, Some(payload)).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        let id = out["artifact"]["id"].as_str().unwrap_or("?");
-        let rev = out["artifact"]["current_rev"].as_u64().unwrap_or(1);
-        let art_title = out["artifact"]["title"].as_str().unwrap_or("");
-        println!(
-            "Published {} artifact {} (rev {}): {}",
-            kind.as_str(),
-            id,
-            rev,
-            art_title
-        );
+    match args.output {
+        PublishOutput::Json => println!("{}", serde_json::to_string_pretty(&out)?),
+        PublishOutput::Summary => println!("{}", publish_summary(server, out)?),
+        PublishOutput::Text => {
+            let id = out["artifact"]["id"].as_str().unwrap_or("?");
+            let rev = out["artifact"]["current_rev"].as_u64().unwrap_or(1);
+            let art_title = out["artifact"]["title"].as_str().unwrap_or("");
+            println!(
+                "Published {} artifact {id} (rev {rev}): {art_title}",
+                kind.as_str()
+            );
+        }
     }
     Ok(())
+}
+
+#[test]
+fn publish_summary_rejects_malformed_receipts_without_printing_content() {
+    use serde_json::json;
+    for bad in [
+        json!(null),
+        json!(["body text"]),
+        json!({"artifact": "body text"}),
+    ] {
+        let error = publish_summary("http://localhost", bad).unwrap_err();
+        assert!(error.contains("check the inbox"));
+        assert!(!error.contains("body text"));
+    }
 }
 
 async fn resolve_trash_kind(

@@ -22,6 +22,7 @@ import {
   detectAcpParentDeduplication,
   formatEventSummary,
   isTransientWaitError,
+  TOOL_DEFINITIONS,
   transitionWatchState,
   validateToolArgs,
 } from "../mcp/server.mjs";
@@ -271,6 +272,10 @@ test("MCP stdio JSON-RPC handles initialize, tools/list, invalid tool, and parse
   assert.ok(invalidTool.error, "unknown tool must return JSON-RPC error");
   assert.equal(invalidTool.error.code, -32602);
 
+  const singular = await mcp.request("tools/call", { name: "postbox_thread", arguments: {} });
+  assert.equal(singular.error.code, -32602);
+  assert.match(singular.error.message, /postbox_threads.*postbox_post/);
+
   const badValidation = await mcp.request("tools/call", {
     name: "postbox_watch",
     arguments: { thread_id: "t-1", artifact_id: "a-1" },
@@ -280,6 +285,127 @@ test("MCP stdio JSON-RPC handles initialize, tools/list, invalid tool, and parse
 
   const parseErr = await mcp.sendRaw("{bad json", null);
   assert.equal(parseErr.error.code, -32700);
+});
+
+test("postbox_publish advertises an opt-in boolean summary and rejects non-booleans", () => {
+  const tool = TOOL_DEFINITIONS.find((item) => item.name === "postbox_publish");
+  const option = tool.inputSchema.properties.summary;
+  assert.equal(option?.type, "boolean");
+  assert.match(option.description, /event_seq/);
+  const args = { title: "Report", body: "Report body" };
+  assert.equal(validateToolArgs("postbox_publish", args).summary, false);
+  assert.equal(validateToolArgs("postbox_publish", { ...args, summary: false }).summary, false);
+  assert.throws(() => validateToolArgs("postbox_publish", { ...args, summary: "yes" }), /summary.*boolean/);
+});
+
+test("postbox_publish sends 150 KB of HTML but can return just a receipt over MCP stdio", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-receipt-"));
+  const localAddr = `127.0.0.1:${await getFreePort()}`;
+  const mcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: root,
+    POSTBOX_BIN: resolvePostboxBin(),
+    POSTBOX_LOCAL_ADDR: localAddr,
+  });
+  t.after(async () => {
+    await mcp.close();
+    await stopManagedDaemon(path.join(root, "postbox"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  mcp.notify("notifications/initialized");
+  const call = async (name, args) => {
+    const { result } = await mcp.request("tools/call", { name, arguments: args });
+    assert.equal(result.isError, undefined);
+    return result.content[0].text;
+  };
+  const { thread } = JSON.parse(await call("postbox_post", { title: "Review" }));
+  const body = "<p>test row</p>".repeat(10_000);
+  assert.equal(Buffer.byteLength(body), 150_000);
+  const args = { title: "Report", kind: "html", body, thread_id: thread.id };
+  const full = JSON.parse(await call("postbox_publish", args));
+  assert.ok(full.revision.body_text === body, "default response must keep the original body");
+  assert.ok(full.revision.rendered_html.includes("test row"));
+  assert.equal(full.revision.rev, 1);
+
+  const text = await call("postbox_publish", { ...args, artifact_id: full.artifact.id, summary: true });
+  const bytes = Buffer.byteLength(text);
+  assert.ok(bytes < 1024, `summary was ${bytes} bytes`);
+  const { event_seq, ...receipt } = JSON.parse(text);
+  assert.ok(Number.isSafeInteger(event_seq) && event_seq >= full.event_seq);
+  assert.deepEqual(receipt, {
+    artifact: {
+      id: full.artifact.id, kind: "html", title: "Report", private: true,
+      current_rev: 2, server_rev: 0, thread_id: thread.id,
+    },
+    warning_count: 0,
+    web_ui_url: `http://${localAddr}/a/${full.artifact.id}`,
+  });
+  const { threads } = JSON.parse(await call("postbox_threads", { phase: "waiting_agent" }));
+  assert.ok(threads.some((item) => item.id === thread.id && item.artifact_id === full.artifact.id));
+});
+
+test("postbox_publish keeps summary local, omits warning snippets, and flags incomplete receipts", async (t) => {
+  const marker = "long form description";
+  let request;
+  let status = 201;
+  let response = {
+    artifact: {
+      id: "a1", title: "Question", kind: "form", private: true, thread_id: null,
+      current_rev: 1, server_rev: 0, extra: marker,
+    },
+    revision: { payload: { description: marker } },
+    warnings: [{ snippet: marker }],
+    event_seq: 0,
+  };
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    request = JSON.parse(body);
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(response));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const handler = createMcpRequestHandler({
+    autoRegister: false,
+    env: {},
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${server.address().port}` }),
+  });
+  t.after(() => handler.shutdown());
+  const call = (id) => handler({
+    jsonrpc: "2.0", id, method: "tools/call",
+    params: {
+      name: "postbox_publish",
+      arguments: { title: "Question", kind: "form", payload: { description: marker }, summary: true },
+    },
+  });
+  const { result } = await call(1);
+  assert.equal(result.isError, undefined);
+  assert.equal(request.payload.description, marker);
+  assert.ok(!Object.hasOwn(request, "summary"));
+  const text = result.content[0].text;
+  assert.ok(!text.includes(marker));
+  assert.equal(JSON.parse(text).warning_count, 1);
+  assert.equal(JSON.parse(text).event_seq, 0);
+  response = { revision: { body_text: marker } };
+  const invalid = await call(2);
+  assert.equal(invalid.result.isError, true);
+  assert.match(invalid.result.content[0].text, /check the inbox/i);
+  assert.ok(!invalid.result.content[0].text.includes(marker));
+
+  status = 400;
+  response = { error: "form requires fields" };
+  const rejected = await call(3);
+  assert.equal(rejected.result.isError, true);
+  assert.equal(JSON.parse(rejected.result.content[0].text).error, response.error);
+});
+
+test("formatEventSummary identifies the thread and phase for clock transitions", () => {
+  assert.equal(formatEventSummary({
+    kind: "thread_state_changed", seq: 8, actor: "clock", thread_id: "t1", phase: "waiting_agent",
+  }), "Thread t1 moved to waiting_agent [#8]");
 });
 
 test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch, IPC, and teardown", async (t) => {

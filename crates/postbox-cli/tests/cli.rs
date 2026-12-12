@@ -34,6 +34,174 @@ impl Drop for TempDir {
     }
 }
 
+struct LocalCli {
+    state: Arc<AppState>,
+    url: String,
+    token: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl LocalCli {
+    async fn new() -> Self {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let agent = Principal::Agent {
+            id: "writer".into(),
+        };
+        let token = store.issue_token(&agent, "cli", 1).unwrap();
+        let state = AppState::new(store);
+        let app = router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            state,
+            url,
+            token,
+            server,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .env_clear()
+            .env("POSTBOX_TOKEN", &self.token)
+            .args(["--server", &self.url])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+impl Drop for LocalCli {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_threads_alias_lists_filters_and_shows_threads() {
+    let cli = LocalCli::new().await;
+    let created = cli.json(&["thread", "create", "--slug", "check", "--title", "Check"]);
+    let list = cli.json(&["thread", "list"]);
+    assert_eq!(list[0]["id"], created["id"]);
+    let dir = TempDir::new("postbox-threads");
+    for args in [
+        &["thread"][..],
+        &["thread", "--data-dir", dir.path().to_str().unwrap(), "list"],
+        &["threads"],
+        &["threads", "list"],
+        &["threads", "--phase", "waiting_agent"],
+        &["thread", "list", "--phase", "waiting_agent"],
+    ] {
+        assert_eq!(cli.json(args), list, "{args:?}");
+    }
+    let settled = cli.json(&["threads", "list", "--phase", "settled"]);
+    assert_eq!(settled, serde_json::json!([]));
+    assert_eq!(cli.json(&["threads", "--phase", "settled"]), settled);
+    assert_eq!(cli.json(&["threads", "show", "check"]), list[0]);
+
+    let unknown = cli.run(&["thread", "show", "unknown"]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("postbox thread list"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_thread_help_and_errors_explain_how_to_filter() {
+    let cli = LocalCli::new().await;
+    let help = cli.run(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("alias: threads"));
+    for args in [["thread", "list", "--help"], ["threads", "list", "--help"]] {
+        let help = cli.run(&args);
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("waiting_agent"));
+    }
+    let bad_phase = cli.run(&["thread", "list", "--phase", "waiting"]);
+    assert_eq!(bad_phase.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_phase.stderr).contains("waiting_agent"));
+    let bad_filter = cli.run(&["threads", "--phase", "inbox", "show", "check"]);
+    assert_eq!(bad_filter.status.code(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_publish_json_summary_omits_content_but_stores_the_full_artifact() {
+    let cli = LocalCli::new().await;
+    let dir = TempDir::new("postbox-summary");
+    let path = dir.path().join("report.html");
+    let html = "<p>test row</p>".repeat(10_000);
+    assert_eq!(html.len(), 150_000);
+    std::fs::write(&path, &html).unwrap();
+    let thread = cli.json(&["thread", "create", "--slug", "review", "--title", "Review"]);
+    let thread_id = thread["id"].as_str().unwrap();
+    let file = path.to_str().unwrap();
+    let mut args = vec!["publish", file, "--thread", thread_id, "--json"];
+    let full = cli.json(&args);
+    assert_eq!(
+        full["revision"]["body_text"].as_str().unwrap().len(),
+        html.len()
+    );
+    assert!(full["revision"]["rendered_html"].is_string());
+    assert!(full["revision"]["payload"].is_object());
+
+    args.push("--summary");
+    let out = cli.run(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let size = out.stdout.len();
+    assert!(size < 1024, "summary was {size} bytes");
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = summary["artifact"]["id"].as_str().unwrap();
+    let expected = serde_json::json!({
+        "artifact": {
+            "id": id, "kind": "html", "title": "report.html", "private": true,
+            "current_rev": 1, "server_rev": 0, "thread_id": thread_id,
+        },
+        "event_seq": cli.state.event_journal.head_seq(), "warning_count": 0,
+        "web_ui_url": format!("{}/a/{id}", cli.url),
+    });
+    assert_eq!(summary, expected);
+    let store = cli.state.store.lock().unwrap();
+    let saved = store.get_artifact(id, None).unwrap();
+    assert!(saved.revision.body_text == html, "published HTML changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_publish_explains_summary_and_file_errors() {
+    let cli = LocalCli::new().await;
+    let help = cli.run(&["publish", "--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--summary"));
+    let no_json = cli.run(&["publish", "--summary"]);
+    assert_eq!(no_json.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&no_json.stderr).contains("--json"));
+    let dir = TempDir::new("postbox-summary-errors");
+    let missing = dir.path().join("missing.html");
+    let file = missing.to_str().unwrap();
+    let out = cli.run(&["publish", "--json", "--summary", "--file", file]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.html"));
+    let empty = cli.run(&["publish", "--json", "--summary"]);
+    assert!(!empty.status.success());
+    assert!(empty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("stdin"));
+
+    let form = dir.path().join("invalid.json");
+    std::fs::write(&form, "{}").unwrap();
+    let rejected = cli.run(&["publish", "--json", "--summary", form.to_str().unwrap()]);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 400"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_end_to_end_login_tokens_threads_search_and_ask_human() {
     let bin = env!("CARGO_BIN_EXE_postbox");
@@ -752,6 +920,101 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
     let _ = daemon.kill();
     let _ = daemon.wait();
     assert!(swept, "background sweeper did not purge expired trash row");
+}
+
+#[tokio::test]
+async fn cli_serve_journals_each_expired_lease_and_snooze_once_for_wait_and_sse() {
+    use postbox_core::ThreadState;
+    use postbox_server::federation::http_request;
+    use serde_json::Value;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    let dir = TempDir::new("postbox-sweep");
+    let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    let token = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "reader", 1)
+        .unwrap();
+    let expired = ThreadState::Working {
+        owner: "worker".into(),
+        lease_until: 10,
+    };
+    let lease = store
+        .create_thread("lease", "Lease", expired, [], 1)
+        .unwrap();
+    let due = ThreadState::Snoozed { wake_at: 10 };
+    let snooze = store.create_thread("due", "Due", due, [], 1).unwrap();
+    let later = ThreadState::Snoozed { wake_at: u64::MAX };
+    store.create_thread("later", "Later", later, [], 1).unwrap();
+    drop(store);
+
+    // Read the bound address from the daemon instead of racing another process for a free port.
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_postbox"))
+        .env_clear()
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["serve", "--mode", "hub", "--addr", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let limit = Duration::from_secs(15);
+    let mut output = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    let ready = timeout(limit, output.next_line())
+        .await
+        .expect("daemon did not report its listening address")
+        .unwrap()
+        .expect("daemon exited before startup");
+    let addr = ready
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("http://"))
+        .unwrap();
+    assert_ne!(addr, "127.0.0.1:0", "the daemon must report its bound port");
+
+    let mut sequences = Vec::new();
+    for (id, phase) in [(lease.id, "waiting_agent"), (snooze.id, "inbox")] {
+        let query = format!("thread_id={id}&since=0");
+        let url = format!("http://{addr}/api/wait?{query}&timeout_ms=2000");
+        let wait = http_request("GET", &url, Some(&token), None, limit)
+            .await
+            .unwrap();
+        assert_eq!(wait.status, 200, "missing {phase} event: {}", wait.body);
+        let matched: Value = serde_json::from_str(&wait.body).unwrap();
+        let event = &matched["event"];
+        assert_eq!(event["kind"], "thread_state_changed");
+        assert_eq!(event["thread_id"], id);
+        assert_eq!(event["phase"], phase);
+        assert_eq!(event["actor"], "clock");
+        assert_eq!(event["deliveries"], serde_json::json!([]));
+        sequences.push(event["seq"].as_u64().unwrap());
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /api/events?{query} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(sock).lines();
+        let replay = timeout(limit, async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    return serde_json::from_str::<Value>(data.trim()).unwrap();
+                }
+            }
+            panic!("SSE closed before it replayed {phase}");
+        })
+        .await
+        .unwrap();
+        assert_eq!(&replay, event);
+    }
+    sequences.sort_unstable();
+    assert_eq!(sequences, [1, 2]);
+    let url = format!("http://{addr}/api/wait?since=2&timeout_ms=1");
+    let rest = http_request("GET", &url, Some(&token), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(rest.status, 408, "extra sweep event: {}", rest.body);
+    daemon.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

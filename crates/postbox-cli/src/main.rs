@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use postbox_core::rpc::RpcRequest;
-use postbox_core::{Config, Target};
+use postbox_core::{Config, Target, ThreadState};
+use postbox_server::events::ResponseEventKind;
 use postbox_server::federation::TokenScope;
 use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState, ServerMode};
 use postbox_store::Store;
@@ -20,7 +21,7 @@ use crate::client::{
     api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
 };
 use crate::commands::{
-    run_backup, run_publish, run_trash_cmd, PublishArgs, PublishKind, TrashCmd,
+    PublishArgs, PublishKind, PublishOutput, TrashCmd, run_backup, run_publish, run_trash_cmd,
 };
 
 #[derive(Parser)]
@@ -134,10 +135,16 @@ enum Cmd {
         #[command(subcommand)]
         action: TokenCmd,
     },
-    /// Inspect and operate on durable threads.
+    /// List threads as JSON or run a thread command.
+    ///
+    /// `postbox threads` and `postbox thread list` show all threads outside Trash.
+    /// Use `postbox threads --phase waiting_agent` to find work.
+    #[command(visible_alias = "threads")]
     Thread {
+        #[command(flatten)]
+        list: ThreadListArgs,
         #[command(subcommand)]
-        action: ThreadCmd,
+        action: Option<ThreadCmd>,
     },
     /// Search threads and messages using SQLite FTS5.
     Search {
@@ -161,14 +168,14 @@ enum Cmd {
         #[arg(long)]
         body: Option<String>,
     },
-    /// Publish a file or stdin as a Postbox artifact over HTTP/HTTPS.
+    /// Publish a file or stdin as an artifact. Use --json --summary for a short receipt.
     Publish {
         /// Optional positional path to the file to publish (alternative to --file or stdin).
         path: Option<PathBuf>,
         /// Path to the file to publish (omit or pass '-' to read from stdin).
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Artifact kind: markdown, form, diff, gallery, dashboard, or html.
+        /// Artifact kind (inferred from the file extension; stdin defaults to markdown).
         #[arg(long, value_enum)]
         kind: Option<PublishKind>,
         /// Optional artifact title.
@@ -186,9 +193,12 @@ enum Cmd {
         /// Retention duration such as 24h or 7d.
         #[arg(long, default_value = "7d")]
         expires: String,
-        /// Emit machine-readable JSON output.
+        /// Print the full JSON response, including the artifact content.
         #[arg(long)]
         json: bool,
+        /// With --json, print only artifact metadata, event_seq, warning_count and web_ui_url.
+        #[arg(long, requires = "json")]
+        summary: bool,
     },
     /// Inspect, restore, or permanently purge trashed threads and artifacts (human-only).
     Trash {
@@ -242,13 +252,17 @@ enum TokenCmd {
     Revoke { id: String },
 }
 
+#[derive(clap::Args)]
+struct ThreadListArgs {
+    /// Show only threads in this phase.
+    #[arg(long, value_parser = ["inbox", "working", "waiting_agent", "snoozed", "settled"])]
+    phase: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum ThreadCmd {
-    /// List threads, optionally filtered by phase.
-    List {
-        #[arg(long)]
-        phase: Option<String>,
-    },
+    /// List threads as JSON, optionally filtered by phase.
+    List(ThreadListArgs),
     /// Show details for one thread by ID or slug.
     Show { id: String },
     /// Create a new thread in waiting_agent state.
@@ -441,7 +455,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Token { action } => {
             run_token_cmd(action, &data_dir, &server_url, bearer.as_deref()).await?;
         }
-        Cmd::Thread { action } => run_thread_cmd(action, &server_url, bearer.as_deref()).await?,
+        Cmd::Thread { list, action } => {
+            // A blanket conflict with subcommands would also reject global flags here.
+            if list.phase.is_some() && action.is_some() {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "Use --phase with `postbox threads` or after `postbox thread list`.\n",
+                )
+                .exit();
+            }
+            let action = action.unwrap_or(ThreadCmd::List(list));
+            run_thread_cmd(action, &server_url, bearer.as_deref()).await?;
+        }
         Cmd::Search { query, limit } => {
             let path = format!(
                 "/api/search?q={}&limit={}",
@@ -469,6 +494,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             public,
             expires,
             json,
+            summary,
         } => {
             run_publish(
                 &server_url,
@@ -481,7 +507,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread,
                     private: !public,
                     expires,
-                    json,
+                    output: if summary {
+                        PublishOutput::Summary
+                    } else if json {
+                        PublishOutput::Json
+                    } else {
+                        PublishOutput::Text
+                    },
                 },
             )
             .await?;
@@ -513,6 +545,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+// Snapshot each committed phase while the store is locked. Tick never dispatches
+// deliveries, and the sweep has already applied it, so do not run another command.
+fn sweep_thread_events(store: &mut Store, now: u64) -> Vec<ResponseEventKind> {
+    let report = match store.sweep_due_detailed(now) {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::error!("lease sweep query failed: {e}");
+            return Vec::new();
+        }
+    };
+    for (thread_id, err) in report.errors {
+        tracing::warn!(%thread_id, error = %err, "lease sweep skipped failing thread");
+    }
+    let mut events = Vec::with_capacity(report.changed.len());
+    for thread_id in report.changed {
+        let phase = match store.get_thread(&thread_id).map(|t| t.record.state) {
+            Ok(ThreadState::WaitingAgent { .. }) => "waiting_agent",
+            Ok(ThreadState::Inbox) => "inbox",
+            Ok(_) => {
+                tracing::error!(%thread_id, "unexpected phase after a clock transition");
+                continue;
+            }
+            Err(e) => {
+                tracing::error!(%thread_id, error = %e, "cannot read the swept thread phase");
+                continue;
+            }
+        };
+        events.push(ResponseEventKind::ThreadStateChanged {
+            thread_id,
+            phase: phase.into(),
+            actor: Some("clock".into()),
+            deliveries: Vec::new(),
+        });
+    }
+    events
 }
 
 async fn run_serve(
@@ -547,18 +616,9 @@ async fn run_serve(
         loop {
             tick.tick().await;
             let now = now_secs();
-            match sweep_state.store.lock() {
+            let events = match sweep_state.store.lock() {
                 Ok(mut s) => {
-                    match s.sweep_due_detailed(now) {
-                        Ok(report) => {
-                            for (thread_id, err) in report.errors {
-                                tracing::warn!(thread_id = %thread_id, error = %err, "lease sweep skipped failing thread");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("lease sweep query failed: {e}");
-                        }
-                    }
+                    let events = sweep_thread_events(&mut s, now);
                     match s.sweep_expired_trash(now) {
                         Ok(trash_report) => {
                             if !trash_report.purged_threads.is_empty()
@@ -575,10 +635,17 @@ async fn run_serve(
                             tracing::error!("expired trash sweep failed: {e}");
                         }
                     }
+                    events
                 }
                 Err(e) => {
                     tracing::error!("lease sweeper failed to lock store mutex: {e}");
+                    Vec::new()
                 }
+            };
+            // Publishing persists the sequence under the same store lock. One
+            // journal entry reaches both /api/events and /api/wait.
+            for event in events {
+                sweep_state.event_journal.publish(event, now);
             }
             let _ = sweep_state.sweep_liveness(now).await;
         }
@@ -600,6 +667,7 @@ async fn run_serve(
     }
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let bind_addr = listener.local_addr()?;
     match (mode, active_unix_socket) {
         (ServeMode::Local, Some(sock)) => {
             println!(
@@ -805,7 +873,7 @@ async fn run_thread_cmd(
     bearer: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
-        ThreadCmd::List { phase } => {
+        ThreadCmd::List(ThreadListArgs { phase }) => {
             let path = match phase {
                 Some(p) => format!("/api/threads?phase={}", url_encode(&p)),
                 None => "/api/threads".to_string(),
@@ -823,7 +891,11 @@ async fn run_thread_cmd(
                             || t.get("slug").and_then(|v| v.as_str()) == Some(id.as_str())
                     })
                 })
-                .ok_or_else(|| format!("thread `{id}` not found"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "thread `{id}` not found; run `postbox thread list` to check the ID or slug"
+                    )
+                })?;
             print_json(found)?;
         }
         ThreadCmd::Create {

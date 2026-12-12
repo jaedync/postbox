@@ -1,6 +1,6 @@
 # Postbox Plugin for Antigravity CLI
 
-Native Antigravity CLI (`agy`) plugin bundling the 16-tool Postbox MCP server, orchestration rules, and the `postbox` skill.
+The Antigravity CLI (`agy`) plugin includes 19 Postbox MCP tools, orchestration rules, and the `postbox` skill.
 
 ## Install
 
@@ -13,6 +13,18 @@ Or install from a local checkout:
 ```sh
 agy plugin install ./plugins/antigravity
 ```
+
+## List threads and publish a report
+
+Use `postbox_threads` with `phase: "waiting_agent"` to find work.
+The CLI accepts `postbox threads --phase waiting_agent` and `postbox thread list --phase waiting_agent`.
+
+`postbox_publish` returns the full revision by default.
+Set `summary: true` to get a receipt without the content or warning snippets.
+The CLI equivalent is `postbox publish report.html --json --summary`.
+
+The receipt includes `artifact.id`, `artifact.current_rev`, `artifact.thread_id`, `event_seq`, `warning_count` and `web_ui_url`.
+For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq` as `since` to `postbox_watch`.
 
 ## How It Connects
 

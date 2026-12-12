@@ -239,7 +239,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "postbox_threads",
     description:
-      "List durable Postbox threads, optionally filtered by GTD bucket (inbox, working, waiting_agent, snoozed, settled, or all).",
+      "List Postbox threads by bucket or phase. To create a thread or reply, use postbox_post.",
     inputSchema: {
       type: "object",
       properties: {
@@ -266,7 +266,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "postbox_publish",
     description:
-      "Publish a Markdown, HTML, Form, Diff, Gallery, Dashboard, Motion, or Card artifact through Postbox's security scanner.",
+      "Publish an artifact through the Postbox security scanner. Set summary to true to omit the content from the response.",
     inputSchema: {
       type: "object",
       properties: {
@@ -287,6 +287,10 @@ export const TOOL_DEFINITIONS = Object.freeze([
         artifact_id: { type: "string", description: "Optional existing artifact ID for a new revision." },
         private: { type: "boolean", description: "Mark artifact private (default: true; kept for backward compatibility)." },
         allow_infra: { type: "boolean", description: "Allow private infra warnings (default: false)." },
+        summary: {
+          type: "boolean",
+          description: "Return only artifact metadata, event_seq, warning_count and web_ui_url (default: false).",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -602,6 +606,7 @@ export function validateToolArgs(name, rawArgs) {
         artifact_id: optionalString(args, "artifact_id"),
         private: optionalBool(args, "private", true),
         allow_infra: optionalBool(args, "allow_infra", false),
+        summary: optionalBool(args, "summary", false),
       };
     }
 
@@ -1061,6 +1066,11 @@ export function formatEventSummary(ev) {
       if (!lines.length) lines.push('- (empty)');
       return [header, ...lines].join("\n");
     }
+    case "thread_state_changed": {
+      const threadId = nonEmptyText(ev?.thread_id) ?? "?";
+      const phase = nonEmptyText(ev?.phase) ?? "?";
+      return `Thread ${threadId} moved to ${phase} [#${seq}]`;
+    }
     case "thread_reply": {
       const sender = formatSenderLabel(ev);
       const threadId = nonEmptyText(ev?.thread_id) ?? "?";
@@ -1155,6 +1165,26 @@ function buildWebUiUrl(baseUrl, { thread_id, artifact_id } = {}) {
     return `${root}/#/thread/${encodeURIComponent(thread_id)}`;
   }
   return root;
+}
+
+// Match `postbox publish --json --summary`. Do not forward revision content,
+// warning snippets, or unknown fields from a newer server.
+function publishSummary(data) {
+  const { id, kind, title, private: isPrivate, current_rev, server_rev, thread_id } = data?.artifact ?? {};
+  if (
+    !nonEmptyText(id) || !VALID_ARTIFACT_KINDS.has(kind) || !nonEmptyText(title) ||
+    typeof isPrivate !== "boolean" || (thread_id != null && !nonEmptyText(thread_id)) ||
+    !Number.isSafeInteger(current_rev) || current_rev < 1 ||
+    !Number.isSafeInteger(server_rev) || server_rev < 0 ||
+    !Number.isSafeInteger(data.event_seq) || data.event_seq < 0 || !Array.isArray(data.warnings)
+  ) {
+    throw new Error("Invalid publish metadata from the server. Check the inbox before publishing again.");
+  }
+  return {
+    artifact: { id, kind, title, private: isPrivate, current_rev, server_rev, thread_id: thread_id ?? null },
+    event_seq: data.event_seq,
+    warning_count: data.warnings.length,
+  };
 }
 
 function toolJson(data) {
@@ -1289,10 +1319,10 @@ async function executeTool(name, validated, conn, session = null) {
         routePath: "/api/artifacts",
         body: reqBody,
       });
-      const artifactId = resp.data?.artifact?.id;
+      const result = validated.summary ? publishSummary(resp.data) : resp.data;
       return toolJson({
-        ...resp.data,
-        web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: artifactId }),
+        ...result,
+        web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: result?.artifact?.id }),
       });
     }
 
@@ -2001,7 +2031,10 @@ export function createMcpRequestHandler(options = {}) {
       case "tools/call": {
         const toolName = msg.params?.name;
         if (typeof toolName !== "string" || !KNOWN_TOOLS.has(toolName)) {
-          return fail(-32602, `Unknown tool: ${String(toolName)}`);
+          const hint = toolName === "postbox_thread"
+            ? ". Use postbox_threads to list threads or postbox_post to create a thread or reply."
+            : "";
+          return fail(-32602, `Unknown tool: ${String(toolName)}${hint}`);
         }
         let validated;
         try {
