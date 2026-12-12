@@ -618,6 +618,7 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
         .issue_token(&Principal::Agent { id: "alpha@machine-a".into() }, "fed-a", 1)
         .unwrap();
     let state_a = AppState::new(store_a);
+    let origin = Arc::clone(&state_a);
 
     let mut store_b = Store::open(dir_b.path().join("b.db"), Config::default()).unwrap();
     let human_b = store_b
@@ -791,6 +792,25 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
     let ask_json: serde_json::Value = serde_json::from_str(&ask_resp.body).unwrap();
     assert_eq!(ask_json["correlation_id"], "corr-live-101");
     assert_eq!(ask_json["reply"], "cluster healthy: 4/4 nodes");
+    let activity = origin
+        .store
+        .lock()
+        .unwrap()
+        .query_activity(postbox_store::ActivityFilter::default())
+        .unwrap();
+    assert_eq!(activity.conversations[0].pending_asks, 0);
+    let rows = activity
+        .items
+        .iter()
+        .filter(|row| row.correlation_id.as_deref() == Some("corr-live-101"))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.status == postbox_store::ActivityStatus::Replied)
+    );
+    assert_eq!(rows[0].kind, postbox_store::ActivityKind::Reply);
+    assert_eq!(rows[0].body, ask_json["reply"]);
 
     // 2. Unauthenticated federation forward must fail with 401.
     let unauth_fwd = http_request(

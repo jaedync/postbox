@@ -155,17 +155,18 @@ fn record_reply_activity(
 ) {
     let from_handle = state.resolve_peer_handle(from_peer, "agent", at);
     let activity_key = resolve_sender_activity_key(state, principal, from_peer);
-    if let Ok(mut store) = state.store.lock() {
-        let _ = store.complete_ask_activity(
-            correlation_id,
-            from_peer,
-            &from_handle,
-            reply_body,
-            latency_ms,
-            at,
-        );
-        let _ = store.record_principal_activity(&activity_key, at);
+    let activity = postbox_store::PeerActivity::Reply {
+        correlation_id,
+        peer: from_peer,
+        handle: &from_handle,
+        body: reply_body,
+        latency_ms: Some(latency_ms),
+    };
+    let mut store = state.store.lock().expect("store mutex poisoned");
+    if let Err(err) = store.record_peer_activity(&activity_key, activity, at) {
+        tracing::warn!(error = %err, "cannot record forwarded reply");
     }
+    drop(store);
     state.broadcast_peer_activity_for(None, Some(from_handle), at);
 }
 
@@ -415,19 +416,7 @@ pub(super) async fn peer_ask(
             reply_endpoint,
             reply_token: None,
         };
-        if let Err(err) = post_forward_envelope(
-            &target.endpoint,
-            target.bearer_token.as_deref(),
-            &envelope,
-            "ask",
-        )
-        .await
-        {
-            let _ = state
-                .liveness
-                .fail_ask(&correlation_id, AskFailureReason::Cancelled, now_secs());
-            return Err(map_text_err(err));
-        }
+        // The remote peer can reply before the forward request returns.
         record_peer_traffic_event(
             &state,
             &principal,
@@ -443,6 +432,26 @@ pub(super) async fn peer_ask(
                 at,
             },
         );
+        if let Err(err) = post_forward_envelope(
+            &target.endpoint,
+            target.bearer_token.as_deref(),
+            &envelope,
+            "ask",
+        )
+        .await
+        {
+            let failed_at = now_secs();
+            if let Some(ev) =
+                state
+                    .liveness
+                    .fail_ask(&correlation_id, AskFailureReason::Cancelled, failed_at)
+            {
+                state.publish_ask_failed(ev.ask_id, ev.asker, ev.target, &ev.reason, failed_at);
+                return Err(map_text_err(err));
+            }
+            // A concurrent reply or timeout already resolved the registered ask.
+            tracing::warn!(status = %err.0, "forward request failed after ask resolution");
+        }
     } else {
         let msg = RelayMessage {
             id: Uuid::now_v7().to_string(),

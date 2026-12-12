@@ -6,15 +6,14 @@ use axum::Json;
 use postbox_core::{Principal, SubMode, Target, ThreadState};
 use uuid::Uuid;
 
-use crate::events::ResponseEventKind;
 use crate::{now_secs, AppState, HubEvent};
 
 use super::peers::deliver_local_message;
 use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
-    allow_local_federation, lock_inner, require_relay_principal, validate_endpoint,
-    validate_identifier, validate_text_body,
+    allow_local_federation, lock_inner, require_relay_principal, resolve_peer_effective_key,
+    validate_endpoint, validate_identifier, validate_text_body,
 };
 
 pub(super) async fn federation_forward(
@@ -215,18 +214,13 @@ async fn forward_peer_reply(
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     validate_text_body(&text, "text")?;
     let at = now_secs();
-    if state
-        .liveness
-        .complete_reply(&correlation_id, from.clone(), text.clone(), at)
+    if let Some(latency_ms) =
+        state
+            .liveness
+            .complete_reply_with_latency(&correlation_id, from.clone(), text.clone(), at)
     {
-        state.event_journal.publish(
-            ResponseEventKind::AskReplied {
-                ask_id: correlation_id.clone(),
-                from,
-                reply: text,
-            },
-            at,
-        );
+        let sender = resolve_peer_effective_key(state, &from).unwrap_or_else(|| from.clone());
+        state.record_local_reply(&sender, &correlation_id, &from, &text, Some(latency_ms), at);
         let _ = state.events.send(HubEvent {
             kind: "federation_peer_reply".into(),
             thread_id: None,
