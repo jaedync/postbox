@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{now_secs, AppState, HubEvent};
 
-use super::peers::deliver_local_message;
+use super::peers::{deliver_local_message, enqueue_local_message};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
@@ -185,8 +185,10 @@ async fn forward_peer_ask(
         kind: "ask".into(),
         at: now,
     };
-    let event = deliver_local_message(state, msg).await?;
+    let mut broker = state.broker.lock().await;
+    let event = enqueue_local_message(state, &mut broker, msg)?;
     state.event_journal.publish(event, now);
+    drop(broker);
     let _ = state.events.send(HubEvent {
         kind: "federation_peer_ask".into(),
         thread_id: None,

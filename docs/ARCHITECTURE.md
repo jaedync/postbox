@@ -49,6 +49,10 @@ Every thread transition runs inside a `BEGIN IMMEDIATE` transaction so concurren
 An FTS5 virtual table (`fts_search`) indexes thread titles and message bodies for fast search.
 
 The journal retains at most 2,048 events and 16 MiB of event JSON. It commits each replay row and the sequence counter together.
+For local peer messages and replies, the same transaction records the activity and the time of the last action.
+If the activity write fails, the server logs the error and retries the journal write separately.
+The server publishes an ask before either inbox can return it to a caller.
+For a remote ask, the origin records the pending status before it sends the request.
 On restart, the daemon loads the retained events in order. Permanent purge removes linked payloads from SQLite and memory.
 The live stream reports a gap when the cursor predates the retained window. See [replay and cursors](HARNESSES.md#http-subscription-endpoints).
 

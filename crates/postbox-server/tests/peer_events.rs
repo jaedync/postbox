@@ -22,12 +22,16 @@ struct Hub {
 
 impl Hub {
     fn new() -> Self {
+        Self::with_journal(EventJournal::with_capacity(3))
+    }
+
+    fn with_journal(journal: EventJournal) -> Self {
         let mut store = Store::open_in_memory(Default::default()).unwrap();
         let token = store
             .issue_token(&Principal::Human { id: "test".into() }, "test", 1)
             .unwrap();
         let mut state = AppState::new(store);
-        Arc::get_mut(&mut state).unwrap().event_journal = EventJournal::with_capacity(3);
+        Arc::get_mut(&mut state).unwrap().event_journal = journal;
         let app = router(Arc::clone(&state));
         Self { state, app, token }
     }
@@ -183,6 +187,79 @@ async fn idle_sse_disconnect_releases_its_ask_watcher_without_another_publicatio
     })
     .await
     .expect("idle stream left a watcher behind");
+}
+
+// Try a real inbox poll at the last instant before an ask becomes replayable.
+// If it succeeds, a responder can finish before the pending record exists.
+#[derive(Default)]
+struct PollDuringPublish(std::sync::OnceLock<std::sync::Weak<AppState>>);
+
+impl postbox_server::events::EventSeqPersister for PollDuringPublish {
+    fn persist_seq(&self, seq: u64, _: u64) -> Result<(), String> {
+        use futures::FutureExt;
+        assert_eq!(seq, 1);
+        let state = self.0.get().unwrap().upgrade().unwrap();
+        let poll = state.handle_rpc(RpcRequest::PollInbox {
+            peer: "worker".into(),
+        });
+        if let Some(response) = poll.now_or_never() {
+            assert!(
+                matches!(response, RpcResponse::Ok { messages: Some(m), .. } if m.is_empty()),
+                "the worker can read the ask before publication"
+            );
+        }
+        Ok(())
+    }
+}
+
+async fn pending_ask_hub() -> Hub {
+    let probe = Arc::new(PollDuringPublish::default());
+    let hub = Hub::with_journal(EventJournal::with_persistence(3, 0, Some(probe.clone())));
+    probe.0.set(Arc::downgrade(&hub.state)).unwrap();
+    let registered = hub
+        .state
+        .handle_rpc(RpcRequest::Register {
+            id: "worker@local".into(),
+            name: "worker".into(),
+            machine: "local".into(),
+            cwd: ".".into(),
+        })
+        .await;
+    assert!(matches!(registered, RpcResponse::Ok { .. }));
+    hub
+}
+
+async fn confirm_pending_ask(hub: &Hub) {
+    assert_eq!(hub.state.event_journal.head_seq(), 1);
+    let response = hub
+        .state
+        .handle_rpc(RpcRequest::PollInbox {
+            peer: "worker".into(),
+        })
+        .await;
+    assert!(matches!(response, RpcResponse::Ok { messages: Some(m), .. }
+        if m.len() == 1 && m[0].ask_id.is_some()));
+}
+
+#[tokio::test]
+async fn rpc_ask_is_not_pollable_before_publication() {
+    let hub = pending_ask_hub().await;
+    let mut ask = Box::pin(hub.state.handle_rpc(RpcRequest::Ask {
+        from: "origin".into(),
+        to: "worker".into(),
+        text: "ready?".into(),
+        timeout_ms: 10000,
+    }));
+    assert!(futures::poll!(&mut ask).is_pending());
+    confirm_pending_ask(&hub).await;
+}
+
+#[tokio::test]
+async fn http_ask_is_not_pollable_before_publication() {
+    let hub = pending_ask_hub().await;
+    let body = json!({"from":"origin", "to":"worker@local", "text":"ready?", "wait":false});
+    hub.json("/api/peers/ask", Some(body), 202).await;
+    confirm_pending_ask(&hub).await;
 }
 
 #[tokio::test]

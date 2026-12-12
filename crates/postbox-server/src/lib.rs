@@ -470,21 +470,6 @@ impl AppState {
                     };
                 }
 
-                {
-                    let mut b = self.broker.lock().await;
-                    b.push_inbox(
-                        to.clone(),
-                        PeerMessage {
-                            id: ask_id.clone(),
-                            from: from.clone(),
-                            to: to.clone(),
-                            text: text.clone(),
-                            thread_id: None,
-                            ask_id: Some(ask_id.clone()),
-                            at,
-                        },
-                    );
-                }
                 let from_handle = self.resolve_peer_handle(&from, "agent", at);
                 let to_handle = self.resolve_peer_handle(&to, "agent", at);
                 let activity_key = federation::resolve_peer_effective_key(self, &from)
@@ -503,6 +488,20 @@ impl AppState {
                     latency_ms: None,
                     created_at: at,
                 };
+                // Keep the pending record and ask event ahead of any polled reply.
+                let mut b = self.broker.lock().await;
+                b.push_inbox(
+                    to.clone(),
+                    PeerMessage {
+                        id: ask_id.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        text: text.clone(),
+                        thread_id: None,
+                        ask_id: Some(ask_id.clone()),
+                        at,
+                    },
+                );
                 let event = events::ResponseEventKind::PeerMessage {
                     message_id: ask_id.clone(),
                     from,
@@ -512,6 +511,7 @@ impl AppState {
                     ask_id: Some(ask_id.clone()),
                 };
                 self.record_peer_traffic(&activity_key, activity, Some(event));
+                drop(b);
                 match tokio::time::timeout(Duration::from_millis(clamped_ms), rx).await {
                     Ok(Ok(liveness::AskResolution::Replied { text, .. })) => RpcResponse::Ok {
                         event_seq: None,

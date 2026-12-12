@@ -18,7 +18,7 @@ use crate::liveness::{
 use crate::{now_secs, AppState, HubEvent};
 
 use super::http_client::http_request;
-use super::peers::{InboxTransport, deliver_local_message, drain_inboxes};
+use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
 use super::types::{ForwardEnvelope, RelayMessage};
 use super::validation::{
     allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
@@ -463,7 +463,8 @@ pub(super) async fn peer_ask(
             kind: "ask".into(),
             at,
         };
-        let event = match deliver_local_message(&state, msg).await {
+        let mut broker = state.broker.lock().await;
+        let event = match enqueue_local_message(&state, &mut broker, msg) {
             Ok(event) => event,
             Err(err) => {
                 let _ = state
@@ -487,6 +488,7 @@ pub(super) async fn peer_ask(
                 at,
             },
         );
+        drop(broker);
         let _ = state.events.send(HubEvent {
             kind: "peer_ask".into(),
             thread_id: None,

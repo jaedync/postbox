@@ -190,6 +190,17 @@ pub(super) async fn deliver_local_message(
     state: &AppState,
     msg: RelayMessage,
 ) -> Result<ResponseEventKind, (StatusCode, String)> {
+    let mut broker = state.broker.lock().await;
+    enqueue_local_message(state, &mut broker, msg)
+}
+
+/// For asks, keep the broker guard until publication. A responder must not
+/// poll either inbox before the pending ask is in the journal.
+pub(super) fn enqueue_local_message(
+    state: &AppState,
+    b: &mut crate::LocalBroker,
+    msg: RelayMessage,
+) -> Result<ResponseEventKind, (StatusCode, String)> {
     let ask_id = (msg.kind == "ask").then(|| msg.correlation_id.clone());
     let event = ResponseEventKind::PeerMessage {
         message_id: msg.id.clone(),
@@ -199,7 +210,6 @@ pub(super) async fn deliver_local_message(
         thread_id: msg.thread_id.clone(),
         ask_id: ask_id.clone(),
     };
-    let mut b = state.broker.lock().await;
     let mut inner = lock_inner(state)?;
     inner.push_inbox(msg.to.clone(), msg.clone());
     if let Some((short_name, _)) = msg.to.split_once('@')
