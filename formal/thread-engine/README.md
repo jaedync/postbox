@@ -1,53 +1,134 @@
-# Formal Verification: Postbox Thread Engine
+# Thread engine verification
 
-## Target, Promise, and Harm
+A thread can have one active lease. A new request for human approval must not inherit a previous answer. A repeated settle must not commit twice.
 
-- **Target:** `crates/postbox-core/src/machine.rs` (`ThreadState`, `Principal`, `SubMode`, `Command`, `apply`).
-- **Promise:** At most one agent holds an active `Working` claim lease on a thread; only a server-verified `human` principal (`via: human`) can satisfy a pending approval gate; agent-to-agent handoffs never self-wake and stay within the hop budget; and expired leases or snoozed threads recover cleanly with no orphaned fields.
-- **Harm if broken:** Two agents execute duplicate work on one thread, an agent bypasses a human approval gate, or subscribed agents enter an infinite reply storm that drains API quota.
-- **Tool:** Quint `0.33.1` with TLC exhaustive state-space exploration (`fv.mjs check`) plus MBT trace generation (`fv.mjs traces`) replayed step-by-step by Rust (`crates/postbox-core/tests/formal_conformance.rs`).
+These rules interact. A handoff can move a pending gate to another worker. An answer can arrive while that worker holds a lease. A mistake can cause duplicate work, a stale approval, or a lost handoff.
 
-## Properties Checked
+[Quint](postbox.qnt) specifies the transitions. TLC checks every reachable state within the bounds below. The [Rust replay](../../crates/postbox-core/tests/formal_conformance.rs) checks generated examples against `postbox_core::apply`. It does not exhaustively verify the Rust implementation.
 
-1. **`claimExclusivity`:** At most one agent holds `Working`, its `lease_until > clock`, and non-`Working` states have empty `owner` and `lease_until == 0`.
-2. **`humanAuthorityOnly`:** `approved_by` is either empty or `"human"`, and no `Settled` thread has `approval_pending == true`.
-3. **`noStaleConsent`:** A pending gate never carries `approved_by` from an earlier gate. `agentAskHuman` clears consent, `humanAnswer` (plain answer or decline) closes the gate without consent, and `humanSettle` never grants consent. Only `humanApprove` stamps `approved_by`. `humanRevoke` withdraws consent after a later decline on the approved request. The scope rule (which form answer may decide which gate) lives in `crates/postbox-store` and `crates/postbox-server` and is covered by `crates/postbox-server/tests/consent_semantics.rs`, not by this model.
-4. **`antiStormBounded`:** `self_wakes == 0`, `hop_count <= MAX_HOPS`, and each agent receives at most `MAX_WAKES` wakeups.
-5. **`stateConsistency`:** Every closed phase carries valid associated fields (`target` only in `waiting_agent`, `wake_at > clock` only in `snoozed`).
+## Seven safety checks
 
-## Bounds and What They Leave Out
+| Invariant | Requirement |
+|---|---|
+| `claimExclusivity` | Only a matching agent can claim a waiting thread. Only the owner can change an active lease through an agent command. A working thread has a future deadline. Other phases have no lease. |
+| `humanAuthorityOnly` | Only `Principal::Human` (`via: human`) can clear a pending gate. Only explicit approval sets `approved_by: "human"`. A fresh ask removes that stamp. No settled thread or stamped gate can remain pending. |
+| `antiStormBounded` | An agent cannot wake itself. The hop count and each agent's wake count stay within their limits. |
+| `stateConsistency` | Only `WaitingAgent` has a target. Only `Snoozed` has a wake time, which must be in the future. An error cannot change the record. |
+| `postPreservesThread` | A message post leaves the coordination record unchanged, including its clock, gate and lease. |
+| `settleIdempotent` | A retry leaves the complete record unchanged. Human retries return `InvalidState`. Agent retries return `NotActiveOwner`. Neither returns an outcome to commit. |
+| `answersRouted` | An in-scope answer closes a pending gate. A decline cannot grant consent. The result must follow the routing and counter rules below. |
 
-- **Bounds:** `AGENTS = {"a1", "a2"}`, `SUB_MODES = {"wake", "digest", "silent"}`, `LEASE_TTL = 2`, `MAX_CLOCK = 3`, `MAX_HOPS = 2`, `MAX_WAKES = 3`.
-- **Left out:** Larger agent populations (covered separately by the 5-agent concurrent Tokio integration test in `crates/postbox-server/tests/integration.rs` and 1,000-sequence randomized fuzz tests in `crates/postbox-core/src/machine.rs`), SQLite lock contention across processes (covered by `BEGIN IMMEDIATE` transactions in `crates/postbox-store`), and temporal liveness under unfair scheduling.
+A repeated settle must return `Err`, not an unchanged `Ok`. The store writes every successful outcome and adds an audit entry. The server publishes a state event after success. See `crates/postbox-store/src/lib.rs:721-744` and `crates/postbox-server/src/lib.rs:1050-1105`.
 
-## TLC Exhaustive Verification and Mutant Results
+Unless noted, server and store line numbers refer to `2d07800`. Core line numbers refer to the checked revision in `fv.json`.
 
-| Check | Expected | Result |
-|---|---|---|
-| `faithful` | `pass` | `pass` (all 5 invariants hold across every reachable state within bounds) |
-| `mutant-skip-cas-claim` | `violates claimExclusivity` | `violates claimExclusivity` |
-| `mutant-agent-settles-pending-approval` | `violates humanAuthorityOnly` | `violates humanAuthorityOnly` |
-| `mutant-reask-keeps-stale-consent` | `violates noStaleConsent` | `violates noStaleConsent` |
-| `mutant-allow-self-wake` | `violates antiStormBounded` | `violates antiStormBounded` |
-| `mutant-skip-hop-cap` | `violates antiStormBounded` | `violates antiStormBounded` |
-| `mutant-keep-owner-on-expire` | `violates claimExclusivity` | `violates claimExclusivity` |
-| `mutant-keep-wake-on-snooze-end` | `violates stateConsistency` | `violates stateConsistency` |
+## Scope and assumptions
 
-- **Findings:** `0` defects in the clean state-machine design.
-- **Survivors:** `0`. Every invariant is broken by at least one model mutant.
+- Start with **one fresh thread**. `POST /api/threads` selects `Inbox` or `WaitingAgent` for `any`, `a1` or `a2`. The fixture starts at clock zero. Both agents subscribe in `Wake` mode. Each can switch to `Digest` or `Silent`.
+- `thread post` appends a message to an existing thread. It does not run a command. The replay projects only its effect on `ThreadRecord`. The standalone [store probe](store_probe.rs) checks real message writes in all five phases with synthetic human and agent authors.
+- Each step models a call to `apply`, a message post or the answer composition below. The model includes successful commands, busy and mistargeted claims, a blocked owner settle and both settle retries. Other invalid inputs are outside the model. The replay also checks stale owners against renew, handoff, ask and settle.
+- `AgentAskHuman` opens a new gate in `Inbox`. Handoff, snooze, wake, expiry and claim preserve it. A human can also resolve it directly with approve, answer or settle. Only approval grants consent. The model starts with typed actors. It does not check how the server obtains those actors.
+- `LEASE_TTL = 2`, `MAX_CLOCK = 5`. Ticks advance by one. Claims and renewals must fit the clock bound. This allows renewal, expiry, a second claim and another expiry. A snooze lasts one tick. The Rust property test also uses longer snoozes and clock jumps.
+- `MAX_HOPS = 2`, `MAX_WAKES = 3`. A wake beyond the hop limit becomes a digest. Digest counters saturate, but a digest can still be emitted. Human handoffs reset hops, not the per-agent budgets.
 
-## Conformance Replay and Real Code Mutation Checks
+### What `form_answered` means here
 
-- **Traces:** `204` ITF traces (`200` random up to 25 steps + `4` witnesses covering lease expiry, snooze wake, human approval, and hop-cap downgrade to digest) in `traces.itf.jsonl.gz`.
-- **Real Rust mutations proven to fail `formal_conformance`:**
-  1. `M1-allow-self-wake` (disabling `sender_agent == Some(peer)` filter) -> caught.
-  2. `M2-skip-hop-cap` (forcing `can_wake_hop = true`) -> caught via `witnessHopCapReached`.
-  3. `M3-keep-lease-on-expire` (disabling lease expiry in `Tick`) -> caught.
-  4. `M4-keep-snooze-on-wake` (disabling snooze wake in `Tick`) -> caught.
+The model assumes one current, linked form revision. The server checks the revision and the scope before these transitions.
+The [test adapter](../../crates/postbox-core/tests/support/mod.rs) follows `post_answers` in `crates/postbox-server/src/artifacts_api.rs`.
+The [server tests](../../crates/postbox-server/tests/consent_semantics.rs) cover incomplete answers, old forms and revision checks.
 
-## Commands
+1. For a complete, revision-bound confirmation (`Accept`), run `HumanApprove` on the pending gate.
+2. For a plain answer or a decline (`Decline`), run `HumanAnswer` on the pending gate. This closes it without consent.
+3. A later decline on the approved revision runs `HumanRevoke`. This removes the approval stamp.
+4. Route a closed request or an inbox answer to `any`. A live lease prevents the handoff unless approval first settles the thread.
+
+Routing does **not** promise a wake. For example, three human handoffs to `any` exhaust both wake budgets. The next inbox answer still returns the thread to `WaitingAgent` without a `DeliveryEvent`.
+
+The two commands use the same logical clock. Real `Store::apply_command` can tick before a command when time advances. An error discards that implicit tick. The probe checks selected examples, not all store interleavings.
+
+The model does not select the current form, match revisions, or exclude stale answers. It does not check SQL atomicity across commands, crash recovery, delivery stages, the event journal, transport or eventual pickup. The drift check covers the core and replay adapters, not the server or store.
+
+## Findings on the previous code
+
+### A second request kept an old approval stamp
+
+1. Claim a thread and ask a human.
+2. Approve the request and hand the thread back to the agent.
+3. Claim again and ask again.
+
+At `2d07800`, the Rust record had both `pending: true` and `approved_by: "human"`. The old model allowed the same result. TLC found this sequence at depth 7 when the stronger check ran on that model. The pending flag still blocked agent settlement.
+
+`AgentAskHuman` now clears the old stamp. This prevents new contradictions. It does not migrate records that already contain both values.
+
+### A lease could start with no remaining time
+
+1. Use a zero lease duration, or advance the clock to `u64::MAX`.
+2. Claim a waiting thread.
+
+Rust returned `Working` with a deadline equal to its clock. It now returns `NotClaimable`. If saturation still gives a future deadline, the claim succeeds. These arithmetic boundaries have a direct Rust regression test, not a TLC proof.
+
+## Verification record
+
+### TLC search
+
+| Model | Clock | Safety checks | Generated states | Distinct states | Depth |
+|---|---:|---:|---:|---:|---:|
+| `2d07800` | 0 through 3 | 4 | 29,439,469 | 2,428,146 | 29 |
+| `e1518b0` | 0 through 5 | 7 | 48,022,086 | 2,404,181 | 26 |
+
+Both searches passed their stated checks. State counts include more than the Rust record. The previous model kept permanent flags for past witness events. The current model keeps short observations and typed replies. It also excludes the stale stamp. The counts do not measure relative coverage.
+
+The [manifest](fv.json) defines each mutant as a single change to the model. All 19 checks gave the expected result. The unmodified model passed. Each of the 18 mutants violated the named invariant. The table omits the `mutant-` prefix.
+
+| Invariant | Mutants |
+|---|---|
+| `claimExclusivity` | `skip-cas-claim`, `ignore-claim-target`, `foreign-settle`, `keep-owner-on-expire` |
+| `humanAuthorityOnly` | `agent-settles-pending-approval`, `claim-drops-gate`, `stale-approval`, `settle-grants-consent`, `retain-revoked-consent`, `answer-grants-consent` |
+| `antiStormBounded` | `allow-self-wake`, `skip-hop-cap` |
+| `stateConsistency` | `keep-wake-on-snooze-end` |
+| `postPreservesThread` | `post-clears-gate` |
+| `settleIdempotent` | `commit-human-retry`, `commit-agent-retry` |
+| `answersRouted` | `drop-answer-handoff`, `approve-declined-answer` |
+
+### Rust replay
+
+- Quint generated 200 random traces and 19 witnesses with seed `0x5eed`, up to 25 steps each. The 219 traces cover all four openings and all 16 actions.
+- Rust matched 5,250 steps: 4,590 successful results and 660 refusals. These include 111 `NotClaimable`, 274 `NotActiveOwner`, 273 `InvalidState` and two `ApprovalPending`.
+- Each step checks the typed reply and all record fields. For a success, the replay also checks deliveries. It verifies each witness against the last Rust transition, not just its label.
+- Separate witnesses cover approval, a plain answer, a decline and withdrawal of consent.
+
+[Workflow properties](../../crates/postbox-core/tests/workflow.rs) use five synthetic agents, 256 sequences of 100 valid steps and seed `0x50175eed`. They include 296 accepts and 274 declines with pending gates. The original 1,000 mixed sequences remain in `machine.rs`.
+
+### Earlier mutation checks on Rust before consent separation
+
+Each change ran alone in a temporary copy. The replay detected 15 changes to core code and three to the test adapters. They included the 15 model variants and three more owner checks for renew, handoff and ask. For the two expiry mutants, Rust delayed the deadline check by one tick. Its enum cannot retain a field from another phase.
+
+The replay also rejected a changed reply, a changed record after refusal and two swapped witness labels. It did not detect removal of the zero-duration guard. The fixed model lifetime and small clock exclude those inputs. The direct lease boundary test detected that change. The original code and traces passed again after restoration.
+
+## Run the checks
+
+Use Quint 0.33.1 and the `fv.mjs` runner from the `formal-verification` skill. Set `FV_MJS` to the runner path. Run these commands from the repository root.
 
 ```sh
-quint verify --invariant=inv formal/thread-engine/postbox.qnt
-cargo test --offline --workspace
+node "$FV_MJS" check formal/thread-engine
+node "$FV_MJS" check formal/thread-engine --only mutant-stale-approval --trace
+node "$FV_MJS" traces formal/thread-engine
+cargo test --offline -p postbox-core -- --nocapture
+cargo clippy --offline -p postbox-core --all-targets -- -D warnings
+node "$FV_MJS" drift formal/thread-engine
+```
+
+The checked-in traces suffice for `cargo test`. The store probe uses in-memory SQLite. Compile it separately to avoid a dependency from the core back to the store. Use Bash:
+
+```bash
+cargo build --offline -p postbox-core -p postbox-store
+out="${CARGO_TARGET_DIR:-target}/debug"
+search=()
+for dir in "$out/deps" "$out"/build/*/*/out; do
+  [[ ! -d "$dir" ]] || search+=(-L "dependency=$dir")
+done
+rustc --edition=2024 -D warnings --test formal/thread-engine/store_probe.rs \
+  "${search[@]}" --extern "postbox_core=$out/libpostbox_core.rlib" \
+  --extern "postbox_store=$out/libpostbox_store.rlib" -o "$out/store-probe"
+"$out/store-probe"
 ```

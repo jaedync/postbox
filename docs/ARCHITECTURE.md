@@ -17,15 +17,19 @@ The code avoids loose booleans and untyped string flags.
 
 ## Formal Verification
 
-The thread engine mirrors `formal/thread-engine/postbox.qnt` one-to-one.
-TLC checks four safety invariants across every reachable state within model bounds:
+The [Quint model](../formal/thread-engine/README.md) covers one thread, two agents, a human and a bounded clock.
+TLC checked seven safety invariants across 2,321,822 reachable model states:
 
 - `claimExclusivity`: at most one agent holds an active `Working` lease on a thread.
 - `humanAuthorityOnly`: only a server-verified `Principal::Human` (`via: human`) satisfies an approval gate.
 - `antiStormBounded`: handoffs never self-wake, stay within `max_hops`, and bound per-agent wakeups.
 - `stateConsistency`: every thread phase carries only the fields valid for that phase.
+- `postPreservesThread`: appending a message leaves the coordination record unchanged.
+- `settleIdempotent`: a repeated settle returns an error without a second commit.
+- `answersRouted`: an answer to the active form preserves a pending gate on decline and follows the handoff rules.
 
-Conformance tests in `crates/postbox-core/tests/formal_conformance.rs` replay 204 Quint traces directly against the Rust transition function.
+The Rust tests replay 217 traces with 5,194 steps against the core and the form adapter.
+The model starts with typed actors. Separate integration tests cover requests, journal replay and delivery receipts.
 
 ## Dual Transport
 
@@ -33,7 +37,7 @@ Postbox serves two transports from one process and one shared state:
 
 1. **Local Unix domain socket (`local.sock`):**
    - Uses line-delimited JSON RPC for local agent-to-agent `ping`, `register`, `list_peers`, `send`, `ask`, and `reply`.
-   - Delivers sub-5 ms round-trip latency on the same host with zero network overhead.
+   - A local poll and an HTTP poll can refer to the same inbox. The first poll consumes the message on both paths.
 2. **HTTP and Server-Sent Events (SSE):**
    - Serves durable thread CRUD, command transitions, FTS5 search, device-code login, scoped tokens, and cross-machine peer relay.
    - Pushes real-time events on `GET /api/events` whenever a thread updates or a federated daemon forwards work.
@@ -43,6 +47,10 @@ Postbox serves two transports from one process and one shared state:
 `crates/postbox-store` stores threads, messages, answers, audit entries, and tokens in SQLite with `WAL` mode and `busy_timeout = 5000`.
 Every thread transition runs inside a `BEGIN IMMEDIATE` transaction so concurrent claim races stay atomic.
 An FTS5 virtual table (`fts_search`) indexes thread titles and message bodies for fast search.
+
+The journal retains at most 2,048 events and 16 MiB of event JSON. It commits each replay row and the sequence counter together.
+On restart, the daemon loads the retained events in order. Permanent purge removes linked payloads from SQLite and memory.
+The live stream reports a gap when the cursor predates the retained window. See [replay and cursors](HARNESSES.md#http-subscription-endpoints).
 
 ## Trust Boundaries and Scoped Tokens
 

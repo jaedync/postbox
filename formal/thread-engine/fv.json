@@ -10,7 +10,7 @@
     "settleIdempotent",
     "answersRouted"
   ],
-  "syncCommit": "a1057cc2566f264f3ae96974494418883a2d1d63",
+  "syncCommit": "e1518b0549eb935a70df6778c24e7e829889af7a",
   "covers": [
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -48,7 +48,7 @@
     {
       "name": "mutant-skip-cas-claim",
       "base": "faithful",
-      "mirrors": "machine.rs:306-320 grants another claim while Working",
+      "mirrors": "machine.rs:317-331 grants another claim while Working",
       "replace": [
         {
           "from": "if (rec.phase == WaitingAgent and (rec.target == \"any\" or rec.target == a))",
@@ -62,7 +62,7 @@
     {
       "name": "mutant-ignore-claim-target",
       "base": "faithful",
-      "mirrors": "machine.rs:307-308 omits the target match before granting a lease",
+      "mirrors": "machine.rs:318-319 omits the target match before granting a lease",
       "replace": [
         {
           "from": "rec.phase == WaitingAgent and (rec.target == \"any\" or rec.target == a)",
@@ -76,7 +76,7 @@
     {
       "name": "mutant-foreign-settle",
       "base": "faithful",
-      "mirrors": "machine.rs:371-383 omits the ownership match on a working AgentSettle",
+      "mirrors": "machine.rs:382-394 omits the ownership match on a working AgentSettle",
       "replace": [
         {
           "from": "(rec.phase == Working and rec.owner == a) or rec.phase == Settled",
@@ -90,7 +90,7 @@
     {
       "name": "mutant-agent-settles-pending-approval",
       "base": "faithful",
-      "mirrors": "machine.rs:371-378 skips the pending gate check on AgentSettle",
+      "mirrors": "machine.rs:382-389 skips the pending gate check on AgentSettle",
       "replace": [
         {
           "from": "else if (rec.approval_pending) attempt(rec, Agent(a), Settle, ApprovalPending)",
@@ -104,7 +104,7 @@
     {
       "name": "mutant-claim-drops-gate",
       "base": "faithful",
-      "mirrors": "machine.rs:309-312 resets the gate on a successful claim",
+      "mirrors": "machine.rs:320-323 resets the gate on a successful claim",
       "replace": [
         {
           "from": "phase: Working, owner: a, target: \"\",",
@@ -118,7 +118,7 @@
     {
       "name": "mutant-stale-approval",
       "base": "faithful",
-      "mirrors": "machine.rs:356-364 keeps the previous stamp when opening a new gate",
+      "mirrors": "machine.rs:367-375 keeps the previous stamp when opening a new gate",
       "replace": [
         {
           "from": "approval_pending: true, approved_by: \"\"",
@@ -132,7 +132,7 @@
     {
       "name": "mutant-allow-self-wake",
       "base": "faithful",
-      "mirrors": "machine.rs:246 omits the sender filter in dispatch_deliveries",
+      "mirrors": "machine.rs:257 omits the sender filter in dispatch_deliveries",
       "replace": [
         {
           "from": "sender != Agent(p) and (dest == \"any\" or dest == p)",
@@ -146,7 +146,7 @@
     {
       "name": "mutant-skip-hop-cap",
       "base": "faithful",
-      "mirrors": "machine.rs:240 allows an agent wake after the hop cap",
+      "mirrors": "machine.rs:251 allows an agent wake after the hop cap",
       "replace": [
         {
           "from": "val can_wake_hop = human or old.hop_count < MAX_HOPS",
@@ -160,7 +160,7 @@
     {
       "name": "mutant-keep-owner-on-expire",
       "base": "faithful",
-      "mirrors": "machine.rs:448-452 leaves an expired lease in place on Tick",
+      "mirrors": "machine.rs:472-476 leaves an expired lease in place on Tick",
       "replace": [
         {
           "from": "owner: if (expired) \"\" else rec.owner,",
@@ -174,7 +174,7 @@
     {
       "name": "mutant-keep-wake-on-snooze-end",
       "base": "faithful",
-      "mirrors": "machine.rs:453-455 leaves a snooze deadline after wake on Tick",
+      "mirrors": "machine.rs:477-479 leaves a snooze deadline after wake on Tick",
       "replace": [
         {
           "from": "wake_at: if (woke) 0 else rec.wake_at",
@@ -188,7 +188,7 @@
     {
       "name": "mutant-commit-human-retry",
       "base": "faithful",
-      "mirrors": "machine.rs:427-438 commits a repeated HumanSettle instead of returning InvalidState",
+      "mirrors": "machine.rs:453-464 commits a repeated HumanSettle instead of returning InvalidState",
       "replace": [
         {
           "from": "attempt(rec, Human, Settle, InvalidState)",
@@ -202,7 +202,7 @@
     {
       "name": "mutant-commit-agent-retry",
       "base": "faithful",
-      "mirrors": "machine.rs:371-383 returns an unchanged Ok on a repeated AgentSettle",
+      "mirrors": "machine.rs:382-394 returns an unchanged Ok on a repeated AgentSettle",
       "replace": [
         {
           "from": "attempt(rec, Agent(a), Settle, NotActiveOwner)",
@@ -216,7 +216,7 @@
     {
       "name": "mutant-drop-answer-handoff",
       "base": "faithful",
-      "mirrors": "artifacts_api.rs:608-625 omits HumanHandoff after HumanApprove",
+      "mirrors": "artifacts_api.rs:511-643 omits HumanHandoff after HumanApprove",
       "replace": [
         {
           "from": "val route = (rec.phase == Inbox or rec.approval_pending) and decided.phase != Working",
@@ -230,7 +230,7 @@
     {
       "name": "mutant-approve-declined-answer",
       "base": "faithful",
-      "mirrors": "artifacts_api.rs:588-606 treats a declined confirm as affirmative",
+      "mirrors": "artifacts_api.rs:511-643 treats a declined confirm as affirmative",
       "replace": [
         {
           "from": "val consent = answer == Accept and rec.approval_pending",
