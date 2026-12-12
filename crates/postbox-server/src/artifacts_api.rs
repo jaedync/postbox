@@ -260,7 +260,7 @@ async fn publish_artifact(
         custom_infra_patterns: body.custom_infra_patterns,
     };
     let at = now_secs();
-    let (res, activity_handle) = {
+    let (res, activity_handle, event_seq) = {
         let mut store = lock_store(&state)?;
         let res = store
             .publish_artifact(input, &principal, at)
@@ -271,7 +271,9 @@ async fn publish_artifact(
         } else {
             None
         };
-        (res, activity_handle)
+        // A reader can answer as soon as we release the store. Sampling the
+        // head after notification could exclude that answer from replay.
+        (res, activity_handle, state.event_journal.head_seq())
     };
     if create_thread
         && !had_thread_id
@@ -292,10 +294,7 @@ async fn publish_artifact(
     }
     let mut out = serde_json::to_value(res).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
-        obj.insert(
-            "event_seq".into(),
-            serde_json::json!(state.event_journal.head_seq()),
-        );
+        obj.insert("event_seq".into(), serde_json::json!(event_seq));
     }
     Ok((StatusCode::CREATED, Json(out)))
 }

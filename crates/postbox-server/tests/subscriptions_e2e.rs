@@ -75,6 +75,59 @@ fn form_artifact_payload(title: &str) -> Value {
     })
 }
 
+/// Run the subscriber synchronously at the first notification. This forces
+/// the answer to land before the publish handler serializes its response.
+struct AnswerOnNotification(Arc<AppState>);
+
+impl std::task::Wake for AnswerOnNotification {
+    fn wake(self: Arc<Self>) {
+        use postbox_server::events::ResponseEventKind;
+
+        let form = self.0.store.try_lock().expect("notification after commit")
+            .list_artifacts(None, true, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        self.0.event_journal.publish(
+            ResponseEventKind::FormAnswered {
+                artifact_id: form.id,
+                thread_id: form.thread_id,
+                via: "human".into(),
+                principal_id: "owner".into(),
+                server_rev: 1,
+                answers: [("ship".to_owned(), json!(true))].into(),
+            },
+            1,
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_cursor_precedes_an_answer_triggered_by_the_first_notification() {
+    use std::task::{Context, Waker};
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent = store
+        .issue_token(&Principal::Agent { id: "writer".into() }, "pi", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    let mut updates = state.subscribe_events();
+    let waker = Waker::from(Arc::new(AnswerOnNotification(state.clone())));
+    let mut update = std::pin::pin!(updates.recv());
+    assert!(update.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+    let mut form = form_artifact_payload("Fast form");
+    form["create_thread"] = json!(true);
+    let request = Request::post("/api/artifacts")
+        .header("authorization", format!("Bearer {agent}"))
+        .header("content-type", "application/json")
+        .body(Body::from(form.to_string())).unwrap();
+    let (status, result) = json_response(router(state.clone()).oneshot(request).await.unwrap()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(state.event_journal.head_seq(), 1);
+    assert_eq!(result["event_seq"], 0, "since must include the immediate answer");
+}
+
 #[tokio::test]
 async fn test_1_zero_race_replay_form_answer_before_wait_connects() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
