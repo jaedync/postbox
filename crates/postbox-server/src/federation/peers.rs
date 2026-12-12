@@ -199,31 +199,75 @@ pub(super) async fn deliver_local_message(
         thread_id: msg.thread_id.clone(),
         ask_id: ask_id.clone(),
     };
+    let mut b = state.broker.lock().await;
+    let mut inner = lock_inner(state)?;
+    inner.push_inbox(msg.to.clone(), msg.clone());
+    if let Some((short_name, _)) = msg.to.split_once('@')
+        && b.peers.contains_key(short_name)
     {
-        let mut inner = lock_inner(state)?;
-        inner.push_inbox(msg.to.clone(), msg.clone());
-    }
-
-    // Bridge to local Unix-socket broker only for peers not already reading HTTP inbox,
-    // keyed by short peer name when `to` is `name@machine`.
-    if let Some((short_name, _)) = msg.to.split_once('@') {
-        let mut b = state.broker.lock().await;
-        if b.peers.contains_key(short_name) {
-            b.push_inbox(
-                short_name.to_string(),
-                PeerMessage {
-                    id: msg.id,
-                    from: msg.from,
-                    to: msg.to,
-                    text: msg.text,
-                    thread_id: msg.thread_id,
-                    ask_id,
-                    at: msg.at,
-                },
-            );
-        }
+        b.push_inbox(
+            short_name.to_string(),
+            PeerMessage {
+                id: msg.id,
+                from: msg.from,
+                to: msg.to,
+                text: msg.text,
+                thread_id: msg.thread_id,
+                ask_id,
+                at: msg.at,
+            },
+        );
     }
     Ok(event)
+}
+
+/// The socket inbox and the HTTP inbox can be aliases of the same message.
+/// Both enqueue and drain take the broker lock first, with no await between
+/// queue mutations. Message IDs preserve unrelated traffic on each alias.
+pub(crate) async fn drain_inboxes(
+    state: &AppState,
+    peer: &str,
+    transport: InboxTransport,
+) -> Result<(Vec<RelayMessage>, Vec<PeerMessage>), (StatusCode, String)> {
+    let mut broker = state.broker.lock().await;
+    let mut inner = lock_inner(state)?;
+    let relay = match transport {
+        InboxTransport::Socket => Vec::new(),
+        InboxTransport::Http => inner
+            .inboxes
+            .remove(peer)
+            .map(Vec::from)
+            .unwrap_or_default(),
+    };
+    if let Some((short, _)) = peer.split_once('@')
+        && let Some(queue) = broker.inboxes.get_mut(short)
+        && !relay.is_empty()
+    {
+        let taken: HashSet<_> = relay.iter().map(|m| &m.id).collect();
+        queue.retain(|m| !taken.contains(&m.id));
+    }
+    let local: Vec<_> = broker
+        .inboxes
+        .remove(peer)
+        .map(Vec::from)
+        .unwrap_or_default();
+    let mut bridged = HashMap::<&str, HashSet<&str>>::new();
+    for msg in &local {
+        if msg.to != peer {
+            bridged.entry(&msg.to).or_default().insert(&msg.id);
+        }
+    }
+    for (address, taken) in bridged {
+        if let Some(queue) = inner.inboxes.get_mut(address) {
+            queue.retain(|m| !taken.contains(m.id.as_str()));
+        }
+    }
+    Ok((relay, local))
+}
+
+pub(crate) enum InboxTransport {
+    Socket,
+    Http,
 }
 
 #[derive(serde::Serialize)]

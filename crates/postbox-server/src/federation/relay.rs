@@ -4,7 +4,6 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use postbox_core::rpc::PeerMessage;
 use postbox_core::Principal;
 use postbox_store::{ActivityKind, ActivityStatus, NewActivity};
 use serde::Deserialize;
@@ -19,7 +18,7 @@ use crate::liveness::{
 use crate::{now_secs, AppState, HubEvent};
 
 use super::http_client::http_request;
-use super::peers::deliver_local_message;
+use super::peers::{InboxTransport, deliver_local_message, drain_inboxes};
 use super::types::{ForwardEnvelope, RelayMessage};
 use super::validation::{
     allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
@@ -742,23 +741,7 @@ pub(super) async fn peer_inbox(
     let principal = require_relay_principal(&state, &headers)?;
     enforce_agent_identity(&state, &principal, &peer, "peer")?;
 
-    let mut messages: Vec<RelayMessage> = {
-        let mut inner = lock_inner(&state)?;
-        inner
-            .inboxes
-            .remove(&peer)
-            .map(Vec::from)
-            .unwrap_or_default()
-    };
-
-    // Also drain any messages queued on the local Unix-socket broker for this peer.
-    let unix_msgs: Vec<PeerMessage> = {
-        let mut b = state.broker.lock().await;
-        b.inboxes
-            .remove(&peer)
-            .map(Vec::from)
-            .unwrap_or_default()
-    };
+    let (mut messages, unix_msgs) = drain_inboxes(&state, &peer, InboxTransport::Http).await?;
     for m in unix_msgs {
         messages.push(RelayMessage {
             id: m.id.clone(),

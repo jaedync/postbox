@@ -396,12 +396,16 @@ impl AppState {
                 }
             }
             RpcRequest::PollInbox { peer } => {
-                let mut b = self.broker.lock().await;
-                let drained: Vec<PeerMessage> = b
-                    .inboxes
-                    .remove(&peer)
-                    .map(Vec::from)
-                    .unwrap_or_default();
+                let Ok((_, drained)) =
+                    federation::drain_inboxes(self, &peer, federation::InboxTransport::Socket)
+                        .await
+                else {
+                    return RpcResponse::Err {
+                        code: "inbox_unavailable".into(),
+                        message: "Cannot access the inbox. Check the daemon logs.".into(),
+                        cycle: None,
+                    };
+                };
                 RpcResponse::Ok {
                     event_seq: None,
                     message_id: None,

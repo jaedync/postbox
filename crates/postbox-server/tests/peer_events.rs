@@ -339,4 +339,60 @@ async fn incoming_relay_messages_wake_peer_subscribers_once_and_preserve_ask_typ
         cursor += 1;
     }
     assert_eq!(hub.state.event_journal.head_seq(), cursor);
+    assert_eq!(
+        hub.json("/api/peers/inbox/worker@local", None, 200).await,
+        json!([])
+    );
+}
+
+async fn read_local(hub: &Hub) -> Vec<String> {
+    let result = hub
+        .state
+        .handle_rpc(RpcRequest::PollInbox {
+            peer: "worker".into(),
+        })
+        .await;
+    let RpcResponse::Ok {
+        messages: Some(messages),
+        ..
+    } = result
+    else {
+        panic!("local inbox unavailable");
+    };
+    messages.into_iter().map(|m| m.id).collect()
+}
+
+#[tokio::test]
+async fn local_and_qualified_polls_compete_for_each_bridged_message() {
+    let hub = Hub::new();
+    let registered = hub
+        .state
+        .handle_rpc(RpcRequest::Register {
+            id: "worker@local".into(),
+            name: "worker".into(),
+            machine: "local".into(),
+            cwd: ".".into(),
+        })
+        .await;
+    assert!(matches!(registered, RpcResponse::Ok { .. }));
+    let path = "/api/peers/inbox/worker@local";
+    for round in 0..12 {
+        let payload = json!({"from":"sender", "to":"worker@local", "text":format!("{round}")});
+        hub.json("/api/peers/send", Some(payload), 200).await;
+        let (http, socket) = match round % 3 {
+            0 => (hub.json(path, None, 200).await, read_local(&hub).await),
+            1 => {
+                let local = read_local(&hub).await;
+                (hub.json(path, None, 200).await, local)
+            }
+            _ => tokio::join!(hub.json(path, None, 200), read_local(&hub)),
+        };
+        let messages = http.as_array().unwrap();
+        assert_eq!(
+            messages.len() + socket.len(),
+            1,
+            "drain order {}",
+            round % 3
+        );
+    }
 }
