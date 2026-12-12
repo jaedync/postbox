@@ -931,6 +931,35 @@ pub(crate) fn ensure_handle_on_conn(
     ensure_handle_with_preference_on_conn(conn, principal_id, via, None, now)
 }
 
+/// Explicit reads and the author's own posts advance the same cursor. Compare
+/// posts in `list_messages` order, not by UUID or the time a request arrived.
+/// A stale request must not refresh the receipt for a later post.
+pub(super) fn record_thread_read_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    principal_id: &str,
+    via: &str,
+    message_id: Option<&str>,
+    now: u64,
+) -> Result<String, StoreError> {
+    let handle = ensure_handle_on_conn(tx, principal_id, via, now)?;
+    tx.execute(
+        "INSERT INTO thread_reads(thread_id, principal_id, handle, via, last_read_message_id, read_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(thread_id, principal_id) DO UPDATE SET
+           handle = excluded.handle,
+           via = excluded.via,
+           last_read_message_id = excluded.last_read_message_id,
+           read_at = MAX(thread_reads.read_at, excluded.read_at)
+         WHERE thread_reads.last_read_message_id IS NULL
+            OR thread_reads.last_read_message_id = excluded.last_read_message_id
+            OR (SELECT created_at, rowid FROM messages WHERE id = excluded.last_read_message_id)
+             > (SELECT created_at, rowid FROM messages WHERE id = thread_reads.last_read_message_id)",
+        params![thread_id, principal_id, handle, via, message_id, now],
+    )?;
+    Ok(handle)
+}
+
 fn load_reactions_for_message(
     conn: &Connection,
     message_id: &str,
@@ -1323,16 +1352,13 @@ impl Store {
                 .optional()?,
         };
 
-        let handle = ensure_handle_on_conn(&tx, principal_id, norm_via, now)?;
-        tx.execute(
-            "INSERT INTO thread_reads(thread_id, principal_id, handle, via, last_read_message_id, read_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(thread_id, principal_id) DO UPDATE SET
-               handle = excluded.handle,
-               via = excluded.via,
-               last_read_message_id = COALESCE(excluded.last_read_message_id, thread_reads.last_read_message_id),
-               read_at = excluded.read_at",
-            params![thread_id, principal_id, handle, norm_via, resolved_msg_id, now as i64],
+        let handle = record_thread_read_on_tx(
+            &tx,
+            thread_id,
+            principal_id,
+            norm_via,
+            resolved_msg_id.as_deref(),
+            now,
         )?;
         tx.commit()?;
         let reads = self.list_thread_reads(thread_id)?;
@@ -1425,13 +1451,9 @@ impl Store {
 
         // Map each message_id to the readers whose cursor sits on that message.
         let mut read_by_msg: HashMap<String, Vec<ThreadReadReceipt>> = HashMap::new();
-        let fallback_last_id = messages.last().map(|m| m.id.clone());
         for receipt in reads {
-            if let Some(target_id) = receipt
-                .last_read_message_id
-                .clone()
-                .or_else(|| fallback_last_id.clone())
-            {
+            // A read of an empty thread does not cover any later post.
+            if let Some(target_id) = receipt.last_read_message_id.clone() {
                 read_by_msg.entry(target_id).or_default().push(receipt);
             }
         }

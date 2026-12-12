@@ -291,35 +291,18 @@ struct SummaryRow {
     artifact_rev: Option<u64>,
     artifact_server_rev: Option<u64>,
     message_count: u64,
-    last_msg: Option<(String, String, String, i64)>,
-    human_read: Option<(Option<String>, i64)>,
+    last_message_preview: Option<String>,
+    unread_for_human: bool,
     created_at: u64,
     updated_at: u64,
 }
 
-/// Unread flag and 140-character preview from the newest message and the human read cursor.
-fn summarize_last_message(
-    last_msg: Option<(String, String, String, i64)>,
-    human_last_read: Option<(Option<String>, i64)>,
-) -> (bool, Option<String>) {
-    match last_msg {
-        Some((msg_id, msg_via, body, msg_at)) => {
-            let unread = if msg_via == "human" {
-                false
-            } else {
-                match human_last_read {
-                    Some((Some(ref read_id), read_at)) => read_id != &msg_id && msg_at >= read_at,
-                    Some((None, read_at)) => msg_at >= read_at,
-                    None => true,
-                }
-            };
-            let trimmed = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            let preview: String = trimmed.chars().take(140).collect();
-            (unread, if preview.is_empty() { None } else { Some(preview) })
-        }
-        None => (false, None),
-    }
+fn message_preview(body: &str) -> Option<String> {
+    let trimmed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview: String = trimmed.chars().take(140).collect();
+    (!preview.is_empty()).then_some(preview)
 }
+
 /// A committed deletion that also invalidates the daemon's in-memory replay cache.
 #[derive(Clone, Copy)]
 pub enum ReplayPurge<'a> {
@@ -1006,7 +989,6 @@ impl Store {
             )
             .optional()?;
         let title = title.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
-        let author_handle = forum::ensure_handle_on_conn(&tx, &author, &via, now)?;
         tx.execute(
             "INSERT INTO messages(id, thread_id, via, author, kind, body, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![id, thread_id, via, author, kind, body, now as i64],
@@ -1015,16 +997,8 @@ impl Store {
             "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
             params![now as i64, thread_id],
         )?;
-        tx.execute(
-            "INSERT INTO thread_reads(thread_id, principal_id, handle, via, last_read_message_id, read_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(thread_id, principal_id) DO UPDATE SET
-               handle = excluded.handle,
-               via = excluded.via,
-               last_read_message_id = excluded.last_read_message_id,
-               read_at = excluded.read_at",
-            params![thread_id, author, author_handle, via, id, now as i64],
-        )?;
+        let author_handle =
+            forum::record_thread_read_on_tx(&tx, thread_id, &author, &via, Some(&id), now)?;
         tx.execute(
             "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, ?3)",
             params![thread_id, title, body],
@@ -1108,15 +1082,16 @@ impl Store {
             SummaryScope::Thread(id) => ("t.trashed_at IS NULL AND t.id = ?1", Some(id)),
         };
         let live_form_order = delivery::LIVE_FORM_ORDER;
+        // The inbox is shared. A human cursor covers the newest post exactly when the IDs match.
         let sql = format!(
             "SELECT t.id, t.slug, t.title, t.state_json,
                     a.id, a.kind, a.current_rev, a.server_rev,
                     (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id),
-                    lm.id, lm.via, lm.body, lm.created_at,
-                    (SELECT r.last_read_message_id FROM thread_reads r
-                      WHERE r.thread_id = t.id AND r.via = 'human' ORDER BY r.read_at DESC LIMIT 1),
-                    (SELECT r.read_at FROM thread_reads r
-                      WHERE r.thread_id = t.id AND r.via = 'human' ORDER BY r.read_at DESC LIMIT 1),
+                    lm.body,
+                    lm.id IS NOT NULL AND lm.via != 'human' AND NOT EXISTS (
+                        SELECT 1 FROM thread_reads r WHERE r.thread_id = t.id
+                        AND r.via = 'human' AND r.last_read_message_id = lm.id
+                    ) AS unread_for_human,
                     t.created_at, t.updated_at
              FROM threads t
              LEFT JOIN artifacts a ON a.id = COALESCE(
@@ -1143,16 +1118,13 @@ impl Store {
                 artifact_rev: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                 artifact_server_rev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 message_count: r.get::<_, i64>(8)?.max(0) as u64,
-                last_msg: match r.get::<_, Option<String>>(9)? {
-                    Some(id) => Some((id, r.get(10)?, r.get(11)?, r.get(12)?)),
-                    None => None,
-                },
-                human_read: r
-                    .get::<_, Option<i64>>(14)?
-                    .map(|read_at| r.get::<_, Option<String>>(13).map(|id| (id, read_at)))
-                    .transpose()?,
-                created_at: r.get::<_, i64>(15)?.max(0) as u64,
-                updated_at: r.get::<_, i64>(16)?.max(0) as u64,
+                last_message_preview: r
+                    .get::<_, Option<String>>(9)?
+                    .as_deref()
+                    .and_then(message_preview),
+                unread_for_human: r.get(10)?,
+                created_at: r.get::<_, i64>(11)?.max(0) as u64,
+                updated_at: r.get::<_, i64>(12)?.max(0) as u64,
             })
         };
         let rows: Vec<SummaryRow> = match bind {
@@ -1186,8 +1158,6 @@ impl Store {
                 ),
                 _ => None,
             };
-            let (unread_for_human, last_message_preview) =
-                summarize_last_message(row.last_msg, row.human_read);
             let delivery = self.get_delivery(&row.id)?;
             let (participants, contributors) = people.remove(&row.id).unwrap_or_default().into_lists();
             out.push(ThreadSummary {
@@ -1203,8 +1173,8 @@ impl Store {
                 artifact_server_rev: row.artifact_server_rev,
                 owner_handle,
                 message_count: row.message_count,
-                unread_for_human,
-                last_message_preview,
+                unread_for_human: row.unread_for_human,
+                last_message_preview: row.last_message_preview,
                 delivery,
                 created_at: row.created_at,
                 updated_at: row.updated_at,
