@@ -522,7 +522,7 @@ impl Store {
         // external ID from a deleted local ID using the durable audit trail.
         // The initial trash action also covers automatic expiry. The final
         // purge notification itself is metadata and follows the deletion.
-        let (thread, artifact, visible): (Option<String>, Option<String>, bool) = tx.query_row(
+        let (thread, artifact, visible, answer_rev): (Option<String>, Option<String>, bool, Option<u64>) = tx.query_row(
             "WITH ev AS (
                 SELECT json_extract(?1, '$.thread_id') AS tid,
                        json_extract(?1, '$.artifact_id') AS aid,
@@ -537,14 +537,24 @@ impl Store {
                     SELECT 1 FROM audit WHERE thread_id = ev.tid
                       AND action IN ('trash_thread', 'purge_thread')
                 )
-                ELSE 0 END
+                ELSE 0 END,
+                CASE WHEN ev.kind = 'form_answered' THEN json_extract(?1, '$.server_rev') END
              FROM ev
              LEFT JOIN threads t ON t.id = ev.tid
              LEFT JOIN artifacts a ON a.id = ev.aid",
             params![event_json],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         if visible {
+            // Keep the revision and decision replayable beyond the bounded journal.
+            if let (Some(id), Some(rev)) = (artifact.as_deref(), answer_rev) {
+                #[derive(serde::Deserialize)]
+                struct AnswerDecision {
+                    gate_decision: artifacts::GateDecision,
+                }
+                let answer: AnswerDecision = serde_json::from_str(event_json)?;
+                Self::insert_answer_event(&tx, seq, id, rev, answer.gate_decision)?;
+            }
             if let Some((sender, activity)) = traffic {
                 activity.insert(&tx, at)?;
                 forum::record_activity_on_conn(&tx, sender, at)?;

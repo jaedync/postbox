@@ -158,7 +158,6 @@ async fn publish_pair(app: &axum::Router, agent: &str, tid: &str) -> Vec<String>
 
 #[tokio::test]
 async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() {
-    use postbox_server::events::ResponseEventKind;
     use postbox_store::DeliveryStage;
 
     let (state, token) = agent_fixture();
@@ -168,26 +167,15 @@ async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() 
         .unwrap()
         .create_thread("forms", "Forms", Store::target_any(), [], 1)
         .unwrap();
+    let human = state.store.lock().unwrap()
+        .issue_token(&postbox_core::Principal::Human { id: "owner".into() }, "test", 1).unwrap();
     let app = router(state.clone());
     let forms = publish_pair(&app, &token, &thread.id).await;
     for id in &forms {
-        state
-            .store
-            .lock()
-            .unwrap()
-            .mark_delivery_sent(&thread.id, id, 2)
-            .unwrap();
-        state.event_journal.publish(
-            ResponseEventKind::FormAnswered {
-                artifact_id: id.clone(),
-                thread_id: Some(thread.id.clone()),
-                via: "human".into(),
-                principal_id: "owner".into(),
-                server_rev: 1,
-                answers: Default::default(),
-            },
-            2,
-        );
+        let path = format!("/api/artifacts/{id}/answers");
+        let body = serde_json::json!({"server_rev": 0, "artifact_rev": 1, "answers": {"ok": true}});
+        let (status, result) = json_request(&app, "POST", &path, Some(&human), None, None, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
     }
     for (id, stage) in forms.iter().zip([DeliveryStage::Sent, DeliveryStage::Delivered]) {
         let wait = format!("/api/wait?artifact_id={id}&since=0&timeout_ms=1");

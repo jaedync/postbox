@@ -16,7 +16,7 @@ use postbox_artifacts::markdown::{escape_html, export_offline_html};
 use postbox_artifacts::scanner::PublishPolicy;
 use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetadata};
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
-use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState};
+use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
     AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput, StoredFormAnswer,
     SubmitAnswerInput,

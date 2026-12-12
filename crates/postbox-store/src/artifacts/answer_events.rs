@@ -36,6 +36,15 @@ impl Store {
         &self, seq: u64, at: u64, artifact: &str, server_rev: u64, decision: GateDecision,
     ) -> Result<(), StoreError> {
         let tx = self.conn.unchecked_transaction()?;
+        Self::insert_answer_event(&tx, seq, artifact, server_rev, decision)?;
+        self.advance_event_seq(seq, at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn insert_answer_event(
+        tx: &rusqlite::Transaction<'_>, seq: u64, artifact: &str, server_rev: u64, decision: GateDecision,
+    ) -> Result<(), StoreError> {
         let inserted = tx.execute(
             "INSERT INTO form_answer_events(seq, answer_id, decision_json)
              SELECT ?1, id, ?2 FROM artifact_form_answers WHERE artifact_id = ?3 AND server_rev = ?4",
@@ -44,8 +53,6 @@ impl Store {
         if inserted != 1 {
             return Err(StoreError::InvalidInput("missing form answer for event".into()));
         }
-        self.advance_event_seq(seq, at)?;
-        tx.commit()?;
         Ok(())
     }
 
