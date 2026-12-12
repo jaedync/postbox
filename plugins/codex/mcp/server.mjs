@@ -870,6 +870,13 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
       continue;
     }
 
+    const missed = resp.data?.missed;
+    if (Number.isSafeInteger(missed) && missed > 0) {
+      const unit = missed === 1 ? "event" : "events";
+      process.stderr.write(
+        `[postbox-mcp] watch missed ${missed} journal ${unit} outside the retention window. Check the inbox for earlier updates.\n`,
+      );
+    }
     if (resp.status === 200 && resp.data?.matched) {
       state = transitionWatchState(state, { type: "MATCH", event: resp.data.event });
       return resp.data;

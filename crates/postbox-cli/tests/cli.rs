@@ -1018,6 +1018,83 @@ async fn cli_serve_journals_each_expired_lease_and_snooze_once_for_wait_and_sse(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_watch_reports_replay_gaps_only_on_stderr_and_preserves_exit_codes() {
+    use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+
+    async fn wait(Query(q): Query<HashMap<String, u64>>) -> (StatusCode, Json<Value>) {
+        let response = match q["since"] {
+            1 => json!({"matched": false, "last_seq": 10, "missed": 7}),
+            10 => json!({
+                "matched": true, "missed": 3, "event": {"kind": "thread_reply", "seq": 14}
+            }),
+            20 => json!({
+                "matched": true, "failed": true, "missed": 1,
+                "event": {"kind": "ask_failed", "seq": 22}
+            }),
+            30 | 35 => {
+                // Hold the final 408 for the slice the client requested.
+                tokio::time::sleep(std::time::Duration::from_millis(q["timeout_ms"])).await;
+                let missed = if q["since"] == 30 { 5 } else { 0 };
+                json!({"matched": false, "last_seq": 35, "missed": missed})
+            }
+            40 => json!({"matched": false, "last_seq": 41, "missed": 0}),
+            41 => json!({"matched": true, "event": {"seq": 42}}),
+            _ => {
+                let error = json!({"error": "unexpected cursor"});
+                return (StatusCode::BAD_REQUEST, Json(error));
+            }
+        };
+        let status = if response["matched"] == true {
+            StatusCode::OK
+        } else {
+            StatusCode::REQUEST_TIMEOUT
+        };
+        (status, Json(response))
+    }
+
+    let dir = TempDir::new("postbox-watch-gap");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/api/wait", get(wait));
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let watch = |since: &str, timeout: &str| {
+        Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .env_clear()
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(["--server", &url, "watch", "--once"])
+            .args(["--since", since, "--timeout", timeout])
+            .output()
+            .unwrap()
+    };
+    let matched = watch("1", "5s");
+    assert_eq!(matched.status.code(), Some(0));
+    let event: Value = serde_json::from_slice(&matched.stdout).unwrap();
+    assert_eq!(event, json!({"kind": "thread_reply", "seq": 14}));
+    let warnings = String::from_utf8(matched.stderr).unwrap();
+    assert_eq!(warnings.lines().count(), 2, "{warnings}");
+    assert!(warnings.contains("missed 7") && warnings.contains("missed 3"));
+
+    let failed = watch("20", "5s");
+    assert_eq!(failed.status.code(), Some(125));
+    let event: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(event, json!({"kind": "ask_failed", "seq": 22}));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("missed 1"));
+
+    let timed_out = watch("30", "200ms");
+    assert_eq!(timed_out.status.code(), Some(124));
+    assert!(timed_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&timed_out.stderr).contains("missed 5"));
+
+    let complete = watch("40", "5s");
+    assert_eq!(complete.status.code(), Some(0));
+    assert!(complete.stderr.is_empty());
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_watch_retries_tcp_drop_and_transient_http_preserving_since_and_clean_stdout() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

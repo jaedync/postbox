@@ -252,7 +252,7 @@ pub struct WatchOptions {
     /// Caller display name sent on `X-Postbox-Name` (defaults to POSTBOX_NAME, harness env, or workspace directory).
     #[arg(long = "name", value_name = "NAME")]
     pub name: Option<String>,
-    /// Replay events strictly after this monotonic journal sequence number.
+    /// Replay events after this sequence number. Report gaps in retained events on stderr.
     #[arg(long)]
     pub since: Option<u64>,
     /// Print the first matching event and exit 0 immediately.
@@ -903,10 +903,27 @@ fn log_transient_retry_notice(stderr: &mut impl Write, state: &WatchLoopState, r
     }
 }
 
+// `missed` counts expired journal entries, not necessarily matches for this target.
+fn report_replay_gap(stderr: &mut impl Write, response: &Value) {
+    let Some(missed) = response["missed"].as_u64().filter(|n| *n > 0) else {
+        return;
+    };
+    let unit = if missed == 1 { "event" } else { "events" };
+    if let Err(err) = writeln!(
+        stderr,
+        "postbox watch: missed {missed} journal {unit} outside the retention window. Check the inbox for earlier updates."
+    )
+    .and_then(|()| stderr.flush())
+    {
+        // A diagnostic failure must not change delivery or the watch exit status.
+        tracing::warn!(error = %err, missed, "could not write replay gap notice");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn deliver_matched_response(
     state: WatchLoopState,
-    body: &str,
+    parsed: &Value,
     server: &str,
     bearer: Option<&str>,
     peer_header: Option<&str>,
@@ -915,30 +932,27 @@ async fn deliver_matched_response(
     opts: &WatchOptions,
     stdout: &mut (impl Write + Send),
 ) -> Result<WatchLoopState, String> {
-    let parsed: Value =
-        serde_json::from_str(body).map_err(|e| format!("invalid JSON from /api/wait: {e}"))?;
     let event = parsed
         .get("event")
-        .cloned()
         .ok_or_else(|| "missing `event` field in /api/wait 200 response".to_string())?;
     let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let is_ask_failed = parsed.get("failed").and_then(Value::as_bool) == Some(true)
         || event.get("kind").and_then(Value::as_str) == Some("ask_failed");
 
-    let line = format_event(&event, opts.format)?;
+    let line = format_event(event, opts.format)?;
     writeln!(stdout, "{line}").map_err(|e| format!("failed to write stdout: {e}"))?;
     stdout
         .flush()
         .map_err(|e| format!("failed to flush stdout: {e}"))?;
 
-    if opts.should_ack(&event) {
-        send_delivery_ack(server, bearer, peer_header, name_header, &event).await;
+    if opts.should_ack(event) {
+        send_delivery_ack(server, bearer, peer_header, name_header, event).await;
     }
     if let Some(nudge_target) = nudge_target_clean {
-        run_herdr_nudge(nudge_target, &event).await;
+        run_herdr_nudge(nudge_target, event).await;
     }
     if let Some(ref exec_cmd) = opts.exec {
-        run_exec_hook(exec_cmd, &event).await?;
+        run_exec_hook(exec_cmd, event).await?;
     }
 
     if is_ask_failed && (opts.once || opts.ask.is_some()) {
@@ -1031,9 +1045,12 @@ pub async fn run_watch_with_config(
                 .await
                 {
                     Ok(resp) if resp.status == 200 => {
+                        let parsed: Value = serde_json::from_str(&resp.body)
+                            .map_err(|e| format!("invalid JSON from /api/wait: {e}"))?;
+                        report_replay_gap(stderr, &parsed);
                         state = deliver_matched_response(
                             state,
-                            &resp.body,
+                            &parsed,
                             server,
                             bearer,
                             peer_header.as_deref(),
@@ -1046,6 +1063,7 @@ pub async fn run_watch_with_config(
                     }
                     Ok(resp) if resp.status == 408 => {
                         let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+                        report_replay_gap(stderr, &parsed);
                         let last_seq = parsed.get("last_seq").and_then(Value::as_u64);
                         let cursor_reset = parsed
                             .get("cursor_reset")

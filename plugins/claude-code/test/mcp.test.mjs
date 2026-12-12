@@ -1804,6 +1804,45 @@ test("postbox_publish and postbox_ask_human default to private: true and support
   );
 });
 
+test("MCP postbox_watch reports replay gaps from 408 and 200 on stderr without changing the result", async (t) => {
+  const event = { seq: 14, kind: "thread_state_changed", thread_id: "t1", phase: "inbox" };
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    res.setHeader("Content-Type", "application/json");
+    if (url.pathname !== "/api/wait") {
+      res.end(JSON.stringify({ ok: true }));
+    } else if (url.searchParams.get("since") === "1") {
+      res.statusCode = 408;
+      res.end(JSON.stringify({ matched: false, timeout: true, last_seq: 10, missed: 7 }));
+    } else {
+      res.end(JSON.stringify({ matched: true, event, missed: 3 }));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-watch-gap-"));
+  const mcp = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: root,
+    POSTBOX_SERVER: `http://127.0.0.1:${server.address().port}`,
+  });
+  t.after(async () => {
+    await mcp.close();
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const { result } = await mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: { thread_id: "t1", since: 1, timeout_ms: 5000 },
+  });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(JSON.parse(result.content[0].text), {
+    summary: "Thread t1 moved to inbox [#14]", matched: true, event, missed: 3,
+  });
+  await mcp.close();
+  assert.match(mcp.stderr, /missed 7/);
+  assert.match(mcp.stderr, /missed 3/);
+});
+
 test("MCP postbox_watch rebases cursor on 408 cursor_reset=true and preserves monotonic cursor otherwise", async (t) => {
   const seenSince = [];
   let waitCall = 0;
