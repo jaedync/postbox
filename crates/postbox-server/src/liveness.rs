@@ -459,6 +459,26 @@ impl LivenessEngine {
         Some(latency_ms)
     }
 
+    /// Claim a watcher-only reply once, without reopening a known ask. This
+    /// fallback has no pending waiter or wait-graph edge. A second HTTP or
+    /// socket reply must see the terminal record even before publication.
+    pub(crate) fn claim_watched_reply(&self, ask_id: &str, reply: &str, at: u64) -> bool {
+        let mut inner = self.inner.lock().expect("liveness mutex poisoned");
+        if inner.asks.contains_key(ask_id) {
+            return false;
+        }
+        inner.asks.insert(
+            ask_id.to_owned(),
+            AskRecord {
+                lifecycle: AskLifecycle::Replied { reply: reply.to_owned(), at },
+                responder: None,
+                started_at: Instant::now(),
+            },
+        );
+        inner.record_terminal(ask_id);
+        true
+    }
+
     /// Complete a pending ask with a reply, removing its wait-graph edge and waking the waiter.
     /// Returns `true` if `ask_id` was `Pending` and transitioned to `Replied`.
     pub fn complete_reply(&self, ask_id: &str, from: String, text: String, at: u64) -> bool {

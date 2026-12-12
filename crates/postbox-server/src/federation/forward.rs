@@ -96,7 +96,9 @@ async fn forward_peer_send(
         kind: "send".into(),
         at: now_secs(),
     };
-    deliver_local_message(state, msg).await?;
+    let at = msg.at;
+    let event = deliver_local_message(state, msg).await?;
+    state.event_journal.publish(event, at);
     let _ = state.events.send(HubEvent {
         kind: "federation_peer_send".into(),
         thread_id,
@@ -182,9 +184,10 @@ async fn forward_peer_ask(
         text,
         thread_id: None,
         kind: "ask".into(),
-        at: now_secs(),
+        at: now,
     };
-    deliver_local_message(state, msg).await?;
+    let event = deliver_local_message(state, msg).await?;
+    state.event_journal.publish(event, now);
     let _ = state.events.send(HubEvent {
         kind: "federation_peer_ask".into(),
         thread_id: None,

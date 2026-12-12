@@ -275,9 +275,8 @@ pub(super) async fn peer_send(
     }
 
     let at = now_secs();
-    let msg_id = Uuid::now_v7().to_string();
     let msg = RelayMessage {
-        id: msg_id.clone(),
+        id: Uuid::now_v7().to_string(),
         correlation_id: correlation_id.clone(),
         from: body.from.clone(),
         to: body.to.clone(),
@@ -286,7 +285,7 @@ pub(super) async fn peer_send(
         kind: "send".into(),
         at,
     };
-    deliver_local_message(&state, msg).await?;
+    let event = deliver_local_message(&state, msg).await?;
     record_peer_traffic_event(
         &state,
         &principal,
@@ -301,17 +300,7 @@ pub(super) async fn peer_send(
             at,
         },
     );
-    state.event_journal.publish(
-        ResponseEventKind::PeerMessage {
-            message_id: msg_id,
-            from: body.from,
-            to: body.to.clone(),
-            text: body.text,
-            thread_id: body.thread_id.clone(),
-            ask_id: None,
-        },
-        at,
-    );
+    state.event_journal.publish(event, at);
     let _ = state.events.send(HubEvent {
         kind: "peer_send".into(),
         thread_id: body.thread_id,
@@ -369,6 +358,9 @@ pub(super) async fn peer_ask(
         None => Uuid::now_v7().to_string(),
     };
     let timeout_ms = clamp_ask_timeout_ms(Some(body.timeout_ms));
+    // A reply can win the race with the pending response as soon as the ask
+    // is registered. Never sample the subscription cursor after dispatch.
+    let event_seq = state.event_journal.head_seq();
     let at = now_secs();
 
     let rx = match state.liveness.register_ask(
@@ -456,9 +448,8 @@ pub(super) async fn peer_ask(
             },
         );
     } else {
-        let msg_id = Uuid::now_v7().to_string();
         let msg = RelayMessage {
-            id: msg_id.clone(),
+            id: Uuid::now_v7().to_string(),
             correlation_id: correlation_id.clone(),
             from: body.from.clone(),
             to: body.to.clone(),
@@ -467,12 +458,15 @@ pub(super) async fn peer_ask(
             kind: "ask".into(),
             at,
         };
-        if let Err(err) = deliver_local_message(&state, msg).await {
-            let _ = state
-                .liveness
-                .fail_ask(&correlation_id, AskFailureReason::Cancelled, now_secs());
-            return Err(map_text_err(err));
-        }
+        let event = match deliver_local_message(&state, msg).await {
+            Ok(event) => event,
+            Err(err) => {
+                let _ = state
+                    .liveness
+                    .fail_ask(&correlation_id, AskFailureReason::Cancelled, now_secs());
+                return Err(map_text_err(err));
+            }
+        };
         record_peer_traffic_event(
             &state,
             &principal,
@@ -487,17 +481,7 @@ pub(super) async fn peer_ask(
                 at,
             },
         );
-        state.event_journal.publish(
-            ResponseEventKind::PeerMessage {
-                message_id: msg_id,
-                from: body.from.clone(),
-                to: body.to.clone(),
-                text: body.text,
-                thread_id: None,
-                ask_id: Some(correlation_id.clone()),
-            },
-            at,
-        );
+        state.event_journal.publish(event, at);
         let _ = state.events.send(HubEvent {
             kind: "peer_ask".into(),
             thread_id: None,
@@ -513,6 +497,7 @@ pub(super) async fn peer_ask(
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
                 "status": "pending",
+                "event_seq": event_seq,
                 "correlation_id": correlation_id,
                 "ask_id": correlation_id,
                 "to": body.to,
@@ -685,7 +670,9 @@ pub(super) async fn peer_reply(
     }
 
     // 3. Deliver directly if a live `postbox watch --ask` / `/api/wait` subscriber is waiting.
-    if state.event_journal.has_ask_watcher(&body.correlation_id) {
+    if state.event_journal.has_ask_watcher(&body.correlation_id)
+        && state.liveness.claim_watched_reply(&body.correlation_id, &body.text, at)
+    {
         let ask_created_at = state
             .store
             .lock()

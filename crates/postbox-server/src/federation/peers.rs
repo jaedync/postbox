@@ -9,6 +9,7 @@ use postbox_core::rpc::{PeerInfo, PeerMessage};
 use postbox_core::Principal;
 use serde::Deserialize;
 
+use crate::events::ResponseEventKind;
 use crate::{now_secs, AppState};
 
 use super::state::MAX_TOTAL_PEERS;
@@ -183,10 +184,21 @@ pub fn resolve_peer_last_activity(
     latest
 }
 
+/// Queue a relay message and build the same journal payload for local and
+/// forwarded traffic. A send's correlation ID does not make it an ask.
 pub(super) async fn deliver_local_message(
     state: &AppState,
     msg: RelayMessage,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<ResponseEventKind, (StatusCode, String)> {
+    let ask_id = (msg.kind == "ask").then(|| msg.correlation_id.clone());
+    let event = ResponseEventKind::PeerMessage {
+        message_id: msg.id.clone(),
+        from: msg.from.clone(),
+        to: msg.to.clone(),
+        text: msg.text.clone(),
+        thread_id: msg.thread_id.clone(),
+        ask_id: ask_id.clone(),
+    };
     {
         let mut inner = lock_inner(state)?;
         inner.push_inbox(msg.to.clone(), msg.clone());
@@ -205,13 +217,13 @@ pub(super) async fn deliver_local_message(
                     to: msg.to,
                     text: msg.text,
                     thread_id: msg.thread_id,
-                    ask_id: Some(msg.correlation_id),
+                    ask_id,
                     at: msg.at,
                 },
             );
         }
     }
-    Ok(())
+    Ok(event)
 }
 
 #[derive(serde::Serialize)]

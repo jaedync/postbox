@@ -369,6 +369,26 @@ struct JournalInner {
 }
 
 impl JournalInner {
+    fn missed_after(&self, cursor: u64) -> u64 {
+        let oldest = self.buffer.front().map_or(self.next_seq, |(ev, _)| ev.seq);
+        oldest.saturating_sub(cursor.saturating_add(1))
+    }
+
+    fn replay_after(
+        &self,
+        cursor: u64,
+        target: &SubscriptionTarget,
+        limit: usize,
+    ) -> VecDeque<Arc<SequencedEvent>> {
+        let start = self.buffer.partition_point(|(ev, _)| ev.seq <= cursor);
+        self.buffer
+            .range(start..)
+            .filter(|(ev, _)| target.matches(ev))
+            .take(limit)
+            .map(|(ev, _)| Arc::clone(ev))
+            .collect()
+    }
+
     /// Compute the new lower bound without evicting anything before the WAL commit.
     fn keep_from(&self, new_bytes: usize) -> u64 {
         let mut bytes = self.bytes + new_bytes;
@@ -440,8 +460,10 @@ pub trait EventSeqPersister: Send + Sync {
 pub struct JournalSubscription {
     target: SubscriptionTarget,
     replayed: VecDeque<Arc<SequencedEvent>>,
+    replay_through: u64,
     last_seq: u64,
     cursor_reset: bool,
+    missed: u64,
     rx: broadcast::Receiver<Arc<SequencedEvent>>,
     inner: Arc<Mutex<JournalInner>>,
     _ask_guard: Option<AskWatcherGuard>,
@@ -475,6 +497,9 @@ impl JournalSubscription {
                 continue;
             }
 
+            // The snapshot has no remaining unread matches, so its nonmatching
+            // tail now counts as consumed, including at a timeout boundary.
+            self.last_seq = self.last_seq.max(self.replay_through);
             match self.rx.recv().await {
                 Ok(ev) => {
                     if ev.seq <= self.last_seq {
@@ -485,16 +510,18 @@ impl JournalSubscription {
                         return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    // Recover any missed matching events still retained in the ring buffer.
-                    if let Ok(inner) = self.inner.lock() {
-                        for (ev, _) in &inner.buffer {
-                            if ev.seq > self.last_seq && self.target.matches(ev) {
-                                self.replayed.push_back(ev.clone());
-                            }
-                        }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Rejoin at the snapshot boundary. Only signal actual history
+                    // loss, not a slow receiver that can still catch up in full.
+                    let inner = self.inner.lock().expect("event journal mutex poisoned");
+                    self.rx = self.rx.resubscribe();
+                    self.replayed = inner.replay_after(self.last_seq, &self.target, usize::MAX);
+                    self.replay_through = inner.next_seq.saturating_sub(1);
+                    let missed = inner.missed_after(self.last_seq);
+                    if missed > 0 {
+                        self.missed = self.missed.saturating_add(missed);
+                        return Some(JournalStreamItem::Lagged { missed });
                     }
-                    return Some(JournalStreamItem::Lagged { missed });
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
@@ -551,7 +578,9 @@ impl EventJournal {
         persister: Option<Arc<dyn EventSeqPersister>>,
     ) -> Self {
         let cap = capacity.max(1);
-        let (tx, _) = broadcast::channel(cap.max(256));
+        // A slow reader recovers from the bounded replay window. Do not retain
+        // another full window of potentially large payloads in the live queue.
+        let (tx, _) = broadcast::channel(cap.min(32));
         let mut inner = JournalInner {
             next_seq: initial_head_seq.saturating_add(1),
             capacity: cap,
@@ -667,6 +696,18 @@ impl EventJournal {
         target: SubscriptionTarget,
         since: Option<u64>,
     ) -> JournalSubscription {
+        self.subscribe_with_limit(target, since, usize::MAX)
+    }
+
+    fn subscribe_with_limit(
+        &self,
+        target: SubscriptionTarget,
+        since: Option<u64>,
+        limit: usize,
+    ) -> JournalSubscription {
+        let inner = self.inner.lock().expect("event journal mutex poisoned");
+        let rx = self.tx.subscribe();
+        // A reply that observes a watcher must also have a live receiver.
         let ask_guard = if let SubscriptionTarget::Ask { ref ask_id } = target {
             if let Ok(mut map) = self.ask_watchers.lock() {
                 *map.entry(ask_id.clone()).or_insert(0) += 1;
@@ -679,28 +720,14 @@ impl EventJournal {
             None
         };
 
-        let inner = self
-            .inner
-            .lock()
-            .expect("event journal mutex poisoned");
-        let rx = self.tx.subscribe();
         let head = inner.next_seq.saturating_sub(1);
         let through = inner.buffer.front().map_or(head, |(ev, _)| ev.seq.saturating_sub(1));
-        let capacity = inner.capacity;
-        let (mut replayed, mut initial_cursor, cursor_reset) = match since {
-            Some(cursor) if cursor > head => (VecDeque::new(), head, true),
-            Some(cursor) => {
-                let matches: VecDeque<_> = inner
-                    .buffer
-                    .iter()
-                    .filter(|(ev, _)| ev.seq > cursor && target.matches(ev))
-                    .map(|(ev, _)| Arc::clone(ev))
-                    .collect();
-                let initial = if matches.is_empty() { head } else { cursor };
-                (matches, initial, false)
-            }
-            None => (VecDeque::new(), head, false),
-        };
+        let capacity = inner.capacity.min(limit);
+        let cursor = since.unwrap_or(head);
+        let cursor_reset = cursor > head;
+        let missed = inner.missed_after(cursor);
+        let mut replayed = inner.replay_after(cursor, &target, limit);
+        let mut initial_cursor = if replayed.is_empty() { head } else { cursor };
         drop(inner);
 
         // The receiver is already attached. Read only the missing prefix, with no journal
@@ -714,6 +741,7 @@ impl EventJournal {
                     for event in earlier.into_iter().rev() {
                         replayed.push_front(Arc::new(event));
                     }
+                    replayed.truncate(limit);
                 }
                 Ok(_) => {}
                 Err(err) => tracing::error!(error = %err, "failed to recover form answer history"),
@@ -723,8 +751,10 @@ impl EventJournal {
         JournalSubscription {
             target,
             replayed,
+            replay_through: head,
             last_seq: initial_cursor,
             cursor_reset,
+            missed,
             rx,
             inner: Arc::clone(&self.inner),
             _ask_guard: ask_guard,
@@ -738,11 +768,17 @@ impl EventJournal {
         since: Option<u64>,
         timeout: Duration,
     ) -> WaitOutcome {
+        self.subscribe_with_limit(target, since, 1).wait(since, timeout).await
+    }
+}
+
+impl JournalSubscription {
+    async fn wait(&mut self, since: Option<u64>, timeout: Duration) -> WaitOutcome {
+        let sub = self;
         let mut sub_state = WaitSubscriptionState::Subscribing {
-            target: target.clone(),
+            target: sub.target.clone(),
             since,
         };
-        let mut sub = self.subscribe(target, since);
         let cursor_reset = sub.cursor_reset();
         sub_state = transition_wait_subscription(
             sub_state,
@@ -801,13 +837,13 @@ pub struct EventsQuery {
 }
 
 fn resolve_since(query_since: Option<u64>, headers: &HeaderMap) -> Option<u64> {
-    if query_since.is_some() {
-        return query_since;
-    }
+    // EventSource reconnects to the original URL, including its original
+    // `since`. The browser's header identifies what it actually received.
     headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .or(query_since)
 }
 
 fn check_target_access(
@@ -874,11 +910,12 @@ pub async fn wait_handler(
         SubscriptionTarget::Peer { peer } => Some(peer.clone()),
         _ => None,
     };
-    match state
-        .event_journal
-        .wait_next(target, since, Duration::from_millis(timeout_ms))
-        .await
-    {
+    let mut sub = state.event_journal.subscribe_with_limit(target, since, 1);
+    let outcome = sub.wait(since, Duration::from_millis(timeout_ms)).await;
+    let cursor_reset = sub.cursor_reset();
+    let missed = sub.missed;
+    drop(sub);
+    let (status, mut body) = match outcome {
         WaitOutcome::Matched(event) => {
             if let crate::federation::AuthContext::Scoped {
                 scope: crate::federation::TokenScope::Agent,
@@ -959,23 +996,24 @@ pub async fn wait_handler(
                     "event": event,
                 })
             };
-            Ok((StatusCode::OK, Json(body)))
+            (StatusCode::OK, body)
         }
-        WaitOutcome::TimedOut {
-            last_seq,
-            cursor_reset,
-        } => {
-            let mut body = serde_json::json!({
+        WaitOutcome::TimedOut { last_seq, .. } => (
+            StatusCode::REQUEST_TIMEOUT,
+            serde_json::json!({
                 "matched": false,
                 "timeout": true,
                 "last_seq": last_seq,
-            });
-            if cursor_reset && let Some(obj) = body.as_object_mut() {
-                obj.insert("cursor_reset".into(), serde_json::json!(true));
-            }
-            Ok((StatusCode::REQUEST_TIMEOUT, Json(body)))
-        }
+            }),
+        ),
+    };
+    if cursor_reset {
+        body["cursor_reset"] = true.into();
     }
+    if missed > 0 {
+        body["missed"] = missed.into();
+    }
+    Ok((status, Json(body)))
 }
 
 fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
@@ -1018,6 +1056,8 @@ pub async fn sse_events_handler(
     let _ = tx.try_send(Ok(Event::default().comment("connected")));
     if journal_sub.cursor_reset() {
         let _ = tx.try_send(Ok(build_cursor_reset_sse_event(journal_sub.last_seq())));
+    } else if journal_sub.missed > 0 {
+        let _ = tx.try_send(Ok(build_resync_sse_event(journal_sub.missed)));
     }
     tokio::spawn(async move {
         // First flush any replayed matches in strict seq order.
@@ -1034,6 +1074,7 @@ pub async fn sse_events_handler(
 
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 maybe_item = journal_sub.next_item() => {
                     match maybe_item {
                         Some(JournalStreamItem::Event(ev)) => {
@@ -1285,6 +1326,47 @@ mod tests {
             )
             .await;
         assert_eq!(thread_outcome, WaitOutcome::Matched(ev1));
+    }
+
+    #[tokio::test]
+    async fn filtered_replay_and_slow_live_readers_agree_at_every_cursor_boundary() {
+        const CAPACITY: usize = 47;
+        let journal = EventJournal::with_capacity(CAPACITY);
+        let target = SubscriptionTarget::Ask { ask_id: "keep".into() };
+        let mut live = journal.subscribe(target.clone(), None);
+        let mut head = 0u64;
+        // Include bursts on both sides of the live channel and replay window limits.
+        for burst in [1, 31, 32, 33, 46, 47, 48, 99, 7, 64, 15] {
+            let start = head;
+            head += burst;
+            let floor = head.saturating_sub(CAPACITY as u64);
+            let mut expected = Vec::new();
+            for seq in start + 1..=head {
+                let keep = seq % 3 == 1 || seq == head;
+                let id = if keep { "keep" } else { "other" };
+                journal.publish(ResponseEventKind::AskReplied {
+                    ask_id: id.into(), from: "worker".into(), reply: seq.to_string(),
+                }, seq);
+                if keep && seq > floor { expected.push(seq); }
+            }
+            if floor > start {
+                assert_eq!(live.next_item().await, Some(JournalStreamItem::Lagged { missed: floor - start }));
+            }
+            for &seq in &expected {
+                let Some(JournalStreamItem::Event(ev)) = live.next_item().await else {
+                    panic!("expected the retained event {seq}");
+                };
+                assert_eq!(ev.seq, seq);
+            }
+            assert_eq!(live.last_seq(), head);
+            for cursor in start..=head + 1 {
+                let replay = journal.subscribe_with_limit(target.clone(), Some(cursor), 1);
+                assert_eq!(replay.missed, floor.saturating_sub(cursor));
+                assert_eq!(replay.cursor_reset(), cursor > head);
+                assert_eq!(replay.replayed.front().map(|ev| ev.seq), expected.iter().copied().find(|s| *s > cursor));
+                assert!(replay.replayed.len() <= 1);
+            }
+        }
     }
 
     #[test]

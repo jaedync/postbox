@@ -638,7 +638,10 @@ impl AppState {
                 let maybe_latency = self
                     .liveness
                     .complete_reply_with_latency(&ask_id, from.clone(), text.clone(), at);
-                if maybe_latency.is_some() || self.event_journal.has_ask_watcher(&ask_id) {
+                if maybe_latency.is_some()
+                    || (self.event_journal.has_ask_watcher(&ask_id)
+                        && self.liveness.claim_watched_reply(&ask_id, &text, at))
+                {
                     let from_handle = self.resolve_peer_handle(&from, "agent", at);
                     let activity_key = federation::resolve_peer_effective_key(self, &from)
                         .unwrap_or_else(|| from.clone());

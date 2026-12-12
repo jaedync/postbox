@@ -1,0 +1,316 @@
+//! Exercise journal boundaries through the router without timers or remote peers.
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, BodyDataStream, to_bytes};
+use axum::http::Request;
+use futures::StreamExt;
+use postbox_core::Principal;
+use postbox_core::rpc::{RpcRequest, RpcResponse};
+use postbox_server::events::{EventJournal, ResponseEventKind, SubscriptionTarget};
+use postbox_server::{AppState, router};
+use postbox_store::Store;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tower::ServiceExt;
+
+struct Hub {
+    state: Arc<AppState>,
+    app: axum::Router,
+    token: String,
+}
+
+impl Hub {
+    fn new() -> Self {
+        let mut store = Store::open_in_memory(Default::default()).unwrap();
+        let token = store
+            .issue_token(&Principal::Human { id: "test".into() }, "test", 1)
+            .unwrap();
+        let mut state = AppState::new(store);
+        Arc::get_mut(&mut state).unwrap().event_journal = EventJournal::with_capacity(3);
+        let app = router(Arc::clone(&state));
+        Self { state, app, token }
+    }
+
+    fn request(&self, path: &str) -> axum::http::request::Builder {
+        Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.token))
+    }
+
+    async fn json(&self, path: &str, body: Option<Value>, status: u16) -> Value {
+        let request = match body {
+            Some(body) => self
+                .request(path)
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())),
+            None => self.request(path).body(Body::empty()),
+        }
+        .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8(bytes.to_vec()).unwrap()))
+    }
+
+    async fn stream(&self, path: &str, cursor: Option<u64>) -> BodyDataStream {
+        let mut builder = self.request(path);
+        if let Some(seq) = cursor {
+            builder = builder.header("last-event-id", seq);
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut stream = response.into_body().into_data_stream();
+        assert!(frame(&mut stream).await.contains("connected"));
+        stream
+    }
+
+    fn publish(&self, n: u64) {
+        self.state.event_journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: "a".into(),
+                from: "worker".into(),
+                reply: n.to_string(),
+            },
+            n,
+        );
+    }
+}
+
+async fn frame(stream: &mut BodyDataStream) -> String {
+    let bytes = timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn sse_reconnect_uses_last_delivered_id_instead_of_replaying_the_original_url() {
+    let hub = Hub::new();
+    for n in 1..=3 {
+        hub.publish(n);
+    }
+    let mut resumed = hub.stream("/api/events?since=0", Some(2)).await;
+    let next = frame(&mut resumed).await;
+    assert!(next.contains("id: 3\n"), "{next}");
+    hub.publish(4);
+    assert!(frame(&mut resumed).await.contains("id: 4\n"));
+}
+
+#[tokio::test]
+async fn matching_live_wait_reports_an_ahead_cursor_reset() {
+    let hub = Hub::new();
+    let mut wait = Box::pin(hub.json("/api/wait?ask_id=a&since=99", None, 200));
+    assert!(futures::poll!(&mut wait).is_pending());
+    assert!(hub.state.event_journal.has_ask_watcher("a"));
+    hub.publish(1);
+    let matched = wait.await;
+    assert_eq!(matched["cursor_reset"], true);
+    assert_eq!(matched["event"]["seq"], 1);
+}
+
+#[tokio::test]
+async fn history_loss_is_visible_without_discarding_the_remaining_replay() {
+    let hub = Hub::new();
+    for n in 1..=5 {
+        hub.publish(n);
+    }
+    let mut stream = hub.stream("/api/events?since=0", None).await;
+    let gap = frame(&mut stream).await;
+    assert!(
+        gap.contains("event: resync") && gap.contains("\"missed\":2"),
+        "{gap}"
+    );
+    assert!(frame(&mut stream).await.contains("id: 3\n"));
+    let found = hub.json("/api/wait?since=0&timeout_ms=1", None, 200).await;
+    assert_eq!(found["missed"], 2);
+    assert_eq!(found["event"]["seq"], 3);
+    let timed = hub
+        .json("/api/wait?ask_id=other&since=0&timeout_ms=1", None, 408)
+        .await;
+    assert_eq!(timed["missed"], 2);
+    assert_eq!(timed["last_seq"], 5);
+    let exact = hub.json("/api/wait?since=2&timeout_ms=1", None, 200).await;
+    assert!(exact.get("missed").is_none());
+    assert_eq!(exact["event"]["seq"], 3);
+}
+
+#[tokio::test]
+async fn idle_sse_disconnect_releases_its_ask_watcher_without_another_publication() {
+    let hub = Hub::new();
+    let stream = hub.stream("/api/events?ask_id=idle", None).await;
+    assert!(hub.state.event_journal.has_ask_watcher("idle"));
+    drop(stream);
+    timeout(Duration::from_secs(2), async {
+        while hub.state.event_journal.has_ask_watcher("idle") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("idle stream left a watcher behind");
+}
+
+#[tokio::test]
+async fn nonblocking_ask_returns_a_safe_cursor_for_an_immediate_reply() {
+    let hub = Hub::new();
+    let ask = hub
+        .json(
+            "/api/peers/ask",
+            Some(json!({
+                "from":"sender", "to":"worker", "text":"ready?", "wait":false,
+            })),
+            202,
+        )
+        .await;
+    let id = ask["ask_id"].as_str().unwrap();
+    hub.json(
+        "/api/peers/reply",
+        Some(json!({"from":"worker", "correlation_id":id, "text":"yes"})),
+        200,
+    )
+    .await;
+    let cursor = ask["event_seq"].as_u64().expect("missing event_seq");
+    let answer = hub
+        .json(
+            &format!("/api/wait?ask_id={id}&since={cursor}&timeout_ms=1"),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(answer["event"]["reply"], "yes");
+}
+
+#[tokio::test]
+async fn a_live_watcher_does_not_reopen_completed_or_failed_asks() {
+    for failed in [false, true] {
+        let hub = Hub::new();
+        let _watcher = hub
+            .state
+            .event_journal
+            .subscribe(SubscriptionTarget::Ask { ask_id: "a".into() }, None);
+        hub.json(
+            "/api/peers/ask",
+            Some(json!({
+                "from":"sender", "to":"worker", "text":"ready?", "correlation_id":"a", "wait":false,
+            })),
+            202,
+        )
+        .await;
+        let reply = json!({"from":"worker", "correlation_id":"a", "text":"yes"});
+        if failed {
+            hub.json("/api/peers/disconnect", Some(json!({"peer":"worker"})), 200)
+                .await;
+        } else {
+            hub.json("/api/peers/reply", Some(reply.clone()), 200).await;
+        }
+        assert_eq!(hub.state.liveness.active_wait_edges(), 0);
+        let head = hub.state.event_journal.head_seq();
+        let late = hub
+            .state
+            .handle_rpc(RpcRequest::Reply {
+                ask_id: "a".into(),
+                from: "worker".into(),
+                text: "late".into(),
+            })
+            .await;
+        assert!(matches!(late, RpcResponse::Err { .. }), "{late:?}");
+        hub.json("/api/peers/reply", Some(reply), 404).await;
+        assert_eq!(hub.state.event_journal.head_seq(), head);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watcher_only_ask_has_one_winning_reply() {
+    let hub = Hub::new();
+    let _watcher = hub
+        .state
+        .event_journal
+        .subscribe(SubscriptionTarget::Ask { ask_id: "a".into() }, None);
+    let mut replies = tokio::task::JoinSet::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(32));
+    for n in 0..32 {
+        let state = Arc::clone(&hub.state);
+        let barrier = Arc::clone(&barrier);
+        replies.spawn(async move {
+            barrier.wait().await;
+            state
+                .handle_rpc(RpcRequest::Reply {
+                    ask_id: "a".into(),
+                    from: "worker".into(),
+                    text: n.to_string(),
+                })
+                .await
+        });
+    }
+    let mut accepted = 0;
+    while let Some(result) = replies.join_next().await {
+        match result.unwrap() {
+            RpcResponse::Ok { .. } => accepted += 1,
+            RpcResponse::Err { code, .. } => assert_eq!(code, "ask_not_found"),
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(hub.state.event_journal.head_seq(), 1);
+}
+
+#[tokio::test]
+async fn incoming_relay_messages_wake_peer_subscribers_once_and_preserve_ask_type() {
+    let hub = Hub::new();
+    let mut cursor = 0;
+    let registered = hub
+        .state
+        .handle_rpc(RpcRequest::Register {
+            id: "worker@local".into(),
+            name: "worker".into(),
+            machine: "local".into(),
+            cwd: ".".into(),
+        })
+        .await;
+    assert!(matches!(registered, RpcResponse::Ok { .. }));
+    for kind in ["peer_send", "peer_ask"] {
+        let data = json!({"kind":kind, "from":"sender", "to":"worker@local", "text":kind, "correlation_id":"a"});
+        hub.json("/api/federation/forward", Some(data), 200).await;
+        let found = hub
+            .json(
+                &format!("/api/wait?peer=worker@local&since={cursor}&timeout_ms=1"),
+                None,
+                200,
+            )
+            .await;
+        let event = &found["event"];
+        assert_eq!(event["seq"], cursor + 1);
+        assert_eq!(event["kind"], "peer_message");
+        assert_eq!(event["text"], kind);
+        assert_eq!(
+            event["ask_id"].as_str(),
+            (kind == "peer_ask").then_some("a")
+        );
+        let polled = hub
+            .state
+            .handle_rpc(RpcRequest::PollInbox {
+                peer: "worker".into(),
+            })
+            .await;
+        let RpcResponse::Ok {
+            messages: Some(messages),
+            ..
+        } = polled
+        else {
+            panic!("worker's socket inbox missing");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, event["message_id"]);
+        assert_eq!(messages[0].ask_id.as_deref(), event["ask_id"].as_str());
+        cursor += 1;
+    }
+    assert_eq!(hub.state.event_journal.head_seq(), cursor);
+}
