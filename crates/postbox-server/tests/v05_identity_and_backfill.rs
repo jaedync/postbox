@@ -132,6 +132,30 @@ async fn registered_peers_can_claim_the_initial_target_and_receive_their_handoff
     assert_eq!(result["event"]["seq"], handed["event_seq"]);
 }
 
+async fn publish_pair(app: &axum::Router, agent: &str, tid: &str) -> Vec<String> {
+    use serde_json::json;
+    let mut forms = Vec::new();
+    for title in ["First", "Second"] {
+        let input = json!({
+            "title": title, "kind": "form", "thread_id": tid,
+            "payload": { "fields": [{ "id": "ok", "label": "Proceed?", "type": "confirm" }] }
+        });
+        let (status, result) = json_request(
+            app,
+            "POST",
+            "/api/artifacts",
+            Some(agent),
+            None,
+            None,
+            Some(input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        forms.push(result["artifact"]["id"].as_str().unwrap().to_owned());
+    }
+    forms
+}
+
 #[tokio::test]
 async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() {
     use postbox_server::events::ResponseEventKind;
@@ -145,7 +169,8 @@ async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() 
         .create_thread("forms", "Forms", Store::target_any(), [], 1)
         .unwrap();
     let app = router(state.clone());
-    for id in ["previous", "current"] {
+    let forms = publish_pair(&app, &token, &thread.id).await;
+    for id in &forms {
         state
             .store
             .lock()
@@ -154,7 +179,7 @@ async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() 
             .unwrap();
         state.event_journal.publish(
             ResponseEventKind::FormAnswered {
-                artifact_id: id.into(),
+                artifact_id: id.clone(),
                 thread_id: Some(thread.id.clone()),
                 via: "human".into(),
                 principal_id: "owner".into(),
@@ -164,15 +189,12 @@ async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() 
             2,
         );
     }
-    for (id, stage) in [
-        ("previous", DeliveryStage::Sent),
-        ("current", DeliveryStage::Delivered),
-    ] {
+    for (id, stage) in forms.iter().zip([DeliveryStage::Sent, DeliveryStage::Delivered]) {
         let wait = format!("/api/wait?artifact_id={id}&since=0&timeout_ms=1");
         let (status, result) =
             json_request(&app, "GET", &wait, Some(&token), None, None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(result["event"]["artifact_id"], id);
+        assert_eq!(result["event"]["artifact_id"], *id);
         let current = state
             .store
             .lock()
@@ -180,7 +202,7 @@ async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() 
             .get_delivery(&thread.id)
             .unwrap()
             .unwrap();
-        assert_eq!(current.artifact_id, "current");
+        assert_eq!(current.artifact_id, forms[1]);
         assert_eq!(current.stage, stage);
     }
 }
@@ -225,25 +247,7 @@ async fn answering_an_older_form_keeps_the_current_request_pending() {
         (tid, store.issue_token(&user, "test", 1).unwrap())
     };
     let app = router(state.clone());
-    let mut forms = Vec::new();
-    for title in ["First", "Second"] {
-        let input = json!({
-            "title": title, "kind": "form", "thread_id": tid,
-            "payload": { "fields": [{ "id": "ok", "label": "Proceed?", "type": "confirm" }] }
-        });
-        let (status, result) = json_request(
-            &app,
-            "POST",
-            "/api/artifacts",
-            Some(&agent),
-            None,
-            None,
-            Some(input),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{result}");
-        forms.push(result["artifact"]["id"].as_str().unwrap().to_owned());
-    }
+    let forms = publish_pair(&app, &agent, &tid).await;
     for (index, id) in forms.iter().enumerate() {
         let answer = json!({"expected_rev": 0, "answers": {"ok": true}});
         let path = format!("/api/artifacts/{id}/answers");

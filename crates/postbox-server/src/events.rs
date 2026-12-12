@@ -490,28 +490,37 @@ impl Drop for AskWatcherGuard {
     }
 }
 
-/// Durable journal hook. Counter-only implementations need not support replay.
+/// Durable persistence hook for advancing the monotonic event journal sequence counter.
 pub trait EventSeqPersister: Send + Sync {
     fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String>;
+}
 
-    fn earlier_answers(
-        &self, _target: &SubscriptionTarget, _since: u64, _through: u64, _limit: usize,
-    ) -> Result<Vec<SequencedEvent>, String> {
-        Ok(Vec::new())
-    }
+fn earlier_answers(
+    store: &Mutex<postbox_store::Store>, target: &SubscriptionTarget, since: u64, through: u64, limit: usize,
+) -> Result<Vec<SequencedEvent>, String> {
+    use postbox_store::artifacts::AnswerTarget;
+    let filter = match target {
+        SubscriptionTarget::Artifact { artifact_id } => AnswerTarget::Artifact(artifact_id),
+        SubscriptionTarget::Thread { thread_id } => AnswerTarget::Thread(thread_id),
+        _ => return Ok(Vec::new()),
+    };
+    let rows = store.lock().map_err(|_| "store mutex poisoned".to_string())?
+        .replay_answers(filter, since, through, limit).map_err(|err| err.to_string())?;
+    Ok(rows.into_iter().map(|row| {
+        let answer = row.answer;
+        SequencedEvent {
+            seq: row.seq,
+            at: answer.created_at,
+            event: ResponseEventKind::form_answered(answer, row.thread_id, row.gate_decision),
+        }
+    }).collect())
+}
 
-    fn persist_event(
-        &self,
-        event: &SequencedEvent,
-        _json: &str,
-        _keep_from: u64,
-    ) -> Result<(), String> {
-        self.persist_seq(event.seq, event.at)
-    }
-
-    fn replay_window(&self, _capacity: usize) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
-    }
+#[derive(Clone)]
+enum JournalStorage {
+    Memory,
+    Counter(Arc<dyn EventSeqPersister>),
+    Wal(Arc<Mutex<postbox_store::Store>>),
 }
 
 /// Active subscription handle created by [`EventJournal::subscribe`].
@@ -611,7 +620,7 @@ pub struct EventJournal {
     inner: Arc<Mutex<JournalInner>>,
     tx: broadcast::Sender<Arc<SequencedEvent>>,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
-    persister: Option<Arc<dyn EventSeqPersister>>,
+    storage: JournalStorage,
 }
 
 impl Default for EventJournal {
@@ -635,6 +644,17 @@ impl EventJournal {
         initial_head_seq: u64,
         persister: Option<Arc<dyn EventSeqPersister>>,
     ) -> Self {
+        let storage = persister.map_or(JournalStorage::Memory, JournalStorage::Counter);
+        Self::build(capacity, initial_head_seq, storage)
+    }
+
+    pub(crate) fn from_store(store: Arc<Mutex<postbox_store::Store>>, head: u64) -> Self {
+        let journal = Self::build(DEFAULT_RING_CAPACITY, head, JournalStorage::Wal(Arc::clone(&store)));
+        journal.observe_purges(&mut store.lock().expect("store mutex poisoned"));
+        journal
+    }
+
+    fn build(capacity: usize, initial_head_seq: u64, storage: JournalStorage) -> Self {
         let cap = capacity.max(1);
         // A slow reader recovers from the bounded replay window. Do not retain
         // another full window of potentially large payloads in the live queue.
@@ -645,8 +665,9 @@ impl EventJournal {
             bytes: 0,
             buffer: VecDeque::with_capacity(cap.min(DEFAULT_RING_CAPACITY)),
         };
-        if let Some(p) = &persister {
-            match p.replay_window(cap) {
+        if let JournalStorage::Wal(store) = &storage {
+            let rows = store.lock().expect("store mutex poisoned").replay_window(cap, MAX_REPLAY_BYTES);
+            match rows {
                 Ok(rows) => {
                     for row in rows {
                         match serde_json::from_str::<SequencedEvent>(&row) {
@@ -667,13 +688,13 @@ impl EventJournal {
             inner: Arc::new(Mutex::new(inner)),
             tx,
             ask_watchers: Arc::new(Mutex::new(HashMap::new())),
-            persister,
+            storage,
         }
     }
 
     /// Mirror the WAL's cascading deletes, including automatic trash expiry. Only
     /// capture the cache, never the persister (which itself holds the store).
-    pub(crate) fn observe_purges(&self, store: &mut postbox_store::Store) {
+    fn observe_purges(&self, store: &mut postbox_store::Store) {
         let inner = Arc::clone(&self.inner);
         store.on_replay_purge(move |purge| {
             let mut inner = inner.lock().expect("event journal mutex poisoned");
@@ -722,26 +743,43 @@ impl EventJournal {
         };
         let sequenced = Arc::new(SequencedEvent { seq, at, event });
         let json = serde_json::to_string(sequenced.as_ref()).expect("journal event is JSON");
+        // A purge holds store -> inner. Keep this order, including the interval
+        // between committing the replay row and making it visible in memory.
+        let mut store = match &self.storage {
+            JournalStorage::Wal(store) => Some(store.lock().expect("store mutex poisoned")),
+            JournalStorage::Counter(p) => {
+                if let Err(err) = p.persist_seq(seq, at) {
+                    tracing::error!(seq, error = %err, "failed to persist journal counter");
+                }
+                None
+            }
+            JournalStorage::Memory => None,
+        };
         let keep_from = self
             .inner
             .lock()
             .expect("event journal mutex poisoned")
             .keep_from(json.len());
-        if let Some(ref persister) = self.persister
-            && let Err(err) = persister.persist_event(&sequenced, &json, keep_from)
-        {
-            tracing::error!(seq, error = %err, "failed to persist journal event");
-        }
+        let visible = match &mut store {
+            Some(s) => s.persist_replay_event(seq, at, &json, keep_from).unwrap_or_else(|err| {
+                tracing::error!(seq, error = %err, "failed to persist journal event");
+                true // Continue live delivery on storage failures, as for a counter-only journal.
+            }),
+            None => true,
+        };
         let mut inner = self
             .inner
             .lock()
             .expect("event journal mutex poisoned");
         debug_assert_eq!(inner.next_seq, seq);
         inner.next_seq = seq.saturating_add(1);
-        inner.retain_event(Arc::clone(&sequenced), json.len(), keep_from);
-        // Broadcast while holding the mutex so buffer order and broadcast order can never interleave.
-        let _ = self.tx.send(Arc::clone(&sequenced));
+        if visible {
+            inner.retain_event(Arc::clone(&sequenced), json.len(), keep_from);
+            // Publish within the critical section to preserve the snapshot boundary.
+            let _ = self.tx.send(Arc::clone(&sequenced));
+        }
         drop(inner);
+        drop(store);
         Arc::unwrap_or_clone(sequenced)
     }
 
@@ -791,10 +829,10 @@ impl EventJournal {
 
         // The receiver is already attached. Read only the missing prefix, with no journal
         // lock during database access. Live and buffered records cannot overlap this range.
-        if let (Some(cursor), Some(store)) = (since, &self.persister)
+        if let (Some(cursor), JournalStorage::Wal(store)) = (since, &self.storage)
             && cursor < through
         {
-            match store.earlier_answers(&filter.target, cursor, through, capacity) {
+            match earlier_answers(store, &filter.target, cursor, through, capacity) {
                 Ok(earlier) if !earlier.is_empty() => {
                     initial_cursor = cursor;
                     for event in earlier.into_iter().rev() {
@@ -1322,11 +1360,11 @@ mod tests {
             thread_slug: None, policy: PublishPolicy::default(), custom_infra_patterns: vec![],
         }, &postbox_core::Principal::Human { id: "owner".into() }, 1).unwrap().artifact.id;
         let state = AppState::new(store);
-        state.event_journal.publish(ResponseEventKind::ThreadReply {
+        let old_reply = state.event_journal.publish(ResponseEventKind::ThreadReply {
             thread_id: tid.clone(), message_id: "m".into(), actor: "writer".into(),
             actor_handle: None, via: "agent".into(), body: "old".into(), message_kind: "note".into(),
         }, 2);
-        state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
+        let old_review = state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
             artifact_id: aid.clone(), thread_id: None, actor: "owner".into(), via: "human".into(),
             action: "comment".into(), summary: "old".into(),
         }, 2);
@@ -1343,6 +1381,11 @@ mod tests {
             let sub = journal.subscribe(SubscriptionTarget::All, Some(0));
             assert_eq!(sub.replayed.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3]);
         };
+        check(&state.event_journal);
+        // Simulate writers that committed the reply/review before the purge,
+        // but did not reach journal publication until after it returned.
+        state.event_journal.publish(old_reply.event, 5);
+        state.event_journal.publish(old_review.event, 5);
         check(&state.event_journal);
         drop(state);
         let state = AppState::new(Store::open(&path, Default::default()).unwrap());

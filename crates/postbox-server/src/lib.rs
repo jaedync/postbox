@@ -113,66 +113,6 @@ impl LocalBroker {
     }
 }
 
-struct StoreEventSeqPersister {
-    store: Arc<Mutex<Store>>,
-}
-
-impl events::EventSeqPersister for StoreEventSeqPersister {
-    fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String> {
-        let store = self
-            .store
-            .lock()
-            .map_err(|_| "store mutex poisoned".to_string())?;
-        store
-            .advance_event_seq(seq, at)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-
-    fn earlier_answers(
-        &self, target: &events::SubscriptionTarget, since: u64, through: u64, limit: usize,
-    ) -> Result<Vec<events::SequencedEvent>, String> {
-        use postbox_store::artifacts::AnswerTarget;
-        let filter = match target {
-            events::SubscriptionTarget::Artifact { artifact_id } => AnswerTarget::Artifact(artifact_id),
-            events::SubscriptionTarget::Thread { thread_id } => AnswerTarget::Thread(thread_id),
-            _ => return Ok(Vec::new()),
-        };
-        let rows = self.store.lock().map_err(|_| "store mutex poisoned".to_string())?
-            .replay_answers(filter, since, through, limit).map_err(|err| err.to_string())?;
-        Ok(rows.into_iter().map(|row| {
-            let answer = row.answer;
-            events::SequencedEvent {
-                seq: row.seq,
-                at: answer.created_at,
-                event: events::ResponseEventKind::form_answered(answer, row.thread_id, row.gate_decision),
-            }
-        }).collect())
-
-    }
-
-    fn persist_event(
-        &self,
-        event: &events::SequencedEvent,
-        json: &str,
-        keep_from: u64,
-    ) -> Result<(), String> {
-        self.store
-            .lock()
-            .map_err(|_| "store mutex poisoned".to_string())?
-            .persist_replay_event(event.seq, event.at, json, keep_from)
-            .map_err(|err| err.to_string())
-    }
-
-    fn replay_window(&self, capacity: usize) -> Result<Vec<String>, String> {
-        self.store
-            .lock()
-            .map_err(|_| "store mutex poisoned".to_string())?
-            .replay_window(capacity, events::MAX_REPLAY_BYTES)
-            .map_err(|err| err.to_string())
-    }
-}
-
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub(crate) broker: AsyncMutex<LocalBroker>,
@@ -239,15 +179,7 @@ impl AppState {
             }
         };
         let store = Arc::new(Mutex::new(store));
-        let persister: Arc<dyn events::EventSeqPersister> = Arc::new(StoreEventSeqPersister {
-            store: Arc::clone(&store),
-        });
-        let event_journal = events::EventJournal::with_persistence(
-            events::DEFAULT_RING_CAPACITY,
-            initial_head_seq,
-            Some(persister),
-        );
-        event_journal.observe_purges(&mut store.lock().expect("store mutex poisoned"));
+        let event_journal = events::EventJournal::from_store(Arc::clone(&store), initial_head_seq);
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store,

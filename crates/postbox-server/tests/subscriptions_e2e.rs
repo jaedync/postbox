@@ -142,12 +142,15 @@ async fn one_reply_wait_skips_a_full_window_of_read_receipts() {
             1,
         )
         .unwrap();
+    let tid = store
+        .create_thread("topic", "Topic", Store::target_any(), [], 1)
+        .unwrap().id;
     let state = AppState::new(store);
     let app = router(state.clone());
     for _ in 1..DEFAULT_RING_CAPACITY {
         state.event_journal.publish(
             ResponseEventKind::ThreadRead {
-                thread_id: "topic".into(),
+                thread_id: tid.clone(),
                 actor: "reader".into(),
                 actor_handle: None,
                 via: "human".into(),
@@ -158,7 +161,7 @@ async fn one_reply_wait_skips_a_full_window_of_read_receipts() {
     }
     let last = state.event_journal.publish(
         ResponseEventKind::ThreadReply {
-            thread_id: "topic".into(),
+            thread_id: tid.clone(),
             actor: "reader".into(),
             actor_handle: None,
             via: "human".into(),
@@ -170,7 +173,7 @@ async fn one_reply_wait_skips_a_full_window_of_read_receipts() {
     );
     for (filter, seq) in [("", 1), ("&replies_only=true", last.seq)] {
         let request = Request::get(format!(
-            "/api/wait?thread_id=topic&since=0&timeout_ms=1{filter}"
+            "/api/wait?thread_id={tid}&since=0&timeout_ms=1{filter}"
         ))
         .header("authorization", format!("Bearer {reader}"))
         .body(Body::empty())

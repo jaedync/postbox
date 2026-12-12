@@ -120,8 +120,7 @@ CREATE TABLE IF NOT EXISTS event_journal_meta (
 );
 INSERT OR IGNORE INTO event_journal_meta (id, last_seq, updated_at) VALUES (1, 0, 0);
 
--- Link only existing objects. Peer traffic can refer to external threads, and
--- the final `purged` notification is emitted after the thread row is gone.
+-- Deleting a thread or artifact also deletes its replay payload.
 CREATE TABLE IF NOT EXISTS event_replay (
     seq INTEGER PRIMARY KEY CHECK (seq > 0),
     event_json TEXT NOT NULL CHECK (json_extract(event_json, '$.seq') IS seq),
@@ -485,13 +484,15 @@ impl Store {
 
     /// Commit the event, its inclusive replay floor and the head in one WAL transaction.
     /// `keep_from > seq` records only the head for an event larger than the replay budget.
+    /// Return false when the linked object disappeared before publication. Never
+    /// turn such an event into unlinked history that survives a permanent purge.
     pub fn persist_replay_event(
         &mut self,
         seq: u64,
         at: u64,
         event_json: &str,
         keep_from: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -503,18 +504,32 @@ impl Store {
         if advanced != 1 {
             return Err(StoreError::InvalidInput("event sequence did not advance".into()));
         }
-        tx.execute("DELETE FROM event_replay WHERE seq < ?1", params![keep_from])?;
-        if seq >= keep_from {
-            tx.execute(
-                "INSERT INTO event_replay(seq, event_json, thread_id, artifact_id)
-                 VALUES (?1, ?2,
-                     (SELECT id FROM threads WHERE id = json_extract(?2, '$.thread_id')),
-                     (SELECT id FROM artifacts WHERE id = json_extract(?2, '$.artifact_id')))",
-                params![seq, event_json],
-            )?;
+        // A purge notification itself contains only metadata and follows deletion.
+        let (thread, artifact): (Option<String>, Option<String>) = tx.query_row(
+            "SELECT CASE WHEN json_extract(?1, '$.phase') = 'purged' THEN NULL
+                         ELSE json_extract(?1, '$.thread_id') END,
+                    json_extract(?1, '$.artifact_id')",
+            params![event_json],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let visible: bool = tx.query_row(
+            "SELECT (?1 IS NULL OR EXISTS(SELECT 1 FROM threads WHERE id = ?1))
+                AND (?2 IS NULL OR EXISTS(SELECT 1 FROM artifacts WHERE id = ?2))",
+            params![thread, artifact],
+            |r| r.get(0),
+        )?;
+        if visible {
+            tx.execute("DELETE FROM event_replay WHERE seq < ?1", params![keep_from])?;
+            if seq >= keep_from {
+                tx.execute(
+                    "INSERT INTO event_replay(seq, event_json, thread_id, artifact_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![seq, event_json, thread, artifact],
+                )?;
+            }
         }
         tx.commit()?;
-        Ok(())
+        Ok(visible)
     }
 
     /// Load the newest retained events within both budgets, oldest first.
