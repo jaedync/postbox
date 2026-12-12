@@ -1156,7 +1156,7 @@ a {
   flex: 1;
   min-width: 0;
   min-height: 60px;
-  padding: 8px var(--gutter);
+  padding: 6px var(--gutter);
   line-height: 1.35;
   border: 0;
   background: transparent;
@@ -1225,9 +1225,10 @@ a {
 }
 .thread-row .meta-status-agent { font: 400 14px/20px var(--font-sans); color: var(--fg-2); }
 
+.thread-row-main .thread-summary { -webkit-line-clamp: 1; }
+
 .thread-summary {
-  margin: 4px 0 0;
-  overflow-wrap: anywhere;
+  margin: 2px 0 0;
   font: 400 14px/20px var(--font-sans);
   color: var(--fg-2);
   overflow-wrap: anywhere;

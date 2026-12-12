@@ -41,7 +41,7 @@ export function makeTouchData() {
     const owner = peers[i % nPeers].handle;
     const participants = peers.slice(0, i === 0 ? 6 : 1).map(({ handle }) => ({ handle, via: "agent" }));
     const messages = Array.from({ length: i === 0 ? 18 : 1 }, (_, j) => ({
-      id: `post-${j}`, author_handle: owner, via: "agent", body: `Run ${j}: ${summary}`, created_at: now - 800 + j, reactions: [],
+      id: `post-${j}`, author_handle: owner, via: "agent", body: `Run ${j}: ${summary} ${summary} ${summary}`, created_at: now - 800 + j, reactions: [],
     }));
     timelines[id] = { messages, participants, events: [], reads: [] };
     artifacts[id] = {
@@ -175,6 +175,7 @@ async function run(browser, profile, out) {
     await page.waitForSelector(".artifact-markdown .data-table");
     await press(".thread-tools > summary");
     metric.detail = await page.evaluate(detailMetrics);
+    if (!options.hasTouch) await page.locator(".forum-post .reaction-trigger-btn").first().focus();
     metric.detail.reactionContrast = await page.evaluate(contrast, [".forum-post .reaction-trigger-btn", "#detail-pane"]);
     check(metric.detail.reactionContrast >= 3, "Add reaction icon lacks contrast");
     check(!metric.detail.pageOverflow && !metric.detail.paneOverflow, "Document overflow outside the table");
