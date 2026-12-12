@@ -495,6 +495,18 @@ impl Store {
         event_json: &str,
         keep_from: u64,
     ) -> Result<bool, StoreError> {
+        self.persist_publication(seq, at, event_json, keep_from, None)
+    }
+
+    /// Local traffic and its replay entry share a single durable commit.
+    pub fn persist_publication(
+        &mut self,
+        seq: u64,
+        at: u64,
+        event_json: &str,
+        keep_from: u64,
+        traffic: Option<(&str, &NewActivity)>,
+    ) -> Result<bool, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -533,7 +545,14 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         if visible {
-            tx.execute("DELETE FROM event_replay WHERE seq < ?1", params![keep_from])?;
+            if let Some((sender, activity)) = traffic {
+                activity::insert_activity_row(&tx, activity)?;
+                forum::record_activity_on_conn(&tx, sender, at)?;
+            }
+            tx.execute(
+                "DELETE FROM event_replay WHERE seq < ?1",
+                params![keep_from],
+            )?;
             if seq >= keep_from {
                 tx.execute(
                     "INSERT INTO event_replay(seq, event_json, thread_id, artifact_id)

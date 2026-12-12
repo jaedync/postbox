@@ -323,7 +323,10 @@ fn prune_if_needed(conn: &Connection) -> Result<usize, StoreError> {
     Ok(0)
 }
 
-fn insert_activity_row(conn: &Connection, input: &NewActivity) -> Result<ActivityItem, StoreError> {
+pub(crate) fn insert_activity_row(
+    conn: &Connection,
+    input: &NewActivity,
+) -> Result<ActivityItem, StoreError> {
     let id = Uuid::now_v7().to_string();
     conn.execute(
         "INSERT INTO peer_traffic(

@@ -182,6 +182,54 @@ fn seed(db: &Path, addr: SocketAddr) -> (Vec<Peer>, String) {
     (peers, id)
 }
 
+// SQLite WAL file format, section 4.1: a nonzero database size in the
+// frame header marks a commit. Count real commits, not elapsed time.
+fn wal_commits(path: &Path) -> usize {
+    let bytes = std::fs::read(path.with_extension("db-wal")).unwrap();
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    bytes[32..]
+        .chunks_exact(24 + page_size)
+        .filter(|frame| frame[4..8] != [0; 4])
+        .count()
+}
+
+#[tokio::test]
+async fn warm_peer_send_commits_the_journal_and_activity_once() {
+    use postbox_core::rpc::{RpcRequest, RpcResponse};
+    use postbox_server::AppState;
+    use postbox_store::ActivityFilter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("send.db");
+    let state = AppState::new(Store::open(&path, Config::default()).unwrap());
+    for name in ["writer", "reader"] {
+        state.resolve_peer_handle(name, "agent", 1);
+    }
+    let before = wal_commits(&path);
+    let response = state
+        .handle_rpc(RpcRequest::Send {
+            from: "writer".into(),
+            to: "reader".into(),
+            text: "ready".into(),
+            thread_id: None,
+        })
+        .await;
+    assert!(matches!(response, RpcResponse::Ok { .. }));
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.get_event_seq().unwrap(), 1);
+    assert_eq!(store.replay_window(1, 2048).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .query_activity(ActivityFilter::default())
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert!(store.get_last_activity_map().unwrap()["writer"] > 1);
+    assert_eq!(wal_commits(&path) - before, 1);
+}
+
 #[tokio::test]
 async fn concurrent_sends_and_exclusive_cursors_survive_daemon_restart() {
     let hub = Hub::new();

@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
 use postbox_core::{DeliveryEvent, DeliveryKind};
+use postbox_store::NewActivity;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -629,6 +630,42 @@ impl Default for EventJournal {
     }
 }
 
+impl AppState {
+    pub(crate) fn record_peer_traffic(
+        &self,
+        sender: &str,
+        activity: NewActivity,
+        event: Option<ResponseEventKind>,
+    ) {
+        let at = activity.created_at;
+        let thread_id = activity.thread_id.clone();
+        let handle = activity.from_handle.clone();
+        match event {
+            Some(event) if matches!(self.event_journal.storage, JournalStorage::Wal(_)) => {
+                self.event_journal
+                    .publish_recorded(event, at, Some((sender, &activity)));
+            }
+            // Forwarded sends have no local journal entry. Custom journals
+            // can also deliver events without owning the activity store.
+            other => {
+                {
+                    let mut store = self.store.lock().expect("store mutex poisoned");
+                    if let Err(err) = store.record_activity(activity) {
+                        tracing::warn!(error = %err, "cannot record peer activity");
+                    }
+                    if let Err(err) = store.record_principal_activity(sender, at) {
+                        tracing::warn!(error = %err, "cannot update sender activity");
+                    }
+                }
+                if let Some(event) = other {
+                    self.event_journal.publish(event, at);
+                }
+            }
+        }
+        self.broadcast_peer_activity_for(thread_id, Some(handle), at);
+    }
+}
+
 impl EventJournal {
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_RING_CAPACITY)
@@ -728,6 +765,15 @@ impl EventJournal {
     /// Assign the next monotonic `seq`, persist the counter durably when configured,
     /// store in the bounded ring buffer, and broadcast atomically.
     pub fn publish(&self, event: ResponseEventKind, at: u64) -> SequencedEvent {
+        self.publish_recorded(event, at, None)
+    }
+
+    fn publish_recorded(
+        &self,
+        event: ResponseEventKind,
+        at: u64,
+        traffic: Option<(&str, &NewActivity)>,
+    ) -> SequencedEvent {
         // Serialize publishers so seq allocation, durable persistence, ring-buffer insertion,
         // and broadcast stay strictly ordered without holding `inner` during SQLite I/O.
         let _pub_guard = self
@@ -761,10 +807,20 @@ impl EventJournal {
             .expect("event journal mutex poisoned")
             .keep_from(json.len());
         let visible = match &mut store {
-            Some(s) => s.persist_replay_event(seq, at, &json, keep_from).unwrap_or_else(|err| {
-                tracing::error!(seq, error = %err, "failed to persist journal event");
-                true // Continue live delivery on storage failures, as for a counter-only journal.
-            }),
+            Some(s) => s
+                .persist_publication(seq, at, &json, keep_from, traffic)
+                .or_else(|err| {
+                    if traffic.is_none() {
+                        return Err(err);
+                    }
+                    // A failed activity insert must not prevent durable replay.
+                    tracing::warn!(seq, error = %err, "retrying journal write without activity");
+                    s.persist_replay_event(seq, at, &json, keep_from)
+                })
+                .unwrap_or_else(|err| {
+                    tracing::error!(seq, error = %err, "failed to persist journal event");
+                    true // Preserve live delivery even when the store is unavailable.
+                }),
             None => true,
         };
         let mut inner = self

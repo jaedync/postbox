@@ -120,33 +120,28 @@ fn resolve_sender_activity_key(
 fn record_peer_traffic_event(
     state: &AppState,
     principal: &Principal,
+    event: Option<ResponseEventKind>,
     rec: PeerTrafficRecord<'_>,
 ) {
-    let from_handle = state.resolve_peer_handle(rec.from_peer, "agent", rec.at);
-    let to_handle = state.resolve_peer_handle(rec.to_peer, "agent", rec.at);
     let activity_key = resolve_sender_activity_key(state, principal, rec.from_peer);
-    if let Ok(mut store) = state.store.lock() {
-        let thread_title = rec
+    let activity = NewActivity {
+        kind: rec.kind,
+        correlation_id: rec.correlation_id,
+        from_peer: rec.from_peer.to_string(),
+        from_handle: state.resolve_peer_handle(rec.from_peer, "agent", rec.at),
+        to_peer: Some(rec.to_peer.to_string()),
+        to_handle: Some(state.resolve_peer_handle(rec.to_peer, "agent", rec.at)),
+        thread_title: rec
             .thread_id
             .as_deref()
-            .and_then(|tid| store.get_thread(tid).ok().map(|t| t.title));
-        let _ = store.record_activity(NewActivity {
-            kind: rec.kind,
-            correlation_id: rec.correlation_id,
-            from_peer: rec.from_peer.to_string(),
-            from_handle: from_handle.clone(),
-            to_peer: Some(rec.to_peer.to_string()),
-            to_handle: Some(to_handle),
-            thread_id: rec.thread_id.clone(),
-            thread_title,
-            body: rec.body.to_string(),
-            status: rec.status,
-            latency_ms: None,
-            created_at: rec.at,
-        });
-        let _ = store.record_principal_activity(&activity_key, rec.at);
-    }
-    state.broadcast_peer_activity_for(rec.thread_id, Some(from_handle), rec.at);
+            .and_then(|id| state.activity_thread_title(id)),
+        thread_id: rec.thread_id,
+        body: rec.body.to_string(),
+        status: rec.status,
+        latency_ms: None,
+        created_at: rec.at,
+    };
+    state.record_peer_traffic(&activity_key, activity, event);
 }
 
 fn record_reply_activity(
@@ -255,6 +250,7 @@ pub(super) async fn peer_send(
         record_peer_traffic_event(
             &state,
             &principal,
+            None,
             PeerTrafficRecord {
                 kind: ActivityKind::Send,
                 correlation_id: Some(correlation_id.clone()),
@@ -288,6 +284,7 @@ pub(super) async fn peer_send(
     record_peer_traffic_event(
         &state,
         &principal,
+        Some(event),
         PeerTrafficRecord {
             kind: ActivityKind::Send,
             correlation_id: Some(correlation_id.clone()),
@@ -299,7 +296,6 @@ pub(super) async fn peer_send(
             at,
         },
     );
-    state.event_journal.publish(event, at);
     let _ = state.events.send(HubEvent {
         kind: "peer_send".into(),
         thread_id: body.thread_id,
@@ -435,6 +431,7 @@ pub(super) async fn peer_ask(
         record_peer_traffic_event(
             &state,
             &principal,
+            None,
             PeerTrafficRecord {
                 kind: ActivityKind::Ask,
                 correlation_id: Some(correlation_id.clone()),
@@ -469,6 +466,7 @@ pub(super) async fn peer_ask(
         record_peer_traffic_event(
             &state,
             &principal,
+            Some(event),
             PeerTrafficRecord {
                 kind: ActivityKind::Ask,
                 correlation_id: Some(correlation_id.clone()),
@@ -480,7 +478,6 @@ pub(super) async fn peer_ask(
                 at,
             },
         );
-        state.event_journal.publish(event, at);
         let _ = state.events.send(HubEvent {
             kind: "peer_ask".into(),
             thread_id: None,

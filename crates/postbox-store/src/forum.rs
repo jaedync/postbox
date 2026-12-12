@@ -977,6 +977,39 @@ fn load_reactions_for_message(
         .collect())
 }
 
+pub(crate) fn record_activity_on_conn(
+    conn: &Connection,
+    principal_id: &str,
+    at: u64,
+) -> Result<(), StoreError> {
+    let id = principal_id.trim();
+    if id.is_empty() {
+        return Ok(());
+    }
+    let existing: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT last_activity_at FROM handles WHERE principal_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let target = at as i64;
+    // Avoid opening a write transaction just to repeat the same timestamp.
+    match existing {
+        Some(Some(current)) if current >= target => return Ok(()),
+        None => {
+            ensure_handle_on_conn(conn, id, "agent", at)?;
+        }
+        _ => {}
+    }
+    conn.execute(
+        "UPDATE handles SET last_activity_at = ?2
+         WHERE principal_id = ?1 AND (last_activity_at IS NULL OR last_activity_at < ?2)",
+        params![id, target],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Ensure and return the handle for a principal.
     pub fn ensure_handle(
@@ -1155,46 +1188,8 @@ impl Store {
     }
 
     /// Monotonically record real read/write activity for `principal_id` (separate from keepalive heartbeats).
-    pub fn record_principal_activity(
-        &self,
-        principal_id: &str,
-        at: u64,
-    ) -> Result<(), StoreError> {
-        let trimmed = principal_id.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        let target = at as i64;
-        // Fast read-only short-circuit: skip SQLite write transaction when already recorded at >= `at`.
-        let existing: Option<Option<i64>> = self
-            .conn
-            .query_row(
-                "SELECT last_activity_at FROM handles WHERE principal_id = ?1",
-                params![trimmed],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match existing {
-            Some(Some(cur)) if cur >= target => return Ok(()),
-            Some(_) => {
-                self.conn.execute(
-                    "UPDATE handles
-                     SET last_activity_at = ?2
-                     WHERE principal_id = ?1 AND (last_activity_at IS NULL OR last_activity_at < ?2)",
-                    params![trimmed, target],
-                )?;
-            }
-            None => {
-                let _ = ensure_handle_on_conn(&self.conn, trimmed, "agent", at)?;
-                self.conn.execute(
-                    "UPDATE handles
-                     SET last_activity_at = ?2
-                     WHERE principal_id = ?1 AND (last_activity_at IS NULL OR last_activity_at < ?2)",
-                    params![trimmed, target],
-                )?;
-            }
-        }
-        Ok(())
+    pub fn record_principal_activity(&self, principal_id: &str, at: u64) -> Result<(), StoreError> {
+        record_activity_on_conn(&self.conn, principal_id, at)
     }
 
     /// Return a map of `principal_id -> last_activity_at` for all principals with recorded real activity.

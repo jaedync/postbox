@@ -267,6 +267,18 @@ impl AppState {
             .authenticate_write_principal(&self.store, headers)
     }
 
+    pub(crate) fn activity_thread_title(&self, id: &str) -> Option<String> {
+        let store = self.store.lock().expect("store mutex poisoned");
+        match store.get_thread(id) {
+            Ok(thread) => Some(thread.title),
+            Err(StoreError::ThreadNotFound(_)) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot load peer activity title");
+                None
+            }
+        }
+    }
+
     pub async fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
         match req {
             RpcRequest::Ping => RpcResponse::Ok {
@@ -347,38 +359,32 @@ impl AppState {
                 let to_handle = self.resolve_peer_handle(&to, "agent", at);
                 let activity_key = federation::resolve_peer_effective_key(self, &from)
                     .unwrap_or_else(|| from.clone());
-                if let Ok(mut store) = self.store.lock() {
-                    let thread_title = thread_id
-                        .as_deref()
-                        .and_then(|tid| store.get_thread(tid).ok().map(|t| t.title));
-                    let _ = store.record_activity(NewActivity {
-                        kind: ActivityKind::Send,
-                        correlation_id: Some(msg_id.clone()),
-                        from_peer: from.clone(),
-                        from_handle: from_handle.clone(),
-                        to_peer: Some(to.clone()),
-                        to_handle: Some(to_handle),
-                        thread_id: thread_id.clone(),
-                        thread_title,
-                        body: text.clone(),
-                        status: ActivityStatus::Sent,
-                        latency_ms: None,
-                        created_at: at,
-                    });
-                    let _ = store.record_principal_activity(&activity_key, at);
-                }
-                self.broadcast_peer_activity_for(thread_id.clone(), Some(from_handle), at);
-                self.event_journal.publish(
-                    events::ResponseEventKind::PeerMessage {
-                        message_id: msg_id.clone(),
-                        from,
-                        to,
-                        text,
-                        thread_id: thread_id.clone(),
-                        ask_id: None,
-                    },
-                    at,
-                );
+                let thread_title = thread_id
+                    .as_deref()
+                    .and_then(|tid| self.activity_thread_title(tid));
+                let activity = NewActivity {
+                    kind: ActivityKind::Send,
+                    correlation_id: Some(msg_id.clone()),
+                    from_peer: from.clone(),
+                    from_handle,
+                    to_peer: Some(to.clone()),
+                    to_handle: Some(to_handle),
+                    thread_id: thread_id.clone(),
+                    thread_title,
+                    body: text.clone(),
+                    status: ActivityStatus::Sent,
+                    latency_ms: None,
+                    created_at: at,
+                };
+                let event = events::ResponseEventKind::PeerMessage {
+                    message_id: msg_id.clone(),
+                    from,
+                    to,
+                    text,
+                    thread_id: thread_id.clone(),
+                    ask_id: None,
+                };
+                self.record_peer_traffic(&activity_key, activity, Some(event));
                 let _ = self.events.send(HubEvent {
                     kind: "rpc_message".into(),
                     thread_id,
@@ -483,35 +489,29 @@ impl AppState {
                 let to_handle = self.resolve_peer_handle(&to, "agent", at);
                 let activity_key = federation::resolve_peer_effective_key(self, &from)
                     .unwrap_or_else(|| from.clone());
-                if let Ok(mut store) = self.store.lock() {
-                    let _ = store.record_activity(NewActivity {
-                        kind: ActivityKind::Ask,
-                        correlation_id: Some(ask_id.clone()),
-                        from_peer: from.clone(),
-                        from_handle: from_handle.clone(),
-                        to_peer: Some(to.clone()),
-                        to_handle: Some(to_handle),
-                        thread_id: None,
-                        thread_title: None,
-                        body: text.clone(),
-                        status: ActivityStatus::Pending,
-                        latency_ms: None,
-                        created_at: at,
-                    });
-                    let _ = store.record_principal_activity(&activity_key, at);
-                }
-                self.broadcast_peer_activity_for(None, Some(from_handle), at);
-                self.event_journal.publish(
-                    events::ResponseEventKind::PeerMessage {
-                        message_id: ask_id.clone(),
-                        from,
-                        to: to.clone(),
-                        text,
-                        thread_id: None,
-                        ask_id: Some(ask_id.clone()),
-                    },
-                    at,
-                );
+                let activity = NewActivity {
+                    kind: ActivityKind::Ask,
+                    correlation_id: Some(ask_id.clone()),
+                    from_peer: from.clone(),
+                    from_handle,
+                    to_peer: Some(to.clone()),
+                    to_handle: Some(to_handle),
+                    thread_id: None,
+                    thread_title: None,
+                    body: text.clone(),
+                    status: ActivityStatus::Pending,
+                    latency_ms: None,
+                    created_at: at,
+                };
+                let event = events::ResponseEventKind::PeerMessage {
+                    message_id: ask_id.clone(),
+                    from,
+                    to: to.clone(),
+                    text,
+                    thread_id: None,
+                    ask_id: Some(ask_id.clone()),
+                };
+                self.record_peer_traffic(&activity_key, activity, Some(event));
                 match tokio::time::timeout(Duration::from_millis(clamped_ms), rx).await {
                     Ok(Ok(liveness::AskResolution::Replied { text, .. })) => RpcResponse::Ok {
                         event_seq: None,
