@@ -11,7 +11,7 @@ Every Postbox daemon maintains a strictly monotonic `EventJournal` (`seq = 1, 2,
 1. When you create a form artifact (`POST /api/artifacts`), create a thread (`POST /api/threads`), or run a thread command (`POST /api/threads/{id}/command`), Postbox returns `event_seq`.
 2. Pass `event_seq` as `since` (or `--since`) when subscribing via `GET /api/wait` or `GET /api/events`.
 3. The server subscribes to the live broadcast channel before reading the ring buffer, then replays all matching events with `seq > since`.
-4. Even if the human submits a form before the watcher connects, the server returns the answer immediately with zero lost replies.
+4. If the human answers before you connect, the server replays the answer while it remains in the journal.
 
 Only a `human`-scoped token can submit form answers (`via: human`) or approve human gates.
 Agent and read tokens receive HTTP `403 Forbidden` on those endpoints.
@@ -46,6 +46,10 @@ Install the zero-dependency Pi package from GitHub or a local checkout:
 ```sh
 pi install git:github.com/jaedync/postbox
 ```
+
+Pi starts its stream at the registration cursor. With an explicit `since` value, Pi replays earlier matches in sequence before newer live replies.
+Each subscription has its own cursor. Overlapping subscriptions receive the same event, but Pi sends one follow-up and one acknowledgment.
+The watcher emits `replay_error` if it cannot recover the history. Check the inbox for the original replies.
 
 ### Zero-Config Credential Resolution
 

@@ -527,10 +527,13 @@ test("PostboxWatcher rebases active subscriptions on SSE cursor_reset resync and
   }
 
   assert.equal(replies.length, 2, "both healed subscriptions must receive low-seq post-reset events");
-  assert.equal(replies[0].ev.seq, 1);
-  assert.equal(replies[0].ev.artifact_id, "art-sse-heal");
-  assert.equal(replies[1].ev.seq, 2);
-  assert.equal(replies[1].ev.artifact_id, "art-replay-heal");
+  // Independent replay requests may complete in either order.
+  const byId = new Map(replies.map(({ ev, sub }) => [sub.id, ev]));
+  assert.equal(byId.get(subSse.id).seq, 1);
+  assert.equal(byId.get(subSse.id).artifact_id, "art-sse-heal");
+  assert.equal(byId.get(subReplay.id).seq, 2);
+  assert.equal(byId.get(subReplay.id).artifact_id, "art-replay-heal");
+  assert.deepEqual(wakes.map(({ ev }) => ev.seq), [1, 2]);
   assert.equal(wakes.length, 2, "only the 2 real form_answered events should emit wake (never resync)");
   assert.equal(watcher.state.cursor, "2");
   assert.ok(waitQueries.some((q) => q.includes("artifact_id=art-replay-heal")));

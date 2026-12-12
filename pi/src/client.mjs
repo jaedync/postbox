@@ -7,6 +7,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import { initialReplay, readReplayPage, transitionReplay } from "./replay.mjs";
+
 import {
   DEFAULT_BACKOFF,
   createConnectionState,
@@ -707,7 +709,6 @@ function buildFilterSearchParams(filter, since, timeoutMs) {
 }
 
 const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
-const MAX_REPLAY_EVENTS_PER_SUBSCRIPTION = 200;
 
 /**
  * SSE watcher driven exclusively by the pure `connection.mjs` state machine.
@@ -727,7 +728,6 @@ export class PostboxWatcher extends EventEmitter {
   #subscriptions = new Map();
   #idleTimeoutMs;
   #idleTimer = null;
-  #everConnected = false;
   #subscriptionCursor = null;
 
   /**
@@ -808,7 +808,7 @@ export class PostboxWatcher extends EventEmitter {
 
   /**
    * Register a reactive reply subscription on this watcher.
-   * When `since` is supplied, performs a zero-race `/api/wait` replay check in addition to live SSE matching.
+   * With `since`, replay through the stream cursor before delivering live replies.
    *
    * @param {{ target: Record<string, unknown>, since?: number | null, once?: boolean }} opts
    */
@@ -823,15 +823,12 @@ export class PostboxWatcher extends EventEmitter {
       since: validSince,
       once: once !== false,
       state: Object.freeze({ phase: "Active", lastSeq: validSince }),
-      replaying: false,
-      replayAgain: false,
-      liveBuffer: [],
+      replay: initialReplay(validSince),
+      controller: validSince === null ? null : new AbortController(),
     };
     this.#subscriptions.set(id, entry);
 
-    if (validSince !== null) {
-      void this.#replayOnceForSubscription(entry);
-    }
+    void this.#startReplay(entry);
 
     return {
       id,
@@ -854,6 +851,8 @@ export class PostboxWatcher extends EventEmitter {
     if (!entry) return false;
     const res = transitionReplySubscription(entry.state, { type: "CANCEL" }, entry.once);
     entry.state = res.state;
+    entry.controller?.abort();
+    entry.replay = transitionReplay(entry.replay, { type: "CLOSE" }).state;
     this.#subscriptions.delete(id);
     return true;
   }
@@ -882,186 +881,98 @@ export class PostboxWatcher extends EventEmitter {
     this.#dispatch({ type: "DISCONNECT" });
   }
 
+  #matchesReply(entry, payload) {
+    return entry.state.phase === "Active" && matchesSubscriptionTarget(entry.target, payload) &&
+      !matchesSelfIdentity(payload.actor, this.#selfPrincipal) &&
+      !matchesSelfIdentity(payload.from, this.#selfPrincipal);
+  }
+
   #deliverToSubscriptions(payload) {
-    if (!payload || typeof payload !== "object") return 0;
-    if (
-      this.#selfPrincipal &&
-      (matchesSelfIdentity(payload.actor, this.#selfPrincipal) ||
-        matchesSelfIdentity(payload.from, this.#selfPrincipal))
-    ) {
-      return 0;
+    let matched = 0;
+    for (const entry of [...this.#subscriptions.values()]) {
+      if (!this.#matchesReply(entry, payload)) continue;
+      this.#mergeReply(entry, { type: "FRAME", payload });
+      matched++;
     }
-    let matchedCount = 0;
-    const seq = typeof payload.seq === "number" ? payload.seq : 0;
-    for (const [id, entry] of [...this.#subscriptions.entries()]) {
-      if (entry.state.phase !== "Active") continue;
-      if (!matchesSubscriptionTarget(entry.target, payload)) continue;
-      // A buffered or below-floor match must not bypass replay through the ask_failed fallback.
-      matchedCount += 1;
-      if (entry.replaying) {
-        entry.liveBuffer.push(payload);
-        continue;
-      }
+    return matched;
+  }
+
+  #mergeReply(entry, event) {
+    const result = transitionReplay(entry.replay, event);
+    entry.replay = result.state;
+    for (const payload of result.ready) {
+      if (!this.#matchesReply(entry, payload)) continue;
       const { state, emit } = transitionReplySubscription(
-        entry.state,
-        { type: "MATCH", seq },
-        entry.once,
+        entry.state, { type: "MATCH", seq: payload.seq }, entry.once,
       );
       entry.state = state;
       if (state.phase !== "Active") {
-        this.#subscriptions.delete(id);
+        this.#subscriptions.delete(entry.id);
+        entry.replay = transitionReplay(entry.replay, { type: "CLOSE" }).state;
       }
       if (emit) {
-        this.emit("reply", payload, {
-          id: entry.id,
-          target: entry.target,
-          since: entry.since,
-          once: entry.once,
-          state: entry.state,
-        });
-      }
-    }
-    return matchedCount;
-  }
-
-  /** Deliver one payload to one subscription only (replay path). Returns true when emitted. */
-  #deliverToEntry(entry, payload) {
-    if (!payload || typeof payload !== "object" || entry.state.phase !== "Active") return false;
-    if (
-      this.#selfPrincipal &&
-      (matchesSelfIdentity(payload.actor, this.#selfPrincipal) ||
-        matchesSelfIdentity(payload.from, this.#selfPrincipal))
-    ) {
-      return false;
-    }
-    if (!matchesSubscriptionTarget(entry.target, payload)) return false;
-    const seq = typeof payload.seq === "number" ? payload.seq : 0;
-    const { state, emit } = transitionReplySubscription(entry.state, { type: "MATCH", seq }, entry.once);
-    entry.state = state;
-    if (state.phase !== "Active") {
-      this.#subscriptions.delete(entry.id);
-    }
-    if (emit) {
-      this.emit("reply", payload, {
-        id: entry.id,
-        target: entry.target,
-        since: entry.since,
-        once: entry.once,
-        state: entry.state,
-      });
-    }
-    return emit;
-  }
-
-  /**
-   * Replay every matching event after `entry.since` (one /api/wait call per event), in order.
-   * A once subscription stops after its first delivery. Self-authored events advance the cursor
-   * without a wake.
-   */
-  async #replayOnceForSubscription(entry) {
-    if (entry.replaying) {
-      // A replay is in flight (for example a reconnect during replay): run one more pass after it.
-      entry.replayAgain = true;
-      return;
-    }
-    entry.replaying = true;
-    try {
-      do {
-        entry.replayAgain = false;
-        for (let i = 0; i < MAX_REPLAY_EVENTS_PER_SUBSCRIPTION; i += 1) {
-          if (entry.state.phase !== "Active" || entry.since === null) break;
-          const nextSeq = await this.#replayStep(entry);
-          if (nextSeq === null || nextSeq <= entry.since) break;
-          entry.since = nextSeq;
-        }
-      } while (entry.replayAgain && entry.state.phase === "Active");
-    } finally {
-      entry.replaying = false;
-      // Live matches that arrived during replay were held back: delivering one would move the
-      // high-water mark past backlog events that replay had not fetched yet and drop them.
-      // Replay has now caught up; deliver the held events in seq order (duplicates drop by seq).
-      const held = entry.liveBuffer.splice(0).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-      for (const payload of held) {
-        this.#deliverToEntry(entry, payload);
+        const { id, target, since, once } = entry;
+        this.emit("reply", payload, { id, target, since, once, state });
       }
     }
   }
 
-  /** One replay request. Returns the seq of the replayed event, or null when nothing matched. */
-  async #replayStep(entry) {
-    if (entry.state.phase !== "Active") return null;
-    const params = buildFilterSearchParams(entry.target, entry.since, 1);
-    const url = new URL(`/api/wait?${params.toString()}`, `${this.#baseUrl}/`);
-    const mod = url.protocol === "https:" ? https : http;
-    /** @type {Record<string, string>} */
-    const headers = { Accept: "application/json" };
-    if (this.#token) {
-      headers.Authorization = `Bearer ${this.#token}`;
-    }
-    try {
-      const resp = await new Promise((resolve, reject) => {
-        const req = mod.request(url, { method: "GET", headers, timeout: 3000 }, (res) => {
-          res.setEncoding("utf8");
-          let raw = "";
-          res.on("data", (c) => {
-            raw += c;
-          });
-          res.on("end", () => resolve({ status: res.statusCode ?? 0, raw }));
-        });
-        req.on("timeout", () => req.destroy(new Error("replay check timeout")));
-        req.on("error", reject);
-        req.end();
-      });
-      if (resp.status === 200 && entry.state.phase === "Active") {
-        const parsed = JSON.parse(resp.raw);
-        if (parsed && parsed.matched && parsed.event) {
-          this.#deliverToEntry(entry, parsed.event);
-          return typeof parsed.event.seq === "number" ? parsed.event.seq : null;
-        }
-      } else if (resp.status === 408 && entry.state.phase === "Active") {
-        const parsed = JSON.parse(resp.raw);
-        if (
-          parsed &&
-          parsed.cursor_reset === true &&
-          typeof parsed.last_seq === "number" &&
-          Number.isInteger(parsed.last_seq) &&
-          parsed.last_seq >= 0
-        ) {
-          const { state } = transitionReplySubscription(
-            entry.state,
-            { type: "CURSOR_RESET", headSeq: parsed.last_seq },
-            entry.once,
-          );
-          entry.state = state;
-          if (entry.since !== null && entry.since > parsed.last_seq) {
-            entry.since = parsed.last_seq;
-          }
-        }
+  async #startReplay(entry) {
+    if (entry.replay.phase !== "Waiting" || this.#state.kind !== "Live") return;
+    if (entry.state.phase !== "Active") return;
+    this.#mergeReply(entry, { type: "OPEN", cursor: this.#state.cursor });
+    const { signal } = entry.controller;
+    // A reset replaces the signal. Ignore any result from the old journal.
+    while (entry.replay.phase === "Replaying" && entry.state.phase === "Active") {
+      const params = buildFilterSearchParams(entry.target, entry.replay.after, 1);
+      const url = new URL("/api/wait?" + params, this.#baseUrl);
+      let result;
+      try {
+        result = await readReplayPage(url, this.#token, signal, this.#backoff);
+      } catch (err) {
+        if (signal.aborted) return;
+        this.emit("replay_error", err, entry.id);
+        this.#mergeReply(entry, { type: "DRAIN" });
+        return;
       }
-    } catch (err) {
-      // Replay is retried by the next session start; live SSE continues meanwhile.
-      this.emit("replay_error", err, entry.id);
+      if (signal.aborted) return;
+      if (result.missed > 0) this.emit("replay_error", new Error("Replay window expired"), entry.id);
+      if (result.timeout) {
+        if (result.cursor_reset) this.#rebaseEntry(entry, result.last_seq);
+        this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
+        continue;
+      }
+      if (result.cursor_reset) {
+        this.#rebaseEntry(entry, result.event.seq - 1);
+      } else if (result.event.seq <= entry.replay.after) {
+        this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
+        this.#mergeReply(entry, { type: "DRAIN" });
+        return;
+      }
+      this.#mergeReply(entry, { type: "PAGE", payload: result.event });
     }
     return null;
   }
 
+  #rebaseEntry(entry, headSeq) {
+    entry.state = transitionReplySubscription(
+      entry.state, { type: "CURSOR_RESET", headSeq }, entry.once,
+    ).state;
+    if (entry.since !== null && entry.since > headSeq) entry.since = headSeq;
+  }
+
   #rebaseSubscriptions(headSeq) {
-    if (typeof headSeq !== "number" || !Number.isInteger(headSeq) || headSeq < 0) {
-      return;
-    }
-    if (this.#initialSince !== null && this.#initialSince > headSeq) {
-      this.#initialSince = headSeq;
-    }
+    if (!Number.isSafeInteger(headSeq) || headSeq < 0) return;
+    this.#subscriptionCursor = headSeq;
+    this.emit("cursor_reset", headSeq);
+    if (this.#initialSince !== null && this.#initialSince > headSeq) this.#initialSince = headSeq;
     for (const entry of this.#subscriptions.values()) {
-      if (entry.state.phase !== "Active") continue;
-      const { state } = transitionReplySubscription(
-        entry.state,
-        { type: "CURSOR_RESET", headSeq },
-        entry.once,
-      );
-      entry.state = state;
-      if (entry.since !== null && entry.since > headSeq) {
-        entry.since = headSeq;
+      this.#rebaseEntry(entry, headSeq);
+      if (entry.replay.phase !== "Live") {
+        entry.controller.abort();
+        entry.controller = new AbortController();
+        this.#mergeReply(entry, { type: "RESET", after: entry.state.lastSeq });
+        void this.#startReplay(entry);
       }
     }
   }
@@ -1159,10 +1070,11 @@ export class PostboxWatcher extends EventEmitter {
       this.#res = null;
     }
     if (this.#req) {
-      this.#req.removeAllListeners();
-      this.#req.on("error", swallowAbort);
-      this.#req.destroy();
+      // destroy() can emit ECONNRESET on the next tick before socket assignment.
+      // Keep the guarded error listener until the request closes.
+      const req = this.#req;
       this.#req = null;
+      req.destroy();
     }
   }
 
@@ -1208,17 +1120,13 @@ export class PostboxWatcher extends EventEmitter {
       res.setEncoding("utf8");
       const baseline = res.headers["x-postbox-cursor"];
       const initial = typeof baseline === "string" && /^[0-9]+$/.test(baseline) ? baseline : null;
-      this.#dispatch({ type: "CONNECTED", transport: "http", cursor: cursor ?? initial });
+      // A disconnect may arrive before the reset control frame.
+      const requested = cursor ?? this.#initialSince;
+      let headerReset = initial !== null && Number(requested) > Number(initial) ? Number(initial) : null;
+      if (headerReset !== null) this.#rebaseSubscriptions(headerReset);
+      this.#dispatch({ type: "CONNECTED", transport: "http", cursor: initial ?? cursor });
+      for (const entry of this.#subscriptions.values()) void this.#startReplay(entry);
       this.#armIdleTimer(req);
-      if (this.#everConnected) {
-        // Reconnect: a stream without a cursor cannot replay, so re-run each cursor-bound replay.
-        for (const entry of [...this.#subscriptions.values()]) {
-          if (entry.state.phase === "Active" && entry.since !== null) {
-            void this.#replayOnceForSubscription(entry);
-          }
-        }
-      }
-      this.#everConnected = true;
 
       let buffer = "";
       res.on("data", (chunk) => {
@@ -1234,13 +1142,18 @@ export class PostboxWatcher extends EventEmitter {
             if (
               parsed.payload?.kind === "resync" &&
               parsed.payload?.reason === "cursor_reset" &&
-              Number.isSafeInteger(parsed.payload?.head_seq) && parsed.payload.head_seq >= 0
+              Number.isSafeInteger(parsed.payload?.head_seq) && parsed.payload.head_seq >= 0 &&
+              parsed.payload.head_seq !== headerReset
             ) {
               this.#rebaseSubscriptions(parsed.payload.head_seq);
               this.#subscriptionCursor = parsed.payload.head_seq;
             } else if (Number.isSafeInteger(parsed.payload?.seq) && parsed.payload.seq >= 0) {
               this.#subscriptionCursor = Math.max(this.#subscriptionCursor ?? 0, parsed.payload.seq);
             }
+            if (parsed.payload?.kind === "resync" && Number.isSafeInteger(parsed.payload.missed) && parsed.payload.missed > 0) {
+              this.emit("replay_error", new Error("Stream missed " + parsed.payload.missed + " events"), "stream");
+            }
+            headerReset = null;
             this.emit("event", parsed.payload, parsed.id);
             const matchedCount = this.#deliverToSubscriptions(parsed.payload);
             if (matchedCount === 0 && parsed.payload?.kind === "ask_failed") {

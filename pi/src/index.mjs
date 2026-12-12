@@ -248,6 +248,16 @@ function transitionLedger(state, d) {
       else if (rec) rec.lastSeq = maxSeq(rec.lastSeq, seq);
       break;
     }
+    case "reset": {
+      const head = validSeq(d.head);
+      if (head === null) return;
+      delivered.clear();
+      for (const rec of active.values()) {
+        if (rec.lastSeq > head) rec.lastSeq = head;
+      }
+      state.cursor = String(head);
+      break;
+    }
     case "request":
       for (const [seq, wake] of pending) wake.phase = d.matches.has(seq) ? "InTurn" : "Pending";
       break;
@@ -531,6 +541,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const key = watcherIdToKey.get(sub?.id);
     if (closed || seq === null || (sub && !ledger.active.has(key))) return;
     if (sub?.once) watcherIdToKey.delete(sub.id);
+    options.onReply?.(ev, sub);
     if (ledger.delivered.has(seq)) {
       if (key) persist("delivered", { key, seq });
       return;
@@ -543,7 +554,6 @@ export default function registerPostboxExtension(pi, options = {}) {
     const wake = ledger.pending.get(seq);
     if (!wake) return;
     enqueue(wake);
-    options.onReply?.(ev, sub);
   };
 
   pi.on("context_with_system", ({ messages }) => {
@@ -748,6 +758,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     });
     const bindWatcher = () => {
       watcher.on("replay_error", reportError);
+      watcher.on("cursor_reset", (head) => persist("reset", { head }));
       watcher.on("wake", (ev, cursor) => {
         if (typeof options.onWake === "function") {
           options.onWake(ev, cursor);

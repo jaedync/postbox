@@ -365,6 +365,22 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   });
   assert.equal(askNoSub.isError, undefined);
   assert.equal(askNoSub.details.subscription, null);
+
+  // Replay through a state change and a self post from the actual daemon.
+  const history = await agentClient.createThread({ slug: "burst", title: "Busy thread" });
+  await agentClient.sendCommand(history.id, { action: "claim" });
+  await agentClient.postMessage(history.id, { kind: "message", body: "Self post" });
+  const burst = await Promise.all(Array.from({ length: 25 }, (_, i) =>
+    humanClient.postMessage(history.id, { kind: "reply", body: "Reply " + i }),
+  ));
+  const expected = burst.map((m) => m.event_seq).sort((a, b) => a - b);
+  await waitUntil(() => Number(watcher.state.cursor) >= expected.at(-1));
+  const delayed = ext.subscribeReply({ target: { thread_id: history.id }, since: history.event_seq, once: false });
+  const live = await humanClient.postMessage(history.id, { kind: "reply", body: "Live reply" });
+  await waitUntil(() => delayed.state.lastSeq === live.event_seq);
+  const actual = replies.filter(({ sub }) => sub?.id === delayed.id).map(({ ev }) => ev.seq);
+  assert.deepEqual(actual, [...expected, live.event_seq]);
+  assert.equal(delayed.unsubscribe(), true);
 });
 
 test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection, and reactive ask_failed follow-up", async (t) => {

@@ -245,11 +245,18 @@ export interface WaitForReplyOptions {
 }
 
 export type WaitForReplyResult =
-  | { readonly matched: true; readonly failed?: boolean; readonly event: WakeableEvent }
+  | {
+      readonly matched: true;
+      readonly failed?: boolean;
+      readonly event: WakeableEvent;
+      readonly missed?: number;
+      readonly cursor_reset?: boolean;
+    }
   | {
       readonly matched: false;
       readonly timeout: true;
       readonly last_seq: number;
+      readonly missed?: number;
       readonly cursor_reset?: boolean;
     };
 
@@ -304,6 +311,8 @@ export declare class PostboxWatcher extends EventEmitter {
     event: "reply",
     listener: (payload: WakeableEvent, sub: Omit<ReplySubscriptionHandle, "unsubscribe">) => void,
   ): this;
+  on(event: "cursor_reset", listener: (headSeq: number) => void): this;
+  on(event: "replay_error", listener: (error: Error, subscriptionId: string) => void): this;
   on(event: "ask_failed", listener: (payload: WakeableEvent) => void): this;
   on(event: "suppressed", listener: (reason: string) => void): this;
   on(event: string | symbol, listener: (...args: unknown[]) => void): this;

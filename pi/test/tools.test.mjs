@@ -620,6 +620,57 @@ test("session_start auto-subscribes incoming peer messages, preserves pending su
   );
 });
 
+test("overlapping reply targets notify and acknowledge once per sequence and journal", async () => {
+  const stub = createStubClient();
+  const hooks = new Map();
+  const listeners = new Map();
+  const followUps = [];
+  const matched = [];
+  const acks = [];
+  stub.close = () => {};
+  stub.ackDelivery = async (...args) => acks.push(args);
+  const ids = ["auto-peer", "artifact", "thread", "explicit-peer", "new-form"];
+  stub.createWatcher = () => ({
+    on: (event, handler) => listeners.set(event, handler),
+    start() {}, stop() {}, subscribe() { return { id: ids.shift() }; },
+  });
+  const ext = registerPostboxExtension({
+    registerTool() {}, registerCommand() {},
+    on: (event, handler) => hooks.set(event, handler),
+    sendMessage: (message) => followUps.push({ role: "custom", ...message }),
+  }, { client: stub, onReply: (_, sub) => matched.push(sub.id) });
+  await hooks.get("session_start")({}, { mode: "tui" });
+  try {
+    ext.subscribeReply({ target: { artifact_id: "form" } });
+    ext.subscribeReply({ target: { thread_id: "topic" } });
+    ext.subscribeReply({ target: { peer: stub.peer ?? stub.principal } });
+    const finish = () => {
+      hooks.get("context_with_system")({ messages: followUps });
+      hooks.get("turn_end")({ outcome: "completed" });
+    };
+    const form = { seq: 4, kind: "form_answered", artifact_id: "form", thread_id: "topic", via: "human" };
+    const peer = { seq: 5, kind: "peer_message", to: stub.peer ?? stub.principal, text: "received" };
+    const notify = listeners.get("reply");
+    notify(form, { id: "artifact" });
+    notify(form, { id: "thread" });
+    notify(peer, { id: "auto-peer" });
+    notify(peer, { id: "explicit-peer" });
+    assert.deepEqual(matched, ["artifact", "thread", "auto-peer", "explicit-peer"]);
+    assert.equal(followUps.length, 2);
+    assert.equal(acks.length, 0);
+    finish();
+    assert.equal(acks.length, 1);
+    listeners.get("cursor_reset")(0);
+    ext.subscribeReply({ target: { artifact_id: "form" } });
+    notify({ ...form, answers: { note: "new journal" } }, { id: "new-form" });
+    assert.match(followUps[2].content, /new journal/);
+    finish();
+    assert.equal(acks.length, 2);
+  } finally {
+    await hooks.get("session_shutdown")();
+  }
+});
+
 test("PostboxClient.ackDelivery posts to /delivery/ack and falls back to /read on HTTP 404", async (t) => {
   const { default: http } = await import("node:http");
   const { PostboxClient } = await import("../src/client.mjs");
