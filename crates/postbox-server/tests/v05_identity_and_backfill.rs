@@ -185,6 +185,88 @@ async fn replay_of_a_previous_form_does_not_confirm_delivery_of_the_next_form() 
     }
 }
 
+#[tokio::test]
+async fn answering_an_older_form_keeps_the_current_request_pending() {
+    use postbox_core::{Command, Principal};
+    use postbox_store::DeliveryStage;
+    use serde_json::json;
+
+    let (state, agent) = agent_fixture();
+    let (tid, human) = {
+        let mut store = state.store.lock().unwrap();
+        let writer = Principal::Agent {
+            id: "worker".into(),
+        };
+        let user = Principal::Human { id: "owner".into() };
+        let tid = store
+            .create_thread("review", "Review", Store::target_any(), [], 1)
+            .unwrap()
+            .id;
+        store
+            .apply_command(
+                &tid,
+                &Command::AgentClaim {
+                    agent: "worker".into(),
+                },
+                &writer,
+                2,
+            )
+            .unwrap();
+        store
+            .apply_command(
+                &tid,
+                &Command::AgentAskHuman {
+                    agent: "worker".into(),
+                },
+                &writer,
+                3,
+            )
+            .unwrap();
+        (tid, store.issue_token(&user, "test", 1).unwrap())
+    };
+    let app = router(state.clone());
+    let mut forms = Vec::new();
+    for title in ["First", "Second"] {
+        let input = json!({
+            "title": title, "kind": "form", "thread_id": tid,
+            "payload": { "fields": [{ "id": "ok", "label": "Proceed?", "type": "confirm" }] }
+        });
+        let (status, result) = json_request(
+            &app,
+            "POST",
+            "/api/artifacts",
+            Some(&agent),
+            None,
+            None,
+            Some(input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        forms.push(result["artifact"]["id"].as_str().unwrap().to_owned());
+    }
+    for (index, id) in forms.iter().enumerate() {
+        let answer = json!({"expected_rev": 0, "answers": {"ok": true}});
+        let path = format!("/api/artifacts/{id}/answers");
+        let (status, result) =
+            json_request(&app, "POST", &path, Some(&human), None, None, Some(answer)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let thread = state.store.lock().unwrap().get_thread(&tid).unwrap();
+        assert_eq!(thread.record.approval.pending, index == 0);
+        let current = thread.delivery.unwrap();
+        assert_eq!(current.artifact_id, forms[1]);
+        assert_eq!(
+            current.stage,
+            [DeliveryStage::WaitingHuman, DeliveryStage::Sent][index]
+        );
+        let wait = format!("/api/wait?artifact_id={id}&since=0&timeout_ms=1");
+        let (status, event) =
+            json_request(&app, "GET", &wait, Some(&agent), None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(event["event"]["seq"], result["event_seq"]);
+        assert_eq!(event["event"]["answers"], json!({"ok": true}));
+    }
+}
+
 fn insert_pre_v04_answered_form(
     conn: &Connection,
     thread_id: &str,

@@ -306,7 +306,8 @@ pub struct Store {
     on_purge: Option<ReplayPurgeHandler>,
 }
 
-pub(crate) fn phase_label(state: &ThreadState) -> &'static str {
+/// Stable phase name shared by the SQLite index and the response journal.
+pub fn phase_label(state: &ThreadState) -> &'static str {
     match state {
         ThreadState::Inbox => "inbox",
         ThreadState::Working { .. } => "working",

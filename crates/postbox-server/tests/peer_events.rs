@@ -107,6 +107,32 @@ async fn sse_reconnect_uses_last_delivered_id_instead_of_replaying_the_original_
 }
 
 #[tokio::test]
+async fn peer_watch_ignores_digests_but_thread_history_keeps_them() {
+    use postbox_core::{DeliveryEvent, DeliveryKind};
+    let hub = Hub::new();
+    for kind in [DeliveryKind::Digest, DeliveryKind::Wake] {
+        hub.state.event_journal.publish(
+            ResponseEventKind::ThreadStateChanged {
+                thread_id: "topic".into(),
+                phase: "waiting_agent".into(),
+                actor: None,
+                deliveries: vec![DeliveryEvent {
+                    agent: "worker".into(),
+                    kind,
+                }],
+            },
+            1,
+        );
+    }
+    let thread = hub
+        .json("/api/wait?thread_id=topic&since=0", None, 200)
+        .await;
+    let peer = hub.json("/api/wait?peer=worker&since=0", None, 200).await;
+    assert_eq!(thread["event"]["seq"], 1);
+    assert_eq!(peer["event"]["seq"], 2);
+}
+
+#[tokio::test]
 async fn matching_live_wait_reports_an_ahead_cursor_reset() {
     let hub = Hub::new();
     let mut wait = Box::pin(hub.json("/api/wait?ask_id=a&since=99", None, 200));

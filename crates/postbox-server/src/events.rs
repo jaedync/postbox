@@ -10,12 +10,12 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
-use postbox_core::DeliveryEvent;
+use postbox_core::{DeliveryEvent, DeliveryKind};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -105,9 +105,9 @@ impl SubscriptionTarget {
                 ResponseEventKind::AskFailed { asker, .. } => {
                     asker == peer || crate::federation::principal_matches_peer(peer, asker)
                 }
-                ResponseEventKind::ThreadStateChanged { deliveries, .. } => {
-                    deliveries.iter().any(|d| d.agent == *peer)
-                }
+                ResponseEventKind::ThreadStateChanged { deliveries, .. } => deliveries
+                    .iter()
+                    .any(|d| d.kind == DeliveryKind::Wake && d.agent == *peer),
                 _ => false,
             },
         }
@@ -176,7 +176,9 @@ impl JournalFilter {
             return false;
         }
         if let (Some(key), ThreadStateChanged { deliveries, .. }) = (&self.delivery_key, &ev.event)
-            && deliveries.iter().any(|d| d.agent == *key)
+            && deliveries
+                .iter()
+                .any(|d| d.kind == DeliveryKind::Wake && d.agent == *key)
         {
             return true;
         }

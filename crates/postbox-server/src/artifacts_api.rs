@@ -16,7 +16,7 @@ use postbox_artifacts::markdown::{escape_html, export_offline_html};
 use postbox_artifacts::scanner::PublishPolicy;
 use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetadata};
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
-use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
+use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState};
 use postbox_store::artifacts::{
     AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput, StoredFormAnswer,
     SubmitAnswerInput,
@@ -524,18 +524,22 @@ async fn post_answers(
         let stored = store
             .submit_form_response(&id, body, &principal, at)
             .map_err(map_artifact_err)?;
-        let fetched = store.get_artifact(&id, None).ok();
-        let thread_id = fetched.as_ref().and_then(|a| a.artifact.thread_id.clone());
-
-        let mut completion: Option<ThreadFormCompletion> = None;
-        if matches!(principal, Principal::Human { .. })
+        let fetched = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+        let thread_id = fetched.artifact.thread_id;
+        let mut completion = None;
+        let before = match thread_id.as_deref() {
+            Some(tid) if matches!(principal, Principal::Human { .. }) => match store.get_thread(tid) {
+                Ok(thread) => Some(thread),
+                Err(StoreError::ThreadNotFound(_)) => None,
+                Err(e) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            },
+            _ => None,
+        };
+        if let Some(before_thread) = before
             && let Some(ref tid) = thread_id
-            && let Ok(before_thread) = store.get_thread(tid)
         {
-            let (title, payload) = match fetched.as_ref() {
-                Some(a) => (a.artifact.title.as_str(), &a.revision.payload),
-                None => ("Form", &serde_json::Value::Null),
-            };
+            let title = fetched.artifact.title.as_str();
+            let payload = &fetched.revision.payload;
             let internal = |e: StoreError| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             // An answer decides the pending gate only when it is in the gate's scope: the
             // newest live form of the thread, at a version that had no human answer before
@@ -609,7 +613,7 @@ async fn post_answers(
             let reopen = if gate_pending {
                 gate_decision != GateDecision::Unchanged
             } else {
-                was_inbox
+                was_inbox && before_thread.delivery.as_ref().is_none_or(|d| d.artifact_id == id)
             };
 
             if reopen {
@@ -636,7 +640,7 @@ async fn post_answers(
             {
                 return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
             }
-            let _ = store.record_activity(NewActivity {
+            if let Err(err) = store.record_activity(NewActivity {
                 kind: ActivityKind::FormAnswered,
                 correlation_id: Some(stored.artifact_id.clone()),
                 from_peer: stored.principal_id.clone(),
@@ -649,7 +653,9 @@ async fn post_answers(
                 status: ActivityStatus::Sent,
                 latency_ms: None,
                 created_at: at,
-            });
+            }) {
+                tracing::warn!(error = %err, "could not record form activity");
+            }
 
             // Return the committed state with the answer. A saved answer does not
             // necessarily close the current gate (for example, an old form edit).
