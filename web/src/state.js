@@ -1025,6 +1025,7 @@ export function reduce(state, action) {
       return {
         ...state,
         sync: { tag: "AuthRequired" },
+        viewer: null,
         topicFilter: 'all',
         drawerOpen: false,
         lastSearch: idleSearch,

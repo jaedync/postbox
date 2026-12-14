@@ -30,7 +30,10 @@ const navigation = new Set([
 export function leavesPost(link, action, changedView) {
   if (action.postVisit) return false;
   if (action.type === 'CLOSE_OR_BACK') return changedView;
-  if (action.type === 'THREAD_TRASHED' || action.type === 'THREAD_PURGED') return action.id === link.target?.threadId;
+  if (action.type === 'THREAD_TRASHED' || action.type === 'THREAD_PURGED' ||
+      (action.type === 'THREAD_PHASE_CHANGED' && action.state?.phase === 'snoozed')) {
+    return action.id === link.target?.threadId;
+  }
   return navigation.has(action.type);
 }
 

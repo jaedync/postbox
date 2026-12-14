@@ -226,6 +226,17 @@ test("formatDeliveryStatus formats all four stages and handles missing handles c
   assert.equal(formatDeliveryStatus({ stage: "unknown" }), null);
 });
 
+test('a new sign-in cannot reuse the last confirmed viewer while the profile loads', () => {
+  const owner = { handle: 'owner', via: 'human' };
+  const previous = reduce(createInitialState(), { type: 'VIEWER_LOADED', viewer: owner });
+  const locked = reduce(previous, { type: 'SYNC_AUTH_REQUIRED' });
+  const reopened = reduce(locked, { type: 'THREADS_LOADED', threads: [] });
+  assert.equal(locked.viewer, null);
+  assert.equal(reopened.viewer, null);
+  const reader = { handle: 'reader', via: 'human' };
+  assert.equal(reduce(reopened, { type: 'VIEWER_LOADED', viewer: reader }).viewer, reader);
+});
+
 test('search restores a matching query and rejects results from a different query', () => {
   const start = createInitialState();
   let state = reduce(start, {type:'OPEN_SEARCH'});

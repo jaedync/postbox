@@ -566,9 +566,28 @@ function ensureSidebarOwnerButton() {
   ownerBtn = el("button", "sidebar-owner-btn");
   ownerBtn.id = "sidebar-owner-btn";
   ownerBtn.type = "button";
-  ownerBtn.setAttribute("aria-label", "Owner profile");
   row.append(ownerBtn);
   return ownerBtn;
+}
+
+// The timeline can open before /api/me. Reserve the profile slot without
+// guessing an identity, then patch just the button, not the focused editor.
+function syncViewerProfile(button, size) {
+  if (!button) return;
+  const { handle, via } = state.viewer ?? {};
+  if (!handle || !via) {
+    button.disabled = true;
+    button.setAttribute('aria-label', 'Profile');
+    delete button.dataset.profileHandle;
+    delete button.dataset.profileVia;
+    button.replaceChildren();
+    return;
+  }
+  if (button.dataset.profileHandle === handle && button.dataset.profileVia === via) return;
+  button.disabled = false;
+  tagProfileTrigger(button, handle, via);
+  button.setAttribute('aria-label', `${handle} profile`);
+  button.replaceChildren(createAvatarNode(handle, via, size));
 }
 
 function buildPaletteCommands() {
@@ -869,7 +888,7 @@ function dispatch(action) {
   const focused = document.activeElement;
   const reading = viewChanged ? null : captureReading(dom.detailPane, postLink.tag === 'Linked');
   render();
-  finishReading(dom.detailPane, reading);
+  finishReading(dom.detailPane, reading, followLatest);
   if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
     syncNavigationFocus(prev, focused);
   }
@@ -1582,16 +1601,7 @@ function renderSidebar() {
     }
   }
 
-  const ownerBtn = ensureSidebarOwnerButton();
-  if (ownerBtn) {
-    const ownerHandle = state.viewer?.handle || "owner";
-    tagProfileTrigger(ownerBtn, ownerHandle, "human");
-    ownerBtn.setAttribute("aria-label", `${ownerHandle} profile`);
-    if (ownerBtn.dataset.renderedHandle !== ownerHandle) {
-      ownerBtn.dataset.renderedHandle = ownerHandle;
-      ownerBtn.replaceChildren(createAvatarNode(ownerHandle, "human", 20));
-    }
-  }
+  syncViewerProfile(ensureSidebarOwnerButton(), 20);
 
   const syncDisplay = syncDisplayOf(state.sync);
   dom.syncBadge.dataset.sync = syncDisplay.attr;
@@ -2778,6 +2788,7 @@ function patchMountedThreadDetail(thread) {
   if (!m || m.threadId !== thread.id) return false;
   const isTrashed = thread.trashed_at != null;
   if (m.isTrashed !== isTrashed || m.canReply !== canReplyToThread(thread)) return false;
+  syncViewerProfile(m.composerProfile, 32);
   m.wrap.classList.toggle("has-decision", thread.artifact_kind === "form" || thread.artifact?.kind === "form");
 
   if (m.sender.textContent !== threadOrigin(thread)) {
@@ -2968,12 +2979,14 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
 
   // While a form is open, feedback belongs to the answer, not the discussion.
   const canReply = canReplyToThread(thread);
+  let composerProfile;
   if (canReply) {
     const composer = el("form", "forum-composer");
     composer.dataset.threadId = thread.id;
-    const viewerHandle = state.viewer?.handle || "owner";
-    const viewerVia = state.viewer?.via || "human";
-    composer.append(buildProfileAvatar(viewerHandle, viewerVia, 32));
+    composerProfile = el('button', 'btn btn-quiet icon-btn');
+    composerProfile.type = 'button';
+    syncViewerProfile(composerProfile, 32);
+    composer.append(composerProfile);
 
     const box = el("div", "forum-composer-box");
     const replyInput = el("textarea", "text-area");
@@ -3006,6 +3019,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   mountedDetail = {
     threadId: thread.id,
     canReply,
+    composerProfile,
     isTrashed,
     wrap,
     sender,
@@ -4399,6 +4413,18 @@ window.addEventListener("hashchange", () => {
   if (pendingDeepLink || postLink.tag === 'Waiting') void refreshThreads();
 });
 
+function followLatest(stream) {
+  if (stream === mountedDetail?.stream && postLink.tag === 'Linked') leavePost();
+  markVisibleDiscussionRead();
+}
+
+function markVisibleDiscussionRead() {
+  if (state.view.tag === 'Agents') markSelectedConversationRead();
+  if (mountedDetail && !readingHistory(mountedDetail.stream)) {
+    const active = activeThreadOf(state);
+    if (active?.id === mountedDetail.threadId) void markActiveThreadRead(active);
+  }
+}
 
 dom.detailPane.addEventListener('scroll', event => {
   const stream = mountedDetail?.stream;
@@ -4408,11 +4434,7 @@ dom.detailPane.addEventListener('scroll', event => {
     if (article && article.getBoundingClientRect().bottom <= stream.getBoundingClientRect().top) leavePost();
   }
   resumeAtLatest(dom.detailPane);
-  if (state.view.tag === 'Agents') markSelectedConversationRead();
-  if (mountedDetail && !readingHistory(mountedDetail.stream)) {
-    const active = activeThreadOf(state);
-    if (active?.id === mountedDetail.threadId) void markActiveThreadRead(active);
-  }
+  markVisibleDiscussionRead();
 }, {passive:true,capture:true});
 guardScrollTaps(dom.listContent);
 attachPaneResizer();

@@ -73,7 +73,7 @@ function restoreAnchor(before) {
   if (node?.isConnected) before.frame.scrollTop += node.getBoundingClientRect().top - before.y;
 }
 
-function showPending(pane, stream, state) {
+function showPending(pane, stream, state, onJump) {
   readings.set(stream, state);
   const bar = document.querySelector('.topbar-left');
   let slot = bar.querySelector('.post-catchup');
@@ -94,6 +94,8 @@ function showPending(pane, stream, state) {
       stream.tabIndex = -1;
       stream.focus({ preventScroll: true });
       showPending(pane, stream, nextReading(state, true));
+      // A short stream is already at the end, so no scroll event will fire.
+      onJump(stream);
     });
     slot.append(jump);
     bar.append(slot);
@@ -113,7 +115,7 @@ export function readingHistory(stream) {
   return Boolean(readings.get(stream)?.count);
 }
 
-export function finishReading(pane, before) {
+export function finishReading(pane, before, onJump) {
   const stream = pane.querySelector(streams);
   if (!before || before.stream !== stream || pane.hidden) {
     document.querySelector('.post-catchup')?.remove();
@@ -123,7 +125,7 @@ export function finishReading(pane, before) {
   const nodes = latestFirst(stream);
   const added = arrivals(before.previous, nodes.map(n => n.dataset.timelineKey));
   const state = nextReading(readings.get(stream) || {tag:'Following'}, before.following, added.length);
-  showPending(pane, stream, state);
+  showPending(pane, stream, state, onJump);
   if (!before.following) restoreAnchor(before);
   else if (!isFeed(stream)) showLatest(pane, stream);
   if (!before.following || !added.length || matchMedia('(prefers-reduced-motion: reduce)').matches) return;

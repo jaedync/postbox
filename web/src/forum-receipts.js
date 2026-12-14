@@ -29,7 +29,7 @@ export function receiptView(state, listeners, now, lastMessage) {
   if (!state.records.length) return {tag:'Empty'};
   const waiting = state.records.filter(r=>r.status === 'waiting');
   if (!waiting.length) {
-    const latest = lastMessage ? state.records.find(r => r.message_id === lastMessage) : state.records[0];
+    const latest = state.records.find(r => r.message_id === lastMessage);
     return latest ? {tag:'PickedUp',to:latest.notify_peer} : {tag:'Empty'};
   }
   const offline = row => !listeners.some(p=>p.address === row.notify_peer);
@@ -75,7 +75,12 @@ function renderNotice(node, view, listeners, recover, reload) {
     case 'Waiting':
       node.textContent = (view.count > 1 ? view.count + ' waiting for ' : 'Waiting for ') + name;
       return;
-    case 'PickedUp': node.textContent = 'Picked up by ' + name; return;
+    case 'PickedUp': {
+      // A new session can reuse the same address under another display name.
+      const wireName = view.to.split('@')[0];
+      node.textContent = 'Picked up by ' + (name === wireName ? wireName : view.to);
+      return;
+    }
     case 'Rerouting': node.textContent = 'Sending notification…'; return;
     case 'Failed':
       node.append('Pickup unconfirmed');
@@ -155,7 +160,10 @@ export function createReceiptTracker(api) {
     if (!bar || !id || state.viewer?.via !== 'human') return clear();
     const listeners = route(id)?.listeners ?? [];
     const thread = state.threads.find(t=>t.id === id);
-    const lastMessage = thread?.messages?.findLast(m => m.via === 'human' && m.kind === 'comment')?.id;
+    // A fresh summary can still contain the previous, shorter cached timeline.
+    const messages = thread?.messages;
+    const lastMessage = Array.isArray(messages) && messages.length >= thread.message_count
+      ? messages.findLast(m => m.via === 'human' && m.kind === 'comment')?.id : undefined;
     if (active?.bar === bar) {
       active.listeners = listeners;
       active.lastMessage = lastMessage;

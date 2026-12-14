@@ -27,7 +27,8 @@ async function readerChecks() {
   const mock = await startUxMockServer(root, data);
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(6000);
-  const viewer = Promise.withResolvers(), history = Promise.withResolvers();
+  const viewer = Promise.withResolvers();
+  let history = Promise.withResolvers();
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
   try {
@@ -75,6 +76,17 @@ async function readerChecks() {
     mock.emitSse('peer_updated', { address: peer.address, handle: peer.handle });
     await page.locator('.forum-recipient option').filter({ hasText: 'Notify replacement' }).waitFor({ state: 'attached' });
     assert.match(await receipt.textContent(), /^Picked up by designer(@lab)?$/);
+    // The cached messages are now behind the refreshed count. Do not keep
+    // claiming the old pickup until the new last comment can be checked.
+    history = Promise.withResolvers();
+    timeline.messages.push(post('another-post-only', 3));
+    topic.message_count++;
+    mock.emitSse('thread_reply', { thread_id: topic.id });
+    await page.waitForFunction(() => document.querySelector('.forum-receipt')?.textContent === '');
+    assert.equal(await page.locator('[data-message-id="another-post-only"]').count(), 0, 'hide pickup before hydration');
+    history.resolve();
+    await page.locator('[data-message-id="another-post-only"]').waitFor();
+    assert.equal(await receipt.textContent(), '');
     await page.keyboard.press('s');
     const nextForm = page.locator(`.forum-composer[data-thread-id="${next.id}"]`);
     await nextForm.waitFor();
@@ -255,7 +267,7 @@ async function run(name, options, signIn) {
     short.message_count++;
     short.unread_for_human = true;
     mock.emitSse('thread_reply', { thread_id: short.id });
-    const catchUp = page.getByRole('button', { name: '1 new post', exact: true });
+    const catchUp = page.locator('button.new-posts').filter({ hasText: /^1 new post$/ });
     await catchUp.waitFor();
     if (!phone) assert.ok(await page.locator('#forum-stream').evaluate(el => el.scrollHeight === el.clientHeight));
     assert.deepEqual(reads, [], 'do not read the live tail before the explicit jump');
