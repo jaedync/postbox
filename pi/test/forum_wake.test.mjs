@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
+import { setImmediate as drain } from "node:timers/promises";
 
 import registerPostboxExtension, {
   PostboxClient, formatReplySummary, matchesSubscriptionTarget, restoreSubscriptionLedger,
@@ -16,7 +17,7 @@ const reply = (seq, changes = {}) => ({
 
 // Drive the extension's real match, queue, request and completion paths separately.
 // Reversing the subscriptions simulates a thread replay beating the inbox replay.
-async function open(t, store = [], address = peer, head = 0) {
+async function open(t, store = [], address = peer, head = 0, pickup = null) {
   const hooks = {};
   const queue = [];
   const errors = [];
@@ -32,6 +33,11 @@ async function open(t, store = [], address = peer, head = 0) {
     return { id, unsubscribe: () => subscriptions.delete(id) };
   };
   const client = fakeClient({}, address);
+  const calls = [];
+  client.pickupNotifications = async (thread, ids) => {
+    calls.push({ thread, ids });
+    return pickup ? pickup(ids) : { accepted: ids };
+  };
   client.createWatcher = () => watcher;
   client.register = async () => ({ event_seq: head });
   const ctx = {
@@ -57,7 +63,7 @@ async function open(t, store = [], address = peer, head = 0) {
     assert.deepEqual(errors, []);
   });
   return {
-    ctx, queue, stop, ext, store, subscriptions, errors, failOnce,
+    ctx, queue, stop, ext, store, subscriptions, errors, failOnce, calls,
     ledger: () => restoreSubscriptionLedger(store, "session"),
     receive(ev, reverse = false, only = null) {
       const subs = [...subscriptions.values()];
@@ -337,6 +343,157 @@ test("a crash between two completions replays only the unfinished member of the 
   assert.deepEqual(b.request(first, second), [second]);
   b.end();
   assert.deepEqual([...b.ledger().delivered], [1, 2]);
+});
+
+const id = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const note = (seq, changes) => reply(seq, { message_id: id(100 + seq), delivery_id: id(seq), ...changes });
+
+test("a reroute is a fresh pickup for the exact inbox, not a new comment or a new answer", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  const watches = [topic, { kind: "human_thread", ...topic }, { kind: "all" }, { peer }]
+    .map(target => a.ext.subscribeReply({ target }));
+  const reissue = { rerouted: true, message_id: id(101), body: "original" };
+  a.receive(note(1, { ...reissue, notify_peer: "worker@elsewhere" }));
+  for (const delivery_id of [null, undefined, "", "not-an-id", [id(2)]]) {
+    a.receive(note(2, { ...reissue, delivery_id }));
+  }
+  a.receive(note(3, reissue), true);
+  assert.ok(watches.every(w => a.subscriptions.has(w.id)));
+  assert.deepEqual([...a.ledger().pending.keys()], [3]);
+  tick(5_000);
+  await drain();
+  assert.deepEqual(a.calls, [{ thread: "topic", ids: [id(3)] }]);
+  assert.deepEqual(a.queue.map(m => m.details.seqs), [[3]]);
+  a.receive(reply(4, { notify_peer: undefined }));
+  assert.deepEqual(a.queue.map(m => m.details.seq), [3, 4]);
+});
+
+test("freeze a batch before pickup, omit stale members, and do not block direct messages", async t => {
+  const tick = clock(t);
+  let finish;
+  const a = await open(t, [], peer, 0, () => new Promise(resolve => { finish = resolve; }));
+  for (const target of [topic, { kind: "human_thread", ...topic }]) a.ext.subscribeReply({ target });
+  a.receive(note(1), true);
+  a.receive(note(2));
+  a.receive(reply(3)); // A reply from the old protocol needs no pickup.
+  a.receive(note(4));
+  tick(5_000);
+  const frozen = a.ledger().pending.get(1).forum;
+  assert.deepEqual(frozen.seqs, [1, 2, 3, 4]);
+  assert.equal(a.queue.length, 0);
+  a.receive(note(4));
+  a.settled();
+  a.receive({ kind: "peer_message", seq: 5, to: peer, text: "urgent", ...topic });
+  assert.deepEqual(a.calls, [{ thread: "topic", ids: [id(1), id(2), id(4)] }]);
+  assert.deepEqual(a.queue.map(m => m.details.seq), [5]);
+  a.ctx.isIdle = () => false;
+  finish({ accepted: [id(4), id(2)] });
+  await drain();
+  assert.equal(a.queue.length, 1);
+  a.settled({ ...a.ctx, isIdle: () => true });
+  const batch = a.queue[1];
+  assert.equal(batch.details.id, frozen.id);
+  assert.deepEqual(batch.details.seqs, [2, 3, 4]);
+  assert.equal(batch.content, [note(2), reply(3), note(4)].map(formatReplySummary).join("\n"));
+  a.request(batch);
+  a.end();
+  assert.deepEqual([...a.ledger().pending.keys()], [5]);
+  assert.deepEqual([...a.ledger().delivered], [2, 3, 4]);
+});
+
+test("retry a lost response, invalid receipts and a failed local confirmation without waking early", async t => {
+  const tick = clock(t);
+  const responses = [new Error("offline"), {}, { accepted: [id(99)] }, { accepted: [id(1), id(1)] }];
+  const a = await open(t, [], peer, 0, ids => {
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    return next ?? { accepted: ids };
+  });
+  a.failOnce.add("pickup");
+  a.receive(note(1));
+  for (let i = 0; i < 5; i++) {
+    tick(30_000);
+    await drain();
+    assert.equal(a.queue.length, 0);
+    assert.equal(a.errors.length, 1);
+    assert.match(a.errors.shift().message, /offline|pickup/i);
+    a.settled();
+    assert.equal(a.calls.length, i + 1);
+  }
+  tick(30_000);
+  await drain();
+  assert.equal(a.calls.length, 6);
+  assert.ok(a.calls.every(call => call.ids.length === 1 && call.ids[0] === id(1)));
+  assert.equal(a.store.filter(e => e.data.op === "batch").length, 1);
+  assert.deepEqual(a.queue.map(m => m.details.seqs), [[1]]);
+});
+
+test("restart retries the same pending pickup, ignores late results and replays only the confirmed subset", async t => {
+  const tick = clock(t);
+  let finish;
+  const a = await open(t, [], peer, 0, () => new Promise(resolve => { finish = resolve; }));
+  a.receive(note(1));
+  a.receive(note(2));
+  tick(5_000);
+  const batchId = a.ledger().pending.get(1).forum.id;
+  await a.stop();
+  const b = await open(t, a.store, peer, 2, () => ({ accepted: [id(2)] }));
+  finish({ accepted: [id(1)] });
+  await drain();
+  assert.equal(a.queue.length, 0);
+  assert.deepEqual(b.calls, [{ thread: "topic", ids: [id(1), id(2)] }]);
+  assert.equal(b.queue[0].details.id, batchId);
+  assert.deepEqual(b.queue[0].details.seqs, [2]);
+  await b.stop();
+  const c = await open(t, b.store, peer, 2);
+  await drain();
+  assert.deepEqual(c.calls, []);
+  assert.deepEqual(c.queue, b.queue);
+  c.request(...c.queue);
+  c.end();
+  assert.deepEqual([...c.ledger().delivered], [2]);
+  assert.equal(c.ledger().pending.size, 0);
+});
+
+test("all stale unblocks the next window, including a reroute back to the same inbox", async t => {
+  const tick = clock(t);
+  let finish;
+  const a = await open(t, [], peer, 0, ids => ids[0] === id(1)
+    ? new Promise(resolve => { finish = resolve; }) : { accepted: ids });
+  a.receive(note(1));
+  tick(5_000);
+  a.receive(note(2, { rerouted: true, message_id: id(101), body: "note 1" }));
+  tick(5_000);
+  assert.equal(a.queue.length, 0);
+  finish({ accepted: [] });
+  await drain();
+  assert.deepEqual(a.queue.map(m => m.details.seqs), [[2]]);
+  assert.deepEqual([...a.ledger().pending.keys()], [2]);
+});
+
+test("every subset of four pickups dispatches exactly once in journal order across overlapping replays", async t => {
+  const tick = clock(t);
+  const seqs = [1, 2, 3, 4];
+  for (let mask = 0; mask < 16; mask++) {
+    const expected = seqs.filter(n => mask & (1 << (n - 1)));
+    const a = await open(t, [], peer, 0, () => ({ accepted: expected.map(id).reverse() }));
+    a.ext.subscribeReply({ target: topic, once: false });
+    a.ext.subscribeReply({ target: { kind: "human_thread", ...topic } });
+    for (const n of seqs) {
+      a.receive(note(n), expected.includes(n));
+      a.receive(note(n), !expected.includes(n));
+    }
+    tick(5_000);
+    await drain();
+    assert.equal(a.calls.length, 1);
+    assert.deepEqual(a.queue.map(m => m.details.seqs), expected.length ? [expected] : []);
+    a.request(...a.queue);
+    a.end();
+    assert.deepEqual([...a.ledger().delivered], expected);
+    assert.equal(a.ledger().pending.size, 0);
+    await a.stop();
+  }
 });
 
 test("SSE and peer replay of the same notification yield only one pending event", async t => {
