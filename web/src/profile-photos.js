@@ -198,24 +198,26 @@ function createEditor(section, viewer, hasPhoto, onChange) {
     }
   });
   async function submit(action) {
+    if (transitionPhotoEditor(phase, action) === phase) return;
     move(action);
     try {
       const image = action === 'save' ? await new Promise(resolve => canvas.toBlob(resolve, 'image/png')) : null;
-      if (!row.isConnected) return;
       if (action === 'save' && !image) throw new Error('Could not encode photo.');
       await onChange(viewer, image);
+      if (!section.contains(row)) return;
       hasPhoto = Boolean(image);
       select.textContent = hasPhoto ? 'Replace photo' : 'Choose photo';
       move('done');
       notice.textContent = hasPhoto ? 'Photo saved.' : 'Photo removed.';
       if (row.isConnected) select.focus();
     } catch {
+      if (!section.contains(row)) return;
       move('failed');
       notice.textContent = 'Could not update the photo. Try again.';
     }
   }
   move('init');
-  return dispose;
+  return { dispose, get phase() { return phase; } };
 }
 
 // Refresh the small index with the viewer. Do not cache pixels across sign-out,
@@ -225,18 +227,19 @@ export function createProfilePhotos(api) {
   let viewer = null;
   let entries = [];
   let section = null;
-  let dispose = null;
+  let editor = null;
   const current = () => entries.find(p => p.handle === viewer?.handle && p.via === viewer?.via);
   const paint = () => setAvatarPhotos(entries, revision => api.getProfilePhoto(revision));
   function render() {
-    dispose?.();
-    dispose = null;
+    editor?.dispose();
+    editor = null;
     if (!section) return;
     section.replaceChildren();
     section.hidden = viewer?.via !== 'human';
-    if (!section.hidden) dispose = createEditor(section, viewer, Boolean(current()), change);
+    if (!section.hidden) editor = createEditor(section, viewer, Boolean(current()), change);
   }
   async function change(owner, image) {
+    if (owner !== viewer) return;
     const saved = await api.changeProfilePhoto(owner, image);
     if (owner !== viewer) return;
     if (saved?.via !== owner.via || saved?.handle !== owner.handle || Boolean(saved.revision) !== Boolean(image)) {
@@ -276,12 +279,16 @@ export function createProfilePhotos(api) {
       }
     },
     settings() {
+      if (section) return section;
       section = element('section', 'settings-card');
       section.id = 'photo-settings';
       render();
       return section;
     },
     leaveSettings() {
+      // Keep the same controls until a submitted change settles. Reopening
+      // Settings must not enable a second write or leave stale buttons behind.
+      if (editor?.phase === 'Saving' || editor?.phase === 'Removing') return;
       section = null;
       render();
     },

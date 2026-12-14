@@ -22,6 +22,7 @@ async function run(options) {
   const writes = [];
   let human = null;
   let failNext = false;
+  const release = Promise.withResolvers();
   try {
     await page.route('**/api/profile-photos', route => route.fulfill({ json: human ? [agent, human] : [agent] }));
     await page.route('**/api/profile-photos/*', route => route.fulfill({ body: png, contentType: 'image/png' }));
@@ -30,6 +31,7 @@ async function run(options) {
       for await (const chunk of req) chunks.push(chunk);
       writes.push({ method: req.method, headers: req.headers, body: Buffer.concat(chunks) });
       if (failNext) { failNext = false; res.writeHead(503); return res.end(); }
+      if (writes.length === 5) await release.promise;
       const revision = req.method === 'PUT' ? `00000000-0000-7000-8000-00000000000${writes.length}` : null;
       const entry = { via: 'human', handle: 'owner', revision };
       human = revision ? entry : null;
@@ -92,9 +94,21 @@ async function run(options) {
     assert.equal(await page.locator('.avatar-human[data-photo]').count(), 0);
     assert.equal(await editor.locator('.avatar-human circle').count(), 2);
     assert.deepEqual(writes.map(r => r.method), ['PUT','PUT','PUT','DELETE']);
+    // A slow response can finish after Settings has been reopened.
+    await setFile(png);
+    const started = page.waitForRequest('**/api/me/photo');
+    await press(button('Save photo'));
+    await started;
+    await press(page.locator(options.hasTouch ? '[data-mobile-tab="agents"]' : '#nav-agents-btn'));
+    await press(page.locator(options.hasTouch ? '[data-mobile-tab="settings"]' : '#nav-settings-btn'));
+    await editor.waitFor();
+    release.resolve();
+    await editor.locator('.avatar-human[data-photo]').waitFor();
+    await button('Replace photo').waitFor();
     assert.deepEqual(errors, []);
     console.log(`Photo controls and private avatars passed in WebKit: ${options.hasTouch ? 'phone' : 'desktop'}.`);
   } finally {
+    release.resolve();
     await page.close();
     mock.closeAll();
   }
