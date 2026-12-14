@@ -1,0 +1,350 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import test from "node:test";
+
+import registerPostboxExtension, {
+  PostboxClient, formatReplySummary, matchesSubscriptionTarget, restoreSubscriptionLedger,
+} from "../src/index.mjs";
+import { fakeClient, startFakeHub, waitUntil } from "./helpers/fake_hub.mjs";
+
+const peer = "worker@desk";
+const topic = { thread_id: "topic" };
+const reply = (seq, changes = {}) => ({
+  kind: "thread_reply", seq, via: "human", actor: "owner", notify_peer: peer,
+  ...topic, body: `note ${seq}`, ...changes,
+});
+
+// Drive the extension's real match, queue, request and completion paths separately.
+// Reversing the subscriptions simulates a thread replay beating the inbox replay.
+async function open(t, store = [], address = peer, head = 0) {
+  const hooks = {};
+  const queue = [];
+  const errors = [];
+  const watcher = new EventEmitter();
+  const failOnce = new Set();
+  const subscriptions = new Map();
+  let n = 0;
+  watcher.start = () => {};
+  watcher.stop = () => subscriptions.clear();
+  watcher.subscribe = ({ target, once }) => {
+    const id = String(++n);
+    subscriptions.set(id, { id, target, once });
+    return { id, unsubscribe: () => subscriptions.delete(id) };
+  };
+  const client = fakeClient({}, address);
+  client.createWatcher = () => watcher;
+  client.register = async () => ({ event_seq: head });
+  const ctx = {
+    mode: "rpc", isIdle: () => true,
+    sessionManager: { getSessionId: () => "session", getBranch: () => store },
+  };
+  const ext = registerPostboxExtension({
+    registerTool() {}, registerCommand() {},
+    on(type, hook) { hooks[type] = hook; },
+    appendEntry(customType, data) {
+      if (failOnce.delete(data.op)) throw new Error(`Could not persist ${data.op}`);
+      store.push({ type: "custom", customType, data: structuredClone(data) });
+    },
+    sendMessage(message, options) {
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+      queue.push({ role: "custom", ...message });
+    },
+  }, { client, onError: (err) => errors.push(err) });
+  await hooks.session_start({}, ctx);
+  const stop = () => hooks.session_shutdown({}, ctx);
+  t.after(async () => {
+    await stop();
+    assert.deepEqual(errors, []);
+  });
+  return {
+    ctx, queue, stop, ext, store, subscriptions, errors, failOnce,
+    ledger: () => restoreSubscriptionLedger(store, "session"),
+    receive(ev, reverse = false, only = null) {
+      const subs = [...subscriptions.values()];
+      for (const sub of reverse ? subs.reverse() : subs) {
+        if (only && only !== sub.id) continue;
+        if (!matchesSubscriptionTarget(sub.target, ev)) continue;
+        watcher.emit("reply", ev, sub);
+        if (sub.once) subscriptions.delete(sub.id);
+      }
+    },
+    request(...messages) { return hooks.context_with_system({ messages })?.messages ?? messages; },
+    end(outcome = "completed") { hooks.turn_end({ outcome }, ctx); },
+    settled(idleCtx = ctx) { hooks.agent_settled({}, idleCtx); },
+  };
+}
+
+function clock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  return (ms) => t.mock.timers.tick(ms);
+}
+
+test("a standalone HTTP client does not advertise a Pi listener, and never expands a notify handle", async () => {
+  const client = new PostboxClient({ principal: peer, transport: "http", env: {}, credentialsPath: null });
+  const sent = [];
+  client.httpJson = async (_method, _route, body) => { sent.push(body); return {}; };
+  await client.register({ name: peer });
+  await client.heartbeat();
+  assert.ok(sent.every(body => !body.forum_listening));
+  const message = { body: "hello", kind: "message" };
+  await client.postMessage("topic", message);
+  await client.postMessage("topic", { ...message, notify_peer: peer });
+  assert.deepEqual(sent.slice(2), [message, { ...message, notify_peer: peer }]);
+  await assert.rejects(client.postMessage("topic", { ...message, notify_peer: "worker" }), /notify_peer/);
+  assert.equal(sent.length, 4);
+});
+
+test("only an exact human notification reaches the automatic inbox, never an explicit peer watch", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  const explicit = a.ext.subscribeReply({ target: { peer } });
+  const supplied = a.ext.subscribeReply({ target: { kind: "peer", peer, forum_listening: true } });
+  for (const change of [
+    { notify_peer: undefined }, { notify_peer: "worker" }, { notify_peer: "worker@other" },
+    { notify_peer: "team::worker@desk" }, { notify_peer: peer + " " }, { notify_peer: [peer] },
+    { via: "agent" }, { via: undefined }, { kind: "thread_updated" }, { thread_id: "" },
+    { seq: 0 }, { seq: -1 }, { seq: 0.5 }, { body: null },
+  ]) a.receive(reply(1, change));
+  tick(5_000);
+  assert.equal(a.ledger().pending.size, 0);
+  a.receive(reply(2));
+  assert.ok(a.subscriptions.has(explicit.id));
+  assert.ok(a.subscriptions.has(supplied.id));
+  assert.equal(a.ledger().pending.size, 1);
+  tick(4_999);
+  assert.equal(a.queue.length, 0);
+  tick(1);
+  assert.deepEqual(a.queue.map(m => m.content), [formatReplySummary(reply(2))]);
+  await a.stop();
+  const b = await open(t, [], "worker");
+  b.receive(reply(3, { notify_peer: "worker" }));
+  tick(5_000);
+  assert.equal(b.queue.length, 0);
+});
+
+test("one window per thread: quiet resets on new notes, never on duplicate delivery or unrelated work", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  const other = reply(2, { thread_id: "other" });
+  const last = reply(3, { body: "line one\nline two" });
+  a.receive(reply(1));
+  tick(1_000);
+  a.receive(other);
+  tick(3_000);
+  a.receive(last);
+  a.receive({ kind: "peer_message", seq: 4, ask_id: "ask", to: peer, text: "now" });
+  a.receive({ kind: "thread_state_changed", seq: 5, ...topic, deliveries: [{ kind: "wake", agent: peer }] });
+  assert.deepEqual(a.queue.map(m => m.details.seq), [4, 5]);
+  tick(2_000);
+  assert.equal(a.queue[2].content, formatReplySummary(other));
+  a.receive(last);
+  tick(2_999);
+  assert.equal(a.queue.length, 3);
+  tick(1);
+  assert.equal(a.queue[3].content, [reply(1), last].map(formatReplySummary).join("\n"));
+  assert.equal(a.queue[3].content.split("\n").length, 2);
+  a.request(a.queue[3]);
+  a.end();
+  assert.deepEqual([...a.ledger().delivered], [1, 3]);
+  assert.deepEqual([...a.ledger().pending.keys()], [2, 4, 5]);
+});
+
+test("continuous notes trigger a single ordered follow-up 30 seconds from the first", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  const events = Array.from({ length: 30 }, (_, i) => reply(i + 1));
+  for (const ev of events) {
+    a.receive(ev);
+    assert.equal(a.queue.length, 0);
+    tick(1_000);
+  }
+  assert.deepEqual(a.queue.map(m => m.content), [events.map(formatReplySummary).join("\n")]);
+  a.request(...a.queue);
+  a.end();
+  assert.equal(a.ledger().delivered.size, 30);
+  assert.equal(a.ledger().pending.size, 0);
+});
+
+for (const reverse of [true, false]) {
+  test(`overlap (${reverse ? "explicit" : "auto"} first) consumes all watches but queues one follow-up`, async t => {
+    const tick = clock(t);
+    const a = await open(t);
+    a.ext.subscribeReply({ target: topic });
+    a.ext.subscribeReply({ target: { kind: "human_thread", ...topic } });
+    a.receive(reply(1), reverse);
+    assert.equal(a.ledger().pending.get(1).keys.size, 3);
+    assert.equal(a.ledger().active.size, 1);
+    a.receive(reply(2));
+    assert.equal(a.queue.length, 0);
+    tick(5_000);
+    assert.equal(a.queue.length, 1);
+    a.request(...a.queue);
+    a.end();
+    a.ext.subscribeReply({ target: topic, since: 0 });
+    a.receive(reply(1));
+    tick(5_000);
+    assert.equal(a.queue.length, 1);
+    assert.equal(a.ledger().active.size, 1);
+    const watch = a.ext.subscribeReply({ target: topic, once: false });
+    for (const notify_peer of [undefined, "other@desk"]) {
+      const ev = reply(a.queue.length + 2, { notify_peer });
+      a.receive(ev);
+      assert.equal(a.queue.at(-1).content, formatReplySummary(ev));
+    }
+    assert.ok(watch.unsubscribe());
+  });
+}
+
+test("a historical reply before registration still reaches a standalone thread watch immediately", async t => {
+  const tick = clock(t);
+  const a = await open(t, [], peer, 5);
+  const watch = a.ext.subscribeReply({ target: topic, since: 1 });
+  a.receive(reply(4), false, watch.id);
+  assert.deepEqual(a.queue.map(m => m.content), [formatReplySummary(reply(4))]);
+  tick(5_000);
+  assert.equal(a.queue.length, 1);
+});
+
+test("cancelling a faster explicit watch cannot discard an addressed note before inbox replay", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  const watch = a.ext.subscribeReply({ target: topic });
+  a.receive(reply(2), false, watch.id);
+  assert.ok(watch.unsubscribe());
+  assert.equal(a.ledger().pending.size, 1);
+  a.receive(reply(1));
+  a.receive(reply(2));
+  tick(5_000);
+  assert.deepEqual(a.queue.map(m => m.details.seqs), [[1, 2]]);
+});
+
+test("a failed batch write reports the error and retries without dropping or duplicating a notice", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  a.failOnce.add("batch");
+  a.receive(reply(1));
+  tick(5_000);
+  assert.match(a.errors.shift().message, /persist batch/);
+  assert.equal(a.queue.length, 0);
+  tick(5_000);
+  assert.deepEqual(a.queue.map(m => m.details.seqs), [[1]]);
+});
+
+test("a due window stays due while busy; a second window waits for the first matching completed turn", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  a.ctx.isIdle = () => false;
+  a.receive(reply(1));
+  tick(6_000);
+  a.receive(reply(2));
+  assert.equal(a.queue.length, 0);
+  a.settled({ ...a.ctx, isIdle: () => true });
+  assert.deepEqual(a.queue.map(m => m.content), [[reply(1), reply(2)].map(formatReplySummary).join("\n")]);
+  a.request(a.queue[0]);
+  a.receive(reply(3));
+  tick(6_000);
+  a.receive(reply(4));
+  assert.equal(a.queue.length, 1);
+  a.end();
+  assert.deepEqual([...a.ledger().delivered], [1, 2]);
+  assert.equal(a.queue.length, 2);
+  assert.equal(a.queue[1].content, [reply(3), reply(4)].map(formatReplySummary).join("\n"));
+  a.request(a.queue[1]);
+  a.end();
+  assert.equal(a.ledger().pending.size, 0);
+});
+
+test("shutdown clears timers; restart preserves deadlines, queued membership, and per-event acknowledgements", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  a.receive(reply(1));
+  tick(2_000);
+  a.receive(reply(2));
+  await a.stop();
+  tick(4_000);
+  const b = await open(t, a.store);
+  tick(999);
+  assert.equal(b.queue.length, 0);
+  tick(1);
+  assert.equal(a.queue.length, 0);
+  assert.equal(b.queue.length, 1);
+  const saved = b.queue[0];
+  b.request(saved);
+  b.receive(reply(3));
+  // A crash loses the volatile queue and the InTurn state, without a clean release.
+  const snapshot = structuredClone(b.store);
+  await b.stop();
+  tick(6_000);
+  const c = await open(t, snapshot);
+  assert.deepEqual(c.queue, [saved]);
+  for (const outcome of ["error", "aborted"]) {
+    c.request(...c.queue);
+    c.end(outcome);
+  }
+  c.request({ ...saved, content: saved.content.split("\n")[0] });
+  c.end();
+  assert.equal(c.ledger().pending.size, 3);
+  assert.equal(c.request(saved, ...c.queue).length, 1);
+  c.end();
+  assert.deepEqual([...c.ledger().delivered], [1, 2]);
+  assert.equal(c.queue[1].content, formatReplySummary(reply(3)));
+  c.request(...c.queue);
+  c.end();
+  await c.stop();
+  const d = await open(t, snapshot);
+  tick(30_000);
+  assert.equal(d.queue.length, 0);
+  assert.equal(d.ledger().delivered.size, 3);
+});
+
+test("a crash between two completions replays only the unfinished member of the same batch", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  a.receive(reply(1));
+  a.receive(reply(2));
+  tick(5_000);
+  const [first] = a.queue;
+  a.request(first);
+  a.end();
+  const cut = a.store.findIndex(e => e.data.op === "delivered" && e.data.seq === 2);
+  assert.ok(cut > 0);
+  const b = await open(t, structuredClone(a.store.slice(0, cut)));
+  assert.deepEqual(b.queue.map(m => m.content), [formatReplySummary(reply(2))]);
+  const [second] = b.queue;
+  b.request({ ...second, details: { ...second.details, seqs: [1, 2] } });
+  b.end();
+  assert.deepEqual([...b.ledger().delivered], [1]);
+  assert.deepEqual(b.request(first, second), [second]);
+  b.end();
+  assert.deepEqual([...b.ledger().delivered], [1, 2]);
+});
+
+test("SSE and peer replay of the same notification yield only one pending event", async t => {
+  const hub = await startFakeHub();
+  const store = [];
+  const client = fakeClient(hub, peer);
+  client.register = async () => ({ event_seq: 0 });
+  const hooks = {};
+  const errors = [];
+  const seen = [];
+  const ext = registerPostboxExtension({
+    registerTool() {}, registerCommand() {},
+    on(type, hook) { hooks[type] = hook; },
+    appendEntry(customType, data) { store.push({ type: "custom", customType, data }); },
+    sendMessage(message) { seen.push(message); },
+  }, { client, onError: err => errors.push(err) });
+  t.after(async () => {
+    await hooks.session_shutdown();
+    await hub.close();
+  });
+  hub.emit(reply(1));
+  await hooks.session_start({}, { mode: "rpc", sessionManager: { getSessionId: () => "s" } });
+  await waitUntil(() => hub.streams.size && hub.waitCalls.some(q => new URLSearchParams(q).get("peer") === peer));
+  hub.emit(reply(2, { notify_peer: "other@desk" }));
+  hub.emit({ kind: "peer_message", seq: 3, to: peer, text: "barrier" });
+  await waitUntil(() => seen.length > 0);
+  assert.deepEqual(seen.map(m => m.details.seq), [3]);
+  assert.deepEqual([...restoreSubscriptionLedger(store, "s").pending.keys()], [1, 3]);
+  assert.equal(ext.getWatcher().listSubscriptions().length, 1);
+  assert.deepEqual(errors, []);
+});

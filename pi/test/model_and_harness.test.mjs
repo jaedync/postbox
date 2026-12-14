@@ -159,6 +159,7 @@ test("Pi extension broadcasts harness + model on register, updates live on model
   const fakePi = {
     registerTool() {},
     registerCommand() {},
+    sendMessage() {},
     on(event, handler) {
       hooks.set(event, handler);
     },
@@ -181,6 +182,7 @@ test("Pi extension broadcasts harness + model on register, updates live on model
   const regReq = requests.find((r) => r.url === "/api/peers/register");
   assert.ok(regReq, "session_start must register peer");
   assert.equal(regReq.body.harness, "pi");
+  assert.equal(regReq.body.forum_listening, true);
   assert.equal(regReq.body.model, "anthropic/claude-opus-4-6");
   assert.equal(regReq.harnessHeader, "pi");
   assert.equal(regReq.modelHeader, "anthropic/claude-opus-4-6");
@@ -194,6 +196,7 @@ test("Pi extension broadcasts harness + model on register, updates live on model
   );
   assert.ok(switchHb, `expected immediate heartbeat on model_select, got: ${JSON.stringify(requests)}`);
   assert.equal(switchHb.body.harness, "pi");
+  assert.equal(switchHb.body.forum_listening, true);
   assert.equal(switchHb.modelHeader, "openai/gpt-5.4");
   assert.equal(client.model, "openai/gpt-5.4");
 

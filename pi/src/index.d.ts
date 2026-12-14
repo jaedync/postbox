@@ -26,9 +26,12 @@ export interface PendingWake {
   readonly id: string;
   readonly event: Record<string, unknown> & { seq: number };
   readonly keys: Set<string>;
+  readonly forum?:
+    | { readonly phase: "Waiting"; readonly at: number }
+    | { readonly phase: "Queued"; readonly id: string; readonly seqs: readonly number[] };
 }
 
-/** Fold this session's subscription entries (ops add | pending | delivered | retire | cancel | cursor). Pure. */
+/** Fold this session's subscription entries (ops add | pending | batch | delivered | reset | retire | cancel | cursor). Pure. */
 export function restoreSubscriptionLedger(
   entries: readonly unknown[],
   sessionId: string | null,
@@ -63,7 +66,7 @@ export interface PiExtensionApi {
     customType: "postbox-reply";
     content: string;
     display: true;
-    details: { sessionId: string | null; id: string; seq: number };
+    details: { sessionId: string | null; id: string; seq: number; seqs?: readonly number[] };
   }, options: { triggerTurn: true; deliverAs: "followUp" }): void;
 }
 
@@ -76,7 +79,7 @@ export interface RegisterPostboxOptions {
     sub: Omit<ReplySubscriptionHandle, "unsubscribe"> | null,
   ) => void;
   readonly onError?: (error: unknown) => void;
-  /** Clock in ms for the peer release time (tests). Default Date.now. */
+  /** Clock in ms for forum windows and peer release time (tests). Default Date.now. */
   readonly now?: () => number;
 }
 

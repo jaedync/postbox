@@ -191,6 +191,8 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 export const SUBSCRIPTION_ENTRY_TYPE = "postbox-subscription";
 const REPLY_TYPE = "postbox-reply";
 const MAX_DELIVERED_SEQS = 2048;
+const FORUM_QUIET_MS = 5_000;
+const FORUM_LIMIT_MS = 30_000;
 
 function validSeq(v) {
   return Number.isSafeInteger(v) && v >= 0 ? v : null;
@@ -200,6 +202,45 @@ function maxSeq(a, b) {
   if (a === null) return b;
   if (b === null) return a;
   return Math.max(a, b);
+}
+
+// An explicit thread replay can win the race against the automatic peer replay.
+// Choose the same delivery path in either order, but leave historical watches alone.
+function forumInbox(active, event) {
+  if (event.kind !== "thread_reply" || typeof event.notify_peer !== "string") return null;
+  const inbox = active.get(`auto-peer:${event.notify_peer}`);
+  if (!inbox?.auto || inbox.target.kind !== "peer" || (inbox.since !== null && event.seq <= inbox.since)) return null;
+  return matchesSubscriptionTarget(inbox.target, event) ? inbox : null;
+}
+
+function forumKey(event) {
+  return JSON.stringify([event.notify_peer, event.thread_id]);
+}
+
+// Project the timers from the ledger, not a second queue. Replaying a pending
+// entry restores its original deadline. A late note cannot postpone a due batch.
+function forumWindows(pending) {
+  const windows = new Map();
+  const running = new Set();
+  for (const [seq, wake] of pending) {
+    if (!wake.forum) continue;
+    const key = forumKey(wake.event);
+    if (wake.forum.phase === "Queued") {
+      running.add(key);
+      continue;
+    }
+    const { at } = wake.forum;
+    let window = windows.get(key);
+    if (!window) {
+      window = { first: at, due: at + FORUM_QUIET_MS, seqs: [] };
+      windows.set(key, window);
+    } else if (at < window.due) {
+      window.due = Math.min(window.first + FORUM_LIMIT_MS, at + FORUM_QUIET_MS);
+    }
+    window.seqs.push(seq);
+  }
+  for (const key of running) windows.delete(key);
+  return windows.values();
 }
 
 /**
@@ -217,7 +258,7 @@ function transitionLedger(state, d) {
       if (!key || !d.target || typeof d.target !== "object") return;
       let target;
       try {
-        target = normalizeSubscriptionTarget(d.target);
+        target = normalizeSubscriptionTarget({ ...d.target, forum_listening: d.auto === true && d.target.forum_listening });
       } catch {
         return; // Ignore malformed records, never widen them to a watch on all replies.
       }
@@ -237,6 +278,12 @@ function transitionLedger(state, d) {
           if (!nonEmptyString(d.id) || d.event?.seq !== seq || typeof d.event.kind !== "string" ||
               !matchesSubscriptionTarget(rec?.target ?? { kind: "all" }, d.event)) return;
           wake = { phase: "Pending", id: d.id, event: d.event, keys: new Set() };
+          const inbox = validSeq(d.forumAt) !== null && forumInbox(active, d.event);
+          if (inbox) {
+            // Give the inbox ownership without advancing its independent replay cursor.
+            wake.keys.add(inbox.key);
+            wake.forum = { phase: "Waiting", at: d.forumAt };
+          }
           pending.set(seq, wake);
         }
         if (key) wake.keys.add(key);
@@ -248,6 +295,17 @@ function transitionLedger(state, d) {
       // Legacy delivered entries and a later match on an already delivered seq also consume a wait.
       if (rec?.once) active.delete(key);
       else if (rec) rec.lastSeq = maxSeq(rec.lastSeq, seq);
+      break;
+    }
+    case "batch": {
+      // Persist Waiting -> Queued before Pi sees the message. A crash must not
+      // merge an in-flight batch with the next window on the same thread.
+      if (!nonEmptyString(d.id) || !Array.isArray(d.seqs) || !d.seqs.length) return;
+      const wakes = d.seqs.map(n => pending.get(n));
+      if (!wakes.every((w, i) => w?.forum?.phase === "Waiting" &&
+          (i === 0 || d.seqs[i - 1] < d.seqs[i]) && forumKey(w.event) === forumKey(wakes[0].event))) return;
+      const batch = { phase: "Queued", id: d.id, seqs: d.seqs };
+      for (const wake of wakes) wake.forum = batch;
       break;
     }
     case "reset": {
@@ -392,6 +450,8 @@ export default function registerPostboxExtension(pi, options = {}) {
   let watcher = null;
   let identityRecovery = null;
   let heartbeatTimer = null;
+  let forumTimer = null;
+  const forumListening = typeof pi.sendMessage === "function";
   let closed = false;
   let sessionStarted = false;
   let lastCtx = null;
@@ -469,6 +529,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const payload = {
       peer: client.peer ?? client.principal,
       harness: nonEmptyString(client.harness) ?? "pi",
+      forum_listening: forumListening,
     };
     const activeName = displayNameOverride ?? client.displayName;
     if (activeName) {
@@ -585,19 +646,56 @@ export default function registerPostboxExtension(pi, options = {}) {
     }, reportError);
   };
 
+  const replyMessage = (wake) => {
+    const batch = wake.forum?.phase === "Queued" ? wake.forum : null;
+    // A crash can occur between two per-event completion records.
+    const seqs = batch ? batch.seqs.filter(n => ledger.pending.get(n)?.forum === batch) : [wake.event.seq];
+    return {
+      customType: REPLY_TYPE,
+      display: true,
+      content: seqs.map(n => formatReplySummary(ledger.pending.get(n).event)).join("\n"),
+      details: { sessionId, id: batch?.id ?? wake.id, seq: seqs[0], ...(batch && { seqs }) },
+    };
+  };
+
   const enqueue = (wake) => {
     try {
       // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
-      pi.sendMessage({
-        customType: REPLY_TYPE,
-        display: true,
-        content: formatReplySummary(wake.event),
-        details: { sessionId, id: wake.id, seq: wake.event.seq },
-      }, { triggerTurn: true, deliverAs: "followUp" });
+      pi.sendMessage(replyMessage(wake), { triggerTurn: true, deliverAs: "followUp" });
     } catch (err) {
       reportError(err); // Keep the durable wake for the next runtime.
     }
   };
+
+  const flushForum = () => {
+    clearTimeout(forumTimer);
+    forumTimer = null;
+    if (!sessionStarted || lastCtx?.isIdle?.() === false) return;
+    const now = nowMs();
+    let next = Infinity;
+    const ready = [];
+    for (const { due, seqs } of forumWindows(ledger.pending)) {
+      if (due > now) {
+        next = Math.min(next, due);
+        continue;
+      }
+      seqs.sort((a, b) => a - b);
+      if (persist("batch", { id: randomUUID(), seqs })) ready.push(ledger.pending.get(seqs[0]));
+      else next = Math.min(next, now + FORUM_QUIET_MS); // Retry a failed session write without spinning.
+    }
+    if (next !== Infinity) {
+      // A wall clock correction must not overflow Node's signed timer delay.
+      forumTimer = setTimeout(flushForum, Math.min(next - now, FORUM_LIMIT_MS));
+      forumTimer.unref?.();
+    }
+    for (const wake of ready) enqueue(wake);
+  };
+
+  // Pi reports idle after continuations and auto-retries, not at agent_end.
+  pi.on("agent_settled", (_event, ctx) => {
+    if (sessionStarted && ctx) lastCtx = ctx;
+    flushForum();
+  });
 
   const handleReply = (ev, sub) => {
     const seq = validSeq(ev?.seq);
@@ -617,10 +715,12 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (key) persist("pending", { key, seq });
       return;
     }
-    if (!persist("pending", { key, seq, id: randomUUID(), event: ev })) return;
+    const forum = forumInbox(ledger.active, ev);
+    if (!persist("pending", { key, seq, id: randomUUID(), event: ev, ...(forum && { forumAt: nowMs() }) })) return;
     const wake = ledger.pending.get(seq);
     if (!wake) return;
-    enqueue(wake);
+    if (wake.forum) flushForum();
+    else enqueue(wake);
   };
 
   pi.on("context_with_system", ({ messages }) => {
@@ -640,7 +740,15 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
       seen.add(id);
       const wake = ledger.pending.get(seq);
-      if (wake && wake.id === id && m.content === formatReplySummary(wake.event)) matches.add(seq);
+      if (!wake || wake.forum?.phase === "Waiting") continue;
+      const expected = replyMessage(wake);
+      if (id !== expected.details.id || m.content !== expected.content || seq !== expected.details.seq) continue;
+      const seqs = expected.details.seqs;
+      if (!seqs) matches.add(seq);
+      else if (Array.isArray(m.details.seqs) && m.details.seqs.length === seqs.length &&
+               seqs.every((n, i) => m.details.seqs[i] === n)) {
+        for (const n of seqs) matches.add(n);
+      }
     }
     transitionLedger(ledger, { op: "request", matches });
     if (omit.size) return { messages: messages.filter((_, i) => !omit.has(i)) };
@@ -659,10 +767,11 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
     }
     transitionLedger(ledger, { op: "request", matches: new Set() });
+    flushForum();
   });
 
   const subscribeReply = ({ target, since = null, once = true }) => {
-    const normalized = normalizeSubscriptionTarget(target);
+    const normalized = normalizeSubscriptionTarget({ ...target, forum_listening: false });
     const spec = { key: randomUUID(), target: normalized, since: validSeq(since), once: once !== false };
     const cancel = () => {
       const interested = ledger.active.has(spec.key) || [...ledger.pending.values()].some(w => w.keys.has(spec.key));
@@ -761,6 +870,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       machine: os.hostname(),
       cwd: ctx?.cwd ?? process.cwd(),
       harness: nonEmptyString(client.harness) ?? "pi",
+      forum_listening: forumListening,
       ...(client.displayName ? { displayName: client.displayName } : {}),
       ...(client.model ? { model: client.model } : {}),
     };
@@ -873,7 +983,9 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (autoPeerTarget) {
         const rec = {
           key: `auto-peer:${autoPeerTarget}`,
-          target: normalizeSubscriptionTarget({ kind: "peer", peer: autoPeerTarget, wake_agent: wakeAgent }),
+          target: normalizeSubscriptionTarget({
+            kind: "peer", peer: autoPeerTarget, wake_agent: wakeAgent, forum_listening: forumListening,
+          }),
           since: peerSince,
           once: false,
           auto: true,
@@ -887,7 +999,12 @@ export default function registerPostboxExtension(pi, options = {}) {
         spec.since ??= head;
         if (persist("add", spec)) attachToWatcher(spec);
       }
-      for (const wake of ledger.pending.values()) enqueue(wake);
+      const replay = new Map();
+      for (const wake of ledger.pending.values()) {
+        if (wake.forum?.phase !== "Waiting") replay.set(wake.forum?.id ?? wake.id, wake);
+      }
+      for (const wake of replay.values()) enqueue(wake);
+      flushForum();
     }
     watcher.start();
     identityRecovery?.retry();
@@ -946,6 +1063,8 @@ export default function registerPostboxExtension(pi, options = {}) {
     lastCtx = null;
     restoreParentPeerEnv();
     clearHeartbeat();
+    clearTimeout(forumTimer);
+    forumTimer = null;
     const lastCursor = watcher && typeof watcher.cursor === "string" ? watcher.cursor : null;
     if (wasStarted) {
       persist("cursor", {

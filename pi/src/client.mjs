@@ -580,7 +580,10 @@ export function normalizeSubscriptionTarget(raw) {
   }
   if (raw.kind === "peer" && typeof raw.peer === "string" && raw.peer.trim()) {
     const wake_agent = nonEmptyTrimmed(raw.wake_agent);
-    return Object.freeze({ kind: "peer", peer: raw.peer.trim(), ...(wake_agent && { wake_agent }) });
+    return Object.freeze({
+      kind: "peer", peer: raw.peer.trim(), ...(wake_agent && { wake_agent }),
+      ...(raw.forum_listening === true && { forum_listening: true }),
+    });
   }
 
   const threadId = raw.threadId ?? raw.thread_id;
@@ -659,6 +662,11 @@ const REPLY_EVENT_KINDS = new Set([
   "peer_message",
 ]);
 
+// Match the hub's two validated identifier segments. A handle is not a wire address.
+function isWirePeer(value) {
+  return typeof value === "string" && /^[\w.-]{1,64}@[\w.-]{1,64}$/.test(value);
+}
+
 function peerNamesMatch(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   if (a === b) return true;
@@ -702,6 +710,11 @@ export function matchesSubscriptionTarget(target, ev) {
     case "ask":
       return (ev.kind === "ask_replied" || ev.kind === "ask_failed") && ev.ask_id === target.ask_id;
     case "peer":
+      if (ev.kind === "thread_reply") {
+        return target.forum_listening === true && ev.via === "human" &&
+          isWirePeer(ev.notify_peer) && ev.notify_peer === target.peer &&
+          Number.isSafeInteger(ev.seq) && ev.seq > 0 && !!nonEmptyTrimmed(ev.thread_id) && !!nonEmptyTrimmed(ev.body);
+      }
       return (
         (ev.kind === "peer_message" && peerNamesMatch(ev.to, target.peer)) ||
         (ev.kind === "ask_failed" && peerNamesMatch(ev.asker, target.peer))
@@ -910,6 +923,9 @@ export class PostboxWatcher extends EventEmitter {
   #matchesReply(entry, payload) {
     if (entry.state.phase !== "Active" || !matchesSubscriptionTarget(entry.target, payload)) return false;
     // A supplied or restored inbox target cannot add another identity to this session.
+    if (payload.kind === "thread_reply" && entry.target.kind === "peer" && !this.#selfPrincipal.has(entry.target.peer)) {
+      return false;
+    }
     if (payload.kind === "thread_state_changed" &&
         (!this.#selfPrincipal.has(entry.target.peer) || !this.#selfPrincipal.has(entry.target.wake_agent))) {
       return false;
@@ -1493,9 +1509,9 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
-   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null, model?: unknown, harness?: string | null }} info
+   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null, model?: unknown, harness?: string | null, forum_listening?: boolean }} info
    */
-  async register({ id, name, machine, cwd, displayName, model, harness } = {}) {
+  async register({ id, name, machine, cwd, displayName, model, harness, forum_listening } = {}) {
     const resolvedDisplayName = sanitizeDisplayName(displayName) ?? this.displayName;
     const resolvedModel = extractModelName(model) ?? this.model;
     const resolvedHarness = sanitizeHarnessName(harness) ?? this.harness;
@@ -1512,6 +1528,7 @@ export class PostboxClient extends EventEmitter {
       if (resolvedHarness) {
         body.harness = resolvedHarness;
       }
+      if (forum_listening === true) body.forum_listening = true;
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
         if (this.peer !== peer.address) this.canonicalPrincipal = null;
@@ -1527,7 +1544,7 @@ export class PostboxClient extends EventEmitter {
 
   /**
    * Alias for `register(info)` for peer registration callers.
-   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null }} info
+   * @param {Parameters<PostboxClient["register"]>[0]} info
    */
   registerPeer(info) {
     return this.register(info);
@@ -1604,7 +1621,7 @@ export class PostboxClient extends EventEmitter {
 
   /**
    * Send an authenticated peer liveness heartbeat (`POST /api/peers/heartbeat`).
-   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null, model?: unknown, harness?: string | null }} [params]
+   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null, model?: unknown, harness?: string | null, forum_listening?: boolean }} [params]
    */
   async heartbeat(params = {}) {
     const body = params.name
@@ -1623,12 +1640,13 @@ export class PostboxClient extends EventEmitter {
     if (resolvedHarness) {
       body.harness = resolvedHarness;
     }
+    if (params.forum_listening === true) body.forum_listening = true;
     return this.httpJson("POST", "/api/peers/heartbeat", body);
   }
 
   /**
    * Alias for `heartbeat(params)` for peer heartbeat callers.
-   * @param {{ peer?: string, name?: string, machine?: string, displayName?: string | null, display_name?: string | null }} [params]
+   * @param {Parameters<PostboxClient["heartbeat"]>[0]} [params]
    */
   heartbeatPeer(params = {}) {
     return this.heartbeat(params);
@@ -1780,12 +1798,14 @@ export class PostboxClient extends EventEmitter {
 
   /**
    * @param {string} threadId
-   * @param {{ kind: string, body: string }} message
+   * @param {{ kind: string, body: string, notify_peer?: string }} message
    */
-  async postMessage(threadId, { kind, body }) {
+  async postMessage(threadId, { kind, body, notify_peer }) {
+    if (notify_peer !== undefined && !isWirePeer(notify_peer)) {
+      throw new Error("notify_peer requires a full name@machine address");
+    }
     return this.httpJson("POST", `/api/threads/${encodeURIComponent(threadId)}/messages`, {
-      kind,
-      body,
+      kind, body, ...(notify_peer !== undefined && { notify_peer }),
     });
   }
 

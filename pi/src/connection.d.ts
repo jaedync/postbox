@@ -31,6 +31,7 @@ export interface WakeableEvent {
   readonly from?: string;
   readonly to?: string;
   readonly thread_id?: string | null;
+  readonly notify_peer?: string;
   readonly phase?: string | null;
   readonly deliveries?: readonly DeliveryEvent[];
   readonly at?: number;

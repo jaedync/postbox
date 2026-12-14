@@ -3,6 +3,7 @@ import type { BackoffConfig, ConnectionState, DeliveryEvent, WakeableEvent } fro
 
 export interface PeerInfo {
   readonly address?: string;
+  readonly forum_listening?: boolean;
   readonly id: string;
   readonly name: string;
   readonly machine: string;
@@ -220,7 +221,7 @@ export type SubscriptionTarget =
   | { readonly kind: "human_thread"; readonly thread_id: string }
   | { readonly kind: "artifact"; readonly artifact_id: string }
   | { readonly kind: "ask"; readonly ask_id: string }
-  | { readonly kind: "peer"; readonly peer: string; readonly wake_agent?: string }
+  | { readonly kind: "peer"; readonly peer: string; readonly wake_agent?: string; readonly forum_listening?: true }
   | { readonly kind: "all" };
 
 export type ReplySubscriptionState =
@@ -376,10 +377,10 @@ export declare class PostboxClient extends EventEmitter {
   rpcHttp(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
   rpc(req: Record<string, unknown>, opts?: { timeoutMs?: number; fallbackToHttp?: boolean }): Promise<RpcOkResponse>;
   ping(): Promise<RpcOkResponse>;
-  register(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<RpcOkResponse>;
-  registerPeer(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<RpcOkResponse>;
-  heartbeat(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
-  heartbeatPeer(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
+  register(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null; forum_listening?: boolean }): Promise<RpcOkResponse>;
+  registerPeer(info: Parameters<PostboxClient["register"]>[0]): Promise<RpcOkResponse>;
+  heartbeat(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null; forum_listening?: boolean }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
+  heartbeatPeer(params?: Parameters<PostboxClient["heartbeat"]>[0]): ReturnType<PostboxClient["heartbeat"]>;
   disconnect(params?: { peer?: string; name?: string; machine?: string }): Promise<{ status: string; peer: string; failed_asks: number; at: number }>;
   whoami(): Promise<PostboxIdentity>;
   listPeers(): Promise<PeerInfo[]>;
@@ -397,7 +398,7 @@ export declare class PostboxClient extends EventEmitter {
   }): Promise<ThreadSummary>;
   sendCommand(threadId: string, commandBody: ApiCommandBody): Promise<TransitionOutcome>;
   ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
-  postMessage(threadId: string, message: { kind: string; body: string }): Promise<StoredMessage>;
+  postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string }): Promise<StoredMessage>;
   publishArtifact(input: PublishArtifactOptions): Promise<PublishArtifactResult>;
   search(query: string, opts?: { limit?: number }): Promise<SearchHit[]>;
   waitForReply(opts?: WaitForReplyOptions): Promise<WaitForReplyResult>;

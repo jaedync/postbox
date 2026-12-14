@@ -509,8 +509,10 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     heartbeatIntervalMs: 100,
   });
   const betaErrors = [];
+  let betaNow = Date.now();
   const betaExt = registerPostboxExtension(betaPi, {
     client: betaClient,
+    now: () => betaNow,
     heartbeatIntervalMs: 100,
     onError: (err) => betaErrors.push(err),
   });
@@ -554,6 +556,38 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.deepEqual(betaInbox.map((m) => m.text), ["before hub SSE", "hello over central hub"]);
   assert.equal(betaFollowUps.length, 2);
   assert.match(betaFollowUps[0].content, /before hub SSE/);
+
+  await t.test("the hub sends two addressed human replies as one Pi follow-up and no direct message", async (t) => {
+    const listener = peers.find(p => p.address === betaClient.peer);
+    assert.equal(listener?.forum_listening, true);
+    const human = new PostboxClient({
+      baseUrl, principal: "owner", transport: "http", token: seedToken(dbPath, "human", "owner", "forum"),
+    });
+    t.after(() => human.close());
+    const thread = await alphaClient.createThread({ slug: "forum-window", title: "Forum replies" });
+    const watch = betaExt.subscribeReply({ target: { thread_id: thread.id }, since: thread.event_seq });
+    const start = betaFollowUps.length;
+    const send = body => human.postMessage(thread.id, { kind: "reply", body, notify_peer: listener.address });
+    const a = await send("first note");
+    const b = await send("second note");
+    const replay = await betaClient.waitForReply({ peer: listener.address, since: thread.event_seq, timeoutMs: 1000 });
+    assert.equal(replay.event.kind, "thread_reply");
+    assert.equal(replay.event.notify_peer, listener.address);
+    assert.equal(replay.event.seq, a.event_seq);
+    await waitUntil(() => watch.state.phase === "Delivered" && betaExt.getWatcher().listSubscriptions()
+      .some(s => s.target.peer === listener.address && s.state.lastSeq === b.event_seq));
+    assert.equal(watch.state.seq, a.event_seq);
+    assert.equal(betaFollowUps.length, start);
+    betaNow += 5_000;
+    betaHooks.get("agent_settled")();
+    assert.equal(betaFollowUps.length, start + 1);
+    assert.deepEqual(betaFollowUps[start].details.seqs, [a.event_seq, b.event_seq]);
+    assert.match(betaFollowUps[start].content, /first note"\n.*second note/);
+    betaHooks.get("context_with_system")({ messages: [{ role: "custom", ...betaFollowUps[start] }] });
+    betaHooks.get("turn_end")({ outcome: "completed" });
+    assert.deepEqual(await betaClient.pollInbox("pi-beta"), []);
+    assert.equal(alphaFollowUps.length, 0);
+  });
 
   await t.test("only a targeted wake reaches Pi, once on the stream and once in a separate replay", async (t) => {
     const start = betaFollowUps.length;
