@@ -39,6 +39,24 @@ pub enum ArtifactStoreError {
     Trash(#[from] crate::TrashTransitionError),
 }
 
+/// Closed initial phase enum for threads created atomically by `publish_artifact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialThreadPhase {
+    #[default]
+    WaitingAgent,
+    Inbox,
+}
+
+impl InitialThreadPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InitialThreadPhase::WaitingAgent => "waiting_agent",
+            InitialThreadPhase::Inbox => "inbox",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishArtifactInput {
     pub artifact_id: Option<String>,
@@ -52,6 +70,8 @@ pub struct PublishArtifactInput {
     pub create_thread: bool,
     #[serde(default)]
     pub thread_slug: Option<String>,
+    #[serde(default)]
+    pub initial_phase: InitialThreadPhase,
     pub policy: PublishPolicy,
     pub custom_infra_patterns: Vec<String>,
 }

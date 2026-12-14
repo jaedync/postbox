@@ -1685,7 +1685,28 @@ export function renderDashboardArtifact(artifact) {
   }
   root.append(kpiGrid);
 
-  if (artifact.table) {
+  if (Array.isArray(artifact.tables) && artifact.tables.length > 0) {
+    for (const tb of artifact.tables) {
+      const section = makeEl("div", "dashboard-table-block");
+      if (tb.title) section.append(makeEl("h4", "dashboard-sub-heading", tb.title));
+      const tableWrap = makeEl("div", "table-scroll");
+      const table = makeEl("table", "data-table");
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const h of tb.columns || tb.headers || []) htr.append(makeEl("th", null, String(h ?? "")));
+      thead.append(htr);
+      const tbody = document.createElement("tbody");
+      for (const row of tb.rows || []) {
+        const tr = document.createElement("tr");
+        for (const cell of row) tr.append(makeEl("td", null, String(cell ?? "")));
+        tbody.append(tr);
+      }
+      table.append(thead, tbody);
+      tableWrap.append(table);
+      section.append(tableWrap);
+      root.append(section);
+    }
+  } else if (artifact.table) {
     const tableWrap = makeEl("div", "table-scroll");
     const table = makeEl("table", "data-table");
     const thead = document.createElement("thead");
@@ -1701,6 +1722,37 @@ export function renderDashboardArtifact(artifact) {
     table.append(thead, tbody);
     tableWrap.append(table);
     root.append(tableWrap);
+  }
+
+  if (Array.isArray(artifact.series) && artifact.series.length > 0) {
+    const seriesWrap = makeEl("div", "dashboard-series-grid");
+    for (const ser of artifact.series) {
+      const card = makeEl("article", "dashboard-series-card");
+      const head = makeEl("div", "dashboard-series-head");
+      head.append(
+        makeEl("h4", "dashboard-sub-heading", ser.title || ser.id || "Series"),
+        makeEl("span", "mono-meta", String(ser.kind || "series")),
+      );
+      card.append(head);
+      const pts = Array.isArray(ser.points) ? ser.points : [];
+      const maxY = pts.reduce((acc, p) => Math.max(acc, Math.abs(Number(p.y) || 0)), 0) || 1;
+      const bars = makeEl("div", "dashboard-series-bars");
+      for (const pt of pts) {
+        const row = makeEl("div", "dashboard-series-row");
+        const label = makeEl("span", "mono-meta dashboard-series-x", String(pt.x ?? ""));
+        const track = makeEl("div", "dashboard-series-track");
+        const fill = makeEl("div", "dashboard-series-fill");
+        const pct = Math.max(2, Math.min(100, Math.round((Math.abs(Number(pt.y) || 0) / maxY) * 100)));
+        fill.style.width = `${pct}%`;
+        track.append(fill);
+        const val = makeEl("span", "mono-meta dashboard-series-y", String(pt.y ?? ""));
+        row.append(label, track, val);
+        bars.append(row);
+      }
+      card.append(bars);
+      seriesWrap.append(card);
+    }
+    root.append(seriesWrap);
   }
 
   const timeline = artifact.timeline || [];
@@ -1741,5 +1793,155 @@ export function renderDashboardArtifact(artifact) {
     root.append(motionBox);
   }
 
+  return root;
+}
+
+const HTML_IFRAME_CSP =
+  "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src https: http: data:;";
+
+function stripUnsafeHtmlWrappers(source) {
+  let cleaned = String(source || "");
+  let prev;
+  // Strip comments and document/meta/base tags iteratively so untrusted HTML
+  // cannot precede or neutralize the injected CSP <meta> inside <head>.
+  do {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<!doctype\b[^>]*>/gi, "")
+      .replace(/<\/?(?:html|head|body)\b[^>]*>/gi, "")
+      .replace(/<(?:meta|base)\b[^>]*>/gi, "");
+  } while (cleaned !== prev);
+  return cleaned;
+}
+
+function buildSandboxedHtmlSrcdoc(htmlBody, themeMode) {
+  const safeBody = stripUnsafeHtmlWrappers(htmlBody);
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${HTML_IFRAME_CSP}">`;
+  const resolvedTheme =
+    themeMode === "dark" || themeMode === "light"
+      ? themeMode
+      : document?.documentElement?.dataset?.theme || "";
+  const themeCss =
+    resolvedTheme === "dark"
+      ? ":root{color-scheme:dark;}html,body{color:#ece9e2;background:#1c1e1d;}"
+      : resolvedTheme === "light"
+        ? ":root{color-scheme:light;}html,body{color:#1c1e1d;background:#fffefa;}"
+        : ":root{color-scheme:light dark;}html,body{color:#1c1e1d;background:#fffefa;}@media(prefers-color-scheme:dark){html,body{color:#ece9e2;background:#1c1e1d;}}";
+  const baseStyle = [
+    "<style>",
+    themeCss,
+    "html,body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.6;overflow-wrap:anywhere;}",
+    "img,svg,video,table,pre{max-width:100%;}",
+    "pre{overflow-x:auto;padding:12px;border-radius:8px;background:rgba(128,128,128,0.12);}",
+    "table{border-collapse:collapse;width:100%;}",
+    "th,td{padding:6px 10px;border:1px solid rgba(128,128,128,0.3);text-align:left;}",
+    "</style>",
+  ].join("");
+
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">${cspMeta}${baseStyle}</head><body>${safeBody}</body></html>`;
+}
+
+// 6. Sandboxed HTML artifact (zero scripts, opaque origin, restrictive CSP)
+export function renderHtmlArtifact(artifact, { theme } = {}) {
+  const root = makeEl("section", "artifact artifact-html");
+  const frame = document.createElement("iframe");
+  frame.className = "html-artifact-frame";
+  frame.setAttribute("sandbox", "");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  frame.setAttribute("title", String(artifact?.title || "HTML artifact"));
+  frame.setAttribute(
+    "srcdoc",
+    buildSandboxedHtmlSrcdoc(artifact?.html ?? artifact?.markdown ?? "", theme),
+  );
+  root.append(frame);
+  return root;
+}
+
+// 7. Link-preview Card artifact
+export function renderCardArtifact(artifact) {
+  const root = makeEl("section", "artifact artifact-card");
+  const body = makeEl("article", "card-artifact-surface");
+  const metaParts = ["Card"];
+  if (artifact?.rev || artifact?.artifact_rev) {
+    metaParts.push(`rev ${artifact.artifact_rev ?? artifact.rev}`);
+  }
+  if (artifact?.private != null) {
+    metaParts.push(artifact.private ? "Private" : "Public");
+  }
+  body.append(makeEl("p", "mono-meta card-artifact-kicker", metaParts.join(" · ")));
+  if (artifact?.description) {
+    body.append(makeEl("p", "card-artifact-desc", String(artifact.description)));
+  }
+  const tags = Array.isArray(artifact?.tags) ? artifact.tags.filter(Boolean) : [];
+  if (tags.length > 0) {
+    const tagList = makeEl("div", "card-artifact-tags");
+    for (const tag of tags) {
+      tagList.append(makeEl("span", "card-artifact-tag", `#${String(tag).replace(/^#/, "")}`));
+    }
+    body.append(tagList);
+  }
+  if (artifact?.author) {
+    body.append(makeEl("p", "mono-meta card-artifact-author", `Author: ${artifact.author}`));
+  }
+  root.append(body);
+  return root;
+}
+
+// 8. Motion timeline artifact (fps, dimensions, tracks, and keyframes)
+export function renderMotionArtifact(artifact) {
+  const root = makeEl("section", "artifact artifact-motion");
+  const fps = Number(artifact?.fps) || 60;
+  const durationMs = Number(artifact?.duration_ms) || 0;
+  const width = Number(artifact?.width) || 0;
+  const height = Number(artifact?.height) || 0;
+  const tracks = Array.isArray(artifact?.tracks) ? artifact.tracks : [];
+
+  const meta = makeEl("div", "motion-meta-strip");
+  const chips = [
+    `${fps} fps`,
+    `${durationMs} ms`,
+    width > 0 && height > 0 ? `${width}×${height}` : null,
+    `${tracks.length} ${tracks.length === 1 ? "track" : "tracks"}`,
+  ].filter(Boolean);
+  for (const label of chips) {
+    meta.append(makeEl("span", "phase-tag", label));
+  }
+  root.append(meta);
+
+  if (tracks.length === 0) {
+    root.append(makeEl("p", "meta-text", "No tracks in this motion timeline."));
+    return root;
+  }
+
+  const list = makeEl("div", "motion-track-list");
+  for (const track of tracks) {
+    const card = makeEl("article", "motion-track-card");
+    const head = makeEl("div", "motion-track-head");
+    head.append(
+      makeEl("strong", "motion-track-target", String(track.target || track.id || "track")),
+      makeEl("span", "mono-meta", String(track.property || "")),
+    );
+    card.append(head);
+
+    const kfs = Array.isArray(track.keyframes) ? track.keyframes : [];
+    const kfList = makeEl("ul", "motion-keyframe-list");
+    for (const kf of kfs) {
+      const li = makeEl("li", "motion-keyframe-row");
+      const valText =
+        typeof kf.value === "string" || typeof kf.value === "number" || typeof kf.value === "boolean"
+          ? String(kf.value)
+          : JSON.stringify(kf.value);
+      li.append(
+        makeEl("span", "mono-meta", `${kf.time_ms ?? 0} ms`),
+        makeEl("span", "motion-keyframe-val", valText),
+        makeEl("span", "mono-meta", String(kf.easing || "linear")),
+      );
+      kfList.append(li);
+    }
+    card.append(kfList);
+    list.append(card);
+  }
+  root.append(list);
   return root;
 }

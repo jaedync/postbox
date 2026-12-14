@@ -8,7 +8,7 @@ use crate::Store;
 use super::content::{prepare_artifact_content, scan_publish_input, PreparedContent};
 use super::types::{
     principal_identity, ArtifactRecord, ArtifactRevision, ArtifactSearchHit, ArtifactStoreError,
-    ArtifactWithRevision, PublishArtifactInput, PublishArtifactResult,
+    ArtifactWithRevision, InitialThreadPhase, PublishArtifactInput, PublishArtifactResult,
 };
 
 fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
@@ -288,13 +288,17 @@ impl Store {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&input.slug);
+            let initial_state = match input.initial_phase {
+                InitialThreadPhase::Inbox => ThreadState::Inbox,
+                InitialThreadPhase::WaitingAgent => ThreadState::WaitingAgent {
+                    target: Target::Any,
+                },
+            };
             let (new_tid, _) = crate::insert_thread_on_tx(
                 &tx,
                 thread_slug,
                 &input.title,
-                ThreadState::WaitingAgent {
-                    target: Target::Any,
-                },
+                initial_state,
                 std::iter::empty(),
                 now,
             )

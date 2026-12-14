@@ -323,6 +323,13 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         }
         allowInfra = p.allow_infra;
       }
+      let createThread = true;
+      if (p.create_thread !== undefined) {
+        if (typeof p.create_thread !== "boolean") {
+          throw new ToolValidationError(toolName, 'field "create_thread" must be a boolean');
+        }
+        createThread = p.create_thread;
+      }
       return {
         title,
         kind,
@@ -333,6 +340,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         artifact_id: artifactId,
         private: isPrivate,
         allow_infra: allowInfra,
+        create_thread: createThread,
       };
     }
 
@@ -792,11 +800,16 @@ export function createPostboxTools(client, options = {}) {
             payload: { type: "object", description: "Structured payload for form (supports description, media, and per-field description/media), gallery, dashboard, motion, or card." },
             private: { type: "boolean", description: "Mark artifact as private (default: true; kept for backward compatibility)." },
             allow_infra: { type: "boolean", description: "Allow private infrastructure warnings (default: false)." },
+            create_thread: {
+              type: "boolean",
+              description: "Create a linked inbox thread when thread_id and artifact_id are omitted (default: true). Set to false for a standalone artifact.",
+            },
           },
         },
       },
       client,
       async (p) => {
+        const shouldCreateThread = !p.thread_id && !p.artifact_id && p.create_thread;
         const res = await client.publishArtifact({
           title: p.title,
           kind: p.kind,
@@ -807,6 +820,7 @@ export function createPostboxTools(client, options = {}) {
           artifactId: p.artifact_id,
           private: p.private,
           allowInfra: p.allow_infra,
+          ...(shouldCreateThread ? { createThread: true, initialPhase: "inbox" } : {}),
         });
         const artifactId = res?.artifact?.id ?? "artifact";
         const rev = res?.revision?.rev ?? 1;

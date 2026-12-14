@@ -287,6 +287,10 @@ export const TOOL_DEFINITIONS = Object.freeze([
         artifact_id: { type: "string", description: "Optional existing artifact ID for a new revision." },
         private: { type: "boolean", description: "Mark artifact private (default: true; kept for backward compatibility)." },
         allow_infra: { type: "boolean", description: "Allow private infra warnings (default: false)." },
+        create_thread: {
+          type: "boolean",
+          description: "Create a linked inbox thread when thread_id and artifact_id are omitted (default: true). Set to false for a standalone artifact.",
+        },
         summary: {
           type: "boolean",
           description: "Return only artifact metadata, event_seq, warning_count and web_ui_url (default: false).",
@@ -606,6 +610,7 @@ export function validateToolArgs(name, rawArgs) {
         artifact_id: optionalString(args, "artifact_id"),
         private: optionalBool(args, "private", true),
         allow_infra: optionalBool(args, "allow_infra", false),
+        create_thread: optionalBool(args, "create_thread", true),
         summary: optionalBool(args, "summary", false),
       };
     }
@@ -1320,6 +1325,14 @@ async function executeTool(name, validated, conn, session = null) {
       if (validated.thread_id !== undefined) reqBody.thread_id = validated.thread_id;
       if (validated.slug !== undefined) reqBody.slug = validated.slug;
       if (validated.artifact_id !== undefined) reqBody.artifact_id = validated.artifact_id;
+      if (
+        validated.thread_id === undefined &&
+        validated.artifact_id === undefined &&
+        validated.create_thread
+      ) {
+        reqBody.create_thread = true;
+        reqBody.initial_phase = "inbox";
+      }
 
       const resp = await req({
         method: "POST",

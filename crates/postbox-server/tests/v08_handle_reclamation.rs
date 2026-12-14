@@ -638,6 +638,7 @@ async fn test_3_offline_peer_with_durable_activity_is_never_reclaimed_or_pruned(
                     thread_id: None,
                     create_thread: false,
                     thread_slug: None,
+                    initial_phase: Default::default(),
                     policy: postbox_artifacts::scanner::PublishPolicy {
                         private: true,
                         allow_infra: true,

@@ -1442,7 +1442,8 @@ mod tests {
         let aid = store.publish_artifact(PublishArtifactInput {
             artifact_id: None, slug: "doc".into(), title: "Title".into(), kind: ArtifactKind::Markdown,
             body: Some("body".into()), payload: None, thread_id: None, create_thread: false,
-            thread_slug: None, policy: PublishPolicy::default(), custom_infra_patterns: vec![],
+            thread_slug: None, initial_phase: Default::default(), policy: PublishPolicy::default(),
+            custom_infra_patterns: vec![],
         }, &postbox_core::Principal::Human { id: "owner".into() }, 1).unwrap().artifact.id;
         let state = AppState::new(store);
         let old_reply = state.event_journal.publish(ResponseEventKind::ThreadReply {

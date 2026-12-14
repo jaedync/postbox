@@ -853,6 +853,64 @@ export function reduce(state, action) {
       };
     }
 
+    case "OPEN_ARTIFACT": {
+      const id = typeof action.id === "string" ? action.id.trim() : "";
+      if (!id) return state;
+      const hasArtifact = Boolean(action.artifact && typeof action.artifact === "object");
+      const view = hasArtifact
+        ? { tag: "Artifact", id, phase: "Ready", artifact: action.artifact }
+        : {
+            tag: "Artifact",
+            id,
+            phase: "Loading",
+            requestId: Number.isSafeInteger(action.requestId) ? action.requestId : 0,
+          };
+      return {
+        ...state,
+        view,
+        afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
+        drawerOpen: false,
+        palette: { tag: "Closed" },
+        selectedIds: [],
+        bulkMode: { tag: "Off" },
+      };
+    }
+
+    case "ARTIFACT_LOADED": {
+      if (state.view.tag !== "Artifact" || state.view.id !== action.id) return state;
+      if (!action.artifact || typeof action.artifact !== "object") return state;
+      if (state.view.phase === "Loading") {
+        if (action.requestId !== state.view.requestId) return state;
+      } else if (state.view.phase !== "Ready" || action.requestId != null) {
+        return state;
+      }
+      return {
+        ...state,
+        view: { tag: "Artifact", id: action.id, phase: "Ready", artifact: action.artifact },
+      };
+    }
+
+    case "ARTIFACT_FAILED": {
+      if (
+        state.view.tag !== "Artifact" ||
+        state.view.phase !== "Loading" ||
+        state.view.id !== action.id ||
+        state.view.requestId !== action.requestId
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        view: {
+          tag: "Artifact",
+          id: action.id,
+          phase: "Error",
+          error: String(action.error || "Unable to load artifact."),
+          status: typeof action.status === "number" ? action.status : null,
+        },
+      };
+    }
+
     case "CLOSE_OR_BACK": {
       if (state.palette.tag === "Open") {
         return { ...state, palette: { tag: "Closed" } };
@@ -939,7 +997,14 @@ export function reduce(state, action) {
       };
 
     case "DRAWER_TOGGLE":
-      if (state.viewport !== "tablet" || state.view.tag === "Thread" || state.palette.tag === "Open") return state;
+      if (
+        state.viewport !== "tablet" ||
+        state.view.tag === "Thread" ||
+        state.view.tag === "Artifact" ||
+        state.palette.tag === "Open"
+      ) {
+        return state;
+      }
       return { ...state, drawerOpen: !state.drawerOpen };
 
     case "DRAWER_CLOSE":
@@ -1010,12 +1075,18 @@ export function reduce(state, action) {
 
     case "SYNC_AUTH_REQUIRED": {
       const idleSearch = { tag: "Search", phase: "Idle", query: "" };
+      const nextView =
+        state.view.tag === "Search"
+          ? idleSearch
+          : state.view.tag === "Artifact"
+            ? { tag: "Mail", filter: state.lastMailFilter }
+            : state.view;
       return {
         ...state,
         sync: { tag: "AuthRequired" },
         drawerOpen: false,
         lastSearch: idleSearch,
-        view: state.view.tag === "Search" ? idleSearch : state.view,
+        view: nextView,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
       };
     }
@@ -1180,5 +1251,27 @@ export function mapKeyToAction(state, keyEvent) {
     }
   }
 
+  return null;
+}
+
+const DEEP_LINK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function parseHashDeepLink(hash) {
+  const trimmed = String(hash || "").trim();
+  const mThread = trimmed.match(/^#\/?thread\/([A-Za-z0-9_-]{1,128})$/);
+  if (mThread) return { kind: "thread", id: mThread[1] };
+  const mArt = trimmed.match(/^#\/?artifact\/([A-Za-z0-9_-]{1,128})$/);
+  if (mArt) return { kind: "artifact", id: mArt[1] };
+  return null;
+}
+
+export function parseDeepLinkLocation(search, hash) {
+  const fromHash = parseHashDeepLink(hash);
+  if (fromHash) return fromHash;
+  const qs = new URLSearchParams(String(search || ""));
+  const qArt = (qs.get("artifact") || "").trim();
+  if (qArt && DEEP_LINK_ID_RE.test(qArt)) {
+    return { kind: "artifact", id: qArt };
+  }
   return null;
 }

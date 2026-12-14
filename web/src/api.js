@@ -118,9 +118,11 @@ export function normalizeArtifact(raw, extras = {}) {
     private: Boolean(meta.private),
     author: meta.author,
     via: meta.via,
+    created_at: meta.created_at ?? null,
+    updated_at: meta.updated_at ?? null,
   };
 
-  if (meta.kind === "markdown" || meta.kind === "html") {
+  if (meta.kind === "markdown") {
     const rawComments = Array.isArray(extras.comments)
       ? extras.comments
       : Array.isArray(raw.comments)
@@ -130,6 +132,24 @@ export function normalizeArtifact(raw, extras = {}) {
       ...base,
       kind: "markdown",
       markdown: revision.body_text ?? payload.markdown ?? "",
+      comments: rawComments.map((c) => ({
+        ...c,
+        anchor: c.anchor ?? c.anchor_target ?? "blk-0",
+      })),
+    };
+  }
+
+  if (meta.kind === "html") {
+    const rawComments = Array.isArray(extras.comments)
+      ? extras.comments
+      : Array.isArray(raw.comments)
+        ? raw.comments
+        : [];
+    return {
+      ...base,
+      kind: "html",
+      html: revision.rendered_html ?? revision.body_text ?? "",
+      markdown: revision.body_text ?? "",
       comments: rawComments.map((c) => ({
         ...c,
         anchor: c.anchor ?? c.anchor_target ?? "blk-0",
@@ -215,20 +235,54 @@ export function normalizeArtifact(raw, extras = {}) {
           delta: k.delta != null ? String(k.delta) : "",
         }))
       : [];
-    const firstTable = Array.isArray(payload.tables) ? payload.tables[0] : null;
+    const tables = Array.isArray(payload.tables)
+      ? payload.tables.map((tb) => ({
+          id: tb.id ?? "",
+          title: tb.title ?? "",
+          columns: Array.isArray(tb.columns) ? tb.columns : [],
+          rows: Array.isArray(tb.rows)
+            ? tb.rows.map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? "")) : []))
+            : [],
+        }))
+      : [];
+    const firstTable = tables[0] || null;
     const table =
       payload.table ||
       (firstTable
         ? {
-            headers: firstTable.columns || [],
-            rows: (firstTable.rows || []).map((r) => r.map((c) => String(c ?? ""))),
+            headers: firstTable.columns,
+            rows: firstTable.rows,
           }
         : null);
+    const series = Array.isArray(payload.series) ? payload.series : [];
     return {
       ...base,
       kpis,
       table,
+      tables,
+      series,
       timeline: Array.isArray(payload.timeline) ? payload.timeline : [],
+    };
+  }
+
+  if (meta.kind === "card") {
+    return {
+      ...base,
+      kind: "card",
+      description: payload.description ?? revision.body_text ?? "",
+      tags: Array.isArray(payload.tags) ? payload.tags.map((t) => String(t)) : [],
+    };
+  }
+
+  if (meta.kind === "motion") {
+    return {
+      ...base,
+      kind: "motion",
+      fps: Number(payload.fps) || 60,
+      duration_ms: Number(payload.duration_ms) || 0,
+      width: Number(payload.width) || 0,
+      height: Number(payload.height) || 0,
+      tracks: Array.isArray(payload.tracks) ? payload.tracks : [],
     };
   }
 
@@ -918,6 +972,26 @@ function buildDemoFixtures() {
       paintings_count: 147,
       push_enabled: false,
     },
+    standaloneArtifacts: [
+      {
+        id: "art-standalone-demo",
+        slug: "standalone-release-brief",
+        title: "Standalone release brief",
+        kind: "markdown",
+        thread_id: null,
+        author: "release-bot",
+        via: "agent",
+        artifact_rev: 1,
+        current_rev: 1,
+        server_rev: 0,
+        private: true,
+        created_at: now - 1200,
+        updated_at: now - 300,
+        markdown:
+          "# Standalone Release Brief\n\nThis report is not attached to a thread.\n\n- Verified checksums\n- Zero horizontal overflow across desktop, iPad, and iPhone\n",
+        comments: [],
+      },
+    ],
   };
 }
 
@@ -1125,7 +1199,24 @@ export function createApiClient({
       },
       async getArtifact(artifactId) {
         const t = findThreadByArtifact(artifactId);
-        return t?.artifact ? structuredClone(t.artifact) : null;
+        if (t?.artifact) return structuredClone({ ...t.artifact, thread_id: t.id });
+        const solo = (db.standaloneArtifacts || []).find((a) => a.id === artifactId) || null;
+        if (solo) return structuredClone(solo);
+        const err = new Error(`Artifact ${artifactId} not found`);
+        err.status = 404;
+        throw err;
+      },
+      async getThread(threadId) {
+        const found =
+          db.threads.find((t) => t.id === threadId) ||
+          db.trashedThreads.find((t) => t.id === threadId) ||
+          null;
+        if (!found) {
+          const err = new Error(`Thread ${threadId} not found`);
+          err.status = 404;
+          throw err;
+        }
+        return structuredClone(found);
       },
       async getArtifactComments(artifactId) {
         const t = findThreadByArtifact(artifactId);
@@ -1389,10 +1480,11 @@ export function createApiClient({
       },
       async addArtifactComment(artifactId, anchorKind, anchorTarget, body) {
         const t = findThreadByArtifact(artifactId);
-        if (!t?.artifact) throw new Error("Artifact not found");
+        const art = t?.artifact || (db.standaloneArtifacts || []).find((a) => a.id === artifactId) || null;
+        if (!art) throw new Error("Artifact not found");
         const comment = {
           id: `c-${Date.now()}`,
-          artifact_id: t.artifact.id,
+          artifact_id: art.id,
           anchor_kind: anchorKind,
           anchor_target: anchorTarget,
           anchor: anchorTarget,
@@ -1401,7 +1493,7 @@ export function createApiClient({
           body,
           created_at: Math.floor(Date.now() / 1000),
         };
-        t.artifact.comments = [...(t.artifact.comments || []), comment];
+        art.comments = [...(art.comments || []), comment];
         return structuredClone(comment);
       },
       async submitArtifactAnswers(artifactId, payload) {
@@ -1530,6 +1622,9 @@ export function createApiClient({
     isDemo: false,
     async listThreads() {
       return requestJson("/api/threads");
+    },
+    async getThread(threadId) {
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}`);
     },
     async listTrash() {
       try {

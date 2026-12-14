@@ -20,6 +20,7 @@ fn form_input(artifact_id: Option<String>, label: &str) -> PublishArtifactInput 
         thread_id: None,
         create_thread: true,
         thread_slug: Some("approve-run".into()),
+        initial_phase: Default::default(),
         policy: PublishPolicy::default(),
         custom_infra_patterns: vec![],
     }

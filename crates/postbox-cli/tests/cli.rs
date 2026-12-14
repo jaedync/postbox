@@ -203,6 +203,49 @@ async fn cli_publish_explains_summary_and_file_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_publish_creates_inbox_thread_by_default_and_supports_no_thread_opt_out() {
+    let cli = LocalCli::new().await;
+    let dir = TempDir::new("postbox-publish-thread");
+    let report_path = dir.path().join("audit.md");
+    std::fs::write(&report_path, "# Audit Report\n\nAll checks passed.\n").unwrap();
+    let file = report_path.to_str().unwrap();
+
+    // Default `postbox publish` without `--thread` creates an inbox thread without an approval gate.
+    let published = cli.json(&["publish", file, "--title", "Audit Report", "--json"]);
+    let tid = published["artifact"]["thread_id"]
+        .as_str()
+        .expect("default publish must create a linked inbox thread");
+    let inbox_threads = cli.json(&["threads", "--phase", "inbox"]);
+    let thread = inbox_threads
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"].as_str() == Some(tid))
+        .expect("published report thread must appear in inbox");
+    assert_eq!(thread["record"]["state"]["phase"], "inbox");
+    assert_eq!(thread["record"]["approval"]["pending"], false);
+    assert_eq!(thread["artifact_id"], published["artifact"]["id"]);
+
+    // `--no-thread` publishes a standalone artifact with thread_id = null.
+    let standalone = cli.json(&[
+        "publish",
+        file,
+        "--title",
+        "Standalone Report",
+        "--no-thread",
+        "--json",
+    ]);
+    assert!(
+        standalone["artifact"]["thread_id"].is_null(),
+        "--no-thread must keep thread_id null"
+    );
+
+    // Combining `--thread` and `--no-thread` is rejected by clap.
+    let conflict = cli.run(&["publish", file, "--thread", tid, "--no-thread"]);
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_end_to_end_login_tokens_threads_search_and_ask_human() {
     let bin = env!("CARGO_BIN_EXE_postbox");
     let dir = TempDir::new("postbox-cli-test");

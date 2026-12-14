@@ -725,3 +725,149 @@ test("demo mode supports password login/change lifecycle, delivery stage update,
   });
   assert.equal(submitted.delivery.stage, "sent");
 });
+
+test("normalizeArtifact preserves html, card, motion, dashboard tables/series, and timestamps; getThread fetches single threads", async () => {
+  const htmlArt = normalizeArtifact({
+    artifact: {
+      id: "a-html",
+      slug: "report-html",
+      title: "HTML Audit",
+      kind: "html",
+      server_rev: 0,
+      current_rev: 1,
+      thread_id: null,
+      author: "worker-1",
+      via: "agent",
+      created_at: 1700000100,
+      updated_at: 1700000200,
+      private: true,
+    },
+    revision: {
+      rev: 1,
+      body_text: "<h1>Raw</h1><script>alert(1)</script>",
+      rendered_html: "<h1>Raw</h1>",
+      payload: {},
+    },
+  });
+  assert.equal(htmlArt.kind, "html");
+  assert.equal(htmlArt.html, "<h1>Raw</h1>");
+  assert.equal(htmlArt.thread_id, null);
+  assert.equal(htmlArt.created_at, 1700000100);
+  assert.equal(htmlArt.updated_at, 1700000200);
+
+  const cardArt = normalizeArtifact({
+    artifact: {
+      id: "a-card",
+      slug: "release-card",
+      title: "Release Card",
+      kind: "card",
+      server_rev: 0,
+      current_rev: 2,
+      thread_id: null,
+      author: "release-bot",
+      via: "agent",
+      private: false,
+    },
+    revision: {
+      rev: 2,
+      body_text: "Fallback summary",
+      payload: { description: "Card summary", tags: ["release", "v1"] },
+    },
+  });
+  assert.equal(cardArt.kind, "card");
+  assert.equal(cardArt.description, "Card summary");
+  assert.deepEqual(cardArt.tags, ["release", "v1"]);
+
+  const motionArt = normalizeArtifact({
+    artifact: {
+      id: "a-motion",
+      slug: "intro-motion",
+      title: "Intro Animation",
+      kind: "motion",
+      server_rev: 0,
+      current_rev: 1,
+      thread_id: null,
+      author: "motion-bot",
+      via: "agent",
+      private: true,
+    },
+    revision: {
+      rev: 1,
+      body_text: "",
+      payload: {
+        title: "Intro Animation",
+        fps: 60,
+        duration_ms: 1200,
+        width: 1280,
+        height: 720,
+        tracks: [
+          {
+            id: "tr-1",
+            target: "hero",
+            property: "opacity",
+            keyframes: [
+              { time_ms: 0, value: 0, easing: "ease_out" },
+              { time_ms: 1200, value: 1, easing: "linear" },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(motionArt.kind, "motion");
+  assert.equal(motionArt.fps, 60);
+  assert.equal(motionArt.duration_ms, 1200);
+  assert.equal(motionArt.tracks.length, 1);
+
+  const dashArt = normalizeArtifact({
+    artifact: {
+      id: "a-dash",
+      slug: "metrics",
+      title: "Metrics",
+      kind: "dashboard",
+      server_rev: 0,
+      current_rev: 1,
+      thread_id: null,
+      private: true,
+    },
+    revision: {
+      rev: 1,
+      body_text: "",
+      payload: {
+        title: "Metrics",
+        kpis: [{ id: "k1", label: "p95", value: 4.2, unit: "ms", delta: -0.5 }],
+        tables: [
+          { id: "tb1", title: "Lanes", columns: ["Lane", "Done"], rows: [["Core", 12]] },
+          { id: "tb2", title: "Errors", columns: ["Code", "Count"], rows: [[500, 0]] },
+        ],
+        series: [
+          { id: "s1", title: "Throughput", kind: "bar", points: [{ x: "Mon", y: 10 }, { x: "Tue", y: 20 }] },
+        ],
+      },
+    },
+  });
+  assert.equal(dashArt.tables.length, 2);
+  assert.equal(dashArt.series.length, 1);
+
+  const seen = [];
+  const liveApi = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-human",
+    fetchImpl: async (url) => {
+      seen.push(url);
+      if (url === "/api/threads/t-missing-from-list") {
+        return makeJsonResponse(200, {
+          id: "t-missing-from-list",
+          slug: "deep-thread",
+          title: "Deep Thread",
+          record: { state: { phase: "inbox" }, approval: { pending: false, approved_by: null } },
+        });
+      }
+      return makeJsonResponse(404, { error: "not found" });
+    },
+  });
+  const fetchedThread = await liveApi.getThread("t-missing-from-list");
+  assert.equal(fetchedThread.id, "t-missing-from-list");
+  assert.equal(seen[0], "/api/threads/t-missing-from-list");
+  await assert.rejects(() => liveApi.getThread("t-404"), (err) => err.status === 404);
+});

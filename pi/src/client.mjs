@@ -1755,7 +1755,7 @@ export class PostboxClient {
   /**
    * Publish an artifact through `POST /api/artifacts` so `PublishScanner` enforces secret and infra policy.
    *
-   * @param {{ title: string, kind?: string, body?: string, payload?: Record<string, unknown>, threadId?: string, slug?: string, artifactId?: string, private?: boolean, allowInfra?: boolean, customInfraPatterns?: string[] }} input
+   * @param {{ title: string, kind?: string, body?: string, payload?: Record<string, unknown>, threadId?: string, slug?: string, artifactId?: string, createThread?: boolean, initialPhase?: "inbox" | "waiting_agent", private?: boolean, allowInfra?: boolean, customInfraPatterns?: string[] }} input
    */
   async publishArtifact({
     title,
@@ -1765,6 +1765,8 @@ export class PostboxClient {
     threadId,
     slug,
     artifactId,
+    createThread = false,
+    initialPhase,
     private: isPrivate = true,
     allowInfra = false,
     customInfraPatterns,
@@ -1790,6 +1792,12 @@ export class PostboxClient {
     }
     if (threadId !== undefined && threadId !== null) {
       reqBody.thread_id = threadId;
+    }
+    if (createThread === true && !threadId && !artifactId) {
+      reqBody.create_thread = true;
+      if (initialPhase !== undefined && initialPhase !== null) {
+        reqBody.initial_phase = initialPhase;
+      }
     }
     if (Array.isArray(customInfraPatterns) && customInfraPatterns.length > 0) {
       reqBody.custom_infra_patterns = customInfraPatterns;

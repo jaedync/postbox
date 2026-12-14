@@ -45,6 +45,7 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
                 thread_id: None,
                 create_thread: false,
                 thread_slug: None,
+                initial_phase: Default::default(),
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -66,6 +67,7 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
                 thread_id: None,
                 create_thread: false,
                 thread_slug: None,
+                initial_phase: Default::default(),
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -262,6 +264,7 @@ fn agent_with_same_id_as_human_cannot_republish_human_artifact() {
                 thread_id: None,
                 create_thread: false,
                 thread_slug: None,
+                initial_phase: Default::default(),
                 policy: PublishPolicy {
                     private: true,
                     allow_infra: false,
@@ -285,6 +288,7 @@ fn agent_with_same_id_as_human_cannot_republish_human_artifact() {
                 thread_id: None,
                 create_thread: false,
                 thread_slug: None,
+                initial_phase: Default::default(),
                 policy: PublishPolicy {
                     private: true,
                     allow_infra: false,
@@ -322,6 +326,7 @@ fn atomic_create_thread_leaves_zero_orphan_threads_on_scanner_or_validation_fail
                 thread_id: None,
                 create_thread: true,
                 thread_slug: Some("leaky-form-slug".into()),
+                initial_phase: Default::default(),
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -348,6 +353,7 @@ fn atomic_create_thread_leaves_zero_orphan_threads_on_scanner_or_validation_fail
                 thread_id: None,
                 create_thread: true,
                 thread_slug: Some("broken-form-slug".into()),
+                initial_phase: Default::default(),
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -376,6 +382,7 @@ fn atomic_create_thread_leaves_zero_orphan_threads_on_scanner_or_validation_fail
                 thread_id: None,
                 create_thread: true,
                 thread_slug: Some("approve-soak-slug".into()),
+                initial_phase: Default::default(),
                 policy: PublishPolicy::default(),
                 custom_infra_patterns: vec![],
             },
@@ -397,4 +404,34 @@ fn atomic_create_thread_leaves_zero_orphan_threads_on_scanner_or_validation_fail
         threads[0].delivery.as_ref().map(|d| d.stage.as_str()),
         Some("waiting_human")
     );
+
+    // 4. Report with initial_phase=Inbox creates an Inbox thread without an approval gate.
+    let report = store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: None,
+                slug: "nightly-audit".into(),
+                title: "Nightly audit".into(),
+                kind: ArtifactKind::Markdown,
+                body: Some("# Nightly Audit\nAll green.".into()),
+                payload: None,
+                thread_id: None,
+                create_thread: true,
+                thread_slug: Some("nightly-audit".into()),
+                initial_phase: super::types::InitialThreadPhase::Inbox,
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            103,
+        )
+        .unwrap();
+    let report_tid = report.artifact.thread_id.as_deref().unwrap();
+    let report_thread = store.get_thread(report_tid).unwrap();
+    assert!(matches!(
+        report_thread.record.state,
+        postbox_core::ThreadState::Inbox
+    ));
+    assert!(!report_thread.record.approval.pending);
+    assert!(report_thread.delivery.is_none());
 }
