@@ -653,11 +653,14 @@ impl AppState {
     /// Snapshot peer presence across federated HTTP peers and local Unix-socket peers,
     /// ticking heartbeat TTLs against `now` (Unix seconds).
     pub async fn snapshot_peer_presence(&self, now: u64) -> Vec<PeerPresenceSnapshot> {
-        let mut snapshots = self.federation.tick_and_snapshot_peers(
+        let (mut snapshots, listener_expired) = self.federation.tick_and_snapshot_peers(
             now,
             PEER_STALE_AFTER_SECS,
             PEER_OFFLINE_AFTER_SECS,
         );
+        if listener_expired {
+            self.broadcast_peer_updated(now);
+        }
         let broker_peers = {
             let b = self.broker.lock().await;
             b.peers.values().cloned().collect::<Vec<_>>()

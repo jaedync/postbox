@@ -48,8 +48,8 @@ pub fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
 
 use super::crypto::generate_event_ticket;
 use super::types::{
-    transition_peer_status, AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord,
-    PeerEvent, PeerView, RelayMessage, RemoteReplyRoute, TokenScope,
+    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerView, RelayMessage,
+    RemoteReplyRoute, TokenScope,
 };
 use crate::liveness::PeerPresenceSnapshot;
 
@@ -128,36 +128,35 @@ impl FederationState {
     }
 
     /// Tick federated peer heartbeat TTLs against `now`, sweep stale remote reply routes and expired
-    /// event tickets, and return presence snapshots.
+    /// event tickets, and report whether a forum listener expired.
     pub(crate) fn tick_and_snapshot_peers(
         &self,
         now: u64,
         stale_after: u64,
         offline_after: u64,
-    ) -> Vec<PeerPresenceSnapshot> {
+    ) -> (Vec<PeerPresenceSnapshot>, bool) {
         let Ok(mut inner) = self.inner.lock() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         inner.sweep_stale_remote_replies(now);
         inner.event_tickets.retain(|_, rec| rec.expires_at > now);
         let mut out = Vec::with_capacity(inner.peers.len());
+        let mut listener_expired = false;
         for rec in inner.peers.values_mut() {
-            rec.status = transition_peer_status(
-                rec.status,
-                PeerEvent::Tick {
-                    last_seen_at: rec.last_seen_at,
-                    stale_after,
-                    offline_after,
-                },
-                now,
-            );
+            rec.tick(now, stale_after, offline_after);
+            // A list or a post may already have observed stale status. Consume
+            // the opt-in only here so the sweep still notifies all browsers.
+            if rec.forum_opt_in && !rec.forum_listening() {
+                rec.forum_opt_in = false;
+                listener_expired = true;
+            }
             out.push(PeerPresenceSnapshot {
                 address: rec.address.clone(),
                 name: rec.name.clone(),
                 status: rec.status,
             });
         }
-        out
+        (out, listener_expired)
     }
 
     /// Prune expired offline peers and return `(evicted_addresses, active_non_offline_principals)`,
@@ -234,32 +233,8 @@ impl FederationState {
         };
         let mut out = Vec::with_capacity(inner.peers.len());
         for rec in inner.peers.values_mut() {
-            rec.status = transition_peer_status(
-                rec.status,
-                PeerEvent::Tick {
-                    last_seen_at: rec.last_seen_at,
-                    stale_after,
-                    offline_after,
-                },
-                now,
-            );
-            out.push((
-                PeerView {
-                    address: rec.address.clone(),
-                    name: rec.name.clone(),
-                    machine: rec.machine.clone(),
-                    handle: rec.handle.clone(),
-                    status: rec.status,
-                    transport: rec.transport,
-                    endpoint: rec.endpoint.clone(),
-                    cwd: rec.cwd.clone(),
-                    model: rec.model.clone(),
-                    harness: rec.harness.clone(),
-                    last_seen_at: rec.last_seen_at,
-                    last_activity_at: None,
-                },
-                rec.owner_principal_id.clone(),
-            ));
+            rec.tick(now, stale_after, offline_after);
+            out.push((rec.view(None), rec.owner_principal_id.clone()));
         }
         out
     }

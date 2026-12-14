@@ -31,7 +31,7 @@ pub use crypto::sha256_hex;
 pub use http_client::{
     http_request, http_request_with_headers, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES,
 };
-pub(crate) use peers::{InboxTransport, drain_inboxes};
+pub(crate) use peers::{InboxTransport, drain_inboxes, require_forum_listener};
 pub use peers::{
     resolve_peer_last_activity, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS,
     PEER_STALE_AFTER_SECS,

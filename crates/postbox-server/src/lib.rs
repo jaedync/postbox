@@ -253,15 +253,19 @@ impl AppState {
                 .federation
                 .update_peer_handle_if_registered(peer, owner_principal_id, new_handle)
         {
-            let _ = self.events.send(HubEvent {
-                kind: "peer_updated".into(),
-                thread_id: None,
-                phase: None,
-                actor_handle: None,
-                deliveries: Vec::new(),
-                at,
-            });
+            self.broadcast_peer_updated(at);
         }
+    }
+
+    fn broadcast_peer_updated(&self, at: u64) {
+        let _ = self.events.send(HubEvent {
+            kind: "peer_updated".into(),
+            thread_id: None,
+            phase: None,
+            actor_handle: None,
+            deliveries: Vec::new(),
+            at,
+        });
     }
 
     fn authenticate_headers(&self, headers: &HeaderMap) -> Result<Principal, StatusCode> {
@@ -638,6 +642,24 @@ struct SearchQuery {
 struct MessageBody {
     kind: String,
     body: String,
+    #[serde(default, deserialize_with = "deserialize_notify_peer")]
+    notify_peer: Option<String>,
+}
+
+// Only omission means a normal post. Never silently downgrade a null recipient.
+fn deserialize_notify_peer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Serialize)]
+struct PostedMessage {
+    #[serde(flatten)]
+    message: postbox_store::StoredMessage,
+    event_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notify_peer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1108,12 +1130,18 @@ async fn post_message(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<MessageBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+) -> Result<(StatusCode, Json<PostedMessage>), (StatusCode, String)> {
     let principal = state
         .authenticate_headers(&headers)
         .map_err(|s| (s, "unauthorized".into()))?;
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
+    }
+    if body.notify_peer.is_some() && !matches!(principal, Principal::Human { .. }) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only humans may notify a forum peer".into(),
+        ));
     }
     let effective = forum_api::effective_message_principal(&principal, &headers);
     let preferred_name = extract_preferred_name(&headers, None);
@@ -1127,6 +1155,9 @@ async fn post_message(
     // so another writer cannot publish first or sample an earlier timestamp.
     let order = state.reply_order.lock().await;
     let at = now_secs();
+    if let Some(address) = &body.notify_peer {
+        federation::require_forum_listener(&state, address, at)?;
+    }
     let (msg, delivery_update) = {
         let mut store = state
             .store
@@ -1164,6 +1195,7 @@ async fn post_message(
             via: msg.via.clone(),
             body: msg.body.clone(),
             message_kind: msg.kind.clone(),
+            notify_peer: body.notify_peer.as_deref().map(Box::from),
         },
         at,
     );
@@ -1193,11 +1225,14 @@ async fn post_message(
             at,
         );
     }
-    let mut out = serde_json::to_value(&msg).unwrap_or_default();
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
-    }
-    Ok((StatusCode::CREATED, Json(out)))
+    Ok((
+        StatusCode::CREATED,
+        Json(PostedMessage {
+            message: msg,
+            event_seq: ev.seq,
+            notify_peer: body.notify_peer,
+        }),
+    ))
 }
 
 async fn list_messages(

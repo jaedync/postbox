@@ -273,6 +273,7 @@ async fn get_activity(
                 machine: p.machine,
                 handle,
                 status,
+                forum_listening: false,
                 transport: PeerTransport::LocalUnix,
                 endpoint: None,
                 cwd: p.cwd,

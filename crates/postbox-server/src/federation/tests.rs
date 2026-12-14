@@ -31,6 +31,28 @@ fn chunked_decoder_and_url_parser() {
     assert!(parse_http_url("https://example.com/api").is_err());
 }
 
+#[tokio::test]
+async fn forum_notification_checks_the_heartbeat_age_before_the_next_sweep() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap};
+    use postbox_store::Store;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, token) = store.issue_scoped_token("agent", "worker", "pi", 1).unwrap();
+    let state = AppState::new(store);
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let body = Bytes::from_static(br#"{"peer":"worker@one","forum_listening":true}"#);
+    let reply = peers::heartbeat_peer(State(state.clone()), headers, body).await.unwrap().0;
+    let expires = reply["last_seen_at"].as_u64().unwrap() + PEER_STALE_AFTER_SECS;
+    let mut updates = state.subscribe_events();
+    assert!(require_forum_listener(&state, "worker@one", expires - 1).is_ok());
+    assert!(require_forum_listener(&state, "worker@one", expires).is_err());
+    // Reading the expired status must not consume the event for other browsers.
+    state.sweep_liveness(expires).await;
+    assert_eq!(updates.try_recv().unwrap().kind, "peer_updated");
+    assert!(updates.is_empty());
+}
+
 #[test]
 fn token_lifecycle_transitions_are_closed() {
     let active = TokenStatus::Active;

@@ -171,6 +171,7 @@ async fn one_reply_wait_skips_a_full_window_of_read_receipts() {
             via: "human".into(),
             message_id: "answer".into(),
             message_kind: "reply".into(),
+            notify_peer: None,
             body: "Ready".into(),
         },
         2,

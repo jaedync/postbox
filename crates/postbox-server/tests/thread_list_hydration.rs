@@ -32,14 +32,22 @@ async fn concurrent_replies_have_the_same_timeline_and_journal_order() {
         let writer = Principal::Agent { id: format!("worker-{i}") };
         writers.push(store.issue_token(&writer, "writer", 1).unwrap());
     }
+    let human = store.issue_token(&Principal::Human { id: "owner".into() }, "web", 1).unwrap();
     let app = router(AppState::new(store));
+    let peer = json!({"peer":"worker-0@one", "forum_listening":true});
+    let (status, _) = call(&app, "POST", "/api/peers/register", Some(&writers[0]), Some(peer)).await;
+    assert_eq!(status, StatusCode::OK);
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..96 {
-        let (app, path, writer) = (app.clone(), path.clone(), writers[index % writers.len()].clone());
+        let targeted = index % 7 == 0;
+        let writer = if targeted { &human } else { &writers[index % writers.len()] };
+        let (app, path, writer) = (app.clone(), path.clone(), writer.clone());
         tasks.spawn(async move {
-            let body = json!({"kind":"comment", "body":format!("Report {index}")});
+            let mut body = json!({"kind":"comment", "body":format!("Report {index}")});
+            if targeted { body["notify_peer"] = json!("worker-0@one"); }
             let (status, msg) = call(&app, "POST", &path, Some(&writer), Some(body)).await;
             assert!(status.is_success());
+            assert_eq!(msg.get("notify_peer").is_some(), targeted);
             (msg["event_seq"].as_u64().unwrap(), msg["id"].clone())
         });
     }

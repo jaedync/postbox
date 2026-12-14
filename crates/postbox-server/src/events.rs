@@ -103,6 +103,9 @@ impl SubscriptionTarget {
             },
             SubscriptionTarget::Peer { peer } => match &ev.event {
                 ResponseEventKind::PeerMessage { to, .. } => to == peer,
+                ResponseEventKind::ThreadReply { notify_peer, .. } => {
+                    notify_peer.as_deref() == Some(peer.as_str())
+                }
                 ResponseEventKind::AskFailed { asker, .. } => {
                     asker == peer || crate::federation::principal_matches_peer(peer, asker)
                 }
@@ -217,6 +220,8 @@ pub enum ResponseEventKind {
         via: String,
         body: String,
         message_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_peer: Option<Box<str>>,
     },
     ThreadStateChanged {
         thread_id: String,
@@ -1448,6 +1453,7 @@ mod tests {
         let old_reply = state.event_journal.publish(ResponseEventKind::ThreadReply {
             thread_id: tid.clone(), message_id: "m".into(), actor: "writer".into(),
             actor_handle: None, via: "agent".into(), body: "old".into(), message_kind: "note".into(),
+            notify_peer: None,
         }, 2);
         let old_review = state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
             artifact_id: aid.clone(), thread_id: None, actor: "owner".into(), via: "human".into(),

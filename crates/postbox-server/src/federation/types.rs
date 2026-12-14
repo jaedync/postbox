@@ -276,6 +276,7 @@ pub(super) struct FederatedPeerRecord {
     pub(super) handle: String,
     pub(super) owner_principal_id: String,
     pub(super) status: PeerStatus,
+    pub(super) forum_opt_in: bool,
     pub(super) transport: PeerTransport,
     pub(super) endpoint: Option<String>,
     pub(super) bearer_token: Option<String>,
@@ -283,6 +284,47 @@ pub(super) struct FederatedPeerRecord {
     pub(super) model: Option<String>,
     pub(super) harness: Option<String>,
     pub(super) last_seen_at: u64,
+}
+
+impl FederatedPeerRecord {
+    pub(super) fn forum_listening(&self) -> bool {
+        self.status == PeerStatus::Online && self.forum_opt_in
+    }
+
+    /// A refresh can restore an expired opt-in before the next sweep.
+    pub(super) fn forum_listing_changes(&self, next: bool) -> bool {
+        self.forum_opt_in != next || self.forum_listening() != next
+    }
+
+    pub(super) fn tick(&mut self, now: u64, stale_after: u64, offline_after: u64) {
+        self.status = transition_peer_status(
+            self.status,
+            PeerEvent::Tick {
+                last_seen_at: self.last_seen_at,
+                stale_after,
+                offline_after,
+            },
+            now,
+        );
+    }
+
+    pub(super) fn view(&self, last_activity_at: Option<u64>) -> PeerView {
+        PeerView {
+            address: self.address.clone(),
+            name: self.name.clone(),
+            machine: self.machine.clone(),
+            handle: self.handle.clone(),
+            status: self.status,
+            forum_listening: self.forum_listening(),
+            transport: self.transport,
+            endpoint: self.endpoint.clone(),
+            cwd: self.cwd.clone(),
+            model: self.model.clone(),
+            harness: self.harness.clone(),
+            last_seen_at: self.last_seen_at,
+            last_activity_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +335,8 @@ pub struct PeerView {
     #[serde(default)]
     pub handle: String,
     pub status: PeerStatus,
+    #[serde(default)]
+    pub forum_listening: bool,
     pub transport: PeerTransport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,

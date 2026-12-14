@@ -28,21 +28,40 @@ pub const PEER_OFFLINE_AFTER_SECS: u64 = 180;
 /// Offline peers older than this TTL are pruned automatically so transient sessions never exhaust MAX_TOTAL_PEERS.
 pub const PEER_PRUNE_AFTER_SECS: u64 = 300;
 
+/// Take an exact-address snapshot before saving a reply. A broker alias,
+/// display handle or short name is not evidence of a listening session.
+pub(crate) fn require_forum_listener(
+    state: &AppState,
+    address: &str,
+    now: u64,
+) -> Result<(), (StatusCode, String)> {
+    let (wire, _, _) = parse_peer_identity(Some(address), None, None)?;
+    if wire != address {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "notify_peer must be an exact peer address".into(),
+        ));
+    }
+    let mut inner = lock_inner(state)?;
+    if let Some(rec) = inner.peers.get_mut(address) {
+        rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
+        if rec.forum_listening() {
+            return Ok(());
+        }
+    }
+    Err((
+        StatusCode::CONFLICT,
+        "peer is not listening for forum replies".into(),
+    ))
+}
+
 pub(super) fn prune_expired_offline_peers(
     inner: &mut super::state::FederationInner,
     now: u64,
 ) -> Vec<String> {
     let mut expired = Vec::new();
     for rec in inner.peers.values_mut() {
-        rec.status = transition_peer_status(
-            rec.status,
-            PeerEvent::Tick {
-                last_seen_at: rec.last_seen_at,
-                stale_after: PEER_STALE_AFTER_SECS,
-                offline_after: PEER_OFFLINE_AFTER_SECS,
-            },
-            now,
-        );
+        rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
         if rec.status == PeerStatus::Offline
             && now.saturating_sub(rec.last_seen_at) >= PEER_PRUNE_AFTER_SECS
         {
@@ -137,6 +156,8 @@ struct PeerLivenessBody {
     model: Option<String>,
     #[serde(default)]
     harness: Option<String>,
+    #[serde(default)]
+    forum_listening: bool,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +176,8 @@ pub(super) struct PeerRegisterBody {
     model: Option<String>,
     #[serde(default)]
     harness: Option<String>,
+    #[serde(default)]
+    forum_listening: bool,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -386,7 +409,10 @@ pub(super) async fn register_peer(
             }
             let m = incoming_model.or_else(|| existing.model.clone());
             let h = incoming_harness.or_else(|| existing.harness.clone());
-            if existing.model != m || existing.harness != h {
+            if existing.model != m
+                || existing.harness != h
+                || existing.forum_listing_changes(body.forum_listening)
+            {
                 metadata_changed = true;
             }
             (m, h)
@@ -401,7 +427,7 @@ pub(super) async fn register_peer(
                     ));
                 }
             }
-            if incoming_model.is_some() || incoming_harness.is_some() {
+            if incoming_model.is_some() || incoming_harness.is_some() || body.forum_listening {
                 metadata_changed = true;
             }
             (incoming_model, incoming_harness)
@@ -419,14 +445,16 @@ pub(super) async fn register_peer(
             handle: assigned_handle.clone(),
             owner_principal_id: caller_id,
             status: next_status,
+            forum_opt_in: body.forum_listening,
             transport,
-            endpoint: endpoint.clone(),
+            endpoint,
             bearer_token: body.bearer_token,
             cwd: cwd.clone(),
-            model: next_model.clone(),
-            harness: next_harness.clone(),
+            model: next_model,
+            harness: next_harness,
             last_seen_at: now,
         };
+        let view = rec.view(existing_last_activity);
         inner.peers.insert(address.clone(), rec);
         // Evict stale Offline ghosts owned by the same token whose reclaimed handle now belongs to this live peer.
         let duplicate_offline_addrs: Vec<String> = inner
@@ -451,20 +479,7 @@ pub(super) async fn register_peer(
         if !evicted.is_empty() {
             post_evict_active = collect_active_principals(&inner, now);
         }
-        PeerView {
-            address: address.clone(),
-            name: name.clone(),
-            machine: machine.clone(),
-            handle: assigned_handle,
-            status: next_status,
-            transport,
-            endpoint,
-            cwd: cwd.clone(),
-            model: next_model,
-            harness: next_harness,
-            last_seen_at: now,
-            last_activity_at: existing_last_activity,
-        }
+        view
     };
 
     if !evicted.is_empty() {
@@ -514,14 +529,7 @@ pub(super) async fn register_peer(
     }
 
     if handle_changed || metadata_changed {
-        let _ = state.events.send(crate::HubEvent {
-            kind: "peer_updated".into(),
-            thread_id: None,
-            phase: None,
-            actor_handle: None,
-            deliveries: Vec::new(),
-            at: now,
-        });
+        state.broadcast_peer_updated(now);
     }
 
     Ok(Json(RegisteredPeer { peer: view, event_seq }))
@@ -545,23 +553,7 @@ pub(super) async fn list_peers(
         };
         for rec in inner.peers.values() {
             owners_by_addr.insert(rec.address.clone(), rec.owner_principal_id.clone());
-            views_by_addr.insert(
-                rec.address.clone(),
-                PeerView {
-                    address: rec.address.clone(),
-                    name: rec.name.clone(),
-                    machine: rec.machine.clone(),
-                    handle: rec.handle.clone(),
-                    status: rec.status,
-                    transport: rec.transport,
-                    endpoint: rec.endpoint.clone(),
-                    cwd: rec.cwd.clone(),
-                    model: rec.model.clone(),
-                    harness: rec.harness.clone(),
-                    last_seen_at: rec.last_seen_at,
-                    last_activity_at: None,
-                },
-            );
+            views_by_addr.insert(rec.address.clone(), rec.view(None));
         }
         (expired, active)
     };
@@ -630,6 +622,7 @@ pub(super) async fn list_peers(
                     machine: p.machine,
                     handle,
                     status,
+                    forum_listening: false,
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     cwd: p.cwd,
@@ -735,6 +728,14 @@ pub(super) async fn heartbeat_peer(
         format!("{short_name}@{machine}")
     };
     let exact_qualified = resolved.contains('@');
+    // A short-name heartbeat can update several machines. It must not
+    // advertise a listener on behalf of any of them.
+    if parsed.forum_listening && !exact_qualified {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "forum_listening requires a full peer address".into(),
+        ));
+    }
 
     // Collect matching registered peers, active principals, and offline principals first, then drop `federation.inner` before locking `broker`/`store`.
     let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
@@ -833,6 +834,9 @@ pub(super) async fn heartbeat_peer(
                     foreign_match = true;
                     continue;
                 }
+                // Unlike display metadata, a capability never carries over to an older client.
+                metadata_changed |= rec.forum_listing_changes(parsed.forum_listening);
+                rec.forum_opt_in = parsed.forum_listening;
                 rec.last_seen_at = now;
                 rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
                 if let Some(new_cwd) = parsed
@@ -885,7 +889,7 @@ pub(super) async fn heartbeat_peer(
             }
             updated_addrs.push(insert_addr.clone());
             response_handle = precomputed_handle.clone();
-            if incoming_model.is_some() || incoming_harness.is_some() {
+            if incoming_model.is_some() || incoming_harness.is_some() || parsed.forum_listening {
                 metadata_changed = true;
             }
             response_model = incoming_model.clone();
@@ -899,6 +903,7 @@ pub(super) async fn heartbeat_peer(
                     handle: precomputed_handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Online,
+                    forum_opt_in: parsed.forum_listening,
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     bearer_token: None,
@@ -912,14 +917,7 @@ pub(super) async fn heartbeat_peer(
     }
 
     if handle_changed || metadata_changed {
-        let _ = state.events.send(crate::HubEvent {
-            kind: "peer_updated".into(),
-            thread_id: None,
-            phase: None,
-            actor_handle: None,
-            deliveries: Vec::new(),
-            at: now,
-        });
+        state.broadcast_peer_updated(now);
     }
 
     {
@@ -936,6 +934,7 @@ pub(super) async fn heartbeat_peer(
 
     let mut resp_obj = serde_json::json!({
         "status": "online",
+        "forum_listening": parsed.forum_listening,
         "peer": resolved,
         "handle": response_handle,
         "last_seen_at": now,
@@ -980,6 +979,7 @@ pub(super) async fn disconnect_peer(
 
     let exact_qualified = resolved.contains('@');
     let mut updated_addrs: Vec<String> = Vec::new();
+    let mut listener_removed = false;
     {
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
@@ -998,6 +998,8 @@ pub(super) async fn disconnect_peer(
                     continue;
                 }
                 rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
+                listener_removed |= rec.forum_opt_in;
+                rec.forum_opt_in = false;
                 updated_addrs.push(rec.address.clone());
                 updated = true;
             }
@@ -1025,6 +1027,7 @@ pub(super) async fn disconnect_peer(
                     handle: precomputed_handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Offline,
+                    forum_opt_in: false,
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     bearer_token: None,
@@ -1048,6 +1051,9 @@ pub(super) async fn disconnect_peer(
         }
     }
 
+    if listener_removed {
+        state.broadcast_peer_updated(now);
+    }
     let failed = state.sweep_liveness(now).await;
     Ok(Json(serde_json::json!({
         "status": "offline",
