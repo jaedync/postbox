@@ -1307,12 +1307,19 @@ async fn list_messages(
 async fn thread_summary(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<Json<ThreadSummary>, (StatusCode, String)> {
+    let viewer = state.federation.resolve_auth(&state.store, &headers)
+        .map_err(|status| (status, "unauthorized".into()))?;
     let store = state
         .store
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store.get_thread(&id).map(Json).map_err(map_store_err)
+    let mut thread = store.get_thread(&id).map_err(map_store_err)?;
+    if let federation::AuthContext::Scoped { scope: federation::TokenScope::Human, principal_id } = viewer {
+        store.load_follows(&principal_id, std::slice::from_mut(&mut thread)).map_err(map_store_err)?;
+    }
+    Ok(Json(thread))
 }
 
 async fn search_threads(

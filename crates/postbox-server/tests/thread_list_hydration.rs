@@ -48,6 +48,10 @@ async fn follows_are_private_persistent_and_do_not_subscribe_an_agent() {
         let (code, topics) = call(&app,"GET","/api/threads",Some(auth),None).await;
         assert_eq!(code,StatusCode::OK);
         assert_eq!(topics[0]["following"].as_bool().unwrap_or(false),expected);
+        let direct = format!("/api/threads/{}", topic.id);
+        let (code, opened) = call(&app,"GET",&direct,Some(auth),None).await;
+        assert_eq!(code,StatusCode::OK);
+        assert_eq!(opened["following"].as_bool().unwrap_or(false),expected);
         assert_eq!(topics[0]["updated_at"],1);
         assert_eq!(topics[0]["record"]["subscriptions"],json!({}));
     }
