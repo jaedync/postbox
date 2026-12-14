@@ -22,6 +22,7 @@ pub mod artifacts;
 pub mod auth_settings;
 pub mod delivery;
 pub mod forum;
+pub mod notifications;
 pub mod profile_photos;
 pub mod session_history;
 pub mod trash;
@@ -157,6 +158,10 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("the acknowledgment does not match the current form and answer")]
     StaleDelivery,
+    #[error("a notification is no longer waiting for this sender and thread")]
+    StaleNotification,
+    #[error("notification batch exceeds the replay limit")]
+    NotificationBatchTooLarge,
     #[error("token `{0}` not found")]
     TokenNotFound(String),
     #[error("token `{0}` is already revoked")]
@@ -485,6 +490,7 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        notifications::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
@@ -502,6 +508,7 @@ impl Store {
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
         forum::init_forum_schema(&conn)?;
+        notifications::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
@@ -574,6 +581,19 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let visible = Self::persist_publication_on_tx(&tx, seq, at, event_json, keep_from, traffic)?;
+        tx.commit()?;
+        Ok(visible)
+    }
+
+    fn persist_publication_on_tx(
+        tx: &rusqlite::Transaction<'_>,
+        seq: u64,
+        at: u64,
+        event_json: &str,
+        keep_from: u64,
+        traffic: Option<(&str, PeerActivity<'_>)>,
+    ) -> Result<bool, StoreError> {
         let advanced = tx.execute(
             "UPDATE event_journal_meta SET last_seq = ?1, updated_at = MAX(updated_at, ?2)
              WHERE id = 1 AND last_seq < ?1",
@@ -617,25 +637,27 @@ impl Store {
                     gate_decision: artifacts::GateDecision,
                 }
                 let answer: AnswerDecision = serde_json::from_str(event_json)?;
-                Self::insert_answer_event(&tx, seq, id, rev, answer.gate_decision)?;
+                Self::insert_answer_event(tx, seq, id, rev, answer.gate_decision)?;
             }
             if let Some((sender, activity)) = traffic {
-                activity.insert(&tx, at)?;
-                forum::record_activity_on_conn(&tx, sender, at)?;
+                activity.insert(tx, at)?;
+                forum::record_activity_on_conn(tx, sender, at)?;
             }
             tx.execute(
                 "DELETE FROM event_replay WHERE seq < ?1",
                 params![keep_from],
             )?;
             if seq >= keep_from {
-                tx.execute(
+                let count = tx.execute(
                     "INSERT INTO event_replay(seq, event_json, thread_id, artifact_id)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![seq, event_json, thread, artifact],
                 )?;
+                if count != 1 {
+                    return Err(rusqlite::Error::StatementChangedRows(count).into());
+                }
             }
         }
-        tx.commit()?;
         Ok(visible)
     }
 
@@ -1030,15 +1052,28 @@ impl Store {
         body: &str,
         now: u64,
     ) -> Result<StoredMessage, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let message = Self::append_message_on_tx(&tx, thread_id, principal, kind, body, now)?;
+        tx.commit()?;
+        Ok(message)
+    }
+
+    fn append_message_on_tx(
+        tx: &rusqlite::Transaction<'_>,
+        thread_id: &str,
+        principal: &Principal,
+        kind: &str,
+        body: &str,
+        now: u64,
+    ) -> Result<StoredMessage, StoreError> {
         let author = match principal {
             Principal::Human { id } | Principal::Agent { id } => id.clone(),
             Principal::Public => return Err(StoreError::Unauthorized),
         };
         let id = Uuid::now_v7().to_string();
         let via = principal.via_label().to_string();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let title: Option<String> = tx
             .query_row(
                 "SELECT title FROM threads WHERE id = ?1 AND trashed_at IS NULL",
@@ -1056,7 +1091,7 @@ impl Store {
             params![now as i64, thread_id],
         )?;
         let author_handle =
-            forum::record_thread_read_on_tx(&tx, thread_id, &author, &via, Some(&id), now)?;
+            forum::record_thread_read_on_tx(tx, thread_id, &author, &via, Some(&id), now)?;
         tx.execute(
             "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, ?3)",
             params![thread_id, title, body],
@@ -1065,8 +1100,6 @@ impl Store {
             "INSERT INTO search_posts(hit, message_id) VALUES(last_insert_rowid(), ?1)",
             params![id],
         )?;
-        tx.commit()?;
-
         Ok(StoredMessage {
             id,
             thread_id: thread_id.to_string(),

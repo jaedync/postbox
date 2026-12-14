@@ -22,6 +22,8 @@ use tokio::sync::broadcast;
 
 use crate::{AppState, HubEvent};
 
+mod notifications;
+
 pub const DEFAULT_RING_CAPACITY: usize = 2048;
 /// Limit retained JSON independently of event count, both in memory and on disk.
 pub const MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
@@ -217,11 +219,15 @@ pub enum ResponseEventKind {
         actor: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor_handle: Option<String>,
-        via: String,
+        via: Box<str>,
         body: String,
-        message_kind: String,
+        message_kind: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notify_peer: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_id: Option<Box<str>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rerouted: bool,
     },
     ThreadStateChanged {
         thread_id: String,
@@ -454,10 +460,10 @@ impl JournalInner {
     }
 
     /// Compute the new lower bound without evicting anything before the WAL commit.
-    fn keep_from(&self, new_bytes: usize) -> u64 {
+    fn keep_from(&self, new_count: usize, new_bytes: usize) -> u64 {
         let mut bytes = self.bytes + new_bytes;
         for (i, (ev, size)) in self.buffer.iter().enumerate() {
-            if self.buffer.len() - i < self.capacity && bytes <= MAX_REPLAY_BYTES {
+            if self.buffer.len() - i + new_count <= self.capacity && bytes <= MAX_REPLAY_BYTES {
                 return ev.seq;
             }
             bytes -= size;
@@ -839,7 +845,7 @@ impl EventJournal {
             .inner
             .lock()
             .expect("event journal mutex poisoned")
-            .keep_from(json.len());
+            .keep_from(1, json.len());
         let visible = match &mut store {
             Some(s) => s
                 .persist_publication(seq, at, &json, keep_from, traffic)
@@ -1453,7 +1459,7 @@ mod tests {
         let old_reply = state.event_journal.publish(ResponseEventKind::ThreadReply {
             thread_id: tid.clone(), message_id: "m".into(), actor: "writer".into(),
             actor_handle: None, via: "agent".into(), body: "old".into(), message_kind: "note".into(),
-            notify_peer: None,
+            notify_peer: None, delivery_id: None, rerouted: false,
         }, 2);
         let old_review = state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
             artifact_id: aid.clone(), thread_id: None, actor: "owner".into(), via: "human".into(),

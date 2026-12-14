@@ -29,13 +29,12 @@ pub const PEER_OFFLINE_AFTER_SECS: u64 = 180;
 /// Offline peers older than this TTL are pruned automatically so transient sessions never exhaust MAX_TOTAL_PEERS.
 pub const PEER_PRUNE_AFTER_SECS: u64 = 300;
 
-/// Take an exact-address snapshot before saving a reply. A broker alias,
-/// display handle or short name is not evidence of a listening session.
+/// Snapshot the owner and listening capability under the same registry lock.
 pub(crate) fn require_forum_listener(
     state: &AppState,
     address: &str,
     now: u64,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<String, (StatusCode, String)> {
     let (wire, _, _) = parse_peer_identity(Some(address), None, None)?;
     if wire != address {
         return Err((
@@ -47,7 +46,7 @@ pub(crate) fn require_forum_listener(
     if let Some(rec) = inner.peers.get_mut(address) {
         rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
         if rec.forum_listening() {
-            return Ok(());
+            return Ok(rec.owner_principal_id.clone());
         }
     }
     Err((

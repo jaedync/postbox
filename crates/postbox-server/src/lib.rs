@@ -31,6 +31,7 @@ pub mod events;
 pub mod federation;
 pub mod forum_api;
 pub mod liveness;
+mod notifications;
 pub mod password_auth;
 mod profile_photos;
 mod push;
@@ -662,6 +663,8 @@ struct PostedMessage {
     event_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     notify_peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -693,7 +696,9 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
         StoreError::Transition(postbox_core::TransitionError::HumanAuthorityRequired(_)) => {
             (StatusCode::FORBIDDEN, err.to_string())
         }
+        StoreError::NotificationBatchTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()),
         StoreError::Transition(_)
+        | StoreError::StaleNotification
         | StoreError::StaleDelivery
         | StoreError::TokenAlreadyRevoked(_)
         | StoreError::HumanTokenAlreadyExists
@@ -1143,11 +1148,29 @@ async fn post_message(
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
-    if body.notify_peer.is_some() && !matches!(principal, Principal::Human { .. }) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "only humans may notify a forum peer".into(),
-        ));
+    if let Some(address) = &body.notify_peer {
+        use postbox_store::notifications::{NotificationRequest, Recipient};
+        let Principal::Human { id: sender } = &principal else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "only humans may notify a forum peer".into(),
+            ));
+        };
+        let _order = state.reply_order.lock().await;
+        let at = now_secs();
+        let owner = federation::require_forum_listener(&state, address, at)?;
+        let recipient = Recipient { address, principal: &owner };
+        let request = NotificationRequest::Post { kind: &body.kind, body: &body.body };
+        let mut publication = state.event_journal
+            .publish_notifications(&id, sender, recipient, request, at)
+            .map_err(map_store_err)?;
+        let (message, receipt) = publication.replies.pop().expect("one notification per new post");
+        return Ok((StatusCode::CREATED, Json(PostedMessage {
+            message,
+            event_seq: publication.first_seq,
+            notify_peer: Some(receipt.notify_peer),
+            delivery_id: Some(receipt.delivery_id),
+        })));
     }
     let effective = forum_api::effective_message_principal(&principal, &headers);
     let preferred_name = extract_preferred_name(&headers, None);
@@ -1161,9 +1184,6 @@ async fn post_message(
     // so another writer cannot publish first or sample an earlier timestamp.
     let order = state.reply_order.lock().await;
     let at = now_secs();
-    if let Some(address) = &body.notify_peer {
-        federation::require_forum_listener(&state, address, at)?;
-    }
     let (msg, delivery_update) = {
         let mut store = state
             .store
@@ -1193,17 +1213,7 @@ async fn post_message(
         state.sync_registered_peer_handle(peer_header.as_deref(), id, &msg.author_handle, at);
     }
     let ev = state.event_journal.publish(
-        events::ResponseEventKind::ThreadReply {
-            thread_id: msg.thread_id.clone(),
-            message_id: msg.id.clone(),
-            actor: msg.author.clone(),
-            actor_handle: Some(msg.author_handle.clone()),
-            via: msg.via.clone(),
-            body: msg.body.clone(),
-            message_kind: msg.kind.clone(),
-            notify_peer: body.notify_peer.as_deref().map(Box::from),
-        },
-        at,
+        events::ResponseEventKind::thread_reply(&msg, None, false), at,
     );
     drop(order);
     if let Some(delivery) = delivery_update {
@@ -1236,7 +1246,8 @@ async fn post_message(
         Json(PostedMessage {
             message: msg,
             event_seq: ev.seq,
-            notify_peer: body.notify_peer,
+            notify_peer: None,
+            delivery_id: None,
         }),
     ))
 }
@@ -1377,6 +1388,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(activity_api::router())
         .merge(calm_api::router())
         .merge(forum_api::router())
+        .merge(notifications::router())
         .merge(password_auth::router())
         .merge(profile_photos::router())
         .merge(trash_api::router())

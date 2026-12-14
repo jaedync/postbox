@@ -1,0 +1,190 @@
+//! The sender can inspect or reroute a waiting attempt. Only its assigned agent
+//! can confirm pickup. Reading a post or replaying its event does neither.
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use postbox_core::Principal;
+use postbox_store::notifications::{ForumNotification, NotificationRequest, Recipient};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{AppState, HubEvent, events, federation, map_store_err, now_secs};
+
+type ApiError = (StatusCode, String);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pickup {
+    delivery_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reroute {
+    delivery_ids: Vec<String>,
+    notify_peer: String,
+}
+
+#[derive(Serialize)]
+struct PickedUp {
+    accepted: Vec<String>,
+}
+
+fn validate_ids(ids: &[String]) -> Result<(), ApiError> {
+    if !(1..=events::DEFAULT_RING_CAPACITY).contains(&ids.len()) {
+        return Err((StatusCode::BAD_REQUEST, "invalid notification count".into()));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if !Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == *id) || !seen.insert(id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "expected distinct delivery UUIDs".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn changed(state: &AppState, thread: String, at: u64) {
+    // A hub event only invalidates the view. It is not a new reply or activity.
+    let _ = state.events.send(HubEvent {
+        kind: "thread_updated".into(),
+        thread_id: Some(thread),
+        phase: None,
+        actor_handle: None,
+        deliveries: Vec::new(),
+        at,
+    });
+}
+
+async fn list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ForumNotification>>, ApiError> {
+    let sender = federation::require_human(&state, &headers)?;
+    state
+        .store
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store mutex poisoned".into(),
+            )
+        })?
+        .forum_notifications(&id, &sender)
+        .map(Json)
+        .map_err(map_store_err)
+}
+
+fn recipient_header(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let mut values = headers.get_all("x-postbox-peer").iter();
+    let valid = |s: &str| {
+        (1..=64).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if let Some(peer) = values.next().and_then(|v| v.to_str().ok())
+        && values.next().is_none()
+        && let Some((name, machine)) = peer.split_once('@')
+        && valid(name)
+        && valid(machine)
+    {
+        return Ok(peer);
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "expected one exact x-postbox-peer address".into(),
+    ))
+}
+
+async fn pickup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Pickup>,
+) -> Result<Json<PickedUp>, ApiError> {
+    let Principal::Agent { id: principal } = federation::require_relay_principal(&state, &headers)?
+    else {
+        return Err((StatusCode::FORBIDDEN, "agent scope required".into()));
+    };
+    let address = recipient_header(&headers)?;
+    // Registration can be absent after restart. The store always checks the
+    // original authenticated owner and the exact wire address, even on retry.
+    if let Some(current) = federation::resolve_peer_effective_key(&state, address)
+        && current != federation::resolve_effective_principal_key(&principal, Some(address))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "peer belongs to another agent".into(),
+        ));
+    }
+    validate_ids(&body.delivery_ids)?;
+    let at = now_secs();
+    let recipient = Recipient {
+        address,
+        principal: &principal,
+    };
+    let result = state
+        .store
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store mutex poisoned".into(),
+            )
+        })?
+        .pickup_notifications(&id, recipient, &body.delivery_ids, at)
+        .map_err(map_store_err)?;
+    if result.changed {
+        changed(&state, id, at);
+    }
+    Ok(Json(PickedUp {
+        accepted: result.accepted,
+    }))
+}
+
+async fn reroute(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Reroute>,
+) -> Result<Json<Vec<ForumNotification>>, ApiError> {
+    let sender = federation::require_human(&state, &headers)?;
+    validate_ids(&body.delivery_ids)?;
+    let _order = state.reply_order.lock().await;
+    let at = now_secs();
+    let owner = federation::require_forum_listener(&state, &body.notify_peer, at)?;
+    let recipient = Recipient {
+        address: &body.notify_peer,
+        principal: &owner,
+    };
+    let request = NotificationRequest::Reroute {
+        delivery_ids: &body.delivery_ids,
+    };
+    let publication = state
+        .event_journal
+        .publish_notifications(&id, &sender, recipient, request, at)
+        .map_err(map_store_err)?;
+    changed(&state, id, at);
+    Ok(Json(
+        publication
+            .replies
+            .into_iter()
+            .rev()
+            .map(|(_, receipt)| receipt)
+            .collect(),
+    ))
+}
+
+pub(crate) fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/threads/{id}/notifications", get(list))
+        .route("/api/threads/{id}/notifications/pickup", post(pickup))
+        .route("/api/threads/{id}/notifications/reroute", post(reroute))
+}

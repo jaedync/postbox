@@ -1,0 +1,302 @@
+//! One current attempt per addressed post. A pickup confirms dispatch, not completion.
+use postbox_core::Principal;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Serialize;
+
+use crate::{Store, StoreError, StoredMessage};
+
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS forum_notifications (
+            message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            delivery_id TEXT UNIQUE NOT NULL,
+            notify_peer TEXT NOT NULL,
+            recipient_id TEXT NOT NULL,
+            requested_at INTEGER NOT NULL,
+            picked_up_at INTEGER CHECK (picked_up_at >= requested_at)
+        );",
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", content = "picked_up_at", rename_all = "snake_case")]
+pub enum NotificationState {
+    // The unit payload serializes as an explicit null on the wire.
+    Waiting(()),
+    PickedUp(u64),
+}
+
+impl From<Option<u64>> for NotificationState {
+    fn from(at: Option<u64>) -> Self {
+        at.map_or(Self::Waiting(()), Self::PickedUp)
+    }
+}
+
+enum Change {
+    Pickup(u64),
+    Reroute,
+}
+
+fn transition(state: NotificationState, change: Change) -> Result<NotificationState, StoreError> {
+    use NotificationState::*;
+    match (state, change) {
+        (Waiting(()), Change::Pickup(at)) => Ok(PickedUp(at)),
+        (PickedUp(_), Change::Pickup(_)) | (Waiting(()), Change::Reroute) => Ok(state),
+        (PickedUp(_), Change::Reroute) => Err(StoreError::StaleNotification),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ForumNotification {
+    pub thread_id: String,
+    pub message_id: String,
+    pub delivery_id: String,
+    pub notify_peer: String,
+    pub requested_at: u64,
+    #[serde(flatten)]
+    pub state: NotificationState,
+}
+
+#[derive(Clone, Copy)]
+pub struct Recipient<'a> {
+    pub address: &'a str,
+    pub principal: &'a str,
+}
+
+pub enum NotificationRequest<'a> {
+    Post { kind: &'a str, body: &'a str },
+    Reroute { delivery_ids: &'a [String] },
+}
+
+pub struct NotificationBatch<'a> {
+    tx: Transaction<'a>,
+    replies: Vec<(StoredMessage, ForumNotification)>,
+}
+
+impl NotificationBatch<'_> {
+    pub fn replies(&self) -> &[(StoredMessage, ForumNotification)] {
+        &self.replies
+    }
+
+    /// Keep the post, its current attempt, and the entire replay batch atomic.
+    /// The caller must hold the journal publication lock through live delivery.
+    pub fn commit(
+        self,
+        first_seq: u64,
+        keep_from: u64,
+        replay: &[String],
+    ) -> Result<Vec<(StoredMessage, ForumNotification)>, StoreError> {
+        if replay.len() != self.replies.len() || keep_from > first_seq {
+            return Err(StoreError::InvalidInput(
+                "incomplete notification replay".into(),
+            ));
+        }
+        for (i, (json, (_, receipt))) in replay.iter().zip(&self.replies).enumerate() {
+            if !Store::persist_publication_on_tx(
+                &self.tx,
+                first_seq + i as u64,
+                receipt.requested_at,
+                json,
+                keep_from,
+                None,
+            )? {
+                return Err(StoreError::StaleNotification);
+            }
+        }
+        self.tx.commit()?;
+        Ok(self.replies)
+    }
+}
+
+pub struct PickupResult {
+    pub accepted: Vec<String>,
+    pub changed: bool,
+}
+
+impl Store {
+    pub fn forum_notifications(
+        &self,
+        thread: &str,
+        sender: &str,
+    ) -> Result<Vec<ForumNotification>, StoreError> {
+        if !self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND trashed_at IS NULL)",
+            [thread],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::ThreadNotFound(thread.into()));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT n.message_id, n.delivery_id, n.notify_peer, n.requested_at, n.picked_up_at
+             FROM messages m JOIN forum_notifications n ON n.message_id=m.id
+             WHERE m.thread_id=?1 AND m.via='human' AND m.author=?2
+             ORDER BY n.requested_at DESC, n.rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![thread, sender], |row| {
+            Ok(ForumNotification {
+                thread_id: thread.into(),
+                message_id: row.get(0)?,
+                delivery_id: row.get(1)?,
+                notify_peer: row.get(2)?,
+                requested_at: row.get(3)?,
+                state: row.get::<_, Option<u64>>(4)?.into(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pickup_notifications(
+        &mut self,
+        thread: &str,
+        recipient: Recipient<'_>,
+        ids: &[String],
+        now: u64,
+    ) -> Result<PickupResult, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut accepted = Vec::new();
+        let mut changed = false;
+        {
+            let mut lookup = tx.prepare(
+                "SELECT n.requested_at, n.picked_up_at FROM forum_notifications n
+                 JOIN messages m ON m.id=n.message_id JOIN threads t ON t.id=m.thread_id
+                 WHERE n.delivery_id=?1 AND t.id=?2 AND t.trashed_at IS NULL
+                   AND n.notify_peer=?3 AND n.recipient_id=?4",
+            )?;
+            let mut update =
+                tx.prepare("UPDATE forum_notifications SET picked_up_at=?1 WHERE delivery_id=?2")?;
+            for id in ids {
+                let result = lookup
+                    .query_row(
+                        params![id, thread, recipient.address, recipient.principal],
+                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Option<u64>>(1)?)),
+                    )
+                    .optional()?;
+                let Some((requested_at, at)) = result else {
+                    continue;
+                };
+                let previous = NotificationState::from(at);
+                let next = transition(previous, Change::Pickup(now.max(requested_at)))?;
+                if next != previous
+                    && let NotificationState::PickedUp(at) = next
+                {
+                    let count = update.execute(params![at, id])?;
+                    if count != 1 {
+                        return Err(rusqlite::Error::StatementChangedRows(count).into());
+                    }
+                    changed = true;
+                }
+                accepted.push(id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(PickupResult { accepted, changed })
+    }
+
+    pub fn prepare_notifications(
+        &mut self,
+        thread: &str,
+        sender: &str,
+        recipient: Recipient<'_>,
+        request: NotificationRequest<'_>,
+        now: u64,
+        max_bytes: usize,
+    ) -> Result<NotificationBatch<'_>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let messages = match request {
+            NotificationRequest::Post { kind, body } => {
+                let principal = Principal::Human { id: sender.into() };
+                vec![Self::append_message_on_tx(
+                    &tx, thread, &principal, kind, body, now,
+                )?]
+            }
+            NotificationRequest::Reroute { delivery_ids } => {
+                take_waiting(&tx, thread, sender, delivery_ids, max_bytes)?
+            }
+        };
+        let mut replies = Vec::with_capacity(messages.len());
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO forum_notifications(message_id,delivery_id,notify_peer,recipient_id,requested_at)
+                 VALUES(?1,?2,?3,?4,?5)",
+            )?;
+            for msg in messages {
+                let delivery_id = uuid::Builder::from_random_bytes(rand::random())
+                    .into_uuid()
+                    .to_string();
+                insert.insert(params![
+                    msg.id,
+                    delivery_id,
+                    recipient.address,
+                    recipient.principal,
+                    now
+                ])?;
+                let receipt = ForumNotification {
+                    thread_id: thread.into(),
+                    message_id: msg.id.clone(),
+                    delivery_id,
+                    notify_peer: recipient.address.into(),
+                    requested_at: now,
+                    state: NotificationState::Waiting(()),
+                };
+                replies.push((msg, receipt));
+            }
+        }
+        Ok(NotificationBatch { tx, replies })
+    }
+}
+
+/// Take the previous attempts inside the write transaction. A stale ID, a foreign
+/// sender or a pickup rolls back the whole set. Never load the entire thread.
+fn take_waiting(
+    tx: &Transaction<'_>,
+    thread: &str,
+    sender: &str,
+    ids: &[String],
+    mut left: usize,
+) -> Result<Vec<StoredMessage>, StoreError> {
+    let mut lookup = tx.prepare(
+        "SELECT m.rowid, m.id, m.kind, m.body, m.created_at, h.handle, n.picked_up_at
+         FROM forum_notifications n JOIN messages m ON m.id=n.message_id
+         JOIN threads t ON t.id=m.thread_id JOIN handles h ON h.principal_id=m.author
+         WHERE n.delivery_id=?1 AND t.id=?2 AND t.trashed_at IS NULL
+           AND m.via='human' AND m.author=?3",
+    )?;
+    let mut remove = tx.prepare("DELETE FROM forum_notifications WHERE delivery_id=?1")?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (rowid, msg, picked_up_at) = lookup
+            .query_row(params![id, thread, sender], |row| {
+                let msg = StoredMessage {
+                    id: row.get(1)?,
+                    thread_id: thread.into(),
+                    via: "human".into(),
+                    author: sender.into(),
+                    author_handle: row.get(5)?,
+                    kind: row.get(2)?,
+                    body: row.get(3)?,
+                    created_at: row.get(4)?,
+                    reactions: Vec::new(),
+                    read_by: Vec::new(),
+                };
+                Ok((row.get::<_, i64>(0)?, msg, row.get::<_, Option<u64>>(6)?))
+            })
+            .optional()?
+            .ok_or(StoreError::StaleNotification)?;
+        transition(picked_up_at.into(), Change::Reroute)?;
+        left = left
+            .checked_sub(msg.body.len() + msg.kind.len())
+            .ok_or(StoreError::NotificationBatchTooLarge)?;
+        let count = remove.execute([id])?;
+        if count != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(count).into());
+        }
+        rows.push((rowid, msg));
+    }
+    rows.sort_unstable_by_key(|(rowid, msg)| (msg.created_at, *rowid));
+    Ok(rows.into_iter().map(|(_, msg)| msg).collect())
+}
