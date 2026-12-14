@@ -67,6 +67,9 @@ export interface TransitionOutcome {
 
 export interface StoredMessage {
   readonly id: string;
+  readonly event_seq?: number;
+  readonly notify_peer?: string;
+  readonly delivery_id?: string;
   readonly thread_id: string;
   readonly via: string;
   readonly author: string;
@@ -397,6 +400,7 @@ export declare class PostboxClient extends EventEmitter {
     target?: string | { agent: string };
   }): Promise<ThreadSummary>;
   sendCommand(threadId: string, commandBody: ApiCommandBody): Promise<TransitionOutcome>;
+  pickupNotifications(threadId: string, deliveryIds: readonly string[]): Promise<{ readonly accepted: readonly string[] }>;
   ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
   postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string }): Promise<StoredMessage>;
   publishArtifact(input: PublishArtifactOptions): Promise<PublishArtifactResult>;
@@ -410,5 +414,5 @@ export declare class PostboxClient extends EventEmitter {
     since?: number | null;
     idleTimeoutMs?: number;
   }): PostboxWatcher;
-  httpJson<T = unknown>(method: string, routePath: string, body?: unknown, opts?: { timeoutMs?: number }): Promise<T>;
+  httpJson<T = unknown>(method: string, routePath: string, body?: unknown, opts?: { timeoutMs?: number; expectedStatus?: number }): Promise<T>;
 }

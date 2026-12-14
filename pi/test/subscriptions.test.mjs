@@ -478,7 +478,9 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   const alphaTools = new Map();
   const alphaHooks = new Map();
   const alphaFollowUps = [];
+  const alphaEntries = [];
   const alphaPi = {
+    appendEntry(customType, data) { alphaEntries.push({ type: "custom", customType, data }); },
     registerTool(tool) {
       alphaTools.set(tool.name, tool);
     },
@@ -493,7 +495,9 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
 
   const betaHooks = new Map();
   const betaFollowUps = [];
+  const betaEntries = [];
   const betaPi = {
+    appendEntry(customType, data) { betaEntries.push({ type: "custom", customType, data }); },
     registerTool() {},
     registerCommand() {},
     on(event, handler) {
@@ -504,8 +508,10 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     },
   };
 
+  let alphaNow = Date.now();
   const alphaExt = registerPostboxExtension(alphaPi, {
     client: alphaClient,
+    now: () => alphaNow,
     heartbeatIntervalMs: 100,
   });
   const betaErrors = [];
@@ -517,14 +523,18 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     onError: (err) => betaErrors.push(err),
   });
 
-  await alphaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  await alphaHooks.get("session_start")({}, {
+    mode: "tui", cwd: tempDir, sessionManager: { getSessionId: () => "alpha", getBranch: () => alphaEntries },
+  });
   const whoami = betaClient.whoami.bind(betaClient);
   betaClient.whoami = async () => {
     betaClient.whoami = whoami;
     await alphaClient.send({ to: "pi-beta", text: "before hub SSE" });
     throw new Error("temporary identity failure");
   };
-  await betaHooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  await betaHooks.get("session_start")({}, {
+    mode: "tui", cwd: tempDir, sessionManager: { getSessionId: () => "beta", getBranch: () => betaEntries },
+  });
   await waitUntil(() => alphaExt.getWatcher()?.state.kind === "Live");
   await waitUntil(() => betaExt.getWatcher()?.state.kind === "Live");
 
@@ -542,7 +552,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.ok(peers.some((p) => p.name === "pi-alpha" && p.status === "online"));
   assert.ok(peers.some((p) => p.name === "pi-beta" && p.status === "online"));
 
-  const hb = await alphaClient.heartbeat();
+  const hb = await alphaClient.heartbeat({ forum_listening: true });
   assert.equal(hb.status, "online");
 
   await alphaClient.send({ to: "pi-beta", text: "hello over central hub" });
@@ -580,13 +590,50 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     assert.equal(betaFollowUps.length, start);
     betaNow += 5_000;
     betaHooks.get("agent_settled")();
+    await waitUntil(() => betaFollowUps.length > start);
     assert.equal(betaFollowUps.length, start + 1);
+    if (a.delivery_id !== undefined) {
+      assert.equal(replay.event.delivery_id, a.delivery_id);
+      assert.notEqual(a.delivery_id, b.delivery_id);
+      assert.deepEqual(betaEntries.find(e => e.data.op === "pickup")?.data.accepted, [a.delivery_id, b.delivery_id]);
+    }
     assert.deepEqual(betaFollowUps[start].details.seqs, [a.event_seq, b.event_seq]);
     assert.match(betaFollowUps[start].content, /first note"\n.*second note/);
     betaHooks.get("context_with_system")({ messages: [{ role: "custom", ...betaFollowUps[start] }] });
     betaHooks.get("turn_end")({ outcome: "completed" });
     assert.deepEqual(await betaClient.pollInbox("pi-beta"), []);
     assert.equal(alphaFollowUps.length, 0);
+
+    if (a.delivery_id === undefined) return; // Legacy hub.
+    await t.test("reroute before pickup wakes only the new inbox and leaves comment watches armed", async () => {
+      const original = await human.postMessage(thread.id, { kind: "reply", body: "move me", notify_peer: alphaClient.peer });
+      const watches = ["thread", "human_thread"].map(kind => betaExt.subscribeReply({
+        target: { kind, thread_id: thread.id }, since: original.event_seq,
+      }));
+      const path = `/api/threads/${thread.id}/notifications`;
+      const [moved] = await human.httpJson("POST", `${path}/reroute`, {
+        delivery_ids: [original.delivery_id], notify_peer: betaClient.peer,
+      });
+      assert.notEqual(moved.delivery_id, original.delivery_id);
+      const pending = (entries, id) => entries.find(e => e.data.event?.delivery_id === id)?.data.event;
+      await waitUntil(() => pending(alphaEntries, original.delivery_id) && pending(betaEntries, moved.delivery_id));
+      const reissue = pending(betaEntries, moved.delivery_id);
+      assert.equal(reissue.rerouted, true);
+      assert.equal(reissue.message_id, original.id);
+      assert.equal(reissue.body, original.body);
+      alphaNow += 5_000;
+      betaNow += 5_000;
+      alphaHooks.get("agent_settled")();
+      betaHooks.get("agent_settled")();
+      await waitUntil(() => alphaEntries.some(e => e.data.op === "pickup") && betaFollowUps.length > start + 1);
+      assert.deepEqual(alphaEntries.find(e => e.data.op === "pickup").data.accepted, []);
+      assert.equal(alphaFollowUps.length, 0);
+      assert.deepEqual(betaFollowUps.slice(start + 1).map(m => m.details.seqs), [[reissue.seq]]);
+      assert.ok(watches.every(w => w.state.phase === "Active"));
+      for (const w of watches) w.unsubscribe();
+      const records = await human.httpJson("GET", path);
+      assert.equal(records.find(r => r.delivery_id === moved.delivery_id)?.status, "picked_up");
+    });
   });
 
   await t.test("only a targeted wake reaches Pi, once on the stream and once in a separate replay", async (t) => {

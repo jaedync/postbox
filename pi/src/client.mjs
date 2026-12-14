@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import { isDeliveryId, validDeliveryIds, validPickup } from "./forum.mjs";
 import { initialReplay, readReplayPage, transitionReplay } from "./replay.mjs";
 
 import {
@@ -691,6 +692,14 @@ export function matchesSubscriptionTarget(target, ev) {
       Number.isSafeInteger(ev.seq) && ev.seq > 0 && !!nonEmptyTrimmed(ev.thread_id) &&
       Array.isArray(ev.deliveries) && ev.deliveries.some((d) =>
         d?.kind === "wake" && (d.agent === target.peer || d.agent === target.wake_agent));
+  }
+  if (ev.kind === "thread_reply") {
+    // A reissue changes the destination of a comment. It is not another reply.
+    if (ev.rerouted !== undefined && typeof ev.rerouted !== "boolean") return false;
+    if (ev.rerouted && (target.kind !== "peer" || ev.delivery_id === undefined)) return false;
+    if (ev.delivery_id !== undefined && (!isDeliveryId(ev.delivery_id) || ev.via !== "human" ||
+        !isWirePeer(ev.notify_peer) || !Number.isSafeInteger(ev.seq) || ev.seq <= 0 ||
+        !nonEmptyTrimmed(ev.thread_id) || !nonEmptyTrimmed(ev.body))) return false;
   }
   if (typeof ev.kind === "string" && !REPLY_EVENT_KINDS.has(ev.kind)) {
     return false;
@@ -1590,6 +1599,18 @@ export class PostboxClient extends EventEmitter {
     return this.httpJson("POST", `/api/threads/${encodeURIComponent(threadId)}/read`, body);
   }
 
+  /** Confirm only the notification attempts still assigned to this exact peer. */
+  async pickupNotifications(threadId, deliveryIds) {
+    if (!isWirePeer(this.peer)) throw new Error("Forum pickup requires a full peer address");
+    if (!validDeliveryIds(deliveryIds)) throw new Error("Invalid forum delivery_ids");
+    const receipt = await this.httpJson(
+      "POST", `/api/threads/${encodeURIComponent(threadId)}/notifications/pickup`,
+      { delivery_ids: deliveryIds }, { expectedStatus: 200 },
+    );
+    if (!validPickup(deliveryIds, receipt?.accepted)) throw new Error("Invalid forum pickup response");
+    return receipt;
+  }
+
   /**
    * Record a delivery or pickup acknowledgement for a thread (`POST /api/threads/{threadId}/delivery/ack`).
    * Falls back to `markRead(threadId)` when an older server returns HTTP 404.
@@ -1965,7 +1986,7 @@ export class PostboxClient extends EventEmitter {
    * @param {string} method
    * @param {string} routePath
    * @param {unknown} [body]
-   * @param {{ timeoutMs?: number }} [opts]
+   * @param {{ timeoutMs?: number, expectedStatus?: number }} [opts]
    */
   httpJson(method, routePath, body, opts = {}) {
     const timeoutMs =
@@ -2004,6 +2025,7 @@ export class PostboxClient extends EventEmitter {
 
     return new Promise((resolve, reject) => {
       const req = mod.request(url, { method, headers, timeout: timeoutMs }, (res) => {
+        res.on("error", reject); // A truncated response must not strand a pending pickup.
         res.setEncoding("utf8");
         let raw = "";
         res.on("data", (chunk) => {
@@ -2011,7 +2033,7 @@ export class PostboxClient extends EventEmitter {
         });
         res.on("end", () => {
           const status = res.statusCode ?? 0;
-          if (status < 200 || status >= 300) {
+          if (opts.expectedStatus === undefined ? status < 200 || status >= 300 : status !== opts.expectedStatus) {
             reject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
             return;
           }

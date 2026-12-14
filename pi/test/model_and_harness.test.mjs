@@ -156,10 +156,12 @@ test("Pi extension broadcasts harness + model on register, updates live on model
   });
 
   const hooks = new Map();
+  const entries = [];
   const fakePi = {
     registerTool() {},
     registerCommand() {},
     sendMessage() {},
+    appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
     on(event, handler) {
       hooks.set(event, handler);
     },
@@ -172,7 +174,7 @@ test("Pi extension broadcasts harness + model on register, updates live on model
     mode: "tui",
     cwd: "/work/postbox",
     model: { provider: "anthropic", id: "claude-opus-4-6" },
-    sessionManager: { getSessionName: () => "model-check" },
+    sessionManager: { getSessionName: () => "model-check", getSessionId: () => "model", getBranch: () => entries },
   };
 
   await hooks.get("session_start")({}, ctx);

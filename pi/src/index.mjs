@@ -8,6 +8,8 @@ import {
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
 } from "./client.mjs";
+import { computeBackoffDelay } from "./connection.mjs";
+import { FORUM_LIMIT_MS, FORUM_QUIET_MS, MAX_NOTIFICATION_IDS, forumKey, forumSchedule, validPickup } from "./forum.mjs";
 import { openInboxOverlay } from "./inbox_tui.mjs";
 import { createPostboxTools } from "./tools.mjs";
 
@@ -191,8 +193,6 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 export const SUBSCRIPTION_ENTRY_TYPE = "postbox-subscription";
 const REPLY_TYPE = "postbox-reply";
 const MAX_DELIVERED_SEQS = 2048;
-const FORUM_QUIET_MS = 5_000;
-const FORUM_LIMIT_MS = 30_000;
 
 function validSeq(v) {
   return Number.isSafeInteger(v) && v >= 0 ? v : null;
@@ -205,43 +205,19 @@ function maxSeq(a, b) {
 }
 
 // An explicit thread replay can win the race against the automatic peer replay.
-// Choose the same delivery path in either order, but leave historical watches alone.
+// Even an explicit historical watch must check an addressed attempt for reroutes.
+// The inbox cursor itself still excludes replies from before registration.
 function forumInbox(active, event) {
   if (event.kind !== "thread_reply" || typeof event.notify_peer !== "string") return null;
   const inbox = active.get(`auto-peer:${event.notify_peer}`);
-  if (!inbox?.auto || inbox.target.kind !== "peer" || (inbox.since !== null && event.seq <= inbox.since)) return null;
+  if (!inbox?.auto || inbox.target.kind !== "peer") return null;
+  if (event.delivery_id === undefined && inbox.since !== null && event.seq <= inbox.since) return null;
   return matchesSubscriptionTarget(inbox.target, event) ? inbox : null;
 }
 
-function forumKey(event) {
-  return JSON.stringify([event.notify_peer, event.thread_id]);
-}
-
-// Project the timers from the ledger, not a second queue. Replaying a pending
-// entry restores its original deadline. A late note cannot postpone a due batch.
-function forumWindows(pending) {
-  const windows = new Map();
-  const running = new Set();
-  for (const [seq, wake] of pending) {
-    if (!wake.forum) continue;
-    const key = forumKey(wake.event);
-    if (wake.forum.phase === "Retained") continue;
-    if (wake.forum.phase !== "Waiting") {
-      running.add(key);
-      continue;
-    }
-    const { at } = wake.forum;
-    let window = windows.get(key);
-    if (!window) {
-      window = { first: at, due: at + FORUM_QUIET_MS, seqs: [] };
-      windows.set(key, window);
-    } else if (at < window.due) {
-      window.due = Math.min(window.first + FORUM_LIMIT_MS, at + FORUM_QUIET_MS);
-    }
-    window.seqs.push(seq);
-  }
-  for (const key of running) windows.delete(key);
-  return windows.values();
+function rememberSeq(cache, seq) {
+  cache.add(seq);
+  if (cache.size > MAX_DELIVERED_SEQS) cache.delete(cache.values().next().value);
 }
 
 /**
@@ -251,7 +227,7 @@ function forumWindows(pending) {
  * Overlapping waits own one wake until delivery or cancellation of its last owner.
  */
 function transitionLedger(state, d) {
-  const { active, pending, delivered, cancelled } = state;
+  const { active, pending, delivered, skipped, cancelled } = state;
   const key = nonEmptyString(d.key);
   const seq = validSeq(d.seq);
   switch (d.op) {
@@ -269,21 +245,23 @@ function transitionLedger(state, d) {
       break;
     }
     case "pending":
+    case "consume":
     case "delivered": {
       if (seq === null) return;
       const rec = active.get(key);
       if (d.op === "pending") {
-        if (delivered.has(seq) || (key && !rec)) return;
+        if (delivered.has(seq) || skipped.has(seq) || (key && !rec)) return;
         let wake = pending.get(seq);
         if (!wake) {
           if (!nonEmptyString(d.id) || d.event?.seq !== seq || typeof d.event.kind !== "string" ||
               !matchesSubscriptionTarget(rec?.target ?? { kind: "all" }, d.event)) return;
           wake = { phase: "Pending", id: d.id, event: d.event, keys: new Set() };
-          const inbox = validSeq(d.forumAt) !== null && forumInbox(active, d.event);
-          if (inbox) {
+          const inbox = forumInbox(active, d.event);
+          const at = validSeq(d.forumAt);
+          if (inbox && (at !== null || d.event.delivery_id !== undefined)) {
             // Give the inbox ownership without advancing its independent replay cursor.
             wake.keys.add(inbox.key);
-            wake.forum = { phase: "Waiting", at: d.forumAt };
+            wake.forum = { phase: "Waiting", at: at ?? 0 };
             // Only a fresh human message can resume this topic after interruption.
             for (const prior of pending.values()) {
               if (prior.forum?.phase === "Interrupted" && forumKey(prior.event) === forumKey(d.event)) {
@@ -294,31 +272,68 @@ function transitionLedger(state, d) {
           pending.set(seq, wake);
         }
         if (key) wake.keys.add(key);
-      } else {
+      } else if (d.op === "delivered") {
         pending.delete(seq);
-        delivered.add(seq);
-        if (delivered.size > MAX_DELIVERED_SEQS) delivered.delete(delivered.values().next().value);
+        rememberSeq(delivered, seq);
       }
-      // Legacy delivered entries and a later match on an already delivered seq also consume a wait.
+      // A delayed replay consumes a watch even if the inbox already resolved the attempt.
       if (rec?.once) active.delete(key);
       else if (rec) rec.lastSeq = maxSeq(rec.lastSeq, seq);
       break;
     }
     case "batch": {
-      // Persist Waiting -> Queued before Pi sees the message. A crash must not
-      // merge an in-flight batch with the next window on the same thread.
+      // Freeze membership before contacting the hub. A crash must not merge an
+      // in-flight pickup with the next window on the same thread.
       if (!nonEmptyString(d.id) || !Array.isArray(d.seqs) || !d.seqs.length) return;
       const wakes = d.seqs.map(n => pending.get(n));
       if (!wakes.every((w, i) => w?.forum?.phase === "Waiting" &&
           (i === 0 || d.seqs[i - 1] < d.seqs[i]) && forumKey(w.event) === forumKey(wakes[0].event))) return;
-      const batch = { phase: "Queued", id: d.id, seqs: d.seqs };
+      const ids = wakes.map(w => w.event.delivery_id).filter(id => id !== undefined);
+      const batch = ids.length
+        ? { phase: "AwaitingPickup", id: d.id, seqs: d.seqs, ids, due: 0, attempt: 0 }
+        : { phase: "Ready", id: d.id, seqs: d.seqs };
       for (const wake of wakes) wake.forum = batch;
       break;
     }
+    case "pickup": {
+      const batch = pending.get(seq)?.forum;
+      if (!batch || batch.id !== d.id || !["AwaitingPickup", "PickingUp"].includes(batch.phase) ||
+          !validPickup(batch.ids, d.accepted)) return;
+      const accepted = new Set(d.accepted);
+      const ready = { phase: "Ready", id: batch.id, seqs: [] };
+      for (const n of batch.seqs) {
+        const wake = pending.get(n);
+        if (wake?.forum !== batch) continue;
+        if (wake.event.delivery_id === undefined || accepted.has(wake.event.delivery_id)) {
+          ready.seqs.push(n);
+          wake.forum = ready;
+        } else {
+          pending.delete(n);
+          rememberSeq(skipped, n);
+        }
+      }
+      break;
+    }
+    // Volatile transitions. Restart retries an unknown outcome, never an unconfirmed wake.
+    case "start_pickup":
+      if (d.batch?.phase === "AwaitingPickup") d.batch.phase = "PickingUp";
+      break;
+    case "retry_pickup":
+      if (d.batch?.phase === "PickingUp") {
+        d.batch.phase = "AwaitingPickup";
+        d.batch.due = d.at + computeBackoffDelay(++d.batch.attempt, {
+          baseDelayMs: FORUM_QUIET_MS, maxDelayMs: FORUM_LIMIT_MS,
+        });
+      }
+      break;
+    case "queue":
+      if (d.batch?.phase === "Ready") d.batch.phase = "Queued";
+      break;
     case "reset": {
       const head = validSeq(d.head);
       if (head === null) return;
       delivered.clear();
+      skipped.clear();
       for (const rec of active.values()) {
         if (rec.since > head) rec.since = head;
         if (rec.lastSeq > head) rec.lastSeq = head;
@@ -364,11 +379,14 @@ function transitionLedger(state, d) {
 
 /** Fold the active branch only. A fork with a copied branch never inherits its parent's waits. */
 export function restoreSubscriptionLedger(entries, sessionId) {
-  const state = { active: new Map(), pending: new Map(), delivered: new Set(), cancelled: new Set(), cursor: null, release: null };
+  const state = {
+    active: new Map(), pending: new Map(), delivered: new Set(), skipped: new Set(),
+    cancelled: new Set(), cursor: null, release: null,
+  };
   for (const entry of Array.isArray(entries) ? entries : []) {
     if (entry?.type !== "custom" || entry.customType !== SUBSCRIPTION_ENTRY_TYPE) continue;
     const d = entry.data;
-    if (!d || d.sessionId !== sessionId || d.op === "request") continue;
+    if (!d || d.sessionId !== sessionId || ["request", "queue", "start_pickup", "retry_pickup"].includes(d.op)) continue;
     transitionLedger(state, d);
   }
   return state;
@@ -466,7 +484,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   let identityRecovery = null;
   let heartbeatTimer = null;
   let forumTimer = null;
-  const forumListening = typeof pi.sendMessage === "function";
+  let forumListening = false;
   let closed = false;
   let sessionStarted = false;
   let lastCtx = null;
@@ -682,6 +700,23 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
   };
 
+  const pickup = async (owner, batch, threadId) => {
+    try {
+      const receipt = await client.pickupNotifications(threadId, batch.ids);
+      if (ledger !== owner || !sessionStarted) return;
+      if (!validPickup(batch.ids, receipt?.accepted)) throw new Error("Invalid forum pickup response");
+      if (persist("pickup", { seq: batch.seqs[0], id: batch.id, accepted: receipt.accepted })) {
+        flushForum();
+        return;
+      }
+    } catch (err) {
+      if (ledger !== owner || !sessionStarted) return;
+      reportError(err);
+    }
+    transitionLedger(owner, { op: "retry_pickup", batch, at: nowMs() });
+    flushForum();
+  };
+
   const flushForum = () => {
     clearTimeout(forumTimer);
     forumTimer = null;
@@ -689,14 +724,29 @@ export default function registerPostboxExtension(pi, options = {}) {
     const now = nowMs();
     let next = Infinity;
     const ready = [];
-    for (const { due, seqs } of forumWindows(ledger.pending)) {
+    const { windows, batches } = forumSchedule(ledger.pending);
+    for (const { due, seqs } of windows) {
       if (due > now) {
         next = Math.min(next, due);
         continue;
       }
       seqs.sort((a, b) => a - b);
-      if (persist("batch", { id: randomUUID(), seqs })) ready.push(ledger.pending.get(seqs[0]));
-      else next = Math.min(next, now + FORUM_QUIET_MS); // Retry a failed session write without spinning.
+      if (persist("batch", { id: randomUUID(), seqs: seqs.slice(0, MAX_NOTIFICATION_IDS) })) {
+        const wake = ledger.pending.get(seqs[0]);
+        batches.set(wake.forum, wake);
+      } else next = Math.min(next, now + FORUM_QUIET_MS); // Retry a failed session write without spinning.
+    }
+    for (const [batch, wake] of batches) {
+      if (batch.phase === "Ready") {
+        transitionLedger(ledger, { op: "queue", batch });
+        ready.push(wake);
+      } else if (batch.phase === "AwaitingPickup" && forumListening && wake.event.notify_peer === client.peer) {
+        if (batch.due > now) next = Math.min(next, batch.due);
+        else {
+          transitionLedger(ledger, { op: "start_pickup", batch });
+          void pickup(ledger, batch, wake.event.thread_id);
+        }
+      }
     }
     if (next !== Infinity) {
       // A wall clock correction must not overflow Node's signed timer delay.
@@ -722,8 +772,8 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (rec?.auto && ev.kind !== "thread_state_changed" && seq <= rec.lastSeq) return;
     if (sub?.once) watcherIdToKey.delete(sub.id);
     options.onReply?.(ev, sub);
-    if (ledger.delivered.has(seq)) {
-      if (key) persist("delivered", { key, seq });
+    if (ledger.delivered.has(seq) || ledger.skipped.has(seq)) {
+      if (key) persist("consume", { key, seq });
       return;
     }
     if (ledger.pending.has(seq)) {
@@ -755,7 +805,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
       seen.add(id);
       const wake = ledger.pending.get(seq);
-      if (!wake || wake.forum?.phase === "Waiting") continue;
+      if (!wake || (wake.forum && !["Queued", "Interrupted", "Retained"].includes(wake.forum.phase))) continue;
       const expected = replyMessage(wake);
       if (id !== expected.details.id || m.content !== expected.content || seq !== expected.details.seq) continue;
       const seqs = expected.details.seqs;
@@ -856,6 +906,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     sessionId =
       typeof sm?.getSessionId === "function" ? (nonEmptyString(sm.getSessionId()) ?? null) : null;
     ledger = restoreSubscriptionLedger([], sessionId);
+    forumListening = false;
     if (sessionId !== null) {
       try {
         const entries =
@@ -863,10 +914,14 @@ export default function registerPostboxExtension(pi, options = {}) {
             ? sm.getBranch()
             : typeof sm.getEntries === "function"
               ? sm.getEntries()
-              : [];
+              : null;
         ledger = restoreSubscriptionLedger(entries, sessionId);
+        // A pickup promises recoverable dispatch, not just an in-memory queue.
+        forumListening = Array.isArray(entries) && typeof pi.appendEntry === "function" &&
+          typeof pi.sendMessage === "function" &&
+          (typeof sm.getSessionFile !== "function" || nonEmptyString(sm.getSessionFile()) !== null);
       } catch (err) {
-        if (typeof options.onError === "function") options.onError(err);
+        reportError(err);
       }
     }
     const { cursor, release } = ledger;
@@ -1014,11 +1069,9 @@ export default function registerPostboxExtension(pi, options = {}) {
         spec.since ??= head;
         if (persist("add", spec)) attachToWatcher(spec);
       }
-      const replay = new Map();
-      for (const wake of ledger.pending.values()) {
-        if (wake.forum?.phase !== "Waiting") replay.set(wake.forum?.id ?? wake.id, wake);
+      for (const wake of [...ledger.pending.values()]) {
+        if (!wake.forum) enqueue(wake);
       }
-      for (const wake of replay.values()) enqueue(wake);
       flushForum();
     }
     watcher.start();

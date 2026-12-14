@@ -456,6 +456,38 @@ test("restart retries the same pending pickup, ignores late results and replays 
   assert.equal(c.ledger().pending.size, 0);
 });
 
+test("a historical watch cannot bypass pickup for a reassigned attempt on this address", async t => {
+  const tick = clock(t);
+  const a = await open(t, [], peer, 5, () => ({ accepted: [] }));
+  for (const kind of ["thread", "human_thread"]) {
+    const watch = a.ext.subscribeReply({ target: { kind, ...topic }, since: 0 });
+    a.receive(note(4), false, watch.id);
+    tick(5_000);
+    await drain();
+    assert.equal(a.queue.length, 0);
+    assert.equal(a.calls.length, 1, "a late watch must reuse the terminal receipt");
+    assert.equal(a.ledger().pending.size, 0);
+  }
+  assert.equal(a.ledger().active.size, 1);
+  assert.deepEqual([...a.ledger().skipped], [4]);
+});
+
+test("a renamed session does not take an unconfirmed batch under its new address", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  a.receive(note(1));
+  await a.stop();
+  tick(6_000);
+  const b = await open(t, a.store, "worker@elsewhere");
+  await drain();
+  assert.equal(b.queue.length, 0);
+  assert.equal(b.calls.length, 0);
+  b.receive(note(2, { notify_peer: "worker@elsewhere" }));
+  tick(5_000);
+  await drain();
+  assert.deepEqual(b.queue.map(m => m.details.seqs), [[2]]);
+});
+
 test("all stale unblocks the next window, including a reroute back to the same inbox", async t => {
   const tick = clock(t);
   let finish;
@@ -515,13 +547,15 @@ test("SSE and peer replay of the same notification yield only one pending event"
     await hub.close();
   });
   hub.emit(reply(1));
-  await hooks.session_start({}, { mode: "rpc", sessionManager: { getSessionId: () => "s" } });
+  await hooks.session_start({}, { mode: "rpc", sessionManager: { getSessionId: () => "s", getBranch: () => store } });
   await waitUntil(() => hub.streams.size && hub.waitCalls.some(q => new URLSearchParams(q).get("peer") === peer));
   hub.emit(reply(2, { notify_peer: "other@desk" }));
-  hub.emit({ kind: "peer_message", seq: 3, to: peer, text: "barrier" });
+  hub.emit(note(3, { rerouted: true, actor: `team::${peer}` }));
+  hub.emit(note(4, { from: peer }));
+  hub.emit({ kind: "peer_message", seq: 5, to: peer, text: "barrier" });
   await waitUntil(() => seen.length > 0);
-  assert.deepEqual(seen.map(m => m.details.seq), [3]);
-  assert.deepEqual([...restoreSubscriptionLedger(store, "s").pending.keys()], [1, 3]);
+  assert.deepEqual(seen.map(m => m.details.seq), [5]);
+  assert.deepEqual([...restoreSubscriptionLedger(store, "s").pending.keys()], [1, 5]);
   assert.equal(ext.getWatcher().listSubscriptions().length, 1);
   assert.deepEqual(errors, []);
 });

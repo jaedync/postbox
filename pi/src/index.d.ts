@@ -28,10 +28,18 @@ export interface PendingWake {
   readonly keys: Set<string>;
   readonly forum?:
     | { readonly phase: "Waiting"; readonly at: number }
-    | { readonly phase: "Queued" | "Interrupted" | "Retained"; readonly id: string; readonly seqs: readonly number[] };
+    | {
+        readonly phase: "AwaitingPickup" | "PickingUp";
+        readonly id: string;
+        readonly seqs: readonly number[];
+        readonly ids: readonly string[];
+        readonly attempt: number;
+        readonly due: number;
+      }
+    | { readonly phase: "Ready" | "Queued" | "Interrupted" | "Retained"; readonly id: string; readonly seqs: readonly number[] };
 }
 
-/** Fold this session's subscription entries (ops add | pending | batch | delivered | reset | retire | cancel | cursor). Pure. */
+/** Fold this session's subscription entries (add | pending | batch | pickup | consume | delivered | reset | retire | cancel | cursor). Pure. */
 export function restoreSubscriptionLedger(
   entries: readonly unknown[],
   sessionId: string | null,
@@ -39,6 +47,7 @@ export function restoreSubscriptionLedger(
   active: Map<string, RestoredSubscription>;
   pending: Map<number, PendingWake>;
   delivered: Set<number>;
+  skipped: Set<number>;
   cancelled: Set<string>;
   cursor: string | null;
   release: { at: number; peer: string } | null;
