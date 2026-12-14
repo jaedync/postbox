@@ -225,7 +225,8 @@ function forumWindows(pending) {
   for (const [seq, wake] of pending) {
     if (!wake.forum) continue;
     const key = forumKey(wake.event);
-    if (wake.forum.phase === "Queued") {
+    if (wake.forum.phase === "Retained") continue;
+    if (wake.forum.phase !== "Waiting") {
       running.add(key);
       continue;
     }
@@ -283,6 +284,12 @@ function transitionLedger(state, d) {
             // Give the inbox ownership without advancing its independent replay cursor.
             wake.keys.add(inbox.key);
             wake.forum = { phase: "Waiting", at: d.forumAt };
+            // Only a fresh human message can resume this topic after interruption.
+            for (const prior of pending.values()) {
+              if (prior.forum?.phase === "Interrupted" && forumKey(prior.event) === forumKey(d.event)) {
+                prior.forum.phase = "Retained";
+              }
+            }
           }
           pending.set(seq, wake);
         }
@@ -319,6 +326,14 @@ function transitionLedger(state, d) {
       state.cursor = String(head);
       break;
     }
+    case "turn_end":
+      // Keep the interrupted message for recovery. It must not block a later
+      // human request, or trigger an automatic retry of an aborted turn.
+      for (const wake of pending.values()) {
+        if (wake.phase === "InTurn" && wake.forum?.phase === "Queued") wake.forum.phase = "Interrupted";
+        wake.phase = "Pending";
+      }
+      break;
     case "request":
       for (const [seq, wake] of pending) wake.phase = d.matches.has(seq) ? "InTurn" : "Pending";
       break;
@@ -647,7 +662,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const replyMessage = (wake) => {
-    const batch = wake.forum?.phase === "Queued" ? wake.forum : null;
+    const batch = wake.forum?.phase === "Waiting" ? null : wake.forum;
     // A crash can occur between two per-event completion records.
     const seqs = batch ? batch.seqs.filter(n => ledger.pending.get(n)?.forum === batch) : [wake.event.seq];
     return {
@@ -766,7 +781,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         }
       }
     }
-    transitionLedger(ledger, { op: "request", matches: new Set() });
+    transitionLedger(ledger, { op: "turn_end" });
     flushForum();
   });
 

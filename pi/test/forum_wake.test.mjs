@@ -254,6 +254,26 @@ test("a due window stays due while busy; a second window waits for the first mat
   assert.equal(a.ledger().pending.size, 0);
 });
 
+for (const result of ['aborted', 'error']) {
+  test('a later human message can wake a session after a turn ends with ' + result, async t => {
+    const tick = clock(t);
+    const a = await open(t);
+    a.receive(reply(1));
+    tick(5_000);
+    a.request(a.queue[0]);
+    a.end(result);
+    a.settled();
+    tick(30_000);
+    assert.equal(a.queue.length, 1, 'no automatic retry of the interrupted request');
+    a.receive(reply(2));
+    tick(5_000);
+    assert.deepEqual(a.queue.map(m => m.details.seqs), [[1], [2]]);
+    a.request(...a.queue);
+    a.end();
+    assert.deepEqual([...a.ledger().delivered], [1, 2]);
+  });
+}
+
 test("shutdown clears timers; restart preserves deadlines, queued membership, and per-event acknowledgements", async t => {
   const tick = clock(t);
   const a = await open(t);
