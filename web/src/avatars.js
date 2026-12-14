@@ -710,6 +710,62 @@ const FAMILY_RENDERERS = Object.freeze({
   monolith: renderMonolith,
 });
 
+// Keep the SVG in place: stacks, profile buttons and role cues retain their size
+// and semantics. Fetch one private PNG per visible identity, not one per post.
+let photos = new Map();
+
+function paintPhoto(svg, key) {
+  const entry = photos.get(key);
+  if (svg.hasAttribute?.('data-photo') && svg.getAttribute('data-photo') !== entry?.revision) {
+    svg.removeAttribute('data-photo');
+    svg.style.removeProperty('background-image');
+  }
+  if (!entry || svg.getAttribute('data-photo') === entry.revision) return;
+  entry.image ??= entry.load(entry.revision).then(async blob => {
+    if (photos.get(key) !== entry) return null;
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.src = url;
+    try {
+      await img.decode();
+      if (photos.get(key) !== entry) return null;
+      entry.url = url;
+      return url;
+    } finally {
+      if (!entry.url) URL.revokeObjectURL(url);
+    }
+  }).catch(() => {
+    // A failed image must leave the emblem visible. Retry on the next index read.
+    if (photos.get(key) === entry) {
+      photos.delete(key);
+      console.warn('Could not load a profile photo.');
+    }
+    return null;
+  });
+  void entry.image.then(url => {
+    if (!url || photos.get(key) !== entry) return;
+    svg.style.backgroundImage = `url("${url}")`;
+    svg.setAttribute('data-photo', entry.revision);
+  });
+}
+
+export function setAvatarPhotos(entries, load) {
+  const next = new Map();
+  for (const { via, handle, revision } of entries) {
+    if (!['human', 'agent'].includes(via) || !handle || !revision) continue;
+    const key = `${via}:${handle}`;
+    const old = photos.get(key);
+    next.set(key, old?.revision === revision ? old : { revision, load });
+  }
+  for (const [key, old] of photos) {
+    if (old.url && next.get(key) !== old) URL.revokeObjectURL(old.url);
+  }
+  photos = next;
+  for (const svg of document.querySelectorAll('.avatar[data-avatar-key]')) {
+    paintPhoto(svg, svg.getAttribute('data-avatar-key'));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Public Avatar Node Factory
 // ---------------------------------------------------------------------------
@@ -724,12 +780,14 @@ export function createAvatarNode(handle, via, size = 32) {
 
   const svg = svgEl("svg", {
     class: `avatar ${isHuman ? "avatar-human" : "avatar-agent"}`,
+    'data-avatar-key': `${via}:${handle}`,
     width: size,
     height: size,
     viewBox: "0 0 32 32",
     "aria-hidden": "true",
   });
 
+  paintPhoto(svg, `${via}:${handle}`);
   if (isHuman) {
     const sealFill = `var(--accent-fill, ${HUMAN_TONE.bg})`;
     const markFill = `var(--accent-on-fill, ${HUMAN_TONE.primary})`;

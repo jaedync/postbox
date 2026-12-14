@@ -1427,6 +1427,11 @@ a {
   flex: none;
 }
 
+.avatar[data-photo] { background-size: cover; }
+.avatar[data-photo] > * { visibility: hidden; }
+.avatar-human[data-photo] { border-radius: 50%; }
+.avatar-agent[data-photo] { border-radius: 22%; }
+
 /* Forum Stream */
 .forum-stream {
   display: flex;
@@ -4134,6 +4139,34 @@ mark.find-mark.is-current {
 .settings-card:first-child {
   padding-top: 0;
 }
+
+.photo-row, .photo-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.photo-actions { gap: 8px; }
+.photo-row canvas {
+  width: min(192px, 100%);
+  height: auto;
+  aspect-ratio: 1;
+  border-radius: var(--radius-sm);
+  cursor: move;
+  touch-action: none;
+  background: var(--bg-subtle);
+}
+.photo-adjust { flex: 1 1 200px; max-width: 320px; min-width: 0; }
+.photo-adjust input {
+  width: 100%;
+  min-height: var(--ctrl-h);
+  margin: 0;
+  accent-color: var(--accent-fill);
+}
+.photo-notice { margin: 8px 0 0; color: var(--fg-2); font-size: 13px; }
+.photo-notice:empty { display: none; }
+.photo-notice.is-error { color: var(--err-fg); }
 
 .settings-card:last-child {
   border-bottom: 0;

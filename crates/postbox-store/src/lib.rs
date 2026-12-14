@@ -22,6 +22,7 @@ pub mod artifacts;
 pub mod auth_settings;
 pub mod delivery;
 pub mod forum;
+pub mod profile_photos;
 pub mod trash;
 
 pub use rusqlite;

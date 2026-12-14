@@ -151,6 +151,7 @@ pub struct ThreadParticipant {
 pub fn init_forum_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(FORUM_SCHEMA)?;
     migrate_handles_activity_column(conn)?;
+    crate::profile_photos::init_schema(conn)?;
     Ok(())
 }
 
@@ -414,6 +415,7 @@ fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>,
     let mut tokens = HashSet::new();
     let direct_queries = [
         "SELECT DISTINCT principal_id FROM tokens",
+        "SELECT principal_id FROM profile_photos",
         "SELECT DISTINCT author FROM messages",
         "SELECT DISTINCT principal_id FROM message_reactions",
         "SELECT DISTINCT handle FROM message_reactions",
@@ -487,6 +489,7 @@ pub fn is_handle_unreferenced_on_conn(
     let mut stmt = conn.prepare_cached(
         "SELECT
             EXISTS(SELECT 1 FROM tokens WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM profile_photos WHERE principal_id = ?1)
          OR EXISTS(SELECT 1 FROM messages WHERE author = ?1 OR author = ?2)
          OR EXISTS(SELECT 1 FROM message_reactions WHERE principal_id = ?1 OR handle = ?2)
          OR EXISTS(SELECT 1 FROM thread_reads WHERE principal_id = ?1 OR handle = ?2)

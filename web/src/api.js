@@ -1682,6 +1682,26 @@ export function createApiClient({
         body: JSON.stringify(body),
       });
     },
+    listProfilePhotos() {
+      return requestJson('/api/profile-photos', { redirect: 'error' });
+    },
+    async getProfilePhoto(revision) {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(revision)) {
+        throw new Error('Invalid photo revision.');
+      }
+      const res = await doFetch(`${baseUrl}/api/profile-photos/${revision}`, {
+        method: 'GET', credentials: 'same-origin', headers: authHeaders(), redirect: 'error',
+      });
+      if (!res.ok) throw await parseErrorResponse(res);
+      if (res.headers.get('Content-Type') !== 'image/png') throw new Error('Expected a PNG.');
+      return res.blob();
+    },
+    changeProfilePhoto(viewer, image) {
+      return requestJson('/api/me/photo', {
+        method: image ? 'PUT' : 'DELETE', redirect: 'error', body: image,
+        headers: { 'Content-Type': 'image/png', 'X-Postbox-Photo-For': `${viewer.via}:${viewer.handle}` },
+      });
+    },
     async getMe() {
       try {
         return await requestJson("/api/me");

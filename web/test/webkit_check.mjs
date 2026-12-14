@@ -315,6 +315,12 @@ function startLiveMockServer(rootDir) {
           return;
         }
 
+        if (pathname === '/api/profile-photos') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[]');
+          return;
+        }
+
         if (pathname === "/api/peers") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify(state.peers));
@@ -1340,6 +1346,11 @@ function startFormPauseMockServer(rootDir) {
         if (pathname === "/api/me") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ principal_id: "owner", via: "human", handle: "owner" }));
+          return;
+        }
+        if (pathname === '/api/profile-photos') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[]');
           return;
         }
         if (pathname === "/api/peers") {

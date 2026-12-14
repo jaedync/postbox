@@ -18,6 +18,7 @@ import {
   tagProfileTrigger,
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
+import { createProfilePhotos } from './profile-photos.js';
 import { createForumDelivery, destination } from './forum-delivery.js';
 import { createReceiptTracker } from './forum-receipts.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
@@ -269,6 +270,7 @@ const api = createApiClient({
   onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
 });
 const forumReceipts = demoMode ? null : createReceiptTracker(api);
+const profilePhotos = demoMode ? null : createProfilePhotos(api);
 const keyGuard = createKeyGuard();
 
 let state = createInitialState({
@@ -759,7 +761,11 @@ function dispatch(action) {
 
   state = next;
 
-  if (action.type === "SYNC_AUTH_REQUIRED" || (prev.viewer && state.viewer?.handle !== prev.viewer.handle)) {
+  if (prev.view.tag === 'Settings' && state.view.tag !== 'Settings') profilePhotos?.leaveSettings();
+  if (action.type === 'SYNC_AUTH_REQUIRED') viewerReadSequence++;
+  if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer &&
+    (state.viewer?.handle !== prev.viewer.handle || state.viewer?.via !== prev.viewer.via))) {
+    profilePhotos?.clear();
     dropDrafts();
     forumDelivery?.clear();
     forumReceipts?.clear();
@@ -1210,12 +1216,18 @@ async function refreshPeers() {
   }
 }
 
+let viewerReadSequence = 0;
 async function refreshViewer() {
+  const sequence = ++viewerReadSequence;
   try {
     const viewer = await api.getMe();
-    if (viewer) dispatch({ type: "VIEWER_LOADED", viewer });
-  } catch {
-    // Non-fatal on older servers.
+    if (!viewer || sequence !== viewerReadSequence || state.sync.tag === 'AuthRequired') return;
+    dispatch({ type: 'VIEWER_LOADED', viewer });
+    void profilePhotos?.refresh(viewer);
+  } catch (error) {
+    if (sequence !== viewerReadSequence) return;
+    if (error?.status === 401 || error?.status === 403) profilePhotos?.clear();
+    else console.warn('Could not refresh the signed-in profile.');
   }
 }
 
@@ -3631,6 +3643,7 @@ function renderSettingsView() {
 
   // 1. Password
   const pwSection = el("section", "settings-card");
+  if (profilePhotos) wrap.prepend(profilePhotos.settings());
   pwSection.append(el("h3", "section-heading", "Password"));
 
   const pwWarning = el(
@@ -3971,6 +3984,8 @@ function renderSettingsView() {
     const clearBtn = el("button", "btn btn-quiet", "Clear");
     clearBtn.type = "button";
     clearBtn.addEventListener("click", () => {
+      profilePhotos?.clear();
+      viewerReadSequence++;
       saveStoredToken("");
       tokenInput.value = "";
       dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
@@ -3984,6 +3999,8 @@ function renderSettingsView() {
   tokenForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const nextToken = tokenInput.value.trim();
+    profilePhotos?.clear();
+    viewerReadSequence++;
     saveStoredToken(nextToken);
     dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
     if (!demoMode) {
@@ -4001,6 +4018,8 @@ function renderSettingsView() {
   signOutBtn.id = "settings-signout-btn";
   signOutBtn.addEventListener("click", async () => {
     signOutBtn.disabled = true;
+    profilePhotos?.clear();
+    viewerReadSequence++;
     try {
       await api.logout();
     } catch {
