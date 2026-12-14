@@ -1357,6 +1357,11 @@ async function refreshThreads({ withFleet = true } = {}) {
       pendingSseRefresh = true;
       return;
     }
+    // The live update can beat both the snooze response and the row animation.
+    // Leave the visited inbox post before selection advances, not on a cold link.
+    if (target && postLink.target === target && postLink.tag !== 'Waiting' &&
+        state.view.tag === 'Mail' && state.view.filter === 'inbox' &&
+        threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed')) leavePost();
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
     if (postLink.tag === 'Waiting' && !target) missingPost(null);

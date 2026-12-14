@@ -87,12 +87,27 @@ async function readerChecks() {
     history.resolve();
     await page.locator('[data-message-id="another-post-only"]').waitFor();
     assert.equal(await receipt.textContent(), '');
-    await page.keyboard.press('s');
+    // The hub publishes thread_updated before returning the command result.
+    // Let the list refresh complete first, as with a slow HTTP response.
+    await page.route(`**/api/threads/${topic.id}/command`, async route => {
+      const response = await route.fetch();
+      const refreshed = page.waitForRequest('**/api/trash');
+      mock.emitSse('thread_updated', { thread_id: topic.id, phase: 'snoozed' });
+      await refreshed;
+      await route.fulfill({ response });
+    });
+    const readNext = () => page.waitForResponse(`**/api/threads/${next.id}/read`).then(response => response.finished());
+    await Promise.all([readNext(), page.keyboard.press('s')]);
+    await page.getByText('Snoozed thread.', { exact: true }).waitFor();
     const nextForm = page.locator(`.forum-composer[data-thread-id="${next.id}"]`);
     await nextForm.waitFor();
     assert.equal(new URL(page.url()).hash, '', 'snoozing a linked post must clear its address');
-    await page.reload();
+    await Promise.all([readNext(), page.reload()]);
     await nextForm.waitFor();
+    // A deliberate new visit to the snoozed topic is still valid.
+    await page.goto(`${mock.url}/?visit=2#/thread/${topic.id}/post/post-only`);
+    await page.locator('#forum-stream .linked-post[data-message-id="post-only"]').waitFor();
+    assert.equal(new URL(page.url()).hash, `#/thread/${topic.id}/post/post-only`);
     assert.deepEqual(errors, []);
     console.log('Delayed viewer, pickup, roster change and linked snooze passed');
   } finally {
