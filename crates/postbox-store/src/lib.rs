@@ -259,6 +259,9 @@ pub struct StoredMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub thread_id: String,
+    /// The specific indexed post. A thread's title row has no message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
     pub title: String,
     pub snippet: String,
 }
@@ -419,6 +422,41 @@ fn normalize_scope(scope: &str) -> Result<(&'static str, &'static str), StoreErr
     }
 }
 
+// Older FTS rows have no message ID. Each thread inserted a title row first,
+// then one row per post, in the same transaction and order as messages. Use
+// insertion order, not timestamps, UUIDs or a match on possibly repeated text.
+fn migrate_search_posts(conn: &Connection) -> Result<(), StoreError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_posts')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.execute_batch(
+            "CREATE TABLE search_posts (
+                hit INTEGER PRIMARY KEY,
+                message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE
+             );
+             WITH indexed AS (
+                SELECT rowid AS hit, thread_id,
+                       row_number() OVER (PARTITION BY thread_id ORDER BY rowid) - 1 AS ordinal,
+                       count(*) OVER (PARTITION BY thread_id) - 1 AS total
+                FROM fts_search
+             ), posts AS (
+                SELECT id AS message_id, thread_id,
+                       row_number() OVER (PARTITION BY thread_id ORDER BY rowid) AS ordinal,
+                       count(*) OVER (PARTITION BY thread_id) AS total
+                FROM messages
+             )
+             INSERT INTO search_posts(hit, message_id)
+             SELECT hit, message_id FROM indexed JOIN posts USING(thread_id, ordinal, total);",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_tokens(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare("PRAGMA table_info(tokens)")?;
     let cols: Vec<String> = stmt
@@ -442,6 +480,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         session_history::init_schema(&conn)?;
+        migrate_search_posts(&conn)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
@@ -458,6 +497,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         session_history::init_schema(&conn)?;
+        migrate_search_posts(&conn)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
@@ -1021,6 +1061,10 @@ impl Store {
             "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, ?3)",
             params![thread_id, title, body],
         )?;
+        tx.execute(
+            "INSERT INTO search_posts(hit, message_id) VALUES(last_insert_rowid(), ?1)",
+            params![id],
+        )?;
         tx.commit()?;
 
         Ok(StoredMessage {
@@ -1348,8 +1392,10 @@ impl Store {
                  WHERE t.trashed_at IS NULL AND fts_search MATCH ?1
                  ORDER BY turn, hit DESC LIMIT ?2
              )
-             SELECT fts_search.thread_id, fts_search.title, snippet(fts_search, 2, '[', ']', '...', 16)
+             SELECT fts_search.thread_id, fts_search.title, snippet(fts_search, 2, '[', ']', '...', 16),
+                    search_posts.message_id
              FROM ranked CROSS JOIN fts_search ON fts_search.rowid = ranked.hit
+             LEFT JOIN search_posts ON search_posts.hit = ranked.hit
              WHERE fts_search MATCH ?1 ORDER BY ranked.turn, ranked.hit DESC",
         )?;
         let rows = stmt
@@ -1358,6 +1404,7 @@ impl Store {
                     thread_id: r.get(0)?,
                     title: r.get(1)?,
                     snippet: r.get(2)?,
+                    message_id: r.get(3)?,
                 })
             })
             .map_err(map_fts5_err)?;

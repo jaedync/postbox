@@ -22,6 +22,7 @@ import { createProfilePhotos } from './profile-photos.js';
 import { createForumDelivery, destination } from './forum-delivery.js';
 import { createReceiptTracker } from './forum-receipts.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
+import { isPostAddress, leavesPost, nextPostLink, parsePostHash, permitsRead, postHref, revealPost } from './post-links.js';
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
 import { createPaletteController } from "./palette.js";
@@ -285,10 +286,17 @@ let state = createInitialState({
 const artifactLoadsInFlight = new Set();
 const messagesLoadedFor = new Set();
 let highlightAgentTimer = null;
+const POST_UNAVAILABLE = 'Post unavailable.';
+let postLink = { tag: 'Idle' };
 let pendingDeepLink = parseDeepLink();
 let unsubscribeEvents = null;
 
 function parseDeepLink() {
+  if (isPostAddress(window.location.hash)) {
+    // Treat a malformed address like a missing post, not a request for the first row.
+    postLink = nextPostLink(postLink, { type: 'VISIT', target: parsePostHash(window.location.hash) });
+    return null;
+  }
   const qs = new URLSearchParams(window.location.search);
   const qArt = (qs.get("artifact") || "").trim();
   if (qArt) return { kind: "artifact", id: qArt };
@@ -308,7 +316,7 @@ function clearConsumedDeepLinkFromUrl() {
       url.searchParams.delete("artifact");
       changed = true;
     }
-    if (/^#\/?(?:thread|artifact)\/[A-Za-z0-9_-]{1,128}$/.test(url.hash || "")) {
+    if (isPostAddress(url.hash) || /^#\/?(?:thread|artifact)\/[A-Za-z0-9_-]{1,128}$/.test(url.hash || "")) {
       url.hash = "";
       changed = true;
     }
@@ -317,9 +325,37 @@ function clearConsumedDeepLinkFromUrl() {
       const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
       window.history.replaceState(null, "", nextUrl);
     }
-  } catch {
-    // Ignore history restrictions in sandboxed or non-standard environments.
+  } catch (error) {
+    console.warn('Could not clear the navigation URL.', error.name);
   }
+}
+
+function leavePost(clearUrl = true) {
+  if (postLink.tag === 'Idle') return;
+  postLink = nextPostLink(postLink, { type: 'LEAVE' });
+  mountedDetail?.stream.querySelector('.linked-post')?.classList.remove('linked-post');
+  if (clearUrl) clearConsumedDeepLinkFromUrl();
+}
+
+function missingPost(target) {
+  if (postLink.target !== target || postLink.tag === 'Missing') return;
+  postLink = nextPostLink(postLink, { type: 'MISSING', target });
+  dispatch({ type: 'NOTICE_ERROR', text: POST_UNAVAILABLE });
+}
+
+function syncLinkedPost(thread, resizing = false) {
+  const { tag, target } = postLink;
+  if (tag !== 'Opening' && tag !== 'Linked') return;
+  if (!mountedDetail || mountedDetail.threadId !== target.threadId || thread?.id !== target.threadId) return;
+  const article = mountedDetail.streamItemMap.get(`msg:${target.messageId}`);
+  if (tag === 'Linked' && article?.classList.contains('linked-post')) {
+    if (resizing) article.scrollIntoView({ block: 'start', behavior: 'instant' });
+    return;
+  }
+  if (!demoMode && !messagesLoadedFor.has(target.threadId)) return;
+  if (!article || mountedDetail.isTrashed) return missingPost(target);
+  postLink = nextPostLink(postLink, { type: 'REVEAL', target });
+  revealPost(article);
 }
 
 async function applyPendingDeepLink() {
@@ -347,7 +383,7 @@ async function applyPendingDeepLink() {
       }
     }
   }
-  if (!thread) return;
+  if (!thread || pendingDeepLink !== target || state.sync.tag === 'AuthRequired') return;
   pendingDeepLink = null;
   clearConsumedDeepLinkFromUrl();
   const filter = mailFilterOfThread(thread);
@@ -557,7 +593,7 @@ function buildPaletteCommands() {
 
   // A checked set owns the action even when the keyboard cursor is elsewhere.
   const bulk = isBulkSelecting(state);
-  const active = activeThreadOf(state);
+  const active = postLink.tag === 'Missing' ? null : activeThreadOf(state);
   const ids = bulk ? [...state.selectedIds] : active && active.trashed_at == null ? [active.id] : [];
   if (ids.length) {
     const key = JSON.stringify([bulk, ...ids]);
@@ -730,7 +766,17 @@ function saveScrollForState(s, next) {
 
 function dispatch(action) {
   const prev = state;
-  const next = reduce(state, action);
+  let next = reduce(state, action);
+
+  if (postLink.tag !== 'Idle') {
+    if (action.type === 'SYNC_AUTH_REQUIRED') {
+      postLink = nextPostLink(postLink, { type: 'AUTH' });
+      threadReadSequence++;
+    } else if (leavesPost(postLink, action, next.view !== prev.view)) {
+      if (postLink.tag === 'Missing' && next.notice.text === POST_UNAVAILABLE) next = reduce(next, { type: 'NOTICE_CLEAR' });
+      leavePost();
+    }
+  }
 
   // Live events advance the cursor even when nothing on screen changed.
   if (action.type === "SYNC_LIVE" && prev.sync.tag === "Live") {
@@ -821,7 +867,7 @@ function dispatch(action) {
   }
 
   const focused = document.activeElement;
-  const reading = viewChanged ? null : captureReading(dom.detailPane);
+  const reading = viewChanged ? null : captureReading(dom.detailPane, postLink.tag === 'Linked');
   render();
   finishReading(dom.detailPane, reading);
   if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
@@ -868,6 +914,8 @@ function dispatch(action) {
   if (state.view.tag === 'Agents') markSelectedConversationRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
+    if (postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
+    syncLinkedPost(active, action.type === 'VIEWPORT_CHANGED');
     void ensureThreadArtifact(active.id);
     if (!readingHistory(mountedDetail?.stream)) void markActiveThreadRead(active);
   }
@@ -925,7 +973,7 @@ async function loadNormalizedArtifact(artifactId) {
 
 function markSelectedConversationRead() {
   // A default desktop preview is not a deliberate visit.
-  if (!state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
+  if (postLink.tag !== 'Idle' || !state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
   const stream = dom.mainContent.querySelector('.agent-forum-stream');
   const id = stream?.dataset.threadId;
   if (!id || state.agentsSelectedConversation !== 'thread:' + id || readingHistory(stream)) return;
@@ -942,6 +990,7 @@ async function markActiveThreadRead(thread, conversation = null) {
   const stream = conversation ?? mountedDetail.stream;
   const post = conversation ? [...stream.querySelectorAll('[data-message-id]')].at(-1)
     : stream.querySelector('.forum-post:last-of-type');
+  if (!permitsRead(postLink, thread.id, lastId) || state.sync.tag === 'AuthRequired' || dom.detailPane.hidden) return;
   if (!post || post.dataset.messageId !== lastId) return;
   const frame = dom.detailPane.getBoundingClientRect();
   const body = post.querySelector('.forum-post-body, .agent-forum-post-body').getBoundingClientRect();
@@ -984,6 +1033,10 @@ async function ensureThreadArtifact(threadId) {
   let retryCurrent = false;
   try {
     const timelinePromise = needsMessages ? api.getThreadTimeline(threadId).catch(error => {
+      if (error?.status === 401 || error?.status === 403) {
+        dispatch({ type: 'SYNC_AUTH_REQUIRED' });
+        return null;
+      }
       dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
       return null;
     }) : Promise.resolve(null);
@@ -1015,7 +1068,8 @@ async function ensureThreadArtifact(threadId) {
     }
     if (latest.artifact_id && latest.artifact_id !== artifactId) return;
     if (!needsArtifact || (latest.artifact && latest.artifact !== current.artifact)) loaded = latest.artifact;
-    const timeline = acceptsTimeline(current, latest, response?.messages) ? response : null;
+    const timeline = (response?.thread_id == null || response.thread_id === threadId) &&
+      acceptsTimeline(current, latest, response?.messages) ? response : null;
     if (timeline) messagesLoadedFor.add(threadId);
     else if (response && current !== latest) retryCurrent = activeThreadOf(state)?.id === threadId;
     const hydratedMessages = timeline?.messages ?? null;
@@ -1051,6 +1105,11 @@ async function ensureThreadArtifact(threadId) {
   } finally {
     artifactLoadsInFlight.delete(threadId);
     if (retryCurrent) void ensureThreadArtifact(threadId);
+    else if (postLink.tag === 'Opening' && postLink.target.threadId === threadId) {
+      // A cached timeline can be identical, so no THREAD_UPSERT was necessary.
+      if (messagesLoadedFor.has(threadId)) syncLinkedPost(activeThreadOf(state));
+      else missingPost(postLink.target);
+    }
   }
 }
 
@@ -1263,16 +1322,33 @@ async function refreshActivity() {
 }
 
 async function refreshThreads({ withFleet = true } = {}) {
+  const sequence = ++threadReadSequence;
   try {
-    const sequence = ++threadReadSequence;
     const threads = await api.listThreads();
     if (sequence !== threadReadSequence) return;
+    const target = postLink.tag !== 'Missing' && postLink.target;
+    if (target && !threads.some(t => t.id === target.threadId)) {
+      // A link can outlive the first page of summaries. Recheck on live refresh
+      // so losing the reader's row cannot silently select a different thread.
+      const extra = await api.getThread(target.threadId);
+      if (sequence !== threadReadSequence) return;
+      if (postLink.target === target && extra?.id === target.threadId && extra.trashed_at == null) threads.push(extra);
+    }
     if (formSubmitsInFlight.size > 0) {
       pendingSseRefresh = true;
       return;
     }
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
+    if (postLink.tag === 'Waiting' && !target) missingPost(null);
+    if (target && postLink.target === target) {
+      if (!threads.some(t => t.id === target.threadId && t.trashed_at == null)) {
+        missingPost(target);
+      } else if (postLink.tag === 'Waiting' || activeThreadOf(state)?.id !== target.threadId) {
+        postLink = nextPostLink(postLink, { type: 'OPEN', target });
+        dispatch({ type: 'OPEN_THREAD', id: target.threadId, postVisit: true });
+      }
+    }
     if (!demoMode) {
       const completed = new Set(threads.filter(t => !isRequest(t)).map(t => t.id));
       void initPush({ api }).reconcile(completed);
@@ -1300,6 +1376,7 @@ async function refreshThreads({ withFleet = true } = {}) {
     void refreshPasswordStatus();
     void applyPendingDeepLink();
   } catch (err) {
+    if (sequence !== threadReadSequence) return;
     if (err?.status === 401 || err?.status === 403) {
       dispatch({ type: "SYNC_AUTH_REQUIRED" });
     } else if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
@@ -2046,7 +2123,7 @@ function renderThreadList(filter) {
     dom.listContent.append(threadListUl);
   }
 
-  const active = activeThreadOf(state);
+  const active = postLink.tag === 'Missing' ? null : activeThreadOf(state);
   const checkedSet = new Set(state.selectedIds);
   const isSelecting = filter !== "trash" && isBulkSelecting(state);
   threadListUl.classList.toggle("is-selecting", isSelecting);
@@ -2516,6 +2593,7 @@ function discussionMessages(thread) {
   if (!saved || thread.artifact.editing) return messages;
   // The current receipt already shows the latest answer. Preserve earlier edits and replies.
   const last = messages.findLastIndex(m => m.kind === "form_answer" && m.via === "human" && m.created_at === saved);
+  if (last >= 0 && thread.id === postLink.target?.threadId && messages[last].id === postLink.target.messageId) return messages;
   return last < 0 ? messages : messages.filter((_, index) => index !== last);
 }
 
@@ -2568,14 +2646,16 @@ function renderMessagePostNode(m, { threadId, isTrashed, onToggleReaction }) {
 
   main.append(head, bodyNode, foot);
   post.append(main);
+  post._bodyText = m.body;
   post._ageNode = ageNode;
   post._footNode = foot;
   return post;
 }
 
-function fillMessagePostFoot(foot, m, { isTrashed, onToggleReaction }) {
+function fillMessagePostFoot(foot, m, { threadId, isTrashed, onToggleReaction }) {
   const children = [
     buildReactionBar({
+      post: { threadId, messageId: m.id },
       reactions: m.reactions || [],
       readOnly: isTrashed,
       onToggleReaction: isTrashed ? null : (emoji) => onToggleReaction(m.id, emoji),
@@ -2672,12 +2752,16 @@ function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTr
       node.dataset.timelineKey = item.key;
       itemMap.set(item.key, node);
     } else if (item.kind === "message") {
+      if (node._bodyText !== item.data.body) {
+        node.querySelector('.forum-post-body').replaceChildren(renderMarkdownFragment(item.data.body));
+        node._bodyText = item.data.body;
+      }
       const nextAge = formatAge(item.data.created_at);
       if (node._ageNode) setText(node._ageNode, nextAge);
       const nextFootSig = messageFooterSig(item.data, isTrashed);
       if (node.dataset.footerSig !== nextFootSig) {
         node.dataset.footerSig = nextFootSig;
-        fillMessagePostFoot(node._footNode, item.data, { isTrashed, onToggleReaction });
+        fillMessagePostFoot(node._footNode, item.data, { threadId: thread.id, isTrashed, onToggleReaction });
       }
     }
 
@@ -3167,7 +3251,7 @@ function renderWorkspaceQueueOrThread() {
   const wide = isWideViewport();
   const filter = activeMailFilter(state);
   const list = visibleThreads(state);
-  const active = activeThreadOf(state);
+  const active = postLink.tag === 'Missing' ? null : activeThreadOf(state);
   const hasHeldThread = Boolean(heldThreadId(state) && active);
   const inboxZero =
     filter === "inbox" &&
@@ -3282,10 +3366,21 @@ function patchSearchResults(resultsBox, view) {
   }
   const nodes = [];
   for (const hit of view.results) {
-    const btn = el("button", "search-hit");
-    btn.type = "button";
+    const href = postHref({ threadId: hit.thread_id, messageId: hit.message_id }, window.location.href);
+    const btn = el(href ? 'a' : 'button', 'search-hit');
+    if (href) {
+      btn.href = href;
+      btn.addEventListener('click', event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        // Keep this Search visit alive, even if the app URL has transient parameters.
+        window.location.hash = btn.hash;
+      });
+    } else {
+      btn.type = 'button';
+      btn.addEventListener('click', () => dispatch({ type: 'OPEN_THREAD', id: hit.thread_id }));
+    }
     btn.append(el("strong", null, hit.title), el("span", "thread-summary", hit.snippet || ""));
-    btn.addEventListener("click", () => dispatch({ type: "OPEN_THREAD", id: hit.thread_id, split: isWideViewport() }));
     nodes.push(btn);
   }
   resultsBox.replaceChildren(...nodes);
@@ -4252,6 +4347,8 @@ window.addEventListener("keydown", (e) => {
     inEditable,
   });
 
+  if (postLink.tag === 'Missing' && !isBulkSelecting(state) &&
+      ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
   if (action?.type === "TRASH_REQUEST") {
     const check = keyGuard.canRunDestructive({ repeat: e.repeat });
     if (!check.allowed) {
@@ -4296,12 +4393,20 @@ darkMedia.addEventListener("change", () => {
 });
 
 window.addEventListener("hashchange", () => {
+  if (postLink.tag === 'Missing' && state.notice.text === POST_UNAVAILABLE) dispatch({ type: 'NOTICE_CLEAR' });
+  leavePost(false);
   pendingDeepLink = parseDeepLink();
-  if (pendingDeepLink) void refreshThreads();
+  if (pendingDeepLink || postLink.tag === 'Waiting') void refreshThreads();
 });
 
 
-dom.detailPane.addEventListener('scroll', () => {
+dom.detailPane.addEventListener('scroll', event => {
+  const stream = mountedDetail?.stream;
+  if (postLink.tag === 'Linked' && event.target === stream &&
+      stream.scrollHeight - stream.clientHeight - stream.scrollTop <= 2) {
+    const article = stream.querySelector('.linked-post');
+    if (article && article.getBoundingClientRect().bottom <= stream.getBoundingClientRect().top) leavePost();
+  }
   resumeAtLatest(dom.detailPane);
   if (state.view.tag === 'Agents') markSelectedConversationRead();
   if (mountedDetail && !readingHistory(mountedDetail.stream)) {

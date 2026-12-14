@@ -2,6 +2,8 @@
 // All view, mail filter, agents mode, calm watercolor, sync, palette, afterSend, and notice lifecycles use tagged unions.
 
 
+import { validLinkId } from './post-links.js';
+
 export const MAIL_FILTERS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
 export const HUMAN_BUCKETS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
 export const AGENT_BUCKETS = Object.freeze(["working", "waiting_agent"]);
@@ -840,7 +842,8 @@ export function reduce(state, action) {
       if (action.type === "SEARCH_FAILED") {
         return { ...state, view: { tag, query, phase: "Failed", error: String(action.error || "Search failed.") } };
       }
-      const validHit = (hit) => typeof hit?.thread_id === "string" && hit.thread_id.trim() &&
+      const validHit = (hit) => validLinkId(hit?.thread_id) &&
+        (hit.message_id == null || validLinkId(hit.message_id)) &&
         typeof hit.title === "string" && (hit.snippet == null || typeof hit.snippet === "string");
       if (!Array.isArray(action.results) || !action.results.every(validHit)) {
         return { ...state, view: { tag, query, phase: "Failed", error: "Invalid search results." } };

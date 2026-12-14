@@ -272,10 +272,9 @@
           })
           .then(function (res) {
             if (res.ok) {
-              // Rely strictly on the HttpOnly session cookie set by /api/auth/login.
-              window.location.replace(
-                window.location.pathname + window.location.search + window.location.hash
-              );
+              // Fetch the shell with the new session cookie. Replacing a URL with
+              // the same fragment can stay on this sign-in document in WebKit.
+              window.location.reload();
               return;
             }
             if (res.status === 429) {

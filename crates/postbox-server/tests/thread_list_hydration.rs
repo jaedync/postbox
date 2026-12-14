@@ -103,6 +103,32 @@ async fn concurrent_replies_have_the_same_timeline_and_journal_order() {
 }
 
 #[tokio::test]
+async fn search_links_to_one_live_thread_without_marking_it_read() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store.issue_token(&Principal::Human { id: "owner".into() }, "h", 1).unwrap();
+    let agent = Principal::Agent { id: "writer".into() };
+    let topic = store.create_thread("guide", "Guide", Store::target_any(), [], 1).unwrap();
+    let first = store.append_message(&topic.id, &agent, "comment", "Unique", 1).unwrap();
+    store.append_message(&topic.id, &agent, "comment", "Final", 2).unwrap();
+    let app = router(AppState::new(store));
+    let path = format!("/api/threads/{}", topic.id);
+    let (status, _) = call(&app, "GET", &path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, hits) = call(&app, "GET", "/api/search?q=Unique", Some(&human), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hits[0]["message_id"], first.id);
+    let (status, summary) = call(&app, "GET", &path, Some(&human), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["id"], topic.id);
+    assert_eq!(summary["message_count"], 2);
+    assert_eq!(summary["unread_for_human"], true);
+    let (status, _) = call(&app, "POST", &format!("{path}/trash"), Some(&human), None).await;
+    assert!(status.is_success());
+    let (status, _) = call(&app, "GET", &path, Some(&human), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn thread_creation_reports_only_the_opening_author_when_there_is_a_post() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let token = store.issue_token(&Principal::Human { id: "owner".into() }, "h", 1).unwrap();

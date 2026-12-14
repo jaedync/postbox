@@ -1293,6 +1293,17 @@ async fn list_messages(
     Ok(Json(messages))
 }
 
+async fn thread_summary(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ThreadSummary>, (StatusCode, String)> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store.get_thread(&id).map(Json).map_err(map_store_err)
+}
+
 async fn search_threads(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
@@ -1358,6 +1369,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/threads/{id}/messages",
             get(list_messages).post(post_message),
         )
+        .route("/api/threads/{id}", get(thread_summary))
         .route("/api/search", get(search_threads))
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))

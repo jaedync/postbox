@@ -41,11 +41,11 @@ function showLatest(pane, stream) {
   }
 }
 
-export function captureReading(pane) {
+export function captureReading(pane, holdPost = false) {
   const stream = pane.querySelector(streams);
   if (!stream || pane.hidden) return null;
   const frame = scroller(pane, stream);
-  const following = atLatest(pane, stream);
+  const following = !holdPost && atLatest(pane, stream);
   const top = frame.getBoundingClientRect().top;
   let anchor = null;
   if (!following) {

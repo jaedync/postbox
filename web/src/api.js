@@ -971,6 +971,9 @@ export function createApiClient({
         topic.following = following;
         return {following};
       },
+      async getThread(id) {
+        return structuredClone(db.threads.find(t => t.id === id) ?? null);
+      },
       async listTrash() {
         return {
           threads: structuredClone(db.trashedThreads),
@@ -1464,14 +1467,14 @@ export function createApiClient({
       async search(query) {
         const q = String(query || "").trim().toLowerCase();
         if (!q) return [];
-        return db.threads
-          .filter(
-            (t) =>
-              t.title.toLowerCase().includes(q) ||
-              (t.summary || "").toLowerCase().includes(q) ||
-              (t.artifact?.markdown || "").toLowerCase().includes(q),
-          )
-          .map((t) => ({ thread_id: t.id, title: t.title, snippet: t.summary || "" }));
+        return db.threads.flatMap(t => {
+          const hits = (t.messages || []).filter(m => m.body?.toLowerCase().includes(q));
+          if (hits.length) return hits.reverse().map(m => ({
+            thread_id: t.id, message_id: m.id, title: t.title, snippet: m.body,
+          }));
+          return [t.title, t.summary, t.artifact?.markdown].some(text => text?.toLowerCase().includes(q))
+            ? [{ thread_id: t.id, title: t.title, snippet: t.summary || "" }] : [];
+        });
       },
       subscribeEvents({ onConnecting, onLive }) {
         onConnecting?.();
@@ -1552,6 +1555,14 @@ export function createApiClient({
       return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/follow', {
         method:'POST', body:JSON.stringify({following}),
       });
+    },
+    async getThread(id) {
+      try {
+        return await requestJson(`/api/threads/${encodeURIComponent(id)}`);
+      } catch (error) {
+        if (error?.status === 404 || error?.status === 405) return null;
+        throw error;
+      }
     },
     async listTrash() {
       try {

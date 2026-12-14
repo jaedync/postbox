@@ -4,6 +4,7 @@
 import { createAvatarNode } from "./avatars.js";
 import { TOPIC_FILTERS } from './state.js';
 import { byTime, newestFirst } from "./forum-reading.js";
+import { copyPostAction, postHref, showPostMenu } from './post-links.js';
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
 import { bindReply, canReplyToThread } from "./decisions.js";
@@ -91,7 +92,7 @@ export function buildPostAuthor(handle, via, nameClass) {
   return button;
 }
 
-export function createReactionSmileyIcon() {
+export function createReactionSmileyIcon(more = false) {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("width", "16");
   svg.setAttribute("height", "16");
@@ -105,6 +106,10 @@ export function createReactionSmileyIcon() {
     return n;
   };
 
+  if (more) {
+    for (const cx of [3, 10, 17]) svg.append(mk('circle', { cx, cy: 10, r: 1.8, fill: 'currentColor' }));
+    return svg;
+  }
   svg.append(
     // Open circle face arc leaving clean room for the top-right + badge
     mk("path", {
@@ -142,6 +147,7 @@ export function createReactionSmileyIcon() {
  * true floating popover emoji picker that never shifts sibling layout.
  */
 export function buildReactionBar({
+  post = null,
   reactions = [],
   readOnly = false,
   onToggleReaction = null,
@@ -174,10 +180,12 @@ export function buildReactionBar({
     const anchor = el("div", "reaction-picker-anchor");
     const triggerBtn = el("button", "reaction-trigger-btn");
     triggerBtn.type = "button";
-    triggerBtn.setAttribute("aria-label", "Add reaction");
+    const url = post && globalThis.location?.href ? postHref(post, location.href) : null;
+    triggerBtn.title = url ? 'Post actions' : 'Add reaction';
+    triggerBtn.setAttribute('aria-label', triggerBtn.title);
     triggerBtn.setAttribute("aria-haspopup", "true");
     triggerBtn.setAttribute("aria-expanded", "false");
-    triggerBtn.append(createReactionSmileyIcon());
+    triggerBtn.append(createReactionSmileyIcon(Boolean(url)));
     bylineVisibility?.observe(triggerBtn);
 
     let openPicker = null;
@@ -209,7 +217,7 @@ export function buildReactionBar({
 
       const picker = el("div", "reaction-picker");
       picker.setAttribute("role", "group");
-      picker.setAttribute("aria-label", "Choose reaction");
+      picker.setAttribute('aria-label', url ? 'Post actions' : 'Choose reaction');
 
       for (const item of QUICK_REACTIONS) {
         const choice = el("button", "reaction-choice", item.emoji);
@@ -224,6 +232,10 @@ export function buildReactionBar({
         picker.append(choice);
       }
 
+      if (url) {
+        picker.classList.add('post-menu');
+        picker.append(copyPostAction(url));
+      }
       anchor.append(picker);
       openPicker = picker;
       triggerBtn.classList?.add?.("is-open");
@@ -231,7 +243,9 @@ export function buildReactionBar({
       activeReactionPickerCloser = closePicker;
 
       // Clamp popover horizontally if near viewport edge so it never overflows.
-      if (typeof window !== "undefined" && typeof picker.getBoundingClientRect === "function") {
+      if (url && picker.showPopover) {
+        showPostMenu(picker, triggerBtn);
+      } else if (typeof window !== "undefined" && typeof picker.getBoundingClientRect === "function") {
         const rect = picker.getBoundingClientRect();
         if (rect.right > window.innerWidth - 12) {
           picker.classList?.add?.("is-align-right");
@@ -257,9 +271,12 @@ export function buildReactionBar({
         };
         document.addEventListener("pointerdown", onDocPointerDown, true);
         document.addEventListener("keydown", onDocKeyDown, true);
+        const onScroll = e => { if (e.target.contains?.(triggerBtn)) closePicker(); };
+        if (url) document.addEventListener('scroll', onScroll, true);
         outsideCleanup = () => {
           document.removeEventListener("pointerdown", onDocPointerDown, true);
           document.removeEventListener("keydown", onDocKeyDown, true);
+          if (url) document.removeEventListener('scroll', onScroll, true);
         };
       }
     });
@@ -1414,6 +1431,7 @@ function renderForumMessagePost(entry, { threadId, onToggleReaction }) {
     if (reactions.length > 0 || canReact) {
       foot.append(
         buildReactionBar({
+          post: { threadId, messageId: msg.id },
           reactions,
           readOnly: !canReact,
           onToggleReaction: canReact
