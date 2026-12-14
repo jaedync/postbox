@@ -8,6 +8,89 @@ const { webkit, devices } = await loadPlaywright();
 const root = fileURLToPath(new URL('../', import.meta.url));
 const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER, headless: true });
 
+// Hold identity and timeline reads separately. A receipt can arrive before either
+// comment, and a live session can later take over the original wire address.
+async function readerChecks() {
+  const data = makeTouchData();
+  const [topic, next] = data.threads;
+  const peer = { handle: 'designer', address: 'designer@lab', status: 'online', forum_listening: true };
+  data.peers = [peer];
+  const timeline = data.timelines[topic.id];
+  timeline.participants = topic.participants = ['designer','replacement'].map(handle => ({ handle, via: 'agent' }));
+  const post = (id, n) => ({ id, body: id, created_at: 100 + n, author_handle: 'reader', via: 'human', kind: 'comment' });
+  timeline.messages = [post('addressed', 0), post('post-only', 1)];
+  topic.message_count = timeline.messages.length;
+  data.artifacts[topic.id].revision.body_text = 'Review';
+  const photos = ['reader','owner'].map((handle, i) => ({ handle, via: 'human', revision: `00000000-0000-7000-8000-00000000000${i}` }));
+  const pickup = { thread_id: topic.id, message_id: 'addressed', delivery_id: 'initial', notify_peer: peer.address,
+    status: 'picked_up', requested_at: 100, picked_up_at: 101 };
+  const mock = await startUxMockServer(root, data);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const viewer = Promise.withResolvers(), history = Promise.withResolvers();
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  try {
+    await page.route('**/api/me', async route => {
+      await viewer.promise;
+      await route.fulfill({ json: { handle: 'reader', via: 'human', principal_id: 'reader' } });
+    });
+    await page.route('**/api/profile-photos', route => route.fulfill({ json: photos }));
+    await page.route('**/api/profile-photos/*', route => route.fulfill({ path: root + 'favicon-32.png', contentType: 'image/png' }));
+    await page.route(`**/api/threads/${topic.id}/timeline`, async route => {
+      await history.promise;
+      await route.fulfill({ json: timeline });
+    });
+    const notifications = `**/api/threads/${topic.id}/notifications`;
+    await page.route(notifications, route => route.fulfill({ json: [pickup] }));
+    // Retry provides a deterministic signal that the receipt rendered, even when empty.
+    await page.route(notifications, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await page.goto(`${mock.url}/#/thread/${topic.id}/post/post-only`);
+    const input = page.locator('.forum-composer textarea');
+    await input.fill('Keep this draft');
+    const profiles = page.locator('#sidebar-owner-btn, .forum-composer > [data-profile-handle]');
+    assert.equal(await profiles.locator('[data-avatar-key="human:owner"]').count(), 0, 'no owner fallback before the viewer loads');
+    viewer.resolve();
+    await page.locator('#sidebar-owner-btn [data-photo]').waitFor({ state: 'attached' });
+    assert.deepEqual(await profiles.evaluateAll(nodes => nodes.map(n => n.dataset.profileHandle)), ['reader', 'reader']);
+    await page.locator(`.forum-composer [data-avatar-key="human:reader"][data-photo="${photos[0].revision}"]`).waitFor();
+    assert.equal(await input.inputValue(), 'Keep this draft');
+    assert.ok(await input.evaluate(el => el === document.activeElement));
+    const receipt = page.locator('.forum-receipt');
+    const retry = receipt.getByRole('button', { name: 'Check again' });
+    await retry.click();
+    await retry.waitFor({ state: 'detached' });
+    assert.equal(await page.locator('#forum-stream article').count(), 0);
+    assert.equal(await receipt.textContent(), '', 'no historical pickup before hydration');
+    history.resolve();
+    await page.locator('#forum-stream .linked-post[data-message-id="post-only"]').waitFor();
+    assert.equal(await receipt.textContent(), '', 'post-only cannot inherit a receipt');
+    await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+    timeline.messages.push(post('new-addressed', 2));
+    topic.message_count++;
+    Object.assign(pickup, { message_id: 'new-addressed', delivery_id: 'next' });
+    mock.emitSse('thread_reply', { thread_id: topic.id, notify_peer: peer.address });
+    await page.getByText('Picked up by designer', { exact: true }).waitFor();
+    peer.handle = 'replacement';
+    mock.emitSse('peer_updated', { address: peer.address, handle: peer.handle });
+    await page.locator('.forum-recipient option').filter({ hasText: 'Notify replacement' }).waitFor({ state: 'attached' });
+    assert.match(await receipt.textContent(), /^Picked up by designer(@lab)?$/);
+    await page.keyboard.press('s');
+    const nextForm = page.locator(`.forum-composer[data-thread-id="${next.id}"]`);
+    await nextForm.waitFor();
+    assert.equal(new URL(page.url()).hash, '', 'snoozing a linked post must clear its address');
+    await page.reload();
+    await nextForm.waitFor();
+    assert.deepEqual(errors, []);
+    console.log('Delayed viewer, pickup, roster change and linked snooze passed');
+  } finally {
+    viewer.resolve();
+    history.resolve();
+    await page.close();
+    mock.closeAll();
+  }
+}
+
 async function run(name, options, signIn) {
   const data = makeTouchData();
   const [topic] = data.threads;
@@ -161,12 +244,26 @@ async function run(name, options, signIn) {
     reads.length = 0;
     const short = data.threads[1];
     const shortPosts = data.timelines[short.id].messages;
-    shortPosts.push({ ...shortPosts[0], id: 'latest', created_at: shortPosts[0].created_at + 1 });
+    shortPosts[0].body = 'Earlier';
+    shortPosts.push({ ...shortPosts[0], id: 'latest', body: 'Later', created_at: shortPosts[0].created_at + 1 });
     short.message_count = shortPosts.length;
     await page.goto(`${mock.url}/?short=1#/thread/${short.id}/post/post-0`);
     await visible('post-0');
     await page.waitForSelector('[data-sync="live"]', { state: 'attached' });
     assert.deepEqual(reads, [], 'showing the end of a short discussion beside a link must not send a receipt');
+    shortPosts.push({ ...shortPosts.at(-1), id: 'fresh', body: 'Live', created_at: shortPosts.at(-1).created_at + 1 });
+    short.message_count++;
+    short.unread_for_human = true;
+    mock.emitSse('thread_reply', { thread_id: short.id });
+    const catchUp = page.getByRole('button', { name: '1 new post', exact: true });
+    await catchUp.waitFor();
+    if (!phone) assert.ok(await page.locator('#forum-stream').evaluate(el => el.scrollHeight === el.clientHeight));
+    assert.deepEqual(reads, [], 'do not read the live tail before the explicit jump');
+    await Promise.all([page.waitForRequest(`**/api/threads/${short.id}/read`), catchUp.tap()]);
+    await catchUp.waitFor({ state: 'detached' });
+    assert.equal(new URL(page.url()).hash, '', 'explicit catch-up leaves the earlier post');
+    await page.locator('#forum-stream .linked-post').waitFor({ state: 'detached' });
+    assert.deepEqual(reads, [[`/api/threads/${short.id}/read`, 'fresh']]);
     await page.goto(mock.url + '/?plain=1');
     if (options.viewport.width < 1024) await page.locator('.thread-row[data-thread-id="review-0"] .thread-row-main').tap();
     await page.locator('#forum-stream [data-message-id="tail"]').waitFor({ state: 'attached' });
@@ -185,6 +282,7 @@ async function run(name, options, signIn) {
 try {
   await run('iPad split', { ...devices['iPad Pro 11'], viewport: { width: 1024, height: 1366 } }, false);
   await run('iPhone', devices['iPhone 15'], true);
+  await readerChecks();
 } finally {
   await browser.close();
 }

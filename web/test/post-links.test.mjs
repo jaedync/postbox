@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialState, reduce } from '../src/state.js';
-import { parsePostHash, postHref, nextPostLink, permitsRead } from '../src/post-links.js';
+import { parsePostHash, postHref, nextPostLink, permitsRead, leavesPost } from '../src/post-links.js';
 
 const first = { threadId: 'topic-1', messageId: 'item_A' };
 const second = { threadId: 'topic-2', messageId: 'item_A' };
@@ -25,6 +25,14 @@ test('search accepts old thread-only hits but rejects malformed post coordinates
     const results = [{ thread_id: 't', title: 'Result', message_id }];
     assert.equal(reduce(state, { type: 'SEARCH_RESULTS_LOADED', requestId: 2, results }).view.phase, phase);
   }
+});
+
+test('only snoozing the linked thread consumes its post address', () => {
+  const link = { tag: 'Linked', target: first };
+  const snooze = { type: 'THREAD_PHASE_CHANGED', id: first.threadId, state: { phase: 'snoozed' } };
+  assert.equal(leavesPost(link, { ...snooze, id: second.threadId }, false), false);
+  assert.equal(leavesPost(link, { ...snooze, state: { phase: 'working' } }, false), false);
+  assert.equal(leavesPost(link, snooze, false), true);
 });
 
 test('link transitions never acknowledge a fallback thread or a different latest post', () => {

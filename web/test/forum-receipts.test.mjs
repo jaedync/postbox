@@ -20,7 +20,7 @@ test('the receipt distinguishes a request from confirmed pickup and groups only 
   assert.equal(offline.tag,'Missed');
   assert.equal(offline.backup.address,'proof@desk');
   assert.deepEqual(offline.ids,['d3','d1']);
-  assert.equal(receiptView(loaded([row(1,'lead@desk',true)]),[],500).tag,'PickedUp');
+  assert.equal(receiptView(loaded([row(1,'lead@desk',true)]),[],500,'m1').tag,'PickedUp');
   assert.equal(receiptView(loaded([]),[],500).tag,'Empty');
 });
 
@@ -44,10 +44,12 @@ test('one newly picked up post cannot hide an older missed request', () => {
   assert.equal(view.to,'lead@desk');
 });
 
-test('a newer unaddressed post cannot inherit an earlier pickup', () => {
+test('a pickup needs a known latest comment, including while a new timeline loads', () => {
   const state = loaded([row(1,'lead@desk',true)]);
+  assert.equal(receiptView(state,live,111).tag,'Empty');
   assert.equal(receiptView(state,live,112,'m1').tag,'PickedUp');
-  assert.equal(receiptView(state,live,113,'post-only').tag,'Empty');
+  assert.equal(receiptView(state,live,113,undefined).tag,'Empty');
+  assert.equal(receiptView(state,live,114,'post-only').tag,'Empty');
   assert.equal(receiptView(loaded([row(1)]),live,158,'post-only').tag,'Missed');
 });
 
@@ -61,7 +63,7 @@ test('a lost reroute race requires a fresh receipt, not a duplicate send', () =>
   const conflict=receiptState(pending,{type:'failed'});
   assert.equal(receiptView(conflict,live,200).tag,'Failed');
   const current=receiptState(conflict,{type:'listed',records:[row(7,'lead@desk',true)]});
-  assert.equal(receiptView(current,live,200).tag,'PickedUp');
+  assert.equal(receiptView(current,live,200,'m7').tag,'PickedUp');
 });
 
 test('only outstanding ids for one address can enter a recovery request', () => {
@@ -69,7 +71,7 @@ test('only outstanding ids for one address can enter a recovery request', () => 
   const random = n => (seed=(Math.imul(seed,1664525)+1013904223)>>>0)%n;
   for (let i=0;i<2048;i++) {
     const records=Array.from({length:random(20)},(_,n)=>row(n,'agent'+random(5)+'@desk',random(3)===0));
-    const view=receiptView(loaded(records),live,999);
+    const view=receiptView(loaded(records),live,999,records.at(-1)?.message_id);
     const open=records.filter(r=>r.status==='waiting');
     if (!open.length) {assert.equal(view.tag,records.length?'PickedUp':'Empty');continue;}
     assert.equal(view.tag,'Missed');
