@@ -2,6 +2,7 @@
 // Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
+import { TOPIC_FILTERS } from './state.js';
 import { byTime, newestFirst } from "./forum-reading.js";
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
@@ -2258,6 +2259,18 @@ function renderForumTopicStage(
   );
   postCountEl.hidden = topic.postCount <= 0;
   headActions.append(postCountEl);
+  let follow;
+  if (topic.threadId && callbacks.onFollowTopic) {
+    follow = el('button','btn btn-quiet follow-topic');
+    follow.type = 'button';
+    updateFollow(follow, topic.thread);
+    follow.addEventListener('click', async () => {
+      follow.disabled = true;
+      try { await callbacks.onFollowTopic(topic.threadId, follow.getAttribute('aria-pressed') !== 'true'); }
+      finally { follow.disabled = false; }
+    });
+    headActions.append(follow);
+  }
   if (topic.source === "thread" && topic.threadId && typeof callbacks.onOpenThread === "function") {
     const openBtn = el("button", "btn btn-quiet agent-forum-open-mail", "Open in Mail");
     openBtn.type = "button";
@@ -2281,6 +2294,7 @@ function renderForumTopicStage(
   stage.append(stageHead);
 
   const stream = el("div", "exchange-stream agent-forum-stream");
+  if (topic.threadId) stream.dataset.threadId = topic.threadId;
   const streamMap = new Map();
   const emptyRef = { node: null };
   reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
@@ -2318,6 +2332,7 @@ function renderForumTopicStage(
     layoutHeader,
     headMain,
     headingSig: rosterSignature(topic,peerIndex),
+    follow,
     postCountEl,
     headActions,
     stream,
@@ -2325,6 +2340,36 @@ function renderForumTopicStage(
     emptyRef,
     composer,
   };
+}
+
+function updateFollow(button, thread) {
+  const active = thread?.following === true;
+  button.setAttribute('aria-pressed',String(active));
+  button.textContent = active ? 'Following' : 'Follow';
+  button.title = active ? 'Stop following this conversation' : 'Add to Following';
+}
+
+function matchesTopic(topic, filter) {
+  switch (filter) {
+    case 'unread': return topic.thread?.unread_for_human === true;
+    case 'following': return topic.thread?.following === true;
+    case 'direct': return topic.source === 'peer_pair';
+    case 'unassigned': return topic.thread?.record?.state?.phase === 'waiting_agent'
+      && (targetHandleOfThread(topic.thread) ?? 'any') === 'any';
+    default: return true;
+  }
+}
+
+function topicFilterControl(callbacks) {
+  const select = el('select','topic-filter');
+  select.setAttribute('aria-label','Filter conversations');
+  for (const [key,title] of Object.entries(TOPIC_FILTERS)) {
+    const item = el('option',null,title);
+    item.value = key;
+    select.append(item);
+  }
+  select.addEventListener('change',()=>callbacks.onFilterTopics(select.value));
+  return select;
 }
 
 function findSelectedTopic(topics, selectedConversation, wide) {
@@ -2361,6 +2406,10 @@ function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbac
     row.dataset.convoKey = topic.key;
     if (focusKey === topic.key) focusRow = row;
     row.dataset.topicSource = topic.source;
+    if (topic.thread?.unread_for_human) {
+      row.dataset.unread = 'true';
+      row.setAttribute('aria-description','Unread');
+    }
     if (topic.threadId) row.dataset.threadId = topic.threadId;
 
     if (isCurrent) row.setAttribute("aria-current", "true");
@@ -2439,6 +2488,9 @@ export function renderAgentsWorkspace(
     activity = [],
     threads = [],
     mode = "conversations",
+    topicFilter = 'all',
+    onFilterTopics,
+    onFollowTopic,
     selectedAgent = null,
     selectedConversation = null,
     highlightedAgent = null,
@@ -2458,7 +2510,7 @@ export function renderAgentsWorkspace(
   const peerIndex = buildPeerIndex(peers);
   const allTopics = buildUnifiedForumTopics({ threads, activity, selectedAgent, threadMessagesById });
   // Assignments are not conversations. Keep explicit thread selections available for a first reply.
-  const topics = allTopics.filter(topic => topic.postCount > 0);
+  const topics = allTopics.filter(topic => topic.postCount > 0 && matchesTopic(topic,topicFilter));
 
   const existing = container._agentsState;
   const canReuseShell = Boolean(
@@ -2471,6 +2523,8 @@ export function renderAgentsWorkspace(
   let st;
   if (canReuseShell) {
     st = existing;
+    st.callbacks.onFilterTopics = onFilterTopics;
+    st.callbacks.onFollowTopic = onFollowTopic;
     st.callbacks.onToggleAgent = onToggleAgent;
     st.callbacks.onSetMode = onSetMode;
     st.callbacks.onSelectConversation = onSelectConversation;
@@ -2486,6 +2540,7 @@ export function renderAgentsWorkspace(
     }
 
     const callbacks = {
+      onFilterTopics, onFollowTopic,
       onToggleAgent,
       onSetMode,
       onSelectConversation,
@@ -2666,14 +2721,15 @@ export function renderAgentsWorkspace(
 
   // 4. Unified Private Agent Forum Mode (with surgical stage/composer preservation!)
   // Keep the default desktop conversation open when another thread moves to the top.
-  const previous = wide && st.forumState?.selectedAgent === selectedAgent ? st.forumState.stageCtrl?.topicKey : null;
+  const previous = wide && st.forumState?.selectedAgent === selectedAgent && st.forumState?.filter === topicFilter
+    ? st.forumState.stageCtrl?.topicKey : null;
   const activeTopic = findSelectedTopic(allTopics, selectedConversation, false)
     || findSelectedTopic(topics, previous, wide);
   const showRail = wide || !activeTopic;
   const showStage = Boolean(activeTopic);
 
   const nextRailSig = `${selectedAgent || ""}|${activeTopic?.key || ""}|${topics
-    .map((t) => JSON.stringify([t.key, t.title, t.lastAuthor, t.contributors, t.postCount, t.pendingCount, t.statusLabel, t.lastAt, t.preview]))
+    .map((t) => JSON.stringify([t.key, t.thread?.unread_for_human, t.title, t.lastAuthor, t.contributors, t.postCount, t.pendingCount, t.statusLabel, t.lastAt, t.preview]))
     .join(";")}`;
 
   // Resize around the active topic, never through its editor or message nodes.
@@ -2687,6 +2743,7 @@ export function renderAgentsWorkspace(
   const resized = fs.wide !== wide;
   fs.wide = wide;
   fs.selectedAgent = selectedAgent;
+  fs.filter = topicFilter;
   fs.split.className = `agents-split ${wide ? "is-wide" : "is-narrow"}`;
   if (!showRail) {
     removeChildSafe(fs.split, fs.rail);
@@ -2695,12 +2752,19 @@ export function renderAgentsWorkspace(
     if (!fs.rail) {
       fs.rail = el("aside", "agents-rail");
       fs.rail.setAttribute("aria-label", "Conversations");
+      if (onFilterTopics) {
+        fs.filterSelect = topicFilterControl(st.callbacks);
+        fs.rail.append(fs.filterSelect);
+      }
+      fs.rows = el('div','topic-results');
+      fs.rail.append(fs.rows);
       insertChildAtSafe(fs.split, fs.rail, 0);
     }
     const focusKey = !wide && !resized && fs.stageCtrl ? fs.stageCtrl.topicKey : document.activeElement?.dataset?.convoKey;
-    buildForumRailContent(fs.rail, topics, activeTopic, selectedAgent, st.callbacks, focusKey);
+    buildForumRailContent(fs.rows, topics, activeTopic, selectedAgent, st.callbacks, focusKey);
     fs.railSig = nextRailSig;
   }
+  if (showRail && fs.filterSelect) fs.filterSelect.value = topicFilter;
 
   if (!showStage) {
     removeChildSafe(fs.split, fs.stage);
@@ -2729,6 +2793,7 @@ export function renderAgentsWorkspace(
   }
 
   if (resized) ctrl.layoutHeader(wide);
+  if (ctrl.follow) updateFollow(ctrl.follow, activeTopic.thread);
   const headingSig = rosterSignature(activeTopic,peerIndex);
   if (ctrl.headingSig !== headingSig) {
     updateForumHeading(ctrl.headMain, activeTopic, peerIndex);

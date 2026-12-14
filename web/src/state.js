@@ -15,6 +15,10 @@ export const BUCKETS = Object.freeze([
   "trash",
 ]);
 export const AGENTS_MODES = Object.freeze(["conversations", "feed"]);
+export const TOPIC_FILTERS = Object.freeze({
+  all: 'All conversations', following: 'Following', unread: 'Unread',
+  unassigned: 'Needs an owner', direct: 'Direct messages',
+});
 export const THEMES = Object.freeze(["system", "light", "dark"]);
 export const MIN_LIST_WIDTH = 260;
 export const MAX_LIST_WIDTH = 520;
@@ -119,6 +123,7 @@ export function createInitialState(overrides = {}) {
     viewport: viewportForWidth(overrides.viewportWidth),
     lastMailFilter: "inbox",
     agentsMode: "conversations",
+    topicFilter: 'all',
     agentsFilterHandle: null,
     agentsSelectedConversation: null,
     highlightedAgent: null,
@@ -721,6 +726,10 @@ export function reduce(state, action) {
       };
     }
 
+    case 'FILTER_TOPICS':
+      if (!Object.hasOwn(TOPIC_FILTERS, action.filter)) return state;
+      return {...state,topicFilter:action.filter,agentsSelectedConversation:null};
+
     case "SET_AGENTS_MODE": {
       if (!AGENTS_MODE_SET.has(action.mode)) return state;
       return { ...state, agentsMode: action.mode };
@@ -1013,6 +1022,7 @@ export function reduce(state, action) {
       return {
         ...state,
         sync: { tag: "AuthRequired" },
+        topicFilter: 'all',
         drawerOpen: false,
         lastSearch: idleSearch,
         view: state.view.tag === "Search" ? idleSearch : state.view,

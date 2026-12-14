@@ -965,6 +965,12 @@ export function createApiClient({
       async listThreads() {
         return structuredClone(db.threads);
       },
+      async followTopic(threadId, following) {
+        const topic = db.threads.find(t => t.id === threadId);
+        if (!topic) throw new Error('This topic is unavailable.');
+        topic.following = following;
+        return {following};
+      },
       async listTrash() {
         return {
           threads: structuredClone(db.trashedThreads),
@@ -1530,6 +1536,11 @@ export function createApiClient({
     isDemo: false,
     async listThreads() {
       return requestJson("/api/threads");
+    },
+    async followTopic(threadId, following) {
+      return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/follow', {
+        method:'POST', body:JSON.stringify({following}),
+      });
     },
     async listTrash() {
       try {

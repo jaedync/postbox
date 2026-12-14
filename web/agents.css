@@ -79,6 +79,19 @@
 /* The byline shows actual writers, not assignees or readers. */
 .agents-rail .forum-topic-list { border: 0; border-radius: 0; gap: 4px; }
 .agents-rail .forum-topic-row { border: 0; border-radius: var(--radius-sm); }
+.topic-results { flex: none; min-width: 0; }
+.topic-filter {
+  position: sticky; top: 0; z-index: 1; flex: none; width: 100%; min-height: 44px;
+  border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+  font: 600 15px/22px var(--font-sans); color: var(--fg); background: var(--bg); cursor: pointer;
+}
+.topic-filter:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.forum-topic-row[data-unread] .forum-topic-title::before {
+  content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px;
+  background: var(--signal); border-radius: 50%; vertical-align: 2px;
+}
+.agents-stage .follow-topic { min-height: 44px; font-size: 14px; padding-inline: 4px; }
+.agent-forum-head-actions:has(.follow-topic) .mono-meta { display: none; }
 .agents-rail .forum-topic-row.is-selected { box-shadow: inset 3px 0 var(--signal); }
 .agents-rail .forum-topic-row[data-topic-source] .forum-topic-title {
   font: 600 16px/22px var(--font-sans);

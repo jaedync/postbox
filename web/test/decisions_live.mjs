@@ -282,6 +282,57 @@ test('one nominated Pi session receives the whole browser burst in one follow-up
   }
 });
 
+test('following a discussion survives reload and never changes the editor or its draft', async t => {
+  const {ask,open,send,post,id}=await fixture(t);
+  await ask({type:'choice',label:'Publish?',options:['Yes','No']});
+  const page=await open();
+  await page.getByRole('radio',{name:'No',exact:true}).check();
+  await send();
+  await post('Ready for review');
+  const openTopics=()=>page.locator('#nav-agents-btn').click();
+  await openTopics();
+  const draft=page.locator('.agent-forum-input');
+  await draft.fill('Still editing');
+  await draft.evaluate(n=>window.editorBeforeFollow=n);
+  await page.getByRole('button',{name:'Follow',exact:true}).click();
+  await page.getByRole('button',{name:'Following',exact:true}).waitFor();
+  assert.ok(await draft.evaluate(n=>n===window.editorBeforeFollow));
+  assert.equal(await draft.inputValue(),'Still editing');
+  await draft.fill('');
+  await page.reload();
+  await openTopics();
+  const filter=page.getByLabel('Filter conversations');
+  await filter.selectOption('following');
+  const row=page.locator('.forum-topic-row[data-thread-id="'+id+'"]');
+  await row.waitFor();
+  await page.getByRole('button',{name:'Following',exact:true}).click();
+  await row.waitFor({state:'detached'});
+  await filter.selectOption('all');
+  await row.waitFor();
+});
+
+test('reading an unread topic in Agents requires the latest post to be visible', async t => {
+  const {ask,open,send,post,id,timeline}=await fixture(t);
+  await ask({type:'choice',label:'Publish?',options:['Yes','No']});
+  const page=await open();
+  await page.getByRole('radio',{name:'No',exact:true}).check();
+  await send();
+  await page.locator('#nav-agents-btn').click();
+  const last = await post('New result');
+  const row = page.locator('.forum-topic-row[data-thread-id="'+id+'"]');
+  await row.locator('.forum-topic-title').waitFor();
+  await page.locator('.agent-forum-post-body').getByText('New result',{exact:true}).waitFor();
+  await page.getByLabel('Filter conversations').selectOption('unread');
+  await row.waitFor();
+  const read=page.waitForResponse(r=>r.url().endsWith('/read') && r.request().postDataJSON()?.last_read_message_id===last.id);
+  await row.click();
+  await read;
+  await row.waitFor({state:'detached'});
+  const data=await timeline();
+  assert.ok(data.reads.some(r=>r.via==='human' && r.last_read_message_id===last.id));
+  assert.ok(await page.locator('.agent-forum-input').isVisible());
+});
+
 test('changing viewers discards the Agents draft and rebinds its composer', async t => {
   const {ask,open,send,post}=await fixture(t);
   await ask({type:'choice',label:'Publish?',options:['Yes','No']});

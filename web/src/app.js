@@ -761,6 +761,7 @@ function dispatch(action) {
     dropDrafts();
     forumDelivery?.clear();
     peerReadSequence++;
+    readMarkedFor.clear();
     if (mountedDetail || dom.mainContent.querySelector('.agent-forum-composer')) {
       mountedDetail = null;
       dom.mainContent.replaceChildren();
@@ -852,6 +853,7 @@ function dispatch(action) {
     void refreshPeers();
   }
 
+  if (state.view.tag === 'Agents') markSelectedConversationRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
     void ensureThreadArtifact(active.id);
@@ -909,20 +911,32 @@ async function loadNormalizedArtifact(artifactId) {
   return normalized;
 }
 
-async function markActiveThreadRead(thread) {
+function markSelectedConversationRead() {
+  // A default desktop preview is not a deliberate visit.
+  if (!state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
+  const stream = dom.mainContent.querySelector('.agent-forum-stream');
+  const id = stream?.dataset.threadId;
+  if (!id || state.agentsSelectedConversation !== 'thread:' + id || readingHistory(stream)) return;
+  const thread = state.threads.find(t => t.id === id);
+  if (thread?.unread_for_human) void markActiveThreadRead(thread, stream);
+}
+
+async function markActiveThreadRead(thread, conversation = null) {
   if (!thread || thread.trashed_at != null) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
   const lastId = msgs.at(-1)?.id;
-  if (!lastId || document.hidden || mountedDetail?.threadId !== thread.id) return;
-  const post = mountedDetail.stream.querySelector('.forum-post:last-of-type');
+  if (!lastId || document.hidden || (!conversation && mountedDetail?.threadId !== thread.id)) return;
+  const stream = conversation ?? mountedDetail.stream;
+  const post = conversation ? [...stream.querySelectorAll('[data-message-id]')].at(-1)
+    : stream.querySelector('.forum-post:last-of-type');
   if (!post || post.dataset.messageId !== lastId) return;
   const frame = dom.detailPane.getBoundingClientRect();
-  const body = post.querySelector('.forum-post-body').getBoundingClientRect();
-  const history = mountedDetail.stream.getBoundingClientRect();
+  const body = post.querySelector('.forum-post-body, .agent-forum-post-body').getBoundingClientRect();
+  const history = stream.getBoundingClientRect();
   if (body.bottom <= Math.max(history.top, frame.top) || body.top >= Math.min(history.bottom, frame.bottom)) return;
   const key = thread.id + ':' + lastId;
-  if (!thread.unread_for_human && readMarkedFor.has(key)) return;
+  if (readMarkedFor.has(key)) return;
   readMarkedFor.add(key);
   try {
     const res = await api.markThreadRead(thread.id, lastId);
@@ -2959,6 +2973,20 @@ function renderAgentsView() {
     activity: state.activity,
     threads: state.threads,
     mode: state.agentsMode,
+    topicFilter: state.topicFilter,
+    onFilterTopics: filter => dispatch({type:'FILTER_TOPICS',filter}),
+    onFollowTopic: async (id,following) => {
+      const viewer = state.viewer?.handle;
+      try {
+        const result = await api.followTopic(id,following);
+        const thread = state.threads.find(t => t.id === id);
+        if (!thread || state.sync.tag === 'AuthRequired' || viewer !== state.viewer?.handle) return;
+        dispatch({type:'THREAD_UPSERT',thread:{...thread,following:result.following}});
+        void refreshThreads({withFleet:false});
+      } catch (error) {
+        dispatch({type:'NOTICE_ERROR',text:error.message || 'Could not update Following.'});
+      }
+    },
     selectedAgent: state.agentsFilterHandle,
     selectedConversation: state.agentsSelectedConversation,
     highlightedAgent: state.highlightedAgent,
@@ -4244,6 +4272,7 @@ window.addEventListener("hashchange", () => {
 
 dom.detailPane.addEventListener('scroll', () => {
   resumeAtLatest(dom.detailPane);
+  if (state.view.tag === 'Agents') markSelectedConversationRead();
   if (mountedDetail && !readingHistory(mountedDetail.stream)) {
     const active = activeThreadOf(state);
     if (active?.id === mountedDetail.threadId) void markActiveThreadRead(active);

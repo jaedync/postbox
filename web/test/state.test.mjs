@@ -333,6 +333,25 @@ test("split-pane activeThreadId tracks selection on load, j/k navigation, and in
   assert.equal(s.activeThreadId, "t-4");
 });
 
+test('topic filters reset selection, reject invalid values and clear on sign-out', () => {
+  let state = reduce(createInitialState(), {type:'OPEN_AGENTS'});
+  assert.equal(state.topicFilter,'all');
+  let seed=71;
+  for (let i=0; i<2048; i++) {
+    seed = (Math.imul(1664525,seed)+1013904223)>>>0;
+    const filter=['unread','following','unassigned','direct','all','invalid'][seed%6];
+    state=reduce(state,{type:'SELECT_AGENT_CONVERSATION',key:'thread:a'});
+    const next=reduce(state,{type:'FILTER_TOPICS',filter});
+    if (filter==='invalid') assert.equal(next,state);
+    else {
+      assert.equal(next.agentsSelectedConversation,null);
+      assert.equal(next.topicFilter,filter);
+    }
+    state=next;
+  }
+  assert.equal(reduce(state,{type:'SYNC_AUTH_REQUIRED'}).topicFilter,'all');
+});
+
 test("Agents view transitions mode, agent filter toggle, conversation selection, and Escape back", () => {
   let s = createInitialState();
   s = reduce(s, { type: "OPEN_AGENTS" });

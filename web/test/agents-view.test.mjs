@@ -1631,6 +1631,32 @@ function withForumDOM(run) {
   }
 }
 
+test('forum filters isolate unread, followed and unassigned topics from direct exchanges', () => {
+  withForumDOM(({container,walk}) => {
+    const topics=[{id:'a',following:true}, {id:'b',unread_for_human:true},
+      {id:'c',record:{state:{phase:'waiting_agent',target:'any'}}},
+      {id:'d',record:{state:{phase:'waiting_agent',target:{agent:'bot'}}}}];
+    const threads=topics.map(t=>({...t,title:t.id,message_count:1,contributors:[{handle:'qa',via:'agent'}],
+      messages:[{id:'m',body:'Report',via:'agent',author_handle:'qa',created_at:3}]}));
+    const activity=[{id:'msg',kind:'send',from_handle:'qa',to_handle:'build',body:'Check',at:5}];
+    const render = (topicFilter, more={}) => renderAgentsWorkspace(container, {threads, activity,wide:false,topicFilter,...more});
+    const rows = () => walk(container).filter(n=>n.dataset.convoKey);
+    for (const [key,expected] of [['following','a'],['unread','b'],['unassigned','c']]) {
+      render(key);
+      assert.deepEqual(rows().map(n=>n.dataset.threadId),[expected]);
+    }
+    render('direct');
+    assert.deepEqual(rows().map(n=>n.dataset.topicSource),['peer_pair']);
+    render('all');
+    assert.equal(rows().length,5);
+    threads[1].unread_for_human=false;
+    render('unread',{selectedConversation:'thread:b'});
+    assert.ok(walk(container).some(n=>n.classList.contains('agent-forum-stream')),'keep an open topic after marking it read');
+    render('unread');
+    assert.equal(rows().length,0);
+  });
+});
+
 test("conversations omit empty work, claims, and unrelated thread traffic without hiding real messages", () => {
   withForumDOM(({ container, walk }) => {
     const empty = { id: "lease", title: "Empty job", message_count: 0, record: { state: { phase: "working", owner: "qa" } } };
