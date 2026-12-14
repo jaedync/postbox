@@ -717,15 +717,19 @@ async fn healthz() -> axum::response::Response {
 async fn list_threads(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<ThreadSummary>>, (StatusCode, String)> {
+    let viewer = state.federation.resolve_auth(&state.store, &headers)
+        .map_err(|status| (status, "unauthorized".into()))?;
     let store = state
         .store
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store
-        .list_threads(q.phase.as_deref())
-        .map(Json)
-        .map_err(map_store_err)
+    let mut threads = store.list_threads(q.phase.as_deref()).map_err(map_store_err)?;
+    if let federation::AuthContext::Scoped { scope: federation::TokenScope::Human, principal_id } = viewer {
+        store.load_follows(&principal_id, &mut threads).map_err(map_store_err)?;
+    }
+    Ok(Json(threads))
 }
 
 fn principal_actor(principal: &Principal) -> Option<String> {

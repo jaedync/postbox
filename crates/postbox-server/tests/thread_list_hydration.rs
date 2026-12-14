@@ -22,6 +22,43 @@ async fn call(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, 
     (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+#[tokio::test]
+async fn follows_are_private_persistent_and_do_not_subscribe_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.db");
+    let mut store = Store::open(&file, Config::default()).unwrap();
+    let topic = store.create_thread("guide", "Guide", Store::target_any(), [], 1).unwrap();
+    let endpoint = format!("/api/threads/{}/follow", topic.id);
+    let human = store.issue_token(&Principal::Human { id: "alice".into() }, "web", 1).unwrap();
+    let second = store.issue_token(&Principal::Human { id: "beth".into() }, "web", 1).unwrap();
+    let bot = store.issue_token(&Principal::Agent { id: "alice".into() }, "web", 1).unwrap();
+    let app = router(AppState::new(store));
+    for auth in [None, Some(bot.as_str())] {
+        let (code, _) = call(&app,"POST",&endpoint,auth,Some(json!({"following":true}))).await;
+        assert!(matches!(code.as_u16(),401 | 403), "{code}");
+    }
+    for _ in 0..2 {
+        let (code, response) = call(&app,"POST",&endpoint,Some(&human),Some(json!({"following":true}))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(response["following"],true);
+    }
+    drop(app);
+    let app = router(AppState::new(Store::open(&file, Config::default()).unwrap()));
+    for (auth, expected) in [(&human,true),(&second,false),(&bot,false)] {
+        let (code, topics) = call(&app,"GET","/api/threads",Some(auth),None).await;
+        assert_eq!(code,StatusCode::OK);
+        assert_eq!(topics[0]["following"].as_bool().unwrap_or(false),expected);
+        assert_eq!(topics[0]["updated_at"],1);
+        assert_eq!(topics[0]["record"]["subscriptions"],json!({}));
+    }
+    let (code, _) = call(&app,"POST",&endpoint,Some(&human),Some(json!({"following":false}))).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, topics) = call(&app,"GET","/api/threads",Some(&human),None).await;
+    assert_ne!(topics[0]["following"],true);
+    let (code, _) = call(&app,"POST","/api/threads/absent/follow",Some(&human),Some(json!({"following":true}))).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn concurrent_replies_have_the_same_timeline_and_journal_order() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();

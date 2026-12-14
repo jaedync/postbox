@@ -76,6 +76,13 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 CREATE INDEX IF NOT EXISTS idx_threads_phase ON threads(phase, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS forum_follows (
+    principal_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    PRIMARY KEY(principal_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_forum_follows_thread ON forum_follows(thread_id);
+
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -219,6 +226,9 @@ pub struct ThreadSummary {
     pub message_count: u64,
     #[serde(default)]
     pub unread_for_human: bool,
+    /// A personal view preference, never an agent wake subscription.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub following: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -905,6 +915,7 @@ impl Store {
             contributors: Vec::new(),
             message_count: 0,
             unread_for_human: false,
+            following: false,
             last_message_preview: None,
             delivery: None,
             created_at: now,
@@ -1072,6 +1083,35 @@ impl Store {
         }
     }
 
+    pub fn set_following(&mut self, viewer: &str, thread_id: &str, following: bool) -> Result<(), StoreError> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND trashed_at IS NULL)",
+            [thread_id], |row| row.get(0),
+        )?;
+        if !live {
+            return Err(StoreError::ThreadNotFound(thread_id.to_string()));
+        }
+        let sql = if following {
+            "INSERT INTO forum_follows(principal_id,thread_id) VALUES(?1,?2) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM forum_follows WHERE principal_id=?1 AND thread_id=?2"
+        };
+        tx.execute(sql, params![viewer,thread_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_follows(&self, viewer: &str, rows: &mut [ThreadSummary]) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare("SELECT thread_id FROM forum_follows WHERE principal_id=?1")?;
+        let ids = stmt.query_map([viewer], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        for row in rows {
+            row.following = ids.contains(&row.id);
+        }
+        Ok(())
+    }
+
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
         self.load_thread_summaries(SummaryScope::Thread(thread_id))?
             .pop()
@@ -1177,6 +1217,7 @@ impl Store {
                 owner_handle,
                 message_count: row.message_count,
                 unread_for_human: row.unread_for_human,
+                following: false,
                 last_message_preview: row.last_message_preview,
                 delivery,
                 created_at: row.created_at,

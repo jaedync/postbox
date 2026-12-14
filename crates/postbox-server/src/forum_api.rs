@@ -370,6 +370,27 @@ pub fn effective_message_principal(principal: &Principal, headers: &HeaderMap) -
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct FollowPreference {
+    following: bool,
+}
+
+async fn set_follow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<FollowPreference>,
+) -> Result<Json<FollowPreference>, (StatusCode, String)> {
+    let actor = require_forum_actor(&state, &headers)?;
+    if actor.scope != "human" {
+        return Err((StatusCode::FORBIDDEN, "human account required".into()));
+    }
+    state.store.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?
+        .set_following(&actor.principal_key, &id, body.following)
+        .map_err(map_store_err)?;
+    Ok(Json(body))
+}
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/me", get(get_me))
@@ -377,6 +398,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/threads/{id}/messages/{msg_id}/reactions",
             post(toggle_reaction),
         )
+        .route("/api/threads/{id}/follow", post(set_follow))
         .route("/api/threads/{id}/read", post(mark_thread_read))
         .route("/api/threads/{id}/timeline", get(get_thread_timeline))
 }
