@@ -1316,6 +1316,16 @@ function renderActivityCard(item, { onOpenThread, peerIndex = new Map() }) {
   return row;
 }
 
+// A sticky portrait can outlast the space left in its post. Avoid a sliver
+// without reading layout for every author on every scroll event.
+const bylineVisibility = typeof IntersectionObserver === 'function'
+  ? new IntersectionObserver(entries => {
+      for (const { target, intersectionRatio } of entries) {
+        target.classList.toggle('is-clipped', intersectionRatio < 1);
+      }
+    }, { threshold: 1 })
+  : null;
+
 // A late insert can split or join runs. Only change the heading, not the message or its controls.
 function setMessageHeading(record, entry, startsRun) {
   const { node, heading } = record;
@@ -1331,8 +1341,11 @@ function setMessageHeading(record, entry, startsRun) {
   const { handle, via, at } = entry;
   const main = node.children[0];
   const gutter = el("div", "agent-forum-gutter");
-  gutter.append(buildProfileAvatar(handle, via, 40));
+  const portrait = buildProfileAvatar(handle, via, 40);
+  gutter.append(portrait);
   const head = el("div", "agent-forum-post-head");
+  bylineVisibility?.observe(portrait);
+  bylineVisibility?.observe(head);
   const name = tagProfileTrigger(el("span", "agent-forum-author", handle), handle, via);
   name.title = handle;
   head.append(name);

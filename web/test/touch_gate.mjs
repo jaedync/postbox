@@ -41,7 +41,7 @@ export function makeTouchData() {
     const owner = peers[i % nPeers].handle;
     const participants = peers.slice(0, i === 0 ? 6 : 1).map(({ handle }) => ({ handle, via: "agent" }));
     const messages = Array.from({ length: i === 0 ? 18 : 1 }, (_, j) => ({
-      id: `post-${j}`, author_handle: owner, via: "agent", body: `Run ${j}: ${summary} ${summary} ${summary}`, created_at: now - 800 + j, reactions: [],
+      id: `post-${j}`, author_handle: i === 0 && (j === 1 || j === 2) ? peers[j].handle : owner, via: "agent", body: `Run ${j}: ${summary} ${summary} ${summary}`, created_at: now - 800 + j, reactions: [],
     }));
     timelines[id] = { messages, participants, events: [], reads: [] };
     artifacts[id] = {
@@ -317,16 +317,27 @@ async function run(browser, profile, out) {
     if (narrow) await press('.forum-topic-row[data-thread-id="review-0"]');
     await page.waitForSelector('.agent-forum-entry[data-message-id="post-17"]');
     const roster = page.locator('.topic-roster > summary');
-    assert.match(await roster.innerText(), /1 of 1 online/);
+    assert.match(await roster.innerText(), /3 of 3 online/);
+    const spacing = await roster.locator('.contributor-stack .avatar').evaluateAll(nodes => {
+      const rects = nodes.map(n => n.getBoundingClientRect());
+      return rects.slice(1).map((r, i) => r.left - rects[i].right);
+    });
+    check(spacing.length === 2 && spacing.every(px => px >= 1), 'Contributor portraits cover one another');
     await press('.topic-roster > summary');
     metric.topic = await page.locator(".agent-forum-participants [data-profile-handle]").evaluateAll((nodes) => {
       const rects = nodes.map((el) => el.getBoundingClientRect());
       return {
         count: nodes.length,
+        clipped: nodes.filter(node => {
+          const tile = node.querySelector('.avatar').getBoundingClientRect();
+          const edge = node.parentElement.getBoundingClientRect().bottom;
+          return tile.top < edge && tile.bottom > edge;
+        }).length,
         minSize: Math.min(...rects.map((r) => Math.min(r.width, r.height))),
         overlap: rects.some((r, i) => i && r.top < rects[i - 1].bottom && r.left < rects[i - 1].right),
       };
     });
+    check(metric.topic.clipped === 0, 'The roster ends through a portrait');
     check(metric.topic.count === 6 && metric.topic.minSize >= 44 && !metric.topic.overlap, "Topic participants overlap or are too small");
     if (options.hasTouch) {
       const pill = await page.locator(".agent-forum-participant-pill").first().boundingBox();
@@ -341,6 +352,22 @@ async function run(browser, profile, out) {
       return document.querySelector("#detail-pane").scrollTop;
     });
     const history = page.locator('.agent-forum-stream');
+    // A short tail of an older post can fit above the first complete post.
+    const firstPhoto = history.locator('.agent-forum-gutter button').first();
+    await firstPhoto.evaluate(node => {
+      const stream = node.closest('.agent-forum-stream');
+      const row = node.closest('article');
+      stream.scrollTop += row.getBoundingClientRect().bottom - stream.getBoundingClientRect().top - 12;
+    });
+    await page.waitForFunction(() => {
+      const button = document.querySelector('.agent-forum-gutter button');
+      const photo = button.querySelector('.avatar').getBoundingClientRect();
+      const edge = button.closest('.agent-forum-stream').getBoundingClientRect().top;
+      return photo.top >= edge || photo.bottom <= edge || getComputedStyle(button).opacity === '0';
+    }, null, { timeout: 2000 });
+    await history.evaluate(el => { el.scrollTop = 0; });
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.agent-forum-gutter button')).opacity === '1');
+    await history.evaluate(el => { el.scrollTop = el.scrollHeight; });
     const position = await history.evaluate(el=>({height:el.clientHeight, gap:el.scrollHeight-el.scrollTop-el.clientHeight}));
     assert.ok(initial === 0 && position.height >= 96 && position.gap <= 1, 'History scrolls, not the page');
     check(await input.evaluate(visibleAtCenter), 'Composer must remain visible');

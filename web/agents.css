@@ -134,7 +134,12 @@
 }
 .agent-forum-stream .agent-forum-entry + .agent-forum-entry { margin-top: 4px; }
 .agent-forum-stream .agent-forum-entry.is-run-start:not(:first-child) { margin-top: 24px; }
-.agent-forum-stream .agent-forum-gutter { padding: 0; }
+.agent-forum-stream .agent-forum-gutter {
+  /* Keep the author visible while the first lines scroll out of view. */
+  position: sticky; top: 4px; align-self: start; padding: 0;
+}
+.agent-forum-gutter .icon-btn { width: 44px; height: 44px; }
+.agent-forum-stream .is-clipped:not(:focus-within) { opacity: 0; pointer-events: none; }
 .agent-forum-stream .agent-forum-main { grid-column: 2; gap: 4px; }
 .agent-forum-stream .agent-forum-post-head { justify-content: flex-start; align-items: baseline; }
 .agent-forum-stream .agent-forum-author {
@@ -179,20 +184,13 @@
 /* In a single column, Back returns to the directory and the conversation list. */
 .agents-workspace:has(.agents-split.is-narrow .agents-stage) :is(.fleet-strip-wrap,.agents-mode-bar) { display: none; }
 .agents-stage .agent-forum-head.is-narrow { gap: 4px; }
-.agents-stage .agents-back-btn { min-height: 44px; }
+.agents-stage .agents-back-btn { min-height: 44px; outline-offset: -2px; }
 
 /* A byline below the title keeps the left text edge fixed for one or many authors. */
 .topic-byline, .contributor-stack { display: inline-flex; align-items: center; min-width: 0; }
 .topic-byline { gap: 8px; min-height: 28px; color: var(--fg-2); font: 400 13px/20px var(--font-sans); }
-.contributor-stack { flex: none; isolation: isolate; }
-.contributor-stack .avatar {
-  margin: 0; border-radius: 6px; outline: 2px solid var(--bg); flex: none;
-}
-.agents-rail .forum-topic-row.is-selected .contributor-stack .avatar { outline-color: var(--bg-active); }
-.contributor-stack .avatar-human { border-radius: 50%; }
-.contributor-stack .avatar + .avatar { margin-left: -6px; }
-.contributor-stack .avatar:nth-child(1) { z-index: 3; }
-.contributor-stack .avatar:nth-child(2) { z-index: 2; }
+.contributor-stack { flex: none; gap: 2px; }
+.contributor-stack .avatar { margin: 0; flex: none; }
 .contributor-overflow { margin-left: 4px; font-variant-numeric: tabular-nums; }
 .topic-posts { flex: none; font-variant-numeric: tabular-nums; }
 .topic-byline .forum-topic-status-pill { margin-left: auto; min-width: 0; overflow-wrap: anywhere; text-align: right; }
@@ -295,10 +293,17 @@
 .agents-stage .agent-forum-head.is-narrow { flex-wrap: nowrap; max-height: 53%; }
 .agents-stage .agent-forum-head.is-narrow > * { flex: none; min-width: 0; }
 .agents-stage .topic-roster[open] .agent-forum-participants {
-  max-height: min(192px, 17dvh); overflow-y: auto; align-content: start;
+  /* Stop on a whole 44px control, including the 4px gaps between rows. */
+  max-height: 188px; overflow-y: auto; align-content: start;
   scrollbar-width: thin; overscroll-behavior: contain;
 }
 .agents-stage .agent-forum-head.is-narrow .agent-forum-participants { grid-template-columns: 1fr; }
+@media (max-height: 1080px) {
+  .agents-stage .topic-roster[open] .agent-forum-participants { max-height: 140px; }
+}
+@media (max-height: 800px) {
+  .agents-stage .topic-roster[open] .agent-forum-participants { max-height: 92px; }
+}
 .agents-stage .topic-roster .agent-forum-participant-pill { justify-content: flex-start; }
 .agent-forum-stream:focus-visible { outline-offset: -2px; }
 @media (max-height: 520px) {
