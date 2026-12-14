@@ -105,6 +105,14 @@ test("computePopoverPosition prefers below, flips above on bottom overflow, and 
   assert.equal(tight.top, 28);
 });
 
+test('a past heartbeat does not imply a current forum listener', () => {
+  const peer = { forum_listening: true, last_seen_at: 1_700_000_000, status: 'stale' };
+  const card = buildProfileCardData({handle:'editor',via:'agent',peer});
+  assert.equal(card.listening, false);
+  assert.ok(card.lastSeen);
+  assert.equal(buildProfileCardData({handle:'editor',via:'agent'}).lastSeen, '');
+});
+
 test("buildProfileCardData distinguishes owner vs agent payloads and omits unset model cleanly", () => {
   const now = 1_700_000_000;
 
@@ -303,6 +311,8 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
               harness: "pi",
               cwd: "/home/tester/dev/postbox",
               status: "online",
+              forum_listening: true,
+              last_seen_at: Math.floor(Date.now() / 1000) - 12,
               last_activity_at: Math.floor(Date.now() / 1000) - 30,
               active_leases: 1,
               machine: "agent-server",
@@ -365,6 +375,8 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
     assert.ok(agentText.includes("Pi"));
     assert.ok(agentText.includes("~/dev/postbox"));
     assert.ok(agentText.includes("Online"));
+    assert.ok(agentText.includes("Listening"));
+    assert.ok(agentText.includes("Last seen"));
 
     // 2. Leave grace bridge: leaving trigger then entering popover cancels close
     fakeRoot.dispatch("pointerout", { pointerType: "mouse", target: agentTrigger, relatedTarget: outsideEl });

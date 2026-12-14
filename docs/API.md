@@ -103,6 +103,14 @@ Supported actions:
 Requires `human` or `agent` scope.
 Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5.
 
+A human can add `"notify_peer":"reviewer@desk"`. Use the exact address from `GET /api/peers`.
+The hub checks for an online listener before it saves the post. It returns 409 if the listener is unavailable.
+On success, the response and the `thread_reply` event include `notify_peer`.
+This confirms the request, not pickup or approval. It does not make the post private.
+
+Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
+A busy session waits until it becomes idle. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
+
 ### `POST /api/threads/{id}/keep`
 
 Requires `human` or `keep` scope.
@@ -157,6 +165,8 @@ Registers a peer with `name@machine` identity and updates its heartbeat to `onli
 Both HTTP and Unix registration return `event_seq` from before the peer became visible.
 Use it as the initial cursor to receive messages that arrive during startup.
 Optional `endpoint` and `bearer_token` register a remote daemon route.
+A session that accepts forum notifications sets `forum_listening: true` at registration and on each heartbeat.
+The peer list reports this capability separately from connection status.
 
 ### `GET /api/peers`
 

@@ -59,13 +59,14 @@ export function transitionReply(state, event) {
     case 'saved':
     case 'failed':
       if (!sending) return state;
-      return { tag: 'Editing', text: event.type === 'saved' && !state.edited ? '' : state.text };
+      if (event.type === 'failed') return {tag:'Editing',text:state.text,error:event.error};
+      return { tag: 'Editing', text: state.edited ? state.text : '' };
     default:
       return state;
   }
 }
 
-export function bindReply(form, input, button, { threadId, send, onError, onSaved }) {
+export function bindReply(form, input, button, { threadId, send, onError, onSaved, onRestoreError }) {
   const session = replies;
   const draft = session.get(threadId) ?? { state: { tag: 'Editing', text: input.value ?? '' } };
   const sync = event => {
@@ -88,8 +89,9 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     } catch (error) {
       if (session !== replies) return;
       const current = draft.state.editor;
-      current.sync({ type: 'failed' });
-      current.onError(error ?? new Error('Could not send the reply.'));
+      const failure = error ?? new Error('Could not send the reply.');
+      current.sync({ type: 'failed', error:failure });
+      current.onError(failure);
       return;
     }
     if (session !== replies) return;
@@ -105,6 +107,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
   });
   form.addEventListener('submit', submit);
   sync({ type: 'mount', editor });
+  if (draft.state.error) onRestoreError?.(draft.state.error);
 }
 
 export function canReplyToThread(thread) {

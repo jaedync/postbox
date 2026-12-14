@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
+import registerPostbox from '../../pi/src/index.mjs';
+import { PostboxClient } from '../../pi/src/client.mjs';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
@@ -135,7 +137,21 @@ async function fixture(t) {
   }
   const post = body => api('/api/threads/' + id + '/messages', {kind:'comment',body});
   const timeline = () => api('/api/threads/' + id + '/timeline');
-  return { ask, publish, open, send, verify, id, history, watchAnswer, post, timeline };
+  async function listener(name) {
+    const {token} = await api('/api/tokens', {scope:'agent',label:name}, human);
+    const client = new PostboxClient({baseUrl:origin, transport:'http', env:{}, homedir:dir,
+      credentialsPath:null, socketPath:null, principal:name+'@lab', displayName:name, token});
+    const hooks = {}, turns = [], errors = [], events = new EventEmitter();
+    const ctx = { mode:'rpc', cwd:dir, sessionManager:{ getSessionId:()=>name, getSessionName:()=>name, getBranch:()=>[] } };
+    registerPostbox({
+      registerCommand() {}, registerTool() {}, appendEntry() {}, on(type,fn) { hooks[type]=fn; },
+      sendMessage(message,options) { turns.push({message,options}); events.emit('turn'); },
+    }, { client, onError:err=>errors.push(err.name) });
+    await hooks.session_start({},ctx);
+    let shutdown;
+    return {client,turns,events,errors,close:()=>shutdown ??= hooks.session_shutdown({},ctx)};
+  }
+  return { ask, publish, open, send, verify, id, history, watchAnswer, post, timeline, listener };
 }
 
 async function receipt(page, label, value, revision) {
@@ -188,10 +204,102 @@ test('Agents and Mail receive the same live replies without replacing a pending 
   const reply = page.locator('.forum-composer textarea');
   assert.equal(await page.locator('.forum-post-body').last().innerText(),'Second report');
   assert.equal(await reply.inputValue(), 'Hold the next change.');
+  const route = page.locator('.forum-composer .forum-recipient');
+  assert.equal(await route.inputValue(), '', 'no listener must not silently post');
+  await page.locator('.forum-composer button[type=submit]').click();
+  await page.getByText(/Choose a listener or select Post only/).first().waitFor();
+  assert.equal(await reply.inputValue(), 'Hold the next change.');
+  await route.selectOption('post');
   await page.locator('.forum-composer button[type=submit]').click();
   for (const text of ['First report', 'Second report', 'Hold the next change.']) {
     await page.locator('.forum-stream').getByText(text, {exact:true}).waitFor();
   }
+});
+
+test('one nominated Pi session receives the whole browser burst in one follow-up', async t => {
+  const {ask,open,send,id,listener,timeline}=await fixture(t);
+  await ask({type:'choice',label:'Publish?',options:['Yes','No']});
+  const first = await listener('reviewer');
+  const other = await listener('designer');
+  try {
+    const reply = (peer,body) => peer.client.postMessage(id,{kind:'comment',body});
+    await reply(other,'Design checked');
+    await reply(first,'Review started');
+    const page=await open();
+    await page.getByRole('radio',{name:'No',exact:true}).check();
+    await send();
+    await page.locator('#nav-agents-btn').click();
+    const select=page.locator('.agent-forum-composer .forum-recipient');
+    await page.waitForFunction(()=>document.querySelector('.forum-recipient')?.value==='reviewer@lab');
+    await select.selectOption('designer@lab');
+    const input=page.locator('.agent-forum-input');
+    const submit=page.locator('.agent-forum-submit');
+    const seqs=[];
+    for (const body of ['Check the legend','Check the scale','Report both']) {
+      await input.fill(body);
+      const saved = page.waitForResponse(r=>r.url().endsWith('/messages') && r.request().method()==='POST');
+      await submit.click();
+      const response=await saved;
+      assert.equal(response.status(),201);
+      const msg=await response.json();
+      assert.equal(msg.notify_peer,'designer@lab');
+      seqs.push(msg.event_seq);
+      await page.locator('.agent-forum-post-body').getByText(body,{exact:true}).waitFor();
+    }
+    if (!other.turns.length) await once(other.events,'turn',{signal:AbortSignal.timeout(15000)});
+    await page.getByText('Wake requested', {exact:true}).waitFor();
+    assert.equal(first.turns.length,0);
+    assert.equal(other.turns.length,1);
+    const [{message,options}]=other.turns;
+    assert.ok(options.triggerTurn && options.deliverAs==='followUp');
+    assert.deepEqual(message.details.seqs,seqs);
+    assert.match(message.content,/Check the legend[\s\S]*Check the scale[\s\S]*Report both/);
+    assert.deepEqual([...first.errors,...other.errors],[]);
+    await input.fill('Keep this draft');
+    // A delayed list response from before disconnect must not revive a listener.
+    const held = new EventEmitter();
+    await page.route('**/api/peers', async route => {
+      const response = await route.fetch();
+      held.emit('ready', () => route.fulfill({response}));
+    },{times:1});
+    const ready = once(held,'ready',{signal:AbortSignal.timeout(10000)});
+    await reply(first,'Roster check');
+    const [release] = await ready;
+    await other.close();
+    await page.waitForFunction(()=>document.querySelector('.forum-recipient')?.value==='');
+    const delayed = page.waitForResponse('**/api/peers');
+    await release();
+    await (await delayed).finished();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    assert.equal(await select.inputValue(),'');
+    await submit.click();
+    await page.getByText(/This listener is unavailable/).waitFor();
+    assert.equal(await input.inputValue(),'Keep this draft');
+    assert.equal((await timeline()).messages.filter(m=>m.body==='Keep this draft').length,0);
+  } finally {
+    await first.close();
+    await other.close();
+  }
+});
+
+test('changing viewers discards the Agents draft and rebinds its composer', async t => {
+  const {ask,open,send,post}=await fixture(t);
+  await ask({type:'choice',label:'Publish?',options:['Yes','No']});
+  const page=await open();
+  await page.getByRole('radio',{name:'No',exact:true}).check();
+  await send();
+  await page.locator('#nav-agents-btn').click();
+  const editor=page.locator('.agent-forum-input');
+  await editor.fill('Only the first viewer may see this');
+  await page.route('**/api/me',route=>route.fulfill({json:{via:'human',handle:'second'}}));
+  const fresh=page.waitForResponse('**/api/me');
+  await post('Status');
+  await (await fresh).finished();
+  await page.waitForFunction(()=>document.querySelector('.agent-forum-input')?.value==='');
+  await editor.fill('New draft');
+  await page.locator('.agent-forum-composer .forum-recipient').selectOption('post');
+  await page.locator('.agent-forum-submit').click();
+  await page.locator('.agent-forum-post-body').getByText('New draft',{exact:true}).waitFor();
 });
 
 test('a timeline below a long decision does not send a read for unseen posts', async t=>{

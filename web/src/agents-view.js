@@ -177,6 +177,7 @@ export function buildReactionBar({
     triggerBtn.setAttribute("aria-haspopup", "true");
     triggerBtn.setAttribute("aria-expanded", "false");
     triggerBtn.append(createReactionSmileyIcon());
+    bylineVisibility?.observe(triggerBtn);
 
     let openPicker = null;
     let outsideCleanup = null;
@@ -1960,6 +1961,7 @@ function renderForumComposer(threadId, getOnPostForumReply) {
   };
   input.addEventListener('input',fit);
 
+  const showFailure = err => { errEl.textContent = err.message || 'Could not send the reply.'; };
   bindReply(form, input, submitBtn, {
     threadId,
     send: async text => {
@@ -1968,7 +1970,8 @@ function renderForumComposer(threadId, getOnPostForumReply) {
       errEl.textContent = '';
       await post(threadId, text);
     },
-    onError: err => { errEl.textContent = err.message || 'Could not send the reply.'; },
+    onError: showFailure,
+    onRestoreError: showFailure,
     onSaved: fit,
   });
   row.append(input, submitBtn);
@@ -2171,11 +2174,14 @@ function assignmentLabel(thread) {
 
 function rosterSignature(topic, peers) {
   return JSON.stringify([topic.title, topic.participants, topic.contributors,
-    assignmentLabel(topic.thread), topic.participants.map(h => peers.get(h)?.status)]);
+    assignmentLabel(topic.thread), topic.participants.map(h => [peers.get(h)?.status, peers.get(h)?.forum_listening])]);
 }
 
 function updateForumHeading(headMain, topic, peers) {
-  const expanded = Boolean(headMain.querySelector?.('.topic-roster')?.open);
+  const prior = headMain.querySelector?.('.topic-roster');
+  const expanded = Boolean(prior?.open);
+  const scroll = prior?.querySelector('.agent-forum-participants')?.scrollTop ?? 0;
+  const focused = prior?.contains(document.activeElement) ? document.activeElement : null;
   const titleRow = el("div", "agents-stage-title-group");
   titleRow.append(el("h2", "agents-stage-title agent-forum-title", topic.title));
   headMain.replaceChildren(titleRow);
@@ -2201,18 +2207,28 @@ function updateForumHeading(headMain, topic, peers) {
   for (const handle of topic.participants) {
     const writer = writers.find(w => w.handle === handle);
     const via = writer?.via ?? topic.thread?.participants?.find(p=>p?.handle === handle)?.via ?? 'agent';
-    const name = el("button", "agent-forum-participant-pill", handle);
+    const name = el("button", "agent-forum-participant-pill");
     name.type = "button";
-    name.prepend?.(createAvatarNode(handle, via, 24));
-    const status = via === 'human' ? 'human' : peers.get(handle)?.status ?? 'unknown';
+    name.title = handle;
+    name.append(createAvatarNode(handle, via, 24), el('span','topic-handle',handle));
+    const peer = peers.get(handle);
+    const status = via === 'human' ? 'human' : peer?.status ?? 'unknown';
+    const listening = status === 'online' && peer?.forum_listening === true;
     const labels = { human:'Human', online:'Online', offline:'Offline', stale:'Heartbeat overdue', unknown:'Unknown' };
-    const badge = el('span','topic-presence', labels[status] ?? 'Unknown');
+    const badge = el('span','topic-presence', listening ? 'Listening' : labels[status] ?? 'Unknown');
     badge.dataset.state = status;
+    if (listening) badge.dataset.listening = 'true';
     name.append(badge);
     people.append(tagProfileTrigger(name, handle, via));
   }
   roster.append(summary, people);
   headMain.append(roster);
+  if (expanded) people.scrollTop = scroll;
+  if (focused) {
+    const target = [...people.children].find(n => n.dataset.profileHandle === focused.dataset.profileHandle
+      && n.dataset.profileVia === focused.dataset.profileVia);
+    (target ?? summary).focus({preventScroll:true});
+  }
 }
 
 function canReplyToTopic(topic, callbacks) {

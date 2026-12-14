@@ -1845,6 +1845,18 @@ test('a sender is not counted as a separate reader of their own post', () => {
   });
 });
 
+test('the roster distinguishes a listener from an online session as capabilities change', () => {
+  withForumDOM(({container,walk})=>{
+    const threads=[{id:'t',messages:[{id:'p',author_handle:'proof',via:'agent',body:'Ready'}]}];
+    for (const [status,forum_listening,label] of [['online',false,'Online'],['online',true,'Listening'],
+      ['stale',true,'Heartbeat overdue'],['offline',true,'Offline']]) {
+      const peers=[{handle:'proof',address:'proof@lab',status,forum_listening}];
+      renderAgentsWorkspace(container,{threads,peers});
+      assert.equal(walk(container).find(n=>n.classList.contains('topic-presence')).textContent,label);
+    }
+  });
+});
+
 test("a rail stack only counts writers, before and after hydration", () => {
   const contributors = ['qa','build','maps','copy','release'].map(handle => ({handle,via:'agent'}));
   const summary = {id:'t', title:'Guide', participants:[{handle:'reader',via:'agent'}],

@@ -18,6 +18,7 @@ import {
   tagProfileTrigger,
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
+import { createForumDelivery, destination } from './forum-delivery.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
@@ -247,6 +248,7 @@ function makeCheckSvg() {
 
 const params = new URLSearchParams(window.location.search);
 const demoMode = params.get("demo") === "1";
+const forumDelivery = demoMode ? null : createForumDelivery();
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
 const uiVersion = createUiVersionController({
@@ -757,7 +759,9 @@ function dispatch(action) {
 
   if (action.type === "SYNC_AUTH_REQUIRED" || (prev.viewer && state.viewer?.handle !== prev.viewer.handle)) {
     dropDrafts();
-    if (mountedDetail) {
+    forumDelivery?.clear();
+    peerReadSequence++;
+    if (mountedDetail || dom.mainContent.querySelector('.agent-forum-composer')) {
       mountedDetail = null;
       dom.mainContent.replaceChildren();
     }
@@ -1176,9 +1180,13 @@ async function refreshTrash() {
   }
 }
 
+let peerReadSequence = 0;
 async function refreshPeers() {
+  // An older roster must not revive a listener after a disconnect.
+  const sequence = ++peerReadSequence;
   try {
     const peers = await api.listPeers();
+    if (sequence !== peerReadSequence || state.sync.tag === 'AuthRequired') return;
     dispatch({ type: "PEERS_LOADED", peers });
   } catch {
     // Non-fatal if peers endpoint is unavailable.
@@ -1212,7 +1220,8 @@ async function refreshActivity() {
     const raw = await api.getActivity();
     if (!raw || sequence !== activityReadSequence || state.sync.tag === 'AuthRequired') return;
     const normalized = normalizeActivityPayload(raw, state.peers);
-    if (Array.isArray(raw?.peers) && normalized.peers.length > 0) {
+    // Only the peer endpoint reports the current listener capability.
+    if (demoMode && Array.isArray(raw?.peers)) {
       dispatch({ type: "PEERS_LOADED", peers: normalized.peers });
     }
     dispatch({ type: "ACTIVITY_LOADED", activity: normalized.items });
@@ -2706,7 +2715,21 @@ function patchMountedThreadDetail(thread) {
 async function postThreadReply(threadId, text) {
   const current = () => state.threads.find(t => t.id === threadId);
   if (!canReplyToThread(current())) throw new Error('Open the current request before you reply.');
-  const msg = await api.postMessage(threadId, text, 'comment');
+  const submitted = forumDelivery?.route(threadId);
+  const recipient = forumDelivery ? destination(submitted) : undefined;
+  let msg;
+  try {
+    msg = await api.postMessage(threadId, text, 'comment', recipient);
+  } catch (error) {
+    if (!recipient || error.status !== 409) throw error;
+    void refreshPeers();
+    throw new Error('This listener is unavailable. Choose another listener or select Post only.');
+  }
+  if (recipient && msg.notify_peer !== recipient) {
+    dispatch({type:'NOTICE_ERROR',text:'Message saved. The hub did not confirm the notification.'});
+  } else {
+    forumDelivery?.saved(dom.mainContent, threadId, submitted);
+  }
   const latest = current();
   if (!latest) return;
   // The live update can arrive before the HTTP response. Keep only one copy.
@@ -2826,6 +2849,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   const canReply = canReplyToThread(thread);
   if (canReply) {
     const composer = el("form", "forum-composer");
+    composer.dataset.threadId = thread.id;
     const viewerHandle = state.viewer?.handle || "owner";
     const viewerVia = state.viewer?.via || "human";
     composer.append(buildProfileAvatar(viewerHandle, viewerVia, 32));
@@ -4006,6 +4030,7 @@ function render() {
   } else if (state.view.tag === "Settings") {
     renderSettingsView();
   }
+  forumDelivery?.sync(dom.mainContent, state);
 }
 
 function attachPaneResizer() {

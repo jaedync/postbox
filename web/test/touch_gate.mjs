@@ -32,6 +32,7 @@ export function makeTouchData() {
   const peers = Array.from({ length: nPeers }, (_, i) => ({
     handle: `reviewer-${i + 1}`, status: "online", last_activity_at: now - 60 - i, last_seen_at: now - i,
   }));
+  peers[3].handle = 'reviewer-' + 'long'.repeat(12);
   const artifacts = {};
   const timelines = {};
   const threads = Array.from({ length: 32 }, (_, i) => {
@@ -338,11 +339,20 @@ async function run(browser, profile, out) {
       };
     });
     check(metric.topic.clipped === 0, 'The roster ends through a portrait');
+    check(await page.locator('.topic-presence').evaluateAll(badges=>badges.every(b=>b.getBoundingClientRect().height <= 20)),
+      'A long handle must not force the presence label onto another line');
     check(metric.topic.count === 6 && metric.topic.minSize >= 44 && !metric.topic.overlap, "Topic participants overlap or are too small");
     if (options.hasTouch) {
       const pill = await page.locator(".agent-forum-participant-pill").first().boundingBox();
       check(pill.height >= 44 && pill.width >= 44, "Small forum participant target");
     }
+    const focused = page.locator('.agent-forum-participant-pill').first();
+    await focused.focus();
+    data.peers[0].forum_listening = true;
+    data.peers[0].address = 'reviewer-1@desk';
+    mock.emitSse('peer_updated', {handle:'reviewer-1'});
+    await focused.getByText('Listening', {exact:true}).waitFor();
+    check(await focused.evaluate(el=>el===document.activeElement), 'Presence change lost participant focus');
     await press('.topic-roster > summary');
     const input = page.locator(".agent-forum-input");
     await press(".agent-forum-input");
@@ -354,6 +364,7 @@ async function run(browser, profile, out) {
     const history = page.locator('.agent-forum-stream');
     // A short tail of an older post can fit above the first complete post.
     const firstPhoto = history.locator('.agent-forum-gutter button').first();
+    await firstPhoto.focus();
     await firstPhoto.evaluate(node => {
       const stream = node.closest('.agent-forum-stream');
       const row = node.closest('article');
@@ -363,10 +374,12 @@ async function run(browser, profile, out) {
       const button = document.querySelector('.agent-forum-gutter button');
       const photo = button.querySelector('.avatar').getBoundingClientRect();
       const edge = button.closest('.agent-forum-stream').getBoundingClientRect().top;
-      return photo.top >= edge || photo.bottom <= edge || getComputedStyle(button).opacity === '0';
+      return photo.top >= edge || photo.bottom <= edge || getComputedStyle(button).opacity === '0'
+        || getComputedStyle(button.querySelector('.avatar')).opacity === '0';
     }, null, { timeout: 2000 });
     await history.evaluate(el => { el.scrollTop = 0; });
     await page.waitForFunction(() => getComputedStyle(document.querySelector('.agent-forum-gutter button')).opacity === '1');
+    await input.focus();
     await history.evaluate(el => { el.scrollTop = el.scrollHeight; });
     const position = await history.evaluate(el=>({height:el.clientHeight, gap:el.scrollHeight-el.scrollTop-el.clientHeight}));
     assert.ok(initial === 0 && position.height >= 96 && position.gap <= 1, 'History scrolls, not the page');

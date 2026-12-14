@@ -140,6 +140,7 @@
 }
 .agent-forum-gutter .icon-btn { width: 44px; height: 44px; }
 .agent-forum-stream .is-clipped:not(:focus-within) { opacity: 0; pointer-events: none; }
+.agent-forum-gutter .is-clipped:focus-within .avatar { opacity: 0; }
 .agent-forum-stream .agent-forum-main { grid-column: 2; gap: 4px; }
 .agent-forum-stream .agent-forum-post-head { justify-content: flex-start; align-items: baseline; }
 .agent-forum-stream .agent-forum-author {
@@ -234,6 +235,9 @@
   display: inline-flex; gap: 8px; align-items: center; min-height: 44px; padding-inline: 4px;
 }
 .topic-roster .agent-forum-participant-pill .avatar { flex: none; }
+.topic-handle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topic-roster .agent-forum-participant-pill { overflow: hidden; }
+.topic-roster-toggle .topic-assignment { max-width: calc(100% - 8px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .topic-roster .agent-forum-participant-pill:hover { background: var(--bg-hover); }
 .agent-forum-stream :is(.agent-forum-post-body, .agent-forum-post-foot) { margin-inline-start: 0; }
 .agent-forum-stream time, .forum-read-receipts, .forum-read-receipts .meta-text { line-height: 20px; }
@@ -277,12 +281,28 @@
 }
 .agents-stage .agent-forum-submit:disabled { color: var(--fg-2); background: var(--bg-subtle); cursor: default; }
 .agent-forum-composer-error:empty { display: none; }
+.forum-delivery {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  color: var(--fg-2); font: 400 13px/18px var(--font-sans);
+}
+.forum-delivery label { display: inline-flex; position: relative; min-width: 0; max-width: 64%; align-items: center; }
+.forum-delivery label::after {
+  content: ''; position: absolute; right: 6px; width: 7px; height: 7px; pointer-events: none;
+  transform: translateY(-2px) rotate(45deg); border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+}
+.forum-recipient {
+  appearance: none; field-sizing: content; min-width: 0; max-width: 100%; min-height: 44px; padding: 0 22px 0 4px;
+  color: var(--fg); background: none; border: 0; cursor: pointer;
+  font: 600 14px/20px var(--font-sans); text-overflow: ellipsis;
+}
+.forum-recipient:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
 .new-posts[data-direction=down]::before { content: '↓'; }
-.topic-roster .agent-forum-participants { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,185px),1fr)); }
+.topic-roster .agent-forum-participants { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); }
 .topic-roster .agent-forum-participant-pill { text-align: left; min-width: 0; width: 100%; }
-.topic-presence { margin-left: auto; color: var(--fg-2); font-size: 13px; line-height: 18px; }
-.topic-presence[data-state=online] { color: var(--fg); font-weight: 600; }
-.topic-presence[data-state=online]::before { content: ''; display: inline-block; width: 7px; height: 7px; background: currentColor; border-radius: 50%; margin-right: 4px; }
+.topic-presence { flex: none; white-space: nowrap; margin-left: auto; color: var(--fg-2); font-size: 13px; line-height: 18px; }
+.topic-presence[data-listening] { color: var(--fg); font-weight: 600; }
+.topic-presence[data-state=online]::before { content: ''; display: inline-block; width: 7px; height: 7px; border: 1px solid currentColor; border-radius: 50%; margin-right: 4px; }
+.topic-presence[data-listening]::before { background: currentColor; }
 @media (max-height: 620px) {
   .agents-workspace:has(.agents-stage) .fleet-strip-wrap { display: none; }
   .main-content:has(.agents-stage) { padding-block: 4px; }
@@ -306,6 +326,9 @@
 }
 .agents-stage .topic-roster .agent-forum-participant-pill { justify-content: flex-start; }
 .agent-forum-stream:focus-visible { outline-offset: -2px; }
+@media (max-height: 620px) {
+  .agents-stage .topic-roster[open] .agent-forum-participants { max-height: 44px; }
+}
 @media (max-height: 520px) {
   .agents-stage .agent-forum-head .agents-stage-title-group { display: none; }
   .agents-stage .agent-forum-head { flex-flow: column nowrap; max-height: 38%; }

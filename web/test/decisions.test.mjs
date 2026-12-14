@@ -105,6 +105,31 @@ test('remounts share pending replies, not edits after a send or a user change', 
   assert.equal(mount().editor.value, '');
 });
 
+test('a failed reply remains visible on return to the original topic', async () => {
+  const { bindReply } = await import('../src/decisions.js');
+  dropDrafts();
+  const pending = Promise.withResolvers();
+  function mount(threadId) {
+    const handlers = {};
+    const editor = {value:'', addEventListener(name, fn) { handlers[name] = fn; }};
+    const display = e => {editor.error=e.message;};
+    bindReply(editor,editor,{}, {threadId,send:()=>pending.promise,onError:display,onRestoreError:display});
+    return {editor,handlers};
+  }
+  const a = mount('a');
+  a.editor.value = 'Save my place';
+  a.handlers.input();
+  const flight = a.handlers.submit({preventDefault(){}});
+  const b = mount('b');
+  pending.reject(new Error('Try again'));
+  await flight;
+  assert.equal(b.editor.error,undefined);
+  const back = mount('a');
+  assert.equal(back.editor.value,'Save my place');
+  assert.equal(back.editor.error,'Try again');
+  dropDrafts();
+});
+
 test('reply transitions preserve later input and permit only one pending send', async () => {
   const { transitionReply } = await import('../src/decisions.js');
   let state = { tag: 'Editing', text: '' };

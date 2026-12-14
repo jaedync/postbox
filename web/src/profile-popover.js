@@ -229,6 +229,9 @@ export function buildProfileCardData({
     harness: formatHarnessLabel(peer?.harness),
     workspace: formatWorkspacePath(peer?.cwd),
     status: formatPeerStatus(peer?.status),
+    listening: peer?.status === 'online' && peer?.forum_listening === true,
+    lastSeen: Number.isSafeInteger(peer?.last_seen_at) && peer.last_seen_at > 0
+      ? new Date(peer.last_seen_at * 1000).toLocaleString() : '',
     activity: formatActivityLabel(peer, nowSecs),
     leases: leaseNum,
     machine: typeof peer?.machine === "string" ? peer.machine.trim() : "",
@@ -373,6 +376,8 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
       const code = el("code", "profile-popover-workspace", data.workspace);
       details.append(buildDetailRow("Workspace", code));
     }
+    if (data.listening) details.append(buildDetailRow('Forum', 'Listening'));
+    if (data.lastSeen) details.append(buildDetailRow('Last seen', data.lastSeen));
     details.append(buildDetailRow("Activity", data.activity, "profile-popover-val is-mono"));
     const leaseText =
       data.leases === 0 ? "None" : data.leases === 1 ? "1 active" : `${data.leases} active`;

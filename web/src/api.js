@@ -1784,10 +1784,10 @@ export function createApiClient({
         body: JSON.stringify(body),
       });
     },
-    async postMessage(threadId, body, kind = "comment") {
+    async postMessage(threadId, body, kind = "comment", notifyPeer) {
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
-        body: JSON.stringify({ kind, body }),
+        body: JSON.stringify({ kind, body, notify_peer: notifyPeer }),
       });
     },
     async reviewHunk(artifactId, hunkId, action, artifactRev) {
