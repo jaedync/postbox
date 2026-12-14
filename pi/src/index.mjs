@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import { existsSync } from 'node:fs';
 
 import {
   PostboxClient,
@@ -551,6 +552,16 @@ export default function registerPostboxExtension(pi, options = {}) {
     savedParentEnv = null;
   };
 
+  // Pi reserves a path before it creates the file. Setup entries alone are
+  // volatile until the first prompt, even with persistence enabled.
+  function canRecoverForum() {
+    if (!forumListening) return false;
+    const manager = lastCtx?.sessionManager;
+    if (typeof manager?.getSessionFile !== 'function') return true;
+    const path = nonEmptyString(manager.getSessionFile());
+    return Boolean(path && existsSync(path));
+  }
+
   const sendPeerHeartbeat = (displayNameOverride = undefined, modelOverride = undefined) => {
     const hbFn =
       typeof client.heartbeatPeer === "function"
@@ -562,7 +573,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const payload = {
       peer: client.peer ?? client.principal,
       harness: nonEmptyString(client.harness) ?? "pi",
-      forum_listening: forumListening,
+      forum_listening: canRecoverForum(),
     };
     const activeName = displayNameOverride ?? client.displayName;
     if (activeName) {
@@ -572,9 +583,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (activeModel) {
       payload.model = activeModel;
     }
-    void Promise.resolve(hbFn(payload)).catch((err) => {
+    return Promise.resolve(hbFn(payload)).catch((err) => {
       if (err?.status === 403 && !closed && lastRegisterInfo && typeof client.register === "function") {
-        void client.register(lastRegisterInfo).catch(() => {});
+        return client.register({...lastRegisterInfo,forum_listening:canRecoverForum()}).catch(reportError);
         return;
       }
       if (typeof options.onError === "function") {
@@ -740,7 +751,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (batch.phase === "Ready") {
         transitionLedger(ledger, { op: "queue", batch });
         ready.push(wake);
-      } else if (batch.phase === "AwaitingPickup" && forumListening && wake.event.notify_peer === client.peer) {
+      } else if (batch.phase === "AwaitingPickup" && canRecoverForum() && wake.event.notify_peer === client.peer) {
         if (batch.due > now) next = Math.min(next, batch.due);
         else {
           transitionLedger(ledger, { op: "start_pickup", batch });
@@ -760,6 +771,10 @@ export default function registerPostboxExtension(pi, options = {}) {
   pi.on("agent_settled", (_event, ctx) => {
     if (sessionStarted && ctx) lastCtx = ctx;
     flushForum();
+    if (sessionStarted && lastRegisterInfo && !lastRegisterInfo.forum_listening && canRecoverForum()) {
+      lastRegisterInfo = {...lastRegisterInfo,forum_listening:true};
+      return sendPeerHeartbeat();
+    }
   });
 
   const handleReply = (ev, sub) => {
@@ -940,7 +955,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       machine: os.hostname(),
       cwd: ctx?.cwd ?? process.cwd(),
       harness: nonEmptyString(client.harness) ?? "pi",
-      forum_listening: forumListening,
+      forum_listening: canRecoverForum(),
       ...(client.displayName ? { displayName: client.displayName } : {}),
       ...(client.model ? { model: client.model } : {}),
     };
