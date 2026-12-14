@@ -247,7 +247,7 @@ test('one nominated Pi session receives the whole browser burst in one follow-up
       await page.locator('.agent-forum-post-body').getByText(body,{exact:true}).waitFor();
     }
     if (!other.turns.length) await once(other.events,'turn',{signal:AbortSignal.timeout(15000)});
-    await page.getByText('Wake requested', {exact:true}).waitFor();
+    await page.getByText('Picked up by designer', {exact:true}).waitFor();
     assert.equal(first.turns.length,0);
     assert.equal(other.turns.length,1);
     const [{message,options}]=other.turns;
@@ -279,6 +279,48 @@ test('one nominated Pi session receives the whole browser burst in one follow-up
   } finally {
     await first.close();
     await other.close();
+  }
+});
+
+test('a disconnected listener can be replaced without reposting the saved message', async t => {
+  const {ask,open,send,id,listener,timeline}=await fixture(t);
+  await ask({type:'choice',label:'Publish?',options:['Yes','No']});
+  const first=await listener('lead');
+  const backup=await listener('proof');
+  try {
+    await backup.client.postMessage(id,{kind:'comment',body:'Proof ready'});
+    await first.client.postMessage(id,{kind:'comment',body:'Lead ready'});
+    const page=await open();
+    await page.getByRole('radio',{name:'No',exact:true}).check();
+    await send();
+    await page.locator('#nav-agents-btn').click();
+    await page.waitForFunction(()=>document.querySelector('.forum-recipient')?.value==='lead@lab');
+    const input=page.locator('.agent-forum-input');
+    const body='Confirm the units';
+    await input.fill(body);
+    const saved=page.waitForResponse(r=>r.url().endsWith('/messages') && r.request().method()==='POST');
+    await page.locator('.agent-forum-submit').click();
+    const msg=await (await saved).json();
+    assert.ok(msg.delivery_id);
+    await first.close();
+    await input.fill('Keep my next draft');
+    const recover=page.getByRole('button',{name:'Notify proof',exact:true});
+    await recover.waitFor();
+    const request=page.waitForRequest('**/notifications/reroute');
+    await recover.click();
+    assert.deepEqual((await request).postDataJSON(),{delivery_ids:[msg.delivery_id],notify_peer:'proof@lab'});
+    await page.getByText('Picked up by proof',{exact:true}).waitFor({timeout:15000});
+    if (!backup.turns.length) await once(backup.events,'turn',{signal:AbortSignal.timeout(5000)});
+    assert.equal(backup.turns.length,1);
+    assert.equal(first.turns.length,0);
+    assert.match(backup.turns[0].message.content,/Confirm the units/);
+    assert.equal(await input.inputValue(),'Keep my next draft');
+    assert.deepEqual((await timeline()).messages.filter(m=>m.body===body).map(m=>m.id),[msg.id]);
+    await page.getByRole('button',{name:'Open in Mail'}).click();
+    await page.getByText('Picked up by proof',{exact:true}).waitFor();
+  } finally {
+    await first.close();
+    await backup.close();
   }
 });
 

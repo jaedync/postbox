@@ -653,6 +653,11 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
           return;
         }
 
+        if (pathname.endsWith('/notifications')) {
+          res.writeHead(200, {'Content-Type':'application/json'});
+          res.end('[]');
+          return;
+        }
         if (pathname.endsWith("/read")) {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ reads: [] }));

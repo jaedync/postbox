@@ -2754,7 +2754,9 @@ export function renderAgentsWorkspace(
       fs.rail.setAttribute("aria-label", "Conversations");
       if (onFilterTopics) {
         fs.filterSelect = topicFilterControl(st.callbacks);
-        fs.rail.append(fs.filterSelect);
+        const picker = el('label','topic-filter-wrap');
+        picker.append(fs.filterSelect);
+        fs.rail.append(picker);
       }
       fs.rows = el('div','topic-results');
       fs.rail.append(fs.rows);

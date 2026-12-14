@@ -1537,6 +1537,14 @@ export function createApiClient({
     async listThreads() {
       return requestJson("/api/threads");
     },
+    async listNotifications(threadId) {
+      return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/notifications');
+    },
+    async rerouteNotifications(threadId,ids,peer) {
+      return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/notifications/reroute', {
+        method:'POST',body:JSON.stringify({delivery_ids:ids,notify_peer:peer}),
+      });
+    },
     async followTopic(threadId, following) {
       return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/follow', {
         method:'POST', body:JSON.stringify({following}),

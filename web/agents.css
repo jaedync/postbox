@@ -80,10 +80,17 @@
 .agents-rail .forum-topic-list { border: 0; border-radius: 0; gap: 4px; }
 .agents-rail .forum-topic-row { border: 0; border-radius: var(--radius-sm); }
 .topic-results { flex: none; min-width: 0; }
+.topic-filter-wrap {
+  position: sticky; top: 0; z-index: 1; flex: none; display: flex; align-items: center;
+  border-bottom: 1px solid var(--line); background: var(--bg);
+}
+.topic-filter-wrap::after {
+  content: ''; position: absolute; right: 14px; width: 7px; height: 7px; pointer-events: none;
+  transform: translateY(-2px) rotate(45deg); border: solid var(--fg-2); border-width: 0 1.5px 1.5px 0;
+}
 .topic-filter {
-  position: sticky; top: 0; z-index: 1; flex: none; width: 100%; min-height: 44px;
-  border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
-  font: 600 15px/22px var(--font-sans); color: var(--fg); background: var(--bg); cursor: pointer;
+  appearance: none; width: 100%; min-height: 44px; padding: 0 32px 0 12px; border: 0;
+  font: 600 15px/22px var(--font-sans); color: var(--fg); background: none; cursor: pointer;
 }
 .topic-filter:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
 .forum-topic-row[data-unread] .forum-topic-title::before {
@@ -309,6 +316,14 @@
   font: 600 14px/20px var(--font-sans); text-overflow: ellipsis;
 }
 .forum-recipient:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.forum-receipt:empty, .forum-delivery:has(.forum-receipt:not(:empty)) > span:not(.forum-receipt) { display: none; }
+.forum-delivery:has(.forum-receipt:not(:empty)) { flex-wrap: wrap; }
+.forum-receipt { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.forum-receipt button {
+  min-height: 44px; font-weight: 600; color: var(--fg); text-decoration: underline;
+  text-underline-offset: 3px; background: transparent; border: none; padding-inline: 4px; cursor: pointer;
+}
+.forum-delivery:has(.forum-receipt button) .forum-receipt { flex: 1 1 200px; justify-content: flex-end; }
 .new-posts[data-direction=down]::before { content: '↓'; }
 .topic-roster .agent-forum-participants { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); }
 .topic-roster .agent-forum-participant-pill { text-align: left; min-width: 0; width: 100%; }

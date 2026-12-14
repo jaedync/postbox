@@ -19,6 +19,7 @@ import {
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
 import { createForumDelivery, destination } from './forum-delivery.js';
+import { createReceiptTracker } from './forum-receipts.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
@@ -267,6 +268,7 @@ const api = createApiClient({
   demoMode,
   onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
 });
+const forumReceipts = demoMode ? null : createReceiptTracker(api);
 const keyGuard = createKeyGuard();
 
 let state = createInitialState({
@@ -760,6 +762,7 @@ function dispatch(action) {
   if (action.type === "SYNC_AUTH_REQUIRED" || (prev.viewer && state.viewer?.handle !== prev.viewer.handle)) {
     dropDrafts();
     forumDelivery?.clear();
+    forumReceipts?.clear();
     peerReadSequence++;
     readMarkedFor.clear();
     if (mountedDetail || dom.mainContent.querySelector('.agent-forum-composer')) {
@@ -1386,6 +1389,7 @@ function reconnectEvents() {
       }
       dispatch({ type: "SYNC_LIVE", cursor });
       if (meta?.reconnected && !demoMode) {
+        void forumReceipts?.refresh();
         void refreshThreads();
         void refreshPeers();
         void uiVersion.checkServerVersionNow();
@@ -1402,6 +1406,9 @@ function reconnectEvents() {
       }
     },
     onEvent: (_payload, eventName) => {
+      if (_payload?.thread_id && (eventName === 'thread_updated' || eventName === 'thread_reply' && _payload.notify_peer)) {
+        void forumReceipts?.refresh(_payload.thread_id);
+      }
       if (eventName === "peer_activity") {
         const activeHandle = _payload?.actor_handle || _payload?.phase || null;
         if (typeof activeHandle === "string" && activeHandle.trim()) {
@@ -2743,6 +2750,7 @@ async function postThreadReply(threadId, text) {
     dispatch({type:'NOTICE_ERROR',text:'Message saved. The hub did not confirm the notification.'});
   } else {
     forumDelivery?.saved(dom.mainContent, threadId, submitted);
+    if (recipient) void forumReceipts?.refresh(threadId);
   }
   const latest = current();
   if (!latest) return;
@@ -4059,6 +4067,7 @@ function render() {
     renderSettingsView();
   }
   forumDelivery?.sync(dom.mainContent, state);
+  forumReceipts?.sync(dom.mainContent, state, forumDelivery.route);
 }
 
 function attachPaneResizer() {

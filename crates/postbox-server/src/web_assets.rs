@@ -43,6 +43,7 @@ const SRC_PALETTE_JS: &str = include_str!("../../../web/src/palette.js");
 const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
 const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
 const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
+const SRC_FORUM_RECEIPTS_JS: &str = include_str!("../../../web/src/forum-receipts.js");
 const SRC_FORUM_DELIVERY_JS: &str = include_str!("../../../web/src/forum-delivery.js");
 const SRC_FORUM_READING_JS: &str = include_str!("../../../web/src/forum-reading.js");
 const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js");
@@ -78,6 +79,7 @@ pub fn ui_version() -> &'static str {
             SRC_AVATARS_JS,
             SRC_FORUM_READING_JS,
             SRC_FORUM_DELIVERY_JS,
+            SRC_FORUM_RECEIPTS_JS,
             SRC_AGENTS_VIEW_JS,
             SRC_THEMES_JS,
             SRC_MOTION_JS,
@@ -330,6 +332,7 @@ async fn src_js(
         "avatars.js" => SRC_AVATARS_JS,
         "forum-reading.js" => SRC_FORUM_READING_JS,
         "forum-delivery.js" => SRC_FORUM_DELIVERY_JS,
+        "forum-receipts.js" => SRC_FORUM_RECEIPTS_JS,
         "agents-view.js" => SRC_AGENTS_VIEW_JS,
         "themes.js" => SRC_THEMES_JS,
         "motion.js" => SRC_MOTION_JS,
