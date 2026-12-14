@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_core::Principal;
-use postbox_store::notifications::{ForumNotification, NotificationRequest, Recipient};
+use postbox_store::notifications::{ForumNotification, NotificationRequest, PickupMode, Recipient};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -20,6 +20,8 @@ type ApiError = (StatusCode, String);
 #[serde(deny_unknown_fields)]
 struct Pickup {
     delivery_ids: Vec<String>,
+    batch_id: String,
+    recover_for: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,18 +84,21 @@ async fn list(
         .map_err(map_store_err)
 }
 
-fn recipient_header(headers: &HeaderMap) -> Result<&str, ApiError> {
-    let mut values = headers.get_all("x-postbox-peer").iter();
+fn valid_address(peer: &str) -> bool {
     let valid = |s: &str| {
         (1..=64).contains(&s.len())
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
+    peer.split_once('@')
+        .is_some_and(|(name, machine)| valid(name) && valid(machine))
+}
+
+fn recipient_header(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let mut values = headers.get_all("x-postbox-peer").iter();
     if let Some(peer) = values.next().and_then(|v| v.to_str().ok())
         && values.next().is_none()
-        && let Some((name, machine)) = peer.split_once('@')
-        && valid(name)
-        && valid(machine)
+        && valid_address(peer)
     {
         return Ok(peer);
     }
@@ -125,6 +130,12 @@ async fn pickup(
         ));
     }
     validate_ids(&body.delivery_ids)?;
+    validate_ids(std::slice::from_ref(&body.batch_id))?;
+    let (address, mode) = match body.recover_for.as_deref() {
+        None => (address, PickupMode::Claim(&body.batch_id)),
+        Some(old) if valid_address(old) => (old, PickupMode::Recover(&body.batch_id)),
+        Some(_) => return Err((StatusCode::BAD_REQUEST, "invalid recovery address".into())),
+    };
     let at = now_secs();
     let recipient = Recipient {
         address,
@@ -139,7 +150,7 @@ async fn pickup(
                 "store mutex poisoned".into(),
             )
         })?
-        .pickup_notifications(&id, recipient, &body.delivery_ids, at)
+        .pickup_notifications(&id, recipient, &body.delivery_ids, mode, at)
         .map_err(map_store_err)?;
     if result.changed {
         changed(&state, id, at);

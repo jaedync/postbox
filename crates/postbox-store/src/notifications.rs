@@ -14,6 +14,12 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             recipient_id TEXT NOT NULL,
             requested_at INTEGER NOT NULL,
             picked_up_at INTEGER CHECK (picked_up_at >= requested_at)
+        );
+        CREATE TABLE IF NOT EXISTS forum_pickup_results (
+            delivery_id TEXT NOT NULL REFERENCES forum_notifications(delivery_id) ON DELETE CASCADE,
+            batch_id TEXT NOT NULL,
+            accepted INTEGER NOT NULL CHECK(accepted IN (0,1)),
+            PRIMARY KEY(delivery_id, batch_id)
         );",
     )?;
     Ok(())
@@ -109,6 +115,11 @@ impl NotificationBatch<'_> {
     }
 }
 
+pub enum PickupMode<'a> {
+    Claim(&'a str),
+    Recover(&'a str),
+}
+
 pub struct PickupResult {
     pub accepted: Vec<String>,
     pub changed: bool,
@@ -151,32 +162,65 @@ impl Store {
         thread: &str,
         recipient: Recipient<'_>,
         ids: &[String],
+        mode: PickupMode<'_>,
         now: u64,
     ) -> Result<PickupResult, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (batch, recover) = match mode {
+            PickupMode::Claim(id) => (id, false),
+            PickupMode::Recover(id) => (id, true),
+        };
         let mut accepted = Vec::new();
         let mut changed = false;
         {
             let mut lookup = tx.prepare(
-                "SELECT n.requested_at, n.picked_up_at FROM forum_notifications n
+                "SELECT n.requested_at, n.picked_up_at, r.accepted FROM forum_notifications n
+                 LEFT JOIN forum_pickup_results r ON r.delivery_id=n.delivery_id AND r.batch_id=?5
                  JOIN messages m ON m.id=n.message_id JOIN threads t ON t.id=m.thread_id
                  WHERE n.delivery_id=?1 AND t.id=?2 AND t.trashed_at IS NULL
                    AND n.notify_peer=?3 AND n.recipient_id=?4",
             )?;
             let mut update =
                 tx.prepare("UPDATE forum_notifications SET picked_up_at=?1 WHERE delivery_id=?2")?;
+            let mut record = tx.prepare(
+                "INSERT INTO forum_pickup_results(delivery_id, batch_id, accepted) VALUES (?1, ?2, ?3)",
+            )?;
             for id in ids {
                 let result = lookup
                     .query_row(
-                        params![id, thread, recipient.address, recipient.principal],
-                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Option<u64>>(1)?)),
+                        params![id, thread, recipient.address, recipient.principal, batch],
+                        |row| {
+                            Ok((
+                                row.get::<_, u64>(0)?,
+                                row.get::<_, Option<u64>>(1)?,
+                                row.get::<_, Option<bool>>(2)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((requested_at, at)) = result else {
+                let Some((requested_at, at, saved)) = result else {
                     continue;
                 };
+                if let Some(won) = saved {
+                    if won {
+                        accepted.push(id.clone());
+                    }
+                    continue;
+                }
+                if at.is_some() {
+                    // Another session at this address already owns the attempt.
+                    continue;
+                }
+                // If recovery wins the race with a delayed request, keep that
+                // request from confirming a turn that Pi has already discarded.
+                if record.execute(params![id, batch, !recover])? != 1 {
+                    return Err(rusqlite::Error::StatementChangedRows(0).into());
+                }
+                if recover {
+                    continue;
+                }
                 let previous = NotificationState::from(at);
                 let next = transition(previous, Change::Pickup(now.max(requested_at)))?;
                 if next != previous

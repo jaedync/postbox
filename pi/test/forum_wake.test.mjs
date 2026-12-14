@@ -34,9 +34,9 @@ async function open(t, store = [], address = peer, head = 0, pickup = null) {
   };
   const client = fakeClient({}, address);
   const calls = [];
-  client.pickupNotifications = async (thread, ids) => {
+  client.pickupNotifications = async (thread, ids, batchId, recoverFor) => {
     calls.push({ thread, ids });
-    return pickup ? pickup(ids) : { accepted: ids };
+    return pickup ? pickup(ids, batchId, recoverFor) : { accepted: ids };
   };
   client.createWatcher = () => watcher;
   client.register = async () => ({ event_seq: head });
@@ -470,6 +470,27 @@ test("a historical watch cannot bypass pickup for a reassigned attempt on this a
   }
   assert.equal(a.ledger().active.size, 1);
   assert.deepEqual([...a.ledger().skipped], [4]);
+});
+
+test("a new wire address recovers just the frozen batch after losing the pickup response", async t => {
+  const tick = clock(t);
+  const requests = [];
+  const a = await open(t, [], peer, 0, (ids, batch) => {
+    requests.push([ids, batch]);
+    return new Promise(() => {});
+  });
+  a.receive(note(1));
+  tick(5_000);
+  const batch = a.ledger().pending.get(1).forum.id;
+  await a.stop();
+  const b = await open(t, a.store, "worker@new", 1, (ids, key, old) => {
+    requests.push([ids, key, old]);
+    return { accepted: ids };
+  });
+  await drain();
+  tick(240_000);
+  assert.deepEqual(requests, [[[id(1)], batch], [[id(1)], batch, peer]]);
+  assert.deepEqual(b.queue.map(m => m.details.seqs), [[1]]);
 });
 
 test("a renamed session does not take an unconfirmed batch under its new address", async t => {

@@ -52,15 +52,20 @@ test("forum HTTP routes use exact addresses and delivery IDs, with no form or re
   });
   t.after(() => client.close());
   const ids = [randomUUID(), randomUUID()];
+  const batch = randomUUID();
   const thread = "topic/one";
   const path = "/api/threads/topic%2Fone/notifications";
   result = { accepted: [ids[1]] };
-  assert.deepEqual(await client.pickupNotifications(thread, ids), result);
+  assert.deepEqual(await client.pickupNotifications(thread, ids, batch), result);
   for (status of [202, 404, 503]) {
-    await assert.rejects(client.pickupNotifications(thread, ids), { status });
+    await assert.rejects(client.pickupNotifications(thread, ids, batch), { status });
   }
+  await assert.rejects(client.pickupNotifications(thread, ids, "bad"), /batch_id/);
   for (const invalid of [[], ["bad"], [ids[1], ids[1]], Array(1), Array.from({ length: 2049 }, () => randomUUID())]) {
     await assert.rejects(client.pickupNotifications(thread, invalid), /delivery_ids/);
   }
-  assert.deepEqual(calls, Array.from({ length: 4 }, () => ["POST", `${path}/pickup`, peer, { delivery_ids: ids }]));
+  assert.deepEqual(calls, Array.from({ length: 4 }, () => ["POST", `${path}/pickup`, peer, { delivery_ids: ids, batch_id: batch }]));
+  status = 200;
+  await client.pickupNotifications(thread, ids, batch, "worker@old");
+  assert.deepEqual(calls.at(-1).slice(2), [peer, { delivery_ids: ids, batch_id: batch, recover_for: "worker@old" }]);
 });

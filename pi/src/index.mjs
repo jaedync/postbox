@@ -282,6 +282,15 @@ function transitionLedger(state, d) {
       else if (rec) rec.lastSeq = maxSeq(rec.lastSeq, seq);
       break;
     }
+    case "retire_window": {
+      if (!Array.isArray(d.seqs)) return;
+      for (const n of d.seqs) {
+        if (pending.get(n)?.forum?.phase !== "Waiting") continue;
+        pending.delete(n);
+        rememberSeq(skipped, n);
+      }
+      break;
+    }
     case "batch": {
       // Freeze membership before contacting the hub. A crash must not merge an
       // in-flight pickup with the next window on the same thread.
@@ -711,9 +720,11 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
   };
 
-  const pickup = async (owner, batch, threadId) => {
+  const pickup = async (owner, batch, event) => {
     try {
-      const receipt = await client.pickupNotifications(threadId, batch.ids);
+      // A new address can recover the saved batch, never claim fresh work for the old peer.
+      const old = event.notify_peer === client.peer ? undefined : event.notify_peer;
+      const receipt = await client.pickupNotifications(event.thread_id, batch.ids, batch.id, old);
       if (ledger !== owner || !sessionStarted) return;
       if (!validPickup(batch.ids, receipt?.accepted)) throw new Error("Invalid forum pickup response");
       if (persist("pickup", { seq: batch.seqs[0], id: batch.id, accepted: receipt.accepted })) {
@@ -742,6 +753,12 @@ export default function registerPostboxExtension(pi, options = {}) {
         continue;
       }
       seqs.sort((a, b) => a - b);
+      const first = ledger.pending.get(seqs[0]);
+      if (first.event.delivery_id && first.event.notify_peer !== client.peer) {
+        // These posts never entered a pickup request. Keep them available for reassignment.
+        if (!persist("retire_window", { seqs })) next = Math.min(next, now + FORUM_QUIET_MS);
+        continue;
+      }
       if (persist("batch", { id: randomUUID(), seqs: seqs.slice(0, MAX_NOTIFICATION_IDS) })) {
         const wake = ledger.pending.get(seqs[0]);
         batches.set(wake.forum, wake);
@@ -751,11 +768,11 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (batch.phase === "Ready") {
         transitionLedger(ledger, { op: "queue", batch });
         ready.push(wake);
-      } else if (batch.phase === "AwaitingPickup" && canRecoverForum() && wake.event.notify_peer === client.peer) {
+      } else if (batch.phase === "AwaitingPickup" && canRecoverForum()) {
         if (batch.due > now) next = Math.min(next, batch.due);
         else {
           transitionLedger(ledger, { op: "start_pickup", batch });
-          void pickup(ledger, batch, wake.event.thread_id);
+          void pickup(ledger, batch, wake.event);
         }
       }
     }

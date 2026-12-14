@@ -1537,7 +1537,7 @@ export class PostboxClient extends EventEmitter {
       if (resolvedHarness) {
         body.harness = resolvedHarness;
       }
-      if (forum_listening === true) body.forum_listening = true;
+      if (forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
         if (this.peer !== peer.address) this.canonicalPrincipal = null;
@@ -1600,12 +1600,14 @@ export class PostboxClient extends EventEmitter {
   }
 
   /** Confirm only the notification attempts still assigned to this exact peer. */
-  async pickupNotifications(threadId, deliveryIds) {
+  async pickupNotifications(threadId, deliveryIds, batchId, recoverFor) {
     if (!isWirePeer(this.peer)) throw new Error("Forum pickup requires a full peer address");
     if (!validDeliveryIds(deliveryIds)) throw new Error("Invalid forum delivery_ids");
+    if (!isDeliveryId(batchId)) throw new Error("Invalid forum batch_id");
+    if (recoverFor !== undefined && !isWirePeer(recoverFor)) throw new Error("Invalid forum recovery address");
     const receipt = await this.httpJson(
       "POST", `/api/threads/${encodeURIComponent(threadId)}/notifications/pickup`,
-      { delivery_ids: deliveryIds }, { expectedStatus: 200 },
+      { delivery_ids: deliveryIds, batch_id: batchId, recover_for: recoverFor }, { expectedStatus: 200 },
     );
     if (!validPickup(deliveryIds, receipt?.accepted)) throw new Error("Invalid forum pickup response");
     return receipt;
@@ -1661,7 +1663,7 @@ export class PostboxClient extends EventEmitter {
     if (resolvedHarness) {
       body.harness = resolvedHarness;
     }
-    if (params.forum_listening === true) body.forum_listening = true;
+    if (params.forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
     return this.httpJson("POST", "/api/peers/heartbeat", body);
   }
 

@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+const BATCH: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 const FIRST: &str = "worker@one";
 const SECOND: &str = "worker@two";
 
@@ -144,7 +146,7 @@ impl Hub {
             &self.agent,
             Some(peer),
             &self.path("/pickup"),
-            Some(json!({"delivery_ids":ids})),
+            Some(json!({"delivery_ids":ids,"batch_id":BATCH})),
             200,
         )
         .await["accepted"]
@@ -166,6 +168,58 @@ impl Hub {
         let path = format!("/api/wait?peer={peer}&since={after}&replies_only=true&timeout_ms=1");
         self.call(&self.agent, Some(peer), &path, None, 200).await["event"].clone()
     }
+}
+
+#[tokio::test]
+async fn only_the_winning_batch_can_recover_pickup_after_an_address_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recover.db");
+    let hub = Hub::new(Store::open(&path, Default::default()).unwrap()).await;
+    let first = hub.post("One turn").await["delivery_id"].clone();
+    let second = hub.post("Still waiting").await["delivery_id"].clone();
+    let a = json!({"delivery_ids":[first],"batch_id":BATCH});
+    let b = json!({"delivery_ids":[first],"batch_id":OTHER});
+    let endpoint = hub.path("/pickup");
+    let (left, right) = tokio::join!(
+        hub.call(&hub.agent, Some(FIRST), &endpoint, Some(a), 200),
+        hub.call(&hub.agent, Some(FIRST), &endpoint, Some(b), 200)
+    );
+    let (winner, loser) = if left["accepted"] == json!([first]) {
+        assert_eq!(right["accepted"], json!([]));
+        (BATCH, OTHER)
+    } else {
+        assert_eq!(left["accepted"], json!([]));
+        assert_eq!(right["accepted"], json!([first]));
+        (OTHER, BATCH)
+    };
+    let hub = hub.restart(&path);
+    for (batch, expected) in [(loser, json!([])), (winner, json!([first]))] {
+        let body = json!({"delivery_ids":[first,second],"batch_id":batch,"recover_for":FIRST});
+        let got = hub
+            .call(&hub.agent, Some(SECOND), &endpoint, Some(body), 200)
+            .await;
+        assert_eq!(got["accepted"], expected);
+    }
+    // Recovery beats a delayed original request. The old batch must never claim it later.
+    assert_eq!(hub.pickup(FIRST, json!([second])).await, json!([]));
+    assert_eq!(hub.list().await[0]["status"], "waiting");
+    hub.call(
+        &hub.agent,
+        Some(FIRST),
+        &endpoint,
+        Some(json!({"delivery_ids":[second],"batch_id":""})),
+        400,
+    )
+    .await;
+    hub.call(
+        &hub.agent,
+        None,
+        "/api/peers/register",
+        Some(json!({"peer":SECOND,"forum_listening":true,"forum_receipts":true})),
+        200,
+    )
+    .await;
+    hub.reroute(json!([second]), SECOND, 200).await;
 }
 
 #[tokio::test]
@@ -302,7 +356,7 @@ async fn only_the_sender_can_list_or_reroute_and_no_agent_can_impersonate_the_ow
     };
     let msg = hub.post("Check permissions").await;
     let ids = json!([msg["delivery_id"]]);
-    let pickup = json!({"delivery_ids":ids});
+    let pickup = json!({"delivery_ids":ids,"batch_id":BATCH});
     let reroute = json!({"delivery_ids":ids,"notify_peer":SECOND});
     for (token, status) in [("", 401), (hub.agent.as_str(), 403)] {
         hub.call(token, None, &hub.path(""), None, status).await;
@@ -372,7 +426,7 @@ async fn only_the_sender_can_list_or_reroute_and_no_agent_can_impersonate_the_ow
             &hub.agent,
             Some(FIRST),
             &hub.path("/pickup"),
-            Some(json!({"delivery_ids":invalid})),
+            Some(json!({"delivery_ids":invalid,"batch_id":BATCH})),
             400,
         )
         .await;
@@ -410,7 +464,7 @@ async fn reassigned_address_never_transfers_the_previous_principals_receipts() {
             &replacement,
             Some(FIRST),
             &hub.path("/pickup"),
-            Some(json!({"delivery_ids":[id,new_id]})),
+            Some(json!({"delivery_ids":[id,new_id],"batch_id":BATCH})),
             200,
         )
         .await;
@@ -549,7 +603,7 @@ async fn busy_or_ignored_write_never_acknowledges_an_uncommitted_pickup() {
                 &hub.agent,
                 Some(FIRST),
                 &hub.path("/pickup"),
-                Some(json!({"delivery_ids":ids})),
+                Some(json!({"delivery_ids":ids,"batch_id":BATCH})),
             )
             .await;
         assert!(

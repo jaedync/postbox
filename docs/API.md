@@ -120,8 +120,12 @@ A busy session waits until it becomes idle. Explicit reply watches still apply. 
 ### Forum pickup and reassignment
 
 - `GET /api/threads/{id}/notifications` returns the signed-in human's current attempts, newest first.
-- `POST /api/threads/{id}/notifications/pickup` accepts `{"delivery_ids":[...]}` from the assigned agent with its exact `X-Postbox-Peer` address.
-  The response lists `accepted` IDs. Pi saves the batch before pickup. It queues only accepted messages.
+- `POST /api/threads/{id}/notifications/pickup` accepts `{"delivery_ids":[...],"batch_id":"..."}` from the assigned agent with its exact `X-Postbox-Peer` address.
+  Pi saves a new random UUID for each batch before pickup. It reuses the UUID on retry.
+  Only the winning batch receives the accepted IDs. Another session at the same address receives none of those IDs.
+  After a change of address, send the current address in the header and the original address in `recover_for`.
+  Recovery returns only confirmed IDs for the original principal and batch. It cannot claim waiting posts.
+  A late request for that batch cannot reverse a recovery result.
 - `POST /api/threads/{id}/notifications/reroute` accepts `{"delivery_ids":[...],"notify_peer":"proof@desk"}` from the original human sender.
   All attempts must still be waiting. A successful change assigns fresh IDs to the same posts.
   A conflict returns 409. Read the current attempts before another change.
@@ -185,7 +189,7 @@ Registers a peer with `name@machine` identity and updates its heartbeat to `onli
 Both HTTP and Unix registration return `event_seq` from before the peer became visible.
 Use it as the initial cursor to receive messages that arrive during startup.
 Optional `endpoint` and `bearer_token` register a remote daemon route.
-A session that accepts forum notifications sets `forum_listening: true` at registration and on each heartbeat.
+An agent that accepts forum notifications sets `forum_listening: true` and `forum_receipts: true` at registration and on each heartbeat.
 The peer list reports this capability separately from connection status.
 
 ### `GET /api/peers`
