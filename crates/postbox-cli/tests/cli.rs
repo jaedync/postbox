@@ -1018,6 +1018,56 @@ async fn cli_serve_journals_each_expired_lease_and_snooze_once_for_wait_and_sse(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_watch_thread_skips_reissued_deliveries_between_posts() {
+    use postbox_server::events::ResponseEventKind;
+
+    let cli = LocalCli::new().await;
+    let topic = cli
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .create_thread("topic", "Topic", Store::target_any(), [], 1)
+        .unwrap();
+    for (message, peer, rerouted) in [
+        ("first", "writer@one", false),
+        ("first", "writer@two", true),
+        ("second", "writer@two", false),
+    ] {
+        cli.state.event_journal.publish(
+            ResponseEventKind::ThreadReply {
+                thread_id: topic.id.clone(),
+                message_id: message.into(),
+                actor: "owner".into(),
+                actor_handle: None,
+                via: "human".into(),
+                message_kind: "comment".into(),
+                body: message.into(),
+                notify_peer: Some(peer.into()),
+                delivery_id: Some(format!("{message}-{peer}").into()),
+                rerouted,
+            },
+            1,
+        );
+    }
+    let watch = |flag: &str, target: &str, since: &str| {
+        cli.json(&[
+            "watch",
+            flag,
+            target,
+            "--since",
+            since,
+            "--once",
+            "--timeout",
+            "5s",
+        ])
+    };
+    assert_eq!(watch("--thread", &topic.id, "0")["seq"], 1);
+    assert_eq!(watch("--thread", &topic.id, "1")["seq"], 3);
+    assert_eq!(watch("--peer", "writer@two", "1")["seq"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_watch_reports_replay_gaps_only_on_stderr_and_preserves_exit_codes() {
     use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
     use serde_json::{Value, json};

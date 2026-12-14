@@ -15,6 +15,10 @@ const WIRE: &str = "worker@one";
 const REGISTER: &str = "/api/peers/register";
 const HEARTBEAT: &str = "/api/peers/heartbeat";
 
+fn listener(wire: &str) -> Value {
+    json!({"peer":wire, "forum_listening":true, "forum_receipts":true})
+}
+
 struct Hub {
     state: Arc<AppState>,
     app: axum::Router,
@@ -68,7 +72,7 @@ impl Hub {
         let response = self.app.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), status, "{path}");
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        if status >= 400 {
+        if status >= 400 && status != 408 {
             return Value::Null;
         }
         serde_json::from_slice(&bytes).unwrap()
@@ -101,13 +105,8 @@ async fn one_addressed_reply_reaches_only_its_wire_live_and_after_restart() {
     let path = dir.path().join("forum.db");
     let mut hub = Hub::new(Store::open(&path, Default::default()).unwrap());
     for wire in [WIRE, "worker@two"] {
-        hub.request(
-            &hub.agent,
-            REGISTER,
-            Some(json!({"peer":wire, "forum_listening":true})),
-            200,
-        )
-        .await;
+        hub.request(&hub.agent, REGISTER, Some(listener(wire)), 200)
+            .await;
     }
     let wait = "/api/wait?peer=worker@one&since=0&timeout_ms=10000";
     let event = {
@@ -192,15 +191,51 @@ async fn one_addressed_reply_reaches_only_its_wire_live_and_after_restart() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_or_unauthorized_notifications_before_saving() {
+async fn reroute_wakes_the_new_peer_but_not_a_thread_waiter() {
     let hub = Hub::new(Store::open_in_memory(Default::default()).unwrap());
+    let next = "worker@two";
+    for wire in [WIRE, next] {
+        hub.request(&hub.agent, REGISTER, Some(listener(wire)), 200)
+            .await;
+    }
+    let first = hub.reply(&hub.human, Some(json!(WIRE)), 201).await;
+    let wait = format!(
+        "/api/wait?thread_id={}&since=1&replies_only=true",
+        hub.thread
+    );
+    let mut live = std::pin::pin!(hub.request(&hub.agent, &wait, None, 200));
+    assert!(futures::poll!(&mut live).is_pending());
     hub.request(
-        &hub.agent,
-        REGISTER,
-        Some(json!({"peer":WIRE, "forum_listening":true})),
+        &hub.human,
+        &format!("/api/threads/{}/notifications/reroute", hub.thread),
+        Some(json!({"delivery_ids":[first["delivery_id"]], "notify_peer":next})),
         200,
     )
     .await;
+    assert!(futures::poll!(&mut live).is_pending());
+    let timeout = hub
+        .request(&hub.agent, &format!("{wait}&timeout_ms=1"), None, 408)
+        .await;
+    assert_eq!(timeout["last_seq"], 2);
+    for filter in [String::new(), format!("&peer={next}&replies_only=true")] {
+        let url = format!("/api/wait?since=1&timeout_ms=1{filter}");
+        let replay = hub.request(&hub.agent, &url, None, 200).await;
+        assert_eq!(replay["event"]["seq"], 2);
+        assert_eq!(replay["event"]["rerouted"], true);
+        assert_eq!(replay["event"]["message_id"], first["id"]);
+    }
+    let second = hub.reply(&hub.human, None, 201).await;
+    let delivered = live.await;
+    assert_eq!(delivered["event"]["seq"], 3);
+    assert_eq!(delivered["event"]["message_id"], second["id"]);
+    assert_eq!(hub.request(&hub.agent, &wait, None, 200).await, delivered);
+}
+
+#[tokio::test]
+async fn rejects_invalid_or_unauthorized_notifications_before_saving() {
+    let hub = Hub::new(Store::open_in_memory(Default::default()).unwrap());
+    hub.request(&hub.agent, REGISTER, Some(listener(WIRE)), 200)
+        .await;
     hub.reply("", Some(json!(WIRE)), 401).await;
     hub.reply(&hub.agent, Some(json!(WIRE)), 403).await;
     for bad in [
@@ -236,22 +271,29 @@ async fn rejects_invalid_or_unauthorized_notifications_before_saving() {
 async fn each_presence_update_must_opt_in_again_even_on_the_same_address() {
     let hub = Hub::new(Store::open_in_memory(Default::default()).unwrap());
     let mut previous = false;
-    for (route, flag, listening) in [
-        (REGISTER, None, false),
-        (HEARTBEAT, Some(true), true),
-        (HEARTBEAT, None, false),
-        (REGISTER, Some(true), true),
-        (REGISTER, None, false),
-        (HEARTBEAT, Some(true), true),
-        (HEARTBEAT, Some(false), false),
-        (REGISTER, Some(true), true),
-        ("/api/peers/disconnect", None, false),
-        (HEARTBEAT, None, false),
+    let legacy = json!({"peer":WIRE, "forum_listening":true});
+    let no_receipts = json!({"peer":WIRE, "forum_listening":true, "forum_receipts":false});
+    let disabled = json!({"peer":WIRE, "forum_listening":false, "forum_receipts":true});
+    for (route, mut body, listening) in [
+        (REGISTER, legacy.clone(), false),
+        (HEARTBEAT, listener(WIRE), true),
+        (HEARTBEAT, legacy.clone(), false),
+        (REGISTER, listener(WIRE), true),
+        (REGISTER, legacy, false),
+        (HEARTBEAT, listener(WIRE), true),
+        (HEARTBEAT, no_receipts.clone(), false),
+        (REGISTER, no_receipts, false),
+        (REGISTER, json!({"peer":WIRE, "forum_receipts":true}), false),
+        (HEARTBEAT, disabled, false),
+        (REGISTER, listener(WIRE), true),
+        (REGISTER, json!({"peer":WIRE}), false),
+        (HEARTBEAT, listener(WIRE), true),
+        (HEARTBEAT, json!({"peer":WIRE}), false),
+        (REGISTER, listener(WIRE), true),
+        ("/api/peers/disconnect", json!({"peer":WIRE}), false),
+        (HEARTBEAT, json!({"peer":WIRE}), false),
     ] {
-        let mut body = json!({"peer":WIRE, "harness":"pi"});
-        if let Some(flag) = flag {
-            body["forum_listening"] = json!(flag);
-        }
+        body["harness"] = json!("pi");
         let mut updates = hub.state.subscribe_events();
         let peer = hub.request(&hub.agent, route, Some(body), 200).await;
         if previous != listening {
@@ -269,7 +311,27 @@ async fn each_presence_update_must_opt_in_again_even_on_the_same_address() {
         )
         .await;
     }
-    assert_eq!(hub.state.event_journal.head_seq(), 4);
+    assert_eq!(hub.state.event_journal.head_seq(), 6);
+}
+
+#[tokio::test]
+async fn human_presence_never_advertises_a_forum_listener() {
+    let hub = Hub::new(Store::open_in_memory(Default::default()).unwrap());
+    hub.request(&hub.agent, REGISTER, Some(listener(WIRE)), 200)
+        .await;
+    for (route, wire) in [
+        (HEARTBEAT, WIRE),
+        (REGISTER, "owner@one"),
+        (HEARTBEAT, "owner@two"),
+    ] {
+        let peer = hub
+            .request(&hub.human, route, Some(listener(wire)), 200)
+            .await;
+        assert_eq!(peer["forum_listening"], false);
+        hub.assert_listening(wire, false).await;
+        hub.reply(&hub.human, Some(json!(wire)), 409).await;
+    }
+    assert_eq!(hub.state.event_journal.head_seq(), 0);
 }
 
 #[tokio::test]
@@ -277,12 +339,7 @@ async fn presence_expiry_revokes_the_route_until_a_new_opt_in() {
     let hub = Hub::new(Store::open_in_memory(Default::default()).unwrap());
     for ttl in [PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS] {
         let peer = hub
-            .request(
-                &hub.agent,
-                HEARTBEAT,
-                Some(json!({"peer":WIRE, "forum_listening":true})),
-                200,
-            )
+            .request(&hub.agent, HEARTBEAT, Some(listener(WIRE)), 200)
             .await;
         let seen = peer["last_seen_at"].as_u64().unwrap();
         let mut updates = hub.state.subscribe_events();
@@ -313,23 +370,16 @@ async fn no_implicit_opt_in_for_socket_aliases_or_malformed_capabilities() {
     hub.assert_listening(WIRE, false).await;
     hub.reply(&hub.human, Some(json!(WIRE)), 409).await;
     for (route, status) in [(REGISTER, 422), (HEARTBEAT, 400)] {
-        for invalid in [json!("true"), json!(1), Value::Null] {
-            hub.request(
-                &hub.agent,
-                route,
-                Some(json!({"peer":WIRE,"forum_listening":invalid})),
-                status,
-            )
-            .await;
+        for field in ["forum_listening", "forum_receipts"] {
+            for invalid in [json!("true"), json!(1), Value::Null] {
+                let mut body = listener(WIRE);
+                body[field] = invalid;
+                hub.request(&hub.agent, route, Some(body), status).await;
+            }
         }
     }
-    hub.request(
-        &hub.agent,
-        HEARTBEAT,
-        Some(json!({"peer":WIRE, "forum_listening":true})),
-        200,
-    )
-    .await;
+    hub.request(&hub.agent, HEARTBEAT, Some(listener(WIRE)), 200)
+        .await;
     hub.assert_listening(WIRE, true).await;
     let (_, other) = hub
         .state
@@ -347,12 +397,7 @@ async fn no_implicit_opt_in_for_socket_aliases_or_malformed_capabilities() {
         )
         .await;
     }
-    hub.request(
-        &hub.agent,
-        HEARTBEAT,
-        Some(json!({"peer":"worker", "forum_listening":true})),
-        400,
-    )
-    .await;
+    hub.request(&hub.agent, HEARTBEAT, Some(listener("worker")), 400)
+        .await;
     hub.assert_listening(WIRE, true).await;
 }

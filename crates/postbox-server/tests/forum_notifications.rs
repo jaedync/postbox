@@ -48,7 +48,7 @@ impl Hub {
                 &hub.agent,
                 None,
                 "/api/peers/register",
-                Some(json!({"peer":peer,"forum_listening":true})),
+                Some(json!({"peer":peer,"forum_listening":true,"forum_receipts":true})),
                 200,
             )
             .await;
@@ -454,7 +454,7 @@ async fn reassigned_address_never_transfers_the_previous_principals_receipts() {
         &replacement,
         None,
         "/api/peers/register",
-        Some(json!({"peer":FIRST,"forum_listening":true})),
+        Some(json!({"peer":FIRST,"forum_listening":true,"forum_receipts":true})),
         200,
     )
     .await;

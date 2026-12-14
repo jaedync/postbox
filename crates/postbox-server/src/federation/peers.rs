@@ -158,6 +158,8 @@ struct PeerLivenessBody {
     harness: Option<String>,
     #[serde(default)]
     forum_listening: bool,
+    #[serde(default)]
+    forum_receipts: bool,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +180,8 @@ pub(super) struct PeerRegisterBody {
     harness: Option<String>,
     #[serde(default)]
     forum_listening: bool,
+    #[serde(default)]
+    forum_receipts: bool,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -323,6 +327,8 @@ pub(super) async fn register_peer(
             return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
         }
     };
+    // Older clients can wake on a reply but cannot confirm pickup.
+    let forum_opt_in = !is_human && body.forum_listening && body.forum_receipts;
     let (address, name, machine) = parse_peer_identity(
         body.peer.as_deref(),
         body.name.as_deref(),
@@ -412,7 +418,7 @@ pub(super) async fn register_peer(
             let h = incoming_harness.or_else(|| existing.harness.clone());
             if existing.model != m
                 || existing.harness != h
-                || existing.forum_listing_changes(body.forum_listening)
+                || existing.forum_listing_changes(forum_opt_in)
             {
                 metadata_changed = true;
             }
@@ -428,7 +434,7 @@ pub(super) async fn register_peer(
                     ));
                 }
             }
-            if incoming_model.is_some() || incoming_harness.is_some() || body.forum_listening {
+            if incoming_model.is_some() || incoming_harness.is_some() || forum_opt_in {
                 metadata_changed = true;
             }
             (incoming_model, incoming_harness)
@@ -446,7 +452,7 @@ pub(super) async fn register_peer(
             handle: assigned_handle.clone(),
             owner_principal_id: caller_id,
             status: next_status,
-            forum_opt_in: body.forum_listening,
+            forum_opt_in,
             transport,
             endpoint,
             bearer_token: body.bearer_token,
@@ -727,6 +733,7 @@ pub(super) async fn heartbeat_peer(
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
+    let forum_opt_in = !is_human && parsed.forum_listening && parsed.forum_receipts;
     let preferred_name = crate::extract_preferred_name(&headers, parsed.display_name.as_deref());
     let incoming_model = extract_peer_model(&headers, parsed.model.as_deref());
     let incoming_harness = extract_peer_harness(&headers, parsed.harness.as_deref());
@@ -844,8 +851,8 @@ pub(super) async fn heartbeat_peer(
                     continue;
                 }
                 // Unlike display metadata, a capability never carries over to an older client.
-                metadata_changed |= rec.forum_listing_changes(parsed.forum_listening);
-                rec.forum_opt_in = parsed.forum_listening;
+                metadata_changed |= rec.forum_listing_changes(forum_opt_in);
+                rec.forum_opt_in = forum_opt_in;
                 rec.last_seen_at = now;
                 rec.status = transition_peer_status(rec.status, PeerEvent::Heartbeat { now }, now);
                 if let Some(new_cwd) = parsed
@@ -898,7 +905,7 @@ pub(super) async fn heartbeat_peer(
             }
             updated_addrs.push(insert_addr.clone());
             response_handle = precomputed_handle.clone();
-            if incoming_model.is_some() || incoming_harness.is_some() || parsed.forum_listening {
+            if incoming_model.is_some() || incoming_harness.is_some() || forum_opt_in {
                 metadata_changed = true;
             }
             response_model = incoming_model.clone();
@@ -912,7 +919,7 @@ pub(super) async fn heartbeat_peer(
                     handle: precomputed_handle,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Online,
-                    forum_opt_in: parsed.forum_listening,
+                    forum_opt_in,
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     bearer_token: None,
@@ -946,7 +953,7 @@ pub(super) async fn heartbeat_peer(
 
     let mut resp_obj = serde_json::json!({
         "status": "online",
-        "forum_listening": parsed.forum_listening,
+        "forum_listening": forum_opt_in,
         "peer": resolved,
         "handle": response_handle,
         "last_seen_at": now,

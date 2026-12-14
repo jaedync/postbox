@@ -88,7 +88,11 @@ impl SubscriptionTarget {
     pub fn matches(&self, ev: &SequencedEvent) -> bool {
         match self {
             SubscriptionTarget::All => true,
-            SubscriptionTarget::Thread { thread_id } => ev.event.thread_id() == Some(thread_id),
+            // A reroute is a new delivery to a peer, not a new post in the topic.
+            SubscriptionTarget::Thread { thread_id } => {
+                ev.event.thread_id() == Some(thread_id)
+                    && !matches!(ev.event, ResponseEventKind::ThreadReply { rerouted: true, .. })
+            }
             SubscriptionTarget::Artifact { artifact_id } => match &ev.event {
                 ResponseEventKind::FormAnswered {
                     artifact_id: aid, ..

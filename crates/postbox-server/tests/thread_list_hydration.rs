@@ -75,7 +75,7 @@ async fn concurrent_replies_have_the_same_timeline_and_journal_order() {
     }
     let human = store.issue_token(&Principal::Human { id: "owner".into() }, "web", 1).unwrap();
     let app = router(AppState::new(store));
-    let peer = json!({"peer":"worker-0@one", "forum_listening":true});
+    let peer = json!({"peer":"worker-0@one", "forum_listening":true, "forum_receipts":true});
     let (status, _) = call(&app, "POST", "/api/peers/register", Some(&writers[0]), Some(peer)).await;
     assert_eq!(status, StatusCode::OK);
     let mut tasks = tokio::task::JoinSet::new();
