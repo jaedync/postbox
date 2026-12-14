@@ -456,6 +456,25 @@ test("restart retries the same pending pickup, ignores late results and replays 
   assert.equal(c.ledger().pending.size, 0);
 });
 
+test("trash defers a lost response without reporting an error or starting a turn", async t => {
+  const tick = clock(t);
+  let hidden = true;
+  const a = await open(t, [], peer, 0, ids => {
+    if (hidden) throw Object.assign(new Error("in trash"), { status: 409 });
+    return { accepted: ids };
+  });
+  a.receive(note(1));
+  tick(5_000);
+  await drain();
+  assert.deepEqual(a.errors, []);
+  assert.equal(a.queue.length, 0);
+  assert.equal(a.ledger().pending.get(1).forum.phase, "AwaitingPickup");
+  hidden = false;
+  tick(30_000);
+  await drain();
+  assert.deepEqual(a.queue.map(m => m.details.seqs), [[1]]);
+});
+
 test("a historical watch cannot bypass pickup for a reassigned attempt on this address", async t => {
   const tick = clock(t);
   const a = await open(t, [], peer, 5, () => ({ accepted: [] }));

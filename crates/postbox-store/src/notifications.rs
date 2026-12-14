@@ -176,10 +176,11 @@ impl Store {
         let mut changed = false;
         {
             let mut lookup = tx.prepare(
-                "SELECT n.requested_at, n.picked_up_at, r.accepted FROM forum_notifications n
+                "SELECT n.requested_at, n.picked_up_at, r.accepted, t.trashed_at IS NOT NULL
+                 FROM forum_notifications n
                  LEFT JOIN forum_pickup_results r ON r.delivery_id=n.delivery_id AND r.batch_id=?5
                  JOIN messages m ON m.id=n.message_id JOIN threads t ON t.id=m.thread_id
-                 WHERE n.delivery_id=?1 AND t.id=?2 AND t.trashed_at IS NULL
+                 WHERE n.delivery_id=?1 AND t.id=?2
                    AND n.notify_peer=?3 AND n.recipient_id=?4",
             )?;
             let mut update =
@@ -196,13 +197,18 @@ impl Store {
                                 row.get::<_, u64>(0)?,
                                 row.get::<_, Option<u64>>(1)?,
                                 row.get::<_, Option<bool>>(2)?,
+                                row.get::<_, bool>(3)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((requested_at, at, saved)) = result else {
+                let Some((requested_at, at, saved, trashed)) = result else {
                     continue;
                 };
+                // Empty acceptance is final for Pi. Trash is reversible, unlike purge.
+                if trashed {
+                    return Err(crate::TrashTransitionError::AlreadyTrashed.into());
+                }
                 if let Some(won) = saved {
                     if won {
                         accepted.push(id.clone());

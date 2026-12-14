@@ -332,7 +332,7 @@ function transitionLedger(state, d) {
       if (d.batch?.phase === "PickingUp") {
         d.batch.phase = "AwaitingPickup";
         d.batch.due = d.at + computeBackoffDelay(++d.batch.attempt, {
-          baseDelayMs: FORUM_QUIET_MS, maxDelayMs: FORUM_LIMIT_MS,
+          baseDelayMs: FORUM_QUIET_MS, maxDelayMs: d.deferred ? TRASH_RETRY_LIMIT_MS : FORUM_LIMIT_MS,
         });
       }
       break;
@@ -402,6 +402,7 @@ export function restoreSubscriptionLedger(entries, sessionId) {
   return state;
 }
 
+const TRASH_RETRY_LIMIT_MS = 5 * 60_000;
 const PEER_RELEASE_SLACK_SECONDS = 2;
 
 /**
@@ -721,6 +722,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const pickup = async (owner, batch, event) => {
+    let deferred = false;
     try {
       // A new address can recover the saved batch, never claim fresh work for the old peer.
       const old = event.notify_peer === client.peer ? undefined : event.notify_peer;
@@ -733,9 +735,12 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
     } catch (err) {
       if (ledger !== owner || !sessionStarted) return;
-      reportError(err);
+      // The hub defers pickup while a topic is in Trash. Keep the durable
+      // batch until restore or purge without sending repeated UI warnings.
+      deferred = err?.status === 409;
+      if (!deferred) reportError(err);
     }
-    transitionLedger(owner, { op: "retry_pickup", batch, at: nowMs() });
+    transitionLedger(owner, { op: "retry_pickup", batch, at: nowMs(), deferred });
     flushForum();
   };
 

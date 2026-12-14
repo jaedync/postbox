@@ -171,6 +171,40 @@ impl Hub {
 }
 
 #[tokio::test]
+async fn trash_defers_pickup_without_forgetting_or_creating_an_acknowledgement() {
+    let hub = Hub::memory().await;
+    let won = hub.post("Lost response").await["delivery_id"].clone();
+    let waiting = hub.post("Delayed request").await["delivery_id"].clone();
+    assert_eq!(hub.pickup(FIRST, json!([won])).await, json!([won]));
+    let before = hub.list().await;
+    hub.state
+        .store
+        .lock()
+        .unwrap()
+        .trash_thread(&hub.thread, "owner", 100, 500)
+        .unwrap();
+    let retry = json!({"delivery_ids":[won,waiting],"batch_id":BATCH,"recover_for":FIRST});
+    let delayed = json!({"delivery_ids":[waiting],"batch_id":BATCH});
+    let endpoint = hub.path("/pickup");
+    for (peer, body) in [(SECOND, retry.clone()), (FIRST, delayed)] {
+        hub.call(&hub.agent, Some(peer), &endpoint, Some(body), 409)
+            .await;
+    }
+    hub.state
+        .store
+        .lock()
+        .unwrap()
+        .restore_thread(&hub.thread, "owner", 101)
+        .unwrap();
+    let result = hub
+        .call(&hub.agent, Some(SECOND), &endpoint, Some(retry), 200)
+        .await;
+    assert_eq!(result["accepted"], json!([won]));
+    assert_eq!(hub.pickup(FIRST, json!([waiting])).await, json!([]));
+    assert_eq!(hub.list().await, before);
+}
+
+#[tokio::test]
 async fn only_the_winning_batch_can_recover_pickup_after_an_address_change() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recover.db");

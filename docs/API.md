@@ -126,6 +126,8 @@ A busy session waits until it becomes idle. Explicit reply watches still apply. 
   After a change of address, send the current address in the header and the original address in `recover_for`.
   Recovery returns only confirmed IDs for the original principal and batch. It cannot claim waiting posts.
   A late request for that batch cannot reverse a recovery result.
+  A matching attempt in Trash returns 409. Pi retains the batch and retries with a delay of up to five minutes.
+  After restore, the same batch can recover its result. Purge ends the attempt.
 - `POST /api/threads/{id}/notifications/reroute` accepts `{"delivery_ids":[...],"notify_peer":"proof@desk"}` from the original human sender.
   All attempts must still be waiting. A successful change assigns fresh IDs to the same posts.
   A conflict returns 409. Read the current attempts before another change.
