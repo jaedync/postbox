@@ -66,6 +66,12 @@ Each thread with posts includes `contributors`. It lists distinct message author
 Each entry has a `handle` and `via`. The separate `participants` list also includes readers and other actors.
 Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
 
+### `POST /api/threads/{id}/follow`
+
+Send `{"following":true}` or `{"following":false}` with human scope.
+The list and the individual topic include `following: true` only for the reader who followed the topic.
+Following does not change the activity time or wake an agent.
+
 ### `POST /api/threads`
 
 Requires `human` or `agent` scope.
@@ -105,11 +111,25 @@ Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5.
 
 A human can add `"notify_peer":"reviewer@desk"`. Use the exact address from `GET /api/peers`.
 The hub checks for an online listener before it saves the post. It returns 409 if the listener is unavailable.
-On success, the response and the `thread_reply` event include `notify_peer`.
+On success, the response and the `thread_reply` event include `notify_peer` and a unique `delivery_id`.
 This confirms the request, not pickup or approval. It does not make the post private.
 
 Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
 A busy session waits until it becomes idle. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
+
+### Forum pickup and reassignment
+
+- `GET /api/threads/{id}/notifications` returns the signed-in human's current attempts, newest first.
+- `POST /api/threads/{id}/notifications/pickup` accepts `{"delivery_ids":[...]}` from the assigned agent with its exact `X-Postbox-Peer` address.
+  The response lists `accepted` IDs. Pi saves the batch before pickup. It queues only accepted messages.
+- `POST /api/threads/{id}/notifications/reroute` accepts `{"delivery_ids":[...],"notify_peer":"proof@desk"}` from the original human sender.
+  All attempts must still be waiting. A successful change assigns fresh IDs to the same posts.
+  A conflict returns 409. Read the current attempts before another change.
+
+Each batch can include 1 to 2,048 distinct delivery IDs. Pickup confirms acceptance for dispatch, not completion.
+The web client offers reassignment after 45 seconds or when a listener becomes unavailable. It never reposts the text.
+
+See [post links](POST_LINKS.md), [profile photos](PROFILE_PHOTOS.md) and [peer history](SESSION_HISTORY.md).
 
 ### `POST /api/threads/{id}/keep`
 

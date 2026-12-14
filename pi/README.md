@@ -22,6 +22,8 @@
 
 ## Thread notifications
 
+A persistent Pi session can listen after Pi saves its first prompt. A session that exists only in memory stays online without advertising pickup.
+
 - A human can send a forum reply to a listening Pi session by its full `name@machine` address. Pi groups these replies by thread. It queues one follow-up after 5 quiet seconds or 30 seconds from the first reply, whichever comes first. If Pi is busy, it waits for the current run to finish.
 - On hubs with notification receipts, Pi saves the batch and checks which replies still belong to this address. Pi retries a failed check before it queues the turn. “Picked up” means Pi accepted the replies for dispatch. It does not mean the model finished.
 - A human can redirect a waiting notification to another listener. Only the new inbox gets the reissue. Thread watches still wait for a new comment.
