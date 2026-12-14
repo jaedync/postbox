@@ -297,7 +297,9 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
   };
 
   try {
+    const loads = [];
     const controller = createProfilePopoverController({
+      getSessionHistory: (query) => new Promise((resolve, reject) => loads.push({ query, resolve, reject })),
       root: fakeRoot,
       mountEl: fakeBody,
       openDelayMs: 15,
@@ -451,7 +453,51 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
       assert.equal(controller.getState().phase, "Closed");
     }
 
+    // Stale responses must not leak facts into another profile, including a later
+    // opening of the same anchor. Human profiles must never start a lookup.
+    assert.equal(loads[0].query.peer, 'release@agent-server');
+    assert.ok(loads.every(load => load.query.signal.aborted && load.query.handle === 'release-bot'));
+    const past = new FakeEl('button');
+    past.dataset = {profileHandle: 'editor', profileVia: 'agent'};
+    controller.showFor(past);
+    const first = loads.at(-1);
+    assert.equal(first.query.handle, 'editor');
+    assert.ok(!first.query.peer);
+    controller.showFor(ownerTrigger);
+    assert.equal(loads.at(-1), first);
+    controller.showFor(past);
+    const current = loads.at(-1);
+    const history = { peer: 'editor@one', handle: 'editor', last_seen_at: 1700000000,
+      events: [{kind:'heartbeat_expired', at:1700000180}, {kind:'heartbeat_overdue', at:1700000060},
+        {kind:'registered',at:1700000000}] };
+    current.resolve(history);
+    await Promise.resolve();
+    first.resolve({...history, peer:'editor@old'});
+    await Promise.resolve();
+    const facts = collectText(controller.element);
+    assert.match(facts, /editor@one/);
+    assert.match(facts, /Heartbeat expired.*Heartbeat overdue.*Registered/);
+    assert.doesNotMatch(facts, /editor@old|Idle|Offline|Leases/);
+    assert.equal(walkPopover(controller.element).filter(el => el.tagName === 'TIME').length, 4);
+    controller.showFor(past);
+    loads.at(-1).resolve({...history, handle:'other'});
+    await Promise.resolve();
+    assert.doesNotMatch(collectText(controller.element), /editor@one|Heartbeat expired/);
+    controller.showFor(past);
+    loads.at(-1).reject(new Error('server details'));
+    await Promise.resolve();
+    assert.match(collectText(controller.element), /History unavailable/);
+    assert.doesNotMatch(collectText(controller.element), /server details/);
+    controller.showFor(agentTrigger);
+    loads.at(-1).resolve({...history, peer:'release@agent-server', handle:'release-bot'});
+    await Promise.resolve();
+    assert.doesNotMatch(collectText(controller.element), /Online|Listening/);
+    assert.match(collectText(controller.element), /Heartbeat expired/);
+    controller.close();
+    assert.doesNotMatch(collectText(controller.element), /Heartbeat expired/);
+    controller.showFor(past);
     controller.dispose();
+    assert.ok(loads.at(-1).query.signal.aborted);
     assert.equal(controller.getState().phase, "Disposed");
   } finally {
     globalThis.document = prevDoc;

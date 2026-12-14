@@ -1200,6 +1200,9 @@ export function createApiClient({
       async listPeers() {
         return structuredClone(db.peers || []);
       },
+      async getSessionHistory() {
+        return null;
+      },
       async getActivity() {
         return {
           peers: structuredClone(db.peers || []),
@@ -1756,6 +1759,10 @@ export function createApiClient({
         if (err?.status === 404 || err?.status === 405) return [];
         throw err;
       }
+    },
+    async getSessionHistory({ peer, handle, signal }) {
+      const query = new URLSearchParams(peer ? { peer } : { handle });
+      return requestJson(`/api/peers/history?${query}`, { signal, cache: 'no-store' });
     },
     async getActivity() {
       try {

@@ -23,6 +23,7 @@ pub mod auth_settings;
 pub mod delivery;
 pub mod forum;
 pub mod profile_photos;
+pub mod session_history;
 pub mod trash;
 
 pub use rusqlite;
@@ -440,6 +441,7 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, cfg: Config) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        session_history::init_schema(&conn)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
@@ -455,6 +457,7 @@ impl Store {
     pub fn open_in_memory(cfg: Config) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        session_history::init_schema(&conn)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;

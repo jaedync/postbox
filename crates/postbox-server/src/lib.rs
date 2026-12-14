@@ -152,11 +152,14 @@ impl AppState {
     }
 
     fn build(
-        store: Store,
+        mut store: Store,
         mode: ServerMode,
         paintings_dir: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         let now = now_secs();
+        if let Err(error) = federation::history::restart(&mut store, now) {
+            tracing::warn!(%error, "failed to close session histories at startup");
+        }
         match store.prune_unreferenced_ephemeral_handles(
             &HashSet::new(),
             federation::PEER_PRUNE_AFTER_SECS,
@@ -240,8 +243,8 @@ impl AppState {
         });
     }
 
-    /// Sync an updated agent handle into the in-memory peer cache (never nesting locks)
-    /// and broadcast `peer_updated` if the cached handle changed.
+    /// Sync an updated handle with the peer directory and session history.
+    /// Broadcast `peer_updated` if the cached handle changed.
     pub(crate) fn sync_registered_peer_handle(
         &self,
         peer_addr: Option<&str>,
@@ -250,9 +253,7 @@ impl AppState {
         at: u64,
     ) {
         if let Some(peer) = peer_addr
-            && self
-                .federation
-                .update_peer_handle_if_registered(peer, owner_principal_id, new_handle)
+            && federation::history::sync_handle(self, peer, owner_principal_id, new_handle, at)
         {
             self.broadcast_peer_updated(at);
         }

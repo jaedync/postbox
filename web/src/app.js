@@ -483,9 +483,10 @@ const calm = createCalmController({
 });
 
 const profilePopover = createProfilePopoverController({
+  getSessionHistory: demoMode ? null : api.getSessionHistory,
   getPeerByHandle: (handle) =>
     (state.peers || []).find(
-      (p) => p && (p.handle === handle || p.name === handle || p.address === handle),
+      (p) => p && (p.handle === handle || p.address === handle || (!p.handle && p.name === handle)),
     ) || null,
   getOwnerSummary: () => {
     const counts = mailFilterCounts(state.threads, state.trashedThreads);
@@ -800,6 +801,8 @@ function dispatch(action) {
   if (prev.view.tag !== state.view.tag || prev.lastMailFilter !== state.lastMailFilter) {
     pendingPurgeId = null;
     closeActiveReactionPicker();
+    profilePopover.close();
+  } else if (state.sync.tag === 'AuthRequired' || prev.viewer?.handle !== state.viewer?.handle) {
     profilePopover.close();
   }
 

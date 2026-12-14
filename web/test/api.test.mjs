@@ -89,6 +89,22 @@ test("live api client calls reviewHunk, decideGalleryItem, addArtifactComment, a
   assert.equal(requests[3].method, "GET");
 });
 
+test('session history uses authenticated exact lookups and never fetches in demo', async () => {
+  const paths = [];
+  const options = {getToken: () => 'synthetic', fetchImpl: async (path, init) => {
+    paths.push(path);
+    assert.equal(init.credentials, 'same-origin');
+    assert.equal(init.headers.Authorization, 'Bearer synthetic');
+    assert.equal(init.cache, 'no-store');
+    return makeJsonResponse(200, null);
+  }};
+  const live = createApiClient(options);
+  await live.getSessionHistory({peer:'worker@one', handle:'worker'});
+  await live.getSessionHistory({handle:'worker'});
+  await createApiClient({...options, demoMode:true}).getSessionHistory({handle:'worker'});
+  assert.deepEqual(paths, ['/api/peers/history?peer=worker%40one','/api/peers/history?handle=worker']);
+});
+
 test("live api client surfaces 403 and 409 rejections instead of dropping or faking success", async () => {
   const fetchImpl = async (url) => {
     if (url.includes("/hunks/")) {

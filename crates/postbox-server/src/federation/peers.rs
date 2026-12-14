@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::events::ResponseEventKind;
 use crate::{now_secs, AppState};
 
+use super::history::{self, Observation};
 use super::state::MAX_TOTAL_PEERS;
 use super::types::{
     transition_peer_status, FederatedPeerRecord, PeerEvent, PeerStatus, PeerTransport, PeerView,
@@ -395,6 +396,7 @@ pub(super) async fn register_peer(
     // Start replay before peers can discover the new address and send to it.
     let event_seq = state.event_journal.head_seq();
     let view = {
+        let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
         evicted.extend(prune_expired_offline_peers(&mut inner, now));
         let (next_model, next_harness) = if let Some(existing) = inner.peers.get(&address) {
@@ -479,6 +481,13 @@ pub(super) async fn register_peer(
         if !evicted.is_empty() {
             post_evict_active = collect_active_principals(&inner, now);
         }
+        drop(inner);
+        history.observe(
+            &state,
+            &[(address.clone(), assigned_handle)],
+            Observation::Register,
+            now,
+        );
         view
     };
 
@@ -818,6 +827,7 @@ pub(super) async fn heartbeat_peer(
     let mut response_model: Option<String> = incoming_model.clone();
     let mut response_harness: Option<String> = incoming_harness.clone();
     {
+        let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
         let mut foreign_match = false;
@@ -914,6 +924,9 @@ pub(super) async fn heartbeat_peer(
                 },
             );
         }
+        let targets = history::targets(&inner, &updated_addrs);
+        drop(inner);
+        history.observe(&state, &targets, Observation::Heartbeat, now);
     }
 
     if handle_changed || metadata_changed {
@@ -981,6 +994,7 @@ pub(super) async fn disconnect_peer(
     let mut updated_addrs: Vec<String> = Vec::new();
     let mut listener_removed = false;
     {
+        let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
         let mut updated = false;
         let mut foreign_match = false;
@@ -1038,6 +1052,9 @@ pub(super) async fn disconnect_peer(
                 },
             );
         }
+        let targets = history::targets(&inner, &updated_addrs);
+        drop(inner);
+        history.observe(&state, &targets, Observation::Disconnect, now);
     }
 
     {

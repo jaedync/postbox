@@ -658,6 +658,7 @@ impl AppState {
             PEER_STALE_AFTER_SECS,
             PEER_OFFLINE_AFTER_SECS,
         );
+        crate::federation::history::sweep(self, now);
         if listener_expired {
             self.broadcast_peer_updated(now);
         }

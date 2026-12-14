@@ -538,6 +538,11 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
           res.end(JSON.stringify(data.peers));
           return;
         }
+        if (pathname === "/api/peers/history") {
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
+          res.end("null");
+          return;
+        }
         if (pathname === "/api/activity") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ peers: data.peers, items: data.activity }));

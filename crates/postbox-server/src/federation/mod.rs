@@ -9,6 +9,7 @@
 mod auth;
 mod crypto;
 mod forward;
+pub(crate) mod history;
 mod http_client;
 mod peers;
 mod relay;
@@ -72,6 +73,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/peers/heartbeat", post(peers::heartbeat_peer))
         .route("/api/peers/disconnect", post(peers::disconnect_peer))
         .route("/api/peers", get(peers::list_peers))
+        .route("/api/peers/history", get(history::lookup))
         .route("/api/peers/send", post(relay::peer_send))
         .route("/api/peers/ask", post(relay::peer_ask))
         .route("/api/peers/reply", post(relay::peer_reply))

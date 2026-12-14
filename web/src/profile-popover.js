@@ -304,6 +304,62 @@ function buildDetailRow(label, valueNodeOrText, valueCls = "profile-popover-val"
   return row;
 }
 
+const SESSION_FACTS = Object.freeze({
+  registered: 'Registered',
+  heartbeat: 'Heartbeat',
+  heartbeat_overdue: 'Heartbeat overdue',
+  heartbeat_expired: 'Heartbeat expired',
+  disconnected: 'Disconnect request',
+  returned: 'Returned',
+  hub_restarted: 'Hub restarted',
+});
+const PEER_ADDRESS = /^[a-z0-9._-]{1,64}@[a-z0-9._-]{1,64}$/i;
+const sessionDate = new Intl.DateTimeFormat(undefined, {
+  day: 'numeric', month: 'short', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+
+function sessionTime(at) {
+  if (!Number.isSafeInteger(at) || at <= 0 || at > 8_640_000_000_000) throw new Error('Invalid session time');
+  const date = new Date(at * 1000);
+  const time = el('time', '', sessionDate.format(date));
+  time.style.whiteSpace = 'normal';
+  time.dateTime = date.toISOString();
+  time.title = date.toLocaleString();
+  return time;
+}
+
+function appendHistory(card, data, peer, history, createAvatarNode) {
+  if (!history) {
+    if (!data.known) card.append(el('div', 'profile-popover-details', 'No session history'));
+    return;
+  }
+  if (typeof history.peer !== 'string' || !PEER_ADDRESS.test(history.peer) ||
+      (peer ? history.peer !== peer : history.handle !== data.handle) ||
+      !Array.isArray(history.events) || !history.events.length) {
+    throw new Error('Invalid session history');
+  }
+  // The directory can predate the lookup. Suppress a conflicting live badge;
+  // a historical heartbeat alone must never advertise a live listener.
+  const latest = history.events[0].kind;
+  const expected = latest === 'hub_restarted' ? null : latest === 'heartbeat_overdue' ? 'stale'
+    : ['disconnected', 'heartbeat_expired'].includes(latest) ? 'offline' : 'online';
+  const cached = data.known && expected === data.status.tone;
+  const seen = history.last_seen_at == null ? null : sessionTime(history.last_seen_at);
+  const facts = el('dl', 'profile-popover-details profile-session-history');
+  if (!cached || !data.address) facts.append(buildDetailRow('Address', history.peer, 'profile-popover-val is-mono'));
+  if (!cached && seen) facts.append(buildDetailRow(latest === 'hub_restarted' ? 'Last saved' : 'Last seen', seen));
+  for (const {kind, at} of history.events.slice(0, 4)) {
+    if (typeof kind !== 'string' || !Object.hasOwn(SESSION_FACTS, kind)) throw new Error('Invalid session fact');
+    facts.append(buildDetailRow(SESSION_FACTS[kind], sessionTime(at)));
+  }
+  if (data.known) {
+    const current = cached ? { ...data, lastSeen: seen } : buildProfileCardData({handle: data.handle, via: 'agent'});
+    renderPopoverCardContent(card, current, createAvatarNode);
+  }
+  card.append(facts);
+}
+
 function renderPopoverCardContent(card, data, createAvatarNode) {
   card.replaceChildren();
   card.dataset.profileKind = data.kind;
@@ -326,7 +382,7 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
   );
   if (data.kind !== "agent") {
     nameRow.append(el("span", "profile-popover-badge is-owner", data.badge));
-  } else {
+  } else if (data.known) {
     nameRow.append(
       el("span", `profile-popover-status is-${data.status.tone}`, data.status.label),
     );
@@ -378,10 +434,12 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
     }
     if (data.listening) details.append(buildDetailRow('Forum', 'Listening'));
     if (data.lastSeen) details.append(buildDetailRow('Last seen', data.lastSeen));
-    details.append(buildDetailRow("Activity", data.activity, "profile-popover-val is-mono"));
-    const leaseText =
-      data.leases === 0 ? "None" : data.leases === 1 ? "1 active" : `${data.leases} active`;
-    details.append(buildDetailRow("Leases", leaseText, "profile-popover-val is-mono"));
+    if (data.known) details.append(buildDetailRow("Activity", data.activity, "profile-popover-val is-mono"));
+    if (data.known || data.leases) {
+      const leaseText =
+        data.leases === 0 ? "None" : data.leases === 1 ? "1 active" : `${data.leases} active`;
+      details.append(buildDetailRow("Leases", leaseText, "profile-popover-val is-mono"));
+    }
     if (data.machine) {
       details.append(buildDetailRow("Machine", data.machine, "profile-popover-val is-mono"));
     }
@@ -389,13 +447,14 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
       details.append(buildDetailRow("Address", data.address, "profile-popover-val is-mono"));
     }
   }
-  card.append(details);
+  if (details.children.length) card.append(details);
 }
 
 /**
  * Create a floating profile annotation popover controller.
  */
 export function createProfilePopoverController({
+  getSessionHistory,
   getPeerByHandle,
   getOwnerSummary,
   getLeasesForHandle,
@@ -416,6 +475,7 @@ export function createProfilePopoverController({
   let closeTimer = null;
   let lastPointerDownAt = 0;
   let lastPointerDownTrigger = null;
+  let historyRequest = null;
 
   const card = el("div", "profile-popover");
   card.setAttribute("role", "tooltip");
@@ -477,6 +537,22 @@ export function createProfilePopoverController({
     }
   }
 
+  async function showHistory(anchorEl, data) {
+    const peer = data.address || (PEER_ADDRESS.test(data.handle) ? data.handle : '');
+    if (peer ? !PEER_ADDRESS.test(peer) : !/^[a-z0-9._-]{1,64}$/i.test(data.handle)) return;
+    historyRequest = new AbortController();
+    const { signal } = historyRequest;
+    try {
+      const history = await getSessionHistory({ peer, handle: data.handle, signal });
+      if (signal.aborted || !anchorEl.isConnected) return;
+      appendHistory(card, data, peer, history, createAvatarNode);
+    } catch {
+      if (signal.aborted || !anchorEl.isConnected) return;
+      card.append(el('div', 'profile-popover-details', 'History unavailable'));
+    }
+    positionCard(anchorEl);
+  }
+
   function renderAndShow(anchorEl, triggerMode) {
     if (state.phase === "Disposed" || !anchorEl) return;
     const handle = String(anchorEl.dataset?.profileHandle || "").trim();
@@ -484,6 +560,7 @@ export function createProfilePopoverController({
     const via = anchorEl.dataset?.profileVia === "human" ? "human" : "agent";
 
     clearTimers();
+    historyRequest?.abort();
     activeAnchor = anchorEl;
     pendingAnchor = null;
     state = transitionPopoverState(state, { type: "OPEN_NOW", handle, via, triggerMode });
@@ -498,16 +575,19 @@ export function createProfilePopoverController({
     card.setAttribute("aria-hidden", "false");
     card.setAttribute("aria-label", `${data.handle} profile`);
     positionCard(anchorEl);
+    if (data.kind === 'agent' && getSessionHistory) void showHistory(anchorEl, data);
   }
 
   function close() {
     if (state.phase === "Disposed") return;
     clearTimers();
+    historyRequest?.abort();
     activeAnchor = null;
     pendingAnchor = null;
     state = transitionPopoverState(state, { type: "CLOSE_NOW" });
     card.hidden = true;
     card.setAttribute("aria-hidden", "true");
+    card.replaceChildren();
     card.classList?.remove?.("is-visible");
   }
 
@@ -709,6 +789,7 @@ export function createProfilePopoverController({
 
   function dispose() {
     clearTimers();
+    historyRequest?.abort();
     state = transitionPopoverState(state, { type: "DISPOSE" });
     activeAnchor = null;
     pendingAnchor = null;

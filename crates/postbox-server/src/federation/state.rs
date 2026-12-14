@@ -112,6 +112,7 @@ impl FederationInner {
 /// Durable tokens live exclusively in SQLite (`Store`).
 pub struct FederationState {
     pub(super) inner: Mutex<FederationInner>,
+    pub(super) sessions: Mutex<super::history::Tracker>,
 }
 
 impl Default for FederationState {
@@ -124,6 +125,7 @@ impl FederationState {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(FederationInner::new()),
+            sessions: Mutex::default(),
         }
     }
 
