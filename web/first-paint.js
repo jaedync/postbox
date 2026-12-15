@@ -109,12 +109,37 @@
   function assetError({target}) {
     if (target?.matches?.('link[rel="stylesheet"],script[type="module"]')) transition('error');
   }
-  function ready() {
-    // WebKit can omit the error event when it cannot load a stylesheet.
-    const styles = getComputedStyle(root);
-    const complete = ['--postbox-styles','--postbox-agents'].every(key => styles.getPropertyValue(key).trim() === '1');
-    transition(complete ? 'ready' : 'error');
+  const ready = () => transition('ready');
+  function loadStyle(preload) {
+    return new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.media = 'not all';
+      link.href = preload.href;
+      link.onload = () => resolve(link);
+      link.onerror = reject;
+      document.head.append(link);
+    });
   }
+  // Parser-blocking styles prevent even the retry control from painting. Start
+  // the module only after the styles apply: it may send read receipts on render.
+  async function launch() {
+    const sheets = document.querySelectorAll('link[rel="preload"][as="style"]');
+    try {
+      const links = await Promise.all(Array.from(sheets, loadStyle));
+      for (const link of links) link.media = 'all';
+      const styles = getComputedStyle(root);
+      const complete = ['--postbox-styles','--postbox-agents'].every(key => styles.getPropertyValue(key).trim() === '1');
+      if (!complete) return transition('error');
+      const script = document.createElement('script');
+      script.type = 'module';
+      script.src = document.querySelector('link[data-entry]').href;
+      document.head.append(script);
+    } catch {
+      transition('error');
+    }
+  }
+  document.addEventListener('DOMContentLoaded', launch, {once:true});
   const deadline = setTimeout(() => transition('slow'), 8000);
   window.addEventListener('error', assetError, true);
   window.addEventListener('postbox-ready', ready);

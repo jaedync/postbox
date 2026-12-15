@@ -147,14 +147,14 @@ async function buildPreview(out) {
   // Offline previews start with the in-memory palette and one CSP-approved bundle.
   html = replace(html, '<script src="./first-paint.js"></script>', '');
   html = replace(html, ' data-startup="loading"', '');
-  html = replace(html, '<link rel="stylesheet" href="./agents.css">', "");
+  html = replace(html, '<link rel="preload" as="style" href="./agents.css">', "");
   html = replace(html, "__POSTBOX_UI_VERSION__", "demo");
   html = replace(html, "<title>Postbox</title>", "<title>Postbox · Demo</title>");
   html = replace(html, '<span class="brand-name">Postbox</span>', '<span class="brand-name">Postbox</span><span class="demo-label">Demo</span>');
   html = replace(html, '<div class="topbar-right">', '<div class="topbar-right"><span class="mobile-only meta-text">Demo</span>');
-  html = html.replace(/\s*<link rel="(?:manifest|icon|apple-touch-icon|preload)"[^>]*>/g, "");
-  html = replace(html, '<link rel="stylesheet" href="./styles.css">', `<link rel="icon" href="data:,">\n  <style>${styles()}</style>`);
-  html = replace(html, '<script type="module" src="./src/app.js"></script>', `<script>${js}</script>`);
+  html = html.replace(/\s*<link rel="(?:manifest|icon|apple-touch-icon|preload|modulepreload)"[^>]*>/g, "");
+  html = replace(html, '</head>', `<link rel="icon" href="data:,">\n  <style>${styles()}</style></head>`);
+  html = replace(html, '</body>', `<script>${js}</script></body>`);
   if (html.match(/<script\b/gi)?.length !== 1 || html.match(/<\/script>/gi)?.length !== 1 ||
       /\b(?:localStorage|sessionStorage|EventSource|indexedDB)\b|\.serviceWorker\.register\(|\/api\/|pb_demo_|\bhttps?:\/\/(?!www\.w3\.org\/2000\/svg)/i.test(html)) {
     throw new Error("The bundle still contains a network, storage or script reference. Check the preview adapters.");

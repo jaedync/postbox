@@ -949,6 +949,15 @@ function saveScrollForState(s, next) {
   }
 }
 
+function startupPending() {
+  const phase = document.documentElement.dataset.startup;
+  return phase && phase !== 'ready';
+}
+
+function revealWorkspace() {
+  if (startupPending()) window.dispatchEvent(new Event('postbox-ready'));
+}
+
 function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
@@ -956,7 +965,6 @@ function dispatch(action) {
   if (postLink.tag !== 'Idle') {
     if (action.type === 'SYNC_AUTH_REQUIRED') {
       postLink = nextPostLink(postLink, { type: 'AUTH' });
-      threadReadSequence++;
     } else if (leavesPost(postLink, action, next.view !== prev.view)) {
       if (postLink.tag === 'Missing' && next.notice.text === POST_UNAVAILABLE) next = reduce(next, { type: 'NOTICE_CLEAR' });
       leavePost();
@@ -991,7 +999,8 @@ function dispatch(action) {
     }
   }
 
-  if (USER_NAV_ACTIONS.has(action.type) && pendingDeepLink) {
+  const backToList = action.type === 'CLOSE_OR_BACK' && next.view !== prev.view;
+  if (pendingDeepLink && (backToList || USER_NAV_ACTIONS.has(action.type))) {
     pendingDeepLink = null;
     clearConsumedDeepLinkFromUrl();
   }
@@ -1003,7 +1012,12 @@ function dispatch(action) {
   }
 
   if (prev.view.tag === 'Settings' && state.view.tag !== 'Settings') profilePhotos?.leaveSettings();
-  if (action.type === 'SYNC_AUTH_REQUIRED') viewerReadSequence++;
+  if (action.type === 'SYNC_AUTH_REQUIRED') {
+    // A list from the previous sign-in must not reopen a view or consume its URL.
+    threadReadSequence++;
+    viewerReadSequence++;
+    if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
+  }
   if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer &&
     (state.viewer?.handle !== prev.viewer.handle || state.viewer?.via !== prev.viewer.via))) {
     profilePhotos?.clear();
@@ -1066,6 +1080,10 @@ function dispatch(action) {
   const focused = document.activeElement;
   const reading = viewChanged ? null : captureReading(dom.detailPane, postLink.tag === 'Linked');
   render();
+  // Authentication and newer list responses can finish before the first request.
+  if (action.type === 'THREADS_LOADED' || state.sync.tag === 'AuthRequired' || state.view.tag === 'Artifact') {
+    revealWorkspace();
+  }
   finishReading(dom.detailPane, reading, followLatest);
   if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
     syncNavigationFocus(prev, focused);
@@ -1190,7 +1208,7 @@ function markSelectedConversationRead() {
 }
 
 async function markActiveThreadRead(thread, conversation = null) {
-  if (pendingDeepLink || !thread || thread.trashed_at != null) return;
+  if (startupPending() || pendingDeepLink || !thread || thread.trashed_at != null) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
   const lastId = msgs.at(-1)?.id;
@@ -4780,6 +4798,7 @@ if (!demoMode) {
 }
 
 window.addEventListener("keydown", (e) => {
+  if (startupPending()) return;
   if (e.defaultPrevented) return;
   if (e.key === "Enter" && e.target instanceof Element && e.target.closest("button, a, summary")) return;
   const inEditable = isEditableElement(e.target);
@@ -4792,8 +4811,9 @@ window.addEventListener("keydown", (e) => {
     inEditable,
   });
 
-  if (postLink.tag === 'Missing' && !isBulkSelecting(state) &&
-      ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
+  // A provisional selection is not the destination of the current link.
+  const unresolved = pendingDeepLink || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag);
+  if (unresolved && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
   if (action?.type === "TRASH_REQUEST") {
     const check = keyGuard.canRunDestructive({ repeat: e.repeat });
     if (!check.allowed) {
@@ -4899,5 +4919,5 @@ for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavB
 applyThemeAttribute();
 applyListWidthStyle();
 render();
-void refreshThreads().finally(() => window.dispatchEvent(new Event("postbox-ready")));
+void refreshThreads().finally(revealWorkspace);
 reconnectEvents();

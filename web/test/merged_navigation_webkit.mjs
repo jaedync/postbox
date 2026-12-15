@@ -147,11 +147,17 @@ for (const [name, options] of [
     await page.goto(url + solo);
     await delayed.request;
     await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+    const destructive = [];
+    page.on('request', request => {
+      if (request.method()==='POST' && request.url().endsWith('/trash')) destructive.push('trash');
+    });
+    await page.keyboard.press('Backspace');
     // Let a real list refresh complete while the report is not yet available.
     const refreshed = page.waitForResponse('**/api/trash');
     mock.emitSse('thread_updated', { thread_id: 'review-0', phase: 'inbox' });
     await (await refreshed).finished();
     await delayed.release();
+    assert.deepEqual(destructive, [], 'a pending link does not target the default row');
     await checkReport(page);
     await page.reload();
     await checkReport(page);
