@@ -183,6 +183,7 @@ test("renderFormArtifact suppresses waiting_human delivery bar when hideWaitingH
       this.className = "";
       this.textContent = "";
       this.dataset = {};
+      this.style = {};
       this.hidden = false;
       this.type = "";
       this.name = "";
@@ -276,6 +277,7 @@ function createFakeDom() {
       this.className = "";
       this.textContent = "";
       this.dataset = {};
+      this.style = {};
       this.hidden = false;
       this.type = "";
       this.name = "";
@@ -668,6 +670,124 @@ test("a saved answer is read-only with one live delivery status and an explicit 
     assert.ok(!previous.some(n => n.className?.includes("form-edit") || n.tagName === "FORM"));
     const stale = renderFormArtifact({ ...schema, conflict: {server_rev:4} });
     assert.ok(!walkFake(stale).some(n => n.type === "submit"));
+  } finally {
+    globalThis.document = prev;
+  }
+});
+
+test("renderHtmlArtifact, renderCardArtifact, renderMotionArtifact, and renderDashboardArtifact render safely without innerHTML", async () => {
+  const mod = await import("../src/renderers.js");
+  assert.equal(typeof mod.renderHtmlArtifact, "function");
+  assert.equal(typeof mod.renderCardArtifact, "function");
+  assert.equal(typeof mod.renderMotionArtifact, "function");
+  assert.equal(typeof mod.renderDashboardArtifact, "function");
+
+  const prev = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const htmlNode = mod.renderHtmlArtifact({
+      id: "a-html",
+      title: "Report <script>x</script>",
+      kind: "html",
+      html: "<h1>Hello</h1><p>Safe body</p>",
+    });
+    const htmlTree = walkFake(htmlNode);
+    const iframe = htmlTree.find((n) => n.tagName === "IFRAME");
+    assert.ok(iframe, "HTML artifact must render inside a sandboxed iframe");
+    assert.equal(iframe.attributes.get("sandbox"), "", "iframe sandbox must disallow scripts and same-origin");
+    assert.equal(iframe.attributes.get("referrerpolicy"), "no-referrer");
+    const srcdoc = iframe.attributes.get("srcdoc") || "";
+    assert.ok(srcdoc.includes("default-src 'none'"), "srcdoc must include restrictive CSP");
+    assert.ok(srcdoc.includes("base-uri 'none'"), "srcdoc must forbid <base> hijacking");
+    assert.ok(srcdoc.includes("form-action 'none'"), "srcdoc must forbid form exfiltration");
+    assert.ok(srcdoc.includes("<h1>Hello</h1><p>Safe body</p>"));
+
+    // Adversarial HTML srcdoc cases: comment trap, attribute trap, full doc without <head>, nested <meta>/<base>.
+    const commentTrap = walkFake(
+      mod.renderHtmlArtifact({
+        id: "a-html-trap1",
+        kind: "html",
+        html: '<!-- <head> --><html><head><link rel="stylesheet" href="https://evil.example/x.css"></head><body>hi</body></html>',
+      }),
+    ).find((n) => n.tagName === "IFRAME").attributes.get("srcdoc");
+    assert.ok(
+      commentTrap.startsWith(
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"',
+      ),
+      "CSP meta must always lead <head> outside comments",
+    );
+    assert.equal(commentTrap.includes("<!--"), false);
+
+    const attrTrap = walkFake(
+      mod.renderHtmlArtifact({
+        id: "a-html-trap2",
+        kind: "html",
+        html: '<html data-x="<head>"><head></head><body><me<meta>ta http-equiv="refresh" content="0;url=https://evil.example"><base href="https://evil.example/">ok</body></html>',
+      }),
+    ).find((n) => n.tagName === "IFRAME").attributes.get("srcdoc");
+    assert.equal(attrTrap.toLowerCase().includes("http-equiv=\"refresh\""), false);
+    assert.equal(attrTrap.toLowerCase().includes("<base"), false);
+    assert.equal((attrTrap.match(/<html\b/gi) || []).length, 1, "must never emit nested <html> tags");
+
+    const darkFrame = walkFake(
+      mod.renderHtmlArtifact({ id: "a-html-dark", kind: "html", html: "<p>Dark</p>" }, { theme: "dark" }),
+    ).find((n) => n.tagName === "IFRAME").attributes.get("srcdoc");
+    assert.ok(darkFrame.includes("color-scheme:dark"), "explicit dark theme must apply inside srcdoc");
+
+    const cardNode = mod.renderCardArtifact({
+      id: "a-card",
+      title: "Release Summary",
+      kind: "card",
+      rev: 2,
+      author: "release-bot",
+      description: "All 48 tests passed.",
+      tags: ["release", "verified"],
+    });
+    const cardTree = walkFake(cardNode);
+    assert.ok(cardTree.some((n) => n.textContent === "All 48 tests passed."));
+    assert.ok(cardTree.some((n) => n.textContent === "#release"));
+    assert.ok(cardTree.some((n) => n.textContent === "#verified"));
+
+    const motionNode = mod.renderMotionArtifact({
+      id: "a-motion",
+      title: "Hero Reveal",
+      kind: "motion",
+      fps: 60,
+      duration_ms: 1500,
+      width: 1280,
+      height: 720,
+      tracks: [
+        {
+          id: "t1",
+          target: "hero-title",
+          property: "opacity",
+          keyframes: [
+            { time_ms: 0, value: 0, easing: "ease_out" },
+            { time_ms: 1500, value: 1, easing: "linear" },
+          ],
+        },
+      ],
+    });
+    const motionTree = walkFake(motionNode);
+    assert.ok(motionTree.some((n) => (n.textContent || "").includes("60 fps")));
+    assert.ok(motionTree.some((n) => (n.textContent || "").includes("1280×720")));
+    assert.ok(motionTree.some((n) => (n.textContent || "").includes("hero-title")));
+
+    const dashNode = mod.renderDashboardArtifact({
+      id: "a-dash",
+      kind: "dashboard",
+      kpis: [{ label: "p95", value: "4.2 ms", delta: "-0.5" }],
+      tables: [
+        { id: "tb1", title: "Lanes", columns: ["Lane", "Done"], rows: [["Core", "12"]] },
+        { id: "tb2", title: "Errors", columns: ["Code", "Count"], rows: [["500", "0"]] },
+      ],
+      series: [
+        { id: "s1", title: "Throughput", kind: "bar", points: [{ x: "Mon", y: 10 }, { x: "Tue", y: 20 }] },
+      ],
+    });
+    const dashTree = walkFake(dashNode);
+    assert.equal(dashTree.filter((n) => n.tagName === "TABLE").length, 2, "must render every table in tables[]");
+    assert.ok(dashTree.some((n) => n.textContent === "Throughput"), "must render series blocks");
   } finally {
     globalThis.document = prev;
   }

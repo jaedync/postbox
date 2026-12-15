@@ -86,6 +86,7 @@ pub struct PublishArgs {
     pub kind: Option<PublishKind>,
     pub title: Option<String>,
     pub thread: Option<String>,
+    pub create_thread: bool,
     pub private: bool,
     pub expires: String,
     pub output: PublishOutput,
@@ -207,6 +208,9 @@ pub async fn run_publish(
     });
     if let Some(tid) = args.thread.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         payload["thread_id"] = serde_json::Value::String(tid);
+    } else if args.create_thread {
+        payload["create_thread"] = serde_json::Value::Bool(true);
+        payload["initial_phase"] = serde_json::Value::String("inbox".into());
     }
 
     if kind.is_structured_json() {

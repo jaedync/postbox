@@ -18,8 +18,8 @@ use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetad
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
 use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
-    AddCommentInput, ArtifactStoreError, PublishArtifactInput, ReviewHunkInput, StoredFormAnswer,
-    SubmitAnswerInput,
+    AddCommentInput, ArtifactStoreError, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
+    StoredFormAnswer, SubmitAnswerInput,
 };
 use postbox_store::{
     form_consent, ActivityKind, ActivityStatus, FormConsent, NewActivity,
@@ -172,6 +172,8 @@ struct PublishArtifactBody {
     #[serde(default)]
     create_thread: bool,
     thread_slug: Option<String>,
+    #[serde(default)]
+    initial_phase: InitialThreadPhase,
     #[serde(default = "default_private_true")]
     private: bool,
     #[serde(default)]
@@ -241,6 +243,7 @@ async fn publish_artifact(
     let effective = crate::forum_api::effective_message_principal(&principal, &headers);
     let slug = body.slug.unwrap_or_else(|| slugify(&body.title));
     let create_thread = body.create_thread;
+    let initial_phase = body.initial_phase;
     let had_thread_id = body.thread_id.is_some();
     let had_artifact_id = body.artifact_id.is_some();
     let input = PublishArtifactInput {
@@ -253,6 +256,7 @@ async fn publish_artifact(
         thread_id: body.thread_id,
         create_thread,
         thread_slug: body.thread_slug,
+        initial_phase,
         policy: PublishPolicy {
             private: body.private,
             allow_infra: body.allow_infra,
@@ -283,7 +287,7 @@ async fn publish_artifact(
         let _ = state.events.send(HubEvent {
             kind: "thread_created".into(),
             thread_id: Some(tid.clone()),
-            phase: Some("waiting_agent".into()),
+            phase: Some(initial_phase.as_str().into()),
             actor_handle: None,
             deliveries: Vec::new(),
             at,

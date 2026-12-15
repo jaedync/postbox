@@ -28,12 +28,15 @@ import { animateEnter, animateRowExit } from "./motion.js";
 import { createPaletteController } from "./palette.js";
 import { createProfilePopoverController } from "./profile-popover.js";
 import {
+  renderCardArtifact,
   renderDashboardArtifact,
   renderDiffArtifact,
   renderFormArtifact,
   renderGalleryArtifact,
+  renderHtmlArtifact,
   renderMarkdownArtifact,
   renderMarkdownFragment,
+  renderMotionArtifact,
 } from "./renderers.js";
 import {
   isRequest,
@@ -54,6 +57,8 @@ import {
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
+  parseDeepLinkLocation,
+  parseHashDeepLink,
   reduce,
   syncDisplayOf,
   viewportForWidth,
@@ -289,7 +294,22 @@ let highlightAgentTimer = null;
 const POST_UNAVAILABLE = 'Post unavailable.';
 let postLink = { tag: 'Idle' };
 let pendingDeepLink = parseDeepLink();
+let deepLinkInFlightKey = null;
+let applyingDeepLinkDispatch = false;
+let artifactLoadSeq = 0;
 let unsubscribeEvents = null;
+const standaloneFormSubmitsInFlight = new Set();
+
+const USER_NAV_ACTIONS = new Set([
+  "NAVIGATE_MAIL",
+  "NAVIGATE_BUCKET",
+  "OPEN_AGENTS",
+  "OPEN_PEERS",
+  "OPEN_SEARCH",
+  "OPEN_SETTINGS",
+  "OPEN_THREAD",
+  "SELECT_THREAD",
+]);
 
 function parseDeepLink() {
   if (isPostAddress(window.location.hash)) {
@@ -297,15 +317,31 @@ function parseDeepLink() {
     postLink = nextPostLink(postLink, { type: 'VISIT', target: parsePostHash(window.location.hash) });
     return null;
   }
-  const qs = new URLSearchParams(window.location.search);
-  const qArt = (qs.get("artifact") || "").trim();
-  if (qArt) return { kind: "artifact", id: qArt };
-  const hash = (window.location.hash || "").trim();
-  const mThread = hash.match(/^#\/?thread\/([A-Za-z0-9_-]{1,128})$/);
-  if (mThread) return { kind: "thread", id: mThread[1] };
-  const mArt = hash.match(/^#\/?artifact\/([A-Za-z0-9_-]{1,128})$/);
-  if (mArt) return { kind: "artifact", id: mArt[1] };
-  return null;
+  return parseDeepLinkLocation(window.location.search, window.location.hash);
+}
+
+function clearQueryDeepLinkFromUrl() {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("artifact")) return;
+    url.searchParams.delete("artifact");
+    if (window.history && typeof window.history.replaceState === "function") {
+      const nextSearch = url.searchParams.toString();
+      const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+    }
+  } catch {
+    // Ignore history restrictions in sandboxed or non-standard environments.
+  }
+}
+
+function withDeepLinkDispatch(fn) {
+  applyingDeepLinkDispatch = true;
+  try {
+    return fn();
+  } finally {
+    applyingDeepLinkDispatch = false;
+  }
 }
 
 function clearConsumedDeepLinkFromUrl() {
@@ -358,40 +394,185 @@ function syncLinkedPost(thread, resizing = false) {
   revealPost(article);
 }
 
+function openLinkedThread(thread) {
+  const filter = mailFilterOfThread(thread);
+  withDeepLinkDispatch(() => {
+    dispatch({ type: "NAVIGATE_MAIL", filter });
+    if (isWideViewport()) {
+      dispatch({ type: "SELECT_THREAD", id: thread.id });
+    } else {
+      dispatch({ type: "OPEN_THREAD", id: thread.id });
+    }
+  });
+}
+
+async function resolveThreadById(tid) {
+  let thread =
+    state.threads.find((t) => t.id === tid) ||
+    state.trashedThreads.find((t) => t.id === tid) ||
+    null;
+  if (thread) return thread;
+  try {
+    const fetched = await api.getThread(tid);
+    if (fetched?.id) {
+      dispatch({ type: "THREAD_UPSERT", thread: fetched });
+      return fetched;
+    }
+  } catch (err) {
+    if (err?.status !== 404) throw err;
+  }
+  try {
+    const trash = await api.listTrash();
+    const trashedList = Array.isArray(trash?.threads) ? trash.threads : [];
+    if (trashedList.length > 0) {
+      dispatch({ type: "TRASH_LOADED", threads: trashedList });
+    }
+    return trashedList.find((t) => t.id === tid) || null;
+  } catch (err) {
+    if (err?.status === 401) throw err;
+    return null;
+  }
+}
+
+function describeDeepLinkError(kind, err) {
+  const label = kind === "thread" ? "Thread" : "Artifact";
+  if (err?.status === 404) {
+    return `${label} not found. It may have been deleted.`;
+  }
+  if (err?.status === 403) {
+    return `You do not have permission to view this ${label.toLowerCase()}.`;
+  }
+  return err?.message || `Unable to open this ${label.toLowerCase()}.`;
+}
+
 async function applyPendingDeepLink() {
   if (!pendingDeepLink || state.sync.tag === "AuthRequired") return;
   const target = pendingDeepLink;
-  let thread = null;
-  if (target.kind === "thread") {
-    thread =
-      state.threads.find((t) => t.id === target.id) ||
-      state.trashedThreads.find((t) => t.id === target.id) ||
-      null;
-  } else if (target.kind === "artifact") {
-    thread =
-      state.threads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
-      state.trashedThreads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
-      null;
-    if (!thread && !demoMode) {
-      const raw = await api.getArtifact(target.id).catch(() => null);
+  const key = `${target.kind}:${target.id}`;
+  if (deepLinkInFlightKey === key) return;
+  deepLinkInFlightKey = key;
+
+  try {
+    if (target.kind === "thread") {
+      let thread = null;
+      try {
+        thread = await resolveThreadById(target.id);
+      } catch (err) {
+        if (pendingDeepLink !== target) return;
+        if (err?.status === 401) {
+          dispatch({ type: "SYNC_AUTH_REQUIRED" });
+          return;
+        }
+        pendingDeepLink = null;
+        clearConsumedDeepLinkFromUrl();
+        dispatch({ type: "NOTICE_ERROR", text: describeDeepLinkError("thread", err) });
+        return;
+      }
+      if (pendingDeepLink !== target) return;
+      if (!thread) {
+        pendingDeepLink = null;
+        clearConsumedDeepLinkFromUrl();
+        dispatch({ type: "NOTICE_ERROR", text: "Thread not found. It may have been deleted." });
+        return;
+      }
+      pendingDeepLink = null;
+      clearConsumedDeepLinkFromUrl();
+      openLinkedThread(thread);
+      return;
+    }
+
+    if (target.kind === "artifact") {
+      const loadedThread =
+        state.threads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
+        state.trashedThreads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
+        null;
+      if (loadedThread) {
+        pendingDeepLink = null;
+        clearConsumedDeepLinkFromUrl();
+        openLinkedThread(loadedThread);
+        return;
+      }
+
+      let raw;
+      try {
+        raw = await api.getArtifact(target.id);
+      } catch (err) {
+        if (pendingDeepLink !== target) return;
+        if (err?.status === 401) {
+          dispatch({ type: "SYNC_AUTH_REQUIRED" });
+          return;
+        }
+        pendingDeepLink = null;
+        clearConsumedDeepLinkFromUrl();
+        dispatch({ type: "NOTICE_ERROR", text: describeDeepLinkError("artifact", err) });
+        return;
+      }
+      if (pendingDeepLink !== target) return;
+      if (!raw) {
+        pendingDeepLink = null;
+        clearConsumedDeepLinkFromUrl();
+        dispatch({ type: "NOTICE_ERROR", text: "Artifact not found. It may have been deleted." });
+        return;
+      }
+
       const tid = raw?.artifact?.thread_id ?? raw?.thread_id ?? null;
       if (tid) {
-        thread =
-          state.threads.find((t) => t.id === tid) ||
-          state.trashedThreads.find((t) => t.id === tid) ||
-          null;
+        let thread = null;
+        try {
+          thread = await resolveThreadById(tid);
+        } catch (err) {
+          if (pendingDeepLink !== target) return;
+          if (err?.status === 401) {
+            dispatch({ type: "SYNC_AUTH_REQUIRED" });
+            return;
+          }
+        }
+        if (pendingDeepLink !== target) return;
+        if (thread) {
+          pendingDeepLink = null;
+          clearConsumedDeepLinkFromUrl();
+          openLinkedThread(thread);
+          return;
+        }
+      }
+
+      const requestId = ++artifactLoadSeq;
+      pendingDeepLink = null;
+      dispatch({ type: "OPEN_ARTIFACT", id: target.id, requestId });
+      try {
+        const normalized = await hydrateNormalizedArtifact(raw);
+        if (!normalized) {
+          dispatch({
+            type: "ARTIFACT_FAILED",
+            id: target.id,
+            requestId,
+            error: "Artifact content is unavailable.",
+            status: 404,
+          });
+          clearConsumedDeepLinkFromUrl();
+          return;
+        }
+        dispatch({ type: "ARTIFACT_LOADED", id: target.id, requestId, artifact: normalized });
+      } catch (err) {
+        if (err?.status === 401) {
+          pendingDeepLink = target;
+          dispatch({ type: "SYNC_AUTH_REQUIRED" });
+          return;
+        }
+        dispatch({
+          type: "ARTIFACT_FAILED",
+          id: target.id,
+          requestId,
+          error: describeDeepLinkError("artifact", err),
+          status: err?.status ?? null,
+        });
+        clearConsumedDeepLinkFromUrl();
       }
     }
-  }
-  if (!thread || pendingDeepLink !== target || state.sync.tag === 'AuthRequired') return;
-  pendingDeepLink = null;
-  clearConsumedDeepLinkFromUrl();
-  const filter = mailFilterOfThread(thread);
-  dispatch({ type: "NAVIGATE_MAIL", filter });
-  if (isWideViewport()) {
-    dispatch({ type: "SELECT_THREAD", id: thread.id });
-  } else {
-    dispatch({ type: "OPEN_THREAD", id: thread.id });
+  } finally {
+    if (deepLinkInFlightKey === key) {
+      deepLinkInFlightKey = null;
+    }
   }
 }
 let pendingPurgeId = null;
@@ -825,7 +1006,16 @@ function dispatch(action) {
     }
   }
 
+  if (!applyingDeepLinkDispatch && USER_NAV_ACTIONS.has(action.type) && pendingDeepLink) {
+    pendingDeepLink = null;
+    clearConsumedDeepLinkFromUrl();
+  }
+
   state = next;
+
+  if (action.type === "SYNC_AUTH_REQUIRED" && prev.view.tag === "Artifact" && !pendingDeepLink) {
+    pendingDeepLink = { kind: "artifact", id: prev.view.id };
+  }
 
   if (prev.view.tag === 'Settings' && state.view.tag !== 'Settings') profilePhotos?.leaveSettings();
   if (action.type === 'SYNC_AUTH_REQUIRED') viewerReadSequence++;
@@ -869,6 +1059,9 @@ function dispatch(action) {
     profilePopover.close();
   } else if (state.sync.tag === 'AuthRequired' || prev.viewer?.handle !== state.viewer?.handle) {
     profilePopover.close();
+  }
+  if (prev.view.tag === "Artifact" && state.view.tag !== "Artifact" && !action.postVisit && action.type !== "SYNC_AUTH_REQUIRED") {
+    clearConsumedDeepLinkFromUrl();
   }
 
   if (state.palette.tag === "Open") {
@@ -916,6 +1109,13 @@ function dispatch(action) {
     dom.detailPane.scrollTop = 0;
     mountedSearch.input.focus({ preventScroll: true });
   }
+  if (
+    state.view.tag === "Artifact" &&
+    (prev.view.tag !== "Artifact" || prev.view.id !== state.view.id) &&
+    dom.detailPane
+  ) {
+    dom.detailPane.scrollTop = 0;
+  }
   if (action.type === 'OPEN_THREAD' && state.view.tag === 'Thread') dom.mobileBackBtn.focus({ preventScroll: true });
   if ((action.type === 'MOVE_SELECTION' || action.type === 'OPEN_THREAD') && state.view.tag === 'Mail') {
     const item = threadRowMap.get(state.activeThreadId)?.mainBtn;
@@ -953,17 +1153,15 @@ function syncCalm() {
   calm.sync(shouldShow, state.calm.tag);
 }
 
-async function loadNormalizedArtifact(artifactId) {
-  if (!artifactId) return null;
-  const raw = await api.getArtifact(artifactId);
+async function hydrateNormalizedArtifact(raw) {
   if (!raw) return null;
-
+  const artifactId = raw.artifact?.id ?? raw.id;
   const kind = raw.artifact?.kind ?? raw.kind;
   let comments = null;
   let answersEnvelope = null;
   let revisions = Array.isArray(raw.revisions) ? raw.revisions : null;
 
-  if (!demoMode) {
+  if (!demoMode && artifactId) {
     const revPromise =
       kind === "markdown" || kind === "html" || kind === "diff" || (raw.artifact?.current_rev || 1) > 1
         ? api.getArtifactRevisions(artifactId).catch(() => null)
@@ -988,6 +1186,12 @@ async function loadNormalizedArtifact(artifactId) {
     normalized.revisions = revisions;
   }
   return normalized;
+}
+
+async function loadNormalizedArtifact(artifactId) {
+  if (!artifactId) return null;
+  const raw = await api.getArtifact(artifactId);
+  return hydrateNormalizedArtifact(raw);
 }
 
 function markSelectedConversationRead() {
@@ -1594,7 +1798,7 @@ function renderSidebar() {
           ? "search"
           : settingsActive
             ? "settings"
-            : "mail";
+            : null;
     for (const btn of dom.mobileTabBar.querySelectorAll("[data-mobile-tab]")) {
       const isCur = btn.dataset.mobileTab === activeTab;
       btn.classList.toggle("is-active", isCur);
@@ -1638,8 +1842,10 @@ function syncNavigationFocus(prev, focused) {
   }
   if (!prev.drawerOpen && !dom.sidebar.contains(focused) && !dom.mobileTabBar.contains(focused) && focused !== dom.menuBtn) return;
   if (isWideViewport() && dom.sidebar.contains(focused) && focused !== dom.drawerCloseBtn) return;
-  const target = state.viewport === "phone" ? dom.mobileTabBar.querySelector('[aria-current="page"]')
-    : state.viewport === "tablet" ? dom.menuBtn
+  const target = state.viewport === "phone"
+    ? dom.mobileTabBar.querySelector('[aria-current="page"]') || dom.mobileTabBar.querySelector('[data-mobile-tab="mail"]')
+    : state.viewport === "tablet"
+      ? (state.view.tag === "Artifact" ? dom.mainContent.querySelector(".standalone-back-btn") : dom.menuBtn)
     : dom.sidebar.querySelector('[aria-current="page"]') || dom.headerSearchBtn;
   target?.focus({ preventScroll: true });
 }
@@ -1723,6 +1929,7 @@ function renderMailFilterBar() {
 function renderHeader() {
   const filter = activeMailFilter(state);
   const mobileThread = state.view.tag === "Thread";
+  const isStandaloneArtifact = state.view.tag === "Artifact";
   const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
 
 
@@ -1734,7 +1941,7 @@ function renderHeader() {
     }
   }
   if (dom.menuBtn) {
-    dom.menuBtn.hidden = mobileThread || authGate;
+    dom.menuBtn.hidden = mobileThread || isStandaloneArtifact || authGate;
   }
 
   if (dom.headerPaletteBtn) {
@@ -1752,6 +1959,8 @@ function renderHeader() {
     nextTitle = isWideViewport() ? (MAIL_FILTER_LABELS[filter] || "Inbox") : "Postbox";
   } else if (state.view.tag === "Thread") {
     nextTitle = "";
+  } else if (state.view.tag === "Artifact") {
+    nextTitle = "Artifact";
   } else if (state.view.tag === "Agents") {
     nextTitle = "Agents";
   } else if (state.view.tag === "Search") {
@@ -2275,32 +2484,36 @@ function renderDecision(thread, art) {
   });
 }
 
-function renderArtifactForThread(thread) {
-  const art = thread.artifact;
-  if (!art) return null;
+const ARTIFACT_KIND_LABELS = Object.freeze({
+  markdown: "Markdown",
+  html: "HTML",
+  form: "Form",
+  diff: "Diff",
+  gallery: "Gallery",
+  dashboard: "Dashboard",
+  card: "Card",
+  motion: "Motion",
+});
 
-  const artifactId = thread.artifact_id || art.id;
+function renderArtifactNode(art, { artifactId, onUpdateArtifact, renderForm }) {
+  if (!art) return null;
+  const id = artifactId || art.id;
   const artifactRev = art.artifact_rev ?? art.rev;
 
   if (art.kind === "markdown") {
     return renderMarkdownArtifact(art, {
       onAddComment: async (anchor, body, anchorKind = "selection") => {
         try {
-          const added = await api.addArtifactComment(artifactId, anchorKind, anchor, body);
+          const added = await api.addArtifactComment(id, anchorKind, anchor, body);
           if (!added) return false;
           const normalized = {
             ...added,
             anchor: added.anchor ?? added.anchor_target ?? anchor,
           };
-          const latest = state.threads.find((t) => t.id === thread.id) || thread;
-          const latestArt = latest.artifact || art;
-          dispatch({
-            type: "THREAD_UPSERT",
-            thread: {
-              ...latest,
-              artifact: { ...latestArt, comments: [...(latestArt.comments || []), normalized] },
-            },
-          });
+          onUpdateArtifact((latestArt) => ({
+            ...latestArt,
+            comments: [...(latestArt.comments || []), normalized],
+          }));
           dispatch({ type: "NOTICE_CLEAR" });
           return true;
         } catch (err) {
@@ -2311,27 +2524,24 @@ function renderArtifactForThread(thread) {
     });
   }
 
-  if (art.kind === "form") return renderDecision(thread, art);
+  if (art.kind === "html") {
+    return renderHtmlArtifact(art);
+  }
 
+  if (art.kind === "form") {
+    return renderForm(art);
+  }
 
   if (art.kind === "diff") {
     return renderDiffArtifact(art, {
       onHunkDecision: async (hunkId, decision) => {
         try {
-          const res = await api.reviewHunk(artifactId, hunkId, decision, artifactRev);
+          const res = await api.reviewHunk(id, hunkId, decision, artifactRev);
           const persistedState = res?.state ?? hunkStateFromAction(decision);
-          const latest = state.threads.find((t) => t.id === thread.id) || thread;
-          const latestArt = latest.artifact || art;
-          dispatch({
-            type: "THREAD_UPSERT",
-            thread: {
-              ...latest,
-              artifact: {
-                ...latestArt,
-                decisions: { ...(latestArt.decisions || {}), [hunkId]: persistedState },
-              },
-            },
-          });
+          onUpdateArtifact((latestArt) => ({
+            ...latestArt,
+            decisions: { ...(latestArt.decisions || {}), [hunkId]: persistedState },
+          }));
           dispatch({ type: "NOTICE_CLEAR" });
           return persistedState;
         } catch (err) {
@@ -2346,24 +2556,18 @@ function renderArtifactForThread(thread) {
     return renderGalleryArtifact(art, {
       onGalleryDecide: async (itemId, action) => {
         try {
-          const res = await api.decideGalleryItem(artifactId, itemId, action, artifactRev);
+          const res = await api.decideGalleryItem(id, itemId, action, artifactRev);
           const decision =
             res?.decision || (action === "pick" ? "picked" : action === "remove" ? "removed" : "unreviewed");
-          const latest = state.threads.find((t) => t.id === thread.id) || thread;
-          const latestArt = latest.artifact || art;
-          const nextItems = (latestArt.items || []).map((it) => {
-            if (it.id !== itemId) return it;
-            if (decision === "picked") return { ...it, picked: true, removed: false, decision };
-            if (decision === "removed") return { ...it, picked: false, removed: true, decision };
-            return { ...it, picked: false, removed: false, decision };
-          });
-          dispatch({
-            type: "THREAD_UPSERT",
-            thread: {
-              ...latest,
-              artifact: { ...latestArt, items: nextItems },
-            },
-          });
+          onUpdateArtifact((latestArt) => ({
+            ...latestArt,
+            items: (latestArt.items || []).map((it) => {
+              if (it.id !== itemId) return it;
+              if (decision === "picked") return { ...it, picked: true, removed: false, decision };
+              if (decision === "removed") return { ...it, picked: false, removed: true, decision };
+              return { ...it, picked: false, removed: false, decision };
+            }),
+          }));
           dispatch({ type: "NOTICE_CLEAR" });
           return true;
         } catch (err) {
@@ -2378,7 +2582,236 @@ function renderArtifactForThread(thread) {
     return renderDashboardArtifact(art);
   }
 
-  return null;
+  if (art.kind === "card") {
+    return renderCardArtifact(art);
+  }
+
+  if (art.kind === "motion") {
+    return renderMotionArtifact(art);
+  }
+
+  const fallback = el("section", "artifact artifact-fallback");
+  fallback.append(el("pre", "artifact-fallback-json", JSON.stringify(art, null, 2)));
+  return fallback;
+}
+
+function renderArtifactForThread(thread) {
+  const art = thread.artifact;
+  if (!art) return null;
+
+  return renderArtifactNode(art, {
+    artifactId: thread.artifact_id || art.id,
+    onUpdateArtifact: (updater) => {
+      const latest = state.threads.find((t) => t.id === thread.id) || thread;
+      const latestArt = latest.artifact || art;
+      dispatch({
+        type: "THREAD_UPSERT",
+        thread: {
+          ...latest,
+          artifact: updater(latestArt),
+        },
+      });
+    },
+    renderForm: (formArt) => renderDecision(thread, formArt),
+  });
+}
+
+async function submitStandaloneDecision(artifact, payload) {
+  const id = artifact.id;
+  if (standaloneFormSubmitsInFlight.has(id)) return;
+  standaloneFormSubmitsInFlight.add(id);
+  try {
+    const result = await api.submitArtifactAnswers(id, payload);
+    if (state.view.tag !== "Artifact" || state.view.id !== id || state.sync.tag === "AuthRequired") return;
+    if (result.conflict) {
+      dispatch({
+        type: "ARTIFACT_LOADED",
+        id,
+        artifact: { ...artifact, conflict: { server_rev: result.server_rev } },
+      });
+      return;
+    }
+    dropDrafts(id);
+    const saved = {
+      ...artifact,
+      server_rev: result.server_rev,
+      submittedAt: result.answer?.created_at ?? Math.floor(Date.now() / 1000),
+      answers: { ...(result.answer?.answers ?? payload.answers) },
+      feedback: result.answer?.feedback ?? "",
+      unanswered: result.answer?.unanswered ?? [],
+      editing: false,
+      reloaded: false,
+      conflict: null,
+    };
+    dispatch({ type: "ARTIFACT_LOADED", id, artifact: saved });
+    uiVersion.flushPendingIfIdle();
+  } catch (err) {
+    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
+  } finally {
+    standaloneFormSubmitsInFlight.delete(id);
+  }
+}
+
+function renderStandaloneForm(art) {
+  const update = (nextArt) => {
+    if (state.view.tag !== "Artifact" || state.view.id !== art.id) return;
+    dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: nextArt });
+  };
+  return renderFormArtifact(art, {
+    hideWaitingHumanPill: true,
+    requester: art.via === "agent" ? art.author : null,
+    nextLabel: "Back to inbox",
+    onNext: () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }),
+    onEdit: () => update({ ...art, editing: true }),
+    onCancel: () => {
+      dropDrafts(art.id);
+      update({ ...art, editing: false });
+    },
+    onSubmit: (payload) => submitStandaloneDecision(art, payload),
+    onReload: async () => {
+      try {
+        const fresh = await loadNormalizedArtifact(art.id);
+        if (!fresh) throw new Error("This artifact is unavailable. Open the inbox and try again.");
+        update({ ...fresh, reloaded: true });
+      } catch (err) {
+        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to reload artifact." });
+      }
+    },
+  });
+}
+
+function makeStandaloneBackButton() {
+  const btn = el("button", "btn btn-quiet standalone-back-btn");
+  btn.type = "button";
+  btn.append(lineIcon("M15 6l-6 6 6 6"), el("span", null, "Back to inbox"));
+  btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
+  return btn;
+}
+
+function standaloneArtifactSigOf(view) {
+  if (view.phase !== "Ready" || !view.artifact) {
+    return `artifact:${view.id}:${view.phase}:${view.error || ""}`;
+  }
+  const art = view.artifact;
+  const commentsLen = Array.isArray(art.comments) ? art.comments.length : 0;
+  const revsLen = Array.isArray(art.revisions) ? art.revisions.length : 0;
+  const decisionsSig = art.decisions ? JSON.stringify(art.decisions) : "";
+  const gallerySig =
+    art.kind === "gallery" && Array.isArray(art.items)
+      ? art.items.map((it) => `${it.id}:${it.picked ? 1 : 0}:${it.removed ? 1 : 0}`).join(",")
+      : "";
+  const themeSig = art.kind === "html" ? (document.documentElement?.dataset?.theme || "") : "";
+  return [
+    "artifact",
+    view.id,
+    view.phase,
+    artifactMetaSigOf(art),
+    commentsLen,
+    revsLen,
+    decisionsSig,
+    gallerySig,
+    themeSig,
+  ].join("|");
+}
+
+function renderStandaloneArtifactView() {
+  dom.workspacePane.classList.remove("is-split", "is-calm");
+  dom.listPane.hidden = true;
+  dom.detailPane.hidden = false;
+  dom.calmMount.hidden = true;
+  if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
+  dom.mainContent.hidden = false;
+  mountedDetail = null;
+
+  const view = state.view;
+  const nextSig = standaloneArtifactSigOf(view);
+  if (lastDetailSig === nextSig && dom.mainContent.querySelector(".standalone-artifact-detail")) {
+    return;
+  }
+  lastDetailSig = nextSig;
+
+  const wrap = el("div", "thread-detail standalone-artifact-detail");
+  wrap.dataset.artifactId = view.id;
+
+  const nav = el("div", "standalone-artifact-nav");
+  nav.append(makeStandaloneBackButton());
+  wrap.append(nav);
+
+  if (view.phase === "Loading") {
+    const status = el("div", "empty-state standalone-artifact-status");
+    status.setAttribute("role", "status");
+    status.append(el("p", "meta-text", "Loading artifact..."));
+    wrap.append(status);
+    dom.mainContent.replaceChildren(wrap);
+    return;
+  }
+
+  if (view.phase === "Error" || !view.artifact) {
+    const errBox = el("section", "empty-state standalone-artifact-error");
+    errBox.setAttribute("role", "alert");
+    errBox.append(
+      el("h2", "thread-detail-title", "Artifact unavailable"),
+      el("p", "meta-text", view.error || "This artifact could not be loaded."),
+    );
+    const backBtn = el("button", "btn btn-primary", "Back to inbox");
+    backBtn.type = "button";
+    backBtn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
+    errBox.append(backBtn);
+    wrap.append(errBox);
+    dom.mainContent.replaceChildren(wrap);
+    return;
+  }
+
+  const art = view.artifact;
+  wrap.classList.toggle("has-decision", art.kind === "form");
+
+  const header = el("header", "forum-header");
+  const byline = el("div", "thread-origin standalone-artifact-byline");
+  if (art.author) {
+    const via = art.via === "human" ? "human" : "agent";
+    const author = el("span", "sender-identity");
+    author.append(createAvatarNode(art.author, via, 28), el("span", "origin-label", art.author));
+    byline.append(author);
+  }
+
+  const metaStrip = el("div", "forum-phase-strip");
+  const kindLabel = ARTIFACT_KIND_LABELS[art.kind] || String(art.kind || "Artifact");
+  metaStrip.append(el("span", "phase-tag", kindLabel));
+  const revNum = art.artifact_rev ?? art.rev ?? 1;
+  if (revNum > 1) {
+    metaStrip.append(el("span", "mono-meta", `rev ${revNum}`));
+  }
+  const ageText = formatAge(art.updated_at || art.created_at);
+  if (ageText) {
+    metaStrip.append(el("span", "mono-meta", ageText));
+  }
+  byline.append(metaStrip);
+
+  const toolbar = el("div", "thread-toolbar");
+  toolbar.append(el("h2", "thread-detail-title", art.title || art.slug || art.id));
+  header.append(byline, toolbar);
+
+  const surface = el("div", "request-surface");
+  surface.append(header);
+
+  const artifactSlot = el("div", "thread-artifact-slot");
+  const artNode = renderArtifactNode(art, {
+    artifactId: art.id,
+    onUpdateArtifact: (updater) => {
+      if (state.view.tag !== "Artifact" || state.view.id !== art.id || state.view.phase !== "Ready") return;
+      dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: updater(state.view.artifact) });
+    },
+    renderForm: (formArt) => renderStandaloneForm(formArt),
+  });
+  if (artNode) {
+    artifactSlot.append(artNode);
+  } else {
+    artifactSlot.hidden = true;
+  }
+  surface.append(artifactSlot);
+  wrap.append(surface);
+
+  dom.mainContent.replaceChildren(wrap);
 }
 
 function buildAuditEventNodes(ev) {
@@ -3363,6 +3796,9 @@ function renderWorkspaceQueueOrThread() {
   dom.calmMount.hidden = true;
   if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   // Invalidate other views, but keep the mounted reader for the same thread.
+  if (!mountedDetail && dom.mainContent.childNodes.length > 0) {
+    dom.mainContent.replaceChildren();
+  }
   lastDetailSig = null;
   lastRenderedDetailThreadId = null;
   renderThreadList(filter);
@@ -4195,6 +4631,8 @@ function render() {
 
   if (state.view.tag === "Mail" || state.view.tag === "Thread") {
     renderWorkspaceQueueOrThread();
+  } else if (state.view.tag === "Artifact") {
+    renderStandaloneArtifactView();
   } else if (state.view.tag === "Agents") {
     renderAgentsView();
   } else if (state.view.tag === "Search") {
@@ -4414,8 +4852,18 @@ darkMedia.addEventListener("change", () => {
 window.addEventListener("hashchange", () => {
   if (postLink.tag === 'Missing' && state.notice.text === POST_UNAVAILABLE) dispatch({ type: 'NOTICE_CLEAR' });
   leavePost(false);
-  pendingDeepLink = parseDeepLink();
-  if (pendingDeepLink || postLink.tag === 'Waiting') void refreshThreads();
+  const hash = window.location.hash;
+  if (isPostAddress(hash)) {
+    clearQueryDeepLinkFromUrl();
+    pendingDeepLink = parseDeepLink();
+    void refreshThreads();
+    return;
+  }
+  const nextLink = parseHashDeepLink(window.location.hash);
+  if (!nextLink) return;
+  clearQueryDeepLinkFromUrl();
+  pendingDeepLink = nextLink;
+  void applyPendingDeepLink();
 });
 
 function followLatest(stream) {

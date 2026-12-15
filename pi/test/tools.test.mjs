@@ -1010,3 +1010,92 @@ test("Pi session_start and live session rename send updated display_name and X-P
   assert.ok(tickHb, `expected timer tick heartbeat with updated name, got: ${JSON.stringify(requests)}`);
   assert.equal(tickHb.nameHeader, "crucible-verify");
 });
+
+test("postbox_publish defaults create_thread to true (inbox) when unthreaded and honors create_thread: false", async (t) => {
+  const { default: http } = await import("node:http");
+  const { PostboxClient } = await import("../src/client.mjs");
+
+  assert.equal(validateToolParams("postbox_publish", { title: "Report", body: "# Hi" }).create_thread, true);
+  assert.equal(
+    validateToolParams("postbox_publish", { title: "Report", body: "# Hi", create_thread: false }).create_thread,
+    false,
+  );
+  assert.throws(
+    () => validateToolParams("postbox_publish", { title: "Report", body: "# Hi", create_thread: "yes" }),
+    /create_thread/i,
+  );
+
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      bodies.push(body);
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          artifact: {
+            id: `art-${bodies.length}`,
+            slug: "report",
+            title: body.title,
+            kind: body.kind,
+            thread_id: body.thread_id ?? (body.create_thread ? `thr-${bodies.length}` : null),
+          },
+          revision: { artifact_id: `art-${bodies.length}`, rev: 1, title: body.title },
+          warnings: [],
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const client = new PostboxClient({
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    token: "tok-pi-test",
+    principal: "agent-pi",
+  });
+  const tools = new Map(createPostboxTools(client).map((tool) => [tool.name, tool]));
+
+  const r1 = await tools.get("postbox_publish").execute("p1", {
+    title: "Pi Audit Report",
+    body: "# Pi Audit\nAll green.",
+  });
+  assert.equal(r1.isError, undefined, JSON.stringify(r1));
+  assert.equal(bodies[0].create_thread, true);
+  assert.equal(bodies[0].initial_phase, "inbox");
+
+  const r2 = await tools.get("postbox_publish").execute("p2", {
+    title: "Pi Standalone",
+    body: "# Standalone",
+    create_thread: false,
+  });
+  assert.equal(r2.isError, undefined, JSON.stringify(r2));
+  assert.equal(bodies[1].create_thread, undefined);
+  assert.equal(bodies[1].initial_phase, undefined);
+
+  const r3 = await tools.get("postbox_publish").execute("p3", {
+    title: "Pi Attached",
+    body: "# Attached",
+    thread_id: "thr-existing",
+  });
+  assert.equal(r3.isError, undefined, JSON.stringify(r3));
+  assert.equal(bodies[2].thread_id, "thr-existing");
+  assert.equal(bodies[2].create_thread, undefined);
+  assert.equal(bodies[2].initial_phase, undefined);
+
+  const r4 = await tools.get("postbox_publish").execute("p4", {
+    title: "Pi Rev 2",
+    body: "# Rev 2",
+    artifact_id: "art-1",
+    create_thread: true,
+  });
+  assert.equal(r4.isError, undefined, JSON.stringify(r4));
+  assert.equal(bodies[3].artifact_id, "art-1");
+  assert.equal(bodies[3].create_thread, undefined);
+  assert.equal(bodies[3].initial_phase, undefined);
+});

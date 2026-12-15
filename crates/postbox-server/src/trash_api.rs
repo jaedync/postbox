@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_store::DEFAULT_TRASH_TTL_SECS;
 use serde::Deserialize;
@@ -126,7 +126,7 @@ async fn restore_thread(
 }
 
 /// `DELETE /api/threads/{id}` (human-only): permanently purge a thread (requires `?now=1` or already trashed).
-async fn purge_thread(
+pub(crate) async fn purge_thread(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
@@ -284,7 +284,6 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/trash", get(list_trash))
         .route("/api/threads/{id}/trash", post(trash_thread))
         .route("/api/threads/{id}/restore", post(restore_thread))
-        .route("/api/threads/{id}", delete(purge_thread))
         .route("/api/artifacts/{id}/trash", post(trash_artifact))
         .route("/api/artifacts/{id}/restore", post(restore_artifact))
         .route("/api/admin/status", get(admin_status))

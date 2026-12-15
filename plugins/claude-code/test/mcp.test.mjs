@@ -2127,3 +2127,105 @@ test("MCP postbox_watch fails fast on TLS/protocol mismatch against plaintext TC
     `TLS/protocol mismatch must fail fast without waiting for timeout (took ${elapsedMs}ms)`,
   );
 });
+
+test("postbox_publish creates an inbox thread by default and supports create_thread: false opt-out", async (t) => {
+  const tool = TOOL_DEFINITIONS.find((item) => item.name === "postbox_publish");
+  assert.equal(tool.inputSchema.properties.create_thread?.type, "boolean");
+  assert.equal(validateToolArgs("postbox_publish", { title: "R", body: "hi" }).create_thread, true);
+  assert.equal(
+    validateToolArgs("postbox_publish", { title: "R", body: "hi", create_thread: false }).create_thread,
+    false,
+  );
+  assert.throws(
+    () => validateToolArgs("postbox_publish", { title: "R", body: "hi", create_thread: "no" }),
+    /create_thread.*boolean/,
+  );
+
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    requests.push(body);
+    res.writeHead(201, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        artifact: {
+          id: `art-${requests.length}`,
+          title: body.title,
+          kind: body.kind,
+          private: body.private,
+          current_rev: 1,
+          server_rev: 0,
+          thread_id: body.thread_id ?? (body.create_thread ? `thr-${requests.length}` : null),
+        },
+        revision: { rev: 1, body_text: body.body ?? "" },
+        warnings: [],
+        event_seq: requests.length,
+      }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const handler = createMcpRequestHandler({
+    autoRegister: false,
+    env: {},
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${server.address().port}` }),
+  });
+  t.after(() => handler.shutdown());
+
+  // 1. Default standalone report creates an inbox thread.
+  const r1 = await handler({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "postbox_publish", arguments: { title: "Audit", body: "# Audit" } },
+  });
+  assert.equal(r1.result.isError, undefined);
+  assert.equal(requests[0].create_thread, true);
+  assert.equal(requests[0].initial_phase, "inbox");
+
+  // 2. Explicit create_thread: false omits thread creation.
+  const r2 = await handler({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "postbox_publish",
+      arguments: { title: "Unthreaded", body: "# Solo", create_thread: false },
+    },
+  });
+  assert.equal(r2.result.isError, undefined);
+  assert.equal(requests[1].create_thread, undefined);
+  assert.equal(requests[1].initial_phase, undefined);
+
+  // 3. Explicit thread_id or artifact_id does not send create_thread.
+  const r3 = await handler({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "postbox_publish",
+      arguments: { title: "Attached", body: "# Attached", thread_id: "thr-existing" },
+    },
+  });
+  assert.equal(r3.result.isError, undefined);
+  assert.equal(requests[2].create_thread, undefined);
+  assert.equal(requests[2].thread_id, "thr-existing");
+
+  // 4. Republish with artifact_id suppresses create_thread even if explicitly passed.
+  const r4 = await handler({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "postbox_publish",
+      arguments: { title: "Revision 2", body: "# Rev 2", artifact_id: "art-1", create_thread: true },
+    },
+  });
+  assert.equal(r4.result.isError, undefined);
+  assert.equal(requests[3].artifact_id, "art-1");
+  assert.equal(requests[3].create_thread, undefined);
+  assert.equal(requests[3].initial_phase, undefined);
+});

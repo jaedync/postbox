@@ -21,6 +21,8 @@ import {
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
+  parseDeepLinkLocation,
+  parseHashDeepLink,
   reduce,
   syncDisplayOf,
   transitionAfterSend,
@@ -1103,4 +1105,132 @@ test("closed bulkMode lifecycle enforces atomic invariants across SSE empty-inbo
   assert.deepEqual(e.bulkMode, { tag: "Off" });
   assert.deepEqual(e.selectedIds, []);
   assert.equal(isBulkSelecting(e), false);
+});
+
+test("standalone Artifact view uses a closed tagged union with requestId guards, viewport stability, and Escape back", () => {
+  let s = createInitialState({ viewportWidth: 1440 });
+  s = reduce(s, { type: "THREADS_LOADED", threads: sampleThreads() });
+  s = reduce(s, { type: "BULK_TOGGLE", id: "t-1" });
+  assert.equal(isBulkSelecting(s), true);
+
+  // Invalid empty ID is ignored.
+  assert.equal(reduce(s, { type: "OPEN_ARTIFACT", id: "  " }), s);
+
+  // Loading state clears bulk mode, palette, drawer, and afterSend.
+  s = reduce(s, { type: "OPEN_ARTIFACT", id: "art-standalone-1", requestId: 10 });
+  assert.deepEqual(s.view, { tag: "Artifact", id: "art-standalone-1", phase: "Loading", requestId: 10 });
+  assert.equal(isBulkSelecting(s), false);
+  assert.deepEqual(s.selectedIds, []);
+  assert.equal(s.drawerOpen, false);
+  assert.deepEqual(s.palette, { tag: "Closed" });
+  assert.equal(activeThreadOf(s), null);
+
+  // Stale requestId or mismatched ID cannot overwrite the active loading view.
+  const artifact = { id: "art-standalone-1", kind: "markdown", title: "Audit", markdown: "# Audit" };
+  assert.equal(
+    reduce(s, { type: "ARTIFACT_LOADED", id: "art-standalone-1", requestId: 9, artifact }),
+    s,
+  );
+  assert.equal(
+    reduce(s, { type: "ARTIFACT_LOADED", id: "art-other", requestId: 10, artifact }),
+    s,
+  );
+  assert.equal(
+    reduce(s, { type: "ARTIFACT_FAILED", id: "art-standalone-1", requestId: 9, error: "Not found", status: 404 }),
+    s,
+  );
+
+  // Matching requestId transitions Loading -> Ready.
+  const ready = reduce(s, { type: "ARTIFACT_LOADED", id: "art-standalone-1", requestId: 10, artifact });
+  assert.deepEqual(ready.view, { tag: "Artifact", id: "art-standalone-1", phase: "Ready", artifact });
+
+  // In-place update (e.g. comment/review) updates Ready artifact without a requestId.
+  const updatedArt = { ...artifact, comments: [{ id: "c-1", body: "Noted" }] };
+  const updated = reduce(ready, { type: "ARTIFACT_LOADED", id: "art-standalone-1", artifact: updatedArt });
+  assert.equal(updated.view.phase, "Ready");
+  assert.equal(updated.view.artifact.comments.length, 1);
+
+  // Resizing between split, tablet, and phone keeps the standalone Artifact view intact.
+  const tablet = reduce(updated, { type: "VIEWPORT_CHANGED", width: 834 });
+  assert.equal(tablet.viewport, "tablet");
+  assert.equal(tablet.view.tag, "Artifact");
+  assert.equal(tablet.view.phase, "Ready");
+  // Drawer toggle is blocked in standalone Artifact view on tablet (same as Thread).
+  assert.equal(reduce(tablet, { type: "DRAWER_TOGGLE" }).drawerOpen, false);
+  const phone = reduce(tablet, { type: "VIEWPORT_CHANGED", width: 390 });
+  assert.equal(phone.viewport, "phone");
+  assert.equal(phone.view.tag, "Artifact");
+
+  // Error phase captures status and message cleanly.
+  const failed = reduce(s, {
+    type: "ARTIFACT_FAILED",
+    id: "art-standalone-1",
+    requestId: 10,
+    error: "Artifact not found.",
+    status: 404,
+  });
+  assert.deepEqual(failed.view, {
+    tag: "Artifact",
+    id: "art-standalone-1",
+    phase: "Error",
+    error: "Artifact not found.",
+    status: 404,
+  });
+
+  // Error phase rejects ARTIFACT_LOADED without a fresh OPEN_ARTIFACT.
+  assert.equal(
+    reduce(failed, { type: "ARTIFACT_LOADED", id: "art-standalone-1", artifact }),
+    failed,
+  );
+
+  // Opening directly with preloaded artifact jumps straight to Ready.
+  const direct = reduce(s, { type: "OPEN_ARTIFACT", id: "art-standalone-2", artifact: { id: "art-standalone-2", kind: "card", title: "Card" } });
+  assert.deepEqual(direct.view, {
+    tag: "Artifact",
+    id: "art-standalone-2",
+    phase: "Ready",
+    artifact: { id: "art-standalone-2", kind: "card", title: "Card" },
+  });
+
+  // CLOSE_OR_BACK closes an open palette first while staying in Artifact view.
+  const withPalette = reduce(direct, { type: "PALETTE_OPEN" });
+  assert.equal(withPalette.palette.tag, "Open");
+  const closedPalette = reduce(withPalette, { type: "CLOSE_OR_BACK" });
+  assert.equal(closedPalette.palette.tag, "Closed");
+  assert.equal(closedPalette.view.tag, "Artifact");
+
+  // Escape / CLOSE_OR_BACK returns cleanly to last Mail filter.
+  const backAction = mapKeyToAction(closedPalette, { key: "Escape", inEditable: false });
+  assert.deepEqual(backAction, { type: "CLOSE_OR_BACK" });
+  const back = reduce(closedPalette, backAction);
+  assert.deepEqual(back.view, { tag: "Mail", filter: "inbox" });
+
+  // SYNC_AUTH_REQUIRED exits Artifact view back to Mail so auth gate does not retain stale artifact data.
+  const authedOut = reduce(ready, { type: "SYNC_AUTH_REQUIRED" });
+  assert.equal(authedOut.sync.tag, "AuthRequired");
+  assert.deepEqual(authedOut.view, { tag: "Mail", filter: "inbox" });
+});
+
+test("parseDeepLinkLocation gives hash routes precedence over ?artifact= and ignores plain fragment anchors", () => {
+  // Hash route overrides lingering ?artifact= query param.
+  assert.deepEqual(
+    parseDeepLinkLocation("?artifact=art-standalone-1", "#/thread/t-42"),
+    { kind: "thread", id: "t-42" },
+  );
+  assert.deepEqual(
+    parseDeepLinkLocation("?artifact=art-standalone-1", "#/artifact/art-2"),
+    { kind: "artifact", id: "art-2" },
+  );
+
+  // Ordinary anchor fragment does not parse as a hash deep link.
+  assert.equal(parseHashDeepLink("#details"), null);
+  assert.equal(parseHashDeepLink(""), null);
+  assert.deepEqual(
+    parseDeepLinkLocation("?artifact=art-standalone-1", "#details"),
+    { kind: "artifact", id: "art-standalone-1" },
+  );
+
+  // Invalid characters in ?artifact= are rejected.
+  assert.equal(parseDeepLinkLocation("?artifact=../etc/passwd", ""), null);
+  assert.equal(parseDeepLinkLocation("?artifact=a%20b", ""), null);
 });

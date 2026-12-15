@@ -184,6 +184,9 @@ enum Cmd {
         /// Optional thread ID to link the published artifact to.
         #[arg(long)]
         thread: Option<String>,
+        /// Publish as a standalone artifact without creating an inbox thread.
+        #[arg(long, conflicts_with = "thread")]
+        no_thread: bool,
         /// Mark the artifact as private (default; kept for backward compatibility).
         #[arg(long)]
         private: bool,
@@ -490,12 +493,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind,
             title,
             thread,
+            no_thread,
             private: _,
             public,
             expires,
             json,
             summary,
         } => {
+            let create_thread = thread.is_none() && !no_thread;
             run_publish(
                 &server_url,
                 bearer.as_deref(),
@@ -505,6 +510,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     kind,
                     title,
                     thread,
+                    create_thread,
                     private: !public,
                     expires,
                     output: if summary {

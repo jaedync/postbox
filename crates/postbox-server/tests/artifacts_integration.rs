@@ -1376,3 +1376,271 @@ async fn adversarial_9_private_by_default_allows_internal_infra_and_validates_ri
         .await;
     assert_eq!(bad_st, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn standalone_artifact_deeplink_and_inbox_thread_creation_work_end_to_end() {
+    let h = TestHarness::new();
+
+    // 1. Standalone unthreaded markdown report (thread_id == null)
+    let (st, standalone) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Standalone Audit Report",
+                "kind": "markdown",
+                "body": "# Audit\n\nAll checks passed."
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let standalone_id = standalone["artifact"]["id"].as_str().unwrap();
+    assert!(standalone["artifact"]["thread_id"].is_null());
+
+    // `/a/<id>` redirects 302 to `/?artifact=<id>`.
+    let redirect_resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/a/{standalone_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redirect_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        redirect_resp.headers().get("location").unwrap(),
+        &format!("/?artifact={standalone_id}")
+    );
+
+    // Authenticated human can fetch the standalone artifact directly.
+    let (get_st, fetched) = h
+        .json_req(
+            "GET",
+            &format!("/api/artifacts/{standalone_id}"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(get_st, StatusCode::OK);
+    assert!(fetched["artifact"]["thread_id"].is_null());
+    assert_eq!(fetched["revision"]["body_text"], "# Audit\n\nAll checks passed.");
+
+    // 2. Publish with `create_thread: true` and `initial_phase: "inbox"` creates an Inbox thread
+    //    without opening a human approval gate (`approval.pending == false`).
+    let (st_inbox, inbox_pub) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Daily Status Report",
+                "kind": "markdown",
+                "body": "# Daily Status\n\nZero regressions.",
+                "create_thread": true,
+                "initial_phase": "inbox"
+            })),
+        )
+        .await;
+    assert_eq!(st_inbox, StatusCode::CREATED, "{inbox_pub}");
+    let inbox_tid = inbox_pub["artifact"]["thread_id"]
+        .as_str()
+        .expect("create_thread=true must populate thread_id");
+
+    // `GET /api/threads/{id}` requires auth and returns the exact hydrated thread summary.
+    let (unauth_st, _) = h
+        .json_req("GET", &format!("/api/threads/{inbox_tid}"), None, None)
+        .await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (thr_st, thread) = h
+        .json_req(
+            "GET",
+            &format!("/api/threads/{inbox_tid}"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(thr_st, StatusCode::OK, "{thread}");
+    assert_eq!(thread["id"], inbox_tid);
+    assert_eq!(thread["record"]["state"]["phase"], "inbox");
+    assert_eq!(thread["record"]["approval"]["pending"], false);
+    assert_eq!(thread["artifact_id"], inbox_pub["artifact"]["id"]);
+    assert!(thread["delivery"].is_null());
+
+    // Missing thread returns 404.
+    let (missing_st, _) = h
+        .json_req(
+            "GET",
+            "/api/threads/nonexistent-thread-id",
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(missing_st, StatusCode::NOT_FOUND);
+
+    // 3. Default `create_thread: true` without `initial_phase` preserves `waiting_agent` for ask_human compatibility.
+    let (st_wait, wait_pub) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Claimable Form",
+                "kind": "form",
+                "create_thread": true,
+                "payload": {
+                    "fields": [{ "type": "confirm", "id": "ok", "label": "Confirm?" }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st_wait, StatusCode::CREATED);
+    let wait_tid = wait_pub["artifact"]["thread_id"].as_str().unwrap();
+    let (wait_thr_st, wait_thread) = h
+        .json_req(
+            "GET",
+            &format!("/api/threads/{wait_tid}"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(wait_thr_st, StatusCode::OK);
+    assert_eq!(wait_thread["record"]["state"]["phase"], "waiting_agent");
+
+    // 4. Unknown initial_phase is rejected (closed enum).
+    let (bad_phase_st, _) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Bad Phase",
+                "kind": "markdown",
+                "body": "test",
+                "create_thread": true,
+                "initial_phase": "settled"
+            })),
+        )
+        .await;
+    assert_eq!(bad_phase_st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Republishing an existing standalone artifact with create_thread=true creates zero threads.
+    let (repub_st, repub) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "artifact_id": standalone_id,
+                "title": "Standalone Audit Report v2",
+                "kind": "markdown",
+                "body": "# Audit v2",
+                "create_thread": true,
+                "initial_phase": "inbox"
+            })),
+        )
+        .await;
+    assert_eq!(repub_st, StatusCode::CREATED, "{repub}");
+    assert!(repub["artifact"]["thread_id"].is_null());
+    assert_eq!(repub["artifact"]["current_rev"], 2);
+
+    // 6. Standalone form (thread_id == null) still enforces via: human boundary.
+    let (sf_st, standalone_form) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({
+                "title": "Standalone Decision",
+                "kind": "form",
+                "payload": {
+                    "fields": [{ "type": "confirm", "id": "ok", "label": "Approve?" }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(sf_st, StatusCode::CREATED);
+    let sf_id = standalone_form["artifact"]["id"].as_str().unwrap();
+    assert!(standalone_form["artifact"]["thread_id"].is_null());
+
+    let (sf_agent_st, _) = h
+        .json_req(
+            "POST",
+            &format!("/api/artifacts/{sf_id}/answers"),
+            Some(&h.agent_tok),
+            Some(json!({ "expected_rev": 0, "answers": { "ok": true }, "artifact_rev": 1 })),
+        )
+        .await;
+    assert_eq!(sf_agent_st, StatusCode::FORBIDDEN);
+
+    let (sf_human_st, sf_ans) = h
+        .json_req(
+            "POST",
+            &format!("/api/artifacts/{sf_id}/answers"),
+            Some(&h.human_tok),
+            Some(json!({ "expected_rev": 0, "answers": { "ok": true }, "artifact_rev": 1 })),
+        )
+        .await;
+    assert_eq!(sf_human_st, StatusCode::OK, "{sf_ans}");
+    assert_eq!(sf_ans["via"], "human");
+
+    // 7. GET/DELETE /api/threads/{id} preserve trash visibility and human-only purge authz.
+    let (agent_get_st, _) = h
+        .json_req(
+            "GET",
+            &format!("/api/threads/{inbox_tid}"),
+            Some(&h.agent_tok),
+            None,
+        )
+        .await;
+    assert_eq!(agent_get_st, StatusCode::OK);
+
+    let (unauth_del_st, _) = h
+        .json_req("DELETE", &format!("/api/threads/{inbox_tid}"), None, None)
+        .await;
+    assert_eq!(unauth_del_st, StatusCode::UNAUTHORIZED);
+
+    let (agent_del_st, _) = h
+        .json_req(
+            "DELETE",
+            &format!("/api/threads/{inbox_tid}"),
+            Some(&h.agent_tok),
+            None,
+        )
+        .await;
+    assert_eq!(agent_del_st, StatusCode::FORBIDDEN);
+
+    let (trash_st, _) = h
+        .json_req(
+            "POST",
+            &format!("/api/threads/{inbox_tid}/trash"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(trash_st, StatusCode::OK);
+
+    let (trashed_get_st, _) = h
+        .json_req(
+            "GET",
+            &format!("/api/threads/{inbox_tid}"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(trashed_get_st, StatusCode::NOT_FOUND);
+
+    let (human_del_st, _) = h
+        .json_req(
+            "DELETE",
+            &format!("/api/threads/{inbox_tid}"),
+            Some(&h.human_tok),
+            None,
+        )
+        .await;
+    assert_eq!(human_del_st, StatusCode::OK);
+}

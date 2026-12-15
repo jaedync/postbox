@@ -96,6 +96,8 @@ export interface PublishArtifactOptions {
   readonly threadId?: string;
   readonly slug?: string;
   readonly artifactId?: string;
+  readonly createThread?: boolean;
+  readonly initialPhase?: "inbox" | "waiting_agent";
   readonly private?: boolean;
   readonly allowInfra?: boolean;
   readonly customInfraPatterns?: readonly string[];
