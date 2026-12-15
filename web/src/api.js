@@ -1045,9 +1045,6 @@ export function createApiClient({
         topic.following = following;
         return {following};
       },
-      async getThread(id) {
-        return structuredClone(db.threads.find(t => t.id === id) ?? null);
-      },
       async listTrash() {
         return {
           threads: structuredClone(db.trashedThreads),
@@ -1648,13 +1645,8 @@ export function createApiClient({
         method:'POST', body:JSON.stringify({following}),
       });
     },
-    async getThread(id) {
-      try {
-        return await requestJson(`/api/threads/${encodeURIComponent(id)}`);
-      } catch (error) {
-        if (error?.status === 404 || error?.status === 405) return null;
-        throw error;
-      }
+    async getThread(threadId) {
+      return requestJson(`/api/threads/${encodeURIComponent(threadId)}`);
     },
     async listTrash() {
       try {

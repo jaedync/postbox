@@ -1553,7 +1553,10 @@ async function refreshThreads({ withFleet = true } = {}) {
     if (target && !threads.some(t => t.id === target.threadId)) {
       // A link can outlive the first page of summaries. Recheck on live refresh
       // so losing the reader's row cannot silently select a different thread.
-      const extra = await api.getThread(target.threadId);
+      const extra = await api.getThread(target.threadId).catch(error => {
+        if (error?.status === 404 || error?.status === 405) return null;
+        throw error;
+      });
       if (sequence !== threadReadSequence) return;
       if (postLink.target === target && extra?.id === target.threadId && extra.trashed_at == null) threads.push(extra);
     }
