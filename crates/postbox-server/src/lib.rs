@@ -739,17 +739,6 @@ async fn list_threads(
     Ok(Json(threads))
 }
 
-async fn get_thread(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<ThreadSummary>, (StatusCode, String)> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store.get_thread(&id).map(Json).map_err(map_store_err)
-}
-
 fn principal_actor(principal: &Principal) -> Option<String> {
     match principal {
         Principal::Human { id } | Principal::Agent { id } => Some(id.clone()),
@@ -1395,14 +1384,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/threads", get(list_threads).post(create_thread))
         .route(
             "/api/threads/{id}",
-            get(get_thread).delete(trash_api::purge_thread),
+            get(thread_summary).delete(trash_api::purge_thread),
         )
         .route("/api/threads/{id}/command", post(post_command))
         .route(
             "/api/threads/{id}/messages",
             get(list_messages).post(post_message),
         )
-        .route("/api/threads/{id}", get(thread_summary))
         .route("/api/search", get(search_threads))
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))
