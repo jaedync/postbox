@@ -1,0 +1,124 @@
+// The hub inlines this before stylesheets in both documents. Do not wait for
+// app modules or store a second copy of the user's preference. The parity test
+// checks the first two colors against the full compiler for every preset.
+(() => {
+  const presets = {
+    'letterpress-light': ['light', '#fffefa', '#202421'],
+    'letterpress-dark': ['dark', '#1c1e1d', '#f8f6ee'],
+    'carbon-light': ['light', '#ffffff', '#16191f'],
+    'carbon-dark': ['dark', '#16181d', '#f3f5f8'],
+    'cassis-light': ['light', '#fffefd', '#241d29'],
+    'cassis-dark': ['dark', '#1c171e', '#f7f1f4'],
+    'postmark-light': ['light', '#fffdf8', '#202238'],
+    'postmark-dark': ['dark', '#181a26', '#f8f4ea'],
+    'harbor-light': ['light', '#fbfcf9', '#142d2d'],
+    'harbor-dark': ['dark', '#111e21', '#e2f0ec'],
+    'honey-light': ['light', '#fdfaf2', '#30291f'],
+    'honey-dark': ['dark', '#201b16', '#f8edd8'],
+    'ink-light': ['light', '#ffffff', '#111c2b'],
+    'ink-dark': ['dark', '#101620', '#eff4fc'],
+    'warm-paper-light': ['light', '#faf8f5', '#1c1917'],
+    'warm-paper-dark': ['dark', '#141312', '#ece9e2'],
+    'catppuccin-latte': ['light', '#eff1f5', '#494c66'],
+    'catppuccin-mocha': ['dark', '#1e1e2e', '#cdd6f4'],
+    'tokyo-night-day': ['light', '#e1e2e7', '#274285'],
+    'tokyo-night': ['dark', '#1a1b26', '#c0caf5'],
+    'rose-pine-dawn': ['light', '#faf4ed', '#504c6f'],
+    'rose-pine': ['dark', '#191724', '#e0def4'],
+    'gruvbox-light': ['light', '#fbf1c7', '#3c3836'],
+    'gruvbox-dark': ['dark', '#282828', '#ebdbb2'],
+    'kanagawa-lotus': ['light', '#f2ecbc', '#494958'],
+    'kanagawa-wave': ['dark', '#1f1f28', '#dcd7ba'],
+    'nord': ['dark', '#2e3440', '#d8dee9'],
+    'solarized-light': ['light', '#fdf6e3', '#455359'],
+    'solarized-dark': ['dark', '#002b36', '#b0babb'],
+  };
+  const families = [
+    ['letterpress', 'letterpress-light', 'letterpress-dark'],
+    ['carbon', 'carbon-light', 'carbon-dark'],
+    ['cassis', 'cassis-light', 'cassis-dark'],
+    ['postmark', 'postmark-light', 'postmark-dark'],
+    ['harbor', 'harbor-light', 'harbor-dark'],
+    ['honey', 'honey-light', 'honey-dark'],
+    ['ink', 'ink-light', 'ink-dark'],
+    ['warm-paper', 'warm-paper-light', 'warm-paper-dark'],
+    ['catppuccin', 'catppuccin-latte', 'catppuccin-mocha'],
+    ['tokyo-night-pair', 'tokyo-night-day', 'tokyo-night'],
+    ['rose-pine-pair', 'rose-pine-dawn', 'rose-pine'],
+    ['gruvbox', 'gruvbox-light', 'gruvbox-dark'],
+    ['kanagawa', 'kanagawa-lotus', 'kanagawa-wave'],
+    ['solarized', 'solarized-light', 'solarized-dark'],
+  ];
+  const root = document.documentElement;
+  const media = matchMedia('(prefers-color-scheme: dark)');
+  function read(key) {
+    try { return localStorage.getItem(key)?.trim(); }
+    catch { return null; } // Private browsing can disable storage.
+  }
+  function custom() {
+    let scheme;
+    try { scheme = JSON.parse(read('postbox.custom_theme.v1')); }
+    catch { return null; }
+    const hex = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+    if (!hex(scheme?.background) || !hex(scheme.foreground) || !['light','dark'].includes(scheme.appearance)) return null;
+    if (scheme.accent && !hex(scheme.accent)) return null;
+    if (Array.isArray(scheme.ansi) && (scheme.ansi.length > 16 || scheme.ansi.some(c => !hex(c)))) return null;
+    // The foreground from an import may have no contrast until compilation.
+    const [r,g,b] = scheme.background.slice(1).match(/../g).map(c => parseInt(c,16) / 255)
+      .map(v => v <= 0.04045 ? v/12.92 : ((v+0.055)/1.055)**2.4);
+    const ink = r*0.2126 + g*0.7152 + b*0.0722 > 0.179 ? '#000000' : '#ffffff';
+    return [scheme.appearance, scheme.background, ink];
+  }
+  function paint() {
+    const saved = read('postbox_theme');
+    const mode = ['light','dark'].includes(saved) ? saved : 'system';
+    const dark = mode === 'system' ? media.matches : mode === 'dark';
+    const preset = read('postbox_theme_preset');
+    const family = families.find(([id]) => id === preset) ?? families[0];
+    const fixed = Object.hasOwn(presets,preset) ? presets[preset] : null;
+    const [scheme, bg, fg] = (preset === 'custom' && custom()) || fixed || presets[family[dark ? 2 : 1]];
+    root.dataset.theme = mode;
+    root.style.colorScheme = scheme;
+    root.style.setProperty('--bg', bg);
+    root.style.setProperty('--fg', fg);
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = bg;
+  }
+  paint();
+  if (!root.hasAttribute('data-startup')) {
+    media.addEventListener('change', paint);
+    return;
+  }
+
+  // A delayed app may still finish. A failed stylesheet must never reveal
+  // unstyled controls, even if all scripts finish successfully.
+  const transitions = {
+    loading: { slow:'delayed', error:'failed', ready:'ready' },
+    delayed: { error:'failed', ready:'ready' },
+    failed: {}, ready: {},
+  };
+  function transition(event) {
+    const next = transitions[root.dataset.startup]?.[event];
+    if (!next) return;
+    root.dataset.startup = next;
+    if (next === 'ready' || next === 'failed') {
+      clearTimeout(deadline);
+      window.removeEventListener('error', assetError, true);
+      window.removeEventListener('postbox-ready', ready);
+    }
+  }
+  function assetError({target}) {
+    if (target?.matches?.('link[rel="stylesheet"],script[type="module"]')) transition('error');
+  }
+  function ready() {
+    // WebKit can omit the error event when it cannot load a stylesheet.
+    const styles = getComputedStyle(root);
+    const complete = ['--postbox-styles','--postbox-agents'].every(key => styles.getPropertyValue(key).trim() === '1');
+    transition(complete ? 'ready' : 'error');
+  }
+  const deadline = setTimeout(() => transition('slow'), 8000);
+  window.addEventListener('error', assetError, true);
+  window.addEventListener('postbox-ready', ready);
+  document.addEventListener('click', event => {
+    if (event.target.id === 'startup-reload') location.reload();
+  });
+})();

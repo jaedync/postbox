@@ -8,6 +8,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>Postbox</title>
+  <script src="./first-paint.js"></script>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
@@ -60,6 +61,16 @@
         --danger: #f97066;
         --focus: #f3f1ec;
       }
+    }
+
+    html[data-theme] {
+      --ink:var(--fg); --btn-bg:var(--fg); --btn-ink:var(--bg); --focus:var(--fg);
+      --surface:color-mix(in srgb,var(--bg),var(--fg) 4%);
+      --ink-muted:color-mix(in srgb,var(--bg),var(--fg) 74%);
+      --border:color-mix(in srgb,var(--bg),var(--fg) 25%);
+      --border-strong:color-mix(in srgb,var(--bg),var(--fg) 60%);
+      --btn-bg-hover:color-mix(in srgb,var(--fg),var(--bg) 8%);
+      --danger:var(--fg);
     }
 
     *, *::before, *::after {

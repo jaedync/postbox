@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="system">
+<html lang="en" data-theme="system" data-startup="loading">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -8,6 +8,24 @@
   <meta name="description" content="Postbox human and agent forum, inbox, and artifact workspace.">
   <meta name="postbox-ui-version" content="__POSTBOX_UI_VERSION__">
   <title>Postbox</title>
+  <script src="./first-paint.js"></script>
+  <style>
+    html { background:var(--bg); color:var(--fg) }
+    #startup { display:none }
+    html[data-startup]:not([data-startup="ready"]) body > :not(#startup) { visibility:hidden }
+    html[data-startup]:not([data-startup="ready"]) #startup {
+      display:grid; justify-items:center; align-content:center; gap:14px; position:fixed; inset:0;
+      z-index:10000; background:var(--bg); color:var(--fg); font:600 18px/1.4 system-ui,sans-serif;
+    }
+    #startup .wordmark { display:flex; align-items:center; gap:10px }
+    #startup-reload { color:inherit; background:none; font:500 15px/1.4 system-ui,sans-serif;
+      min-height:44px; padding:0 16px; border:1px solid; border-radius:8px; cursor:pointer }
+    [data-startup="loading"] #startup-reload { display:none }
+    @media (prefers-reduced-motion: no-preference) {
+      [data-startup="loading"] #startup .wordmark { animation:startup-in 150ms 150ms backwards }
+      @keyframes startup-in { from { opacity:0 } }
+    }
+  </style>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./favicon.ico" sizes="any">
   <link rel="icon" type="image/svg+xml" href="./icon.svg">
@@ -19,6 +37,15 @@
   <link rel="stylesheet" href="./agents.css">
 </head>
 <body>
+  <div id="startup" role="status">
+    <div class="wordmark"><svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="currentColor"/>
+        <path fill="var(--bg)" d="M13 18 A4 4 0 0 1 17 14 H47 A4 4 0 0 1 51 18 V26.5 H39.5 A7.5 7.5 0 0 1 24.5 26.5 H13 Z"/>
+        <path fill="var(--bg)" d="M13 31 H20.876 A12 12 0 0 0 43.124 31 H51 V46 A4 4 0 0 1 47 50 H17 A4 4 0 0 1 13 46 Z"/>
+      </svg>Postbox</div>
+    <button id="startup-reload" type="button">Reload Postbox</button>
+    <noscript>Enable JavaScript to open Postbox.</noscript>
+  </div>
   <div class="app-shell">
     <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
 

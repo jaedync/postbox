@@ -144,6 +144,9 @@ async function buildPreview(out) {
   const csp = `default-src 'none'; connect-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; font-src data:; img-src data:`;
   let html = readFileSync(join(web, "index.html"), "utf8");
   html = replace(html, '<meta charset="utf-8">', `<meta charset="utf-8">\n  <meta http-equiv="Content-Security-Policy" content="${csp}">`);
+  // Offline previews start with the in-memory palette and one CSP-approved bundle.
+  html = replace(html, '<script src="./first-paint.js"></script>', '');
+  html = replace(html, ' data-startup="loading"', '');
   html = replace(html, '<link rel="stylesheet" href="./agents.css">', "");
   html = replace(html, "__POSTBOX_UI_VERSION__", "demo");
   html = replace(html, "<title>Postbox</title>", "<title>Postbox · Demo</title>");

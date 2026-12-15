@@ -17,6 +17,7 @@ const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const LANDING_HTML: &str = include_str!("../../../web/landing.html");
+const FIRST_PAINT_JS: &str = include_str!("../../../web/first-paint.js");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const AGENTS_CSS: &str = include_str!("../../../web/agents.css");
 const MANIFEST_JSON: &str = include_str!("../../../web/manifest.webmanifest");
@@ -62,6 +63,8 @@ pub fn ui_version() -> &'static str {
         let mut combined = Vec::with_capacity(256 * 1024);
         for chunk in [
             INDEX_HTML,
+            LANDING_HTML,
+            FIRST_PAINT_JS,
             STYLES_CSS,
             AGENTS_CSS,
             SRC_APP_JS,
@@ -98,9 +101,17 @@ pub fn ui_version() -> &'static str {
     })
 }
 
+// Resolve the saved appearance before the first network-dependent style or module.
+fn with_first_paint(html: &str) -> String {
+    html.replace(
+        r#"<script src="./first-paint.js"></script>"#,
+        &format!("<script>{FIRST_PAINT_JS}</script>"),
+    )
+}
+
 fn rendered_index_html() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
-    RENDERED.get_or_init(|| INDEX_HTML.replace(UI_VERSION_PLACEHOLDER, ui_version()))
+    RENDERED.get_or_init(|| with_first_paint(INDEX_HTML).replace(UI_VERSION_PLACEHOLDER, ui_version()))
 }
 
 pub fn attach_ui_version_header(resp: &mut Response) {
@@ -210,7 +221,9 @@ fn unauthorized_asset_response() -> Response {
 }
 
 fn landing_html_response() -> Response {
-    let mut resp = (StatusCode::OK, LANDING_HTML).into_response();
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    let page = RENDERED.get_or_init(|| with_first_paint(LANDING_HTML));
+    let mut resp = (StatusCode::OK, page.as_str()).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),

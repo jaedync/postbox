@@ -1,4 +1,5 @@
 /* Conversations share the app's palette and controls. Leave room for the messages. */
+:root { --postbox-agents: 1; }
 .profile-popover { max-height: calc(100dvh - 24px); overflow: auto; }
 
 /* Reserve the same space while the fleet changes between idle and active. */

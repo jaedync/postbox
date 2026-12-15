@@ -294,8 +294,7 @@ let highlightAgentTimer = null;
 const POST_UNAVAILABLE = 'Post unavailable.';
 let postLink = { tag: 'Idle' };
 let pendingDeepLink = parseDeepLink();
-let deepLinkInFlightKey = null;
-let applyingDeepLinkDispatch = false;
+let deepLinkInFlight = null;
 let artifactLoadSeq = 0;
 let unsubscribeEvents = null;
 const standaloneFormSubmitsInFlight = new Set();
@@ -332,15 +331,6 @@ function clearQueryDeepLinkFromUrl() {
     }
   } catch {
     // Ignore history restrictions in sandboxed or non-standard environments.
-  }
-}
-
-function withDeepLinkDispatch(fn) {
-  applyingDeepLinkDispatch = true;
-  try {
-    return fn();
-  } finally {
-    applyingDeepLinkDispatch = false;
   }
 }
 
@@ -395,15 +385,8 @@ function syncLinkedPost(thread, resizing = false) {
 }
 
 function openLinkedThread(thread) {
-  const filter = mailFilterOfThread(thread);
-  withDeepLinkDispatch(() => {
-    dispatch({ type: "NAVIGATE_MAIL", filter });
-    if (isWideViewport()) {
-      dispatch({ type: "SELECT_THREAD", id: thread.id });
-    } else {
-      dispatch({ type: "OPEN_THREAD", id: thread.id });
-    }
-  });
+  // Selecting the default row first can send a read receipt for the wrong thread.
+  dispatch({ type: "OPEN_THREAD", id: thread.id });
 }
 
 async function resolveThreadById(tid) {
@@ -448,9 +431,9 @@ function describeDeepLinkError(kind, err) {
 async function applyPendingDeepLink() {
   if (!pendingDeepLink || state.sync.tag === "AuthRequired") return;
   const target = pendingDeepLink;
-  const key = `${target.kind}:${target.id}`;
-  if (deepLinkInFlightKey === key) return;
-  deepLinkInFlightKey = key;
+  // Back can revisit the same URL while its earlier request is still in flight.
+  if (deepLinkInFlight === target) return;
+  deepLinkInFlight = target;
 
   try {
     if (target.kind === "thread") {
@@ -539,8 +522,11 @@ async function applyPendingDeepLink() {
       const requestId = ++artifactLoadSeq;
       pendingDeepLink = null;
       dispatch({ type: "OPEN_ARTIFACT", id: target.id, requestId });
+      const currentVisit = () => state.view.tag === "Artifact" && state.view.requestId === requestId &&
+        !pendingDeepLink && postLink.tag === 'Idle';
       try {
         const normalized = await hydrateNormalizedArtifact(raw);
+        if (!currentVisit()) return;
         if (!normalized) {
           dispatch({
             type: "ARTIFACT_FAILED",
@@ -554,6 +540,7 @@ async function applyPendingDeepLink() {
         }
         dispatch({ type: "ARTIFACT_LOADED", id: target.id, requestId, artifact: normalized });
       } catch (err) {
+        if (!currentVisit()) return;
         if (err?.status === 401) {
           pendingDeepLink = target;
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
@@ -570,9 +557,7 @@ async function applyPendingDeepLink() {
       }
     }
   } finally {
-    if (deepLinkInFlightKey === key) {
-      deepLinkInFlightKey = null;
-    }
+    if (deepLinkInFlight === target) deepLinkInFlight = null;
   }
 }
 let pendingPurgeId = null;
@@ -1006,14 +991,14 @@ function dispatch(action) {
     }
   }
 
-  if (!applyingDeepLinkDispatch && USER_NAV_ACTIONS.has(action.type) && pendingDeepLink) {
+  if (USER_NAV_ACTIONS.has(action.type) && pendingDeepLink) {
     pendingDeepLink = null;
     clearConsumedDeepLinkFromUrl();
   }
 
   state = next;
 
-  if (action.type === "SYNC_AUTH_REQUIRED" && prev.view.tag === "Artifact" && !pendingDeepLink) {
+  if (action.type === "SYNC_AUTH_REQUIRED" && prev.view.tag === "Artifact" && !pendingDeepLink && postLink.tag === 'Idle') {
     pendingDeepLink = { kind: "artifact", id: prev.view.id };
   }
 
@@ -1133,7 +1118,7 @@ function dispatch(action) {
   if (state.view.tag === 'Agents') markSelectedConversationRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
-    if (postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
+    if (pendingDeepLink || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
     syncLinkedPost(active, action.type === 'VIEWPORT_CHANGED');
     void ensureThreadArtifact(active.id);
     if (!readingHistory(mountedDetail?.stream)) void markActiveThreadRead(active);
@@ -1205,7 +1190,7 @@ function markSelectedConversationRead() {
 }
 
 async function markActiveThreadRead(thread, conversation = null) {
-  if (!thread || thread.trashed_at != null) return;
+  if (pendingDeepLink || !thread || thread.trashed_at != null) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
   const lastId = msgs.at(-1)?.id;
@@ -4862,8 +4847,14 @@ window.addEventListener("hashchange", () => {
     void refreshThreads();
     return;
   }
-  const nextLink = parseHashDeepLink(window.location.hash);
-  if (!nextLink) return;
+  const nextLink = parseHashDeepLink(hash);
+  if (!nextLink) {
+    if (!hash) {
+      pendingDeepLink = null;
+      if (state.view.tag === 'Artifact' || state.view.tag === 'Thread') dispatch({type:'CLOSE_OR_BACK'});
+    }
+    return;
+  }
   clearQueryDeepLinkFromUrl();
   pendingDeepLink = nextLink;
   void applyPendingDeepLink();
@@ -4908,5 +4899,5 @@ for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavB
 applyThemeAttribute();
 applyListWidthStyle();
 render();
-void refreshThreads();
+void refreshThreads().finally(() => window.dispatchEvent(new Event("postbox-ready")));
 reconnectEvents();

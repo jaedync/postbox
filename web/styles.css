@@ -26,6 +26,7 @@
 }
 
 :root {
+  --postbox-styles: 1;
   color-scheme: light;
   --bg: #faf8f5;
   --bg-subtle: #f3f0ea;
