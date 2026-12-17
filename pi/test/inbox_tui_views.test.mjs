@@ -376,3 +376,18 @@ test("the inbox feed keeps bounded news, tells open overlays, and reports a list
   assert.equal(feed.seen.size, 3);
   assert.equal(feed.seen.has("x1"), false);
 });
+
+test("fill keeps one height in every view; a canonical target shows as its peer address", () => {
+  const list = createInboxTuiState(threads());
+  const lines = renderInboxTui(list, 80, 20, { now: NOW, timeZone: "UTC", lookup, fill: true });
+  assert.equal(lines.length, 20);
+  assert.match(lines.at(-1), /q close/, "the keys stay on the last row");
+  assert.ok(renderInboxTui(list, 80, 20, { now: NOW, timeZone: "UTC", lookup }).length < 20, "without fill the list is short");
+  const t = threads();
+  t[1] = { ...t[1], record: { state: { phase: "waiting_agent", target: { agent: "pi-tui-test::pi-tui@lab" } }, approval: {} } };
+  let state = createInboxTuiState(t);
+  state = key(key(state, "j").state, "Enter").state;
+  const text = renderInboxTui(state, 80, 10, { now: NOW, timeZone: "UTC", lookup }).join("\n");
+  assert.match(text, /for pi-tui@lab/);
+  assert.doesNotMatch(text, /pi-tui-test::/);
+});

@@ -9,6 +9,6 @@ attached  Parser change report   markdown  410 B
           Inbox row screenshots  gallery   2 items
             https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb753
             id 01a281eb-2932-7053-b9b7-34abf5abb753
-            saved /home/user/.cache/postbox/attachments/01a281eb/after.png
+            saved ~/.cache/postbox/attachments/01a281eb/after.png
             · Before  640×360  https://example.org/shots/before.png
             · After  640×360  https://example.org/shots/after.png

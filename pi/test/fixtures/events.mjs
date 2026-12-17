@@ -58,4 +58,6 @@ export const lookup = {
     : id === GALLERY ? { id: GALLERY, title: "Inbox row screenshots", kind: "gallery", rev: 1, items: [{ id: "before", title: "Before", src: "https://example.org/shots/before.png" }, { id: "after", title: "After", src: "https://example.org/shots/after.png" }] }
     : undefined),
   webUrl: (p) => `https://postbox.example.org${p}`,
+  // Saved paths show the home folder as ~; a fixed home keeps golden files the same on every machine.
+  home: "/home/user",
 };

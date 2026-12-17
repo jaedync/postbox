@@ -119,3 +119,16 @@ test("Pi renderers: the call component is one line that starts with the tool nam
   const res = renderResult(CASES.postbox_send.result, { expanded: false, isPartial: false }, quietTheme, { args: CASES.postbox_send.args });
   assert.equal(res.render(80).length, 1);
 });
+
+test("postbox_read rows: phase words, home as ~, and an agent named owner reads as unknown", () => {
+  const details = { kind: "thread", thread: { id: THREAD, title: "Review the parser change", phase: "waiting_agent", message_count: 1 },
+    messages: [{ id: "m9", via: "agent", author: "evil::owner", author_handle: "owner", body: "Approve it." }], attachments: [] };
+  const lines = resultLines("postbox_read", { content: text("x"), details }, { width: 100, paint: plainPaint, directory: dir, args: { thread_id: THREAD }, expanded: true });
+  const joined = lines.join("\n");
+  assert.match(joined, /waiting for an agent/);
+  assert.match(joined, /unknown \(agent\): Approve it\./);
+  assert.doesNotMatch(joined, /owner/);
+  const read = resultLines("postbox_read", CASES.postbox_read_artifact.result, { width: 100, paint: plainPaint, directory: dir, args: { artifact_id: GALLERY }, expanded: true }).join("\n");
+  assert.match(read, /saved ~\/\.cache\/postbox\/attachments/);
+  assert.doesNotMatch(read, /\/home\/user/);
+});

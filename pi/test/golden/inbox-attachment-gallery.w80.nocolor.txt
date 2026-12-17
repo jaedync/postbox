@@ -2,7 +2,7 @@
 ────────────────────────────────────────────────────────────────────────────────
 Inbox row screenshots                                                    gallery
 link https://postbox.example.org/a/01a281ea-6a5b-73f6-9769-17f45cdc7f27
-saved /home/user/.cache/postbox/attachments/01a281ea/inbox-row-screenshots.json
+saved ~/.cache/postbox/attachments/01a281ea/inbox-row-screenshots.json
 
 · Before  640×360  https://example.org/shots/before.png
     not loaded: not a Postbox path

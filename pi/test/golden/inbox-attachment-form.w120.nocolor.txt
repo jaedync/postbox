@@ -2,7 +2,7 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Ship it?                                                                                                            form
 link https://postbox.example.org/a/01a281e7-93a2-7470-a71e-56b273ef3708
-saved /home/user/.cache/postbox/attachments/01a281e7/ship-it.json
+saved ~/.cache/postbox/attachments/01a281e7/ship-it.json
 
 Release gate for 0.6.0.
 

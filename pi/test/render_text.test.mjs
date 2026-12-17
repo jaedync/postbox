@@ -13,6 +13,8 @@ import {
   truncateText,
   visibleWidth,
   wrapSegs,
+  agentName,
+  displayPath,
 } from "../src/render_text.mjs";
 
 const plain = createPaint(undefined, { noColor: true });
@@ -76,4 +78,20 @@ test("small formatters", () => {
   assert.equal(shortId("thr-1"), "thr-1");
   assert.equal(formatBytes(812), "812 B");
   assert.equal(formatBytes(1300), "1.3 KB");
+});
+
+test("displayPath shows the home folder as ~ only at a folder boundary", () => {
+  assert.equal(displayPath("/home/ana/.cache/postbox/a.md", "/home/ana"), "~/.cache/postbox/a.md");
+  assert.equal(displayPath("/home/ana", "/home/ana"), "~");
+  assert.equal(displayPath("/home/anabel/x", "/home/ana"), "/home/anabel/x");
+  assert.equal(displayPath("/srv/x", "/"), "/srv/x");
+  assert.equal(displayPath("/a/\x1b[31mb", "/home/ana"), "/a/b");
+});
+
+test("agentName never lets an agent read as the owner", () => {
+  assert.equal(agentName("reviewer-bot"), "reviewer-bot");
+  assert.equal(agentName("Owner"), "unknown");
+  assert.equal(agentName("human"), "unknown");
+  assert.equal(agentName(""), "unknown");
+  assert.equal(agentName(undefined), "unknown");
 });

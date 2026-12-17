@@ -1,6 +1,6 @@
 ⇠ review  owner (human)  Inbox row screenshots                             02:51
-  │ item after Picked
-  │ gallery decided
+  │ Picked: After
+  │ gallery choice
   │ attached  Inbox row screenshots  gallery  2 items
   │             https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb7
   │             53

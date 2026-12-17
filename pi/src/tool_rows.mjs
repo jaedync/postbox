@@ -10,7 +10,9 @@
  */
 import { attachmentRows } from "./message_view.mjs";
 import {
+  agentName,
   createPaint,
+  displayPath,
   flatText,
   formatBytes,
   formatClock,
@@ -231,9 +233,9 @@ function attachmentFacts(att) {
 function artifactReadLines(d, dir, width, expanded) {
   const att = record(d.attachment);
   const lines = [[s(flatText(att.title) || shortId(att.id ?? ""), "customMessageText"), gap(), s(attachmentFacts(att), "dim")]];
-  if (d.savedPath) lines.push([s("saved ", "muted"), s(flatText(d.savedPath), "toolOutput")]);
+  if (d.savedPath) lines.push([s("saved ", "muted"), s(displayPath(d.savedPath, dir?.home), "toolOutput")]);
   for (const img of Array.isArray(d.images) ? d.images : []) {
-    lines.push([s("image ", "muted"), s(flatText(img.title), "customMessageText"), gap(), s(flatText(img.path), "dim")]);
+    lines.push([s("image ", "muted"), s(flatText(img.title), "customMessageText"), gap(), s(displayPath(img.path, dir?.home), "dim")]);
   }
   for (const sk of Array.isArray(d.skipped) ? d.skipped : []) {
     const src = flatText(sk.src);
@@ -249,11 +251,11 @@ function threadReadLines(d, dir, width, expanded) {
   const t = record(d.thread);
   const messages = Array.isArray(d.messages) ? d.messages : [];
   const lines = [[s(flatText(t.title) || shortId(t.id ?? ""), "customMessageText"), gap(),
-    s([plural(t.message_count ?? messages.length, "message"), flatText(t.phase).replace(/_/g, " ")].filter(Boolean).join("  "), "dim")]];
+    s([plural(t.message_count ?? messages.length, "message"), PHASE_WORDS[t.phase] ?? flatText(t.phase).replace(/_/g, " ")].filter(Boolean).join("  "), "dim")]];
   const shown = expanded ? messages : messages.slice(-2);
   for (const m of shown) {
     const human = m.via === "human";
-    const who = human ? "owner" : flatText(m.author_handle) || shortPeer(m.author) || "unknown";
+    const who = human ? "owner" : agentName(flatText(m.author_handle) || shortPeer(m.author));
     const first = sanitizeText(m.body ?? "").split("\n").find((l) => l.trim()) ?? "";
     lines.push([s(who, "customMessageLabel"), s(human ? " (human)" : " (agent)", "dim"), s(": ", "dim"), s(flatText(first), "toolOutput")]);
   }

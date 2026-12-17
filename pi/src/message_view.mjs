@@ -13,6 +13,7 @@
  */
 import {
   createPaint,
+  displayPath,
   flatText,
   formatBytes,
   formatClock,
@@ -112,6 +113,28 @@ function valueText(value) {
   return flatText(typeof value === "object" ? JSON.stringify(value) : String(value));
 }
 
+const REVIEW_ACTIONS = Object.freeze({ gallery_decided: "gallery choice", hunk_reviewed: "diff review", comment_added: "comment" });
+
+/**
+ * The hub writes a review as "item <id> <Decision>" or "hunk <id> <State>".
+ * Show the decision first and the item's title; other text stays as it is.
+ */
+function reviewText(ev, artifactInfo) {
+  const summary = flatText(ev.summary ?? "");
+  if (ev.action === "gallery_decided") {
+    const m = /^item (.+) (Unreviewed|Picked|Removed)$/.exec(summary);
+    if (m) {
+      const item = Array.isArray(artifactInfo?.items) ? artifactInfo.items.find((i) => i?.id === m[1]) : null;
+      return `${m[2]}: ${flatText(item?.title) || m[1]}`;
+    }
+  }
+  if (ev.action === "hunk_reviewed") {
+    const m = /^hunk (.+) ([A-Za-z]+)$/.exec(summary);
+    if (m) return `${m[2]}: hunk ${m[1]}`;
+  }
+  return sanitizeText(ev.summary ?? "");
+}
+
 function words(text) {
   return flatText(text).replace(/_/g, " ");
 }
@@ -179,15 +202,17 @@ export function eventView(ev, lookup = emptyLookup()) {
       view.fieldsFirst = true;
       if (Array.isArray(ev.unanswered) && ev.unanswered.length) view.notes.push(`unanswered: ${ev.unanswered.map(flatText).join(", ")}`);
       if (human && typeof ev.gate_decision === "string" && ev.gate_decision !== "unchanged") view.notes.push(`gate ${words(ev.gate_decision)}`);
-      view.body = sanitizeText(ev.feedback ?? "");
+      // One-line feedback reads as one more field; longer feedback is the body.
+      if (typeof ev.feedback === "string" && ev.feedback.trim() && !ev.feedback.includes("\n")) view.fields.push(["feedback", flatText(ev.feedback)]);
+      else view.body = sanitizeText(ev.feedback ?? "");
       view.attachments = artifact ? [artifactInfo ?? { id: artifact, title: "", kind: "form" }] : [];
       break;
     }
     case "artifact_reviewed":
       view.verb = "review";
       view.subject = flatText(artifactInfo?.title) || threadSubject || `artifact ${shortId(artifact ?? "")}`;
-      view.body = sanitizeText(ev.summary ?? "");
-      if (typeof ev.action === "string") view.notes.push(words(ev.action));
+      view.body = reviewText(ev, artifactInfo);
+      if (typeof ev.action === "string") view.notes.push(REVIEW_ACTIONS[ev.action] ?? words(ev.action));
       view.attachments = artifact ? [artifactInfo ?? { id: artifact, title: "", kind: "" }] : [];
       break;
     case "ask_replied":
@@ -255,7 +280,7 @@ export function attachmentRows(attachments, room, lookup, expanded) {
     // An address stays whole on screen: it wraps, and each piece links to all of it.
     if (url) rows.push(...wrapSegs([{ text: url, color: "mdLinkUrl", link: url }], room, { first: [pad] }));
     rows.push([pad, { text: `id ${flatText(att.id)}`, color: "dim" }]);
-    if (att.savedPath) rows.push([pad, { text: `saved ${flatText(att.savedPath)}`, color: "dim" }]);
+    if (att.savedPath) rows.push([pad, { text: `saved ${displayPath(att.savedPath, lookup.home)}`, color: "dim" }]);
     for (const item of (att.items ?? []).slice(0, 12)) {
       const size = Number.isFinite(item.width) && Number.isFinite(item.height) ? `  ${item.width}×${item.height}` : "";
       const src = flatText(item.src);

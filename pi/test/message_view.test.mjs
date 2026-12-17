@@ -68,3 +68,27 @@ test("the Pi renderer returns a component that follows lookup changes", () => {
   version = 1;
   assert.match(component.render(100).join("\n"), /Loaded title/);
 });
+
+test("a gallery review reads as the decision and the item title; other review text stays", () => {
+  const picked = eventView(events.artifact_reviewed, lookup);
+  assert.equal(picked.body, "Picked: After");
+  assert.deepEqual(picked.notes, ["gallery choice"]);
+  const unknownItem = eventView({ ...events.artifact_reviewed, summary: "item zz Removed" }, lookup);
+  assert.equal(unknownItem.body, "Removed: zz");
+  const hunk = eventView({ ...events.artifact_reviewed, action: "hunk_reviewed", summary: "hunk h3 Accepted" }, lookup);
+  assert.equal(hunk.body, "Accepted: hunk h3");
+  assert.deepEqual(hunk.notes, ["diff review"]);
+  const comment = eventView({ ...events.artifact_reviewed, action: "comment_added", summary: "comment on h2: fix the cap" }, lookup);
+  assert.equal(comment.body, "comment on h2: fix the cap");
+  const odd = eventView({ ...events.artifact_reviewed, summary: "item after Maybe" }, lookup);
+  assert.equal(odd.body, "item after Maybe", "a decision the hub does not send stays as text");
+});
+
+test("one-line form feedback is a field; longer feedback is the body", () => {
+  const short = eventView(events.form_answered, lookup);
+  assert.deepEqual(short.fields.at(-1), ["feedback", "Nice work on the replay fix."]);
+  assert.equal(short.body, "");
+  const long = eventView({ ...events.form_answered, feedback: "Line one.\n\nLine two." }, lookup);
+  assert.equal(long.fields.some(([k]) => k === "feedback"), false);
+  assert.match(long.body, /Line two/);
+});

@@ -2,7 +2,7 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Parser change report                                                                                            markdown
 link https://postbox.example.org/a/01a281ea-69c3-70c1-8141-995616f6a386
-saved /home/user/.cache/postbox/attachments/01a281ea/parser-change-report.md
+saved ~/.cache/postbox/attachments/01a281ea/parser-change-report.md
 
 Parser change
 

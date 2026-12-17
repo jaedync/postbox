@@ -1,5 +1,5 @@
 postbox_read  Inbox row screenshots
 Inbox row screenshots  gallery  rev 1  2 images
-saved /home/user/.cache/postbox/attachments/01a281eb/shots-rev1.json
-image Before  /home/user/.cache/postbox/attachments/01a281eb/before.png
+saved ~/.cache/postbox/attachments/01a281eb/shots-rev1.json
+image Before  ~/.cache/postbox/attachments/01a281eb/before.png
 not loaded After  on another host; open the link

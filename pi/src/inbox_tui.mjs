@@ -14,7 +14,9 @@
 import { attachmentSummary, attachmentsDir, readArtifact } from "./attachments.mjs";
 import { attachmentRows } from "./message_view.mjs";
 import {
+  agentName,
   createPaint,
+  displayPath,
   flatText,
   formatClock,
   markdownLines,
@@ -573,7 +575,8 @@ function phaseFacts(record, timeZone) {
   const facts = [];
   if (st.phase === "working" && st.owner) facts.push(`owner ${flatText(String(st.owner).split("::").pop())}`);
   if (st.phase === "working" && Number.isFinite(st.lease_until)) facts.push(`lease until ${formatClock(st.lease_until * 1000, timeZone)}`);
-  if (st.phase === "waiting_agent") facts.push(`for ${flatText(typeof st.target === "string" ? st.target : st.target?.agent ?? "any")}`);
+  // A canonical agent id reads as its peer address: "pi-tui-test::pi-tui@lab" shows as "pi-tui@lab".
+  if (st.phase === "waiting_agent") facts.push(`for ${flatText(String(typeof st.target === "string" ? st.target : st.target?.agent ?? "any").split("::").pop())}`);
   if (st.phase === "snoozed" && Number.isFinite(st.wake_at)) facts.push(`wakes ${formatClock(st.wake_at * 1000, timeZone)}`);
   return facts;
 }
@@ -607,9 +610,8 @@ function threadRow(state, item, selected, width, now) {
 
 function messageBlock(m, since, room, timeZone) {
   const human = m.via === "human";
-  const named = flatText(m.author_handle) || flatText(String(m.author ?? "").split("::").pop());
   // Only a verified human message may read as the owner.
-  const who = human ? "owner" : !named || /^(owner|human)$/i.test(named) ? "unknown" : named;
+  const who = human ? "owner" : agentName(flatText(m.author_handle) || flatText(String(m.author ?? "").split("::").pop()));
   const fresh = since !== null && since !== undefined && Number(m.created_at) > since;
   const head = {
     fresh,
@@ -674,14 +676,15 @@ function attachmentBody(state, view, room, opts) {
   if (!entry || entry.phase === "Loading") return [...lines, [s("Loading attachment…", "dim")]];
   if (entry.phase === "Failed") return [...lines, [s(`Could not read it: ${flatText(entry.error)}`, "warning")]];
   const read = entry.read;
-  lines.push([s("saved ", "muted"), s(flatText(read.savedPath), "toolOutput")]);
+  const home = opts.lookup?.home;
+  lines.push([s("saved ", "muted"), s(displayPath(read.savedPath, home), "toolOutput")]);
   const kind = read.summary?.kind;
   const images = read.images ?? [];
   const skipped = read.skipped ?? [];
   // An image line says where its file is, or why it was not loaded.
   const imageNote = (title) => {
     const img = images.find((x) => x.title === title);
-    if (img) return [s(`    saved ${flatText(img.path)}`, "dim")];
+    if (img) return [s(`    saved ${displayPath(img.path, home)}`, "dim")];
     const sk = skipped.find((x) => x.title === title);
     return sk ? [s(`    not loaded: ${flatText(sk.reason)}`, "dim")] : null;
   };
@@ -698,7 +701,7 @@ function attachmentBody(state, view, room, opts) {
     if (kind === "markdown") lines.push(...markdownLines(sanitizeText(read.text), room, { color: "toolOutput" }));
     else if (kind === "form") lines.push(...formFieldRows(read.text));
     else lines.push(...sanitizeText(read.text).split("\n").map((l) => [s(l, "toolOutput")]));
-    for (const img of images) lines.push([s("image ", "muted"), s(flatText(img.title), "customMessageText"), s(`  ${flatText(img.path)}`, "dim")]);
+    for (const img of images) lines.push([s("image ", "muted"), s(flatText(img.title), "customMessageText"), s(`  ${displayPath(img.path, home)}`, "dim")]);
     for (const sk of skipped) lines.push([s("not loaded ", "muted"), s(flatText(sk.title), "customMessageText"), s(`  ${flatText(sk.reason)}`, "dim")]);
   }
   const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
@@ -777,7 +780,7 @@ export function scrollInfo(state, width, height, opts = {}) {
  * @param {object} state
  * @param {number} width
  * @param {number} height
- * @param {{ paint?: ReturnType<typeof createPaint>, now?: number, timeZone?: string, lookup?: { webUrl?: (p: string) => string | null } }} [opts]
+ * @param {{ paint?: ReturnType<typeof createPaint>, now?: number, timeZone?: string, fill?: boolean, lookup?: { webUrl?: (p: string) => string | null, home?: string } }} [opts]
  * @returns {string[]}
  */
 export function renderInboxTui(state, width, height, opts = {}) {
@@ -821,6 +824,8 @@ export function renderInboxTui(state, width, height, opts = {}) {
   const lines = [renderSegs(headerSegs(state, safeWidth), safeWidth, paint)];
   if (hasDivider) lines.push(paint.fg("border", "─".repeat(safeWidth)));
   for (const row of body.slice(0, bodyHeight)) lines.push(paintRow(row, safeWidth, paint));
+  // fill: blank rows keep the frame one height in every view, with the keys at the bottom.
+  if (opts.fill) for (let i = Math.min(body.length, bodyHeight); i < bodyHeight; i += 1) lines.push("");
   if (hasStatus) lines.push(renderSegs([s(flatText(state.statusMessage), "warning")], safeWidth, paint));
   if (safeHeight >= 2) lines.push(renderSegs(footerSegs(view, safeWidth), safeWidth, paint));
   return lines.slice(0, safeHeight);
@@ -1061,7 +1066,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
           const rows = options.height ?? (tui?.terminal?.rows ? Math.min(40, Math.max(8, Math.floor(tui.terminal.rows * 0.8))) : 18);
           const innerWidth = Math.max(1, width - 4);
           const innerHeight = Math.max(1, rows - 2);
-          const renderOpts = { paint, lookup: options.directory };
+          const renderOpts = { paint, lookup: options.directory, fill: true };
           const info = scrollInfo(state, innerWidth, innerHeight, renderOpts);
           if (info) {
             const view = state.viewState;

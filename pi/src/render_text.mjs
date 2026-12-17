@@ -6,6 +6,7 @@
  * a line is wider than the terminal, so every width here is an upper bound of
  * what Pi measures: a doubtful character counts as two columns.
  */
+import os from "node:os";
 
 /** @typedef {{ text: string, color?: string, bold?: boolean, link?: string }} Seg */
 
@@ -351,6 +352,20 @@ export function padText(text, width) {
 }
 
 /** Short form of a long id for a collapsed row: the start and the end stay. */
+/** A path for the screen: the home folder as "~". */
+export function displayPath(filePath, home = os.homedir()) {
+  const text = flatText(filePath);
+  if (!home || home === "/") return text;
+  if (text === home) return "~";
+  return text.startsWith(home + "/") ? `~${text.slice(home.length)}` : text;
+}
+
+/** The name an agent shows. An agent cannot show as the owner: those names read as "unknown". */
+export function agentName(name) {
+  const text = flatText(name);
+  return !text || /^(owner|human)$/i.test(text) ? "unknown" : text;
+}
+
 export function shortId(id) {
   const text = flatText(id);
   return text.length > 14 ? `${text.slice(0, 8)}…${text.slice(-4)}` : text;
