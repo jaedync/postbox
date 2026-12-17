@@ -1,0 +1,6 @@
+postbox_peers
+6 peers
+pi-tui@lab        online   work  pi  deepseek-v4.1-flash
+reviewer-bot@lab  stale    reviewer-bot-2  pi
+builder@lab       online
+… 3 more lines (ctrl+o to expand)

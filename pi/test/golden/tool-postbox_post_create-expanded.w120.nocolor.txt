@@ -1,0 +1,3 @@
+postbox_post  new thread “TUI demo thread”  tui-demo
+created thread TUI demo thread  tui-demo  with first post
+https://postbox.example.org/#/thread/01a281e7-81bd-7225-b100-2cacbabd7312

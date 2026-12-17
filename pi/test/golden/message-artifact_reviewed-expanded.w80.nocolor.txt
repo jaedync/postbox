@@ -1,0 +1,12 @@
+⇠ review  owner (human)  Inbox row screenshots                             02:51
+  │ item after Picked
+  │ gallery decided
+  │ attached  Inbox row screenshots  gallery  2 items
+  │             https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb7
+  │             53
+  │             id 01a281eb-2932-7053-b9b7-34abf5abb753
+  │             · Before  https://example.org/shots/before.png
+  │             · After  https://example.org/shots/after.png
+  │ thread 01a281ea-690b-73b9-a622-73c04e284734
+  │ artifact 01a281eb-2932-7053-b9b7-34abf5abb753
+  │ event #16

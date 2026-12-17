@@ -28,6 +28,7 @@ const EXPECTED_TOOLS = [
   "postbox_whoami",
   "postbox_react",
   "postbox_mark_read",
+  "postbox_read",
 ];
 
 function createStubClient() {
@@ -109,7 +110,7 @@ function createStubClient() {
   };
 }
 
-test("extension registers all 18 tools, /inbox command, and lifecycle hooks", () => {
+test("extension registers all 19 tools, /inbox command, and lifecycle hooks", () => {
   const registeredTools = [];
   const registeredCommands = [];
   const hooks = [];
@@ -135,6 +136,8 @@ test("extension registers all 18 tools, /inbox command, and lifecycle hooks", ()
     assert.equal(typeof tool.description, "string");
     assert.equal(tool.parameters.type, "object");
     assert.equal(typeof tool.execute, "function");
+    assert.equal(typeof tool.renderCall, "function", `${tool.name} draws its call row`);
+    assert.equal(typeof tool.renderResult, "function", `${tool.name} draws its result row`);
   }
   assert.equal(registeredCommands.length, 1);
   assert.equal(registeredCommands[0].name, "inbox");

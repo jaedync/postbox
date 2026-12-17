@@ -395,6 +395,12 @@ export declare class PostboxClient extends EventEmitter {
   reply(params: { askId: string; from?: string; text: string }): Promise<RpcOkResponse>;
   healthz(): Promise<{ status: string; service: string }>;
   listThreads(opts?: { phase?: string }): Promise<ThreadSummary[]>;
+  getThread(threadId: string): Promise<ThreadSummary>;
+  listMessages(threadId: string): Promise<Record<string, unknown>[]>;
+  listThreadArtifacts(threadId: string, opts?: { limit?: number }): Promise<Record<string, unknown>[]>;
+  getArtifact(artifactId: string, opts?: { rev?: number }): Promise<Record<string, unknown>>;
+  getArtifactAnswers(artifactId: string): Promise<Record<string, unknown>>;
+  fetchHubBytes(routePath: string, opts?: { maxBytes?: number; timeoutMs?: number }): Promise<{ contentType: string; bytes: Buffer }>;
   createThread(body: {
     slug: string;
     title: string;

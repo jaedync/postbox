@@ -1,0 +1,6 @@
+postbox_read  Review the parser change
+Review the parser change  3 messages  working
+owner (human): Looks good. Keep the column number.
+reviewer-bot (agent): Done.
+attached  Parser change report   markdown  410 B
+          Inbox row screenshots  gallery   2 items

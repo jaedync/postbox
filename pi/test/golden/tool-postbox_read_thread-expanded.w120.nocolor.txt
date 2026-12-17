@@ -1,0 +1,14 @@
+postbox_read  Review the parser change
+Review the parser change  3 messages  working
+reviewer-bot (agent): The tokenizer rewrite is ready.
+owner (human): Looks good. Keep the column number.
+reviewer-bot (agent): Done.
+attached  Parser change report   markdown  410 B
+            https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001
+            id 01a281ea-6a00-7111-9000-2cacbabd0001
+          Inbox row screenshots  gallery   2 items
+            https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb753
+            id 01a281eb-2932-7053-b9b7-34abf5abb753
+            saved /home/user/.cache/postbox/attachments/01a281eb/after.png
+            · Before  640×360  https://example.org/shots/before.png
+            · After  640×360  https://example.org/shots/after.png

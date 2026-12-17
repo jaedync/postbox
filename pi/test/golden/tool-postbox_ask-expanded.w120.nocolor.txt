@@ -1,0 +1,5 @@
+postbox_ask  ? reviewer-bot@lab  “Which branch?”  wait 30s
+reply from reviewer-bot@lab
+Use release/0.6.
+
+It has the depth cap.

@@ -1,4 +1,6 @@
+import { formatArtifactRead, formatThreadRead, readArtifact, readThread } from "./attachments.mjs";
 import { encodeTarget } from "./client.mjs";
+import { toolRenderers } from "./tool_rows.mjs";
 
 const VALID_SUB_MODES = new Set(["wake", "digest", "silent"]);
 const VALID_ARTIFACT_KINDS = new Set([
@@ -397,6 +399,28 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         last_read_message_id: optionalNonEmptyString(toolName, p, "last_read_message_id"),
       };
 
+    case "postbox_read": {
+      const threadId = optionalNonEmptyString(toolName, p, "thread_id");
+      const artifactId = optionalNonEmptyString(toolName, p, "artifact_id");
+      if (Boolean(threadId) === Boolean(artifactId)) {
+        throw new ToolValidationError(toolName, 'provide exactly one of "thread_id" or "artifact_id"');
+      }
+      let limit = 20;
+      if (p.limit !== undefined) {
+        if (!Number.isInteger(p.limit) || p.limit < 1 || p.limit > MAX_SEARCH_LIMIT) {
+          throw new ToolValidationError(toolName, `field "limit" must be an integer between 1 and ${MAX_SEARCH_LIMIT}`);
+        }
+        limit = p.limit;
+      }
+      let rev;
+      if (p.rev !== undefined && p.rev !== null) {
+        if (!Number.isInteger(p.rev) || p.rev < 1) throw new ToolValidationError(toolName, 'field "rev" must be a positive integer');
+        if (!artifactId) throw new ToolValidationError(toolName, 'field "rev" needs "artifact_id"');
+        rev = p.rev;
+      }
+      return { thread_id: threadId, artifact_id: artifactId, limit, rev };
+    }
+
     default:
       throw new ToolValidationError(toolName, "unknown Postbox tool");
   }
@@ -469,7 +493,8 @@ function wrapTool(def, client, handler) {
  * @param {{ subscribeReply?: (opts: { target: Record<string, unknown>, since?: number | null, once?: boolean }) => unknown }} [options]
  */
 export function createPostboxTools(client, options = {}) {
-  return [
+  const directory = options.directory ?? null;
+  const definitions = [
     wrapTool(
       {
         name: "postbox_send",
@@ -592,6 +617,7 @@ export function createPostboxTools(client, options = {}) {
           target: p.target,
           subscribers: p.subscribers,
         });
+        directory?.seedThread?.(thread);
         let message = null;
         if (p.body) {
           message = await client.postMessage(thread.id, { kind: p.kind, body: p.body });
@@ -880,6 +906,7 @@ export function createPostboxTools(client, options = {}) {
           allowInfra: p.allow_infra,
           ...(shouldCreateThread ? { createThread: true, initialPhase: "inbox" } : {}),
         });
+        directory?.seedArtifact?.(res);
         const artifactId = res?.artifact?.id ?? "artifact";
         const rev = res?.revision?.rev ?? 1;
         return okResult(`Published ${p.kind} artifact ${artifactId} (rev ${rev}).`, res);
@@ -988,5 +1015,71 @@ export function createPostboxTools(client, options = {}) {
         return okResult(`Marked thread ${p.thread_id} as read.`, res);
       },
     ),
+
+    wrapTool(
+      {
+        name: "postbox_read",
+        label: "Read Postbox thread or attachment",
+        description:
+          "Read a Postbox thread (its messages and attachments) or one attachment (an artifact: report, diff, form, gallery). " +
+          "An attachment is saved to a local file, and its images (up to 4) come back as images.",
+        promptSnippet: "Read a Postbox thread's messages and attachments, or one attachment",
+        promptGuidelines: [
+          "After a Postbox handoff, reply or message that names a thread, read it with postbox_read(thread_id) before you act.",
+          "Read an attachment with postbox_read(artifact_id); the result gives the path of the saved file.",
+        ],
+        parameters: {
+          type: "object",
+          properties: {
+            thread_id: { type: "string", description: "Thread to read: its latest messages and its attachments." },
+            artifact_id: { type: "string", description: "Attachment (artifact) to read and save." },
+            rev: { type: "integer", description: "Attachment revision (default: current)." },
+            limit: { type: "integer", description: "Latest messages to return (1 to 100, default 20)." },
+          },
+        },
+      },
+      client,
+      async (p) => {
+        if (p.thread_id) {
+          const read = await readThread(client, p.thread_id, { limit: p.limit });
+          directory?.seedThread?.(read.thread);
+          return okResult(formatThreadRead(read), {
+            kind: "thread",
+            thread: {
+              id: read.thread.id ?? p.thread_id,
+              title: typeof read.thread.title === "string" ? read.thread.title : "",
+              phase: read.thread.record?.state?.phase ?? null,
+              message_count: read.total,
+            },
+            messages: read.messages.map((m) => ({
+              id: m.id ?? null,
+              author: m.author ?? null,
+              author_handle: m.author_handle ?? null,
+              via: m.via ?? null,
+              kind: m.kind ?? null,
+              created_at: m.created_at ?? null,
+              body: typeof m.body === "string" ? m.body.slice(0, 4000) : "",
+            })),
+            attachments: read.attachments,
+          });
+        }
+        const read = await readArtifact(client, p.artifact_id, { rev: p.rev, dir: options.attachmentsDir });
+        directory?.setSaved?.(read.summary.id, read.savedPath);
+        return {
+          content: [
+            { type: "text", text: formatArtifactRead(read) },
+            ...read.images.map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType })),
+          ],
+          details: {
+            kind: "artifact",
+            attachment: read.summary,
+            savedPath: read.savedPath,
+            images: read.images.map(({ title, path, mimeType }) => ({ title, path, mimeType })),
+            skipped: read.skipped,
+          },
+        };
+      },
+    ),
   ];
+  return definitions.map((tool) => ({ ...tool, ...toolRenderers(tool.name, { directory }) }));
 }

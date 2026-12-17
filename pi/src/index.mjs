@@ -11,7 +11,9 @@ import {
 } from "./client.mjs";
 import { computeBackoffDelay } from "./connection.mjs";
 import { FORUM_LIMIT_MS, FORUM_QUIET_MS, MAX_NOTIFICATION_IDS, forumKey, forumSchedule, validPickup } from "./forum.mjs";
+import { createDirectory } from "./directory.mjs";
 import { openInboxOverlay } from "./inbox_tui.mjs";
+import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { createPostboxTools } from "./tools.mjs";
 
 export {
@@ -487,6 +489,8 @@ function askerMatchesPrincipal(asker, principal) {
  */
 export default function registerPostboxExtension(pi, options = {}) {
   const client = options.client ?? new PostboxClient();
+  // Thread titles and attachments for the transcript rows, fetched on first sight.
+  const directory = options.directory ?? createDirectory(client);
   const heartbeatIntervalMs =
     typeof options.heartbeatIntervalMs === "number" && options.heartbeatIntervalMs > 0
       ? options.heartbeatIntervalMs
@@ -708,7 +712,11 @@ export default function registerPostboxExtension(pi, options = {}) {
       customType: REPLY_TYPE,
       display: true,
       content: seqs.map(n => formatReplySummary(ledger.pending.get(n).event)).join("\n"),
-      details: { sessionId, id: batch?.id ?? wake.id, seq: seqs[0], ...(batch && { seqs }) },
+      // events: what the transcript draws; the model gets only `content`.
+      details: {
+        sessionId, id: batch?.id ?? wake.id, seq: seqs[0], ...(batch && { seqs }),
+        events: seqs.map(n => eventForDisplay(ledger.pending.get(n).event)),
+      },
     };
   };
 
@@ -803,6 +811,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const seq = validSeq(ev?.seq);
     const key = watcherIdToKey.get(sub?.id);
     if (closed || seq === null || (sub && !ledger.active.has(key))) return;
+    if (typeof ev?.thread_id === "string") directory.touchThread(ev.thread_id);
     // Identity recovery rewinds the inbox for handoffs only. Do not repeat
     // direct messages, even after they fall out of the delivered-seq cache.
     const rec = ledger.active.get(key);
@@ -923,8 +932,11 @@ export default function registerPostboxExtension(pi, options = {}) {
     };
   };
 
-  for (const tool of createPostboxTools(client, { subscribeReply })) {
+  for (const tool of createPostboxTools(client, { subscribeReply, directory })) {
     pi.registerTool(tool);
+  }
+  if (typeof pi.registerMessageRenderer === "function") {
+    pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory }));
   }
 
   pi.registerCommand("inbox", {

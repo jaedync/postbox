@@ -1,0 +1,4 @@
+[38;2;143;180;200m[1mpostbox_search[22m[39m  [38;2;168;166;159m“tokenizer depth”[39m
+[38;2;138;136;130m2 hits[39m
+[38;2;207;205;198mReview the parser change[39m  [38;2;95;93;88m…add a depth cap of 64…[39m
+[38;2;207;205;198mRelease 0.6[39m  [38;2;95;93;88m…tokenizer rewrite ships…[39m

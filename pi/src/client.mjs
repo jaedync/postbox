@@ -1799,6 +1799,93 @@ export class PostboxClient extends EventEmitter {
     return this.httpJson("GET", `/api/threads${qs}`);
   }
 
+  /** @param {string} threadId */
+  async getThread(threadId) {
+    return this.httpJson("GET", `/api/threads/${encodeURIComponent(threadId)}`);
+  }
+
+  /** @param {string} threadId */
+  async listMessages(threadId) {
+    const res = await this.httpJson("GET", `/api/threads/${encodeURIComponent(threadId)}/messages`);
+    return Array.isArray(res) ? res : [];
+  }
+
+  /**
+   * Artifacts linked to a thread: its attachments. An older hub ignores the
+   * filter and lists every artifact, so the list is filtered here as well.
+   * @param {string} threadId
+   * @param {{ limit?: number }} [opts]
+   */
+  async listThreadArtifacts(threadId, opts = {}) {
+    const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? Math.min(opts.limit, 200) : 200;
+    const params = new URLSearchParams({ thread_id: threadId, limit: String(limit) });
+    const res = await this.httpJson("GET", `/api/artifacts?${params.toString()}`);
+    const list = Array.isArray(res?.artifacts) ? res.artifacts : [];
+    return list.filter((a) => a && typeof a === "object" && a.thread_id === threadId);
+  }
+
+  /**
+   * @param {string} artifactId
+   * @param {{ rev?: number }} [opts]
+   */
+  async getArtifact(artifactId, opts = {}) {
+    const qs = Number.isSafeInteger(opts.rev) && opts.rev > 0 ? `?rev=${opts.rev}` : "";
+    return this.httpJson("GET", `/api/artifacts/${encodeURIComponent(artifactId)}${qs}`);
+  }
+
+  /** @param {string} artifactId */
+  async getArtifactAnswers(artifactId) {
+    return this.httpJson("GET", `/api/artifacts/${encodeURIComponent(artifactId)}/answers`);
+  }
+
+  /**
+   * Bytes from a path on this hub, with this session's credentials. Only a
+   * path on the hub itself: a URL from peer content never receives the token.
+   * @param {string} routePath
+   * @param {{ maxBytes?: number, timeoutMs?: number }} [opts]
+   * @returns {Promise<{ contentType: string, bytes: Buffer }>}
+   */
+  fetchHubBytes(routePath, opts = {}) {
+    if (typeof routePath !== "string" || !routePath.startsWith("/") || routePath.startsWith("//") || /[\s\\]/.test(routePath)) {
+      return Promise.reject(new Error("only a path on the Postbox hub can be fetched"));
+    }
+    const base = new URL(`${this.baseUrl}/`);
+    const url = new URL(routePath, base);
+    if (url.origin !== base.origin) return Promise.reject(new Error("only a path on the Postbox hub can be fetched"));
+    const maxBytes = Number.isInteger(opts.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : 5 * 1024 * 1024;
+    const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : this.requestTimeoutMs;
+    const mod = url.protocol === "https:" ? https : http;
+    /** @type {Record<string, string>} */
+    const headers = { Accept: "*/*" };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.peer) headers["X-Postbox-Peer"] = this.peer;
+    return new Promise((resolve, reject) => {
+      const req = mod.request(url, { method: "GET", headers, timeout: timeoutMs }, (res) => {
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new PostboxHttpError(status, res.statusMessage || "request failed"));
+          return;
+        }
+        const chunks = [];
+        let size = 0;
+        res.on("data", (chunk) => {
+          size += chunk.length;
+          if (size > maxBytes) {
+            req.destroy(new Error(`attachment is larger than ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", reject);
+        res.on("end", () => resolve({ contentType: String(res.headers["content-type"] ?? ""), bytes: Buffer.concat(chunks) }));
+      });
+      req.on("timeout", () => req.destroy(new Error(`HTTP GET ${routePath} timed out after ${timeoutMs} ms`)));
+      req.on("error", reject);
+      req.end();
+    });
+  }
+
   /**
    * @param {{ slug: string, title: string, subscribers?: [string, string][], target?: string | { agent: string } }} body
    */

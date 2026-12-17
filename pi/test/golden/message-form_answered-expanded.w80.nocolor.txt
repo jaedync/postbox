@@ -1,0 +1,15 @@
+⇠ answer  owner (human)  Ship it?                                          02:51
+  │ ship       true
+  │ notes      Ship after the depth cap lands. Tag it 0.6.0.
+  │ reviewers  ana, kim
+  │ extra      (empty)
+  │ Nice work on the replay fix.
+  │ unanswered: date
+  │ gate approved
+  │ attached  Ship it?  form  4 fields
+  │             https://postbox.example.org/a/01a281e7-93a2-7470-a71e-56b273ef37
+  │             08
+  │             id 01a281e7-93a2-7470-a71e-56b273ef3708
+  │ thread 01a281ea-690b-73b9-a622-73c04e284734
+  │ artifact 01a281e7-93a2-7470-a71e-56b273ef3708
+  │ event #15

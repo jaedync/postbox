@@ -1,0 +1,4 @@
+postbox_read  attachment 01a281ea…0001
+Parser change report  markdown  rev 1  410 B
+saved /home/user/.cache/postbox/attachments/01a281ea/parser-change-report-rev1.md
+https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001

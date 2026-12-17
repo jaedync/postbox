@@ -1,0 +1,9 @@
+⇠ answer  owner (human)  Ship it?                                          02:51
+  │ ship       true
+  │ notes      Ship after the depth cap lands. Tag it 0.6.0.
+  │ reviewers  ana, kim
+  │ extra      (empty)
+  │ Nice work on the replay fix.
+  │ unanswered: date
+  │ gate approved
+  │ attached  Ship it?  form  4 fields

@@ -1,0 +1,4 @@
+postbox_status
+connected as work  2 peers
+peer pi-tui@lab
+hub https://postbox.example.org

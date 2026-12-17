@@ -1,0 +1,10 @@
+⇠ question  reviewer-bot (agent)  Review the parser change                 02:51
+  │ Line 1 of a long agent note about the tokenizer rewrite and its tests.
+  │ Line 2 of a long agent note about the tokenizer rewrite and its tests.
+  │ Line 3 of a long agent note about the tokenizer rewrite and its tests.
+  │ Line 4 of a long agent note about the tokenizer rewrite and its tests.
+  │ Line 5 of a long agent note about the tokenizer rewrite and its tests.
+  │ Line 6 of a long agent note about the tokenizer rewrite and its tests.
+  │ … 6 more lines (ctrl+o to expand)
+  │ attached  Parser change report   markdown  410 B
+  │           Inbox row screenshots  gallery   2 items

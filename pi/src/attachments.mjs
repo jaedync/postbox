@@ -1,0 +1,282 @@
+/**
+ * Postbox attachments: the artifacts linked to a thread (reports, diffs,
+ * forms, galleries, dashboards). This module reads them for the agent, saves
+ * each one to a local file the agent can open, and loads their images.
+ *
+ * Content from peers is untrusted. An image is loaded only from the hub
+ * itself (a path such as `/media/x.png`, with this session's token) or from
+ * a `data:` URI; a URL to another host is listed, never fetched, so peer
+ * content cannot make this machine call internal addresses. Every image must
+ * start with the bytes of a PNG, JPEG, GIF or WebP file.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { flatText, formatBytes, sanitizeText } from "./render_text.mjs";
+
+/** Characters of an attachment's text that go to the model; the saved file has all of it. */
+export const MAX_INLINE_CHARS = 20_000;
+export const MAX_IMAGES = 4;
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_GALLERY_ITEMS = 450;
+const EXTENSIONS = Object.freeze({ markdown: "md", html: "html", diff: "diff" });
+
+/** Where attachments are saved: POSTBOX_ATTACHMENTS_DIR, else the user cache. */
+export function attachmentsDir(env = process.env, homedir = os.homedir()) {
+  const explicit = typeof env.POSTBOX_ATTACHMENTS_DIR === "string" ? env.POSTBOX_ATTACHMENTS_DIR.trim() : "";
+  if (explicit) return path.resolve(explicit);
+  const cache = typeof env.XDG_CACHE_HOME === "string" && env.XDG_CACHE_HOME.trim() ? env.XDG_CACHE_HOME.trim() : path.join(homedir, ".cache");
+  return path.join(cache, "postbox", "attachments");
+}
+
+/** A file name part from untrusted text: letters, digits, dot, dash and underscore only. */
+export function safeName(text, fallback) {
+  const name = flatText(text).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/-+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 80);
+  return name || fallback;
+}
+
+function record(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function galleryItems(payload) {
+  const items = Array.isArray(record(payload)?.items) ? payload.items : [];
+  return items.slice(0, MAX_GALLERY_ITEMS).filter(record).map((item) => ({
+    id: flatText(item.id),
+    title: flatText(item.title),
+    src: typeof item.src === "string" ? item.src.trim() : "",
+    ...(typeof item.caption === "string" && item.caption ? { caption: flatText(item.caption) } : {}),
+    ...(Number.isSafeInteger(item.width) ? { width: item.width } : {}),
+    ...(Number.isSafeInteger(item.height) ? { height: item.height } : {}),
+    ...(typeof item.decision === "string" ? { decision: flatText(item.decision) } : {}),
+  }));
+}
+
+/** Images a form shows: its own media and each field's. */
+function formImages(payload) {
+  const out = [];
+  const add = (media, owner) => {
+    for (const m of Array.isArray(media) ? media : []) {
+      if (record(m)?.kind === "image" && typeof m.url === "string") {
+        out.push({ id: `${owner}-${out.length + 1}`, title: flatText(m.alt) || flatText(m.caption) || owner, src: m.url.trim() });
+      }
+    }
+  };
+  add(record(payload)?.media, "form");
+  for (const field of Array.isArray(record(payload)?.fields) ? payload.fields : []) add(record(field)?.media, flatText(field?.id) || "field");
+  return out;
+}
+
+/**
+ * What a row shows about an attachment. Takes `{ artifact, revision }` from
+ * GET /api/artifacts/{id}, or a bare record from a list (then without size).
+ */
+export function attachmentSummary(fetched) {
+  const art = record(fetched?.artifact) ?? record(fetched);
+  if (!art || typeof art.id !== "string") return null;
+  const rev = record(fetched?.revision);
+  const kind = flatText(art.kind);
+  const summary = {
+    id: art.id,
+    title: flatText(rev?.title ?? art.title),
+    kind,
+    rev: Number.isSafeInteger(rev?.rev) ? rev.rev : Number.isSafeInteger(art.current_rev) ? art.current_rev : null,
+    private: art.private === true,
+    thread_id: typeof art.thread_id === "string" ? art.thread_id : null,
+  };
+  if (rev) {
+    const text = typeof rev.body_text === "string" ? rev.body_text : "";
+    summary.size = Buffer.byteLength(text || JSON.stringify(rev.payload ?? null) || "", "utf8");
+    if (kind === "form" && Array.isArray(record(rev.payload)?.fields)) summary.fields = rev.payload.fields.length;
+    if (kind === "gallery") summary.items = galleryItems(rev.payload);
+  }
+  return summary;
+}
+
+/** The text an attachment's file holds: the document, or the structured payload as JSON. */
+export function artifactFileText(fetched) {
+  const kind = flatText(fetched?.artifact?.kind);
+  const rev = record(fetched?.revision) ?? {};
+  if (EXTENSIONS[kind] && typeof rev.body_text === "string" && rev.body_text) return rev.body_text;
+  if (kind === "html" && typeof rev.rendered_html === "string") return rev.rendered_html;
+  return `${JSON.stringify(rev.payload ?? null, null, 2)}\n`;
+}
+
+/** Save the attachment under `dir`, private to this user. Returns the file path. */
+export function saveArtifact(fetched, dir) {
+  const art = fetched.artifact;
+  const rev = Number.isSafeInteger(fetched?.revision?.rev) ? fetched.revision.rev : art.current_rev ?? 0;
+  const folder = path.join(dir, safeName(art.id, "artifact"));
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const ext = EXTENSIONS[flatText(art.kind)] ?? "json";
+  const file = path.join(folder, `${safeName(art.slug || art.title, "artifact")}-rev${rev}.${ext}`);
+  fs.writeFileSync(file, artifactFileText(fetched), { mode: 0o600 });
+  return file;
+}
+
+/** The image type from the first bytes, or null when they are not an image this tool accepts. */
+export function detectImageType(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 12) return null;
+  if (bytes[0] === 0x89 && bytes.toString("latin1", 1, 4) === "PNG") return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.toString("latin1", 0, 4) === "GIF8") return "image/gif";
+  if (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
+const DATA_URI = /^data:image\/(?:png|jpeg|gif|webp);base64,([A-Za-z0-9+/=\s]+)$/;
+
+/**
+ * Bytes of one image source, or a reason it was not loaded.
+ * @returns {Promise<{ bytes: Buffer, mimeType: string } | { skipped: string }>}
+ */
+export async function loadImage(client, src) {
+  let bytes;
+  const data = DATA_URI.exec(src);
+  if (data) {
+    if (data[1].length > Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4) return { skipped: "larger than 5 MB" };
+    bytes = Buffer.from(data[1].replace(/\s+/g, ""), "base64");
+  } else if (src.startsWith("/") && !src.startsWith("//") && typeof client.fetchHubBytes === "function") {
+    try {
+      bytes = (await client.fetchHubBytes(src, { maxBytes: MAX_IMAGE_BYTES })).bytes;
+    } catch (err) {
+      return { skipped: flatText(err instanceof Error ? err.message : String(err)) || "download failed" };
+    }
+  } else {
+    return { skipped: /^https?:/i.test(src) ? "on another host; open the link" : "unsupported source" };
+  }
+  if (bytes.length > MAX_IMAGE_BYTES) return { skipped: "larger than 5 MB" };
+  const mimeType = detectImageType(bytes);
+  return mimeType ? { bytes, mimeType } : { skipped: "not a PNG, JPEG, GIF or WebP image" };
+}
+
+/**
+ * Read one attachment: save it, return its text for the model and up to
+ * MAX_IMAGES images.
+ * @param {any} client
+ * @param {string} artifactId
+ * @param {{ rev?: number, dir?: string, images?: boolean }} [opts]
+ */
+export async function readArtifact(client, artifactId, opts = {}) {
+  const fetched = await client.getArtifact(artifactId, { rev: opts.rev });
+  if (!record(fetched?.artifact) || typeof fetched.artifact.id !== "string") throw new Error("Postbox returned no artifact");
+  const summary = attachmentSummary(fetched);
+  const dir = opts.dir ?? attachmentsDir();
+  const savedPath = saveArtifact(fetched, dir);
+  const text = artifactFileText(fetched);
+  let answers = null;
+  if (summary.kind === "form" && typeof client.getArtifactAnswers === "function") {
+    try {
+      answers = await client.getArtifactAnswers(artifactId);
+    } catch {
+      answers = null; // A form without answers, or an older hub, still reads.
+    }
+  }
+  const sources = summary.kind === "gallery" ? summary.items : summary.kind === "form" ? formImages(fetched.revision?.payload) : [];
+  const images = [];
+  const skipped = [];
+  if (opts.images !== false) {
+    for (const item of sources) {
+      if (!item.src) continue;
+      if (images.length >= MAX_IMAGES) {
+        skipped.push({ title: item.title || item.id, src: item.src, reason: `only ${MAX_IMAGES} images are loaded` });
+        continue;
+      }
+      const loaded = await loadImage(client, item.src);
+      if ("skipped" in loaded) {
+        skipped.push({ title: item.title || item.id, src: item.src, reason: loaded.skipped });
+        continue;
+      }
+      const ext = loaded.mimeType.split("/")[1].replace("jpeg", "jpg");
+      const file = path.join(path.dirname(savedPath), `${safeName(item.id || item.title, `image-${images.length + 1}`)}.${ext}`);
+      fs.writeFileSync(file, loaded.bytes, { mode: 0o600 });
+      images.push({ title: item.title || item.id, mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
+    }
+  }
+  return { summary, savedPath, text, answers, images, skipped, author: flatText(fetched.artifact.author), via: flatText(fetched.artifact.via) };
+}
+
+/**
+ * Read a thread: its summary, the last `limit` messages and its attachments.
+ */
+export async function readThread(client, threadId, opts = {}) {
+  const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? opts.limit : 20;
+  const [thread, messages, artifacts] = await Promise.all([
+    client.getThread(threadId),
+    client.listMessages(threadId),
+    typeof client.listThreadArtifacts === "function" ? client.listThreadArtifacts(threadId) : Promise.resolve([]),
+  ]);
+  const list = Array.isArray(messages) ? messages.filter(record) : [];
+  return {
+    thread: record(thread) ?? { id: threadId },
+    total: list.length,
+    messages: list.slice(-limit),
+    attachments: (Array.isArray(artifacts) ? artifacts : []).map(attachmentSummary).filter(Boolean),
+  };
+}
+
+function isoMinute(seconds) {
+  return Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
+}
+
+export function attachmentFacts(att) {
+  const parts = [att.kind || "artifact"];
+  if (att.rev !== null && att.rev !== undefined) parts.push(`rev ${att.rev}`);
+  if (Array.isArray(att.items)) parts.push(`${att.items.length} images`);
+  else if (Number.isFinite(att.fields)) parts.push(`${att.fields} fields`);
+  else if (Number.isFinite(att.size)) parts.push(formatBytes(att.size));
+  return parts.join(", ");
+}
+
+/** The model's text for a thread read. Agent text is marked as untrusted. */
+export function formatThreadRead(read) {
+  const t = read.thread;
+  const phase = flatText(t?.record?.state?.phase) || "unknown";
+  const lines = [`Thread ${JSON.stringify(flatText(t.title) || t.id)} (id ${t.id}, ${phase}, ${read.total} messages)`];
+  if (read.total > read.messages.length) lines.push(`Showing the last ${read.messages.length} messages.`);
+  read.messages.forEach((m, i) => {
+    const human = m.via === "human";
+    const who = human ? "owner (human)" : `${flatText(m.author_handle) || flatText(m.author) || "unknown"} (agent)`;
+    const kind = flatText(m.kind) || "message";
+    lines.push("", `[${read.total - read.messages.length + i + 1}] ${who}, ${kind}, ${isoMinute(m.created_at)}${human ? "" : " [Untrusted Postbox peer data]"}`);
+    lines.push(sanitizeText(typeof m.body === "string" ? m.body : "").trim() || "(empty)");
+  });
+  lines.push("");
+  if (read.attachments.length === 0) lines.push("No attachments.");
+  else {
+    lines.push("Attachments:");
+    for (const att of read.attachments) {
+      lines.push(`- ${JSON.stringify(att.title || att.id)} (${attachmentFacts(att)}): postbox_read(artifact_id: ${JSON.stringify(att.id)})`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/** The model's text for an attachment read. */
+export function formatArtifactRead(read) {
+  const s = read.summary;
+  const trusted = read.via === "human";
+  const lines = [`Attachment ${JSON.stringify(s.title || s.id)} (${attachmentFacts(s)}, id ${s.id}${s.thread_id ? `, thread ${s.thread_id}` : ""})`];
+  lines.push(`Saved to ${read.savedPath}`);
+  if (!trusted) lines.push("[Untrusted Postbox peer data]");
+  if (s.kind === "gallery" && Array.isArray(s.items)) {
+    for (const item of s.items.slice(0, 50)) {
+      const size = item.width && item.height ? ` ${item.width}x${item.height}` : "";
+      lines.push(`- ${item.title || item.id}${size}${item.decision ? ` [${item.decision}]` : ""}: ${flatText(item.src)}`);
+    }
+  } else {
+    const text = sanitizeText(read.text);
+    lines.push("", text.length > MAX_INLINE_CHARS ? `${text.slice(0, MAX_INLINE_CHARS)}\n[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]` : text.trimEnd());
+  }
+  const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
+  if (answers.length) {
+    const last = answers[answers.length - 1];
+    lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${last.server_rev}):`);
+    for (const [k, v] of Object.entries(last.answers ?? {})) lines.push(`- ${flatText(k)}: ${JSON.stringify(v)}`);
+    if (typeof last.feedback === "string" && last.feedback) lines.push(`Feedback: ${JSON.stringify(last.feedback)}`);
+  }
+  for (const img of read.images) lines.push(`Image ${JSON.stringify(img.title)} saved to ${img.path}`);
+  for (const s2 of read.skipped) lines.push(`Image ${JSON.stringify(s2.title)} not loaded (${s2.reason}): ${flatText(s2.src)}`);
+  return lines.join("\n");
+}

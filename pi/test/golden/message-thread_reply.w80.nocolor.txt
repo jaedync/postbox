@@ -1,0 +1,8 @@
+⇠ reply  owner (human)  Review the parser change                           02:51
+  │ Looks good. Keep the column number in the error path, then ship.
+  │ 
+  │ │ Deep nesting can overflow the stack.
+  │ 
+  │ Add a depth cap of 64.
+  │ attached  Parser change report   markdown  410 B
+  │           Inbox row screenshots  gallery   2 items

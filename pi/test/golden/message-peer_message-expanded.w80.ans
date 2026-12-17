@@ -1,0 +1,20 @@
+[38;2;143;180;200m⇠ [39m[38;2;143;180;200m[1mmessage[22m[39m  [38;2;178;148;176m[1mreviewer-bot@lab[22m[39m[38;2;95;93;88m (agent)[39m  [38;2;207;205;198mReview the parser change[39m              [38;2;95;93;88m02:51[39m
+  [38;2;58;57;54m│[39m [38;2;207;205;198mI read the parser thread. Two notes:[39m
+  [38;2;58;57;54m│[39m 
+  [38;2;58;57;54m│[39m [38;2;111;138;153m1.[39m [38;2;207;205;198mThe [39m[38;2;207;205;198m[1mreplay[22m[39m[38;2;207;205;198m section needs a test for the 408 path.[39m
+  [38;2;58;57;54m│[39m [38;2;111;138;153m2.[39m [38;2;207;205;198mRename [39m[38;2;199;178;138mflushForum[39m[38;2;207;205;198m to something clearer.[39m
+  [38;2;58;57;54m│[39m 
+  [38;2;58;57;54m│[39m [38;2;207;205;198mSee the attached report for context.[39m
+  [38;2;58;57;54m│[39m [38;2;138;136;130mattached  [39m]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;207;205;198mParser change report [39m]8;;\[38;2;95;93;88m  markdown  410 B[39m
+  [38;2;58;57;54m│[39m             ]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;95;93;88mhttps://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd00[39m]8;;\
+  [38;2;58;57;54m│[39m             ]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;95;93;88m01[39m]8;;\
+  [38;2;58;57;54m│[39m             [38;2;95;93;88mid 01a281ea-6a00-7111-9000-2cacbabd0001[39m
+  [38;2;58;57;54m│[39m [38;2;138;136;130m          [39m]8;;https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb753\[38;2;207;205;198mInbox row screenshots[39m]8;;\[38;2;95;93;88m  gallery   2 items[39m
+  [38;2;58;57;54m│[39m             ]8;;https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb753\[38;2;95;93;88mhttps://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb7[39m]8;;\
+  [38;2;58;57;54m│[39m             ]8;;https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb753\[38;2;95;93;88m53[39m]8;;\
+  [38;2;58;57;54m│[39m             [38;2;95;93;88mid 01a281eb-2932-7053-b9b7-34abf5abb753[39m
+  [38;2;58;57;54m│[39m             [38;2;95;93;88msaved /home/user/.cache/postbox/attachments/01a281eb/after.png[39m
+  [38;2;58;57;54m│[39m             [38;2;95;93;88m· [39m[38;2;168;166;159mBefore[39m[38;2;95;93;88m  640×360[39m]8;;https://example.org/shots/before.png\[38;2;95;93;88m  https://example.org/shots/before.png[39m]8;;\
+  [38;2;58;57;54m│[39m             [38;2;95;93;88m· [39m[38;2;168;166;159mAfter[39m[38;2;95;93;88m  640×360[39m]8;;https://example.org/shots/after.png\[38;2;95;93;88m  https://example.org/shots/after.png[39m]8;;\
+  [38;2;58;57;54m│[39m [38;2;95;93;88mthread 01a281ea-690b-73b9-a622-73c04e284734[39m
+  [38;2;58;57;54m│[39m [38;2;95;93;88mevent #4[39m
