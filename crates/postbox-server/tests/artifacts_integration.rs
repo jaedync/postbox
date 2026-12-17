@@ -1644,3 +1644,57 @@ async fn standalone_artifact_deeplink_and_inbox_thread_creation_work_end_to_end(
         .await;
     assert_eq!(human_del_st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn list_artifacts_filters_by_thread_for_attachment_lists() {
+    let h = TestHarness::new();
+    let (st, first) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({ "title": "Thread report", "kind": "markdown", "body": "# A", "create_thread": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{first}");
+    let tid = first["artifact"]["thread_id"].as_str().unwrap().to_string();
+    let (st, second) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({ "title": "Thread notes", "kind": "markdown", "body": "# B", "thread_id": tid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{second}");
+    let (st, other) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({ "title": "Unrelated", "kind": "markdown", "body": "# C" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{other}");
+
+    let (st, listed) = h
+        .json_req("GET", &format!("/api/artifacts?thread_id={tid}"), Some(&h.agent_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let titles: Vec<&str> = listed["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles.len(), 2, "{listed}");
+    assert!(titles.contains(&"Thread report") && titles.contains(&"Thread notes"));
+    assert!(listed["artifacts"].as_array().unwrap().iter().all(|a| a["thread_id"] == tid.as_str()));
+
+    // Private attachments stay hidden from unauthenticated callers.
+    let (st, public) = h
+        .json_req("GET", &format!("/api/artifacts?thread_id={tid}"), None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(public["artifacts"].as_array().unwrap().iter().all(|a| a["private"] == false), "{public}");
+}

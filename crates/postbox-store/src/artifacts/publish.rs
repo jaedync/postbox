@@ -394,6 +394,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// Live artifacts linked to one thread (its attachments), newest first.
+    pub fn list_thread_artifacts(
+        &self,
+        thread_id: &str,
+        include_private: bool,
+        limit: usize,
+    ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
+        let lim = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
+             FROM artifacts WHERE trashed_at IS NULL AND thread_id = ?1 AND (?2 OR private = 0)
+             ORDER BY updated_at DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, include_private, lim], row_to_artifact)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn search_artifacts(
         &self,
         query: &str,

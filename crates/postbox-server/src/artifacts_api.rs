@@ -190,6 +190,8 @@ struct ListArtifactsQuery {
     kind: Option<String>,
     q: Option<String>,
     limit: Option<usize>,
+    /// Only the artifacts linked to this thread: its attachments.
+    thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +328,15 @@ async fn list_artifacts(
         Some(raw) => Some(ArtifactKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
         None => None,
     };
+    if let Some(thread_id) = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let mut items = store
+            .list_thread_artifacts(thread_id, include_private, limit)
+            .map_err(map_artifact_err)?;
+        if let Some(k) = kind {
+            items.retain(|a| a.kind == k);
+        }
+        return Ok(Json(serde_json::json!({ "artifacts": items })));
+    }
     let items = store
         .list_artifacts(kind, include_private, limit)
         .map_err(map_artifact_err)?;
