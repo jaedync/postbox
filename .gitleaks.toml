@@ -8,6 +8,6 @@ useDefault = true
 [allowlist]
 description = "Build output and installed dependencies"
 paths = [
-  '''(^|/)target/''',
+  '''^target/''',
   '''(^|/)node_modules/''',
 ]

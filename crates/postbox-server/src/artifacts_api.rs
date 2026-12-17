@@ -314,10 +314,17 @@ async fn list_artifacts(
     let include_private = !matches!(principal, Principal::Public);
     let limit = q.limit.unwrap_or(50).min(200);
     let store = lock_store(&state)?;
+    let thread_filter = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
 
     if let Some(ref query) = q.q
         && !query.trim().is_empty()
     {
+        if thread_filter.is_some() {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "q and thread_id cannot be combined".to_string(),
+            ));
+        }
         let hits = store
             .search_artifacts(query, include_private, limit)
             .map_err(map_artifact_err)?;
@@ -328,13 +335,10 @@ async fn list_artifacts(
         Some(raw) => Some(ArtifactKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
         None => None,
     };
-    if let Some(thread_id) = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let mut items = store
-            .list_thread_artifacts(thread_id, include_private, limit)
+    if let Some(thread_id) = thread_filter {
+        let items = store
+            .list_thread_artifacts(thread_id, kind, include_private, limit)
             .map_err(map_artifact_err)?;
-        if let Some(k) = kind {
-            items.retain(|a| a.kind == k);
-        }
         return Ok(Json(serde_json::json!({ "artifacts": items })));
     }
     let items = store

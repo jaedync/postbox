@@ -1697,4 +1697,29 @@ async fn list_artifacts_filters_by_thread_for_attachment_lists() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert!(public["artifacts"].as_array().unwrap().iter().all(|a| a["private"] == false), "{public}");
+
+    // The kind filter runs in the query, before the limit: one newer form does not hide the markdown.
+    let (st, form) = h
+        .json_req(
+            "POST",
+            "/api/artifacts",
+            Some(&h.agent_tok),
+            Some(json!({ "title": "Ship it?", "kind": "form", "thread_id": tid,
+                "payload": { "fields": [{ "id": "ok", "label": "Ship?", "type": "confirm" }] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{form}");
+    let (st, md) = h
+        .json_req("GET", &format!("/api/artifacts?thread_id={tid}&kind=markdown&limit=1"), Some(&h.agent_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let md = md["artifacts"].as_array().unwrap();
+    assert_eq!(md.len(), 1, "{md:?}");
+    assert_eq!(md[0]["kind"], "markdown");
+
+    // A text search cannot be narrowed to a thread: say so, do not ignore the filter.
+    let (st, both) = h
+        .json_req("GET", &format!("/api/artifacts?thread_id={tid}&q=report"), Some(&h.agent_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{both}");
 }

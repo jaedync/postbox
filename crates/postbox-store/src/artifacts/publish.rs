@@ -395,9 +395,11 @@ impl Store {
     }
 
     /// Live artifacts linked to one thread (its attachments), newest first.
+    /// The kind filter runs before the limit.
     pub fn list_thread_artifacts(
         &self,
         thread_id: &str,
+        kind: Option<ArtifactKind>,
         include_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
@@ -405,10 +407,14 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
              FROM artifacts WHERE trashed_at IS NULL AND thread_id = ?1 AND (?2 OR private = 0)
-             ORDER BY updated_at DESC LIMIT ?3",
+               AND (?3 IS NULL OR kind = ?3)
+             ORDER BY updated_at DESC, id DESC LIMIT ?4",
         )?;
         let rows = stmt
-            .query_map(params![thread_id, include_private, lim], row_to_artifact)?
+            .query_map(
+                params![thread_id, include_private, kind.map(|k| k.as_str()), lim],
+                row_to_artifact,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
