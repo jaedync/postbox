@@ -1,0 +1,6 @@
+[inbox (2 to zero)]  working (1)  snoozed (0)  done (0)
+────────────────────────────────────────────────────────────────────────────────
+Parser change report                                                    markdown
+link https://postbox.example.org/a/01a281ea-69c3-70c1-8141-995616f6a386
+Loading attachment…
+j/k scroll  g/G top/end  Esc back

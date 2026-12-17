@@ -1,0 +1,5 @@
+[inbox (2 to zero)]  working (1)  snoozed (0)  done (0)
+────────────────────────────────────────────────────────────────────────────────
+> ● parser-change [approval] - Review the parser cha…  3 msg  with markdown  10m
+  ● bench-report - Follow up on the benchmark report                  1 msg  59m
+j/k move  Enter open  Tab bucket  c claim  s snooze  e done  r reply  q close

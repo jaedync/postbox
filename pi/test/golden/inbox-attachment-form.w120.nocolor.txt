@@ -1,0 +1,16 @@
+[inbox (2 to zero)]  working (1)  snoozed (0)  done (0)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Ship it?                                                                                                            form
+link https://postbox.example.org/a/01a281e7-93a2-7470-a71e-56b273ef3708
+saved /home/user/.cache/postbox/attachments/01a281e7/ship-it.json
+
+Release gate for 0.6.0.
+
+2 questions
+· Ship the release?  boolean
+· Notes  text
+
+latest answer (owner)
+ship              true
+notes             Ship after the depth cap lands.
+j/k scroll  g/G top/end  Esc back

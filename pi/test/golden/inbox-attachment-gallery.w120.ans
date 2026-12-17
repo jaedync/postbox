@@ -1,0 +1,11 @@
+[38;2;143;180;200m[1m[inbox (2 to zero)][22m[39m  [38;2;138;136;130mworking (1)[39m  [38;2;138;136;130msnoozed (0)[39m  [38;2;138;136;130mdone (0)[39m
+[38;2;58;57;54m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+[38;2;207;205;198m[1mInbox row screenshots[22m[39m                                                                                            [38;2;138;136;130mgallery[39m
+[38;2;138;136;130mlink [39m]8;;https://postbox.example.org/a/01a281ea-6a5b-73f6-9769-17f45cdc7f27\[38;2;143;180;200mhttps://postbox.example.org/a/01a281ea-6a5b-73f6-9769-17f45cdc7f27[39m]8;;\
+[38;2;138;136;130msaved [39m[38;2;168;166;159m/home/user/.cache/postbox/attachments/01a281ea/inbox-row-screenshots.json[39m
+
+[38;2;95;93;88m· [39m[38;2;168;166;159mBefore[39m[38;2;95;93;88m  640×360[39m[38;2;95;93;88m  https://example.org/shots/before.png[39m
+[38;2;95;93;88m    not loaded: not a Postbox path[39m
+[38;2;95;93;88m· [39m[38;2;168;166;159mAfter[39m[38;2;95;93;88m  640×360[39m[38;2;95;93;88m  https://example.org/shots/after.png[39m
+[38;2;95;93;88m    not loaded: not a Postbox path[39m
+[38;2;138;136;130mj/k[39m[38;2;95;93;88m scroll[39m  [38;2;138;136;130mg/G[39m[38;2;95;93;88m top/end[39m  [38;2;138;136;130mEsc[39m[38;2;95;93;88m back[39m

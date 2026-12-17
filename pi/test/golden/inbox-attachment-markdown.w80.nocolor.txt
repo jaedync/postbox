@@ -1,0 +1,13 @@
+[inbox (2 to zero)]  working (1)  snoozed (0)  done (0)
+────────────────────────────────────────────────────────────────────────────────
+Parser change report                                                    markdown
+link https://postbox.example.org/a/01a281ea-69c3-70c1-8141-995616f6a386
+saved /home/user/.cache/postbox/attachments/01a281ea/parser-change-report.md
+
+Parser change
+
+• Faster tokenizer
+• Column numbers in errors
+
+See flushForum for the batch path.
+j/k scroll  g/G top/end  Esc back

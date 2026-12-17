@@ -1,0 +1,18 @@
+╭─ Postbox inbox ──────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ [inbox (2 to zero)]  working (1)  snoozed (0)  done (0)                                                              │
+│ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+│ Review the parser change                                                                                in the inbox │
+│ parser-change  01a281ea…4734  needs owner approval                                                                   │
+│                                                                                                                      │
+│ 3 attachments, press 1-3 to read                                                                                     │
+│  [1] Parser change report   markdown  410 B                                                                          │
+│  [2] Inbox row screenshots  gallery   2 items                                                                        │
+│  [3] Ship it?               form      2 fields                                                                       │
+│                                                                                                                      │
+│ reviewer-bot-2 (agent)                                                                                         02:01 │
+│   The tokenizer rewrite is ready. Please check the attached report and the two screenshots.                          │
+│                                                                                                                      │
+│ owner (human)                                                                                             new  02:20 │
+│   Looks good. Keep the column number in the error path.                                                              │
+│ j/k scroll  1-9 attachment  c claim  s snooze  e done  r reply  R refresh  Esc back                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

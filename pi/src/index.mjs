@@ -12,7 +12,7 @@ import {
 import { computeBackoffDelay } from "./connection.mjs";
 import { FORUM_LIMIT_MS, FORUM_QUIET_MS, MAX_NOTIFICATION_IDS, forumKey, forumSchedule, validPickup } from "./forum.mjs";
 import { createDirectory } from "./directory.mjs";
-import { openInboxOverlay } from "./inbox_tui.mjs";
+import { createInboxFeed, openInboxOverlay } from "./inbox_tui.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { createPostboxTools } from "./tools.mjs";
 
@@ -518,6 +518,8 @@ export default function registerPostboxExtension(pi, options = {}) {
     else if (lastCtx?.hasUI) lastCtx.ui.notify(`Postbox: ${err.message}`, "warning");
     else process.emitWarning(err);
   };
+  // What /inbox remembers in this session: threads opened, threads with news.
+  const inboxFeed = createInboxFeed({ onError: reportError });
 
   const persist = (op, data) => {
     const entry = { op, sessionId, ...data };
@@ -811,7 +813,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     const seq = validSeq(ev?.seq);
     const key = watcherIdToKey.get(sub?.id);
     if (closed || seq === null || (sub && !ledger.active.has(key))) return;
-    if (typeof ev?.thread_id === "string") directory.touchThread(ev.thread_id);
+    if (typeof ev?.thread_id === "string") {
+      directory.touchThread(ev.thread_id);
+      inboxFeed.notify(ev.thread_id);
+    }
     // Identity recovery rewinds the inbox for handoffs only. Do not repeat
     // direct messages, even after they fall out of the delivered-seq cache.
     const rec = ledger.active.get(key);
@@ -942,7 +947,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   pi.registerCommand("inbox", {
     description: "Open the Postbox /inbox GTD TUI overlay",
     handler: async (_args, ctx) => {
-      await openInboxOverlay(ctx?.ui, client);
+      await openInboxOverlay(ctx?.ui, client, { directory, feed: inboxFeed });
     },
   });
 
@@ -1063,6 +1068,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       watcher.on("replay_error", reportError);
       watcher.on("cursor_reset", (head) => persist("reset", { head }));
       watcher.on("wake", (ev, cursor) => {
+        if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id);
         if (typeof options.onWake === "function") {
           options.onWake(ev, cursor);
         }
