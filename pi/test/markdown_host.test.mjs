@@ -224,3 +224,40 @@ test("a folded transcript block never cuts mid-table or mid-code-fence", { skip:
   const fShortTable = fold(shortTable);
   assert.match(fShortTable, /┌[\s\S]*└/, "complete short table is shown");
 });
+
+test("piMarkdownSafe and markdownRows block exponential blockquote nesting", { skip: NO_PI }, () => {
+  for (const [width, depth] of [[80, 50], [80, 64], [40, 30], [20, 9], [12, 5]]) {
+    const deep = ">".repeat(depth) + "x";
+    if (depth > 8) assert.equal(piMarkdownSafe(deep), false, `depth ${depth} must fail piMarkdownSafe`);
+    const rows = markdownRows(deep, width, { host, paint: colorPaint });
+    assert.ok(rows.length <= 8, `depth ${depth} at width ${width} produced ${rows.length} rows`);
+    assert.equal(Boolean(rows[0]?.raw), false, `depth ${depth} at width ${width} must fall back to plain renderer`);
+  }
+});
+
+test("narrow widths fall back to plain renderer so output never overflows width", { skip: NO_PI }, () => {
+  for (const width of [1, 2, 3, 4, 5]) {
+    const msg = { customType: "postbox-reply", timestamp: AT, details: { events: [{ ...events.peer_message, text: width === 5 ? "你好" : "hello world" }] } };
+    for (const line of messageLines(msg, { width, expanded: true, paint: colorPaint, lookup, timeZone: "UTC", hint: "ctrl+o", markdown: host })) {
+      assert.ok(piTui.visibleWidth(line) <= width, `messageLines width ${width} overflowed: ${piTui.visibleWidth(line)}`);
+    }
+  }
+  let state = reportState();
+  state = reduceInboxTui(state, { type: "Key", key: "1" }).state;
+  state = reduceInboxTui(state, { type: "ArtifactLoaded", artifactId: "R", token: state.artifactData.R.token,
+    read: { summary: { id: "R", title: "Report", kind: "markdown" }, savedPath: null, text: "hello world", images: [], skipped: [] } }).state;
+  for (const width of [1, 2, 3]) {
+    for (const line of renderInboxTui(state, width, 20, { paint: colorPaint, now: AT, timeZone: "UTC", markdown: host })) {
+      assert.ok(piTui.visibleWidth(line) <= width, `renderInboxTui width ${width} overflowed: ${piTui.visibleWidth(line)}`);
+    }
+  }
+});
+
+test("plain-rendered collapsed code block with blank lines stops before the code block", () => {
+  const codeMsg = { customType: "postbox-reply", timestamp: AT, details: { events: [{ ...events.peer_message,
+    text: "# Code check\n\n```js\nconst a = 1;\n\nconst b = 2;\n\nconst c = 3;\n```\n\nDone." }] } };
+  const folded = messageLines(codeMsg, { width: 80, expanded: false, paint: plainPaint, lookup, timeZone: "UTC", hint: "ctrl+o to expand" }).join("\n");
+  assert.match(folded, /Code check/);
+  assert.doesNotMatch(folded, /const a = 1;/, "plain collapsed preview must not cut inside code block");
+  assert.match(folded, /… \d+ more lines/);
+});

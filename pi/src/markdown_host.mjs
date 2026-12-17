@@ -20,11 +20,29 @@ export const PI_MARKDOWN_MAX_CHARS = 8_000;
 export const PI_MARKDOWN_MAX_MARKERS = 50;
 /** Longest quote, list or indent prefix of one line. */
 export const PI_MARKDOWN_MAX_PREFIX = 64;
+/** Deepest blockquote nesting sent to Pi's component (pi-tui wraps quotes exponentially when width clamps to 1). */
+export const PI_MARKDOWN_MAX_QUOTES = 8;
+/** Minimum render width for Pi's component; narrower widths use the plain renderer so gutters never overflow. */
+export const PI_MARKDOWN_MIN_WIDTH = 4;
 /** Characters that one layout (a thread view, one block) sends to Pi's component. */
 export const PI_MARKDOWN_LAYOUT_BUDGET = 32_000;
 
 const MARKER = /[*_~]+|!?\[|\]\(|`+/g;
 const PREFIX = /^[\s>*+\-\d.)]*/;
+
+/** Deepest leading blockquote marker count across lines. */
+function maxQuoteDepth(text) {
+  let max = 0;
+  for (const line of text.split("\n")) {
+    const prefix = PREFIX.exec(line)[0];
+    let quotes = 0;
+    for (let i = 0; i < prefix.length; i += 1) {
+      if (prefix[i] === ">") quotes += 1;
+    }
+    if (quotes > max) max = quotes;
+  }
+  return max;
+}
 
 /**
  * True when Pi's component lays this text out in bounded time: short enough,
@@ -37,6 +55,7 @@ export function piMarkdownSafe(text) {
     let markers = 0;
     for (const _ of para.matchAll(MARKER)) if (++markers > PI_MARKDOWN_MAX_MARKERS) return false;
   }
+  if (maxQuoteDepth(text) > PI_MARKDOWN_MAX_QUOTES) return false;
   return text.split("\n").every((line) => PREFIX.exec(line)[0].length <= PI_MARKDOWN_MAX_PREFIX);
 }
 
@@ -106,7 +125,8 @@ export function markdownRows(input, width, opts = {}) {
   const { host, paint, color, budget } = opts;
   // Callers sanitize already; this keeps escape sequences out of Pi's component whatever the caller does.
   const text = sanitizeText(input);
-  if (host?.kind === "pi" && piMarkdownSafe(text) && (!budget || budget.left >= text.length)) {
+  const quoteDepth = maxQuoteDepth(text);
+  if (host?.kind === "pi" && width >= PI_MARKDOWN_MIN_WIDTH && 2 * quoteDepth < width - 2 && piMarkdownSafe(text) && (!budget || budget.left >= text.length)) {
     try {
       const lines = host.lines(text, width, { noColor: paint?.noColor === true, color: color && paint ? (t) => paint.fg(color, t) : undefined });
       if (budget) budget.left -= text.length;

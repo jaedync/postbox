@@ -432,7 +432,7 @@ export function markdownLines(body, width, opts = {}) {
       continue;
     }
     if (fence !== null) {
-      out.push(...wrapSegs([{ text: raw.trimEnd(), color: "mdCodeBlock" }], width, { first: [{ text: "  " }] }));
+      out.push(...wrapSegs([{ text: raw.trimEnd(), color: "mdCodeBlock" }], width, { first: [{ text: "  ", color: "mdCodeBlock" }] }));
       blank = false;
       continue;
     }
