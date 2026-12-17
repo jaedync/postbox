@@ -20,6 +20,7 @@
  * list jumps to its first new message once, after its first load lands.
  */
 import { attachmentSummary, attachmentsDir, readArtifact, shortSrc } from "./attachments.mjs";
+import { createMarkdownBudget, isRawRow, markdownRows } from "./markdown_host.mjs";
 import { attachmentRows } from "./message_view.mjs";
 import {
   agentName,
@@ -28,7 +29,6 @@ import {
   displayPath,
   flatText,
   formatClock,
-  markdownLines,
   padText,
   renderSegs,
   renderSplit,
@@ -826,7 +826,13 @@ function threadRow(state, item, selected, width, now) {
 /** Characters of one message the thread view lays out; postbox_read gives the model the rest. */
 export const MAX_MESSAGE_CHARS = 16_000;
 
-function messageBlock(m, since, room, timeZone) {
+/** A body row moved right by two columns. */
+function indentRow(row) {
+  if (isRawRow(row)) return { raw: `  ${row.raw}` };
+  return row.length ? [s("  "), ...row] : row;
+}
+
+function messageBlock(m, since, room, timeZone, md = {}) {
   const human = m.via === "human";
   // Only a verified human message may read as the owner.
   const who = human ? "owner" : agentName(flatText(m.author_handle) || flatText(String(m.author ?? "").split("::").pop()));
@@ -837,8 +843,8 @@ function messageBlock(m, since, room, timeZone) {
       ...(m.kind && !["message", "reply"].includes(m.kind) ? [s(`  ${flatText(m.kind)}`, "muted")] : [])],
     right: [s([fresh ? "new" : "", formatClock(Number(m.created_at) * 1000, timeZone)].filter(Boolean).join("  "), fresh ? "accent" : "dim")],
   };
-  const body = markdownLines(capText(sanitizeText(typeof m.body === "string" ? m.body : ""), MAX_MESSAGE_CHARS), Math.max(1, room - 2), { color: "toolOutput" })
-    .map((segs) => (segs.length ? [s("  "), ...segs] : segs));
+  const text = capText(sanitizeText(typeof m.body === "string" ? m.body : ""), MAX_MESSAGE_CHARS);
+  const body = markdownRows(text, Math.max(1, room - 2), { ...md, color: "toolOutput" }).map(indentRow);
   return [head, ...body];
 }
 
@@ -863,7 +869,7 @@ function detailBody(state, thread, room, opts) {
   const atts = loaded.attachments.slice(0, MAX_ATTACHMENTS);
   if (loaded.warning) lines.push([s(flatText(loaded.warning), "warning")]);
   if (atts.length) {
-    lines.push([s(`${atts.length} attachment${atts.length === 1 ? "" : "s"}, press 1-${atts.length} to read`, "muted")]);
+    lines.push([s(atts.length === 1 ? "1 attachment, press 1 to read" : `${atts.length} attachments, press 1-${atts.length} to read`, "muted")]);
     // One row per attachment when folded; the number replaces the "attached" label.
     attachmentRows(atts, room - 5 + "attached  ".length, opts.lookup, false).forEach((row, i) => {
       lines.push([s(` [${i + 1}] `, "accent"), ...row.slice(1)]);
@@ -872,10 +878,12 @@ function detailBody(state, thread, room, opts) {
   }
   if (loaded.messages.length === 0) lines.push([s("No messages yet.", "dim")]);
   const since = state.since?.[thread.id] ?? null;
+  // One budget for Pi's Markdown component across the thread: a long hostile thread costs a bounded time.
+  const md = { host: opts.markdown, paint: opts.paint, budget: createMarkdownBudget() };
   let anchored = false;
   loaded.messages.forEach((m, i) => {
     if (i > 0) lines.push([]);
-    const block = messageBlock(m, since, room, opts.timeZone);
+    const block = messageBlock(m, since, room, opts.timeZone, md);
     if (!anchored && block[0].fresh) {
       anchored = true;
       block[0] = { ...block[0], anchor: "new" };
@@ -917,7 +925,7 @@ function attachmentBody(state, view, room, opts) {
       if (note) lines.push(note);
     }
   } else {
-    if (kind === "markdown") lines.push(...markdownLines(sanitizeText(read.text), room, { color: "toolOutput" }));
+    if (kind === "markdown") lines.push(...markdownRows(capText(sanitizeText(read.text)), room, { host: opts.markdown, paint: opts.paint, budget: createMarkdownBudget(), color: "toolOutput" }));
     else if (kind === "form") lines.push(...formFieldRows(read.text));
     else lines.push(...capText(sanitizeText(read.text)).split("\n").map((l) => [s(l, "toolOutput")]));
     for (const img of images) lines.push([s("image ", "muted"), s(flatText(img.title), "customMessageText"), s(`  ${displayPath(img.path, home)}`, "dim")]);
@@ -957,6 +965,8 @@ function formFieldRows(text) {
 }
 
 function paintRow(row, width, paint) {
+  // A row from Pi's Markdown component is painted and fits the width already.
+  if (isRawRow(row)) return row.raw;
   if (Array.isArray(row)) return renderSegs(row, width, paint);
   return renderSplit(row.left, row.right, width, paint);
 }
@@ -978,10 +988,13 @@ const rowWidth = (segs) => segs.reduce((n, x) => n + textWidth(x.text), 0);
 let lastLayout = null;
 /** One object for "no lookup", so the layout key stays the same between calls. */
 const NO_LOOKUP = Object.freeze({ webUrl: () => null });
+const PLAIN_PAINT = createPaint(undefined, { noColor: true });
 function layoutKey(state, width, opts) {
   const view = state.viewState;
+  // Rows from Pi's Markdown component are painted: with that host, the paint is part of the layout.
+  const painted = opts.markdown ? (opts.paint?.noColor ? "plain" : opts.paint) : null;
   return [view.view, view.threadId, view.artifactId, width, opts.timeZone, opts.lookup, opts.lookup?.version,
-    state.threads, state.threadData, state.artifactData, state.since];
+    state.threads, state.threadData, state.artifactData, state.since, opts.markdown ?? null, painted];
 }
 
 /** All rows of a thread or attachment view, each one screen line, and the row of the first new message. */
@@ -1015,7 +1028,8 @@ export function scrollInfo(state, width, height, opts = {}) {
   if (view.view !== "ThreadDetail" && view.view !== "AttachmentDetail") return null;
   const safeWidth = Math.max(1, Math.floor(width));
   const { bodyHeight } = chromeOf(state, Math.max(1, Math.floor(height)));
-  const { rows, firstNew } = scrollRows(state, safeWidth, { timeZone: opts.timeZone, lookup: opts.lookup ?? NO_LOOKUP });
+  const { rows, firstNew } = scrollRows(state, safeWidth, { timeZone: opts.timeZone, lookup: opts.lookup ?? NO_LOOKUP,
+    markdown: opts.markdown ?? null, paint: opts.paint ?? PLAIN_PAINT });
   return { max: Math.max(0, rows.length - bodyHeight), firstNew, bodyHeight };
 }
 
@@ -1032,7 +1046,7 @@ export function scrollInfo(state, width, height, opts = {}) {
 export function renderInboxTui(state, width, height, opts = {}) {
   const safeWidth = Math.max(1, Math.floor(width));
   const safeHeight = Math.max(1, Math.floor(height));
-  const paint = opts.paint ?? createPaint(undefined, { noColor: true });
+  const paint = opts.paint ?? PLAIN_PAINT;
   const now = opts.now ?? Date.now();
   const lookup = opts.lookup ?? NO_LOOKUP;
 
@@ -1051,7 +1065,7 @@ export function renderInboxTui(state, width, height, opts = {}) {
       body = items.slice(start, start + bodyHeight).map((item, i) => threadRow(state, item, start + i === idx, safeWidth, now));
     }
   } else if (view.view === "ThreadDetail" || view.view === "AttachmentDetail") {
-    const { rows } = scrollRows(state, safeWidth, { timeZone: opts.timeZone, lookup });
+    const { rows } = scrollRows(state, safeWidth, { timeZone: opts.timeZone, lookup, markdown: opts.markdown ?? null, paint });
     const offset = Math.min(Math.max(0, view.scrollOffset), Math.max(0, rows.length - bodyHeight));
     body = rows.slice(offset, offset + bodyHeight);
   } else if (view.view === "ComposeReply") {
@@ -1344,7 +1358,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
           const rows = options.height ?? (tui?.terminal?.rows ? Math.min(40, Math.max(8, Math.floor(tui.terminal.rows * 0.8))) : 18);
           const innerWidth = Math.max(1, width - 4);
           const innerHeight = Math.max(1, rows - 2);
-          const renderOpts = { paint, lookup: options.directory, fill: true };
+          const renderOpts = { paint, lookup: options.directory, fill: true, markdown: options.markdown ?? null };
           const info = scrollInfo(state, innerWidth, innerHeight, renderOpts);
           if (info) {
             const view = state.viewState;

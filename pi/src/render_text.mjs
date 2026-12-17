@@ -119,12 +119,12 @@ function noColorEnv() {
   return typeof process !== "undefined" && typeof process.env?.NO_COLOR === "string" && process.env.NO_COLOR !== "";
 }
 
-/** Theme problems already told, so a missing color is reported once, not on every frame. */
+/** Render problems already told, so a missing color is reported once, not on every frame. */
 const paintProblems = new Set();
 let paintProblemHandler = null;
 
 /**
- * Where theme problems go (the extension shows them as a Pi notice). The row
+ * Where render problems go (the extension shows them as a Pi notice). The row
  * still draws, in plain text.
  * @param {((message: string) => void) | null} fn
  */
@@ -132,7 +132,12 @@ export function onPaintProblem(fn) {
   paintProblemHandler = typeof fn === "function" ? fn : null;
 }
 
-function reportPaintProblem(what, err) {
+/**
+ * Tell a render problem once. The caller draws the text without the part that failed.
+ * @param {string} what
+ * @param {unknown} err
+ */
+export function reportRenderProblem(what, err) {
   const message = `Postbox rows: ${what} failed (${err instanceof Error ? err.message : String(err)}); the text is drawn without it.`;
   if (paintProblems.has(message) || paintProblems.size >= 50) return;
   paintProblems.add(message);
@@ -154,7 +159,7 @@ export function createPaint(theme, opts = {}) {
       try {
         return theme.fg(key, text);
       } catch (err) {
-        reportPaintProblem(`theme color "${key}"`, err);
+        reportRenderProblem(`theme color "${key}"`, err);
         return text;
       }
     },
@@ -163,7 +168,7 @@ export function createPaint(theme, opts = {}) {
       try {
         return theme.bold(text);
       } catch (err) {
-        reportPaintProblem("theme bold", err);
+        reportRenderProblem("theme bold", err);
         return text;
       }
     },

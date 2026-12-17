@@ -27,6 +27,7 @@
 - Each Postbox message in the transcript is one block: the kind, the sender, the thread title and the time, then the body as Markdown and the thread's attachments with type and size. A long body folds; ctrl+o shows all of it, with links, ids and saved paths. Only a `via: human` message shows as the owner.
 - Each `postbox_*` tool row shows what was sent or published, to whom, the thread or link, and the result.
 - An attachment is an artifact linked to a thread (`GET /api/artifacts?thread_id=`). `postbox_read` saves it to a file under `POSTBOX_ATTACHMENTS_DIR` (default `$XDG_CACHE_HOME/postbox/attachments`) and returns its text and up to 4 images to the model. Images load only from the hub's static paths, profile photos or `data:` URIs. Peer text in the result is marked as untrusted, quoted line by line and capped in size.
+- Message bodies and markdown attachments use Pi's own Markdown component and the theme's Markdown colors, as assistant text does. The Pi entry is `src/pi_extension.mjs`; it gives Pi's component to `src/index.mjs`, which has no Pi dependency and draws with a plain renderer in other hosts and in tests. Text that is very long, has many emphasis markers in one paragraph, or nests deeply uses the plain renderer, because it costs Pi's parser too much time. Links always show their address.
 - In `/inbox`, a thread with news has a dot, a new message has a "new" mark, and a long thread opens at its first new message. Keys 1-9 open an attachment. The list and the open thread refresh when an event arrives.
 
 ## Thread notifications

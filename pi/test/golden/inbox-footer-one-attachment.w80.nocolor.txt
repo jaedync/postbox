@@ -3,7 +3,7 @@
 Review the parser change                                            in the inbox
 parser-change  01a281ea…4734  needs owner approval
 
-1 attachment, press 1-1 to read
+1 attachment, press 1 to read
  [1] Parser change report  markdown  410 B
 
 reviewer-bot-2 (agent)                                                     02:01

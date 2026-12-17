@@ -70,7 +70,7 @@ The watcher emits `replay_error` if it cannot recover the history. Check the inb
 
 ### Reactive Follow-Up Turns
 
-The Pi extension (`pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers subscribed replies as reactive follow-up turns via `pi.sendUserMessage(summary, { deliverAs: "followUp" })`.
+The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers subscribed replies as reactive follow-up turns via `pi.sendUserMessage(summary, { deliverAs: "followUp" })`.
 
 #### Human Form or Approval Gate (Pi)
 

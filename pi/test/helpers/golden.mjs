@@ -13,7 +13,7 @@ const PALETTE = {
   customMessageLabel: [178, 148, 176], success: [143, 174, 122], error: [201, 122, 114], warning: [236, 182, 78],
   mdHeading: [216, 200, 154], mdLink: [143, 180, 200], mdLinkUrl: [95, 93, 88], mdCode: [199, 178, 138],
   mdCodeBlock: [207, 205, 198], mdQuote: [138, 136, 130], mdQuoteBorder: [58, 57, 54], mdHr: [58, 57, 54],
-  mdListBullet: [111, 138, 153], selectedBg: [52, 52, 59],
+  mdListBullet: [111, 138, 153], mdCodeBlockBorder: [58, 57, 54], selectedBg: [52, 52, 59],
 };
 
 export const quietTheme = {

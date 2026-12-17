@@ -486,7 +486,7 @@ function askerMatchesPrincipal(asker, principal) {
  * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and reactive follow-up turns.
  *
  * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage: Function, appendEntry?: Function }} pi
- * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number }} [options]
+ * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number, directory?: ReturnType<typeof createDirectory>, markdown?: { kind: string, lines: Function } | null }} [options]
  */
 export default function registerPostboxExtension(pi, options = {}) {
   const client = options.client ?? new PostboxClient();
@@ -944,13 +944,13 @@ export default function registerPostboxExtension(pi, options = {}) {
     pi.registerTool(tool);
   }
   if (typeof pi.registerMessageRenderer === "function") {
-    pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory }));
+    pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory, markdown: options.markdown ?? null }));
   }
 
   pi.registerCommand("inbox", {
     description: "Open the Postbox /inbox GTD TUI overlay",
     handler: async (_args, ctx) => {
-      await openInboxOverlay(ctx?.ui, client, { directory, feed: inboxFeed });
+      await openInboxOverlay(ctx?.ui, client, { directory, feed: inboxFeed, markdown: options.markdown ?? null });
     },
   });
 

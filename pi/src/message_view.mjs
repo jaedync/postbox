@@ -11,15 +11,16 @@
  * Peer text is untrusted: it loses every terminal control sequence, and only
  * a verified human event says "human".
  */
+import { createMarkdownBudget, isBlankRow, isRawRow, markdownRows } from "./markdown_host.mjs";
 import {
   agentName,
+  capText,
   createPaint,
   displayPath,
   flatText,
   formatBytes,
   formatClock,
   lineComponent,
-  markdownLines,
   padText,
   renderSegs,
   renderSplit,
@@ -335,6 +336,8 @@ function header(view, time, paint, width) {
 }
 
 function gutterLine(segs, width, paint) {
+  // A line from Pi's Markdown component is painted and fits the room after the gutter.
+  if (isRawRow(segs)) return `${MARGIN}${paint.fg("border", GUTTER)} ${segs.raw}`;
   return renderSegs([{ text: MARGIN }, { text: GUTTER, color: "border" }, { text: " " }, ...segs], width, paint);
 }
 
@@ -347,7 +350,16 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /**
  * The painted lines of one block.
  */
-export function blockLines(view, { width, expanded, paint, time, lookup, hint }) {
+/**
+ * How many body rows a folded block shows: at most BODY_PREVIEW, cut at the last
+ * paragraph break, so a table or code block is not cut in half. At least 2 rows.
+ */
+function previewCut(body) {
+  for (let i = BODY_PREVIEW; i >= 2; i--) if (isBlankRow(body[i])) return i;
+  return BODY_PREVIEW;
+}
+
+export function blockLines(view, { width, expanded, paint, time, lookup, hint, markdown }) {
   const room = Math.max(1, width - MARGIN.length - 2);
   const rows = [];
   const fields = () => {
@@ -358,10 +370,12 @@ export function blockLines(view, { width, expanded, paint, time, lookup, hint })
   };
   if (view.fieldsFirst) fields();
   if (view.body) {
-    const body = markdownLines(view.body, room, { color: view.bodyColor, ...(expanded ? {} : { maxLines: BODY_PREVIEW + 1 }) });
-    const total = expanded ? body.length : markdownLines(view.body, room, { color: view.bodyColor }).length;
-    if (expanded || total <= BODY_PREVIEW + 1) rows.push(...body);
-    else rows.push(...body.slice(0, BODY_PREVIEW), moreRow(plural(total - BODY_PREVIEW, "more line"), hint));
+    const body = markdownRows(capText(view.body), room, { host: markdown, paint, budget: createMarkdownBudget(), color: view.bodyColor });
+    if (expanded || body.length <= BODY_PREVIEW + 1) rows.push(...body);
+    else {
+      const cut = previewCut(body);
+      rows.push(...body.slice(0, cut), moreRow(plural(body.length - cut, "more line"), hint));
+    }
   }
   if (!view.fieldsFirst) fields();
   for (const note of view.notes) rows.push([{ text: note, color: "muted" }]);
@@ -393,7 +407,7 @@ export function messageLines(message, opts) {
   const hint = opts.hint ?? "ctrl+o to expand";
   const time = formatClock(message?.timestamp, opts.timeZone);
   const events = Array.isArray(message?.details?.events) ? message.details.events.filter((e) => e && typeof e === "object") : [];
-  const base = { width, expanded: opts.expanded, paint: opts.paint, time, lookup, hint };
+  const base = { width, expanded: opts.expanded, paint: opts.paint, time, lookup, hint, markdown: opts.markdown ?? null };
   if (events.length === 0) {
     const view = { ...eventView({ kind: "postbox" }, lookup), verb: "postbox", sender: { name: "Postbox", tag: "" }, subject: null,
       body: sanitizeText(textOf(message?.content)), bodyColor: "toolOutput" };
@@ -417,7 +431,7 @@ export function messageLines(message, opts) {
 
 /**
  * Pi message renderer for `postbox-reply`.
- * @param {{ lookup?: () => ReturnType<typeof emptyLookup>, timeZone?: string }} [deps]
+ * @param {{ lookup?: () => ReturnType<typeof emptyLookup>, timeZone?: string, markdown?: { kind: string, lines: Function } | null }} [deps]
  */
 export function createReplyRenderer(deps = {}) {
   return (message, options, theme) => {
@@ -431,7 +445,7 @@ export function createReplyRenderer(deps = {}) {
     hint = flatText(hint.replace(/\x1b\[[0-9;]*m/g, "")) || "ctrl+o to expand";
     const lookup = () => deps.lookup?.() ?? emptyLookup();
     return lineComponent(
-      (width) => messageLines(message, { width, expanded: options?.expanded === true, paint, lookup: lookup(), timeZone: deps.timeZone, hint }),
+      (width) => messageLines(message, { width, expanded: options?.expanded === true, paint, lookup: lookup(), timeZone: deps.timeZone, hint, markdown: deps.markdown ?? null }),
       () => `${options?.expanded === true}:${lookup().version ?? 0}`,
     );
   };

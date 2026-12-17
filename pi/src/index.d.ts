@@ -90,6 +90,11 @@ export interface RegisterPostboxOptions {
   readonly onError?: (error: unknown) => void;
   /** Clock in ms for forum windows and peer release time (tests). Default Date.now. */
   readonly now?: () => number;
+  /**
+   * Markdown host for message bodies and markdown attachments. The Pi entry
+   * (pi_extension.mjs) passes Pi's own Markdown component; without one, a plain renderer draws them.
+   */
+  readonly markdown?: { readonly kind: string; lines(text: string, width: number, opts?: { noColor?: boolean; color?: (text: string) => string }): string[] } | null;
 }
 
 export default function registerPostboxExtension(

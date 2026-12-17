@@ -1,0 +1,27 @@
+╭─ Postbox inbox ──────────────────────────────────────────────────────────────╮
+│ [inbox (1 to zero)]  working (0)  snoozed (0)  done (0)                      │
+│ ──────────────────────────────────────────────────────────────────────────── │
+│ Parser change report                                                markdown │
+│ saved /home/user/.cache/postbox/attachments/R/report.md                      │
+│                                                                              │
+│ Parser change                                                                │
+│                                                                              │
+│ The tokenizer is faster. See the full report                                 │
+│ (https://example.org/reports/parser) for the method.                         │
+│                                                                              │
+│ ┌────────┬────────┬────────┐                                                 │
+│ │ Case   │ Before │ After  │                                                 │
+│ ├────────┼────────┼────────┤                                                 │
+│ │ flat   │ 1.2 ms │ 0.9 ms │                                                 │
+│ ├────────┼────────┼────────┤                                                 │
+│ │ nested │ 4.8 ms │ 2.1 ms │                                                 │
+│ └────────┴────────┴────────┘                                                 │
+│                                                                              │
+│ - Column numbers in errors                                                   │
+│ - A depth cap of 64                                                          │
+│                                                                              │
+│ ```js                                                                        │
+│   flushForum(batch);                                                         │
+│ ```                                                                          │
+│ j/k scroll  g/G top/end  Esc back                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯

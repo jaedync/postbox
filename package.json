@@ -10,7 +10,7 @@
   },
   "pi": {
     "extensions": [
-      "./pi/src/index.mjs"
+      "./pi/src/pi_extension.mjs"
     ],
     "skills": [
       "./skill/postbox"
