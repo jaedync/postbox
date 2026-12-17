@@ -14,5 +14,5 @@
 │   two screenshots.                                                           │
 │                                                                              │
 │ owner (human)                                                     new  02:20 │
-│ j/k scroll  1-9 attachment  c claim  s snooze  e done  r reply  Esc back     │
+│ j/k scroll  1-3 attachments  c claim  s snooze  e done  r reply  Esc back    │
 ╰──────────────────────────────────────────────────────────────────────────────╯

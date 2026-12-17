@@ -752,15 +752,28 @@ function headerSegs(state, width) {
 
 const FOOTER_KEYS = Object.freeze({
   BucketList: [["j/k", "move"], ["Enter", "open"], ["Tab", "bucket"], ["c", "claim"], ["s", "snooze"], ["e", "done"], ["r", "reply"], ["R", "refresh"], ["q", "close"]],
-  ThreadDetail: [["j/k", "scroll"], ["1-9", "attachment"], ["c", "claim"], ["s", "snooze"], ["e", "done"], ["r", "reply"], ["R", "refresh"], ["Esc", "back"]],
+  ThreadDetail: [["j/k", "scroll"], ["c", "claim"], ["s", "snooze"], ["e", "done"], ["r", "reply"], ["R", "refresh"], ["Esc", "back"]],
   ComposeReply: [["Enter", "send"], ["Backspace", "delete"], ["Esc", "cancel"]],
   SnoozePicker: [["j/k", "select"], ["1-4", "pick"], ["Enter", "confirm"], ["Esc", "cancel"]],
   AttachmentDetail: [["j/k", "scroll"], ["g/G", "top/end"], ["Esc", "back"]],
 });
 
+/**
+ * The attachment key hint of a thread view: "1 attachment", "1-3 attachments",
+ * or null when the loaded thread has none (or is not loaded yet).
+ */
+function attachmentKeyHint(state, threadId) {
+  const count = Math.min(threadAttachments(state, threadId).length, MAX_ATTACHMENTS);
+  if (count === 0) return null;
+  return count === 1 ? ["1", "attachment"] : [`1-${count}`, "attachments"];
+}
+
 /** Key hints that fit the width: later hints drop first, the last one (close or back) stays. */
-function footerSegs(viewState, width) {
+function footerSegs(state, width) {
+  const viewState = state.viewState;
   let pairs = [...(Object.hasOwn(FOOTER_KEYS, viewState.view) ? FOOTER_KEYS[viewState.view] : [["q", "close"]])];
+  const hint = viewState.view === "ThreadDetail" ? attachmentKeyHint(state, viewState.threadId) : null;
+  if (hint) pairs.splice(1, 0, hint);
   const fits = (list) => list.reduce((n, [k, l], i) => n + (i ? 2 : 0) + textWidth(k) + 1 + textWidth(l), 0) <= width;
   while (pairs.length > 2 && !fits(pairs)) pairs.splice(pairs.length - 2, 1);
   return pairs.flatMap(([k, l], i) => [...(i ? [s("  ")] : []), s(k, "muted"), s(` ${l}`, "dim")]);
@@ -1060,7 +1073,7 @@ export function renderInboxTui(state, width, height, opts = {}) {
   // fill: blank rows keep the frame one height in every view, with the keys at the bottom.
   if (opts.fill) for (let i = Math.min(body.length, bodyHeight); i < bodyHeight; i += 1) lines.push("");
   if (hasStatus) lines.push(renderSegs([s(flatText(state.statusMessage), "warning")], safeWidth, paint));
-  if (safeHeight >= 2) lines.push(renderSegs(footerSegs(view, safeWidth), safeWidth, paint));
+  if (safeHeight >= 2) lines.push(renderSegs(footerSegs(state, safeWidth), safeWidth, paint));
   return lines.slice(0, safeHeight);
 }
 

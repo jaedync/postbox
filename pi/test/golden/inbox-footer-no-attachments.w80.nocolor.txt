@@ -1,0 +1,16 @@
+[inbox (2 to zero)]  working (1)  snoozed (0)  done (0)
+────────────────────────────────────────────────────────────────────────────────
+Review the parser change                                            in the inbox
+parser-change  01a281ea…4734  needs owner approval
+
+reviewer-bot-2 (agent)                                                     02:01
+  The tokenizer rewrite is ready. Please check the attached report and the two
+  screenshots.
+
+owner (human)                                                         new  02:20
+  Looks good. Keep the column number in the error path.
+
+  │ Deep nesting can overflow the stack.
+
+  Add a depth cap of 64.
+j/k scroll  c claim  s snooze  e done  r reply  R refresh  Esc back

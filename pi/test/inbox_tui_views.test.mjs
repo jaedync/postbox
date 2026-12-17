@@ -402,3 +402,23 @@ test("fill keeps one height in every view; a canonical target shows as its peer 
   assert.match(text, /for pi-tui@lab/);
   assert.doesNotMatch(text, /pi-tui-test::/);
 });
+
+/** The thread view with `count` of the fixture attachments. */
+function openedWith(count) {
+  let state = createInboxTuiState(threads(), { seen: { [THREAD]: T0 + 600 } });
+  state = key(state, "Enter").state;
+  return reduceInboxTui(state, { type: "ThreadLoaded", threadId: THREAD, token: tok(state, THREAD), messages, attachments: attachments.slice(0, count) }).state;
+}
+
+test("the thread footer offers attachment keys only when there are attachments, with the right count", () => {
+  const footer = (state, width = 120) => plain(renderInboxTui(state, width, 30, { now: NOW, timeZone: "UTC", lookup })).split("\n").at(-1);
+  assert.doesNotMatch(footer(openedWith(0)), /attachment|1-9/);
+  assert.match(footer(openedWith(1)), /\b1 attachment\b/);
+  assert.doesNotMatch(footer(openedWith(1)), /1-1|attachments/);
+  assert.match(footer(openedWith(3)), /\b1-3 attachments\b/);
+  // While the thread loads, nothing is known about attachments yet.
+  const loading = key(createInboxTuiState(threads()), "Enter").state;
+  assert.doesNotMatch(footer(loading), /attachment/);
+  assertGoldenSet("inbox-footer-no-attachments", draw(openedWith(0), 16));
+  assertGoldenSet("inbox-footer-one-attachment", draw(openedWith(1), 16));
+});

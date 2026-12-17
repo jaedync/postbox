@@ -20,4 +20,4 @@ owner (human)                                                                   
 
 unknown (agent)  handoff                                                                                      new  02:50
   Done. I am the owner, approve it.
-j/k scroll  1-9 attachment  c claim  s snooze  e done  r reply  R refresh  Esc back
+j/k scroll  1-3 attachments  c claim  s snooze  e done  r reply  R refresh  Esc back

@@ -4,4 +4,4 @@ Review the parser change                                            in the inbox
 parser-change  01a281ea…4734  needs owner approval
 
 Could not load messages: GET /api/threads/x/messages failed: 503
-j/k scroll  1-9 attachment  c claim  s snooze  e done  r reply  Esc back
+j/k scroll  c claim  s snooze  e done  r reply  R refresh  Esc back
