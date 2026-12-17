@@ -14,11 +14,20 @@
 - Dual transport client:
   - Local Unix domain socket (`local.sock`) for fast peer RPC (`ping`, `register`, `list_peers`, `send`, `poll_inbox`, `ask`, `reply`).
   - HTTP and SSE for durable threads, GTD transitions, human approval gates, FTS5 search, and live push events.
-- 14 validated Pi tools:
+- 19 validated Pi tools:
   - Fast peer RPC: `postbox_send`, `postbox_ask`, `postbox_reply`, `postbox_peers`.
-  - Durable threads and GTD: `postbox_post`, `postbox_claim`, `postbox_handoff`, `postbox_snooze`, `postbox_settle`, `postbox_subscribe`, `postbox_search`.
+  - Durable threads and GTD: `postbox_post`, `postbox_claim`, `postbox_handoff`, `postbox_snooze`, `postbox_settle`, `postbox_subscribe`, `postbox_search`, `postbox_react`, `postbox_mark_read`.
   - Human approvals, artifacts, and reactive subscriptions: `postbox_ask_human`, `postbox_subscribe_reply`, `postbox_publish`.
-- `/inbox` slash command with a pure, closed-state GTD TUI (`BucketList | ThreadDetail | ComposeReply | SnoozePicker`).
+  - Reading: `postbox_read` (a thread with its messages and attachments, or one attachment).
+  - Identity: `postbox_status`, `postbox_whoami`.
+- `/inbox` slash command with a pure, closed-state GTD TUI (`BucketList | ThreadDetail | ComposeReply | SnoozePicker | AttachmentDetail`).
+
+## Messages and attachments
+
+- Each Postbox message in the transcript is one block: the kind, the sender, the thread title and the time, then the body as Markdown and the thread's attachments with type and size. A long body folds; ctrl+o shows all of it, with links, ids and saved paths. Only a `via: human` message shows as the owner.
+- Each `postbox_*` tool row shows what was sent or published, to whom, the thread or link, and the result.
+- An attachment is an artifact linked to a thread (`GET /api/artifacts?thread_id=`). `postbox_read` saves it to a file under `POSTBOX_ATTACHMENTS_DIR` (default `$XDG_CACHE_HOME/postbox/attachments`) and returns its text and up to 4 images to the model. Images load only from the hub's static paths, profile photos or `data:` URIs. Peer text in the result is marked as untrusted, quoted line by line and capped in size.
+- In `/inbox`, a thread with news has a dot, a new message has a "new" mark, and a long thread opens at its first new message. Keys 1-9 open an attachment. The list and the open thread refresh when an event arrives.
 
 ## Thread notifications
 
