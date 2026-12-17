@@ -153,6 +153,10 @@ test("golden: Pi Markdown in a transcript block and in the /inbox attachment vie
   if (process.env.UPDATE_GOLDEN === "1") fs.writeFileSync(GOLDEN_VERSION_FILE, `${PI_TUI_VERSION}\n`);
   const msg = { customType: "postbox-reply", timestamp: AT, details: { events: [{ ...events.peer_message, text: REPORT_TEXT }] } };
   assertGoldenSet("pimd-message", (width, paint) => messageLines(msg, { width, expanded: true, paint, lookup, timeZone: "UTC", hint: "ctrl+o to expand", markdown: host }));
+  assertGoldenSet("pimd-message-collapsed", (width, paint) => messageLines(msg, { width, expanded: false, paint, lookup, timeZone: "UTC", hint: "ctrl+o to expand", markdown: host }));
+  const codeMsg = { customType: "postbox-reply", timestamp: AT, details: { events: [{ ...events.peer_message,
+    text: "# Code check\n\n```js\nconst a = 1;\n\nconst b = 2;\n\nconst c = 3;\n```\n\nDone." }] } };
+  assertGoldenSet("pimd-message-collapsed-code", (width, paint) => messageLines(codeMsg, { width, expanded: false, paint, lookup, timeZone: "UTC", hint: "ctrl+o to expand", markdown: host }));
   let state = reportState();
   state = reduceInboxTui(state, { type: "Key", key: "1" }).state;
   state = reduceInboxTui(state, { type: "ArtifactLoaded", artifactId: "R", token: state.artifactData.R.token,
@@ -182,4 +186,41 @@ test("a folded transcript block counts Pi's lines for its 'more lines' note", { 
   const expanded = messageLines(msg, { width: 100, expanded: true, paint: plainPaint, lookup, timeZone: "UTC", hint: "ctrl+o to expand", markdown: host }).join("\n");
   assert.match(expanded, /flushForum\(batch\);/);
   for (const line of expanded.split("\n")) assert.ok(visibleWidth(line) <= 100);
+});
+
+test("a folded transcript block never cuts mid-table or mid-code-fence", { skip: NO_PI }, () => {
+  const fold = (text, width = 80) => {
+    const msg = { customType: "postbox-reply", timestamp: AT, details: { events: [{ ...events.peer_message, text }] } };
+    return messageLines(msg, { width, expanded: false, paint: plainPaint, lookup, timeZone: "UTC", hint: "ctrl+o to expand", markdown: host }).join("\n");
+  };
+  // Heading + blank + table: must stop after heading, never show a lone top border or half-table.
+  const headTable = "# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| 7 | 8 |\n";
+  const fHeadTable = fold(headTable);
+  assert.match(fHeadTable, /Title/);
+  assert.doesNotMatch(fHeadTable, /┌|│ A/, "no cut table after heading");
+  assert.match(fHeadTable, /… \d+ more lines/);
+
+  // Intro + code fence with blank lines inside: must stop after intro, never leave an unclosed fence.
+  const introCode = "Intro line.\n\n```js\nline1();\n\nline2();\n\nline3();\n```\n\nAfter.";
+  const fIntroCode = fold(introCode);
+  assert.match(fIntroCode, /Intro line\./);
+  assert.doesNotMatch(fIntroCode, /```/, "no unclosed code fence");
+  assert.match(fIntroCode, /… \d+ more lines/);
+
+  // Table-only taller than BODY_PREVIEW: stops before the table instead of leaving a broken half-table.
+  const tableOnly = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| 7 | 8 |\n";
+  const fTableOnly = fold(tableOnly);
+  assert.doesNotMatch(fTableOnly, /┌|│ A/, "no broken half-table at line 0");
+  assert.match(fTableOnly, /… \d+ more lines/);
+
+  // Code-fence-only taller than BODY_PREVIEW: stops before the fence.
+  const codeOnly = "```js\na();\nb();\n\nc();\nd();\ne();\nf();\n```";
+  const fCodeOnly = fold(codeOnly);
+  assert.doesNotMatch(fCodeOnly, /```/, "no unclosed fence at line 0");
+  assert.match(fCodeOnly, /… \d+ more lines/);
+
+  // Short table that fits completely in BODY_PREVIEW followed by more blocks: whole table is shown.
+  const shortTable = "| A | B |\n|---|---|\n| 1 | 2 |\n\nParagraph 1.\n\nParagraph 2.\n\nParagraph 3.";
+  const fShortTable = fold(shortTable);
+  assert.match(fShortTable, /┌[\s\S]*└/, "complete short table is shown");
 });

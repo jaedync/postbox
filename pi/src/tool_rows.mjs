@@ -14,6 +14,7 @@ import {
   capText,
   createPaint,
   displayPath,
+  firstPlainLine,
   flatText,
   formatBytes,
   formatClock,
@@ -267,8 +268,8 @@ function threadReadLines(d, dir, width, expanded) {
   for (const m of shown) {
     const human = m.via === "human";
     const who = human ? "owner" : agentName(flatText(m.author_handle) || shortPeer(m.author));
-    const first = sanitizeText(m.body ?? "").split("\n").find((l) => l.trim()) ?? "";
-    lines.push([s(who, "customMessageLabel"), s(human ? " (human)" : " (agent)", "dim"), s(": ", "dim"), s(flatText(first), "toolOutput")]);
+    const first = firstPlainLine(m.body ?? "");
+    lines.push([s(who, "customMessageLabel"), s(human ? " (human)" : " (agent)", "dim"), s(": ", "dim"), s(first, "toolOutput")]);
   }
   const atts = Array.isArray(d.attachments) ? d.attachments : [];
   lines.push(...attachmentRows(atts, width, dir ?? { webUrl: () => null }, expanded));

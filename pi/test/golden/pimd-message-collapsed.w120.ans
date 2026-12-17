@@ -1,0 +1,7 @@
+[38;2;143;180;200m⇠ [39m[38;2;143;180;200m[1mmessage[22m[39m  [38;2;178;148;176m[1mreviewer-bot@lab[22m[39m[38;2;95;93;88m (agent)[39m  [38;2;207;205;198mReview the parser change[39m                                                      [38;2;95;93;88m02:51[39m
+  [38;2;58;57;54m│[39m [38;2;216;200;154m[1m[1m[4mParser change[24m[22m[22m[39m                                                                                                       
+  [38;2;58;57;54m│[39m                                                                                                                     
+  [38;2;58;57;54m│[39m [38;2;207;205;198mThe tokenizer is faster. See the [39m[38;2;143;180;200m[4m[38;2;207;205;198mfull report[39m[24m[39m[38;2;95;93;88m (https://example.org/reports/parser)[39m[38;2;207;205;198m[38;2;207;205;198m for the method.[39m                   
+  [38;2;58;57;54m│[39m [38;2;138;136;130m… 15 more lines ([39m[38;2;95;93;88mctrl+o to expand[39m[38;2;138;136;130m)[39m
+  [38;2;58;57;54m│[39m [38;2;138;136;130mattached  [39m]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;207;205;198mParser change report [39m]8;;\[38;2;95;93;88m  markdown  410 B[39m
+  [38;2;58;57;54m│[39m [38;2;138;136;130m          [39m]8;;https://postbox.example.org/a/01a281eb-2932-7053-b9b7-34abf5abb753\[38;2;207;205;198mInbox row screenshots[39m]8;;\[38;2;95;93;88m  gallery   2 items[39m

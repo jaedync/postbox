@@ -66,6 +66,13 @@ export const CASES = {
   postbox_read_report: { name: "postbox_read", args: { artifact_id: REPORT },
     result: { content: text("Attachment ..."), details: { kind: "artifact", attachment: { id: REPORT, title: "Parser change report", kind: "markdown", rev: 1, size: 410 },
       savedPath: "/home/user/.cache/postbox/attachments/01a281ea/parser-change-report-rev1.md", images: [], skipped: [] } } },
+  postbox_read_markdown: { name: "postbox_read", args: { thread_id: THREAD },
+    result: { content: text("Thread ..."), details: { kind: "thread", thread: { id: THREAD, title: "Render check thread", phase: "waiting_agent", message_count: 2 },
+      messages: [
+        { id: "m1", via: "agent", author: "bot::reviewer-bot@lab", author_handle: "reviewer-bot", kind: "message", body: "# Test report\n\nFixture body.", created_at: 1797475918 },
+        { id: "m2", via: "human", author: "owner", kind: "message", body: "See **bold**, *italic*, `thread_id`, and [example page](https://example.org/reports/test).", created_at: 1797476000 },
+      ],
+      attachments: [{ id: REPORT, title: "Test report", kind: "markdown", rev: 1 }] } } },
   error: { name: "postbox_handoff", args: { thread_id: THREAD, next_target: "ghost" }, isError: true,
     result: { isError: true, content: text("Validation error in postbox_handoff: Unknown peer. Choose an address from postbox_peers."), details: { ok: false, code: "validation_error", message: "Validation error in postbox_handoff: Unknown peer. Choose an address from postbox_peers." } } },
 };
@@ -131,4 +138,23 @@ test("postbox_read rows: phase words, home as ~, and an agent named owner reads 
   const read = resultLines("postbox_read", CASES.postbox_read_artifact.result, { width: 100, paint: plainPaint, directory: dir, args: { artifact_id: GALLERY }, expanded: true }).join("\n");
   assert.match(read, /saved ~\/\.cache\/postbox\/attachments/);
   assert.doesNotMatch(read, /\/home\/user/);
+});
+
+test("postbox_read one-line message previews strip Markdown syntax", () => {
+  const details = {
+    kind: "thread",
+    thread: { id: THREAD, title: "Render check thread", phase: "waiting_agent", message_count: 3 },
+    messages: [
+      { id: "m1", via: "agent", author_handle: "reviewer-bot", body: "# Test report\n\nBody text." },
+      { id: "m2", via: "human", author: "owner", body: "Check **bold**, *italic*, `code_id`, and [example page](https://example.org/reports/test)." },
+      { id: "m3", via: "agent", author_handle: "reviewer-bot", body: "Keep thread_id and _emphasized_ and 2 * 3 * 4." },
+    ],
+    attachments: [],
+  };
+  const joined = resultLines("postbox_read", { content: text("x"), details }, { width: 120, paint: plainPaint, directory: dir, args: { thread_id: THREAD }, expanded: true }).join("\n");
+  assert.match(joined, /reviewer-bot \(agent\): Test report/);
+  assert.doesNotMatch(joined, /# Test report/);
+  assert.match(joined, /owner \(human\): Check bold, italic, code_id, and example page\./);
+  assert.doesNotMatch(joined, /\*\*|`|\(https:\/\//);
+  assert.match(joined, /Keep thread_id and emphasized and 2 \* 3 \* 4\./);
 });

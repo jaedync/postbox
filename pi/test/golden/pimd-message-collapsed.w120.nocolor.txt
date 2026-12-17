@@ -1,0 +1,7 @@
+⇠ message  reviewer-bot@lab (agent)  Review the parser change                                                      02:51
+  │ Parser change                                                                                                       
+  │                                                                                                                     
+  │ The tokenizer is faster. See the full report (https://example.org/reports/parser) for the method.                   
+  │ … 15 more lines (ctrl+o to expand)
+  │ attached  Parser change report   markdown  410 B
+  │           Inbox row screenshots  gallery   2 items

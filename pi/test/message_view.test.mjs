@@ -34,6 +34,11 @@ test("golden: a message without events (older session) shows the model text", ()
   assertGoldenSet("message-legacy", draw(old, false));
 });
 
+test("golden: collapsed plain-renderer message stops before a code block instead of cutting it", () => {
+  const code = { ...events.peer_message, text: "# Code check\n\nIntro paragraph.\n\n```js\nline1();\nline2();\nline3();\nline4();\nline5();\n```" };
+  assertGoldenSet("message-collapsed-code", draw(message([code]), false));
+});
+
 test("only a verified human event says human; agent names cannot pass for the owner", () => {
   assert.deepEqual(eventView(events.thread_reply, lookup).sender, { name: "owner", tag: "human" });
   assert.deepEqual(eventView(events.spoof, lookup).sender, { name: "unknown", tag: "agent" });

@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 
 import {
   createPaint,
+  firstPlainLine,
   formatBytes,
   markdownLines,
   renderSegs,
   renderSplit,
   sanitizeText,
   shortId,
+  stripMarkdownLine,
   textWidth,
   truncateText,
   visibleWidth,
@@ -94,4 +96,19 @@ test("agentName never lets an agent read as the owner", () => {
   assert.equal(agentName("human"), "unknown");
   assert.equal(agentName(""), "unknown");
   assert.equal(agentName(undefined), "unknown");
+});
+
+test("stripMarkdownLine and firstPlainLine remove Markdown syntax without breaking code or identifiers", () => {
+  assert.equal(stripMarkdownLine("# Test report"), "Test report");
+  assert.equal(stripMarkdownLine("### Section title ###"), "Section title");
+  assert.equal(stripMarkdownLine("> ## Quoted **heading**"), "Quoted heading");
+  assert.equal(stripMarkdownLine("**bold**, *italic*, ***both***, __u__, _i_, ~~old~~"), "bold, italic, both, u, i, old");
+  assert.equal(stripMarkdownLine("Use `foo_bar` and ``a * b`` here"), "Use foo_bar and a * b here");
+  assert.equal(stripMarkdownLine("See [example page](https://example.org/r) and ![chart](https://example.org/c.png)"), "See example page and chart");
+  assert.equal(stripMarkdownLine("Check [**`Parser`**](https://example.org/p)"), "Check Parser");
+  assert.equal(stripMarkdownLine("Keep thread_id and message_id and 2 * 3 * 4"), "Keep thread_id and message_id and 2 * 3 * 4");
+  assert.equal(stripMarkdownLine("`[literal](https://example.org)`"), "[literal](https://example.org)");
+  assert.equal(firstPlainLine("\n\n```js\nconst x = 1;\n```"), "const x = 1;");
+  assert.equal(firstPlainLine("---\n\n# Heading\nBody"), "Heading");
+  assert.equal(stripMarkdownLine("*".repeat(20_000)).length <= 4_000, true);
 });

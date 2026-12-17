@@ -125,6 +125,12 @@ export function isRawRow(row) {
   return Boolean(row) && !Array.isArray(row) && typeof row.raw === "string";
 }
 
+/** Plain text of either row kind, with ANSI escape sequences removed. */
+export function rowPlainText(row) {
+  if (isRawRow(row)) return row.raw.replace(OSC, "").replace(SGR, "");
+  return Array.isArray(row) ? row.map((seg) => (typeof seg?.text === "string" ? seg.text : "")).join("") : "";
+}
+
 /** True for an empty row of either kind: a paragraph break. */
 export function isBlankRow(row) {
   if (isRawRow(row)) return blank(row.raw);

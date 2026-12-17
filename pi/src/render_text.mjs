@@ -350,6 +350,65 @@ function closingHashes(text) {
   return text.slice(0, end).trimEnd();
 }
 
+const CODE_SPAN = /``([^`\n]{1,2000})``|`([^`\n]{1,2000})`/g;
+const LINK_OR_IMAGE = /!?\[([^\][\n]{0,200})\]\([^()[\]\s]{1,2048}\)/g;
+const NO_EDGE_SPACE = (match, pre, inner) => (/^\s|\s$/.test(inner) ? match : pre + inner);
+
+function stripEmphasis(text) {
+  return text
+    .replace(/\*\*\*([^*\n]{1,2000})\*\*\*/g, (m, inner) => (/^\s|\s$/.test(inner) ? m : inner))
+    .replace(/\*\*([^*\n]{1,2000})\*\*/g, (m, inner) => (/^\s|\s$/.test(inner) ? m : inner))
+    .replace(/(^|[^\w*])\*([^*\n]{1,2000})\*(?!\*)/g, NO_EDGE_SPACE)
+    .replace(/(^|[^\w_])___([^_\n]{1,2000})___(?=[^\w_]|$)/g, NO_EDGE_SPACE)
+    .replace(/(^|[^\w_])__([^_\n]{1,2000})__(?=[^\w_]|$)/g, NO_EDGE_SPACE)
+    .replace(/(^|[^\w_])_([^_\n]{1,2000})_(?=[^\w_]|$)/g, NO_EDGE_SPACE)
+    .replace(/~~([^~\n]{1,2000})~~/g, (m, inner) => (/^\s|\s$/.test(inner) ? m : inner));
+}
+
+function stripInlineMarkdown(text) {
+  // sanitizeText removed all NUL bytes, so \x00i\x00 safely shields code contents while emphasis around them still strips.
+  const codes = [];
+  let out = text.replace(CODE_SPAN, (_m, dbl, sgl) => {
+    const idx = codes.push(dbl !== undefined ? dbl.trim() : sgl) - 1;
+    return `\x00${idx}\x00`;
+  });
+  out = out.replace(LINK_OR_IMAGE, "$1");
+  out = stripEmphasis(out);
+  return codes.length ? out.replace(/\x00(\d+)\x00/g, (_m, i) => codes[Number(i)] ?? "") : out;
+}
+
+/**
+ * Strip Markdown syntax from a one-line preview: heading hashes, blockquote
+ * markers, inline code backticks, bold/italic/strikethrough markers, and link
+ * or image syntax (keeping the label text). Linear time on any input.
+ * @param {unknown} raw
+ */
+export function stripMarkdownLine(raw) {
+  let text = sanitizeText(raw).slice(0, 4_000).trim();
+  if (!text) return "";
+  text = text.replace(/^(?:>\s?)+/, "").trimStart();
+  const h = /^#{1,6}\s+(.*)$/.exec(text);
+  if (h) text = closingHashes(h[1]);
+  return flatText(stripInlineMarkdown(text));
+}
+
+const FENCE_OR_RULE = /^\s*(?:(?:`{3,}|~{3,})[\w+-]*|([-*_])(?:\s*\1){2,})\s*$/;
+
+/** First meaningful line of a Markdown body, stripped to plain text for one-line previews. */
+export function firstPlainLine(body) {
+  const lines = sanitizeText(body).slice(0, 8_000).split("\n");
+  let fallback = "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (!fallback) fallback = line;
+    if (!FENCE_OR_RULE.test(line)) {
+      const plain = stripMarkdownLine(line);
+      if (plain) return plain;
+    }
+  }
+  return stripMarkdownLine(fallback);
+}
+
 /**
  * Line-based Markdown for chat bodies: headings, lists, quotes, rules, code
  * fences and inline marks. Line breaks stay as written. No recursion, so a

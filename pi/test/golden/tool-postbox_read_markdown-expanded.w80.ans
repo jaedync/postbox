@@ -1,0 +1,7 @@
+[38;2;143;180;200m[1mpostbox_read[22m[39m  [38;2;143;180;200mReview the parser change[39m
+[38;2;207;205;198mRender check thread[39m  [38;2;95;93;88m2 messages  waiting for an agent[39m
+[38;2;178;148;176mreviewer-bot[39m[38;2;95;93;88m (agent): [39m[38;2;168;166;159mTest report[39m
+[38;2;178;148;176mowner[39m[38;2;95;93;88m (human): [39m[38;2;168;166;159mSee bold, italic, thread_id, and example page.[39m
+[38;2;138;136;130mattached  [39m]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;207;205;198mTest report[39m]8;;\[38;2;95;93;88m  markdown  [39m
+            ]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;95;93;88mhttps://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001[39m]8;;\
+            [38;2;95;93;88mid 01a281ea-6a00-7111-9000-2cacbabd0001[39m

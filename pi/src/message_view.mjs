@@ -11,7 +11,7 @@
  * Peer text is untrusted: it loses every terminal control sequence, and only
  * a verified human event says "human".
  */
-import { createMarkdownBudget, isBlankRow, isRawRow, markdownRows } from "./markdown_host.mjs";
+import { createMarkdownBudget, isBlankRow, isRawRow, markdownRows, rowPlainText } from "./markdown_host.mjs";
 import {
   agentName,
   capText,
@@ -350,13 +350,68 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /**
  * The painted lines of one block.
  */
+const FENCE_OPEN = /^\s*(`{3,}|~{3,})/;
+const FENCE_CLOSE = /^\s*(`{3,}|~{3,})\s*$/;
+const TABLE_TOP = /^\s*┌[─┬]+┐\s*$/;
+const TABLE_MID = /^\s*[│├┌]/;
+const TABLE_BOT = /^\s*└[─┴]+┘\s*$/;
+
+function isPlainCodeRow(row) {
+  return Array.isArray(row) && row.some((seg) => seg?.color === "mdCodeBlock");
+}
+
 /**
- * How many body rows a folded block shows: at most BODY_PREVIEW, cut at the last
- * paragraph break, so a table or code block is not cut in half. At least 2 rows.
+ * Closed block-scanner transition for folded previews:
+ *   Outside | Fence { start, char, len } | Table { start } | PlainCode { start }
  */
-function previewCut(body) {
-  for (let i = BODY_PREVIEW; i >= 2; i--) if (isBlankRow(body[i])) return i;
-  return BODY_PREVIEW;
+function transitionPreviewBlock(state, row, index) {
+  const line = rowPlainText(row);
+  switch (state.kind) {
+    case "Fence": {
+      const m = FENCE_CLOSE.exec(line);
+      if (m && m[1][0] === state.char && m[1].length >= state.len) return { kind: "Outside" };
+      return state;
+    }
+    case "Table":
+      if (TABLE_BOT.test(line)) return { kind: "Outside" };
+      if (TABLE_MID.test(line)) return state;
+      return transitionPreviewBlock({ kind: "Outside" }, row, index);
+    case "PlainCode":
+      if (isPlainCodeRow(row)) return state;
+      return transitionPreviewBlock({ kind: "Outside" }, row, index);
+    case "Outside": {
+      const m = FENCE_OPEN.exec(line);
+      if (m) return { kind: "Fence", start: index, char: m[1][0], len: m[1].length };
+      if (TABLE_TOP.test(line)) return { kind: "Table", start: index };
+      if (isPlainCodeRow(row)) return { kind: "PlainCode", start: index };
+      return state;
+    }
+  }
+}
+
+/**
+ * How many body rows a folded block shows: at most BODY_PREVIEW, cut at a
+ * block boundary. Never leaves a lone table border, half-table, or unclosed
+ * code fence; stops before that block instead.
+ */
+function previewCut(body, limit = BODY_PREVIEW) {
+  const end = Math.min(body.length, limit);
+  const trimBlanks = (cut) => {
+    let n = cut;
+    while (n > 0 && isBlankRow(body[n - 1])) n -= 1;
+    return n;
+  };
+  let state = { kind: "Outside" };
+  let lastBreak = -1;
+  for (let i = 0; i < end; i += 1) {
+    if (state.kind === "Outside" && i >= 2 && isBlankRow(body[i])) lastBreak = i;
+    state = transitionPreviewBlock(state, body[i], i);
+  }
+  if (state.kind === "Fence" || state.kind === "Table") return trimBlanks(state.start);
+  if (state.kind === "PlainCode" && end < body.length && isPlainCodeRow(body[end])) return trimBlanks(state.start);
+  if (end < body.length && isBlankRow(body[end])) return trimBlanks(end);
+  if (lastBreak >= 2) return trimBlanks(lastBreak);
+  return trimBlanks(end);
 }
 
 export function blockLines(view, { width, expanded, paint, time, lookup, hint, markdown }) {
