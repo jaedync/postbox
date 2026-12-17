@@ -6,12 +6,12 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
-import { formatArtifactRead, formatThreadRead, readArtifact, saveArtifact, shortSrc, MAX_IMAGE_TRIES } from "../src/attachments.mjs";
+import { formatArtifactRead, formatThreadRead, readArtifact, saveArtifact, shortSrc, MAX_ANSWER_CHARS, MAX_IMAGE_TRIES, MAX_INLINE_CHARS, MAX_TITLE_CHARS } from "../src/attachments.mjs";
 import { PostboxClient } from "../src/client.mjs";
-import { createDirectory, transitionEntry, MAX_ENTRIES } from "../src/directory.mjs";
-import { createInboxFeed, createInboxTuiState, frameLines, NEWS_SLACK_SECONDS, pasteText, reduceInboxTui, renderInboxTui } from "../src/inbox_tui.mjs";
+import { createDirectory, transitionEntry, MAX_ENTRIES, MAX_PARALLEL } from "../src/directory.mjs";
+import { createInboxFeed, createInboxTuiState, eventSeconds, frameLines, isNewThread, NEWS_SLACK_SECONDS, pasteText, reduceInboxTui, renderInboxTui } from "../src/inbox_tui.mjs";
 import { eventView } from "../src/message_view.mjs";
-import { agentName, charWidth, createPaint, isWebUrl, markdownLines, renderSegs, sanitizeText, textWidth, visibleWidth, wrapSegs } from "../src/render_text.mjs";
+import { agentName, charWidth, createPaint, isWebUrl, markdownLines, onPaintProblem, renderSegs, sanitizeText, textWidth, visibleWidth, wrapSegs } from "../src/render_text.mjs";
 import { resultLines } from "../src/tool_rows.mjs";
 import { plainPaint } from "./helpers/golden.mjs";
 
@@ -181,8 +181,8 @@ test("one thread load at a time: a reload during a load runs after it, and only 
   const m2 = { id: "m2", body: "two", created_at: 2 };
   const landed = reduceInboxTui(state, { type: "ThreadLoaded", threadId: "T", token: first, messages: [m1], attachments: [] });
   assert.equal(landed.state.threadData.T.phase, "Loading");
-  assert.deepEqual(landed.effects.map((e) => e.type), ["LoadThread"]);
-  const second = landed.effects[0].token;
+  assert.deepEqual(landed.effects.map((e) => e.type), ["MarkSeen", "LoadThread"]);
+  const second = landed.effects[1].token;
   assert.notEqual(first, second);
   state = landed.state;
   assert.equal(reduceInboxTui(state, { type: "ThreadLoaded", threadId: "T", token: first, messages: [], attachments: [] }).state, state, "the older answer is ignored");
@@ -438,4 +438,130 @@ test("odd hub values, round 2: prototype kinds, URL controls, revisions, failed 
     failure: (kind, id) => (kind === "attachments" && id === "T" ? "503 Service Unavailable" : null) };
   const view = eventView({ kind: "thread_reply", thread_id: "T", via: "agent", actor_handle: "bot", body: "hi" }, lookup);
   assert.ok(view.notes.some((n) => /attachments not loaded: 503/.test(n)), JSON.stringify(view.notes));
+});
+
+// Round 3 findings.
+
+test("postbox_read caps peer text: each body, all bodies, and each answer value (round 3, H1)", () => {
+  const body = "A".repeat(1_900_000);
+  const messages = Array.from({ length: 20 }, (_, i) => ({ via: "agent", author_handle: "bot", created_at: i + 1, body: `m${i} ${body}` }));
+  const out = formatThreadRead({ thread: { id: "T", title: "x" }, total: 20, attachments: [], messages });
+  assert.ok(out.length < MAX_INLINE_CHARS + 5_000, `${out.length} characters`);
+  assert.match(out, /│ m19 /, "the newest message is kept");
+  assert.doesNotMatch(out, /│ m0 /, "the oldest goes first");
+  assert.match(out, /older messages not shown/);
+  assert.match(out, new RegExp(`more characters of this message not shown`));
+  const short = formatThreadRead({ thread: { id: "T", title: "x" }, total: 1, attachments: [], messages: [{ via: "human", created_at: 1, body: "Ship it." }] });
+  assert.doesNotMatch(short, /not shown/);
+  const answered = formatArtifactRead({ summary: { id: "F", title: "f", kind: "form", rev: 1 }, savedPath: "/home/user/f.json", text: "{}",
+    answers: { answers: [null, { via: "agent", server_rev: "x", answers: { notes: "B".repeat(1_000_000) }, feedback: "C".repeat(1_000_000) }] }, images: [], skipped: [] });
+  assert.ok(answered.length < MAX_ANSWER_CHARS * 3 + 2_000, `${answered.length} characters`);
+  assert.match(answered, /answer rev \?/);
+});
+
+test("a reply box or snooze from the list does not mark the thread seen (round 3, M1)", () => {
+  const T = { id: "T", slug: "t", title: "x", updated_at: 200, record: { state: { phase: "inbox" } } };
+  for (const k of ["s", "r"]) {
+    let st = createInboxTuiState([T], { seen: { T: 100 } });
+    st = reduceInboxTui(st, { type: "Key", key: k }).state;
+    const r = reduceInboxTui(st, { type: "ReloadThread", threadId: "T" });
+    assert.deepEqual(r.effects, [], "no load for a thread that is not on screen");
+    const listed = reduceInboxTui(st, { type: "ThreadsLoaded", threads: [{ ...T, updated_at: 300 }] });
+    assert.deepEqual(listed.effects, []);
+    st = reduceInboxTui(listed.state, { type: "Key", key: "Escape" }).state;
+    assert.equal(isNewThread(st, listed.state.threads[0]), true);
+  }
+});
+
+test("news while /inbox is open shows as new, with the event's own time (round 3, M2)", () => {
+  const T = { id: "T", slug: "t", title: "x", updated_at: 5, record: { state: { phase: "inbox" } } };
+  let st = createInboxTuiState([T]);
+  assert.equal(isNewThread(st, T), false);
+  st = reduceInboxTui(st, { type: "News", threadId: "T", at: 1000 }).state;
+  st = reduceInboxTui(st, { type: "News", threadId: "T", at: 2000 }).state;
+  assert.equal(isNewThread(st, T), true);
+  assert.equal(st.newsAt.T, 1000, "the earliest time counts");
+  assert.equal(reduceInboxTui(st, { type: "News", threadId: "T", at: 3000 }).state, st);
+  const open = reduceInboxTui(st, { type: "Key", key: "Enter" });
+  assert.equal(open.state.since.T, 1000 - NEWS_SLACK_SECONDS);
+  // A replayed event keeps its own time: the feed takes the earliest.
+  const feed = createInboxFeed({ now: () => 9_000_000 });
+  feed.notify("T", 1, 5_000);
+  feed.notify("T", 2);
+  assert.equal(feed.newsAt.get("T"), 5_000);
+  assert.equal(eventSeconds({ message_id: "01a281ea-690b-73b9-a622-73c04e284734" }), Math.floor(0x01a281ea690b / 1000));
+  assert.equal(eventSeconds({ message_id: "m-1" }), undefined);
+  assert.equal(eventSeconds(null), undefined);
+});
+
+test("the directory keeps at most MAX_PARALLEL hub requests in flight (round 3, M3)", async () => {
+  let n = 0;
+  let peak = 0;
+  const slow = async (v) => { peak = Math.max(peak, ++n); await new Promise((r) => setTimeout(r, 2)); n -= 1; return v; };
+  const dir = createDirectory({
+    getThread: (id) => slow({ id }),
+    listThreadArtifacts: (id) => slow(Array.from({ length: 8 }, (_, i) => ({ id: `${id}-${i}`, thread_id: id, kind: "markdown" }))),
+    getArtifact: (id) => slow({ artifact: { id, kind: "markdown" }, revision: { rev: 1, body_text: "x" } }),
+  });
+  for (let i = 0; i < 40; i += 1) { dir.thread(`t${i}`); dir.attachments(`t${i}`); }
+  const until = Date.now() + 20_000;
+  while ((dir.attachments("t39") ?? []).length < 8 && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(dir.attachments("t39").length, 8, "every load still finishes");
+  assert.ok(peak <= MAX_PARALLEL, `${peak} requests at once`);
+});
+
+test("gallery titles, captions and decisions are cut (round 3, M4)", async () => {
+  const dir = path.join(TMP, "long-titles");
+  fs.mkdirSync(dir, { recursive: true });
+  const items = Array.from({ length: 450 }, (_, i) => ({ id: `i${i}`, title: "x".repeat(4_000), caption: "y".repeat(4_000), decision: "z".repeat(4_000), src: `https://example.org/${i}.png` }));
+  const client = {
+    async getArtifact(id) { return { artifact: { id, kind: "gallery", title: "g", current_rev: 1 }, revision: { rev: 1, payload: { items } } }; },
+    async getArtifactAnswers() { return { answers: [] }; },
+  };
+  const read = await readArtifact(client, "G", { dir, images: false });
+  assert.ok(read.summary.items.every((it) => it.title.length <= MAX_TITLE_CHARS && it.caption.length <= MAX_TITLE_CHARS && it.decision.length <= MAX_TITLE_CHARS));
+  assert.ok(formatArtifactRead(read).length < 30_000);
+});
+
+test("round 3 lows: the jump stays with the thread on screen, a failed list load keeps a queued refresh, odd hub values", () => {
+  const A = { id: "A", slug: "a", title: "a", updated_at: 1, record: { state: { phase: "inbox" } } };
+  const B = { id: "B", slug: "b", title: "b", updated_at: 2, record: { state: { phase: "inbox" } } };
+  let st = createInboxTuiState([A, B]);
+  const oa = reduceInboxTui(st, { type: "Key", key: "Enter" });
+  st = reduceInboxTui(reduceInboxTui(oa.state, { type: "Key", key: "Escape" }).state, { type: "Key", key: "j" }).state;
+  const ob = reduceInboxTui(st, { type: "Key", key: "Enter" });
+  st = reduceInboxTui(ob.state, { type: "ThreadLoaded", threadId: "B", token: ob.effects[0].token, messages: [], attachments: [] }).state;
+  st = reduceInboxTui(st, { type: "ThreadLoaded", threadId: "A", token: oa.effects[0].token, messages: [], attachments: [] }).state;
+  assert.deepEqual(st.jump, { phase: "Pending", threadId: "B" });
+
+  let list = reduceInboxTui(createInboxTuiState([A]), { type: "RefreshList" }).state;
+  list = reduceInboxTui(list, { type: "RefreshList" }).state;
+  const failed = reduceInboxTui(list, { type: "ThreadsLoadFailed", token: list.list.token, error: "offline" });
+  assert.deepEqual(failed.effects.map((e) => e.type), ["LoadThreads"]);
+  assert.match(failed.state.statusMessage, /Could not refresh: offline/);
+
+  // null records from a broken hub do not break a frame.
+  st = reduceInboxTui(createInboxTuiState([A]), { type: "ThreadsLoaded", threads: [null, 7, A] }).state;
+  assert.equal(st.threads.length, 1);
+  const open = reduceInboxTui(st, { type: "Key", key: "Enter" });
+  st = reduceInboxTui(open.state, { type: "ThreadLoaded", threadId: "A", token: open.effects[0].token, messages: [null, { id: "m", body: "hi", created_at: 1 }],
+    attachments: [null, { id: "D", title: "d", kind: "form" }] }).state;
+  assert.match(renderInboxTui(st, 60, 14).join("\n"), /hi/);
+  st = reduceInboxTui(st, { type: "Key", key: "1" }).state;
+  st = reduceInboxTui(st, { type: "ArtifactLoaded", artifactId: "D", token: st.artifactData.D.token,
+    read: { summary: { id: "D", title: "d", kind: "form" }, savedPath: "/home/user/d.json", text: "{}", answers: { answers: [null] }, images: [], skipped: [] } }).state;
+  assert.doesNotThrow(() => renderInboxTui(st, 60, 14));
+  for (const w of [4, 5, 6]) assert.ok(frameLines(renderInboxTui(st, Math.max(1, w - 4), 6), w, plainPaint).every((l) => visibleWidth(l) <= w), `width ${w}`);
+});
+
+test("a theme without a color is reported once, and the row still draws", () => {
+  const told = [];
+  onPaintProblem((m) => told.push(m));
+  try {
+    const paint = createPaint({ fg(key) { throw new Error(`Unknown theme color: ${key}`); }, bold: (x) => x }, { noColor: false });
+    for (let i = 0; i < 5; i += 1) assert.equal(paint.fg("roundThreeMissing", "text"), "text");
+    assert.equal(told.filter((m) => /roundThreeMissing/.test(m)).length, 1);
+  } finally {
+    onPaintProblem(null);
+  }
 });

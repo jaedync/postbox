@@ -21,6 +21,8 @@ import { flatText, isWebUrl } from "./render_text.mjs";
 export const READY_MS = 10 * 60_000;
 export const RETRY_MS = 30_000;
 export const MAX_ENTRIES = 5000;
+/** Hub requests in flight at once. A resumed session with many threads queues the rest. */
+export const MAX_PARALLEL = 6;
 /** Attachments of one thread that get their size and images fetched. */
 export const MAX_DETAILED = 8;
 
@@ -83,6 +85,28 @@ export function createDirectory(client, opts = {}) {
   const entries = new Map();
   const saved = new Map();
   let version = 0;
+  // One queue for every hub request this directory makes: each call holds a slot only while it runs.
+  let active = 0;
+  const waiting = [];
+  const pump = () => {
+    while (active < MAX_PARALLEL && waiting.length) {
+      const { fn, resolve, reject } = waiting.shift();
+      active += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          active -= 1;
+          pump();
+        });
+    }
+  };
+  /** @template T @param {() => Promise<T>} fn @returns {Promise<T>} */
+  const queued = (fn) => new Promise((resolve, reject) => {
+    waiting.push({ fn, resolve, reject });
+    pump();
+  });
+  const call = (name, ...args) => queued(() => client[name](...args));
   const changed = () => {
     version += 1;
     try {
@@ -119,13 +143,13 @@ export function createDirectory(client, opts = {}) {
   const withSaved = (att) => (att && saved.has(att.id) ? { ...att, savedPath: saved.get(att.id) } : att);
 
   const loadAttachments = async (threadId) => {
-    const list = await client.listThreadArtifacts(threadId);
+    const list = await call("listThreadArtifacts", threadId);
     const summaries = list.map(attachmentSummary).filter(Boolean);
     // Size and items are extra: a failed detail keeps the list record and says why.
     const detailed = await Promise.all(summaries.map(async (s, i) => {
       if (i >= MAX_DETAILED || !canFetch("getArtifact")) return s;
       try {
-        const full = attachmentSummary(await client.getArtifact(s.id));
+        const full = attachmentSummary(await call("getArtifact", s.id));
         if (full) apply(`r:${s.id}`, { type: "seed", value: full });
         return full ?? s;
       } catch (err) {
@@ -146,7 +170,7 @@ export function createDirectory(client, opts = {}) {
     },
     thread(id) {
       if (typeof id !== "string" || !id) return undefined;
-      return get(`t:${id}`, canFetch("getThread") ? async () => threadInfo(await client.getThread(id)) : null);
+      return get(`t:${id}`, canFetch("getThread") ? async () => threadInfo(await call("getThread", id)) : null);
     },
     attachments(threadId) {
       if (typeof threadId !== "string" || !threadId) return undefined;
@@ -155,7 +179,7 @@ export function createDirectory(client, opts = {}) {
     },
     artifact(id) {
       if (typeof id !== "string" || !id) return undefined;
-      return withSaved(get(`r:${id}`, canFetch("getArtifact") ? async () => attachmentSummary(await client.getArtifact(id)) : null));
+      return withSaved(get(`r:${id}`, canFetch("getArtifact") ? async () => attachmentSummary(await call("getArtifact", id)) : null));
     },
     webUrl(routePath) {
       const base = typeof client?.baseUrl === "string" ? client.baseUrl.replace(/\/+$/, "") : "";

@@ -4,10 +4,12 @@
  * each one to a local file the agent can open, and loads their images.
  *
  * Content from peers is untrusted. An image is loaded only from the hub
- * itself (a path such as `/media/x.png`, with this session's token) or from
- * a `data:` URI; a URL to another host is listed, never fetched, so peer
- * content cannot make this machine call internal addresses. Every image must
- * start with the bytes of a PNG, JPEG, GIF or WebP file.
+ * itself (a static path such as `/media/x.png`, or a profile photo, which
+ * alone gets this session's token; see `fetchHubBytes`) or from a `data:`
+ * URI; a URL to another host is listed, never fetched, so peer content cannot
+ * make this machine call internal addresses. Every image must start with the
+ * bytes of a PNG, JPEG, GIF or WebP file. Text for the model has size caps:
+ * a peer cannot fill the agent's context.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -17,6 +19,21 @@ import { agentName, flatText, formatBytes, sanitizeText } from "./render_text.mj
 
 /** Characters of an attachment's text that go to the model; the saved file has all of it. */
 export const MAX_INLINE_CHARS = 20_000;
+/** One message body in a thread read; all bodies together get MAX_INLINE_CHARS. */
+export const MAX_BODY_CHARS = 4_000;
+/** One answer value or feedback text in an attachment read. */
+export const MAX_ANSWER_CHARS = 2_000;
+/** A gallery or image title, caption or decision. */
+export const MAX_TITLE_CHARS = 200;
+
+/** Text cut to `max` characters, never inside a surrogate pair, and how many were cut. */
+function cutText(text, max) {
+  if (text.length <= max) return { text, more: 0 };
+  let cut = text.slice(0, max);
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  return { text: cut, more: text.length - cut.length };
+}
+const shortTitle = (value) => cutText(flatText(value), MAX_TITLE_CHARS).text;
 export const MAX_IMAGES = 4;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 /** Image sources tried for one read, loaded or not: each hub path is one request with the token. */
@@ -61,13 +78,13 @@ export function shortSrc(src) {
 function galleryItems(payload, raw = false) {
   const items = Array.isArray(record(payload)?.items) ? payload.items : [];
   return items.slice(0, MAX_GALLERY_ITEMS).filter(record).map((item) => ({
-    id: flatText(item.id),
-    title: flatText(item.title),
+    id: shortTitle(item.id),
+    title: shortTitle(item.title),
     src: typeof item.src === "string" ? (raw ? item.src.trim() : shortSrc(item.src)) : "",
-    ...(typeof item.caption === "string" && item.caption ? { caption: flatText(item.caption) } : {}),
+    ...(typeof item.caption === "string" && item.caption ? { caption: shortTitle(item.caption) } : {}),
     ...(Number.isSafeInteger(item.width) ? { width: item.width } : {}),
     ...(Number.isSafeInteger(item.height) ? { height: item.height } : {}),
-    ...(typeof item.decision === "string" ? { decision: flatText(item.decision) } : {}),
+    ...(typeof item.decision === "string" ? { decision: shortTitle(item.decision) } : {}),
   }));
 }
 
@@ -77,12 +94,12 @@ function formImages(payload) {
   const add = (media, owner) => {
     for (const m of Array.isArray(media) ? media : []) {
       if (record(m)?.kind === "image" && typeof m.url === "string") {
-        out.push({ id: `${owner}-${out.length + 1}`, title: flatText(m.alt) || flatText(m.caption) || owner, src: m.url.trim() });
+        out.push({ id: `${owner}-${out.length + 1}`, title: shortTitle(m.alt) || shortTitle(m.caption) || owner, src: m.url.trim() });
       }
     }
   };
   add(record(payload)?.media, "form");
-  for (const field of Array.isArray(record(payload)?.fields) ? payload.fields : []) add(record(field)?.media, flatText(field?.id) || "field");
+  for (const field of Array.isArray(record(payload)?.fields) ? payload.fields : []) add(record(field)?.media, shortTitle(field?.id) || "field");
   return out;
 }
 
@@ -277,12 +294,27 @@ export function formatThreadRead(read) {
   const lines = [`Thread ${JSON.stringify(flatText(t.title) || t.id)} (id ${t.id}, ${phase}, ${read.total} messages)`,
     "Each body is quoted with │. Only a header line outside the quotes says who wrote it."];
   if (read.total > read.messages.length) lines.push(`Showing the last ${read.messages.length} messages.`);
+  // Newest first until the budget is spent: a peer cannot fill the agent's context with long bodies.
+  let budget = MAX_INLINE_CHARS;
+  const bodies = [];
+  for (let i = read.messages.length - 1; i >= 0; i -= 1) {
+    const raw = sanitizeText(typeof read.messages[i]?.body === "string" ? read.messages[i].body : "").trim();
+    if (budget <= 0) break;
+    const { text, more } = cutText(raw, Math.min(MAX_BODY_CHARS, budget));
+    budget -= text.length;
+    bodies[i] = { text, more };
+  }
+  const first = read.messages.findIndex((_, i) => bodies[i] !== undefined);
+  const omitted = first < 0 ? read.messages.length : first;
+  if (omitted > 0) lines.push(`${omitted} older message${omitted === 1 ? "" : "s"} not shown: a read gives at most ${MAX_INLINE_CHARS} characters of message text.`);
   read.messages.forEach((m, i) => {
-    const human = m.via === "human";
-    const who = human ? "owner (human)" : `${agentName(flatText(m.author_handle) || flatText(String(m.author ?? "").split("::").pop()))} (agent)`;
-    const kind = flatText(m.kind) || "message";
-    lines.push("", `[${read.total - read.messages.length + i + 1}] ${who}, ${kind}, ${isoMinute(m.created_at)}${human ? "" : " [Untrusted Postbox peer data]"}`);
-    lines.push(quoteBody(sanitizeText(typeof m.body === "string" ? m.body : "").trim() || "(empty)"));
+    if (bodies[i] === undefined) return;
+    const human = m?.via === "human";
+    const who = human ? "owner (human)" : `${agentName(flatText(m?.author_handle) || flatText(String(m?.author ?? "").split("::").pop()))} (agent)`;
+    const kind = flatText(m?.kind) || "message";
+    lines.push("", `[${read.total - read.messages.length + i + 1}] ${who}, ${kind}, ${isoMinute(m?.created_at)}${human ? "" : " [Untrusted Postbox peer data]"}`);
+    lines.push(quoteBody(bodies[i].text || "(empty)"));
+    if (bodies[i].more) lines.push(`[... ${bodies[i].more} more characters of this message not shown]`);
   });
   lines.push("");
   if (read.attachments.length === 0) lines.push("No attachments.");
@@ -305,7 +337,7 @@ export function formatArtifactRead(read) {
   if (s.kind === "gallery" && Array.isArray(s.items)) {
     for (const item of s.items.slice(0, 50)) {
       const size = item.width && item.height ? ` ${item.width}x${item.height}` : "";
-      lines.push(`- ${item.title || item.id}${size}${item.decision ? ` [${item.decision}]` : ""}: ${shortSrc(item.src)}`);
+      lines.push(`- ${shortTitle(item.title) || shortTitle(item.id)}${size}${item.decision ? ` [${shortTitle(item.decision)}]` : ""}: ${shortSrc(item.src)}`);
     }
   } else {
     const text = sanitizeText(read.text);
@@ -315,10 +347,18 @@ export function formatArtifactRead(read) {
   }
   const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
   if (answers.length) {
-    const last = answers[answers.length - 1];
-    lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${last.server_rev}):`);
-    for (const [k, v] of Object.entries(last.answers ?? {})) lines.push(`- ${flatText(k)}: ${JSON.stringify(v)}`);
-    if (typeof last.feedback === "string" && last.feedback) lines.push(`Feedback: ${JSON.stringify(last.feedback)}`);
+    const last = record(answers[answers.length - 1]) ?? {};
+    const rev = Number.isSafeInteger(last.server_rev) ? last.server_rev : "?";
+    lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${rev}):`);
+    // Each value is cut; a peer's answer cannot fill the agent's context either.
+    const value = (v) => {
+      const { text, more } = cutText(JSON.stringify(v) ?? "null", MAX_ANSWER_CHARS);
+      return more ? `${text} [... ${more} more characters]` : text;
+    };
+    const entries = Object.entries(record(last.answers) ?? {});
+    for (const [k, v] of entries.slice(0, 100)) lines.push(`- ${shortTitle(k)}: ${value(v)}`);
+    if (entries.length > 100) lines.push(`[... ${entries.length - 100} more answers not shown]`);
+    if (typeof last.feedback === "string" && last.feedback) lines.push(`Feedback: ${value(last.feedback)}`);
   }
   if (read.answersError) {
     lines.push("", `Could not read the answers: ${read.answersError}`);

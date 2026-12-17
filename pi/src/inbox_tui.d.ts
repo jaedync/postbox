@@ -116,6 +116,7 @@ export type InboxTuiAction =
   | { readonly type: "ArtifactLoadFailed"; readonly artifactId: string; readonly token: number; readonly error: string }
   | { readonly type: "ScrollTo"; readonly offset: number; readonly jumped?: boolean }
   | { readonly type: "Paste"; readonly text: string }
+  | { readonly type: "News"; readonly threadId: string; readonly at?: number }
   | { readonly type: "ReloadThread"; readonly threadId: string }
   | { readonly type: "ActionCompleted"; readonly message: string }
   | { readonly type: "ActionFailed"; readonly error: string };
@@ -138,7 +139,7 @@ export interface InboxFeed {
   readonly seen: Map<string, number>;
   readonly news: Set<string>;
   readonly newsAt: Map<string, number>;
-  notify(threadId: string, seq?: number): void;
+  notify(threadId: string, seq?: number, at?: number): void;
   markSeen(threadId: string, updatedAt: number): void;
   onEvent(listener: (threadId: string) => void): () => void;
 }
@@ -176,6 +177,7 @@ export function reduceInboxTui(
 export function renderInboxTui(state: InboxTuiState, width: number, height: number, opts?: InboxRenderOptions): string[];
 export function normalizeTerminalKey(data: string): string;
 export function pasteText(data: string): string | null;
+export function eventSeconds(ev: unknown): number | undefined;
 export const MAX_MESSAGE_CHARS: 16000;
 export function openInboxOverlay(
   ui: { custom?: Function; notify?: (message: string, level?: string) => void } | undefined,

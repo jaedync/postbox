@@ -12,7 +12,8 @@ import {
 import { computeBackoffDelay } from "./connection.mjs";
 import { FORUM_LIMIT_MS, FORUM_QUIET_MS, MAX_NOTIFICATION_IDS, forumKey, forumSchedule, validPickup } from "./forum.mjs";
 import { createDirectory } from "./directory.mjs";
-import { createInboxFeed, openInboxOverlay } from "./inbox_tui.mjs";
+import { createInboxFeed, eventSeconds, openInboxOverlay } from "./inbox_tui.mjs";
+import { onPaintProblem } from "./render_text.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { createPostboxTools } from "./tools.mjs";
 
@@ -518,6 +519,8 @@ export default function registerPostboxExtension(pi, options = {}) {
     else if (lastCtx?.hasUI) lastCtx.ui.notify(`Postbox: ${err.message}`, "warning");
     else process.emitWarning(err);
   };
+  // A theme problem in a row is told once, after the frame that found it.
+  onPaintProblem((message) => queueMicrotask(() => reportError(new Error(message))));
   // What /inbox remembers in this session: threads opened, threads with news.
   const inboxFeed = createInboxFeed({ onError: reportError });
 
@@ -815,7 +818,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (closed || seq === null || (sub && !ledger.active.has(key))) return;
     if (typeof ev?.thread_id === "string") {
       directory.touchThread(ev.thread_id);
-      inboxFeed.notify(ev.thread_id, ev.seq);
+      inboxFeed.notify(ev.thread_id, ev.seq, eventSeconds(ev));
     }
     // Identity recovery rewinds the inbox for handoffs only. Do not repeat
     // direct messages, even after they fall out of the delivered-seq cache.
@@ -1068,7 +1071,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       watcher.on("replay_error", reportError);
       watcher.on("cursor_reset", (head) => persist("reset", { head }));
       watcher.on("wake", (ev, cursor) => {
-        if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id, ev.seq);
+        if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id, ev.seq, eventSeconds(ev));
         if (typeof options.onWake === "function") {
           options.onWake(ev, cursor);
         }

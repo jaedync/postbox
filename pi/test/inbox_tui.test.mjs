@@ -165,7 +165,7 @@ test("Enter opens ThreadDetail and c/e/s/r trigger GTD actions and view transiti
   // A reply from the list opens the thread, so the reply shows when it lands.
   res = reduceInboxTui(state, { type: "Key", key: "Enter" });
   assert.deepEqual(res.effects[0], { type: "SubmitReply", threadId: "t-1", body: "OK!" });
-  assert.deepEqual(res.effects.slice(1).map((e) => e.type), ["LoadThread", "MarkSeen"]);
+  assert.deepEqual(res.effects.slice(1).map((e) => e.type), ["LoadThread"]);
   assert.equal(res.state.viewState.view, "ThreadDetail");
 
   // Escape from ThreadDetail returns to BucketList; q from BucketList emits Close.

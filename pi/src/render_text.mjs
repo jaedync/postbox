@@ -119,6 +119,26 @@ function noColorEnv() {
   return typeof process !== "undefined" && typeof process.env?.NO_COLOR === "string" && process.env.NO_COLOR !== "";
 }
 
+/** Theme problems already told, so a missing color is reported once, not on every frame. */
+const paintProblems = new Set();
+let paintProblemHandler = null;
+
+/**
+ * Where theme problems go (the extension shows them as a Pi notice). The row
+ * still draws, in plain text.
+ * @param {((message: string) => void) | null} fn
+ */
+export function onPaintProblem(fn) {
+  paintProblemHandler = typeof fn === "function" ? fn : null;
+}
+
+function reportPaintProblem(what, err) {
+  const message = `Postbox rows: ${what} failed (${err instanceof Error ? err.message : String(err)}); the text is drawn without it.`;
+  if (paintProblems.has(message) || paintProblems.size >= 50) return;
+  paintProblems.add(message);
+  paintProblemHandler?.(message);
+}
+
 /**
  * Theme painter. A theme without a color must not cost the row a frame.
  * With NO_COLOR set, lines stay plain: the glyphs and words carry the meaning.
@@ -133,7 +153,8 @@ export function createPaint(theme, opts = {}) {
       if (noColor || !text || typeof theme?.fg !== "function") return text;
       try {
         return theme.fg(key, text);
-      } catch {
+      } catch (err) {
+        reportPaintProblem(`theme color "${key}"`, err);
         return text;
       }
     },
@@ -141,7 +162,8 @@ export function createPaint(theme, opts = {}) {
       if (noColor || !text || typeof theme?.bold !== "function") return text;
       try {
         return theme.bold(text);
-      } catch {
+      } catch (err) {
+        reportPaintProblem("theme bold", err);
         return text;
       }
     },

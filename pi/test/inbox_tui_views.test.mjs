@@ -96,16 +96,21 @@ test("a thread is new when it changed after the last visit, or sent an event and
   assert.equal(ageText(T0 + 3540, NOW), "1m");
 });
 
-test("Enter loads the thread and marks it seen; a load that is not awaited changes nothing", () => {
+test("Enter loads the thread; it is seen when the load lands; a load that is not awaited changes nothing", () => {
   const state = createInboxTuiState(threads(), { seen: { [THREAD]: T0 + 600 } });
   const res = key(state, "Enter");
   assert.deepEqual(res.state.viewState, { view: "ThreadDetail", threadId: THREAD, scrollOffset: 0 });
-  assert.deepEqual(res.effects, [{ type: "LoadThread", threadId: THREAD, token: 1, open: true }, { type: "MarkSeen", threadId: THREAD, updatedAt: T0 + 3000 }]);
+  assert.deepEqual(res.effects, [{ type: "LoadThread", threadId: THREAD, token: 1, open: true }]);
   assert.equal(res.state.threadData[THREAD].phase, "Loading");
   assert.equal(res.state.since[THREAD], T0 + 600);
-  assert.equal(isNewThread(res.state, threads()[0]), false, "opening clears the marker");
+  assert.equal(isNewThread(res.state, threads()[0]), true, "not seen before the messages are on screen");
+  const failed = reduceInboxTui(res.state, { type: "ThreadLoadFailed", threadId: THREAD, token: 1, error: "hub offline" });
+  assert.deepEqual(failed.effects, [], "a failed load does not mark it seen");
 
-  const loaded = reduceInboxTui(res.state, { type: "ThreadLoaded", threadId: THREAD, token: 1, messages, attachments }).state;
+  const landed = reduceInboxTui(res.state, { type: "ThreadLoaded", threadId: THREAD, token: 1, messages, attachments });
+  assert.deepEqual(landed.effects, [{ type: "MarkSeen", threadId: THREAD, updatedAt: T0 + 3000 }]);
+  const loaded = landed.state;
+  assert.equal(isNewThread(loaded, threads()[0]), false, "the load clears the marker");
   assert.equal(loaded.threadData[THREAD].phase, "Loaded");
   const stale = reduceInboxTui(loaded, { type: "ThreadLoaded", threadId: THREAD, token: 1, messages: [], attachments: [] });
   assert.equal(stale.state, loaded, "a second answer for the same load is ignored");
