@@ -1,0 +1,13 @@
+# Gitleaks reads this file from the repository root.
+# verify-all scans the working tree with --no-git, so build output and
+# installed packages are in the scan. Dependency crates in target/ embed test
+# keys (pkcs8, rsa, p256 and others); they are not Postbox source.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Build output and installed dependencies"
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)node_modules/''',
+]
