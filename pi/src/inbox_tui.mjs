@@ -1109,11 +1109,14 @@ function visibleOf(line) {
  * @param {{ limit?: number, onError?: (err: Error) => void }} [opts]
  */
 /**
- * When an event happened, in Unix seconds, from the time in its message id
- * (the hub makes ids with UUIDv7). Undefined when the event has none.
+ * When an event happened, in Unix seconds: the hub's `at` field, else the
+ * time in its message id (the hub makes ids with UUIDv7). Undefined when the
+ * event has neither.
  * @param {unknown} ev
  */
 export function eventSeconds(ev) {
+  const at = ev && typeof ev === "object" ? /** @type {any} */ (ev).at : undefined;
+  if (Number.isSafeInteger(at) && at > 0) return at;
   const id = ev && typeof ev === "object" ? /** @type {any} */ (ev).message_id : undefined;
   if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) return undefined;
   const ms = Number.parseInt(id.replace(/-/g, "").slice(0, 12), 16);

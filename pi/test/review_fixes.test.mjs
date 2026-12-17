@@ -491,6 +491,8 @@ test("news while /inbox is open shows as new, with the event's own time (round 3
   assert.equal(feed.newsAt.get("T"), 5_000);
   assert.equal(eventSeconds({ message_id: "01a281ea-690b-73b9-a622-73c04e284734" }), Math.floor(0x01a281ea690b / 1000));
   assert.equal(eventSeconds({ message_id: "m-1" }), undefined);
+  assert.equal(eventSeconds({ at: 1797503202, message_id: "01a281ea-690b-73b9-a622-73c04e284734" }), 1797503202, "the hub's own event time comes first");
+  assert.equal(eventSeconds({ at: "soon" }), undefined);
   assert.equal(eventSeconds(null), undefined);
 });
 
