@@ -19,6 +19,8 @@ import { flatText, formatBytes, sanitizeText } from "./render_text.mjs";
 export const MAX_INLINE_CHARS = 20_000;
 export const MAX_IMAGES = 4;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/** Image sources tried for one read, loaded or not: each hub path is one request with the token. */
+export const MAX_IMAGE_TRIES = 8;
 export const MAX_GALLERY_ITEMS = 450;
 const EXTENSIONS = Object.freeze({ markdown: "md", html: "html", diff: "diff" });
 
@@ -106,11 +108,14 @@ export function artifactFileText(fetched) {
 /** Save the attachment under `dir`, private to this user. Returns the file path. */
 export function saveArtifact(fetched, dir) {
   const art = fetched.artifact;
-  const rev = Number.isSafeInteger(fetched?.revision?.rev) ? fetched.revision.rev : art.current_rev ?? 0;
-  const folder = path.join(dir, safeName(art.id, "artifact"));
+  // The revision number goes into the file name: only a whole number from the hub.
+  const rev = [fetched?.revision?.rev, art.current_rev].find((n) => Number.isSafeInteger(n) && n >= 0) ?? 0;
+  const folder = path.resolve(dir, safeName(art.id, "artifact"));
+  const file = path.resolve(folder, `${safeName(art.slug || art.title, "artifact")}-rev${rev}.${EXTENSIONS[flatText(art.kind)] ?? "json"}`);
+  if (path.dirname(file) !== folder || path.dirname(folder) !== path.resolve(dir)) {
+    throw new Error("refusing to save an attachment outside the attachments folder");
+  }
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const ext = EXTENSIONS[flatText(art.kind)] ?? "json";
-  const file = path.join(folder, `${safeName(art.slug || art.title, "artifact")}-rev${rev}.${ext}`);
   fs.writeFileSync(file, artifactFileText(fetched), { mode: 0o600 });
   return file;
 }
@@ -166,23 +171,31 @@ export async function readArtifact(client, artifactId, opts = {}) {
   const savedPath = saveArtifact(fetched, dir);
   const text = artifactFileText(fetched);
   let answers = null;
+  let answersError = null;
   if (summary.kind === "form" && typeof client.getArtifactAnswers === "function") {
     try {
       answers = await client.getArtifactAnswers(artifactId);
-    } catch {
-      answers = null; // A form without answers, or an older hub, still reads.
+    } catch (err) {
+      // 404: a form with no answers yet, or an older hub. Other errors are reported with the read.
+      if (err?.status !== 404) answersError = flatText(err instanceof Error ? err.message : String(err)) || "could not read the answers";
     }
   }
   const sources = summary.kind === "gallery" ? summary.items : summary.kind === "form" ? formImages(fetched.revision?.payload) : [];
   const images = [];
   const skipped = [];
   if (opts.images !== false) {
+    let tries = 0;
     for (const item of sources) {
       if (!item.src) continue;
       if (images.length >= MAX_IMAGES) {
         skipped.push({ title: item.title || item.id, src: item.src, reason: `only ${MAX_IMAGES} images are loaded` });
         continue;
       }
+      if (tries >= MAX_IMAGE_TRIES) {
+        skipped.push({ title: item.title || item.id, src: item.src, reason: `only ${MAX_IMAGE_TRIES} sources are tried` });
+        continue;
+      }
+      tries += 1;
       const loaded = await loadImage(client, item.src);
       if ("skipped" in loaded) {
         skipped.push({ title: item.title || item.id, src: item.src, reason: loaded.skipped });
@@ -191,10 +204,10 @@ export async function readArtifact(client, artifactId, opts = {}) {
       const ext = loaded.mimeType.split("/")[1].replace("jpeg", "jpg");
       const file = path.join(path.dirname(savedPath), `${safeName(item.id || item.title, `image-${images.length + 1}`)}.${ext}`);
       fs.writeFileSync(file, loaded.bytes, { mode: 0o600 });
-      images.push({ title: item.title || item.id, mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
+      images.push({ title: item.title || item.id, src: item.src, mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
     }
   }
-  return { summary, savedPath, text, answers, images, skipped, author: flatText(fetched.artifact.author), via: flatText(fetched.artifact.via) };
+  return { summary, savedPath, text, answers, answersError, images, skipped, author: flatText(fetched.artifact.author), via: flatText(fetched.artifact.via) };
 }
 
 /**
@@ -275,6 +288,9 @@ export function formatArtifactRead(read) {
     lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${last.server_rev}):`);
     for (const [k, v] of Object.entries(last.answers ?? {})) lines.push(`- ${flatText(k)}: ${JSON.stringify(v)}`);
     if (typeof last.feedback === "string" && last.feedback) lines.push(`Feedback: ${JSON.stringify(last.feedback)}`);
+  }
+  if (read.answersError) {
+    lines.push("", `Could not read the answers: ${read.answersError}`);
   }
   for (const img of read.images) lines.push(`Image ${JSON.stringify(img.title)} saved to ${img.path}`);
   for (const s2 of read.skipped) lines.push(`Image ${JSON.stringify(s2.title)} not loaded (${s2.reason}): ${flatText(s2.src)}`);

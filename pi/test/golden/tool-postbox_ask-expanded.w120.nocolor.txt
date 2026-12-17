@@ -1,5 +1,5 @@
 postbox_ask  ? reviewer-bot@lab  “Which branch?”  wait 30s
-reply from reviewer-bot@lab
+reply from reviewer-bot@lab (agent)
 Use release/0.6.
 
 It has the depth cap.

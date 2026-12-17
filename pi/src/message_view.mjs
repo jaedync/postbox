@@ -212,7 +212,7 @@ export function eventView(ev, lookup = emptyLookup()) {
       view.verb = "review";
       view.subject = flatText(artifactInfo?.title) || threadSubject || `artifact ${shortId(artifact ?? "")}`;
       view.body = reviewText(ev, artifactInfo);
-      if (typeof ev.action === "string") view.notes.push(REVIEW_ACTIONS[ev.action] ?? words(ev.action));
+      if (typeof ev.action === "string") view.notes.push(Object.hasOwn(REVIEW_ACTIONS, ev.action) ? REVIEW_ACTIONS[ev.action] : words(ev.action));
       view.attachments = artifact ? [artifactInfo ?? { id: artifact, title: "", kind: "" }] : [];
       break;
     case "ask_replied":
@@ -280,6 +280,7 @@ export function attachmentRows(attachments, room, lookup, expanded) {
     // An address stays whole on screen: it wraps, and each piece links to all of it.
     if (url) rows.push(...wrapSegs([{ text: url, color: "mdLinkUrl", link: url }], room, { first: [pad] }));
     rows.push([pad, { text: `id ${flatText(att.id)}`, color: "dim" }]);
+    if (att.detailError) rows.push([pad, { text: `details not read: ${flatText(att.detailError)}`, color: "warning" }]);
     if (att.savedPath) rows.push([pad, { text: `saved ${displayPath(att.savedPath, lookup.home)}`, color: "dim" }]);
     for (const item of (att.items ?? []).slice(0, 12)) {
       const size = Number.isFinite(item.width) && Number.isFinite(item.height) ? `  ${item.width}×${item.height}` : "";

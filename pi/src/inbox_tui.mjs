@@ -88,7 +88,15 @@ export function createInboxTuiState(threads = [], opts = {}) {
     news: Object.freeze([...(opts.news ?? [])]),
     /** threadId -> the seen value before the current visit, to mark new messages */
     since: Object.freeze({}),
+    /** Counter for load tokens: only the answer to the newest load of an entry is used. */
+    loads: 0,
   });
+}
+
+/** A Loading entry with the next token. */
+function startLoad(state, extra = {}) {
+  const token = state.loads + 1;
+  return { token, entry: Object.freeze({ phase: "Loading", token, ...extra }) };
 }
 
 /** The thread view lists at most 9 attachments (keys 1-9) and the last 200 messages. */
@@ -105,6 +113,7 @@ export function isNewThread(state, thread) {
 
 function openThread(state, thread) {
   const seen = { ...state.seen, [thread.id]: Math.max(Number(thread.updated_at) || 0, state.seen?.[thread.id] ?? 0) };
+  const { token, entry } = startLoad(state, { previous: loadedOf(state.threadData[thread.id]) });
   return {
     state: Object.freeze({
       ...state,
@@ -112,10 +121,25 @@ function openThread(state, thread) {
       statusMessage: null,
       seen: Object.freeze(seen),
       since: Object.freeze({ ...state.since, [thread.id]: state.seen?.[thread.id] ?? null }),
-      threadData: Object.freeze({ ...state.threadData, [thread.id]: Object.freeze({ phase: "Loading", previous: loadedOf(state.threadData[thread.id]) }) }),
+      threadData: Object.freeze({ ...state.threadData, [thread.id]: entry }),
+      loads: token,
     }),
-    effects: [{ type: "LoadThread", threadId: thread.id, open: true }, { type: "MarkSeen", threadId: thread.id, updatedAt: seen[thread.id] }],
+    effects: [{ type: "LoadThread", threadId: thread.id, token, open: true }, { type: "MarkSeen", threadId: thread.id, updatedAt: seen[thread.id] }],
   };
+}
+
+/** Load a thread again; its last data stays on screen while it loads. */
+function reloadThread(state, threadId) {
+  const { token, entry } = startLoad(state, { previous: loadedOf(state.threadData[threadId]) });
+  return {
+    state: Object.freeze({ ...state, threadData: Object.freeze({ ...state.threadData, [threadId]: entry }), loads: token }),
+    effects: [{ type: "LoadThread", threadId, token }],
+  };
+}
+
+/** The thread the open view shows, or null in the list. */
+function viewedThreadId(view) {
+  return view.view === "BucketList" ? null : view.threadId;
 }
 
 function loadedOf(entry) {
@@ -199,7 +223,7 @@ function reduceBucketListKey(state, key) {
     return {
       state: Object.freeze({
         ...state,
-        viewState: Object.freeze({ view: "SnoozePicker", threadId: current.id, selectedPresetIndex: 0 }),
+        viewState: Object.freeze({ view: "SnoozePicker", threadId: current.id, selectedPresetIndex: 0, returnTo: "BucketList" }),
         statusMessage: null,
       }),
       effects: [],
@@ -209,7 +233,7 @@ function reduceBucketListKey(state, key) {
     return {
       state: Object.freeze({
         ...state,
-        viewState: Object.freeze({ view: "ComposeReply", threadId: current.id, draft: "" }),
+        viewState: Object.freeze({ view: "ComposeReply", threadId: current.id, draft: "", returnTo: "BucketList" }),
         statusMessage: null,
       }),
       effects: [],
@@ -223,24 +247,21 @@ function reduceThreadDetailKey(state, key) {
   if (/^[1-9]$/.test(key)) {
     const att = threadAttachments(state, threadId)[Number(key) - 1];
     if (!att) return { state: Object.freeze({ ...state, statusMessage: `No attachment ${key}.` }), effects: [] };
+    const { token, entry } = startLoad(state);
     return {
       state: Object.freeze({
         ...state,
         viewState: Object.freeze({ view: "AttachmentDetail", threadId, artifactId: att.id, scrollOffset: 0 }),
         statusMessage: null,
-        artifactData: Object.freeze({ ...state.artifactData, [att.id]: Object.freeze({ phase: "Loading" }) }),
+        artifactData: Object.freeze({ ...state.artifactData, [att.id]: entry }),
+        loads: token,
       }),
-      effects: [{ type: "LoadArtifact", artifactId: att.id }],
+      effects: [{ type: "LoadArtifact", artifactId: att.id, token }],
     };
   }
   if (key === "R") {
-    return {
-      state: Object.freeze({
-        ...state,
-        threadData: Object.freeze({ ...state.threadData, [threadId]: Object.freeze({ phase: "Loading", previous: loadedOf(state.threadData[threadId]) }) }),
-      }),
-      effects: [{ type: "LoadThread", threadId }, { type: "Refresh" }],
-    };
+    const next = reloadThread(state, threadId);
+    return { state: next.state, effects: [...next.effects, { type: "Refresh" }] };
   }
   if (key === "q" || key === "Escape") {
     return {
@@ -261,7 +282,7 @@ function reduceThreadDetailKey(state, key) {
     return {
       state: Object.freeze({
         ...state,
-        viewState: Object.freeze({ view: "SnoozePicker", threadId, selectedPresetIndex: 0 }),
+        viewState: Object.freeze({ view: "SnoozePicker", threadId, selectedPresetIndex: 0, returnTo: "ThreadDetail" }),
         statusMessage: null,
       }),
       effects: [],
@@ -271,7 +292,7 @@ function reduceThreadDetailKey(state, key) {
     return {
       state: Object.freeze({
         ...state,
-        viewState: Object.freeze({ view: "ComposeReply", threadId, draft: "" }),
+        viewState: Object.freeze({ view: "ComposeReply", threadId, draft: "", returnTo: "ThreadDetail" }),
         statusMessage: null,
       }),
       effects: [],
@@ -280,17 +301,23 @@ function reduceThreadDetailKey(state, key) {
   return { state, effects: [] };
 }
 
+/** Keys with a name; any other key without control characters is text. */
+const NAMED_KEYS = new Set(["Enter", "Tab", "ShiftTab", "Escape", "ArrowUp", "ArrowDown", "Backspace", "PageUp", "PageDown"]);
+const MAX_DRAFT = 8000;
+
+/** Back to where ComposeReply or SnoozePicker opened from. */
+function returnFrom(state) {
+  const { threadId, returnTo } = state.viewState;
+  const view = returnTo === "ThreadDetail"
+    ? Object.freeze({ view: "ThreadDetail", threadId, scrollOffset: 0 })
+    : Object.freeze({ view: "BucketList" });
+  return Object.freeze({ ...state, viewState: view, statusMessage: null });
+}
+
 function reduceComposeReplyKey(state, key) {
-  const { threadId, draft } = state.viewState;
+  const { threadId, draft, returnTo } = state.viewState;
   if (key === "Escape") {
-    return {
-      state: Object.freeze({
-        ...state,
-        viewState: Object.freeze({ view: "ThreadDetail", threadId, scrollOffset: 0 }),
-        statusMessage: null,
-      }),
-      effects: [],
-    };
+    return { state: returnFrom(state), effects: [] };
   }
   if (key === "Enter") {
     const trimmed = draft.trim();
@@ -299,6 +326,12 @@ function reduceComposeReplyKey(state, key) {
         state: Object.freeze({ ...state, statusMessage: "Reply cannot be empty." }),
         effects: [],
       };
+    }
+    // After a reply the thread opens, so the reply shows when it lands.
+    const thread = findThreadById(state.threads, threadId);
+    if (returnTo !== "ThreadDetail" && thread) {
+      const opened = openThread(state, thread);
+      return { state: opened.state, effects: [{ type: "SubmitReply", threadId, body: trimmed }, ...opened.effects] };
     }
     return {
       state: Object.freeze({
@@ -315,17 +348,20 @@ function reduceComposeReplyKey(state, key) {
     return {
       state: Object.freeze({
         ...state,
-        viewState: Object.freeze({ view: "ComposeReply", threadId, draft: chars.join("") }),
+        viewState: Object.freeze({ ...state.viewState, draft: chars.join("") }),
       }),
       effects: [],
     };
   }
-  if (key.length === 1 && key >= " " && key <= "~") {
+  // Typed or pasted text, any script; a newline in a paste becomes a space.
+  if (key && !NAMED_KEYS.has(key) && !/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(key)) {
+    const text = key.replace(/\n/g, " ");
+    const next = Array.from(draft + text).slice(0, MAX_DRAFT).join("");
     return {
       state: Object.freeze({
         ...state,
-        viewState: Object.freeze({ view: "ComposeReply", threadId, draft: draft + key }),
-        statusMessage: null,
+        viewState: Object.freeze({ ...state.viewState, draft: next }),
+        statusMessage: next.length < (draft + text).length ? "The reply is at its length limit." : null,
       }),
       effects: [],
     };
@@ -336,18 +372,14 @@ function reduceComposeReplyKey(state, key) {
 function reduceSnoozePickerKey(state, key) {
   const { threadId, selectedPresetIndex } = state.viewState;
   if (key === "q" || key === "Escape") {
-    return {
-      state: Object.freeze({ ...state, viewState: Object.freeze({ view: "BucketList" }), statusMessage: null }),
-      effects: [],
-    };
+    return { state: returnFrom(state), effects: [] };
   }
   if (key === "j" || key === "ArrowDown") {
     return {
       state: Object.freeze({
         ...state,
         viewState: Object.freeze({
-          view: "SnoozePicker",
-          threadId,
+          ...state.viewState,
           selectedPresetIndex: clampIndex(selectedPresetIndex + 1, SNOOZE_PRESETS.length),
         }),
       }),
@@ -359,8 +391,7 @@ function reduceSnoozePickerKey(state, key) {
       state: Object.freeze({
         ...state,
         viewState: Object.freeze({
-          view: "SnoozePicker",
-          threadId,
+          ...state.viewState,
           selectedPresetIndex: clampIndex(selectedPresetIndex - 1, SNOOZE_PRESETS.length),
         }),
       }),
@@ -424,6 +455,11 @@ function reduceAttachmentDetailKey(state, key) {
   return { state, effects: [] };
 }
 
+/** Only the answer to the newest load of an entry settles it. */
+function tokenMatches(entry, token) {
+  return entry?.phase === "Loading" && Number.isSafeInteger(token) && entry.token === token;
+}
+
 function settleLoad(map, id, entry) {
   return Object.freeze({ ...map, [id]: Object.freeze(entry) });
 }
@@ -443,17 +479,26 @@ export function reduceInboxTui(state, action) {
     case "ThreadsLoaded": {
       const threads = Object.freeze([...(action.threads ?? [])]);
       const items = threadsInBucket(threads, state.activeBucket);
+      // The selection follows its thread when a refresh reorders the list.
+      const selectedId = selectedThread(state)?.id;
+      const found = items.findIndex((t) => t.id === selectedId);
+      // The thread on screen is read: news while it is open is not news after Esc.
+      const viewed = viewedThreadId(state.viewState);
+      const viewedThread = viewed ? threads.find((t) => t.id === viewed) : null;
+      const updated = Number(viewedThread?.updated_at) || 0;
+      const markSeen = viewedThread && updated > (state.seen?.[viewed] ?? -Infinity);
       return {
         state: Object.freeze({
           ...state,
           threads,
-          selectedIndex: clampIndex(state.selectedIndex, items.length),
+          selectedIndex: found >= 0 ? found : clampIndex(state.selectedIndex, items.length),
+          ...(markSeen ? { seen: Object.freeze({ ...state.seen, [viewed]: updated }) } : {}),
         }),
-        effects: [],
+        effects: markSeen ? [{ type: "MarkSeen", threadId: viewed, updatedAt: updated }] : [],
       };
     }
     case "ThreadLoaded": {
-      if (state.threadData[action.threadId]?.phase !== "Loading") return { state, effects: [] };
+      if (!tokenMatches(state.threadData[action.threadId], action.token)) return { state, effects: [] };
       return {
         state: Object.freeze({
           ...state,
@@ -469,7 +514,7 @@ export function reduceInboxTui(state, action) {
     }
     case "ThreadLoadFailed": {
       const entry = state.threadData[action.threadId];
-      if (entry?.phase !== "Loading") return { state, effects: [] };
+      if (!tokenMatches(entry, action.token)) return { state, effects: [] };
       return {
         state: Object.freeze({
           ...state,
@@ -479,13 +524,13 @@ export function reduceInboxTui(state, action) {
       };
     }
     case "ArtifactLoaded":
-      if (state.artifactData[action.artifactId]?.phase !== "Loading") return { state, effects: [] };
+      if (!tokenMatches(state.artifactData[action.artifactId], action.token)) return { state, effects: [] };
       return {
         state: Object.freeze({ ...state, artifactData: settleLoad(state.artifactData, action.artifactId, { phase: "Loaded", read: action.read }) }),
         effects: [],
       };
     case "ArtifactLoadFailed":
-      if (state.artifactData[action.artifactId]?.phase !== "Loading") return { state, effects: [] };
+      if (!tokenMatches(state.artifactData[action.artifactId], action.token)) return { state, effects: [] };
       return {
         state: Object.freeze({ ...state, artifactData: settleLoad(state.artifactData, action.artifactId, { phase: "Failed", error: String(action.error ?? "failed") }) }),
         effects: [],
@@ -502,6 +547,10 @@ export function reduceInboxTui(state, action) {
       };
     case "ScrollTo":
       return { state: withScroll(state, action.offset), effects: [] };
+    case "ReloadThread":
+      // News for the open thread: load it again. Other views wait for their next open.
+      if (state.viewState.view !== "ThreadDetail" || state.viewState.threadId !== action.threadId) return { state, effects: [] };
+      return reloadThread(state, action.threadId);
     case "Key": {
       const key = String(action.key ?? "");
       switch (state.viewState.view) {
@@ -558,7 +607,7 @@ const FOOTER_KEYS = Object.freeze({
 
 /** Key hints that fit the width: later hints drop first, the last one (close or back) stays. */
 function footerSegs(viewState, width) {
-  let pairs = [...(FOOTER_KEYS[viewState.view] ?? [["q", "close"]])];
+  let pairs = [...(Object.hasOwn(FOOTER_KEYS, viewState.view) ? FOOTER_KEYS[viewState.view] : [["q", "close"]])];
   const fits = (list) => list.reduce((n, [k, l], i) => n + (i ? 2 : 0) + textWidth(k) + 1 + textWidth(l), 0) <= width;
   while (pairs.length > 2 && !fits(pairs)) pairs.splice(pairs.length - 2, 1);
   return pairs.flatMap(([k, l], i) => [...(i ? [s("  ")] : []), s(k, "muted"), s(` ${l}`, "dim")]);
@@ -626,7 +675,8 @@ function messageBlock(m, since, room, timeZone) {
 
 function detailBody(state, thread, room, opts) {
   const lines = [];
-  const phaseWord = PHASE_WORDS[thread.record?.state?.phase] ?? flatText(thread.record?.state?.phase);
+  const phase = flatText(thread.record?.state?.phase);
+  const phaseWord = Object.hasOwn(PHASE_WORDS, phase) ? PHASE_WORDS[phase] : phase.replace(/_/g, " ");
   lines.push({ left: [s(flatText(thread.title), "customMessageText", { bold: true })], right: [s(phaseWord, "muted")] });
   const approval = thread.record?.approval ?? {};
   lines.push([
@@ -682,10 +732,11 @@ function attachmentBody(state, view, room, opts) {
   const images = read.images ?? [];
   const skipped = read.skipped ?? [];
   // An image line says where its file is, or why it was not loaded.
-  const imageNote = (title) => {
-    const img = images.find((x) => x.title === title);
+  // An image line says where its file is, or why it was not loaded. Matched by source: titles repeat.
+  const imageNote = (from) => {
+    const img = images.find((x) => x.src === from);
     if (img) return [s(`    saved ${displayPath(img.path, home)}`, "dim")];
-    const sk = skipped.find((x) => x.title === title);
+    const sk = skipped.find((x) => x.src === from);
     return sk ? [s(`    not loaded: ${flatText(sk.reason)}`, "dim")] : null;
   };
   lines.push([]);
@@ -694,7 +745,7 @@ function attachmentBody(state, view, room, opts) {
       const title = flatText(item.title) || flatText(item.id);
       const size = Number.isFinite(item.width) && Number.isFinite(item.height) ? `  ${item.width}×${item.height}` : "";
       lines.push([s("· ", "dim"), s(title, "toolOutput"), s(size, "dim"), s(`  ${flatText(item.src)}`, "mdLinkUrl")]);
-      const note = imageNote(item.title || item.id);
+      const note = imageNote(item.src);
       if (note) lines.push(note);
     }
   } else {
@@ -704,6 +755,7 @@ function attachmentBody(state, view, room, opts) {
     for (const img of images) lines.push([s("image ", "muted"), s(flatText(img.title), "customMessageText"), s(`  ${displayPath(img.path, home)}`, "dim")]);
     for (const sk of skipped) lines.push([s("not loaded ", "muted"), s(flatText(sk.title), "customMessageText"), s(`  ${flatText(sk.reason)}`, "dim")]);
   }
+  if (read.answersError) lines.push([], [s(`Could not read the answers: ${flatText(read.answersError)}`, "warning")]);
   const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
   if (answers.length) {
     const last = answers[answers.length - 1];
@@ -850,7 +902,9 @@ export function normalizeTerminalKey(data) {
 
 /** The overlay's box: a rule with a title on top, side bars, a rule below. Lines fill the width so the transcript never shows through. */
 export function frameLines(inner, width, paint, title = "Postbox") {
-  const w = Math.max(4, Math.floor(width));
+  // Too narrow for a frame: blank rows, never wider than the width.
+  if (!(width >= 4)) return inner.map(() => " ".repeat(Math.max(0, Math.floor(width) || 0)));
+  const w = Math.floor(width);
   const innerWidth = w - 4;
   const label = ` ${title} `;
   const top = paint.fg("border", "╭─") + paint.fg("accent", label.slice(0, Math.max(0, w - 4))) + paint.fg("border", `${"─".repeat(Math.max(0, w - 3 - Math.min(label.length, w - 4)))}╮`);
@@ -878,6 +932,8 @@ export function createInboxFeed(opts = {}) {
   const seen = new Map();
   const news = new Set();
   const listeners = new Set();
+  /** Event numbers already told: the watcher can report one event as a wake and as a reply. */
+  const told = new Set();
   const trim = (c) => {
     while (c.size > limit) c.delete(c.keys().next().value);
   };
@@ -885,8 +941,13 @@ export function createInboxFeed(opts = {}) {
     seen,
     news,
     /** A Postbox event arrived for this thread. */
-    notify(threadId) {
+    notify(threadId, seq) {
       if (typeof threadId !== "string" || !threadId) return;
+      if (Number.isSafeInteger(seq)) {
+        if (told.has(seq)) return;
+        told.add(seq);
+        if (told.size > 256) told.delete(told.values().next().value);
+      }
       news.delete(threadId);
       news.add(threadId);
       trim(news);
@@ -970,7 +1031,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
       };
       const refresh = async () => {
         const refreshed = await client.listThreads();
-        state = reduceInboxTui(state, { type: "ThreadsLoaded", threads: refreshed }).state;
+        dispatch({ type: "ThreadsLoaded", threads: refreshed });
       };
       const runEffect = async (effect) => {
         try {
@@ -1001,9 +1062,9 @@ export async function openInboxOverlay(ui, client, options = {}) {
                 ? `Could not read the details of ${failures.length} attachment${failures.length === 1 ? "" : "s"}: ${errorText(failures[0].reason)}`
                 : null;
               if (effect.open) jumpToNew = effect.threadId;
-              dispatch({ type: "ThreadLoaded", threadId: effect.threadId, messages: messages.slice(-MAX_MESSAGES), attachments, warning });
+              dispatch({ type: "ThreadLoaded", threadId: effect.threadId, token: effect.token, messages: messages.slice(-MAX_MESSAGES), attachments, warning });
             } catch (err) {
-              dispatch({ type: "ThreadLoadFailed", threadId: effect.threadId, error: errorText(err) });
+              dispatch({ type: "ThreadLoadFailed", threadId: effect.threadId, token: effect.token, error: errorText(err) });
             }
             return;
           }
@@ -1012,10 +1073,10 @@ export async function openInboxOverlay(ui, client, options = {}) {
               const read = await readArtifact(client, effect.artifactId, { dir: options.attachmentsDir ?? attachmentsDir() });
               options.directory?.setSaved?.(read.summary.id, read.savedPath);
               const { images, ...rest } = read;
-              dispatch({ type: "ArtifactLoaded", artifactId: effect.artifactId,
-                read: { ...rest, images: images.map(({ title, path, mimeType }) => ({ title, path, mimeType })) } });
+              dispatch({ type: "ArtifactLoaded", artifactId: effect.artifactId, token: effect.token,
+                read: { ...rest, images: images.map(({ title, src: from, path, mimeType }) => ({ title, src: from, path, mimeType })) } });
             } catch (err) {
-              dispatch({ type: "ArtifactLoadFailed", artifactId: effect.artifactId, error: errorText(err) });
+              dispatch({ type: "ArtifactLoadFailed", artifactId: effect.artifactId, token: effect.token, error: errorText(err) });
             }
             return;
           }
@@ -1040,7 +1101,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
             state = reduceInboxTui(state, { type: "ActionCompleted", message: "Reply posted." }).state;
             await refresh();
             if (state.viewState.view === "ThreadDetail" && state.viewState.threadId === effect.threadId) {
-              dispatch({ type: "Key", key: "R" });
+              dispatch({ type: "ReloadThread", threadId: effect.threadId });
             }
           }
         } catch (err) {
@@ -1056,7 +1117,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
       stopEvents = onEvent?.((threadId) => {
         if (closed) return;
         void refresh().then(() => {
-          if (state.viewState.view === "ThreadDetail" && (!threadId || state.viewState.threadId === threadId)) dispatch({ type: "Key", key: "R" });
+          if (state.viewState.view === "ThreadDetail" && (!threadId || state.viewState.threadId === threadId)) dispatch({ type: "ReloadThread", threadId: state.viewState.threadId });
           else tui?.requestRender?.();
         }, (err) => dispatch({ type: "ActionFailed", error: `Could not refresh: ${errorText(err)}` }));
       }) ?? null;

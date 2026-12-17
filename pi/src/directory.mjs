@@ -4,7 +4,12 @@
  * up while they draw; a miss starts one fetch and the row draws ids until it
  * lands. Each entry has one closed lifecycle, changed only by
  * `transitionEntry`: Loading -> Ready | Failed, and a stale Ready or an old
- * Failed entry loads again.
+ * Failed entry loads again. News during a load marks the load stale, so its
+ * result is used once and then loaded again.
+ *
+ * Eviction keeps what the screen uses: an entry read in the last KEEP_MS
+ * stays, even above MAX_ENTRIES, up to HARD_MAX_ENTRIES. A transcript with
+ * more threads than MAX_ENTRIES does not refetch on every frame.
  */
 import { attachmentSummary } from "./attachments.mjs";
 import { flatText, isWebUrl } from "./render_text.mjs";
@@ -12,13 +17,15 @@ import { flatText, isWebUrl } from "./render_text.mjs";
 export const READY_MS = 60_000;
 export const RETRY_MS = 30_000;
 export const MAX_ENTRIES = 500;
+export const HARD_MAX_ENTRIES = 5000;
+export const KEEP_MS = 10_000;
 /** Attachments of one thread that get their size and images fetched. */
 export const MAX_DETAILED = 8;
 
 /**
- * @typedef {{ phase: "Loading", value?: unknown } | { phase: "Ready", value: unknown, at: number } | { phase: "Failed", at: number, value?: unknown }} Entry
+ * @typedef {{ phase: "Loading", value?: unknown, stale?: true } | { phase: "Ready", value: unknown, at: number } | { phase: "Failed", at: number, error: string, value?: unknown }} Entry
  * @param {Entry | undefined} entry
- * @param {{ type: "fetch" } | { type: "loaded", value: unknown } | { type: "failed" } | { type: "seed", value: unknown } | { type: "stale" }} event
+ * @param {{ type: "fetch" } | { type: "loaded", value: unknown } | { type: "failed", error?: string } | { type: "seed", value: unknown } | { type: "stale" }} event
  * @param {number} now
  * @returns {Entry | undefined}
  */
@@ -30,13 +37,18 @@ export function transitionEntry(entry, event, now) {
       if (entry.phase === "Failed" && now - entry.at >= RETRY_MS) return { phase: "Loading", value: entry.value };
       return entry;
     case "loaded":
-      return entry?.phase === "Loading" ? { phase: "Ready", value: event.value, at: now } : entry;
+      // A load that news overtook is shown, then loaded again on the next read.
+      return entry?.phase === "Loading" ? { phase: "Ready", value: event.value, at: entry.stale ? -Infinity : now } : entry;
     case "failed":
-      return entry?.phase === "Loading" ? { phase: "Failed", at: now, ...(entry.value !== undefined ? { value: entry.value } : {}) } : entry;
+      return entry?.phase === "Loading"
+        ? { phase: "Failed", at: now, error: String(event.error ?? "failed"), ...(entry.value !== undefined ? { value: entry.value } : {}) }
+        : entry;
     case "seed":
       return { phase: "Ready", value: event.value, at: now };
     case "stale":
-      return entry?.phase === "Ready" ? { phase: "Ready", value: entry.value, at: -Infinity } : entry;
+      if (entry?.phase === "Ready") return { phase: "Ready", value: entry.value, at: -Infinity };
+      if (entry?.phase === "Loading") return { ...entry, stale: true };
+      return entry;
     default:
       return entry;
   }
@@ -61,14 +73,29 @@ export function createDirectory(client, opts = {}) {
   const now = opts.now ?? Date.now;
   /** @type {Map<string, Entry>} */
   const entries = new Map();
+  /** key -> when a row last read it */
+  const used = new Map();
   const saved = new Map();
   let version = 0;
   const changed = () => {
     version += 1;
     try {
       opts.onChange?.();
-    } catch {
-      // A redraw request must never break a fetch.
+    } catch (err) {
+      // A redraw request must never break a fetch; the error goes to the owner of the hook.
+      opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+  const evict = () => {
+    if (entries.size <= MAX_ENTRIES) return;
+    const cutoff = now() - KEEP_MS;
+    // Oldest first. Past the first entry in use, all are in use: stop there unless over the hard cap.
+    for (const [key, entry] of entries) {
+      if (entries.size <= MAX_ENTRIES) break;
+      const recent = (used.get(key) ?? -Infinity) >= cutoff || entry.phase === "Loading";
+      if (recent && entries.size <= HARD_MAX_ENTRIES) break;
+      entries.delete(key);
+      used.delete(key);
     }
   };
   const apply = (key, event) => {
@@ -78,16 +105,18 @@ export function createDirectory(client, opts = {}) {
       entries.delete(key);
       entries.set(key, next);
     }
-    while (entries.size > MAX_ENTRIES) entries.delete(entries.keys().next().value);
+    evict();
     return next;
   };
   const get = (key, fetcher) => {
+    used.delete(key);
+    used.set(key, now());
     const before = entries.get(key);
     const after = apply(key, { type: "fetch" });
     if (after?.phase === "Loading" && before !== after && fetcher) {
       Promise.resolve()
         .then(fetcher)
-        .then((value) => apply(key, { type: "loaded", value }), () => apply(key, { type: "failed" }))
+        .then((value) => apply(key, { type: "loaded", value }), (err) => apply(key, { type: "failed", error: err instanceof Error ? err.message : String(err) }))
         .then(changed, changed);
     }
     return after?.value;
@@ -98,14 +127,15 @@ export function createDirectory(client, opts = {}) {
   const loadAttachments = async (threadId) => {
     const list = await client.listThreadArtifacts(threadId);
     const summaries = list.map(attachmentSummary).filter(Boolean);
+    // Size and items are extra: a failed detail keeps the list record and says why.
     const detailed = await Promise.all(summaries.map(async (s, i) => {
       if (i >= MAX_DETAILED || !canFetch("getArtifact")) return s;
       try {
         const full = attachmentSummary(await client.getArtifact(s.id));
         if (full) apply(`r:${s.id}`, { type: "seed", value: full });
         return full ?? s;
-      } catch {
-        return s;
+      } catch (err) {
+        return { ...s, detailError: err instanceof Error ? err.message : String(err) };
       }
     }));
     return detailed;
@@ -114,6 +144,11 @@ export function createDirectory(client, opts = {}) {
   return {
     get version() {
       return version;
+    },
+    /** Why the last fetch of a thread or an artifact failed, or null. */
+    failure(kind, id) {
+      const entry = entries.get(`${kind === "thread" ? "t" : kind === "attachments" ? "a" : "r"}:${id}`);
+      return entry?.phase === "Failed" ? entry.error : null;
     },
     thread(id) {
       if (typeof id !== "string" || !id) return undefined;

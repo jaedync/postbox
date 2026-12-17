@@ -1076,6 +1076,7 @@ export function createPostboxTools(client, options = {}) {
             savedPath: read.savedPath,
             images: read.images.map(({ title, path, mimeType }) => ({ title, path, mimeType })),
             skipped: read.skipped,
+            ...(read.answersError ? { answersError: read.answersError } : {}),
           },
         };
       },

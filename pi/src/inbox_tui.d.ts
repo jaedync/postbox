@@ -11,11 +11,14 @@ export interface SnoozePreset {
 
 export const SNOOZE_PRESETS: readonly SnoozePreset[];
 
+/** Where ComposeReply and SnoozePicker go back to. */
+export type ReturnView = "BucketList" | "ThreadDetail";
+
 export type InboxViewState =
   | { readonly view: "BucketList" }
   | { readonly view: "ThreadDetail"; readonly threadId: string; readonly scrollOffset: number }
-  | { readonly view: "ComposeReply"; readonly threadId: string; readonly draft: string }
-  | { readonly view: "SnoozePicker"; readonly threadId: string; readonly selectedPresetIndex: number }
+  | { readonly view: "ComposeReply"; readonly threadId: string; readonly draft: string; readonly returnTo: ReturnView }
+  | { readonly view: "SnoozePicker"; readonly threadId: string; readonly selectedPresetIndex: number; readonly returnTo: ReturnView }
   | { readonly view: "AttachmentDetail"; readonly threadId: string; readonly artifactId: string; readonly scrollOffset: number };
 
 /** A message as `GET /api/threads/:id/messages` returns it. */
@@ -38,10 +41,12 @@ export interface InboxAttachment {
   readonly size?: number;
   readonly fields?: number;
   readonly items?: ReadonlyArray<{ id: string; title: string; src: string; width?: number; height?: number }>;
+  /** Why the size and items could not be read, when the detail fetch failed. */
+  readonly detailError?: string;
 }
 
 export type ThreadLoad =
-  | { readonly phase: "Loading"; readonly previous: ThreadLoaded | null }
+  | { readonly phase: "Loading"; readonly token: number; readonly previous: ThreadLoaded | null }
   | ThreadLoaded
   | { readonly phase: "Failed"; readonly error: string; readonly previous: ThreadLoaded | null };
 
@@ -58,12 +63,13 @@ export interface AttachmentRead {
   readonly savedPath: string;
   readonly text: string;
   readonly answers: unknown;
-  readonly images: ReadonlyArray<{ title: string; path: string; mimeType: string }>;
+  readonly images: ReadonlyArray<{ title: string; src: string; path: string; mimeType: string }>;
+  readonly answersError?: string | null;
   readonly skipped: ReadonlyArray<{ title: string; src: string; reason: string }>;
 }
 
 export type ArtifactLoad =
-  | { readonly phase: "Loading" }
+  | { readonly phase: "Loading"; readonly token: number }
   | { readonly phase: "Loaded"; readonly read: AttachmentRead }
   | { readonly phase: "Failed"; readonly error: string };
 
@@ -81,16 +87,19 @@ export interface InboxTuiState {
   readonly news: readonly string[];
   /** threadId -> the seen value before the current visit; newer messages are new. */
   readonly since: Readonly<Record<string, number | null>>;
+  /** Counter for load tokens. */
+  readonly loads: number;
 }
 
 export type InboxTuiAction =
   | { readonly type: "Key"; readonly key: string }
   | { readonly type: "ThreadsLoaded"; readonly threads: readonly ThreadSummary[] }
-  | { readonly type: "ThreadLoaded"; readonly threadId: string; readonly messages: readonly InboxMessage[]; readonly attachments: readonly InboxAttachment[]; readonly warning?: string | null }
-  | { readonly type: "ThreadLoadFailed"; readonly threadId: string; readonly error: string }
-  | { readonly type: "ArtifactLoaded"; readonly artifactId: string; readonly read: AttachmentRead }
-  | { readonly type: "ArtifactLoadFailed"; readonly artifactId: string; readonly error: string }
+  | { readonly type: "ThreadLoaded"; readonly threadId: string; readonly token: number; readonly messages: readonly InboxMessage[]; readonly attachments: readonly InboxAttachment[]; readonly warning?: string | null }
+  | { readonly type: "ThreadLoadFailed"; readonly threadId: string; readonly token: number; readonly error: string }
+  | { readonly type: "ArtifactLoaded"; readonly artifactId: string; readonly token: number; readonly read: AttachmentRead }
+  | { readonly type: "ArtifactLoadFailed"; readonly artifactId: string; readonly token: number; readonly error: string }
   | { readonly type: "ScrollTo"; readonly offset: number }
+  | { readonly type: "ReloadThread"; readonly threadId: string }
   | { readonly type: "ActionCompleted"; readonly message: string }
   | { readonly type: "ActionFailed"; readonly error: string };
 
@@ -101,8 +110,8 @@ export type InboxTuiEffect =
   | { readonly type: "SnoozeThread"; readonly threadId: string; readonly durationSeconds: number }
   | { readonly type: "SubmitReply"; readonly threadId: string; readonly body: string }
   | { readonly type: "Refresh" }
-  | { readonly type: "LoadThread"; readonly threadId: string; readonly open?: true }
-  | { readonly type: "LoadArtifact"; readonly artifactId: string }
+  | { readonly type: "LoadThread"; readonly threadId: string; readonly token: number; readonly open?: true }
+  | { readonly type: "LoadArtifact"; readonly artifactId: string; readonly token: number }
   | { readonly type: "MarkSeen"; readonly threadId: string; readonly updatedAt: number };
 
 export const MAX_ATTACHMENTS: 9;
@@ -111,7 +120,7 @@ export const MAX_MESSAGES: 200;
 export interface InboxFeed {
   readonly seen: Map<string, number>;
   readonly news: Set<string>;
-  notify(threadId: string): void;
+  notify(threadId: string, seq?: number): void;
   markSeen(threadId: string, updatedAt: number): void;
   onEvent(listener: (threadId: string) => void): () => void;
 }

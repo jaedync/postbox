@@ -65,6 +65,11 @@ const reads = {
     answers: { answers: [{ via: "human", answers: { ship: true, notes: "Ship after the depth cap lands." } }] } },
 };
 
+/** The token of the pending load of a thread (or an artifact). */
+function tok(state, id, map = "threadData") {
+  return state[map][id]?.token;
+}
+
 function key(state, k) {
   return reduceInboxTui(state, { type: "Key", key: k });
 }
@@ -73,7 +78,7 @@ function key(state, k) {
 function openedState() {
   let state = createInboxTuiState(threads(), { seen: { [THREAD]: T0 + 600 } });
   state = key(state, "Enter").state;
-  return reduceInboxTui(state, { type: "ThreadLoaded", threadId: THREAD, messages, attachments }).state;
+  return reduceInboxTui(state, { type: "ThreadLoaded", threadId: THREAD, token: tok(state, THREAD), messages, attachments }).state;
 }
 
 /** Frame text without color or link escapes. */
@@ -95,21 +100,21 @@ test("Enter loads the thread and marks it seen; a load that is not awaited chang
   const state = createInboxTuiState(threads(), { seen: { [THREAD]: T0 + 600 } });
   const res = key(state, "Enter");
   assert.deepEqual(res.state.viewState, { view: "ThreadDetail", threadId: THREAD, scrollOffset: 0 });
-  assert.deepEqual(res.effects, [{ type: "LoadThread", threadId: THREAD, open: true }, { type: "MarkSeen", threadId: THREAD, updatedAt: T0 + 3000 }]);
+  assert.deepEqual(res.effects, [{ type: "LoadThread", threadId: THREAD, token: 1, open: true }, { type: "MarkSeen", threadId: THREAD, updatedAt: T0 + 3000 }]);
   assert.equal(res.state.threadData[THREAD].phase, "Loading");
   assert.equal(res.state.since[THREAD], T0 + 600);
   assert.equal(isNewThread(res.state, threads()[0]), false, "opening clears the marker");
 
-  const loaded = reduceInboxTui(res.state, { type: "ThreadLoaded", threadId: THREAD, messages, attachments }).state;
+  const loaded = reduceInboxTui(res.state, { type: "ThreadLoaded", threadId: THREAD, token: 1, messages, attachments }).state;
   assert.equal(loaded.threadData[THREAD].phase, "Loaded");
-  const stale = reduceInboxTui(loaded, { type: "ThreadLoaded", threadId: THREAD, messages: [], attachments: [] });
+  const stale = reduceInboxTui(loaded, { type: "ThreadLoaded", threadId: THREAD, token: 1, messages: [], attachments: [] });
   assert.equal(stale.state, loaded, "a second answer for the same load is ignored");
-  assert.equal(reduceInboxTui(loaded, { type: "ThreadLoadFailed", threadId: THREAD, error: "x" }).state, loaded);
-  assert.equal(reduceInboxTui(loaded, { type: "ArtifactLoaded", artifactId: REPORT, read: reads[REPORT] }).state, loaded);
+  assert.equal(reduceInboxTui(loaded, { type: "ThreadLoadFailed", threadId: THREAD, token: 1, error: "x" }).state, loaded);
+  assert.equal(reduceInboxTui(loaded, { type: "ArtifactLoaded", artifactId: REPORT, token: 1, read: reads[REPORT] }).state, loaded);
 
   // R reloads and keeps the last data on screen while it loads.
   const again = key(loaded, "R");
-  assert.deepEqual(again.effects, [{ type: "LoadThread", threadId: THREAD }, { type: "Refresh" }]);
+  assert.deepEqual(again.effects, [{ type: "LoadThread", threadId: THREAD, token: 2 }, { type: "Refresh" }]);
   assert.equal(again.state.threadData[THREAD].previous.messages.length, 3);
   assert.match(renderInboxTui(again.state, 80, 30, { now: NOW, timeZone: "UTC" }).join("\n"), /depth cap/);
 });
@@ -163,9 +168,9 @@ test("golden: thread detail with messages, new markers and numbered attachments"
 test("golden: thread detail while loading, after a failure, and with an attachment warning", () => {
   const loading = key(createInboxTuiState(threads()), "Enter").state;
   assertGoldenSet("inbox-thread-loading", draw(loading, 12));
-  const failed = reduceInboxTui(loading, { type: "ThreadLoadFailed", threadId: THREAD, error: "GET /api/threads/x/messages failed: 503" }).state;
+  const failed = reduceInboxTui(loading, { type: "ThreadLoadFailed", threadId: THREAD, token: tok(loading, THREAD), error: "GET /api/threads/x/messages failed: 503" }).state;
   assertGoldenSet("inbox-thread-failed", draw(failed, 12));
-  const warned = reduceInboxTui(loading, { type: "ThreadLoaded", threadId: THREAD, messages: [], attachments: attachments.slice(0, 1),
+  const warned = reduceInboxTui(loading, { type: "ThreadLoaded", threadId: THREAD, token: tok(loading, THREAD), messages: [], attachments: attachments.slice(0, 1),
     warning: "Could not read the details of 1 attachment: 404" }).state;
   const text = draw(warned, 14)(80, plainPaint).join("\n");
   assert.match(text, /No messages yet\./);
@@ -181,14 +186,15 @@ test("a number key opens the attachment; golden views for a document, a gallery 
   for (const [n, id, name] of [["1", REPORT, "markdown"], ["2", GALLERY, "gallery"], ["3", FORM, "form"]]) {
     const res = key(state, n);
     assert.deepEqual(res.state.viewState, { view: "AttachmentDetail", threadId: THREAD, artifactId: id, scrollOffset: 0 });
-    assert.deepEqual(res.effects, [{ type: "LoadArtifact", artifactId: id }]);
+    assert.deepEqual(res.effects, [{ type: "LoadArtifact", artifactId: id, token: tok(res.state, id, "artifactData") }]);
     if (n === "1") assertGoldenSet("inbox-attachment-loading", draw(res.state, 10));
-    const loaded = reduceInboxTui(res.state, { type: "ArtifactLoaded", artifactId: id, read: reads[id] }).state;
+    const loaded = reduceInboxTui(res.state, { type: "ArtifactLoaded", artifactId: id, token: tok(res.state, id, "artifactData"), read: reads[id] }).state;
     assertGoldenSet(`inbox-attachment-${name}`, draw(loaded, 20));
     const back = key(loaded, "Escape").state;
     assert.deepEqual(back.viewState, { view: "ThreadDetail", threadId: THREAD, scrollOffset: 0 });
   }
-  const failed = reduceInboxTui(key(state, "1").state, { type: "ArtifactLoadFailed", artifactId: REPORT, error: "artifact not found" }).state;
+  const opened = key(state, "1").state;
+  const failed = reduceInboxTui(opened, { type: "ArtifactLoadFailed", artifactId: REPORT, token: tok(opened, REPORT, "artifactData"), error: "artifact not found" }).state;
   assert.match(draw(failed, 10)(80, plainPaint).join("\n"), /Could not read it: artifact not found/);
 });
 
@@ -311,8 +317,8 @@ test("property check: random keys with loaded data keep the closed view set and 
     const res = key(state, k);
     state = res.state;
     for (const e of res.effects) {
-      if (e.type === "LoadThread") state = reduceInboxTui(state, { type: "ThreadLoaded", threadId: e.threadId, messages, attachments }).state;
-      if (e.type === "LoadArtifact") state = reduceInboxTui(state, { type: "ArtifactLoaded", artifactId: e.artifactId, read: reads[e.artifactId] }).state;
+      if (e.type === "LoadThread") state = reduceInboxTui(state, { type: "ThreadLoaded", threadId: e.threadId, token: e.token, messages, attachments }).state;
+      if (e.type === "LoadArtifact") state = reduceInboxTui(state, { type: "ArtifactLoaded", artifactId: e.artifactId, token: e.token, read: reads[e.artifactId] }).state;
     }
     seenViews.add(state.viewState.view);
     assert.ok(validViews.has(state.viewState.view));

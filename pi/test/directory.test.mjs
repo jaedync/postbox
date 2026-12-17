@@ -13,8 +13,8 @@ test("transitionEntry: one closed lifecycle with stale reloads and failure back-
   assert.deepEqual(e, { phase: "Ready", value: 1, at: 2 });
   assert.equal(transitionEntry(e, { type: "fetch" }, 3), e);
   assert.deepEqual(transitionEntry(e, { type: "fetch" }, 2 + READY_MS), { phase: "Loading", value: 1 });
-  const failed = transitionEntry({ phase: "Loading" }, { type: "failed" }, 5);
-  assert.deepEqual(failed, { phase: "Failed", at: 5 });
+  const failed = transitionEntry({ phase: "Loading" }, { type: "failed", error: "503" }, 5);
+  assert.deepEqual(failed, { phase: "Failed", at: 5, error: "503" });
   assert.equal(transitionEntry(failed, { type: "fetch" }, 6), failed);
   assert.equal(transitionEntry(failed, { type: "fetch" }, 5 + RETRY_MS).phase, "Loading");
   assert.equal(transitionEntry(e, { type: "loaded", value: 9 }, 7), e, "a late answer cannot replace a ready value");

@@ -11,9 +11,16 @@ import os from "node:os";
 /** @typedef {{ text: string, color?: string, bold?: boolean, link?: string }} Seg */
 
 const ESCAPE_SEQUENCE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[PX^_][^\x1b]*(?:\x1b\\)?|[@-Z\\-_])/g;
-// C0 controls except tab and newline, DEL, C1 controls, bidi and invisible format characters.
-const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufe00-\ufe0f]/g;
-const COMBINING = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/;
+// C0 controls except tab and newline, DEL, C1 controls, line and paragraph
+// separators, every format character (bidi controls, joiners, soft hyphen,
+// tags), unassigned code points, lone surrogates and variation selectors.
+// Unassigned code points go too: Pi measures them by script block, not as marks.
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\p{Cf}\p{Cn}\p{Cs}\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu;
+// Marks that take no column. Pi gives these few a column of their own.
+const ZERO_WIDTH_MARK = /^[\p{Mn}\p{Me}]$/u;
+const PI_SPACING_MARK = /^[\u065f\u0f7f\u102b\u102c\u1031\u1033-\u1035\u1038\u103a-\u103e]$/u;
+/** Rendered text stops here; a longer body ends with a note. */
+export const MAX_RENDER_CHARS = 64_000;
 
 /**
  * Untrusted text as plain, printable lines: no escape sequences, no controls,
@@ -28,7 +35,20 @@ export function sanitizeText(value) {
     .replace(ESCAPE_SEQUENCE, "")
     .replace(/\t/g, "  ")
     .replace(CONTROL, "")
-    .replace(/(^|[\s])[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]+/gu, "$1");
+    .replace(/(^|\s)\p{M}+/gu, "$1");
+}
+
+/**
+ * Text cut to MAX_RENDER_CHARS, with a note that says how much was cut. Layout
+ * is linear, but a 2 MB body still costs every redraw.
+ * @param {string} text
+ * @param {number} [max]
+ */
+export function capText(text, max = MAX_RENDER_CHARS) {
+  if (typeof text !== "string" || text.length <= max) return typeof text === "string" ? text : "";
+  let cut = text.slice(0, max);
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut}\n… ${text.length - cut.length} more characters not shown`;
 }
 
 /** Untrusted text as one line with single spaces. */
@@ -56,9 +76,10 @@ function isWide(cp) {
 /** Columns of one code point: an upper bound of Pi's measure. */
 export function charWidth(ch) {
   const cp = ch.codePointAt(0) ?? 0;
-  if (cp < 0x20) return 0;
+  if (cp === 0x09) return 3; // Pi counts a tab as three columns
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
   if (cp < 0x7f) return 1;
-  if (COMBINING.test(ch)) return 0;
+  if (ZERO_WIDTH_MARK.test(ch) && !PI_SPACING_MARK.test(ch)) return 0;
   return isWide(cp) ? 2 : 1;
 }
 
@@ -233,24 +254,23 @@ export function wrapSegs(segs, width, prefix = {}) {
         continue;
       }
       if (used > start) push();
-      // A word longer than the line breaks at the width.
-      while (textWidth(word) > width - used && width - used > 0) {
-        let part = "";
-        let w = 0;
-        for (const ch of word) {
-          const cw = charWidth(ch);
-          if (used + w + cw > width) break;
-          part += ch;
-          w += cw;
+      // A word longer than the line breaks at the width, in one pass over it.
+      let part = "";
+      let w = 0;
+      for (const ch of word) {
+        const cw = charWidth(ch);
+        if (used + w + cw > width && (part || used > start)) {
+          if (part) line.push({ ...seg, text: part });
+          push();
+          part = "";
+          w = 0;
         }
-        if (!part) break;
-        line.push({ ...seg, text: part });
-        word = word.slice(part.length);
-        push();
+        part += ch;
+        w += cw;
       }
-      if (word) {
-        line.push({ ...seg, text: word });
-        used += textWidth(word);
+      if (part) {
+        line.push({ ...seg, text: part });
+        used += w;
       }
     }
   }
@@ -258,7 +278,8 @@ export function wrapSegs(segs, width, prefix = {}) {
   return lines;
 }
 
-const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\[[^\]\n]+\]\([^)\s]+\))|(https?:\/\/[^\s<>()]+)/g;
+// Bounded parts and no "[" inside a label, so no input makes the scan quadratic.
+const INLINE = /(`[^`\n]{1,2000}`)|(\*\*[^*\n]{1,2000}\*\*)|(\[[^\][\n]{1,200}\]\([^)\s]{1,2048}\))|(https?:\/\/[^\s<>()]{1,2048})/g;
 
 /**
  * Inline Markdown: code spans, strong text, links and bare URLs. Everything else stays literal.
@@ -287,6 +308,21 @@ export function inlineSegs(text, color) {
   return segs;
 }
 
+/** Text without trailing newlines, in linear time. */
+function trimEndLines(text) {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 10) end -= 1;
+  return text.slice(0, end);
+}
+
+/** A heading without its closing "###", in linear time. */
+function closingHashes(text) {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") end -= 1;
+  if (end === text.length || end === 0 || !/\s/.test(text[end - 1])) return text;
+  return text.slice(0, end).trimEnd();
+}
+
 /**
  * Line-based Markdown for chat bodies: headings, lists, quotes, rules, code
  * fences and inline marks. Line breaks stay as written. No recursion, so a
@@ -301,7 +337,7 @@ export function markdownLines(body, width, opts = {}) {
   const out = [];
   let fence = null;
   let blank = false;
-  const lines = body.replace(/\n+$/, "").split("\n");
+  const lines = trimEndLines(capText(body)).split("\n");
   for (const raw of lines) {
     if (opts.maxLines !== undefined && out.length > opts.maxLines) break;
     const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(raw);
@@ -310,11 +346,12 @@ export function markdownLines(body, width, opts = {}) {
       continue;
     }
     if (fence !== null) {
-      out.push(...wrapSegs([{ text: raw.replace(/\s+$/, ""), color: "mdCodeBlock" }], width, { first: [{ text: "  " }] }));
+      out.push(...wrapSegs([{ text: raw.trimEnd(), color: "mdCodeBlock" }], width, { first: [{ text: "  " }] }));
       blank = false;
       continue;
     }
-    const line = raw.replace(/\s+$/, "");
+    // trimEnd, not /\s+$/: that regex is quadratic on a long run of spaces.
+    const line = raw.trimEnd();
     if (line.trim() === "") {
       if (!blank && out.length > 0) out.push([]);
       blank = true;
@@ -323,7 +360,7 @@ export function markdownLines(body, width, opts = {}) {
     blank = false;
     let m;
     if ((m = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line))) {
-      const segs = inlineSegs(m[2].replace(/\s+#+$/, ""), "mdHeading").map((s) => ({ ...s, bold: true }));
+      const segs = inlineSegs(closingHashes(m[2]), "mdHeading").map((s) => ({ ...s, bold: true }));
       out.push(...wrapSegs(segs, width));
     } else if (/^\s{0,3}([-*_])(\s*\1){2,}$/.test(line)) {
       out.push([{ text: "─".repeat(Math.max(1, Math.min(width, 24))), color: "mdHr" }]);
@@ -363,7 +400,7 @@ export function displayPath(filePath, home = os.homedir()) {
 /** The name an agent shows. An agent cannot show as the owner: those names read as "unknown". */
 export function agentName(name) {
   const text = flatText(name);
-  return !text || /^(owner|human)$/i.test(text) ? "unknown" : text;
+  return /^[\w.@:-]{1,64}$/.test(text) && !/^(owner|human)$/i.test(text) ? text : "unknown";
 }
 
 export function shortId(id) {

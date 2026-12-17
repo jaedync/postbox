@@ -815,7 +815,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (closed || seq === null || (sub && !ledger.active.has(key))) return;
     if (typeof ev?.thread_id === "string") {
       directory.touchThread(ev.thread_id);
-      inboxFeed.notify(ev.thread_id);
+      inboxFeed.notify(ev.thread_id, ev.seq);
     }
     // Identity recovery rewinds the inbox for handoffs only. Do not repeat
     // direct messages, even after they fall out of the delivered-seq cache.
@@ -1068,7 +1068,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       watcher.on("replay_error", reportError);
       watcher.on("cursor_reset", (head) => persist("reset", { head }));
       watcher.on("wake", (ev, cursor) => {
-        if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id);
+        if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id, ev.seq);
         if (typeof options.onWake === "function") {
           options.onWake(ev, cursor);
         }

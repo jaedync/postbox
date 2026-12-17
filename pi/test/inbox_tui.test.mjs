@@ -137,7 +137,7 @@ test("Enter opens ThreadDetail and c/e/s/r trigger GTD actions and view transiti
   // Snooze opens SnoozePicker, j moves preset, Enter emits SnoozeThread.
   res = reduceInboxTui(state, { type: "Key", key: "s" });
   state = res.state;
-  assert.deepEqual(state.viewState, { view: "SnoozePicker", threadId: "t-1", selectedPresetIndex: 0 });
+  assert.deepEqual(state.viewState, { view: "SnoozePicker", threadId: "t-1", selectedPresetIndex: 0, returnTo: "ThreadDetail" });
   state = reduceInboxTui(state, { type: "Key", key: "j" }).state;
   assert.equal(state.viewState.selectedPresetIndex, 1);
   res = reduceInboxTui(state, { type: "Key", key: "Enter" });
@@ -149,7 +149,7 @@ test("Enter opens ThreadDetail and c/e/s/r trigger GTD actions and view transiti
   // Reply opens ComposeReply, edits text, Backspace deletes, Enter submits.
   res = reduceInboxTui(res.state, { type: "Key", key: "r" });
   state = res.state;
-  assert.deepEqual(state.viewState, { view: "ComposeReply", threadId: "t-1", draft: "" });
+  assert.deepEqual(state.viewState, { view: "ComposeReply", threadId: "t-1", draft: "", returnTo: "BucketList" });
 
   // Empty submit is rejected cleanly without emitting SubmitReply.
   res = reduceInboxTui(state, { type: "Key", key: "Enter" });
@@ -162,8 +162,10 @@ test("Enter opens ThreadDetail and c/e/s/r trigger GTD actions and view transiti
   state = reduceInboxTui(state, { type: "Key", key: "Backspace" }).state;
   assert.equal(state.viewState.draft, "OK!");
 
+  // A reply from the list opens the thread, so the reply shows when it lands.
   res = reduceInboxTui(state, { type: "Key", key: "Enter" });
-  assert.deepEqual(res.effects, [{ type: "SubmitReply", threadId: "t-1", body: "OK!" }]);
+  assert.deepEqual(res.effects[0], { type: "SubmitReply", threadId: "t-1", body: "OK!" });
+  assert.deepEqual(res.effects.slice(1).map((e) => e.type), ["LoadThread", "MarkSeen"]);
   assert.equal(res.state.viewState.view, "ThreadDetail");
 
   // Escape from ThreadDetail returns to BucketList; q from BucketList emits Close.

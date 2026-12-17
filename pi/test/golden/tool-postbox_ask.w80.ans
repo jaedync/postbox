@@ -1,5 +1,5 @@
 [38;2;143;180;200m[1mpostbox_ask[22m[39m  [38;2;95;93;88m? [39m[38;2;143;180;200mreviewer-bot@lab[39m  [38;2;168;166;159m“Which branch?”[39m[38;2;95;93;88m  wait 30s[39m
-[38;2;138;136;130mreply from [39m[38;2;178;148;176mreviewer-bot@lab[39m
+[38;2;138;136;130mreply from [39m[38;2;178;148;176mreviewer-bot@lab[39m[38;2;95;93;88m (agent)[39m
 [38;2;207;205;198mUse [39m[38;2;199;178;138mrelease/0.6[39m[38;2;207;205;198m.[39m
 
 [38;2;207;205;198mIt has the depth cap.[39m

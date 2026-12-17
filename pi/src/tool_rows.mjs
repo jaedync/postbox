@@ -11,6 +11,7 @@
 import { attachmentRows } from "./message_view.mjs";
 import {
   agentName,
+  capText,
   createPaint,
   displayPath,
   flatText,
@@ -61,13 +62,19 @@ function phaseLine(outcome, timeZone) {
   const state = record(record(record(outcome).next).state);
   const phase = phaseOf(outcome);
   if (!phase) return [[s("done", "muted")]];
-  const segs = [s("thread is now ", "muted"), s(PHASE_WORDS[phase] ?? flatText(phase).replace(/_/g, " "), "toolOutput")];
+  const segs = [s("thread is now ", "muted"), s(phaseWord(phase), "toolOutput")];
   if (state.owner) segs.push(s(`  owner ${shortPeer(state.owner)}`, "dim"));
   if (Number.isFinite(state.lease_until)) segs.push(s(`  lease until ${formatClock(state.lease_until * 1000, timeZone)}`, "dim"));
   if (Number.isFinite(state.wake_at)) segs.push(s(`  until ${formatClock(state.wake_at * 1000, timeZone)}`, "dim"));
   const target = targetText(state.target);
   if (phase === "waiting_agent" && target) segs.push(s(`  for ${shortPeer(target)}`, "dim"));
   return [segs];
+}
+
+/** Plain words for a phase; an unknown phase shows as its own text. */
+function phaseWord(phase) {
+  const text = flatText(phase);
+  return Object.hasOwn(PHASE_WORDS, text) ? PHASE_WORDS[text] : text.replace(/_/g, " ");
 }
 
 function shortPeer(raw) {
@@ -94,7 +101,7 @@ const SPECS = {
   postbox_ask: {
     call: (a) => [s("? ", "dim"), s(flatText(a.to), "accent"), gap(), quote(a.text),
       ...(Number.isInteger(a.timeout_ms) ? [s(`  wait ${Math.round(a.timeout_ms / 1000)}s`, "dim")] : [])],
-    result: (d, a, _dir, width) => [[s("reply from ", "muted"), s(flatText(d.from ?? a.to), "customMessageLabel")],
+    result: (d, a, _dir, width) => [[s("reply from ", "muted"), s(agentName(shortPeer(d.from ?? a.to)), "customMessageLabel"), s(" (agent)", "dim")],
       ...bodyLines(typeof d.reply === "string" ? d.reply : "", width, "customMessageText")],
   },
   postbox_reply: {
@@ -106,7 +113,8 @@ const SPECS = {
     result: (d) => {
       const peers = Array.isArray(d.peers) ? d.peers.filter((p) => p && typeof p === "object") : [];
       if (!peers.length) return [[s("no peers registered", "muted")]];
-      const name = (p) => flatText(p.address ?? (p.name && p.machine ? `${p.name}@${p.machine}` : p.name ?? p.id));
+      // A peer cannot show as the owner.
+      const name = (p) => agentName(flatText(p.address ?? (p.name && p.machine ? `${p.name}@${p.machine}` : p.name ?? p.id)));
       const nameWidth = Math.min(36, Math.max(...peers.map((p) => textWidth(name(p)))));
       const statusWidth = Math.max(...peers.map((p) => textWidth(flatText(p.status))));
       return [[s(plural(peers.length, "peer"), "muted")], ...peers.map((p) => {
@@ -242,6 +250,7 @@ function artifactReadLines(d, dir, width, expanded) {
     lines.push([s("not loaded ", "muted"), s(flatText(sk.title), "customMessageText"), gap(), s(flatText(sk.reason), "dim"),
       ...(expanded && src ? [gap(), s(src, "mdLinkUrl", /^https?:/i.test(src) ? { link: src } : {})] : [])]);
   }
+  if (typeof d.answersError === "string" && d.answersError) lines.push([s("answers not read ", "muted"), s(flatText(d.answersError), "warning")]);
   const url = att.id ? dir?.webUrl?.(`/a/${encodeURIComponent(att.id)}`) : null;
   if (url && expanded) lines.push([s(url, "accent", { link: url })]);
   return lines;
@@ -251,7 +260,7 @@ function threadReadLines(d, dir, width, expanded) {
   const t = record(d.thread);
   const messages = Array.isArray(d.messages) ? d.messages : [];
   const lines = [[s(flatText(t.title) || shortId(t.id ?? ""), "customMessageText"), gap(),
-    s([plural(t.message_count ?? messages.length, "message"), PHASE_WORDS[t.phase] ?? flatText(t.phase).replace(/_/g, " ")].filter(Boolean).join("  "), "dim")]];
+    s([plural(t.message_count ?? messages.length, "message"), phaseWord(t.phase)].filter(Boolean).join("  "), "dim")]];
   const shown = expanded ? messages : messages.slice(-2);
   for (const m of shown) {
     const human = m.via === "human";
@@ -289,8 +298,9 @@ export function callLine(name, args, { width, paint, directory }) {
   let rest = [];
   try {
     rest = spec.call ? spec.call(record(args), directory) : [];
-  } catch {
-    rest = [];
+  } catch (err) {
+    // A row must not stop the transcript; the row says that it could not show the arguments.
+    rest = [s(`(arguments not shown: ${flatText(err instanceof Error ? err.message : String(err))})`, "dim")];
   }
   return renderSegs([s(name, "toolTitle", { bold: true }), ...(rest.length ? [gap(), ...rest] : [])], width, paint);
 }
@@ -307,16 +317,20 @@ export function resultLines(name, result, opts) {
   if (opts.isPartial) return [renderSegs([s("…", "dim")], width, paint)];
   let rows;
   if (opts.isError || result?.isError) {
-    const text = flatText(record(result?.details).message) || flatText(resultTextOf(result)) || "failed";
+    const text = flatText(capText(String(record(result?.details).message ?? ""))) || flatText(capText(resultTextOf(result))) || "failed";
     rows = wrapSegs([s(text, "error")], width);
   } else {
-    const spec = SPECS[name];
+    const spec = Object.hasOwn(SPECS, name) ? SPECS[name] : null;
+    let failure = null;
     try {
       rows = spec?.result ? spec.result(record(result?.details), record(opts.args), opts.directory, width, expanded) : null;
-    } catch {
+    } catch (err) {
       rows = null;
+      failure = flatText(err instanceof Error ? err.message : String(err)) || "error";
     }
-    if (!rows) rows = markdownLines(sanitizeText(resultTextOf(result)), width, { color: "toolOutput" });
+    // Without a spec, or when it fails, the row shows the tool's own text, and says why.
+    if (!rows) rows = [...(failure ? [[s(`(could not draw this result: ${failure})`, "warning")]] : []),
+      ...markdownLines(sanitizeText(resultTextOf(result)), width, { color: "toolOutput" })];
   }
   rows = rows.filter((r) => Array.isArray(r));
   if (!expanded && rows.length > RESULT_PREVIEW + 1) rows = [...rows.slice(0, RESULT_PREVIEW), more(rows.length - RESULT_PREVIEW, hint)];
