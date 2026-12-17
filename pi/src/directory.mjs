@@ -23,8 +23,6 @@ export const RETRY_MS = 30_000;
 export const MAX_ENTRIES = 5000;
 /** Hub requests in flight at once. A resumed session with many threads queues the rest. */
 export const MAX_PARALLEL = 6;
-/** Attachments of one thread that get their size and images fetched. */
-export const MAX_DETAILED = 8;
 
 /**
  * @typedef {{ phase: "Loading", value?: unknown }
@@ -77,7 +75,7 @@ function threadInfo(t) {
 
 /**
  * @param {any} client
- * @param {{ now?: () => number, onChange?: () => void }} [opts]
+ * @param {{ now?: () => number }} [opts]
  */
 export function createDirectory(client, opts = {}) {
   const now = opts.now ?? Date.now;
@@ -109,12 +107,6 @@ export function createDirectory(client, opts = {}) {
   const call = (name, ...args) => queued(() => client[name](...args));
   const changed = () => {
     version += 1;
-    try {
-      opts.onChange?.();
-    } catch (err) {
-      // A redraw request must never break a fetch; the error goes to the owner of the hook.
-      opts.onError?.(err instanceof Error ? err : new Error(String(err)));
-    }
   };
   const apply = (key, event, { touch = false } = {}) => {
     const before = entries.get(key);
@@ -141,22 +133,16 @@ export function createDirectory(client, opts = {}) {
   };
   const canFetch = (name) => typeof client?.[name] === "function";
   const withSaved = (att) => (att && saved.has(att.id) ? { ...att, savedPath: saved.get(att.id) } : att);
+  const withCachedDetail = (att) => {
+    if (!att) return att;
+    const cached = entries.get(`r:${att.id}`)?.value;
+    return withSaved(cached ? { ...att, ...cached } : att);
+  };
 
+  // Use list metadata only: never download full artifact revisions solely to compute sizes.
   const loadAttachments = async (threadId) => {
     const list = await call("listThreadArtifacts", threadId);
-    const summaries = list.map(attachmentSummary).filter(Boolean);
-    // Size and items are extra: a failed detail keeps the list record and says why.
-    const detailed = await Promise.all(summaries.map(async (s, i) => {
-      if (i >= MAX_DETAILED || !canFetch("getArtifact")) return s;
-      try {
-        const full = attachmentSummary(await call("getArtifact", s.id));
-        if (full) apply(`r:${s.id}`, { type: "seed", value: full });
-        return full ?? s;
-      } catch (err) {
-        return { ...s, detailError: err instanceof Error ? err.message : String(err) };
-      }
-    }));
-    return detailed;
+    return (Array.isArray(list) ? list : []).map(attachmentSummary).filter(Boolean);
   };
 
   return {
@@ -175,7 +161,7 @@ export function createDirectory(client, opts = {}) {
     attachments(threadId) {
       if (typeof threadId !== "string" || !threadId) return undefined;
       const list = get(`a:${threadId}`, canFetch("listThreadArtifacts") ? () => loadAttachments(threadId) : null);
-      return Array.isArray(list) ? list.map(withSaved) : undefined;
+      return Array.isArray(list) ? list.map(withCachedDetail) : undefined;
     },
     artifact(id) {
       if (typeof id !== "string" || !id) return undefined;

@@ -617,11 +617,25 @@ export function reduceInboxTui(state, action) {
       const at = Number.isFinite(action.at) ? action.at : null;
       const earlier = at !== null && !(Object.hasOwn(state.newsAt, action.threadId) && state.newsAt[action.threadId] <= at);
       if (news === state.news && !earlier) return { state, effects: [] };
+      let newsAt = state.newsAt;
+      if (earlier || news !== state.news) {
+        const keep = new Set(news);
+        const next = {};
+        for (const [k, v] of Object.entries(state.newsAt)) {
+          if (keep.has(k)) next[k] = v;
+        }
+        if (earlier) next[action.threadId] = at;
+        const keys = Object.keys(next);
+        if (keys.length > MAX_NEWS) {
+          for (const k of keys.slice(0, keys.length - MAX_NEWS)) delete next[k];
+        }
+        newsAt = Object.freeze(next);
+      }
       return {
         state: Object.freeze({
           ...state,
           news: Object.freeze(news),
-          ...(earlier ? { newsAt: Object.freeze({ ...state.newsAt, [action.threadId]: at }) } : {}),
+          newsAt,
         }),
         effects: [],
       };

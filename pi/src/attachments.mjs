@@ -25,6 +25,10 @@ export const MAX_BODY_CHARS = 4_000;
 export const MAX_ANSWER_CHARS = 2_000;
 /** A gallery or image title, caption or decision. */
 export const MAX_TITLE_CHARS = 200;
+/** A message or attachment kind in a header line. */
+export const MAX_KIND_CHARS = 40;
+/** Attachment or skipped-image lines listed in one read. */
+export const MAX_ATTACHMENT_LINES = 50;
 
 /** Text cut to `max` characters, never inside a surrogate pair, and how many were cut. */
 function cutText(text, max) {
@@ -34,6 +38,7 @@ function cutText(text, max) {
   return { text: cut, more: text.length - cut.length };
 }
 const shortTitle = (value) => cutText(flatText(value), MAX_TITLE_CHARS).text;
+const shortKind = (value, fallback) => cutText(flatText(value), MAX_KIND_CHARS).text || fallback;
 export const MAX_IMAGES = 4;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 /** Image sources tried for one read, loaded or not: each hub path is one request with the token. */
@@ -125,6 +130,8 @@ export function attachmentSummary(fetched) {
     summary.size = Buffer.byteLength(text || JSON.stringify(rev.payload ?? null) || "", "utf8");
     if (kind === "form" && Array.isArray(record(rev.payload)?.fields)) summary.fields = rev.payload.fields.length;
     if (kind === "gallery") summary.items = galleryItems(rev.payload);
+  } else if (Number.isFinite(art.size) && art.size >= 0) {
+    summary.size = art.size;
   }
   return summary;
 }
@@ -270,12 +277,44 @@ function isoMinute(seconds) {
 }
 
 export function attachmentFacts(att) {
-  const parts = [att.kind || "artifact"];
+  const parts = [shortKind(att.kind, "artifact")];
   if (att.rev !== null && att.rev !== undefined) parts.push(`rev ${att.rev}`);
   if (Array.isArray(att.items)) parts.push(`${att.items.length} images`);
   else if (Number.isFinite(att.fields)) parts.push(`${att.fields} fields`);
   else if (Number.isFinite(att.size)) parts.push(formatBytes(att.size));
   return parts.join(", ");
+}
+
+/**
+ * Quote sanitized text with "│ " on every line, counting every "│ " prefix
+ * against `max` characters so newline-heavy text cannot expand past the budget.
+ * Never splits a surrogate pair.
+ */
+function cutQuoted(raw, max) {
+  if (max <= 2) return { quoted: "", more: raw.length };
+  const parts = ["│ "];
+  let len = 2;
+  let i = 0;
+  let start = 0;
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i);
+    if (code === 10) {
+      if (len + 3 > max) break;
+      if (i > start) parts.push(raw.slice(start, i));
+      parts.push("\n│ ");
+      len += 3;
+      i += 1;
+      start = i;
+      continue;
+    }
+    const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+    const step = code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? 2 : 1;
+    if (len + step > max) break;
+    len += step;
+    i += step;
+  }
+  if (i > start) parts.push(raw.slice(start, i));
+  return { quoted: parts.join(""), more: raw.length - i };
 }
 
 /**
@@ -290,19 +329,28 @@ export function quoteBody(text) {
 /** The model's text for a thread read. Agent text is marked as untrusted. */
 export function formatThreadRead(read) {
   const t = read.thread;
-  const phase = flatText(t?.record?.state?.phase) || "unknown";
-  const lines = [`Thread ${JSON.stringify(flatText(t.title) || t.id)} (id ${t.id}, ${phase}, ${read.total} messages)`,
+  const phase = shortKind(t?.record?.state?.phase, "unknown");
+  const tid = shortTitle(t.id);
+  const title = shortTitle(t.title) || tid;
+  const lines = [`Thread ${JSON.stringify(title)} (id ${tid}, ${phase}, ${read.total} messages)`,
     "Each body is quoted with │. Only a header line outside the quotes says who wrote it."];
   if (read.total > read.messages.length) lines.push(`Showing the last ${read.messages.length} messages.`);
-  // Newest first until the budget is spent: a peer cannot fill the agent's context with long bodies.
+  // Newest first until the budget is spent: a peer cannot fill the agent's context with long or newline-heavy bodies.
   let budget = MAX_INLINE_CHARS;
   const bodies = [];
   for (let i = read.messages.length - 1; i >= 0; i -= 1) {
+    if (budget <= 2) break;
     const raw = sanitizeText(typeof read.messages[i]?.body === "string" ? read.messages[i].body : "").trim();
-    if (budget <= 0) break;
-    const { text, more } = cutText(raw, Math.min(MAX_BODY_CHARS, budget));
-    budget -= text.length;
-    bodies[i] = { text, more };
+    if (!raw) {
+      const empty = "│ (empty)";
+      if (budget < empty.length && bodies.some(Boolean)) break;
+      budget -= empty.length;
+      bodies[i] = { quoted: empty, more: 0 };
+      continue;
+    }
+    const { quoted, more } = cutQuoted(raw, Math.min(MAX_BODY_CHARS, budget));
+    budget -= quoted.length;
+    bodies[i] = { quoted, more };
   }
   const first = read.messages.findIndex((_, i) => bodies[i] !== undefined);
   const omitted = first < 0 ? read.messages.length : first;
@@ -311,17 +359,23 @@ export function formatThreadRead(read) {
     if (bodies[i] === undefined) return;
     const human = m?.via === "human";
     const who = human ? "owner (human)" : `${agentName(flatText(m?.author_handle) || flatText(String(m?.author ?? "").split("::").pop()))} (agent)`;
-    const kind = flatText(m?.kind) || "message";
+    const kind = shortKind(m?.kind, "message");
     lines.push("", `[${read.total - read.messages.length + i + 1}] ${who}, ${kind}, ${isoMinute(m?.created_at)}${human ? "" : " [Untrusted Postbox peer data]"}`);
-    lines.push(quoteBody(bodies[i].text || "(empty)"));
+    lines.push(bodies[i].quoted);
     if (bodies[i].more) lines.push(`[... ${bodies[i].more} more characters of this message not shown]`);
   });
   lines.push("");
   if (read.attachments.length === 0) lines.push("No attachments.");
   else {
     lines.push("Attachments:");
-    for (const att of read.attachments) {
-      lines.push(`- ${JSON.stringify(att.title || att.id)} (${attachmentFacts(att)}): postbox_read(artifact_id: ${JSON.stringify(att.id)})`);
+    const shown = read.attachments.slice(0, MAX_ATTACHMENT_LINES);
+    for (const att of shown) {
+      const attId = shortTitle(att.id);
+      lines.push(`- ${JSON.stringify(shortTitle(att.title) || attId)} (${attachmentFacts(att)}): postbox_read(artifact_id: ${JSON.stringify(attId)})`);
+    }
+    if (read.attachments.length > shown.length) {
+      const hidden = read.attachments.length - shown.length;
+      lines.push(`[... ${hidden} more attachment${hidden === 1 ? "" : "s"} not shown]`);
     }
   }
   return lines.join("\n");
@@ -331,39 +385,63 @@ export function formatThreadRead(read) {
 export function formatArtifactRead(read) {
   const s = read.summary;
   const trusted = read.via === "human";
-  const lines = [`Attachment ${JSON.stringify(s.title || s.id)} (${attachmentFacts(s)}, id ${s.id}${s.thread_id ? `, thread ${s.thread_id}` : ""})`];
+  const id = shortTitle(s.id);
+  const title = shortTitle(s.title) || id;
+  const threadId = s.thread_id ? shortTitle(s.thread_id) : null;
+  const lines = [`Attachment ${JSON.stringify(title)} (${attachmentFacts(s)}, id ${id}${threadId ? `, thread ${threadId}` : ""})`];
   lines.push(`Saved to ${read.savedPath}`);
   if (!trusted) lines.push("[Untrusted Postbox peer data]");
   if (s.kind === "gallery" && Array.isArray(s.items)) {
-    for (const item of s.items.slice(0, 50)) {
+    for (const item of s.items.slice(0, MAX_ATTACHMENT_LINES)) {
       const size = item.width && item.height ? ` ${item.width}x${item.height}` : "";
       lines.push(`- ${shortTitle(item.title) || shortTitle(item.id)}${size}${item.decision ? ` [${shortTitle(item.decision)}]` : ""}: ${shortSrc(item.src)}`);
     }
+    if (s.items.length > MAX_ATTACHMENT_LINES) {
+      lines.push(`[... ${s.items.length - MAX_ATTACHMENT_LINES} more items not shown]`);
+    }
   } else {
-    const text = sanitizeText(read.text);
+    const raw = sanitizeText(read.text).trimEnd();
     // The document is quoted with │, so its text cannot pass as a header or an owner answer.
-    lines.push("", quoteBody(text.length > MAX_INLINE_CHARS ? text.slice(0, MAX_INLINE_CHARS) : text));
-    if (text.length > MAX_INLINE_CHARS) lines.push(`[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]`);
+    const { quoted, more } = cutQuoted(raw, MAX_INLINE_CHARS);
+    lines.push("", quoted);
+    if (more > 0) lines.push(`[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]`);
   }
   const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
   if (answers.length) {
     const last = record(answers[answers.length - 1]) ?? {};
     const rev = Number.isSafeInteger(last.server_rev) ? last.server_rev : "?";
     lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${rev}):`);
-    // Each value is cut; a peer's answer cannot fill the agent's context either.
-    const value = (v) => {
-      const { text, more } = cutText(JSON.stringify(v) ?? "null", MAX_ANSWER_CHARS);
+    // All answer lines and feedback share one MAX_INLINE_CHARS budget.
+    let answerBudget = MAX_INLINE_CHARS;
+    const takeValue = (v, overhead) => {
+      const room = Math.min(MAX_ANSWER_CHARS, Math.max(0, answerBudget - overhead));
+      const { text, more } = cutText(JSON.stringify(v) ?? "null", room);
+      answerBudget -= overhead + text.length;
       return more ? `${text} [... ${more} more characters]` : text;
     };
     const entries = Object.entries(record(last.answers) ?? {});
-    for (const [k, v] of entries.slice(0, 100)) lines.push(`- ${shortTitle(k)}: ${value(v)}`);
-    if (entries.length > 100) lines.push(`[... ${entries.length - 100} more answers not shown]`);
-    if (typeof last.feedback === "string" && last.feedback) lines.push(`Feedback: ${value(last.feedback)}`);
+    let shown = 0;
+    for (const [k, v] of entries.slice(0, 100)) {
+      const label = `- ${shortTitle(k)}: `;
+      if (answerBudget <= label.length) break;
+      lines.push(`${label}${takeValue(v, label.length)}`);
+      shown += 1;
+    }
+    if (entries.length > shown) lines.push(`[... ${entries.length - shown} more answers not shown]`);
+    if (typeof last.feedback === "string" && last.feedback) {
+      const label = "Feedback: ";
+      if (answerBudget > label.length) lines.push(`${label}${takeValue(last.feedback, label.length)}`);
+      else lines.push("[... feedback not shown: answer budget reached]");
+    }
   }
   if (read.answersError) {
-    lines.push("", `Could not read the answers: ${read.answersError}`);
+    lines.push("", `Could not read the answers: ${shortTitle(read.answersError)}`);
   }
-  for (const img of read.images) lines.push(`Image ${JSON.stringify(img.title)} saved to ${img.path}`);
-  for (const s2 of read.skipped) lines.push(`Image ${JSON.stringify(s2.title)} not loaded (${s2.reason}): ${shortSrc(s2.src)}`);
+  for (const img of read.images) lines.push(`Image ${JSON.stringify(shortTitle(img.title))} saved to ${img.path}`);
+  const shownSkipped = read.skipped.slice(0, MAX_ATTACHMENT_LINES);
+  for (const s2 of shownSkipped) lines.push(`Image ${JSON.stringify(shortTitle(s2.title))} not loaded (${shortTitle(s2.reason)}): ${shortSrc(s2.src)}`);
+  if (read.skipped.length > shownSkipped.length) {
+    lines.push(`[... ${read.skipped.length - shownSkipped.length} more images not loaded]`);
+  }
   return lines.join("\n");
 }

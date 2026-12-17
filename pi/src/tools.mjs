@@ -15,6 +15,8 @@ const VALID_ARTIFACT_KINDS = new Set([
 ]);
 const MAX_ASK_TIMEOUT_MS = 600_000;
 const MAX_SEARCH_LIMIT = 100;
+/** Hub id pattern: 1 to 64 ASCII letters, digits, dashes or underscores (no dots, slashes or whitespace). */
+const VALID_HUB_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export class ToolValidationError extends Error {
   /**
@@ -49,6 +51,20 @@ function optionalNonEmptyString(toolName, obj, field) {
     return undefined;
   }
   return requireNonEmptyString(toolName, obj, field);
+}
+
+function optionalValidId(toolName, obj, field) {
+  const val = obj[field];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== "string" || !VALID_HUB_ID.test(val)) {
+    throw new ToolValidationError(
+      toolName,
+      `field "${field}" must be 1 to 64 letters, digits, dashes or underscores`,
+    );
+  }
+  return val;
 }
 
 function requireTarget(toolName, obj, field) {
@@ -400,8 +416,8 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
       };
 
     case "postbox_read": {
-      const threadId = optionalNonEmptyString(toolName, p, "thread_id");
-      const artifactId = optionalNonEmptyString(toolName, p, "artifact_id");
+      const threadId = optionalValidId(toolName, p, "thread_id");
+      const artifactId = optionalValidId(toolName, p, "artifact_id");
       if (Boolean(threadId) === Boolean(artifactId)) {
         throw new ToolValidationError(toolName, 'provide exactly one of "thread_id" or "artifact_id"');
       }

@@ -13,6 +13,7 @@ import { createInboxFeed, createInboxTuiState, eventSeconds, frameLines, isNewTh
 import { eventView } from "../src/message_view.mjs";
 import { agentName, charWidth, createPaint, isWebUrl, markdownLines, onPaintProblem, renderSegs, sanitizeText, textWidth, visibleWidth, wrapSegs } from "../src/render_text.mjs";
 import { resultLines } from "../src/tool_rows.mjs";
+import { validateToolParams } from "../src/tools.mjs";
 import { plainPaint } from "./helpers/golden.mjs";
 
 const TMP = path.resolve(import.meta.dirname, "../../target/test-tmp/review-fixes");
@@ -110,17 +111,23 @@ test("news during a load makes the directory load again after it lands", async (
   assert.equal(transitionEntry({ phase: "Outdated", value: 1 }, { type: "fetch" }, 3).phase, "Loading");
 });
 
-test("a failed directory fetch keeps its reason; a failed detail is marked on the attachment", async () => {
+test("a failed directory fetch keeps its reason; attachments() never calls getArtifact", async () => {
+  let artGets = 0;
   const dir = createDirectory({
     getThread: async () => { throw new Error("503 from hub"); },
     listThreadArtifacts: async () => [{ id: "a1", title: "R", kind: "markdown" }],
-    getArtifact: async () => { throw new Error("404"); },
+    getArtifact: async () => { artGets += 1; throw new Error("404"); },
   });
   dir.thread("t");
   dir.attachments("t");
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(dir.failure("thread", "t"), "503 from hub");
-  assert.equal(dir.attachments("t")[0].detailError, "404");
+  assert.equal(artGets, 0);
+  assert.equal(dir.attachments("t")[0].id, "a1");
+  dir.artifact("a1");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(artGets, 1);
+  assert.equal(dir.failure("artifact", "a1"), "404");
 });
 
 test("a saved attachment stays in its folder whatever revision the hub sends", () => {
@@ -566,4 +573,129 @@ test("a theme without a color is reported once, and the row still draws", () => 
   } finally {
     onPaintProblem(null);
   }
+});
+
+// Round 4 findings.
+
+test("postbox_read caps all headers: thread title, message kind, attachment titles and list length (round 4, H1-bis)", () => {
+  const hugeTitle = "T".repeat(1_900_000);
+  const hugeKind = "K".repeat(1_900_000);
+  const messages = Array.from({ length: 20 }, (_, i) => ({
+    via: "agent",
+    author_handle: "bot",
+    kind: hugeKind,
+    created_at: i + 1,
+    body: `message ${i}`,
+  }));
+  const attachments = Array.from({ length: 200 }, (_, i) => ({
+    id: `art-${i}`,
+    title: `A${i}-${"X".repeat(100_000)}`,
+    kind: hugeKind,
+    rev: 1,
+  }));
+  const threadOut = formatThreadRead({
+    thread: { id: "T", title: hugeTitle, record: { state: { phase: "P".repeat(100_000) } } },
+    total: 20,
+    messages,
+    attachments,
+  });
+  assert.ok(threadOut.length < MAX_INLINE_CHARS + 20_000, `thread read was ${threadOut.length} characters`);
+  assert.match(threadOut, /150 more attachments not shown/);
+  const attLines = threadOut.split("\n").filter((l) => l.startsWith("- \"A"));
+  assert.equal(attLines.length, 50);
+
+  const artOut = formatArtifactRead({
+    summary: { id: "art-1", title: hugeTitle, kind: hugeKind, rev: 1, thread_id: "T" },
+    savedPath: "/home/user/art.md",
+    text: "hello",
+    answers: null,
+    answersError: "E".repeat(100_000),
+    images: [],
+    skipped: [],
+  });
+  assert.ok(artOut.length < 5_000, `artifact read was ${artOut.length} characters`);
+});
+
+test("form answers share one MAX_INLINE_CHARS budget (round 4, M5)", () => {
+  const answersObj = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`field_${i}`, "V".repeat(2_000)]));
+  const out = formatArtifactRead({
+    summary: { id: "F", title: "Big form", kind: "form", rev: 1 },
+    savedPath: "/home/user/f.json",
+    text: "{}",
+    answers: { answers: [{ via: "agent", server_rev: 1, answers: answersObj, feedback: "F".repeat(2_000) }] },
+    images: [],
+    skipped: [],
+  });
+  assert.ok(out.length < MAX_INLINE_CHARS + 5_000, `form read was ${out.length} characters`);
+  assert.match(out, /more answers not shown/);
+});
+
+test("quote prefix counts toward MAX_INLINE_CHARS so newline-heavy bodies cannot expand 3x (round 4)", () => {
+  const manyNewlines = "x" + "\n".repeat(3_997) + "y";
+  const messages = Array.from({ length: 20 }, (_, i) => ({
+    via: "agent",
+    author_handle: "bot",
+    created_at: i + 1,
+    body: manyNewlines,
+  }));
+  const threadOut = formatThreadRead({ thread: { id: "T", title: "Newlines" }, total: 20, attachments: [], messages });
+  assert.ok(threadOut.length < MAX_INLINE_CHARS + 4_000, `thread read was ${threadOut.length} characters`);
+
+  const artOut = formatArtifactRead({
+    summary: { id: "D", title: "Newlines", kind: "markdown", rev: 1 },
+    savedPath: "/home/user/d.md",
+    text: "x" + "\n".repeat(19_997) + "y",
+    answers: null,
+    images: [],
+    skipped: [],
+  });
+  assert.ok(artOut.length < MAX_INLINE_CHARS + 1_000, `artifact read was ${artOut.length} characters`);
+});
+
+test("directory.attachments does not download full artifact revisions solely for sizes (round 4)", async () => {
+  let getArtifactCalls = 0;
+  const dir = createDirectory({
+    async listThreadArtifacts(id) {
+      return [
+        { id: "a1", title: "With size", kind: "markdown", current_rev: 1, thread_id: id, size: 512 },
+        { id: "a2", title: "Without size", kind: "markdown", current_rev: 2, thread_id: id },
+      ];
+    },
+    async getArtifact() {
+      getArtifactCalls += 1;
+      throw new Error("should not be called by attachments()");
+    },
+  });
+  dir.attachments("t1");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(getArtifactCalls, 0);
+  const atts = dir.attachments("t1");
+  assert.equal(atts.length, 2);
+  assert.equal(atts[0].size, 512);
+  assert.equal(atts[1].size, undefined);
+});
+
+test("postbox_read validates thread_id and artifact_id against hub id pattern (round 4)", () => {
+  for (const ok of ["01a281ea-690b-73b9-a622-73c04e284734", "thr-1", "art_2", "A"]) {
+    assert.equal(validateToolParams("postbox_read", { thread_id: ok }).thread_id, ok);
+    assert.equal(validateToolParams("postbox_read", { artifact_id: ok }).artifact_id, ok);
+  }
+  const bad = [".", "..", "../secret", "a/b", "a\\b", "a b", " thr-1", "thr-1 ", "a\nb", "a\tb", "a?x=1", "a#frag", "-lead", "_lead", "a".repeat(65)];
+  for (const id of bad) {
+    assert.throws(() => validateToolParams("postbox_read", { thread_id: id }), /thread_id/, `should reject thread_id=${JSON.stringify(id)}`);
+    assert.throws(() => validateToolParams("postbox_read", { artifact_id: id }), /artifact_id/, `should reject artifact_id=${JSON.stringify(id)}`);
+  }
+});
+
+test("reducer caps state.newsAt to 500 entries like state.news (round 4)", () => {
+  let st = createInboxTuiState([]);
+  for (let i = 0; i < 600; i += 1) {
+    st = reduceInboxTui(st, { type: "News", threadId: `t-${i}`, at: 1000 + i }).state;
+  }
+  assert.equal(st.news.length, 500);
+  assert.equal(Object.keys(st.newsAt).length, 500);
+  assert.equal(st.newsAt["t-0"], undefined);
+  assert.equal(st.newsAt["t-99"], undefined);
+  assert.equal(st.newsAt["t-100"], 1100);
+  assert.equal(st.newsAt["t-599"], 1599);
 });

@@ -37,8 +37,7 @@ test("a lookup miss fetches once, then rows see the value and a new version", as
       return { artifact: { id, title: "Report", kind: "markdown", current_rev: 2, thread_id: "t1" }, revision: { rev: 2, body_text: "# hi", payload: null } };
     },
   };
-  let redraws = 0;
-  const dir = createDirectory(client, { onChange: () => (redraws += 1) });
+  const dir = createDirectory(client);
   assert.equal(dir.thread("t1"), undefined);
   assert.equal(dir.thread("t1"), undefined);
   assert.equal(dir.attachments("t1"), undefined);
@@ -46,9 +45,17 @@ test("a lookup miss fetches once, then rows see the value and a new version", as
   await tick();
   await tick();
   assert.equal(dir.thread("t1").title, "Parser review");
-  assert.deepEqual(dir.attachments("t1").map((a) => [a.id, a.kind, a.size]), [["a1", "markdown", 4]]);
+  // attachments() uses list metadata only and never downloads full artifact revisions.
+  assert.deepEqual(dir.attachments("t1").map((a) => [a.id, a.kind, a.size]), [["a1", "markdown", undefined]]);
   assert.equal(calls.filter(([n]) => n === "getThread").length, 1);
-  assert.ok(redraws >= 2 && dir.version >= 2);
+  assert.equal(calls.filter(([n]) => n === "getArtifact").length, 0);
+  assert.ok(dir.version >= 2);
+  // Explicit artifact() fetch still works and enriches cached attachments without extra list fetches.
+  assert.equal(dir.artifact("a1"), undefined);
+  await tick();
+  await tick();
+  assert.equal(dir.artifact("a1").size, 4);
+  assert.equal(dir.attachments("t1")[0].size, 4);
   dir.setSaved("a1", "/tmp/x/report-rev2.md");
   assert.equal(dir.attachments("t1")[0].savedPath, "/tmp/x/report-rev2.md");
   assert.equal(dir.webUrl("/a/a1"), "https://hub.example.org/a/a1");
