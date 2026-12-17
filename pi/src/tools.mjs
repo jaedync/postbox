@@ -402,6 +402,29 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
   }
 }
 
+/**
+ * Plain data for a reply subscription. Pi clones and saves every tool result,
+ * so a live handle with methods or getters must never reach `details`.
+ * @param {unknown} sub
+ */
+export function subscriptionSummary(sub) {
+  if (!sub || typeof sub !== "object") return null;
+  const target = sub.target && typeof sub.target === "object" ? { ...sub.target } : null;
+  let phase = null;
+  try {
+    phase = typeof sub.state?.phase === "string" ? sub.state.phase : null;
+  } catch {
+    phase = null; // A broken getter must not fail the tool after the subscription is saved.
+  }
+  return {
+    id: typeof sub.id === "string" ? sub.id : null,
+    target,
+    since: Number.isSafeInteger(sub.since) ? sub.since : null,
+    once: sub.once !== false,
+    phase,
+  };
+}
+
 function okResult(text, details) {
   return {
     content: [{ type: "text", text }],
@@ -750,7 +773,7 @@ export function createPostboxTools(client, options = {}) {
           const target = p.artifact_id
             ? { kind: "artifact", artifact_id: p.artifact_id }
             : { kind: "human_thread", thread_id: p.thread_id };
-          subscription = options.subscribeReply({ target, since, once: true });
+          subscription = subscriptionSummary(options.subscribeReply({ target, since, once: true }));
         }
         return okResult(`Requested human approval on thread ${p.thread_id}.`, {
           message,
@@ -796,11 +819,11 @@ export function createPostboxTools(client, options = {}) {
             : p.ask_id
               ? { kind: "ask", ask_id: p.ask_id }
               : { kind: "peer", peer: p.peer };
-        const subscription = options.subscribeReply({
+        const subscription = subscriptionSummary(options.subscribeReply({
           target,
           since: p.since ?? null,
           once: p.once,
-        });
+        }));
         const label = p.thread_id
           ? `thread ${p.thread_id}`
           : p.artifact_id

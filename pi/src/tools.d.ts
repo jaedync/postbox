@@ -33,6 +33,16 @@ export interface CreatePostboxToolsOptions {
   }) => ReplySubscriptionHandle;
 }
 
+/** Plain, cloneable data for a reply subscription; tool results never hold a live handle. */
+export interface SubscriptionSummary {
+  readonly id: string | null;
+  readonly target: Record<string, unknown> | null;
+  readonly since: number | null;
+  readonly once: boolean;
+  readonly phase: string | null;
+}
+
+export function subscriptionSummary(sub: unknown): SubscriptionSummary | null;
 export function validateToolParams(toolName: string, rawParams: unknown, defaultPrincipal?: string): Record<string, unknown>;
 export function createPostboxTools(
   client: PostboxClient,

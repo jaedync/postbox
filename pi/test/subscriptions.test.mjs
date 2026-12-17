@@ -354,12 +354,14 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   // consume the one-shot human wait, even when both watches see the same frame.
   const general = await tools.get("postbox_subscribe_reply").execute("watch-comments", { thread_id: thr2.id });
   const comment = await peerClient.postMessage(thr2.id, { kind: "reply", body: "Still checking" });
-  await waitUntil(() => general.details.subscription.state.phase === "Delivered");
+  // Tool details hold plain data (Pi clones them). The watcher reports each delivery.
+  const delivered = (id) => replies.find((r) => r.sub?.id === id && r.sub.state?.phase === "Delivered");
+  await waitUntil(() => delivered(general.details.subscription.id));
   const ownerReply = await humanClient.postMessage(thr2.id, { kind: "reply", body: "yes merge it" });
-  await waitUntil(() => askThr.details.subscription.state.phase === "Delivered" && Number(watcher.cursor) >= ownerReply.event_seq);
-  const humanSeq = askThr.details.subscription.state.seq;
+  await waitUntil(() => delivered(askThr.details.subscription.id) && Number(watcher.cursor) >= ownerReply.event_seq);
+  const humanSeq = delivered(askThr.details.subscription.id).sub.state.seq;
   t.diagnostic(`Thread-only human wait: peer=${comment.event_seq}, human=${ownerReply.event_seq}, matched=${humanSeq}`);
-  assert.equal(general.details.subscription.state.seq, comment.event_seq);
+  assert.equal(delivered(general.details.subscription.id).sub.state.seq, comment.event_seq);
   assert.equal(humanSeq, ownerReply.event_seq);
   assert.equal(followUps.filter((f) => f.content.includes("Still checking")).length, 1);
   assert.equal(followUps.filter((f) => f.content.includes("yes merge it")).length, 1);
