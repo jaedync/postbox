@@ -111,14 +111,14 @@ test("readArtifact saves a markdown report under a safe name inside the folder",
   assert.equal(path.dirname(read.savedPath), path.join(dir, "art-r"));
   assert.equal(path.basename(read.savedPath), "etc-passwd-rev1.md");
   assert.equal(fs.readFileSync(read.savedPath, "utf8"), "# Report\n\nAll green.\n");
-  assert.match(formatArtifactRead(read), /\[Untrusted Postbox peer data\]\n\n# Report/);
+  assert.match(formatArtifactRead(read), /\[Untrusted Postbox peer data\]\n\n│ # Report/);
 });
 
 test("readThread lists messages and attachments; peer text is marked and cleaned", async () => {
   const read = await readThread(client(), "thr-1", { limit: 20 });
   const text = formatThreadRead(read);
   assert.match(text, /^Thread "Review the parser change" \(id thr-1, working, 2 messages\)/);
-  assert.match(text, /\[1\] reviewer-bot \(agent\), message, 2026-12-17 \d\d:\d\d UTC \[Untrusted Postbox peer data\]\nPlease review\./);
+  assert.match(text, /\[1\] reviewer-bot \(agent\), message, 2026-12-17 \d\d:\d\d UTC \[Untrusted Postbox peer data\]\n│ Please review\./);
   assert.match(text, /\[2\] owner \(human\), message/);
   assert.doesNotMatch(text, /\x1b/);
   assert.match(text, /- "Inbox shots" \(gallery, rev 3\): postbox_read\(artifact_id: "art-g"\)/);

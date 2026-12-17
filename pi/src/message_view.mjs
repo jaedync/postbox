@@ -12,6 +12,7 @@
  * a verified human event says "human".
  */
 import {
+  agentName,
   createPaint,
   displayPath,
   flatText,
@@ -38,6 +39,8 @@ export const BODY_PREVIEW = 6;
 export const BLOCK_PREVIEW = 3;
 /** Field rows shown in a collapsed answer. */
 export const FIELD_PREVIEW = 6;
+/** Attachments a folded block lists. */
+export const ATTACHMENT_PREVIEW = 4;
 const MAX_TEXT = 16_000;
 const MAX_FIELDS = 64;
 const MARGIN = "  ";
@@ -95,9 +98,9 @@ function shortPeer(raw) {
 }
 
 /** A peer's name, never one that could pass for the owner. */
-function agentName(ev) {
+function senderName(ev) {
   for (const name of [ev.actor_handle, ev.from_handle, shortPeer(ev.from ?? ev.actor ?? ev.principal_id)]) {
-    if (typeof name === "string" && /^[\w.@:-]{1,64}$/.test(name) && !/^(owner|human)$/i.test(name)) return name;
+    if (typeof name === "string" && agentName(name) !== "unknown") return agentName(name);
   }
   return "unknown";
 }
@@ -147,7 +150,7 @@ function words(text) {
 export function eventView(ev, lookup = emptyLookup()) {
   const kind = typeof ev?.kind === "string" ? ev.kind : "event";
   const human = isHuman(ev);
-  const sender = human ? { name: "owner", tag: "human" } : { name: agentName(ev), tag: "agent" };
+  const sender = human ? { name: "owner", tag: "human" } : { name: senderName(ev), tag: "agent" };
   const thread = typeof ev.thread_id === "string" ? ev.thread_id : null;
   const artifact = typeof ev.artifact_id === "string" ? ev.artifact_id : null;
   const threadInfo = thread ? lookup.thread(thread) : undefined;
@@ -190,7 +193,9 @@ export function eventView(ev, lookup = emptyLookup()) {
     }
     case "thread_state_changed":
       view.verb = "handoff";
+      // The event has no text: the body is the thread's latest post now, which can be by someone else.
       view.body = sanitizeText(threadInfo?.last_message_preview ?? "");
+      if (view.body) view.notes.push("latest post in the thread");
       view.bodyColor = "toolOutput";
       view.attachments = threadAttachments();
       break;
@@ -224,7 +229,7 @@ export function eventView(ev, lookup = emptyLookup()) {
     case "ask_failed":
       view.verb = "ask failed";
       view.tone = "warning";
-      view.sender = { name: shortPeer(ev.target) || "unknown", tag: "" };
+      view.sender = { name: agentName(shortPeer(ev.target)), tag: "agent" };
       view.subject = ev.ask_id ? `ask ${shortId(ev.ask_id)}` : null;
       if (ev.ask_id) view.ids.push(["ask", ev.ask_id]);
       view.body = words(ev.reason || "unknown reason");
@@ -235,11 +240,14 @@ export function eventView(ev, lookup = emptyLookup()) {
       view.verb = truncateText(words(kind) || "event", 20);
       break;
   }
+  // A failed lookup says so, rather than showing a block with no attachments.
+  const failed = thread ? lookup.failure?.("attachments", thread) : null;
+  if (failed) view.notes.push(`attachments not loaded: ${flatText(failed)}`);
   return view;
 }
 
 export function emptyLookup() {
-  return { thread: () => undefined, attachments: () => undefined, artifact: () => undefined, webUrl: () => null, version: 0 };
+  return { thread: () => undefined, attachments: () => undefined, artifact: () => undefined, failure: () => null, webUrl: () => null, version: 0 };
 }
 
 function attachmentType(att) {
@@ -357,7 +365,10 @@ export function blockLines(view, { width, expanded, paint, time, lookup, hint })
   }
   if (!view.fieldsFirst) fields();
   for (const note of view.notes) rows.push([{ text: note, color: "muted" }]);
-  rows.push(...attachmentRows(view.attachments, room, lookup, expanded));
+  // Folded, a block lists a few attachments; ctrl+o shows all of them.
+  const shown = expanded || view.attachments.length <= ATTACHMENT_PREVIEW + 1 ? view.attachments : view.attachments.slice(0, ATTACHMENT_PREVIEW);
+  rows.push(...attachmentRows(shown, room, lookup, expanded));
+  if (shown.length < view.attachments.length) rows.push(moreRow(plural(view.attachments.length - shown.length, "more attachment"), hint));
   if (expanded) {
     const ids = [...view.ids.map(([k, v]) => `${k} ${flatText(v)}`), ...(view.seq !== null ? [`event #${view.seq}`] : [])];
     for (const line of ids) rows.push([{ text: line, color: "dim" }]);

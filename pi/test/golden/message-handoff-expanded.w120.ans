@@ -1,5 +1,6 @@
 [38;2;143;180;200m⇠ [39m[38;2;143;180;200m[1mhandoff[22m[39m  [38;2;178;148;176m[1mreviewer-bot@lab[22m[39m[38;2;95;93;88m (agent)[39m  [38;2;207;205;198mReview the parser change[39m                                                      [38;2;95;93;88m02:51[39m
   [38;2;58;57;54m│[39m [38;2;168;166;159mThe tokenizer rewrite is ready. Please check the attached report and the two screenshots, then settle the thread.[39m
+  [38;2;58;57;54m│[39m [38;2;138;136;130mlatest post in the thread[39m
   [38;2;58;57;54m│[39m [38;2;138;136;130mattached  [39m]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;207;205;198mParser change report [39m]8;;\[38;2;95;93;88m  markdown  410 B[39m
   [38;2;58;57;54m│[39m             ]8;;https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001\[38;2;95;93;88mhttps://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001[39m]8;;\
   [38;2;58;57;54m│[39m             [38;2;95;93;88mid 01a281ea-6a00-7111-9000-2cacbabd0001[39m

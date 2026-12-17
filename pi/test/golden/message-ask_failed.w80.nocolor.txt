@@ -1,2 +1,2 @@
-⇠ ask failed  ghost@lab  ask 01a281eb…aebc                                 02:51
+⇠ ask failed  ghost@lab (agent)  ask 01a281eb…aebc                         02:51
   │ timeout

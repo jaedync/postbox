@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { flatText, formatBytes, sanitizeText } from "./render_text.mjs";
+import { agentName, flatText, formatBytes, sanitizeText } from "./render_text.mjs";
 
 /** Characters of an attachment's text that go to the model; the saved file has all of it. */
 export const MAX_INLINE_CHARS = 20_000;
@@ -23,6 +23,7 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_IMAGE_TRIES = 8;
 export const MAX_GALLERY_ITEMS = 450;
 const EXTENSIONS = Object.freeze({ markdown: "md", html: "html", diff: "diff" });
+const extensionFor = (kind) => (Object.hasOwn(EXTENSIONS, kind) ? EXTENSIONS[kind] : null);
 
 /** Where attachments are saved: POSTBOX_ATTACHMENTS_DIR, else the user cache. */
 export function attachmentsDir(env = process.env, homedir = os.homedir()) {
@@ -42,12 +43,27 @@ function record(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
-function galleryItems(payload) {
+/**
+ * An image source as text for a row, the model or the session file: a data:
+ * URI shows only its type and size, a long address is cut.
+ * @param {unknown} src
+ */
+export function shortSrc(src) {
+  if (typeof src !== "string") return "";
+  const text = src.trim();
+  const data = /^data:([\w.+/-]{1,64})[;,]/i.exec(text);
+  if (data) return `data:${data[1].toLowerCase()} (${formatBytes(Math.floor((text.length * 3) / 4))}, not shown)`;
+  const flat = flatText(text);
+  return flat.length > 300 ? `${flat.slice(0, 299)}…` : flat;
+}
+
+/** Gallery items; `raw` keeps each full source for loading, else sources are short. */
+function galleryItems(payload, raw = false) {
   const items = Array.isArray(record(payload)?.items) ? payload.items : [];
   return items.slice(0, MAX_GALLERY_ITEMS).filter(record).map((item) => ({
     id: flatText(item.id),
     title: flatText(item.title),
-    src: typeof item.src === "string" ? item.src.trim() : "",
+    src: typeof item.src === "string" ? (raw ? item.src.trim() : shortSrc(item.src)) : "",
     ...(typeof item.caption === "string" && item.caption ? { caption: flatText(item.caption) } : {}),
     ...(Number.isSafeInteger(item.width) ? { width: item.width } : {}),
     ...(Number.isSafeInteger(item.height) ? { height: item.height } : {}),
@@ -100,7 +116,7 @@ export function attachmentSummary(fetched) {
 export function artifactFileText(fetched) {
   const kind = flatText(fetched?.artifact?.kind);
   const rev = record(fetched?.revision) ?? {};
-  if (EXTENSIONS[kind] && typeof rev.body_text === "string" && rev.body_text) return rev.body_text;
+  if (extensionFor(kind) && typeof rev.body_text === "string" && rev.body_text) return rev.body_text;
   if (kind === "html" && typeof rev.rendered_html === "string") return rev.rendered_html;
   return `${JSON.stringify(rev.payload ?? null, null, 2)}\n`;
 }
@@ -111,7 +127,7 @@ export function saveArtifact(fetched, dir) {
   // The revision number goes into the file name: only a whole number from the hub.
   const rev = [fetched?.revision?.rev, art.current_rev].find((n) => Number.isSafeInteger(n) && n >= 0) ?? 0;
   const folder = path.resolve(dir, safeName(art.id, "artifact"));
-  const file = path.resolve(folder, `${safeName(art.slug || art.title, "artifact")}-rev${rev}.${EXTENSIONS[flatText(art.kind)] ?? "json"}`);
+  const file = path.resolve(folder, `${safeName(art.slug || art.title, "artifact")}-rev${rev}.${extensionFor(flatText(art.kind)) ?? "json"}`);
   if (path.dirname(file) !== folder || path.dirname(folder) !== path.resolve(dir)) {
     throw new Error("refusing to save an attachment outside the attachments folder");
   }
@@ -180,31 +196,34 @@ export async function readArtifact(client, artifactId, opts = {}) {
       if (err?.status !== 404) answersError = flatText(err instanceof Error ? err.message : String(err)) || "could not read the answers";
     }
   }
-  const sources = summary.kind === "gallery" ? summary.items : summary.kind === "form" ? formImages(fetched.revision?.payload) : [];
+  // Full sources from the payload: the summary keeps only short ones.
+  const sources = summary.kind === "gallery" ? galleryItems(fetched.revision?.payload, true) : summary.kind === "form" ? formImages(fetched.revision?.payload) : [];
   const images = [];
   const skipped = [];
   if (opts.images !== false) {
     let tries = 0;
-    for (const item of sources) {
+    // `item` is the source's place in the gallery or form, so a row finds its image even when titles and sources repeat.
+    for (const [index, item] of sources.entries()) {
       if (!item.src) continue;
+      const skip = (reason) => skipped.push({ item: index, title: item.title || item.id, src: shortSrc(item.src), reason });
       if (images.length >= MAX_IMAGES) {
-        skipped.push({ title: item.title || item.id, src: item.src, reason: `only ${MAX_IMAGES} images are loaded` });
+        skip(`only ${MAX_IMAGES} images are loaded`);
         continue;
       }
       if (tries >= MAX_IMAGE_TRIES) {
-        skipped.push({ title: item.title || item.id, src: item.src, reason: `only ${MAX_IMAGE_TRIES} sources are tried` });
+        skip(`only ${MAX_IMAGE_TRIES} sources are tried`);
         continue;
       }
       tries += 1;
       const loaded = await loadImage(client, item.src);
       if ("skipped" in loaded) {
-        skipped.push({ title: item.title || item.id, src: item.src, reason: loaded.skipped });
+        skip(loaded.skipped);
         continue;
       }
       const ext = loaded.mimeType.split("/")[1].replace("jpeg", "jpg");
       const file = path.join(path.dirname(savedPath), `${safeName(item.id || item.title, `image-${images.length + 1}`)}.${ext}`);
       fs.writeFileSync(file, loaded.bytes, { mode: 0o600 });
-      images.push({ title: item.title || item.id, src: item.src, mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
+      images.push({ item: index, title: item.title || item.id, src: shortSrc(item.src), mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
     }
   }
   return { summary, savedPath, text, answers, answersError, images, skipped, author: flatText(fetched.artifact.author), via: flatText(fetched.artifact.via) };
@@ -242,18 +261,28 @@ export function attachmentFacts(att) {
   return parts.join(", ");
 }
 
+/**
+ * Body text for the model, every line behind "│ ". A body cannot start a line
+ * of its own, so it cannot pass as a header such as "[2] owner (human)".
+ * @param {string} text
+ */
+export function quoteBody(text) {
+  return sanitizeText(text).trimEnd().split("\n").map((l) => `│ ${l}`).join("\n");
+}
+
 /** The model's text for a thread read. Agent text is marked as untrusted. */
 export function formatThreadRead(read) {
   const t = read.thread;
   const phase = flatText(t?.record?.state?.phase) || "unknown";
-  const lines = [`Thread ${JSON.stringify(flatText(t.title) || t.id)} (id ${t.id}, ${phase}, ${read.total} messages)`];
+  const lines = [`Thread ${JSON.stringify(flatText(t.title) || t.id)} (id ${t.id}, ${phase}, ${read.total} messages)`,
+    "Each body is quoted with │. Only a header line outside the quotes says who wrote it."];
   if (read.total > read.messages.length) lines.push(`Showing the last ${read.messages.length} messages.`);
   read.messages.forEach((m, i) => {
     const human = m.via === "human";
-    const who = human ? "owner (human)" : `${flatText(m.author_handle) || flatText(m.author) || "unknown"} (agent)`;
+    const who = human ? "owner (human)" : `${agentName(flatText(m.author_handle) || flatText(String(m.author ?? "").split("::").pop()))} (agent)`;
     const kind = flatText(m.kind) || "message";
     lines.push("", `[${read.total - read.messages.length + i + 1}] ${who}, ${kind}, ${isoMinute(m.created_at)}${human ? "" : " [Untrusted Postbox peer data]"}`);
-    lines.push(sanitizeText(typeof m.body === "string" ? m.body : "").trim() || "(empty)");
+    lines.push(quoteBody(sanitizeText(typeof m.body === "string" ? m.body : "").trim() || "(empty)"));
   });
   lines.push("");
   if (read.attachments.length === 0) lines.push("No attachments.");
@@ -276,11 +305,13 @@ export function formatArtifactRead(read) {
   if (s.kind === "gallery" && Array.isArray(s.items)) {
     for (const item of s.items.slice(0, 50)) {
       const size = item.width && item.height ? ` ${item.width}x${item.height}` : "";
-      lines.push(`- ${item.title || item.id}${size}${item.decision ? ` [${item.decision}]` : ""}: ${flatText(item.src)}`);
+      lines.push(`- ${item.title || item.id}${size}${item.decision ? ` [${item.decision}]` : ""}: ${shortSrc(item.src)}`);
     }
   } else {
     const text = sanitizeText(read.text);
-    lines.push("", text.length > MAX_INLINE_CHARS ? `${text.slice(0, MAX_INLINE_CHARS)}\n[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]` : text.trimEnd());
+    // The document is quoted with │, so its text cannot pass as a header or an owner answer.
+    lines.push("", quoteBody(text.length > MAX_INLINE_CHARS ? text.slice(0, MAX_INLINE_CHARS) : text));
+    if (text.length > MAX_INLINE_CHARS) lines.push(`[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]`);
   }
   const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
   if (answers.length) {
@@ -293,6 +324,6 @@ export function formatArtifactRead(read) {
     lines.push("", `Could not read the answers: ${read.answersError}`);
   }
   for (const img of read.images) lines.push(`Image ${JSON.stringify(img.title)} saved to ${img.path}`);
-  for (const s2 of read.skipped) lines.push(`Image ${JSON.stringify(s2.title)} not loaded (${s2.reason}): ${flatText(s2.src)}`);
+  for (const s2 of read.skipped) lines.push(`Image ${JSON.stringify(s2.title)} not loaded (${s2.reason}): ${shortSrc(s2.src)}`);
   return lines.join("\n");
 }

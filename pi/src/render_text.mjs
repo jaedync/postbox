@@ -112,7 +112,7 @@ export function truncateText(text, width, ellipsis = "…") {
 }
 
 export function isWebUrl(url) {
-  return typeof url === "string" && /^https?:\/\/[^\s\x00-\x1f\x7f]+$/i.test(url) && url.length <= 2048;
+  return typeof url === "string" && url.length <= 2048 && /^https?:\/\/[^\s\x00-\x1f\x7f-\x9f\p{Cf}\p{Cn}\p{Cs}]+$/iu.test(url);
 }
 
 function noColorEnv() {
@@ -279,7 +279,7 @@ export function wrapSegs(segs, width, prefix = {}) {
 }
 
 // Bounded parts and no "[" inside a label, so no input makes the scan quadratic.
-const INLINE = /(`[^`\n]{1,2000}`)|(\*\*[^*\n]{1,2000}\*\*)|(\[[^\][\n]{1,200}\]\([^)\s]{1,2048}\))|(https?:\/\/[^\s<>()]{1,2048})/g;
+const INLINE = /(`[^`\n]{1,2000}`)|(\*\*[^*\n]{1,2000}\*\*)|(\[[^\][\n]{1,200}\]\([^()[\]\s]{1,2048}\))|(https?:\/\/[^\s<>()]{1,2048})/g;
 
 /**
  * Inline Markdown: code spans, strong text, links and bare URLs. Everything else stays literal.
@@ -400,7 +400,7 @@ export function displayPath(filePath, home = os.homedir()) {
 /** The name an agent shows. An agent cannot show as the owner: those names read as "unknown". */
 export function agentName(name) {
   const text = flatText(name);
-  return /^[\w.@:-]{1,64}$/.test(text) && !/^(owner|human)$/i.test(text) ? text : "unknown";
+  return /^[\w.@:+/-]{1,64}$/.test(text) && !/^(owner|human)$/i.test(text) ? text : "unknown";
 }
 
 export function shortId(id) {

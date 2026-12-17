@@ -58,8 +58,8 @@ const reads = {
     text: "# Parser change\n\n- Faster tokenizer\n- Column numbers in errors\n\nSee `flushForum` for the batch path.", answers: null, images: [], skipped: [] },
   [GALLERY]: { summary: attachments[1], savedPath: "/home/user/.cache/postbox/attachments/01a281ea/inbox-row-screenshots.json",
     text: "{}", answers: null, images: [], skipped: [
-      { title: "Before", src: "https://example.org/shots/before.png", reason: "not a Postbox path" },
-      { title: "After", src: "https://example.org/shots/after.png", reason: "not a Postbox path" }] },
+      { item: 0, title: "Before", src: "https://example.org/shots/before.png", reason: "not a Postbox path" },
+      { item: 1, title: "After", src: "https://example.org/shots/after.png", reason: "not a Postbox path" }] },
   [FORM]: { summary: attachments[2], savedPath: "/home/user/.cache/postbox/attachments/01a281e7/ship-it.json",
     text: JSON.stringify({ description: "Release gate for 0.6.0.", fields: [{ id: "ship", label: "Ship the release?", type: "boolean" }, { id: "notes", label: "Notes", type: "text" }] }, null, 2), images: [], skipped: [],
     answers: { answers: [{ via: "human", answers: { ship: true, notes: "Ship after the depth cap lands." } }] } },
@@ -114,7 +114,7 @@ test("Enter loads the thread and marks it seen; a load that is not awaited chang
 
   // R reloads and keeps the last data on screen while it loads.
   const again = key(loaded, "R");
-  assert.deepEqual(again.effects, [{ type: "LoadThread", threadId: THREAD, token: 2 }, { type: "Refresh" }]);
+  assert.deepEqual(again.effects, [{ type: "LoadThread", threadId: THREAD, token: 2 }, { type: "LoadThreads", token: 3 }]);
   assert.equal(again.state.threadData[THREAD].previous.messages.length, 3);
   assert.match(renderInboxTui(again.state, 80, 30, { now: NOW, timeZone: "UTC" }).join("\n"), /depth cap/);
 });

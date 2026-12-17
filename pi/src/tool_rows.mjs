@@ -36,6 +36,8 @@ const s = (text, color, extra = {}) => ({ text, color, ...extra });
 const gap = () => s("  ");
 const quote = (text) => s(`“${truncateText(flatText(text), QUOTE_CHARS)}”`, "toolOutput");
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+/** A revision number from the hub, or "?" for anything else. */
+const revText = (rev) => (Number.isSafeInteger(rev) && rev >= 0 ? String(rev) : "?");
 const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 
 function threadRef(id, dir) {
@@ -190,7 +192,7 @@ const SPECS = {
       const rev = record(d.revision);
       const url = art.id ? dir?.webUrl?.(`/a/${encodeURIComponent(art.id)}`) : null;
       const warnings = Array.isArray(d.warnings) ? d.warnings.length : 0;
-      const facts = [s(`rev ${rev.rev ?? art.current_rev ?? 1}`, "muted"), s(art.private === false ? "  public" : "  private", "dim")];
+      const facts = [s(`rev ${revText(rev.rev ?? art.current_rev ?? 1)}`, "muted"), s(art.private === false ? "  public" : "  private", "dim")];
       if (art.thread_id) facts.push(s("  on ", "dim"), ...threadRef(art.thread_id, dir));
       if (warnings) facts.push(s(`  ${plural(warnings, "scanner warning")}`, "warning"));
       return [...linkLine(url), facts];
@@ -201,7 +203,7 @@ const SPECS = {
     result: (d, _a, dir) => {
       const health = flatText(record(d.health).status) || "ok";
       return [[s(health === "ok" ? "connected" : health, health === "ok" ? "muted" : "warning"),
-        ...(d.handle ? [s(" as ", "muted"), s(flatText(d.handle), "accent")] : []), s(`  ${plural(d.peer_count ?? 0, "peer")}`, "dim")],
+        ...(d.handle ? [s(" as ", "muted"), s(flatText(d.handle), "accent")] : []), s(`  ${plural(Number.isSafeInteger(d.peer_count) && d.peer_count >= 0 ? d.peer_count : 0, "peer")}`, "dim")],
       [s("peer ", "dim"), s(flatText(d.peer), "toolOutput")],
       ...(d.server_url ? [[s("hub ", "dim"), s(flatText(d.server_url), "toolOutput", dir?.webUrl?.("/") ? { link: dir.webUrl("/") } : {})]] : [])];
     },
@@ -232,7 +234,7 @@ function artifactRef(id, dir) {
 
 function attachmentFacts(att) {
   const facts = [flatText(att.kind) || "artifact"];
-  if (att.rev !== null && att.rev !== undefined) facts.push(`rev ${att.rev}`);
+  if (att.rev !== null && att.rev !== undefined) facts.push(`rev ${revText(att.rev)}`);
   if (Array.isArray(att.items)) facts.push(plural(att.items.length, "image"));
   else if (Number.isFinite(att.size)) facts.push(formatBytes(att.size));
   return facts.join("  ");

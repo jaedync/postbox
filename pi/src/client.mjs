@@ -1852,19 +1852,31 @@ export class PostboxClient extends EventEmitter {
     const base = new URL(`${this.baseUrl}/`);
     const url = new URL(routePath, base);
     if (url.origin !== base.origin) return Promise.reject(new Error("only a path on the Postbox hub can be fetched"));
+    // Peer text picks the path: only static files and profile photos, never an API stream such as /api/events.
+    const api = url.pathname.startsWith("/api/") || url.pathname === "/api";
+    if (api && !url.pathname.startsWith("/api/profile-photos/")) {
+      return Promise.reject(new Error("only static files and profile photos can be fetched from the hub"));
+    }
     const maxBytes = Number.isInteger(opts.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : 5 * 1024 * 1024;
     const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : this.requestTimeoutMs;
     const mod = url.protocol === "https:" ? https : http;
     /** @type {Record<string, string>} */
     const headers = { Accept: "*/*" };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.token && api) headers.Authorization = `Bearer ${this.token}`;
     if (this.peer) headers["X-Postbox-Peer"] = this.peer;
     return new Promise((resolve, reject) => {
+      // `timeout` below is only for an idle socket: this limits the whole request.
+      const deadline = setTimeout(() => req.destroy(new Error(`HTTP GET ${routePath} took more than ${timeoutMs} ms`)), timeoutMs);
+      deadline.unref?.();
+      const fail = (err) => {
+        clearTimeout(deadline);
+        reject(err);
+      };
       const req = mod.request(url, { method: "GET", headers, timeout: timeoutMs }, (res) => {
         const status = res.statusCode ?? 0;
         if (status < 200 || status >= 300) {
           res.resume();
-          reject(new PostboxHttpError(status, res.statusMessage || "request failed"));
+          fail(new PostboxHttpError(status, res.statusMessage || "request failed"));
           return;
         }
         const chunks = [];
@@ -1877,11 +1889,14 @@ export class PostboxClient extends EventEmitter {
           }
           chunks.push(chunk);
         });
-        res.on("error", reject);
-        res.on("end", () => resolve({ contentType: String(res.headers["content-type"] ?? ""), bytes: Buffer.concat(chunks) }));
+        res.on("error", fail);
+        res.on("end", () => {
+          clearTimeout(deadline);
+          resolve({ contentType: String(res.headers["content-type"] ?? ""), bytes: Buffer.concat(chunks) });
+        });
       });
       req.on("timeout", () => req.destroy(new Error(`HTTP GET ${routePath} timed out after ${timeoutMs} ms`)));
-      req.on("error", reject);
+      req.on("error", fail);
       req.end();
     });
   }

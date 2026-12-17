@@ -3,51 +3,59 @@
  * title and latest post, its attachments with type and size. Rows look these
  * up while they draw; a miss starts one fetch and the row draws ids until it
  * lands. Each entry has one closed lifecycle, changed only by
- * `transitionEntry`: Loading -> Ready | Failed, and a stale Ready or an old
- * Failed entry loads again. News during a load marks the load stale, so its
- * result is used once and then loaded again.
+ * `transitionEntry`:
  *
- * Eviction keeps what the screen uses: an entry read in the last KEEP_MS
- * stays, even above MAX_ENTRIES, up to HARD_MAX_ENTRIES. A transcript with
- * more threads than MAX_ENTRIES does not refetch on every frame.
+ *   (none) --read--> Loading --loaded--> Ready --old or news--> Outdated --read--> Loading
+ *   Loading --news--> LoadingOutdated --loaded--> Outdated (shown once, loaded again on the next read)
+ *   Loading | LoadingOutdated --failed--> Failed --read after RETRY_MS--> Loading
+ *
+ * Eviction removes the entry read longest ago, and only above MAX_ENTRIES.
+ * It does not depend on how often Pi redraws: a transcript with fewer
+ * entries than the cap never refetches because of eviction. A transcript
+ * that reads more than MAX_ENTRIES ids in one pass would refetch each pass.
  */
 import { attachmentSummary } from "./attachments.mjs";
 import { flatText, isWebUrl } from "./render_text.mjs";
 
-export const READY_MS = 60_000;
+/** A Ready entry is read again after this long. News marks it Outdated sooner. */
+export const READY_MS = 10 * 60_000;
 export const RETRY_MS = 30_000;
-export const MAX_ENTRIES = 500;
-export const HARD_MAX_ENTRIES = 5000;
-export const KEEP_MS = 10_000;
+export const MAX_ENTRIES = 5000;
 /** Attachments of one thread that get their size and images fetched. */
 export const MAX_DETAILED = 8;
 
 /**
- * @typedef {{ phase: "Loading", value?: unknown, stale?: true } | { phase: "Ready", value: unknown, at: number } | { phase: "Failed", at: number, error: string, value?: unknown }} Entry
+ * @typedef {{ phase: "Loading", value?: unknown }
+ *   | { phase: "LoadingOutdated", value?: unknown }
+ *   | { phase: "Ready", value: unknown, at: number }
+ *   | { phase: "Outdated", value: unknown }
+ *   | { phase: "Failed", at: number, error: string, value?: unknown }} Entry
  * @param {Entry | undefined} entry
  * @param {{ type: "fetch" } | { type: "loaded", value: unknown } | { type: "failed", error?: string } | { type: "seed", value: unknown } | { type: "stale" }} event
  * @param {number} now
  * @returns {Entry | undefined}
  */
 export function transitionEntry(entry, event, now) {
+  const loading = entry?.phase === "Loading" || entry?.phase === "LoadingOutdated";
   switch (event.type) {
     case "fetch":
       if (!entry) return { phase: "Loading" };
+      if (entry.phase === "Outdated") return { phase: "Loading", value: entry.value };
       if (entry.phase === "Ready" && now - entry.at >= READY_MS) return { phase: "Loading", value: entry.value };
       if (entry.phase === "Failed" && now - entry.at >= RETRY_MS) return { phase: "Loading", value: entry.value };
       return entry;
     case "loaded":
-      // A load that news overtook is shown, then loaded again on the next read.
-      return entry?.phase === "Loading" ? { phase: "Ready", value: event.value, at: entry.stale ? -Infinity : now } : entry;
+      if (!loading) return entry;
+      return entry.phase === "LoadingOutdated" ? { phase: "Outdated", value: event.value } : { phase: "Ready", value: event.value, at: now };
     case "failed":
-      return entry?.phase === "Loading"
+      return loading
         ? { phase: "Failed", at: now, error: String(event.error ?? "failed"), ...(entry.value !== undefined ? { value: entry.value } : {}) }
         : entry;
     case "seed":
       return { phase: "Ready", value: event.value, at: now };
     case "stale":
-      if (entry?.phase === "Ready") return { phase: "Ready", value: entry.value, at: -Infinity };
-      if (entry?.phase === "Loading") return { ...entry, stale: true };
+      if (entry?.phase === "Ready") return { phase: "Outdated", value: entry.value };
+      if (entry?.phase === "Loading") return { ...entry, phase: "LoadingOutdated" };
       return entry;
     default:
       return entry;
@@ -71,10 +79,8 @@ function threadInfo(t) {
  */
 export function createDirectory(client, opts = {}) {
   const now = opts.now ?? Date.now;
-  /** @type {Map<string, Entry>} */
+  /** @type {Map<string, Entry>} Oldest read first. */
   const entries = new Map();
-  /** key -> when a row last read it */
-  const used = new Map();
   const saved = new Map();
   let version = 0;
   const changed = () => {
@@ -86,33 +92,21 @@ export function createDirectory(client, opts = {}) {
       opts.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   };
-  const evict = () => {
-    if (entries.size <= MAX_ENTRIES) return;
-    const cutoff = now() - KEEP_MS;
-    // Oldest first. Past the first entry in use, all are in use: stop there unless over the hard cap.
-    for (const [key, entry] of entries) {
-      if (entries.size <= MAX_ENTRIES) break;
-      const recent = (used.get(key) ?? -Infinity) >= cutoff || entry.phase === "Loading";
-      if (recent && entries.size <= HARD_MAX_ENTRIES) break;
-      entries.delete(key);
-      used.delete(key);
-    }
-  };
-  const apply = (key, event) => {
-    const next = transitionEntry(entries.get(key), event, now());
+  const apply = (key, event, { touch = false } = {}) => {
+    const before = entries.get(key);
+    const next = transitionEntry(before, event, now());
     if (next === undefined) entries.delete(key);
-    else {
+    else if (touch || before === undefined) {
+      // A read moves the entry to the end; the first key is the one read longest ago.
       entries.delete(key);
       entries.set(key, next);
-    }
-    evict();
+    } else entries.set(key, next);
+    while (entries.size > MAX_ENTRIES) entries.delete(entries.keys().next().value);
     return next;
   };
   const get = (key, fetcher) => {
-    used.delete(key);
-    used.set(key, now());
     const before = entries.get(key);
-    const after = apply(key, { type: "fetch" });
+    const after = apply(key, { type: "fetch" }, { touch: true });
     if (after?.phase === "Loading" && before !== after && fetcher) {
       Promise.resolve()
         .then(fetcher)

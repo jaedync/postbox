@@ -46,7 +46,8 @@ export interface InboxAttachment {
 }
 
 export type ThreadLoad =
-  | { readonly phase: "Loading"; readonly token: number; readonly previous: ThreadLoaded | null }
+  | { readonly phase: "Loading"; readonly token: number; readonly previous: ThreadLoaded | null; readonly at?: number; readonly open?: true }
+  | { readonly phase: "LoadingAgain"; readonly token: number; readonly previous: ThreadLoaded | null; readonly at?: number; readonly open?: true }
   | ThreadLoaded
   | { readonly phase: "Failed"; readonly error: string; readonly previous: ThreadLoaded | null };
 
@@ -63,9 +64,9 @@ export interface AttachmentRead {
   readonly savedPath: string;
   readonly text: string;
   readonly answers: unknown;
-  readonly images: ReadonlyArray<{ title: string; src: string; path: string; mimeType: string }>;
+  readonly images: ReadonlyArray<{ item: number; title: string; src: string; path: string; mimeType: string }>;
   readonly answersError?: string | null;
-  readonly skipped: ReadonlyArray<{ title: string; src: string; reason: string }>;
+  readonly skipped: ReadonlyArray<{ item: number; title: string; src: string; reason: string }>;
 }
 
 export type ArtifactLoad =
@@ -87,18 +88,34 @@ export interface InboxTuiState {
   readonly news: readonly string[];
   /** threadId -> the seen value before the current visit; newer messages are new. */
   readonly since: Readonly<Record<string, number | null>>;
+  /** threadId -> Unix seconds of its first event since it was last opened. */
+  readonly newsAt: Readonly<Record<string, number>>;
   /** Counter for load tokens. */
   readonly loads: number;
+  readonly list: ListLoad;
+  readonly jump: JumpState;
 }
+
+export type ListLoad =
+  | { readonly phase: "Idle" }
+  | { readonly phase: "Loading"; readonly token: number; readonly message: string | null }
+  | { readonly phase: "LoadingAgain"; readonly token: number; readonly message: string | null };
+
+export type JumpState = { readonly phase: "None" } | { readonly phase: "Pending"; readonly threadId: string };
+
+export const NEWS_SLACK_SECONDS: 60;
 
 export type InboxTuiAction =
   | { readonly type: "Key"; readonly key: string }
-  | { readonly type: "ThreadsLoaded"; readonly threads: readonly ThreadSummary[] }
+  | { readonly type: "ThreadsLoaded"; readonly threads: readonly ThreadSummary[]; readonly token?: number }
+  | { readonly type: "ThreadsLoadFailed"; readonly token: number; readonly error: string }
+  | { readonly type: "RefreshList"; readonly message?: string }
   | { readonly type: "ThreadLoaded"; readonly threadId: string; readonly token: number; readonly messages: readonly InboxMessage[]; readonly attachments: readonly InboxAttachment[]; readonly warning?: string | null }
   | { readonly type: "ThreadLoadFailed"; readonly threadId: string; readonly token: number; readonly error: string }
   | { readonly type: "ArtifactLoaded"; readonly artifactId: string; readonly token: number; readonly read: AttachmentRead }
   | { readonly type: "ArtifactLoadFailed"; readonly artifactId: string; readonly token: number; readonly error: string }
-  | { readonly type: "ScrollTo"; readonly offset: number }
+  | { readonly type: "ScrollTo"; readonly offset: number; readonly jumped?: boolean }
+  | { readonly type: "Paste"; readonly text: string }
   | { readonly type: "ReloadThread"; readonly threadId: string }
   | { readonly type: "ActionCompleted"; readonly message: string }
   | { readonly type: "ActionFailed"; readonly error: string };
@@ -109,7 +126,7 @@ export type InboxTuiEffect =
   | { readonly type: "SettleThread"; readonly threadId: string }
   | { readonly type: "SnoozeThread"; readonly threadId: string; readonly durationSeconds: number }
   | { readonly type: "SubmitReply"; readonly threadId: string; readonly body: string }
-  | { readonly type: "Refresh" }
+  | { readonly type: "LoadThreads"; readonly token: number }
   | { readonly type: "LoadThread"; readonly threadId: string; readonly token: number; readonly open?: true }
   | { readonly type: "LoadArtifact"; readonly artifactId: string; readonly token: number }
   | { readonly type: "MarkSeen"; readonly threadId: string; readonly updatedAt: number };
@@ -120,12 +137,13 @@ export const MAX_MESSAGES: 200;
 export interface InboxFeed {
   readonly seen: Map<string, number>;
   readonly news: Set<string>;
+  readonly newsAt: Map<string, number>;
   notify(threadId: string, seq?: number): void;
   markSeen(threadId: string, updatedAt: number): void;
   onEvent(listener: (threadId: string) => void): () => void;
 }
 
-export function createInboxFeed(opts?: { limit?: number; onError?: (err: Error) => void }): InboxFeed;
+export function createInboxFeed(opts?: { limit?: number; onError?: (err: Error) => void; now?: () => number }): InboxFeed;
 export function isNewThread(state: InboxTuiState, thread: ThreadSummary): boolean;
 export function threadAttachments(state: InboxTuiState, threadId: string): readonly InboxAttachment[];
 export function ageText(seconds: number, nowMs: number): string;
@@ -149,7 +167,7 @@ export function bucketForPhase(phase: string | null | undefined): Bucket;
 export function threadsInBucket(threads: readonly ThreadSummary[], bucket: Bucket): ThreadSummary[];
 export function createInboxTuiState(
   threads?: readonly ThreadSummary[],
-  opts?: { seen?: Record<string, number>; news?: readonly string[] },
+  opts?: { seen?: Record<string, number>; news?: readonly string[]; newsAt?: Record<string, number> },
 ): InboxTuiState;
 export function reduceInboxTui(
   state: InboxTuiState,
@@ -157,6 +175,8 @@ export function reduceInboxTui(
 ): { state: InboxTuiState; effects: InboxTuiEffect[] };
 export function renderInboxTui(state: InboxTuiState, width: number, height: number, opts?: InboxRenderOptions): string[];
 export function normalizeTerminalKey(data: string): string;
+export function pasteText(data: string): string | null;
+export const MAX_MESSAGE_CHARS: 16000;
 export function openInboxOverlay(
   ui: { custom?: Function; notify?: (message: string, level?: string) => void } | undefined,
   client: PostboxClient,
