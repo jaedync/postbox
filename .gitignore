@@ -1,4 +1,5 @@
 /target
+/pi/target
 *.db
 *.db-wal
 *.db-shm

@@ -44,6 +44,7 @@ pub use delivery::{
 };
 pub use forum::{
     candidate_agent_handle, is_handle_unreferenced_on_conn, sanitize_agent_display_name,
+    sanitize_agent_label,
     validate_reaction_emoji, HandleRecord, ReactionSummary, ThreadAuditEvent, ThreadParticipant,
     ThreadReadReceipt, ToggleReactionOutcome,
 };

@@ -387,6 +387,11 @@ impl AppState {
                 };
                 let event = events::ResponseEventKind::PeerMessage {
                     message_id: msg_id.clone(),
+                    from_handle: Some(Box::from(activity.from_handle.as_str())),
+                    from_label: self
+                        .federation
+                        .lookup_peer_label_for(&from, &activity.from_handle)
+                        .map(Box::from),
                     from,
                     to,
                     text,
@@ -513,6 +518,11 @@ impl AppState {
                 );
                 let event = events::ResponseEventKind::PeerMessage {
                     message_id: ask_id.clone(),
+                    from_handle: Some(Box::from(activity.from_handle.as_str())),
+                    from_label: self
+                        .federation
+                        .lookup_peer_label_for(&from, &activity.from_handle)
+                        .map(Box::from),
                     from,
                     to: to.clone(),
                     text,

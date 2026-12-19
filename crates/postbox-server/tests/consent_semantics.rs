@@ -309,7 +309,7 @@ async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction
     let path = format!("/api/wait?artifact_id={id}&since={}&timeout_ms=1", first_seq - 1);
     for _ in 0..DEFAULT_RING_CAPACITY {
         state.event_journal.publish(ResponseEventKind::AskReplied {
-            ask_id: "other".into(), from: "peer".into(), reply: "update".into(),
+            ask_id: "other".into(), from: "peer".into(), from_handle: None, from_label: None, reply: "update".into(),
         }, 10);
     }
     let (_, full) = req(&g.app, "GET", &path, &agent, None).await;

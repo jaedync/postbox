@@ -229,9 +229,13 @@ pub(super) fn enqueue_local_message(
     msg: RelayMessage,
 ) -> Result<ResponseEventKind, (StatusCode, String)> {
     let ask_id = (msg.kind == "ask").then(|| msg.correlation_id.clone());
+    // Read the cached names only: the broker guard is held, so do not lock the store here.
+    let (from_handle, from_label) = state.federation.lookup_peer_names(&msg.from);
     let event = ResponseEventKind::PeerMessage {
         message_id: msg.id.clone(),
         from: msg.from.clone(),
+        from_handle: from_handle.map(Box::from),
+        from_label: from_label.map(Box::from),
         to: msg.to.clone(),
         text: msg.text.clone(),
         thread_id: msg.thread_id.clone(),
@@ -357,6 +361,7 @@ pub(super) async fn register_peer(
     let now = now_secs();
     let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
+    let incoming_label = preferred_name.as_deref().and_then(postbox_store::sanitize_agent_label);
     // Snapshot active & explicitly offline peers under `federation.inner`, drop, then include live broker peers before locking `store`.
     let (mut active_principals, offline_principals) = {
         let inner = lock_inner(&state)?;
@@ -404,7 +409,7 @@ pub(super) async fn register_peer(
         let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
         evicted.extend(prune_expired_offline_peers(&mut inner, now));
-        let (next_model, next_harness) = if let Some(existing) = inner.peers.get(&address) {
+        let (next_model, next_harness, next_label) = if let Some(existing) = inner.peers.get(&address) {
             if !is_human && existing.owner_principal_id != caller_id {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -416,13 +421,15 @@ pub(super) async fn register_peer(
             }
             let m = incoming_model.or_else(|| existing.model.clone());
             let h = incoming_harness.or_else(|| existing.harness.clone());
+            let l = incoming_label.or_else(|| existing.label.clone());
             if existing.model != m
                 || existing.harness != h
+                || existing.label != l
                 || existing.forum_listing_changes(forum_opt_in)
             {
                 metadata_changed = true;
             }
-            (m, h)
+            (m, h, l)
         } else {
             if inner.peers.len() >= MAX_TOTAL_PEERS {
                 if let Some(victim) = evict_oldest_offline_peer(&mut inner) {
@@ -434,10 +441,14 @@ pub(super) async fn register_peer(
                     ));
                 }
             }
-            if incoming_model.is_some() || incoming_harness.is_some() || forum_opt_in {
+            if incoming_model.is_some()
+                || incoming_harness.is_some()
+                || incoming_label.is_some()
+                || forum_opt_in
+            {
                 metadata_changed = true;
             }
-            (incoming_model, incoming_harness)
+            (incoming_model, incoming_harness, incoming_label)
         };
         let next_status = inner
             .peers
@@ -450,6 +461,7 @@ pub(super) async fn register_peer(
             name: name.clone(),
             machine: machine.clone(),
             handle: assigned_handle.clone(),
+            label: next_label,
             owner_principal_id: caller_id,
             status: next_status,
             forum_opt_in,
@@ -635,6 +647,7 @@ pub(super) async fn list_peers(
                     name: p.name,
                     machine: p.machine,
                     handle,
+                    label: None,
                     status,
                     forum_listening: false,
                     transport: PeerTransport::LocalUnix,
@@ -735,6 +748,7 @@ pub(super) async fn heartbeat_peer(
     let now = now_secs();
     let forum_opt_in = !is_human && parsed.forum_listening && parsed.forum_receipts;
     let preferred_name = crate::extract_preferred_name(&headers, parsed.display_name.as_deref());
+    let incoming_label = preferred_name.as_deref().and_then(postbox_store::sanitize_agent_label);
     let incoming_model = extract_peer_model(&headers, parsed.model.as_deref());
     let incoming_harness = extract_peer_harness(&headers, parsed.harness.as_deref());
     let insert_addr = if resolved.contains('@') {
@@ -832,6 +846,7 @@ pub(super) async fn heartbeat_peer(
     let mut response_handle = precomputed_handle.clone();
     let mut response_model: Option<String> = incoming_model.clone();
     let mut response_harness: Option<String> = incoming_harness.clone();
+    let mut response_label: Option<String> = incoming_label.clone();
     {
         let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
@@ -875,6 +890,13 @@ pub(super) async fn heartbeat_peer(
                     rec.harness = Some(h.clone());
                     metadata_changed = true;
                 }
+                if let Some(ref l) = incoming_label
+                    && rec.label.as_deref() != Some(l.as_str())
+                {
+                    rec.label = Some(l.clone());
+                    metadata_changed = true;
+                }
+                response_label = rec.label.clone();
                 response_model = rec.model.clone();
                 response_harness = rec.harness.clone();
                 if let Some(new_h) = resolved_handles.get(&rec.address) {
@@ -905,7 +927,11 @@ pub(super) async fn heartbeat_peer(
             }
             updated_addrs.push(insert_addr.clone());
             response_handle = precomputed_handle.clone();
-            if incoming_model.is_some() || incoming_harness.is_some() || forum_opt_in {
+            if incoming_model.is_some()
+                || incoming_harness.is_some()
+                || incoming_label.is_some()
+                || forum_opt_in
+            {
                 metadata_changed = true;
             }
             response_model = incoming_model.clone();
@@ -917,6 +943,7 @@ pub(super) async fn heartbeat_peer(
                     name: short_name.clone(),
                     machine: machine.clone(),
                     handle: precomputed_handle,
+                    label: incoming_label,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Online,
                     forum_opt_in,
@@ -963,6 +990,9 @@ pub(super) async fn heartbeat_peer(
     }
     if let Some(h) = response_harness {
         resp_obj["harness"] = serde_json::Value::String(h);
+    }
+    if let Some(l) = response_label {
+        resp_obj["label"] = serde_json::Value::String(l);
     }
     Ok(Json(resp_obj))
 }
@@ -1045,6 +1075,7 @@ pub(super) async fn disconnect_peer(
                     name: short_name.clone(),
                     machine,
                     handle: precomputed_handle,
+                    label: None,
                     owner_principal_id: caller_id,
                     status: PeerStatus::Offline,
                     forum_opt_in: false,

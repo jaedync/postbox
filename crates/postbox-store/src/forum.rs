@@ -171,6 +171,13 @@ fn migrate_handles_activity_column(conn: &Connection) -> Result<(), StoreError> 
 /// Allows `a-z`, `0-9`, `-`, `_`, `.`; collapses spaces, slashes, and separators into `-`;
 /// trims leading/trailing `-`; truncates to 36 chars; rejects empty or reserved names.
 pub fn sanitize_agent_display_name(raw: &str) -> Option<String> {
+    sanitize_agent_label(raw).filter(|slug| !RESERVED_AGENT_NAMES.contains(&slug.as_str()))
+}
+
+/// Slug a self-reported session name into a live label for display. Unlike a
+/// handle, a label may be a reserved word: renderers then show it with the
+/// handle, and a label never grants authority.
+pub fn sanitize_agent_label(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.trim().chars() {
@@ -193,10 +200,7 @@ pub fn sanitize_agent_display_name(raw: &str) -> Option<String> {
         }
     }
     let trimmed = out.trim_matches(['-', '_', '.']);
-    if trimmed.is_empty()
-        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
-        || RESERVED_AGENT_NAMES.contains(&trimmed)
-    {
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
     Some(trimmed.to_string())

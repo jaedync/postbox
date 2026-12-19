@@ -198,6 +198,43 @@ impl FederationState {
             .map(|rec| rec.handle.clone())
     }
 
+    /// Look up a registered peer's handle and live label without touching `Store`.
+    /// Both come from one record under one lock, so an event never pairs the
+    /// handle of one peer with the label of another. Same match as
+    /// `lookup_peer_handle`.
+    pub(crate) fn lookup_peer_names(&self, peer: &str) -> (Option<String>, Option<String>) {
+        let trimmed = peer.trim();
+        if trimmed.is_empty() {
+            return (None, None);
+        }
+        let Ok(inner) = self.inner.lock() else {
+            return (None, None);
+        };
+        let rec = inner
+            .peers
+            .get(trimmed)
+            .filter(|rec| !rec.handle.is_empty())
+            .or_else(|| {
+                inner.peers.values().find(|rec| {
+                    !rec.handle.is_empty()
+                        && (rec.name == trimmed
+                            || super::validation::principal_matches_peer(trimmed, &rec.address))
+                })
+            });
+        match rec {
+            Some(rec) => (Some(rec.handle.clone()), rec.label.clone()),
+            None => (None, None),
+        }
+    }
+
+    /// The live label of the peer whose cached handle is `handle`, if it is registered.
+    pub(crate) fn lookup_peer_label_for(&self, peer: &str, handle: &str) -> Option<String> {
+        match self.lookup_peer_names(peer) {
+            (Some(h), label) if h == handle => label,
+            _ => None,
+        }
+    }
+
     /// Update the cached handle for an already-registered peer owned by `owner_principal_id`
     /// without touching `Store`. Returns `true` if the cached handle changed.
     pub(crate) fn update_peer_handle_if_registered(

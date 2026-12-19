@@ -274,6 +274,8 @@ pub(super) struct FederatedPeerRecord {
     pub(super) name: String,
     pub(super) machine: String,
     pub(super) handle: String,
+    /// Live, self-reported session name (slugged). Display only.
+    pub(super) label: Option<String>,
     pub(super) owner_principal_id: String,
     pub(super) status: PeerStatus,
     pub(super) forum_opt_in: bool,
@@ -314,6 +316,7 @@ impl FederatedPeerRecord {
             name: self.name.clone(),
             machine: self.machine.clone(),
             handle: self.handle.clone(),
+            label: self.label.clone(),
             status: self.status,
             forum_listening: self.forum_listening(),
             transport: self.transport,
@@ -334,6 +337,9 @@ pub struct PeerView {
     pub machine: String,
     #[serde(default)]
     pub handle: String,
+    /// Live session name for display; it follows renames. The handle stays the identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub status: PeerStatus,
     #[serde(default)]
     pub forum_listening: bool,

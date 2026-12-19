@@ -243,6 +243,11 @@ pub enum ResponseEventKind {
     AskReplied {
         ask_id: String,
         from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_handle: Option<Box<str>>,
+        /// The replier's live label at reply time. Display only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_label: Option<Box<str>>,
         reply: String,
     },
     AskFailed {
@@ -256,6 +261,11 @@ pub enum ResponseEventKind {
     PeerMessage {
         message_id: String,
         from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_handle: Option<Box<str>>,
+        /// The sender's live label at send time. Display only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_label: Option<Box<str>>,
         to: String,
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -677,6 +687,11 @@ impl AppState {
         let event = ResponseEventKind::AskReplied {
             ask_id: ask_id.into(),
             from: from.into(),
+            from_handle: Some(Box::from(handle.as_str())),
+            from_label: self
+                .federation
+                .lookup_peer_label_for(from, &handle)
+                .map(Box::from),
             reply: reply.into(),
         };
         self.publish_traffic(sender, activity, Some(event), at);
@@ -1405,6 +1420,8 @@ mod tests {
                 ResponseEventKind::AskReplied {
                     ask_id: format!("ask-{i}"),
                     from: "worker".into(),
+                    from_handle: None,
+                    from_label: None,
                     reply: format!("r-{i}"),
                 },
                 100 + i,
@@ -1430,6 +1447,8 @@ mod tests {
                 ResponseEventKind::AskReplied {
                     ask_id: format!("a{at}"),
                     from: "worker".into(),
+                    from_handle: None,
+                    from_label: None,
                     reply: "x".repeat(1024 * 1024),
                 },
                 at,
@@ -1471,7 +1490,7 @@ mod tests {
             action: "comment".into(), summary: "old".into(),
         }, 2);
         state.event_journal.publish(ResponseEventKind::AskReplied {
-            ask_id: "a".into(), from: "worker".into(), reply: "kept".into(),
+            ask_id: "a".into(), from: "worker".into(), from_handle: None, from_label: None, reply: "kept".into(),
         }, 2);
         {
             let mut store = state.store.lock().unwrap();
@@ -1557,7 +1576,7 @@ mod tests {
                 let keep = seq % 3 == 1 || seq == head;
                 let id = if keep { "keep" } else { "other" };
                 journal.publish(ResponseEventKind::AskReplied {
-                    ask_id: id.into(), from: "worker".into(), reply: seq.to_string(),
+                    ask_id: id.into(), from: "worker".into(), from_handle: None, from_label: None, reply: seq.to_string(),
                 }, seq);
                 if keep && seq > floor { expected.push(seq); }
             }
@@ -1657,6 +1676,8 @@ mod tests {
             ResponseEventKind::AskReplied {
                 ask_id: "ask-43".into(),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: "ok".into(),
             },
             1000,
@@ -1665,6 +1686,8 @@ mod tests {
             ResponseEventKind::AskReplied {
                 ask_id: "ask-44".into(),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: "done".into(),
             },
             1005,
@@ -1689,6 +1712,8 @@ mod tests {
             ResponseEventKind::AskReplied {
                 ask_id: "ask-11".into(),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: "fresh".into(),
             },
             200,
@@ -1740,6 +1765,8 @@ mod tests {
             ResponseEventKind::AskReplied {
                 ask_id: "ask-err-1".into(),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: "still delivered".into(),
             },
             500,
@@ -1748,6 +1775,8 @@ mod tests {
             ResponseEventKind::AskReplied {
                 ask_id: "ask-err-2".into(),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: "next".into(),
             },
             501,
@@ -1793,6 +1822,8 @@ mod tests {
                         ResponseEventKind::AskReplied {
                             ask_id: format!("ask-{step}"),
                             from: "peer".into(),
+                            from_handle: None,
+                            from_label: None,
                             reply: "ok".into(),
                         },
                         step,
@@ -1812,6 +1843,8 @@ mod tests {
                         ResponseEventKind::AskReplied {
                             ask_id: format!("post-restart-{step}"),
                             from: "peer".into(),
+                            from_handle: None,
+                            from_label: None,
                             reply: "woke".into(),
                         },
                         step,
@@ -1832,6 +1865,8 @@ mod tests {
                         ResponseEventKind::AskReplied {
                             ask_id: format!("healed-{step}"),
                             from: "peer".into(),
+                            from_handle: None,
+                            from_label: None,
                             reply: "healed".into(),
                         },
                         step,

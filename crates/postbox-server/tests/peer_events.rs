@@ -81,6 +81,8 @@ impl Hub {
             ResponseEventKind::AskReplied {
                 ask_id: "a".into(),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: n.to_string(),
             },
             n,

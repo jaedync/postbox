@@ -908,6 +908,8 @@ async fn m6_fts5_syntax_error_returns_400_and_sse_emits_resync_on_lag() {
             postbox_server::events::ResponseEventKind::AskReplied {
                 ask_id: format!("ask-{i}"),
                 from: "worker".into(),
+                from_handle: None,
+                from_label: None,
                 reply: "ok".into(),
             },
             1000 + i,

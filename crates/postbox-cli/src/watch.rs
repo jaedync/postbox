@@ -381,6 +381,35 @@ pub fn short_peer_name(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// A peer sender: the handle first, because agents address peers by it, then
+/// the live label in quotes as a description only. A label that is not a
+/// plain slug is left out.
+fn peer_sender_text(event: &Value) -> String {
+    let handle = non_empty_str(event, "from_handle")
+        .or_else(|| non_empty_str(event, "actor_handle"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            non_empty_str(event, "from")
+                .map(short_peer_name)
+                .unwrap_or_else(|| "unknown".into())
+        });
+    let label = non_empty_str(event, "from_label")
+        .map(str::to_ascii_lowercase)
+        .filter(|l| {
+            l.len() <= 64
+                && l.bytes().any(|b| b.is_ascii_alphanumeric())
+                && l.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"._+-".contains(&b)
+                })
+                // A reserved label tells the reader nothing and could mislead it.
+                && postbox_store::sanitize_agent_display_name(l).as_deref() == Some(l.as_str())
+        });
+    match label {
+        Some(l) if !l.eq_ignore_ascii_case(&handle) => format!("{handle} (label \"{l}\")"),
+        _ => handle,
+    }
+}
+
 fn format_sender_label(event: &Value) -> String {
     if non_empty_str(event, "via") == Some("human") {
         return "Owner (via: human)".into();
@@ -514,14 +543,7 @@ fn summarize_event_text(event: &Value) -> String {
         }
         "ask_replied" => {
             let ask_id = non_empty_str(event, "ask_id").unwrap_or("?");
-            let sender = non_empty_str(event, "from_handle")
-                .or_else(|| non_empty_str(event, "actor_handle"))
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    non_empty_str(event, "from")
-                        .map(short_peer_name)
-                        .unwrap_or_else(|| "unknown".into())
-                });
+            let sender = peer_sender_text(event);
             let reply = event
                 .get("reply")
                 .and_then(Value::as_str)
@@ -570,14 +592,7 @@ fn summarize_event_text(event: &Value) -> String {
             format!("Thread {tid} moved to {phase} [#{seq}]")
         }
         "peer_message" => {
-            let sender = non_empty_str(event, "from_handle")
-                .or_else(|| non_empty_str(event, "actor_handle"))
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    non_empty_str(event, "from")
-                        .map(short_peer_name)
-                        .unwrap_or_else(|| "unknown".into())
-                });
+            let sender = peer_sender_text(event);
             let text = event
                 .get("text")
                 .and_then(Value::as_str)
@@ -1239,6 +1254,29 @@ mod tests {
             serde_json::from_str(&format_event(&event, WatchFormat::ClaudeHook).unwrap()).unwrap();
         assert_eq!(hook["hookSpecificOutput"]["additionalContext"], text);
         assert_eq!(hook["event"], event);
+    }
+
+    #[test]
+    fn peer_sender_names_the_handle_and_the_live_label() {
+        let ev = serde_json::json!({
+            "seq": 3, "at": 1, "kind": "peer_message",
+            "from": "pi-dev-de74@op", "from_handle": "dev-33", "from_label": "postbox-dev",
+            "to": "x@op", "text": "hi"
+        });
+        let text = format_event(&ev, WatchFormat::Text).unwrap();
+        assert!(text.starts_with("Message from dev-33 (label \"postbox-dev\"): hi"), "{text}");
+        let reply = serde_json::json!({
+            "seq": 4, "at": 1, "kind": "ask_replied", "ask_id": "a1",
+            "from": "pi-dev-de74@op", "from_handle": "dev-33", "from_label": "owner", "reply": "ok"
+        });
+        let text = format_event(&reply, WatchFormat::Text).unwrap();
+        assert!(text.starts_with("Ask a1 replied by dev-33 [#4]"), "{text}");
+        let odd = serde_json::json!({
+            "seq": 5, "at": 1, "kind": "peer_message", "from_handle": "dev-33",
+            "from_label": "two words\u{202e}", "to": "x@op", "text": "hi"
+        });
+        let text = format_event(&odd, WatchFormat::Text).unwrap();
+        assert!(text.starts_with("Message from dev-33: hi"), "{text}");
     }
 
     #[test]
