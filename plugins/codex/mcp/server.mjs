@@ -1008,6 +1008,22 @@ function formatSenderLabel(ev) {
   return shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
 }
 
+const PEER_LABEL = /^[a-z0-9._+-]{1,64}$/;
+// A reserved label tells the model nothing and could mislead it.
+const RESERVED_PEER_LABELS = new Set(["owner", "you", "human", "admin", "system", "postbox", "all", "any", "everyone", "anonymous", "unknown"]);
+
+/**
+ * A peer sender for the model: the handle first, because the model addresses
+ * peers by it, then the live label in quotes as a description only.
+ */
+function formatPeerSender(ev) {
+  const handle = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+  const raw = nonEmptyText(ev?.from_label);
+  const lower = raw ? raw.toLowerCase() : "";
+  const label = PEER_LABEL.test(lower) && !RESERVED_PEER_LABELS.has(lower) ? lower : null;
+  return label && label !== handle.toLowerCase() ? `${handle} (label "${label}")` : handle;
+}
+
 function isEmptyAnswerValue(value) {
   if (value === null || value === undefined) return true;
   if (typeof value === "string") return value.trim().length === 0;
@@ -1091,7 +1107,7 @@ export function formatEventSummary(ev) {
       return body.length > 0 ? `${header}:\n${body}` : header;
     }
     case "peer_message": {
-      const sender = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const sender = formatPeerSender(ev);
       const text = typeof ev?.text === "string" ? ev.text.trim() : "";
       const meta = [];
       if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
@@ -1104,7 +1120,7 @@ export function formatEventSummary(ev) {
       return firstLine;
     }
     case "ask_replied": {
-      const sender = nonEmptyText(ev?.from_handle) ?? nonEmptyText(ev?.actor_handle) ?? shortPeerName(ev?.from);
+      const sender = formatPeerSender(ev);
       const askId = nonEmptyText(ev?.ask_id) ?? "?";
       const reply = typeof ev?.reply === "string" ? ev.reply.trim() : "";
       return `Ask ${askId} replied by ${sender} [#${seq}]: ${reply}`;

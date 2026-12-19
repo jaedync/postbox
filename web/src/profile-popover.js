@@ -178,6 +178,17 @@ export function isOwnerHandle(handle, via) {
 /**
  * Build pure presentation data for either an Owner card or an Agent card.
  */
+/**
+ * The live session label (Pi session or terminal tab name) when it adds to the
+ * handle. Display only: the handle stays the identity.
+ */
+export function formatSessionLabel(rawLabel, rawHandle) {
+  const label = typeof rawLabel === "string" ? rawLabel.trim().toLowerCase() : "";
+  if (!/^[a-z0-9._+-]{1,64}$/.test(label)) return "";
+  const handle = typeof rawHandle === "string" ? rawHandle.trim().toLowerCase() : "";
+  return label === handle ? "" : label;
+}
+
 export function buildProfileCardData({
   handle,
   via,
@@ -236,6 +247,7 @@ export function buildProfileCardData({
     leases: leaseNum,
     machine: typeof peer?.machine === "string" ? peer.machine.trim() : "",
     address: typeof peer?.address === "string" ? peer.address.trim() : "",
+    session: formatSessionLabel(peer?.label, peer?.handle),
     known: Boolean(peer),
   });
 }
@@ -428,6 +440,7 @@ function renderPopoverCardContent(card, data, createAvatarNode) {
       buildDetailRow("Connected agents", agentsLabel, "profile-popover-val is-mono"),
     );
   } else {
+    if (data.session) details.append(buildDetailRow("Session", data.session, "profile-popover-val is-mono"));
     if (data.workspace) {
       const code = el("code", "profile-popover-workspace", data.workspace);
       details.append(buildDetailRow("Workspace", code));

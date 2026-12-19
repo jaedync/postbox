@@ -22,6 +22,7 @@
 import { attachmentSummary, attachmentsDir, readArtifact, shortSrc } from "./attachments.mjs";
 import { createMarkdownBudget, isRawRow, markdownRows } from "./markdown_host.mjs";
 import { attachmentRows } from "./message_view.mjs";
+import { peerDisplayName, senderForHandle } from "./peer_names.mjs";
 import {
   agentName,
   capText,
@@ -846,10 +847,10 @@ function indentRow(row) {
   return row.length ? [s("  "), ...row] : row;
 }
 
-function messageBlock(m, since, room, timeZone, md = {}) {
+function messageBlock(m, since, room, timeZone, md = {}, peers = []) {
   const human = m.via === "human";
-  // Only a verified human message may read as the owner.
-  const who = human ? "owner" : agentName(flatText(m.author_handle) || flatText(String(m.author ?? "").split("::").pop()));
+  // Only a verified human message may read as the owner. An agent shows by the label rule.
+  const who = human ? "owner" : peerDisplayName(senderForHandle(m.author_handle, m.author, peers), peers);
   const fresh = since !== null && since !== undefined && Number(m.created_at) > since;
   const head = {
     fresh,
@@ -892,12 +893,13 @@ function detailBody(state, thread, room, opts) {
   }
   if (loaded.messages.length === 0) lines.push([s("No messages yet.", "dim")]);
   const since = state.since?.[thread.id] ?? null;
+  const peers = typeof opts.lookup?.peers === "function" ? opts.lookup.peers() : [];
   // One budget for Pi's Markdown component across the thread: a long hostile thread costs a bounded time.
   const md = { host: opts.markdown, paint: opts.paint, budget: createMarkdownBudget() };
   let anchored = false;
   loaded.messages.forEach((m, i) => {
     if (i > 0) lines.push([]);
-    const block = messageBlock(m, since, room, opts.timeZone, md);
+    const block = messageBlock(m, since, room, opts.timeZone, md, peers);
     if (!anchored && block[0].fresh) {
       anchored = true;
       block[0] = { ...block[0], anchor: "new" };

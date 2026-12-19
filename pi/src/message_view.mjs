@@ -12,6 +12,7 @@
  * a verified human event says "human".
  */
 import { createMarkdownBudget, isBlankRow, isRawRow, markdownRows, rowPlainText } from "./markdown_host.mjs";
+import { eventSender, peerDisplayName } from "./peer_names.mjs";
 import {
   agentName,
   capText,
@@ -51,7 +52,7 @@ const KEY_WIDTH = 20;
 const HUMAN_KINDS = new Set(["form_answered", "thread_reply", "artifact_reviewed"]);
 const TEXT_FIELDS = [
   "kind", "thread_id", "artifact_id", "ask_id", "message_id", "via", "from", "to", "actor", "actor_handle",
-  "from_handle", "principal_id", "body", "text", "reply", "summary", "action", "phase", "feedback",
+  "from_handle", "from_label", "principal_id", "body", "text", "reply", "summary", "action", "phase", "feedback",
   "gate_decision", "reason", "target", "message_kind", "asker", "notify_peer",
 ];
 
@@ -98,12 +99,11 @@ function shortPeer(raw) {
   return sep >= 0 && text.slice(sep + 2) ? text.slice(sep + 2) : text;
 }
 
-/** A peer's name, never one that could pass for the owner. */
-function senderName(ev) {
-  for (const name of [ev.actor_handle, ev.from_handle, shortPeer(ev.from ?? ev.actor ?? ev.principal_id)]) {
-    if (typeof name === "string" && agentName(name) !== "unknown") return agentName(name);
-  }
-  return "unknown";
+/** A peer's name by the label rule (peer_names.mjs), never one that could pass for the owner. */
+function senderName(ev, lookup) {
+  // null while the list loads: the rule then adds the handle.
+  const peers = typeof lookup.peers === "function" ? lookup.peers() : [];
+  return peerDisplayName(eventSender(ev, peers), peers);
 }
 
 function isHuman(ev) {
@@ -151,7 +151,7 @@ function words(text) {
 export function eventView(ev, lookup = emptyLookup()) {
   const kind = typeof ev?.kind === "string" ? ev.kind : "event";
   const human = isHuman(ev);
-  const sender = human ? { name: "owner", tag: "human" } : { name: senderName(ev), tag: "agent" };
+  const sender = human ? { name: "owner", tag: "human" } : { name: senderName(ev, lookup), tag: "agent" };
   const thread = typeof ev.thread_id === "string" ? ev.thread_id : null;
   const artifact = typeof ev.artifact_id === "string" ? ev.artifact_id : null;
   const threadInfo = thread ? lookup.thread(thread) : undefined;
@@ -248,7 +248,7 @@ export function eventView(ev, lookup = emptyLookup()) {
 }
 
 export function emptyLookup() {
-  return { thread: () => undefined, attachments: () => undefined, artifact: () => undefined, failure: () => null, webUrl: () => null, version: 0 };
+  return { thread: () => undefined, attachments: () => undefined, artifact: () => undefined, failure: () => null, webUrl: () => null, peers: () => [], version: 0 };
 }
 
 function attachmentType(att) {

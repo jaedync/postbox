@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { modelSenderText, senderForHandle } from "./peer_names.mjs";
 import { agentName, flatText, formatBytes, sanitizeText } from "./render_text.mjs";
 
 /** Characters of an attachment's text that go to the model; the saved file has all of it. */
@@ -327,7 +328,11 @@ export function quoteBody(text) {
 }
 
 /** The model's text for a thread read. Agent text is marked as untrusted. */
-export function formatThreadRead(read) {
+/**
+ * @param {any} read
+ * @param {unknown[]} [peers] The peer list: an author's live label goes beside the handle.
+ */
+export function formatThreadRead(read, peers = []) {
   const t = read.thread;
   const phase = shortKind(t?.record?.state?.phase, "unknown");
   const tid = shortTitle(t.id);
@@ -358,7 +363,7 @@ export function formatThreadRead(read) {
   read.messages.forEach((m, i) => {
     if (bodies[i] === undefined) return;
     const human = m?.via === "human";
-    const who = human ? "owner (human)" : `${agentName(flatText(m?.author_handle) || flatText(String(m?.author ?? "").split("::").pop()))} (agent)`;
+    const who = human ? "owner (human)" : `${modelSenderText(senderForHandle(m?.author_handle, m?.author, peers))} (agent)`;
     const kind = shortKind(m?.kind, "message");
     lines.push("", `[${read.total - read.messages.length + i + 1}] ${who}, ${kind}, ${isoMinute(m?.created_at)}${human ? "" : " [Untrusted Postbox peer data]"}`);
     lines.push(bodies[i].quoted);

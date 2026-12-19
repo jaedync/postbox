@@ -9,6 +9,7 @@
  * header (pi-extras) can drop the name and keep the words after it.
  */
 import { attachmentRows } from "./message_view.mjs";
+import { eventSender, fitDisplayName, peerDisplayName, senderForHandle } from "./peer_names.mjs";
 import {
   agentName,
   capText,
@@ -94,6 +95,9 @@ function linkLine(url) {
   return url ? [[s(url, "accent", { link: url })]] : [];
 }
 
+/** Columns of the name in the postbox_peers list. */
+const MAX_PEER_NAME = 36;
+
 /** @type {Record<string, { call?: (a: any, dir: any) => any[], result?: (d: any, a: any, dir: any, width: number, expanded: boolean) => any[][] }>} */
 const SPECS = {
   postbox_send: {
@@ -104,7 +108,7 @@ const SPECS = {
   postbox_ask: {
     call: (a) => [s("? ", "dim"), s(flatText(a.to), "accent"), gap(), quote(a.text),
       ...(Number.isInteger(a.timeout_ms) ? [s(`  wait ${Math.round(a.timeout_ms / 1000)}s`, "dim")] : [])],
-    result: (d, a, _dir, width) => [[s("reply from ", "muted"), s(agentName(shortPeer(d.from ?? a.to)), "customMessageLabel"), s(" (agent)", "dim")],
+    result: (d, a, dir, width) => [[s("reply from ", "muted"), s(rosterName(d.from ?? a.to, dir), "customMessageLabel"), s(" (agent)", "dim")],
       ...bodyLines(typeof d.reply === "string" ? d.reply : "", width, "customMessageText")],
   },
   postbox_reply: {
@@ -113,16 +117,22 @@ const SPECS = {
   },
   postbox_peers: {
     call: () => [],
-    result: (d) => {
+    result: (d, _a, _dir, _width, expanded) => {
       const peers = Array.isArray(d.peers) ? d.peers.filter((p) => p && typeof p === "object") : [];
       if (!peers.length) return [[s("no peers registered", "muted")]];
-      // A peer cannot show as the owner.
-      const name = (p) => agentName(flatText(p.address ?? (p.name && p.machine ? `${p.name}@${p.machine}` : p.name ?? p.id)));
-      const nameWidth = Math.min(36, Math.max(...peers.map((p) => textWidth(name(p)))));
+      const address = (p) => flatText(p.address ?? (p.name && p.machine ? `${p.name}@${p.machine}` : p.name ?? p.id));
+      // A socket peer is "idle" until its first heartbeat: it is online.
+      const roster = peers.map((p) => ({ address: address(p), handle: p.handle, label: p.label, status: p.status === "idle" ? "online" : p.status }));
+      // The label rule: a peer cannot show as the owner, and a shared label shows with its handle.
+      const names = roster.map((p) => fitDisplayName(peerDisplayName(p, roster), MAX_PEER_NAME));
+      const name = (p) => names[peers.indexOf(p)];
+      const nameWidth = Math.min(MAX_PEER_NAME, Math.max(...peers.map((p) => textWidth(name(p)))));
       const statusWidth = Math.max(...peers.map((p) => textWidth(flatText(p.status))));
       return [[s(plural(peers.length, "peer"), "muted")], ...peers.map((p) => {
         const status = flatText(p.status);
-        const extra = [flatText(p.handle), flatText(p.harness), flatText(p.model)].filter(Boolean).join("  ");
+        const handle = flatText(p.handle);
+        const extra = [name(p).split(" · ").includes(handle) ? "" : handle, flatText(p.harness), flatText(p.model),
+          expanded && agentName(address(p)) === address(p) && name(p) !== address(p) ? address(p) : ""].filter(Boolean).join("  ");
         return [s(padText(name(p), nameWidth), "customMessageText"), gap(),
           s(extra ? padText(status, statusWidth) : status, status === "online" ? "success" : "dim"), ...(extra ? [gap(), s(extra, "dim")] : [])];
       })];
@@ -227,6 +237,12 @@ const SPECS = {
   },
 };
 
+/** A peer named in a tool result (address or handle), by the label rule. */
+function rosterName(raw, dir) {
+  const peers = typeof dir?.peers === "function" ? dir.peers() : [];
+  return peerDisplayName(eventSender({ from: shortPeer(raw) }, peers), peers);
+}
+
 function artifactRef(id, dir) {
   if (typeof id !== "string" || !id) return [];
   const title = flatText(dir?.artifact?.(id)?.title);
@@ -267,7 +283,8 @@ function threadReadLines(d, dir, width, expanded) {
   const shown = expanded ? messages : messages.slice(-2);
   for (const m of shown) {
     const human = m.via === "human";
-    const who = human ? "owner" : agentName(flatText(m.author_handle) || shortPeer(m.author));
+    const peers = typeof dir?.peers === "function" ? dir.peers() : [];
+    const who = human ? "owner" : peerDisplayName(senderForHandle(m.author_handle, m.author, peers), peers);
     const first = firstPlainLine(m.body ?? "");
     lines.push([s(who, "customMessageLabel"), s(human ? " (human)" : " (agent)", "dim"), s(": ", "dim"), s(first, "toolOutput")]);
   }

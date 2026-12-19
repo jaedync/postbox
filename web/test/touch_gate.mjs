@@ -33,6 +33,8 @@ export function makeTouchData() {
     handle: `reviewer-${i + 1}`, status: "online", last_activity_at: now - 60 - i, last_seen_at: now - i,
   }));
   peers[3].handle = 'reviewer-' + 'long'.repeat(12);
+  // A live session label shows in the agent card beside the permanent handle.
+  peers[0].label = "export-audit-tab";
   const artifacts = {};
   const timelines = {};
   const threads = Array.from({ length: 32 }, (_, i) => {
@@ -263,6 +265,14 @@ async function run(browser, profile, out) {
     check(focus.notes > 20 && !focus.hidden, "Find obscured a focused Note");
     await press(".forum-post .avatar");
     await page.waitForSelector('.profile-popover[aria-label="reviewer-1 profile"]');
+    metric.detail.sessionLabel = await page.locator('.profile-popover[aria-label="reviewer-1 profile"]').evaluate((card) => {
+      const row = [...card.querySelectorAll("dt")].find((dt) => dt.textContent === "Session");
+      const value = row?.nextElementSibling;
+      if (!value) return null;
+      const box = value.getBoundingClientRect();
+      return { text: value.textContent, fits: box.right <= card.getBoundingClientRect().right + 0.5 && box.width > 0 };
+    });
+    check(metric.detail.sessionLabel?.text === "export-audit-tab" && metric.detail.sessionLabel.fits, "Agent card lacks the session label");
     await press(".forum-post .forum-author");
     await press(".forum-composer .avatar");
     await page.waitForSelector('.profile-popover[aria-label="owner profile"]');

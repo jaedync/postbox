@@ -15,6 +15,8 @@ import { createDirectory } from "./directory.mjs";
 import { createInboxFeed, eventSeconds, openInboxOverlay } from "./inbox_tui.mjs";
 import { onPaintProblem } from "./render_text.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
+import { eventSender, modelSenderText } from "./peer_names.mjs";
+import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
 import { createPostboxTools } from "./tools.mjs";
 
 export {
@@ -87,12 +89,9 @@ function label(value) {
   return /^[\w.@:-]+$/.test(value) ? value : jsonLine(value);
 }
 
+// The model addresses a peer by its handle; the live label is only a description.
 function peerLabel(ev) {
-  const principal = shortPeerName(ev?.from ?? ev?.actor ?? ev?.principal_id);
-  for (const name of [ev?.actor_handle, ev?.from_handle, principal]) {
-    if (typeof name === "string" && /^[\w.@:-]+$/.test(name) && !/^(owner|human)$/i.test(name)) return name;
-  }
-  return "unknown";
+  return modelSenderText(eventSender(ev));
 }
 
 function isEmptyAnswerValue(value) {
@@ -513,6 +512,34 @@ export default function registerPostboxExtension(pi, options = {}) {
   const watcherIdToKey = new Map();
   let sessionId = null;
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
+  const readTabLabel = typeof options.readTabLabel === "function" ? options.readTabLabel : () => readRexTabLabel();
+  /** The terminal tab name, as of the last read that got an answer. */
+  let tabLabel = null;
+  let tabRead = null;
+  // A failed read keeps the last name, so one slow rex call does not rename the session.
+  // One read at a time: a slow rex must not pile up processes.
+  const refreshTabLabel = () => {
+    tabRead ??= (async () => {
+      try {
+        const next = await readTabLabel();
+        if (next !== undefined) tabLabel = typeof next === "string" ? next : null;
+      } catch (err) {
+        reportError(err);
+      } finally {
+        tabRead = null;
+      }
+    })();
+    return tabRead;
+  };
+  // The first handle comes from the best name, so wait a short time for the tab name.
+  const refreshTabLabelBounded = () => {
+    let timer = null;
+    const limit = new Promise((resolve) => {
+      timer = setTimeout(resolve, REX_TIMEOUT_MS + 250);
+      timer.unref?.();
+    });
+    return Promise.race([refreshTabLabel(), limit]).finally(() => clearTimeout(timer));
+  };
 
   const reportError = (err) => {
     if (typeof options.onError === "function") options.onError(err);
@@ -648,6 +675,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         : undefined;
     const next = deriveSessionDisplayName({
       sessionName,
+      rexLabel: tabLabel,
       cwd: activeCtx?.cwd ?? process.cwd(),
       env: process.env,
     });
@@ -988,6 +1016,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       client.setHarness("pi");
     }
     exportParentPeerEnv();
+    await refreshTabLabelBounded();
+    if (closed) return;
     syncSessionDisplayName(ctx, { sendHeartbeat: false });
     syncSessionModel(ctx, { sendHeartbeat: false });
 
@@ -1146,6 +1176,12 @@ export default function registerPostboxExtension(pi, options = {}) {
         syncSessionDisplayName(lastCtx, { sendHeartbeat: false });
         syncSessionModel(lastCtx, { sendHeartbeat: false });
         sendPeerHeartbeat();
+        // The tab read runs beside the heartbeat. A rename sends one more heartbeat at once.
+        refreshTabLabel()
+          .then(() => {
+            if (!closed) syncSessionDisplayName(lastCtx, { sendHeartbeat: true });
+          })
+          .catch(reportError);
       }, heartbeatIntervalMs);
       if (typeof heartbeatTimer.unref === "function") {
         heartbeatTimer.unref();

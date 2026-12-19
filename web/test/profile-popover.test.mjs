@@ -10,6 +10,7 @@ import {
   formatHarnessLabel,
   formatModelLabel,
   formatPeerStatus,
+  formatSessionLabel,
   formatShortModelLabel,
   formatWorkspacePath,
   transitionPopoverState,
@@ -103,6 +104,17 @@ test("computePopoverPosition prefers below, flips above on bottom overflow, and 
     viewport: { width: 390, height: 240 },
   });
   assert.equal(tight.top, 28);
+});
+
+test("an agent card shows the live session label only when it adds to the handle", () => {
+  assert.equal(formatSessionLabel("postbox-dev", "dev-33"), "postbox-dev");
+  assert.equal(formatSessionLabel("Postbox-Dev", "postbox-dev"), "");
+  assert.equal(formatSessionLabel("two words", "dev-33"), "");
+  assert.equal(formatSessionLabel(undefined, "dev-33"), "");
+  const card = buildProfileCardData({ handle: "dev-33", via: "agent", peer: { handle: "dev-33", label: "owner", status: "online" } });
+  assert.equal(card.kind, "agent", "a label never makes an agent read as the owner");
+  assert.equal(card.handle, "dev-33");
+  assert.equal(card.session, "owner");
 });
 
 test('a past heartbeat does not imply a current forum listener', () => {

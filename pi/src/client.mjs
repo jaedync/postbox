@@ -25,19 +25,6 @@ const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
 const MAX_DISPLAY_NAME_LEN = 36;
 const MAX_MODEL_LEN = 128;
 const MAX_HARNESS_LEN = 32;
-const RESERVED_DISPLAY_NAMES = new Set([
-  "owner",
-  "you",
-  "human",
-  "admin",
-  "system",
-  "postbox",
-  "all",
-  "any",
-  "everyone",
-  "anonymous",
-  "unknown",
-]);
 
 export class PostboxRpcError extends Error {
   /**
@@ -249,7 +236,9 @@ function sanitizePeerSegment(raw, maxLen = 28, fallback = "agent") {
 
 /**
  * Sanitize a candidate session display name to a readable lowercase ASCII slug (`1..=36` chars).
- * Rejects empty, generic (`.`, `..`, `~`), punctuation-only, and reserved names.
+ * Rejects empty, generic (`.`, `..`, `~`), and punctuation-only names. A reserved word such as
+ * `owner` stays: it is a live label only. The hub never makes it a handle, and renderers show it
+ * with the handle (see peer_names.mjs).
  * @param {unknown} raw
  */
 export function sanitizeDisplayName(raw) {
@@ -266,9 +255,6 @@ export function sanitizeDisplayName(raw) {
     .slice(0, MAX_DISPLAY_NAME_LEN)
     .replace(/[-._]+$/g, "");
   if (slug.length === 0 || !/[a-z0-9]/.test(slug)) {
-    return null;
-  }
-  if (RESERVED_DISPLAY_NAMES.has(slug)) {
     return null;
   }
   return slug;
@@ -337,14 +323,16 @@ export function extractModelName(source) {
  * Derive a human-readable session display name in priority order:
  * 1. `env.POSTBOX_NAME`
  * 2. `sessionName` (Pi `ctx.sessionManager?.getSessionName?.()`)
- * 3. `env.HERDR_TAB_NAME` / `env.HERDR_SESSION_NAME`
- * 4. Worktree / project folder basename (`path.basename(cwd)` when `cwd !== homedir`)
- * 5. `null` (server derives from peer address)
+ * 3. `rexLabel` (the Rex tab name, read by rex_label.mjs)
+ * 4. `env.HERDR_TAB_NAME` / `env.HERDR_SESSION_NAME`
+ * 5. Worktree / project folder basename (`path.basename(cwd)` when `cwd !== homedir`)
+ * 6. `null` (server derives from peer address)
  *
- * @param {{ sessionName?: string | null, cwd?: string | null, env?: NodeJS.ProcessEnv, homedir?: string }} [opts]
+ * @param {{ sessionName?: string | null, rexLabel?: string | null, cwd?: string | null, env?: NodeJS.ProcessEnv, homedir?: string }} [opts]
  */
 export function deriveSessionDisplayName({
   sessionName = null,
+  rexLabel = null,
   cwd = undefined,
   env = process.env,
   homedir = os.homedir(),
@@ -353,6 +341,7 @@ export function deriveSessionDisplayName({
   const candidates = [
     safeEnv.POSTBOX_NAME,
     sessionName,
+    rexLabel,
     safeEnv.HERDR_TAB_NAME,
     safeEnv.HERDR_SESSION_NAME,
   ];

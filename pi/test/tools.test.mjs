@@ -854,7 +854,8 @@ test("deriveSessionDisplayName enforces priority order, sanitization, home-dir s
   assert.equal(deriveSessionDisplayName({ cwd: ".", homedir: home, env: {} }), null);
   assert.equal(deriveSessionDisplayName({ cwd: "~", homedir: home, env: {} }), null);
 
-  // Reserved names are filtered out and fall through to next valid candidate.
+  // Reserved words stay as live labels. The hub never makes them handles, and
+  // renderers show them with the handle (peer_names.test.mjs).
   for (const reserved of ["owner", "OWNER", "you", "human", "admin", "system"]) {
     assert.equal(
       deriveSessionDisplayName({
@@ -862,19 +863,9 @@ test("deriveSessionDisplayName enforces priority order, sanitization, home-dir s
         homedir: home,
         env: { POSTBOX_NAME: reserved },
       }),
-      null,
-      `reserved name ${reserved} must be ignored`,
+      reserved.toLowerCase(),
     );
   }
-  assert.equal(
-    deriveSessionDisplayName({
-      sessionName: "real-session",
-      cwd: "/work/fallback",
-      homedir: home,
-      env: { POSTBOX_NAME: "owner" },
-    }),
-    "real-session",
-  );
 
   // Max length 36 without trailing hyphen.
   const longName = deriveSessionDisplayName({

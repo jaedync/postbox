@@ -195,6 +195,7 @@ export function sanitizeHarnessName(raw: unknown): string | null;
 export function extractModelName(source: unknown): string | null;
 export function deriveSessionDisplayName(opts?: {
   sessionName?: string | null;
+  rexLabel?: string | null;
   cwd?: string | null;
   env?: NodeJS.ProcessEnv;
   homedir?: string;

@@ -20,6 +20,8 @@ import { flatText, isWebUrl } from "./render_text.mjs";
 /** A Ready entry is read again after this long. News marks it Outdated sooner. */
 export const READY_MS = 10 * 60_000;
 export const RETRY_MS = 30_000;
+/** The peer list is read again after this long, so a new label or a name clash shows soon. */
+export const PEERS_MS = 30_000;
 export const MAX_ENTRIES = 5000;
 /** Hub requests in flight at once. A resumed session with many threads queues the rest. */
 export const MAX_PARALLEL = 6;
@@ -60,6 +62,18 @@ export function transitionEntry(entry, event, now) {
     default:
       return entry;
   }
+}
+
+/** One peer as the name rule needs it. A socket peer is "idle" until its first heartbeat: it is online. */
+function peerInfo(p) {
+  const address = flatText(p.address ?? (p.name && p.machine && !String(p.name).includes("@") ? `${p.name}@${p.machine}` : p.name ?? p.id));
+  const status = flatText(p.status);
+  return {
+    address,
+    handle: flatText(p.handle),
+    label: flatText(p.label),
+    status: status === "idle" ? "online" : status,
+  };
 }
 
 function threadInfo(t) {
@@ -166,6 +180,17 @@ export function createDirectory(client, opts = {}) {
     artifact(id) {
       if (typeof id !== "string" || !id) return undefined;
       return withSaved(get(`r:${id}`, canFetch("getArtifact") ? async () => attachmentSummary(await call("getArtifact", id)) : null));
+    },
+    /** The peer list for the name rule (peer_names.mjs), or null until a read lands. */
+    peers() {
+      const key = "p:";
+      const entry = entries.get(key);
+      if (entry?.phase === "Ready" && now() - entry.at >= PEERS_MS) apply(key, { type: "stale" });
+      const list = get(key, canFetch("listPeers") ? async () => {
+        const raw = await call("listPeers");
+        return (Array.isArray(raw) ? raw : []).filter((p) => p && typeof p === "object").map(peerInfo);
+      } : null);
+      return Array.isArray(list) ? list : null;
     },
     webUrl(routePath) {
       const base = typeof client?.baseUrl === "string" ? client.baseUrl.replace(/\/+$/, "") : "";

@@ -91,6 +91,11 @@ export interface RegisterPostboxOptions {
   /** Clock in ms for forum windows and peer release time (tests). Default Date.now. */
   readonly now?: () => number;
   /**
+   * Reads this session's terminal tab name (tests). Resolves to the name, null for none,
+   * or undefined when it cannot tell (the last name stays). Default: the Rex tab label.
+   */
+  readonly readTabLabel?: () => Promise<string | null | undefined>;
+  /**
    * Markdown host for message bodies and markdown attachments. The Pi entry
    * (pi_extension.mjs) passes Pi's own Markdown component; without one, a plain renderer draws them.
    */

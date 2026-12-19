@@ -1059,7 +1059,7 @@ export function createPostboxTools(client, options = {}) {
         if (p.thread_id) {
           const read = await readThread(client, p.thread_id, { limit: p.limit });
           directory?.seedThread?.(read.thread);
-          return okResult(formatThreadRead(read), {
+          return okResult(formatThreadRead(read, directory?.peers?.() ?? null), {
             kind: "thread",
             thread: {
               id: read.thread.id ?? p.thread_id,

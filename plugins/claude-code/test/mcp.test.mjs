@@ -2229,3 +2229,13 @@ test("postbox_publish creates an inbox thread by default and supports create_thr
   assert.equal(requests[3].create_thread, undefined);
   assert.equal(requests[3].initial_phase, undefined);
 });
+
+test("formatEventSummary names a peer by handle and quotes its live label", () => {
+  const base = { seq: 9, kind: "peer_message", from: "pi-dev-de74@op", from_handle: "dev-33", to: "x@op", text: "hi" };
+  assert.match(formatEventSummary({ ...base, from_label: "postbox-dev" }), /^Message from dev-33 \(label "postbox-dev"\): hi/);
+  assert.match(formatEventSummary({ ...base, from_label: "owner" }), /^Message from dev-33: hi/);
+  assert.match(formatEventSummary({ ...base, from_label: "two words" }), /^Message from dev-33: hi/);
+  assert.match(formatEventSummary(base), /^Message from dev-33: hi/);
+  const reply = { seq: 10, kind: "ask_replied", ask_id: "a1", from: "q@op", from_handle: "dev-5", from_label: "quant-scout", reply: "ok" };
+  assert.match(formatEventSummary(reply), /^Ask a1 replied by dev-5 \(label "quant-scout"\)/);
+});
