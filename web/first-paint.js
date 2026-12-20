@@ -155,17 +155,22 @@
 // that arrives before the app module runs or on the sign-in page still opens its
 // thread: the address names it. A reload that this page started (sign-in, a UI
 // update, Retry) sets window.postboxReloadPending first; that reload carries the old
-// address, so start it again from the new one.
+// address, so start it again from the new one. In the app the router decides
+// (window.postboxRouter): it keeps the page when the new address holds a link.
 (() => {
   const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/;
   if (typeof navigator === 'undefined' || typeof location === 'undefined') return;
+  const restart = () => {
+    if (window.postboxReloadPending && !window.postboxRouter) location.reload();
+  };
+  window.addEventListener('hashchange', restart);
+  window.addEventListener('popstate', restart);
   navigator.serviceWorker?.addEventListener('message', ({ origin, data }) => {
     if (origin !== location.origin || data?.type !== 'postbox:open-thread') return;
     if (typeof data.threadId !== 'string' || !VALID_ID.test(data.threadId)) return;
     const hash = '#thread/' + data.threadId;
     // A click for the open address fires no navigation event, but it is a new visit.
     if (location.hash === hash) window.dispatchEvent(new Event('postbox-reopen'));
-    else location.hash = hash;
-    if (window.postboxReloadPending) location.reload();
+    else location.hash = hash; // hashchange restarts a pending reload
   });
 })();

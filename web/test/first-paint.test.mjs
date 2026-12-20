@@ -53,11 +53,15 @@ test('delayed startup can finish but an error cannot reveal a partial interface'
 
 // Notification clicks: the worker can message the page before app modules run, on
 // the sign-in page, or while a reload that the page started is in flight.
-function startClicks({ hash = '', reloading = false } = {}) {
+function startClicks({ hash = '', reloading = false, router = false } = {}) {
   const location = { origin: 'https://hub.test', hash, reloads: 0, reload() { this.reloads++; } };
   const fired = [];
+  const listeners = {};
   let onMessage = null;
-  const window = { addEventListener(){}, removeEventListener(){}, dispatchEvent: event => fired.push(event.type), postboxReloadPending: reloading };
+  const window = {
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); }, removeEventListener(){},
+    dispatchEvent: event => fired.push(event.type), postboxReloadPending: reloading, postboxRouter: router,
+  };
   script.runInNewContext({
     document: {documentElement:{style:{setProperty(){}},dataset:{startup:'loading'},hasAttribute:()=>true},querySelectorAll:()=>[],addEventListener(){}},
     window, getComputedStyle:()=>({getPropertyValue:()=> '1'}),
@@ -65,7 +69,10 @@ function startClicks({ hash = '', reloading = false } = {}) {
     Event: class { constructor(type) { this.type = type; } }, location,
     navigator: { serviceWorker: { addEventListener(type, fn) { if (type === 'message') onMessage = fn; } } },
   });
-  return { location, fired, send: (data, origin = location.origin) => onMessage({ origin, data }) };
+  return {
+    location, fired, send: (data, origin = location.origin) => onMessage({ origin, data }),
+    move: type => listeners[type]?.forEach(fn => fn()),
+  };
 }
 
 test('a notification click sets the thread address or starts a new visit for the open one', () => {
@@ -82,9 +89,18 @@ test('a notification click sets the thread address or starts a new visit for the
   assert.equal(page.location.reloads, 0, 'no reload without one in flight');
 });
 
-test('a notification click during a reload that the page started reloads from the new address', () => {
-  const page = startClicks({ reloading: true });
-  page.send({ type: 'postbox:open-thread', threadId: 't_3' });
-  assert.equal(page.location.hash, '#thread/t_3');
-  assert.equal(page.location.reloads, 1);
+test('a history move during a reload that a page without the app router started restarts it', () => {
+  for (const type of ['hashchange', 'popstate']) {
+    const page = startClicks({ reloading: true });
+    page.send({ type: 'postbox:open-thread', threadId: 't_3' });
+    assert.equal(page.location.hash, '#thread/t_3');
+    page.move(type);
+    assert.equal(page.location.reloads, 1, type);
+  }
+  const idle = startClicks();
+  idle.move('hashchange');
+  assert.equal(idle.location.reloads, 0, 'no reload without one in flight');
+  const app = startClicks({ reloading: true, router: true });
+  app.move('popstate');
+  assert.equal(app.location.reloads, 0, 'the app router decides');
 });

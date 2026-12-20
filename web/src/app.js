@@ -343,7 +343,22 @@ function replaceAddress(stateObject, url) {
   const key = currentEntryKey();
   window.history.replaceState(key == null ? stateObject : { ...stateObjectOf(stateObject), [ENTRY_KEY]: key }, '', url);
   routed = { href: window.location.href, key: currentEntryKey() };
+  restartPendingReload();
 }
+
+// A reload that the app started (UI update, sign-in, Retry) carries the address it
+// had then. After the address changes, start it again from the new address. The new
+// page cannot know that this page holds a link, so keep this page while Held.
+function restartPendingReload() {
+  if (!window.postboxReloadPending) return;
+  if (state.linkHold.tag === 'Held') {
+    window.postboxReloadPending = false;
+    window.stop();
+    return;
+  }
+  window.location.reload();
+}
+window.postboxRouter = true;
 markRouted();
 let pendingDeepLink = parseDeepLink();
 let deepLinkInFlight = null;
@@ -5127,8 +5142,6 @@ function routeLocation({ force = false } = {}) {
   if (!force && isRoutedEntry()) return;
   markRouted();
   routeSeq++;
-  // A reload that the app started carries the old address; start it from this one.
-  if (window.postboxReloadPending) window.location.reload();
   const oldNotice = linkNotice;
   linkNotice = null;
   leavePost(false);
@@ -5136,6 +5149,7 @@ function routeLocation({ force = false } = {}) {
   // Clear the old link error only after the route has started its hold: the
   // render that a notice change causes can read the selected row.
   if (oldNotice && !linkNotice && state.notice.text === oldNotice) dispatch({ type: 'NOTICE_CLEAR' });
+  restartPendingReload();
 }
 
 function routeAddress() {

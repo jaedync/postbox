@@ -1472,16 +1472,16 @@ export function mapKeyToAction(state, keyEvent) {
 const DEEP_LINK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 // Decode only valid ASCII escapes, one by one, so a broken escape elsewhere in the
-// address cannot keep an encoded slash or route name hidden. Repeat (a few times)
-// so a double-encoded route is found too.
+// address cannot keep an encoded slash or route name hidden. Repeat until nothing
+// changes, so a route encoded many times is found too. Each pass that changes the
+// text makes it shorter, so the loop ends.
 function decodeHash(hash) {
   let text = hash;
-  for (let round = 0; round < 4; round++) {
+  for (;;) {
     const next = text.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-    if (next === text) break;
+    if (next === text) return text;
     text = next;
   }
-  return text;
 }
 
 export function parseHashDeepLink(hash) {
@@ -1495,12 +1495,13 @@ export function parseHashDeepLink(hash) {
   // such as #thread-intro or #artifacts stays an anchor.
   // The route name ends at any character that cannot continue a word: a broken
   // escape ('%'), a decoded space or dot, a slash. #threads and #thread-intro stay anchors.
-  const route = /^#\/*(?:thread|artifact)(?![A-Za-z0-9_-])/i;
+  // Spaces, slashes and backslashes before the name are part of a broken route too.
+  const route = /^#[\s/\\]*(?:thread|artifact)(?![A-Za-z0-9_-])/i;
   const decoded = decodeHash(trimmed);
   if (route.test(trimmed) || route.test(decoded)) return { kind: 'malformed' };
   // An escape can also join the route name to the next character (%30 before an ID
   // that starts with 0). A real page anchor needs no escape to name a route.
-  if (trimmed.includes('%') && /^#\/*(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
+  if (trimmed.includes('%') && /^#[\s/\\]*(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
   return null;
 }
 
