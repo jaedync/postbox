@@ -54,6 +54,8 @@ import {
   formatDeliveryStatus,
   heldThreadId,
   isBulkSelecting,
+  isHumanViewer,
+  viewerChanged,
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
@@ -611,7 +613,7 @@ let adminState = {
   statusUnsupported: false,
 };
 
-const readMarkedFor = new Set();
+let readMarkedFor = new Set();
 
 const dom = {
   mainColumn: document.querySelector(".main-column"),
@@ -1055,14 +1057,13 @@ function dispatch(action) {
     activityReadSequence++;
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
   }
-  if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer &&
-    (state.viewer?.handle !== prev.viewer.handle || state.viewer?.via !== prev.viewer.via))) {
+  if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer && viewerChanged(prev.viewer, state.viewer))) {
     profilePhotos?.clear();
     dropDrafts();
     forumDelivery?.clear();
     forumReceipts?.clear();
     peerReadSequence++;
-    readMarkedFor.clear();
+    readMarkedFor = new Set();
     if (mountedDetail || dom.mainContent.querySelector('.agent-forum-composer')) {
       mountedDetail = null;
       dom.mainContent.replaceChildren();
@@ -1251,8 +1252,19 @@ function markSelectedConversationRead() {
   if (thread?.unread_for_human) void markActiveThreadRead(thread, stream);
 }
 
+async function savePostRead(id, lastId, viewer) {
+  const result = await api.markThreadRead(id, lastId);
+  if (result?.thread_id !== id || !Array.isArray(result.reads) ||
+      !result.reads.some(r => r?.via === 'human' && r.principal_id === viewer.principal_id &&
+        r.last_read_message_id === lastId)) {
+    throw new Error('Invalid post read receipt');
+  }
+  return result.reads;
+}
+
 async function markActiveThreadRead(thread, conversation = null) {
-  if (startupPending() || pendingDeepLink || !thread || thread.trashed_at != null || pendingArtifactRead(thread, state.artifactReads)) return;
+  if (!isHumanViewer(state.viewer) || startupPending() || pendingDeepLink || !thread ||
+      thread.trashed_at != null || pendingArtifactRead(thread, state.artifactReads)) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
   const lastId = msgs.at(-1)?.id;
@@ -1267,24 +1279,19 @@ async function markActiveThreadRead(thread, conversation = null) {
   const history = stream.getBoundingClientRect();
   if (body.bottom <= Math.max(history.top, frame.top) || body.top >= Math.min(history.bottom, frame.bottom)) return;
   const key = thread.id + ':' + lastId;
-  if (readMarkedFor.has(key)) return;
-  readMarkedFor.add(key);
+  const seen = readMarkedFor;
+  if (seen.has(key)) return;
+  seen.add(key);
   try {
-    const res = await api.markThreadRead(thread.id, lastId);
+    const reads = await savePostRead(thread.id, lastId, state.viewer);
+    if (seen !== readMarkedFor) return;
     const latest = state.threads.find((t) => t.id === thread.id);
     if (!latest || latest.messages?.at(-1)?.id !== lastId || latest.message_count > msgs.length) return;
-    if (latest.unread_for_human || (Array.isArray(res?.reads) && res.reads.length > 0)) {
-      dispatch({
-        type: "THREAD_UPSERT",
-        thread: {
-          ...latest,
-          unread_for_human: false,
-          reads: Array.isArray(res?.reads) ? res.reads : latest.reads,
-        },
-      });
-    }
+    dispatch({ type: 'THREAD_UPSERT', thread: { ...latest, unread_for_human: false, reads } });
   } catch (err) {
-    readMarkedFor.delete(key);
+    if (seen !== readMarkedFor) return;
+    seen.delete(key);
+    if (err?.status === 401) return dispatch({ type: 'SYNC_AUTH_REQUIRED' });
     console.warn('Could not mark the visible post as read.', err?.status);
   }
 }
@@ -1292,7 +1299,7 @@ async function markActiveThreadRead(thread, conversation = null) {
 const ARTIFACT_READ_ERROR = 'Could not mark all artifacts as read.';
 
 async function markAllArtifactsRead() {
-  if (startupPending() || unresolvedLink() || state.artifactReads.tag !== 'Idle') return;
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || state.artifactReads.tag !== 'Idle') return;
   if (state.notice.text === ARTIFACT_READ_ERROR) dispatch({ type: 'NOTICE_CLEAR' });
   dispatch({ type: 'ARTIFACTS_READ_START' });
   const batch = state.artifactReads;
@@ -1317,11 +1324,8 @@ async function markAllArtifactsRead() {
         if (!stillPending(id)) continue;
         const last = messages[count - 1];
         if (!validLinkId(last?.id) || (last.thread_id != null && last.thread_id !== id)) throw new Error('Invalid post');
-        const result = await api.markThreadRead(id, last.id);
+        await savePostRead(id, last.id, state.viewer);
         if (state.artifactReads !== batch) return;
-        if (!Array.isArray(result?.reads) || (result.thread_id != null && result.thread_id !== id)) {
-          throw new Error('Invalid read receipt');
-        }
         readMarkedFor.add(`${id}:${last.id}`);
         saved.add(id);
       } catch (error) {
@@ -2013,7 +2017,7 @@ function renderMailFilterBar(counts) {
     dom.listHeader.hidden = !isMailContext;
   }
   dom.mailFilterBar.hidden = !isMailContext || isSelecting;
-  dom.markArtifactsRead.hidden = !isMailContext || isSelecting || current !== 'artifacts' || !counts.artifacts;
+  dom.markArtifactsRead.hidden = !isHumanViewer(state.viewer) || !isMailContext || isSelecting || current !== 'artifacts' || !counts.artifacts;
   syncMarkAllRead();
   if (!isMailContext) return;
 

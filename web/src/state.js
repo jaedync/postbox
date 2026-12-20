@@ -280,6 +280,16 @@ export function bucketOfThread(thread) {
   }
 }
 
+export function isHumanViewer(viewer) {
+  return viewer?.via === 'human' && (viewer.scope == null || viewer.scope === 'human') &&
+    typeof viewer.principal_id === 'string' && viewer.principal_id.trim() !== '';
+}
+
+export function viewerChanged(before, after) {
+  return before?.principal_id !== after?.principal_id || before?.handle !== after?.handle ||
+    before?.via !== after?.via || before?.scope !== after?.scope;
+}
+
 export function isReadOnlyArtifact(thread) {
   return thread?.trashed_at == null && typeof thread?.artifact_id === 'string' && thread.artifact_id.trim() !== '' &&
     thread.artifact_kind !== 'form' && !thread.record?.approval?.pending && !isRequest(thread);
@@ -490,12 +500,12 @@ export function reduce(state, action) {
   switch (action.type) {
     case "VIEWER_LOADED": {
       const viewer = action.viewer || null;
-      const changed = state.viewer && (state.viewer.handle !== viewer?.handle || state.viewer.via !== viewer?.via);
+      const changed = viewerChanged(state.viewer, viewer);
       return { ...state, viewer, artifactReads: changed ? { tag: 'Idle' } : state.artifactReads };
     }
 
     case 'ARTIFACTS_READ_START': {
-      if (state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
+      if (!isHumanViewer(state.viewer) || state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
           state.view.tag !== 'Mail' || state.view.filter !== 'artifacts' || isBulkSelecting(state)) return state;
       const targets = new Map(visibleThreads(state).filter(t => t.unread_for_human).map(t => [t.id, t]));
       return targets.size ? { ...state, artifactReads: { tag: 'Saving', targets } } : state;

@@ -407,6 +407,19 @@ test('only valid Mail addresses restore a filter on reload', () => {
   assert.equal(createInitialState({ mailFilter: 'bad' }).lastMailFilter, 'inbox');
 });
 
+test('a report batch needs the current human and cancels when the principal changes', () => {
+  const mail = reduce(createInitialState({ mailFilter: 'artifacts' }), { type: 'THREADS_LOADED', threads: [report('one')] });
+  const start = { type: 'ARTIFACTS_READ_START' };
+  const viewer = { via: 'human', principal_id: 'owner', handle: 'owner' };
+  const signedIn = who => reduce(mail, { type: 'VIEWER_LOADED', viewer: who });
+  for (const who of [null, { ...viewer, via: 'agent' }]) {
+    assert.equal(reduce(signedIn(who), start).artifactReads.tag, 'Idle');
+  }
+  const batch = reduce(signedIn(viewer), start);
+  assert.equal(batch.artifactReads.tag, 'Saving');
+  assert.equal(reduce(batch, { type: 'VIEWER_LOADED', viewer: { ...viewer, principal_id: 'other' } }).artifactReads.tag, 'Idle');
+});
+
 test('property: marking a batch read survives refreshes and never overwrites newer posts, failures or another sign-in', () => {
   const start = { type: 'ARTIFACTS_READ_START' };
   const count = s => mailFilterCounts(s.threads, [], s.artifactReads).artifacts;
@@ -415,6 +428,7 @@ test('property: marking a batch read survives refreshes and never overwrites new
     const base = [report('later', 'snoozed'), report('read', 'inbox', false), { ...report('form'), artifact_kind: 'form' }];
     const load = threads => ({ type: 'THREADS_LOADED', threads: [...base, ...threads] });
     let state = reduce(createInitialState(), load(items));
+    state = reduce(state, { type: 'VIEWER_LOADED', viewer: { via: 'human', principal_id: 'owner' } });
     assert.equal(reduce(state, start), state);
     state = reduce(state, { type: 'NAVIGATE_MAIL', filter: 'artifacts' });
     state = reduce(state, start);

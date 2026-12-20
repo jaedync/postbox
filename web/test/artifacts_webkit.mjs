@@ -35,11 +35,11 @@ const count = `${pill('artifacts')} .mail-filter-count`;
 const rows = page => page.locator('.thread-row').evaluateAll(items => items.map(n => n.dataset.threadId));
 const markAll = page => page.getByRole('button', { name: 'Mark all read' });
 
-async function splitReports(t) {
+async function splitReports(t, profile = { viewport: { width: 1440, height: 900 } }) {
   const data = fixture();
   data.threads = data.threads.filter(item => ['report-1', 'report-2'].includes(item.id));
   const mock = await startUxMockServer(root, data);
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  const page = await browser.newPage({ ...profile, serviceWorkers: 'block' });
   page.setDefaultTimeout(5000);
   t.after(async () => { await page.close(); mock.closeAll(); });
   const writes = [];
@@ -104,6 +104,34 @@ test('linking to an older post enables Mark all read after the post appears', as
   assert.ok(await markAll(page).isEnabled());
 });
 
+test('an agent viewer cannot mark human reports read', async t => {
+  const { page, writes, url } = await splitReports(t, devices['iPhone 15']);
+  await page.route('**/api/me', route => route.fulfill({ json: { via: 'agent', handle: 'editor', principal_id: 'editor' } }));
+  const viewer = page.waitForResponse('**/api/me');
+  await page.goto(url + '/#/mail/artifacts');
+  await (await viewer).finished();
+  await page.locator(row('report-1')).waitFor();
+  assert.equal(await markAll(page).count(), 0);
+  await page.locator(row('report-1')).tap();
+  await page.locator('.forum-post-body').waitFor();
+  assert.deepEqual(writes, []);
+});
+
+test('Mark all read rejects agent receipts and human receipts for another post', async t => {
+  const { page, url } = await splitReports(t, devices['iPhone 15']);
+  await page.route('**/api/threads/*/read', route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2);
+    const receipt = id === 'report-1'
+      ? { via: 'agent', principal_id: 'owner', last_read_message_id: `post-${id}` }
+      : { via: 'human', principal_id: 'owner', last_read_message_id: 'old' };
+    return route.fulfill({ json: { thread_id: id, reads: [receipt] } });
+  });
+  await page.goto(url + '/#/mail/artifacts');
+  await markAll(page).tap();
+  await page.locator('.notice-bar.is-error').waitFor();
+  assert.equal(await page.locator(count).innerText(), '2');
+});
+
 async function painting(page) {
   const result = await page.locator('.is-calm .calm.done img').evaluate(async image => {
     await Promise.all(image.getAnimations().map(a => a.finished));
@@ -151,7 +179,8 @@ for (const [name, profile] of [['iPhone 15', devices['iPhone 15']], ['iPad Pro 1
         ? route.fulfill({ status: 503, json: {} })
         : route.fulfill({ json: { thread_id: id, reads: 'invalid' } });
       data.threads.find(item => item.id === id).unread_for_human = false;
-      return route.fulfill({ json: { thread_id: id, reads: [] } });
+      const receipt = { via: 'human', principal_id: 'owner', last_read_message_id: `post-${id}` };
+      return route.fulfill({ json: { thread_id: id, reads: [receipt] } });
     });
     await page.goto(mock.url);
     await page.locator(row('request')).waitFor();

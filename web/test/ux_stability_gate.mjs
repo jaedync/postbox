@@ -669,9 +669,13 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
           res.end('[]');
           return;
         }
-        if (pathname.endsWith("/read")) {
+        const postRead = pathname.match(/^\/api\/threads\/([A-Za-z0-9_-]+)\/read$/);
+        if (postRead) {
+          const { last_read_message_id } = await readBody(req);
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ reads: [] }));
+          res.end(JSON.stringify({ thread_id: postRead[1], reads: [
+            { via: 'human', principal_id: 'owner', handle: 'owner', last_read_message_id },
+          ] }));
           return;
         }
 
