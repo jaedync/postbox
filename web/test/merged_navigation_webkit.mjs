@@ -189,16 +189,17 @@ for (const [name, options] of [
     await visit(page, '#/artifact/review-1');
     await delayed.request;
     try {
-      await page.route('**/api/threads', route => {
+      // Wait for the changed list itself: a startup list can arrive after the route is set.
+      const changed = Promise.withResolvers();
+      await page.route('**/api/threads', async route => {
         const data = fixture();
         data.threads[1].artifact_id = 'form';
         data.threads[1].artifact_kind = 'form';
-        return route.fulfill({ json: data.threads });
+        await route.fulfill({ json: data.threads });
+        changed.resolve(route.request());
       });
-      // Wait for the changed list itself: a startup /api/trash response can arrive first.
-      const refreshed = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads');
       mock.emitSse('thread_updated', { thread_id: 'review-1', phase: 'inbox' });
-      await (await refreshed).finished();
+      await (await (await changed.promise).response()).finished();
     } finally {
       await delayed.release();
     }

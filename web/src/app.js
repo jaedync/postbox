@@ -69,7 +69,7 @@ import {
   viewportForWidth,
   visibleThreads,
 } from "./state.js";
-import { initPush, mountPushSettings } from "./push.js";
+import { initPush, listenForNotificationClicks, mountPushSettings } from "./push.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
@@ -302,14 +302,43 @@ const messagesLoadedFor = new Set();
 let highlightAgentTimer = null;
 const POST_UNAVAILABLE = 'Post unavailable.';
 let postLink = { tag: 'Idle' };
-// The router's last address (see routeLocation). Replacing the address in place
-// updates it too, so a same-address popstate (the HTML full view) routes nothing.
-let routedHref = window.location.href;
+// The router's last history entry (see routeLocation). Each routed entry gets a key
+// in history.state, so two entries with one address stay distinct. The HTML full
+// view entry copies the state (and the key), so its Back routes nothing. Replacing
+// the address in place keeps the key and the record current.
+const ENTRY_KEY = 'postboxEntry';
+let entryCount = 0;
+let routed = { href: '', key: null };
 let routeSeq = 0;
-function replaceAddress(stateObject, url) {
-  window.history.replaceState(stateObject, '', url);
-  routedHref = window.location.href;
+let linkNotice = null;
+function stateObjectOf(value) {
+  return value && typeof value === 'object' ? value : {};
 }
+function currentEntryKey() {
+  return window.history.state?.[ENTRY_KEY] ?? null;
+}
+function markRouted() {
+  let key = currentEntryKey();
+  if (key == null) {
+    key = [Date.now(), ++entryCount, Math.random().toString(36).slice(2, 8)].join('.');
+    try {
+      window.history.replaceState({ ...stateObjectOf(window.history.state), [ENTRY_KEY]: key }, '');
+    } catch (error) {
+      console.warn('Could not mark the history entry.', error.name);
+      key = null;
+    }
+  }
+  routed = { href: window.location.href, key: currentEntryKey() ?? key };
+}
+function isRoutedEntry() {
+  return window.location.href === routed.href && currentEntryKey() === routed.key;
+}
+function replaceAddress(stateObject, url) {
+  const key = currentEntryKey();
+  window.history.replaceState(key == null ? stateObject : { ...stateObjectOf(stateObject), [ENTRY_KEY]: key }, '', url);
+  routed = { href: window.location.href, key: currentEntryKey() };
+}
+markRouted();
 let pendingDeepLink = parseDeepLink();
 let deepLinkInFlight = null;
 let artifactLoadSeq = 0;
@@ -962,7 +991,10 @@ function saveScrollForState(s, next) {
 function failDeepLink(error) {
   pendingDeepLink = null;
   dispatch({ type: 'LINK_FAILED' });
-  if (error) dispatch({ type: 'NOTICE_ERROR', text: error });
+  if (error) {
+    linkNotice = error;
+    dispatch({ type: 'NOTICE_ERROR', text: error });
+  }
 }
 
 function startupPending() {
@@ -1497,8 +1529,9 @@ async function runThreadCommand(threadId, action) {
       id: threadId,
       state: nextState,
       approval: res?.next?.approval,
+      // A newer visit (Back, Forward, a link) owns the view now; do not leave it.
+      keepVisit: route !== routeSeq,
     });
-    // A newer visit (Back, Forward, a link) owns the view now; do not leave it.
     if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
@@ -5075,37 +5108,43 @@ darkMedia.addEventListener("change", () => {
 });
 
 // Every history move goes through one router: hashchange, popstate (a query address
-// such as ?artifact= changes no hash) and a notification click for the open address.
-// Browsers fire popstate and hashchange for one hash move; the address check runs it once.
+// such as ?artifact= changes no hash, and two entries can share one address) and a
+// notification click. Browsers fire popstate and hashchange for one hash move; the
+// entry check (address and entry key) runs it once.
 function routeLocation({ force = false } = {}) {
-  if (!force && window.location.href === routedHref) return;
-  routedHref = window.location.href;
+  if (!force && isRoutedEntry()) return;
+  markRouted();
   routeSeq++;
-  if (postLink.tag === 'Missing' && state.notice.text === POST_UNAVAILABLE) dispatch({ type: 'NOTICE_CLEAR' });
+  if (linkNotice && state.notice.text === linkNotice) dispatch({ type: 'NOTICE_CLEAR' });
+  linkNotice = null;
   leavePost(false);
   const hash = window.location.hash;
-  const filter = parseMailHash(hash);
-  if (filter) {
-    clearQueryDeepLinkFromUrl();
-    dispatch({ type: 'NAVIGATE_MAIL', filter, fromHistory: true });
-    return;
-  }
+  // The startup order: a hash link, then an artifact query, then a Mail filter.
   const hashLink = isPostAddress(hash) || parseHashDeepLink(hash);
-  const link = hashLink ? null : parseDeepLink();
-  if (hashLink || link) {
+  if (hashLink || new URLSearchParams(window.location.search).has('artifact')) {
     if (hashLink) clearQueryDeepLinkFromUrl();
-    pendingDeepLink = hashLink ? parseDeepLink() : link;
+    pendingDeepLink = parseDeepLink();
     dispatch({ type: 'LINK_STARTED' });
     if (postLink.tag === 'Waiting') void refreshThreads();
     else void applyPendingDeepLink();
     return;
   }
+  const filter = parseMailHash(hash);
+  if (filter) {
+    dispatch({ type: 'NAVIGATE_MAIL', filter, fromHistory: true });
+    return;
+  }
   if (unresolvedLink()) failDeepLink();
   else if (!hash && (state.view.tag === 'Artifact' || state.view.tag === 'Thread')) dispatch({ type: 'CLOSE_OR_BACK' });
+  // The app saves Inbox as the bare address (rememberMailFilter).
+  else if (!hash && state.view.tag === 'Mail' && state.view.filter !== 'inbox') {
+    dispatch({ type: 'NAVIGATE_MAIL', filter: 'inbox', fromHistory: true });
+  }
 }
 window.addEventListener("hashchange", () => routeLocation());
 window.addEventListener("popstate", () => routeLocation());
-window.addEventListener("postbox-route", () => routeLocation({ force: true }));
+
+if (!demoMode) listenForNotificationClicks({ reopen: () => routeLocation({ force: true }) });
 
 function followLatest(stream) {
   if (stream === mountedDetail?.stream && postLink.tag === 'Linked') leavePost();

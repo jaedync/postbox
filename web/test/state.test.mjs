@@ -1595,7 +1595,8 @@ test('malformed thread and artifact routes do not fall through to Mail or a quer
   for (const hash of ['#/thread/', '#/thread/t-1/', '#/artifact/', '#/artifact/a%20b', '#/artifact/' + 'a'.repeat(129),
     '#/thread?id=missing', '#/artifact?id=missing', '#/thread%2Fmissing', '#/artifact%2Fmissing', '#thread/t-1/', '#/THREAD/t-1',
     '#%2Fthread%2Ft-1', '#%2Fartifact%2Fa-1', '#//thread/t-1/post/p-1', '#//artifact/a-1', '#///thread/t-1',
-    '#%2Fthread%2Ft-1%2', '#/artifact%2Fa-1%ff', '#%2fTHREAD%2ft-1%zz']) {
+    '#%2Fthread%2Ft-1%2', '#/artifact%2Fa-1%ff', '#%2fTHREAD%2ft-1%zz',
+    '#%2Fthread%2', '#%2Fartifact%2GART', '#/%74hread%ZZ/t-1', '#/thread%ff/t-1', '#%252Fthread%252Ft-1']) {
     assert.deepEqual(parseHashDeepLink(hash), { kind: 'malformed' });
     assert.deepEqual(parseDeepLinkLocation('?artifact=valid', hash), { kind: 'malformed' });
   }

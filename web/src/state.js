@@ -1472,9 +1472,16 @@ export function mapKeyToAction(state, keyEvent) {
 const DEEP_LINK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 // Decode only valid ASCII escapes, one by one, so a broken escape elsewhere in the
-// address cannot keep an encoded slash or route name hidden.
+// address cannot keep an encoded slash or route name hidden. Repeat (a few times)
+// so a double-encoded route is found too.
 function decodeHash(hash) {
-  return hash.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  let text = hash;
+  for (let round = 0; round < 4; round++) {
+    const next = text.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (next === text) break;
+    text = next;
+  }
+  return text;
 }
 
 export function parseHashDeepLink(hash) {
@@ -1486,7 +1493,8 @@ export function parseHashDeepLink(hash) {
   // Any other thread or artifact address (a query, an encoded or doubled slash, a
   // trailing slash, another case) is a broken link, never plain Mail. A page anchor
   // such as #thread-intro or #artifacts stays an anchor.
-  if (/^#\/*(?:thread|artifact)(?=[/?#]|$)/i.test(decodeHash(trimmed))) return { kind: 'malformed' };
+  // A '%' left after the route name is a broken escape at the boundary, still a route.
+  if (/^#\/*(?:thread|artifact)(?=[/?#%]|$)/i.test(decodeHash(trimmed))) return { kind: 'malformed' };
   return null;
 }
 

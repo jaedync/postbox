@@ -228,13 +228,7 @@ function createController(api, env) {
     workers?.addEventListener("message", ({ origin, data }) => {
       if (origin !== env.location.origin) return;
       if (data?.type === "postbox:refresh-push") run("Refresh");
-      if (data?.type === "postbox:open-thread" && typeof data.threadId === "string" && VALID_ID.test(data.threadId)) {
-        const hash = `#thread/${data.threadId}`;
-        // A click for the address that is already open fires no navigation event, but
-        // it is still a new visit (the thread can have changed since the address was set).
-        if (env.location.hash === hash) env.dispatchEvent?.(new env.Event('postbox-route'));
-        else env.location.hash = hash;
-      }
+      // listenForNotificationClicks handles "postbox:open-thread".
     });
     env.document.addEventListener("visibilitychange", () => {
       if (env.document.visibilityState === "visible" && render) run("Refresh");
@@ -259,6 +253,20 @@ function createController(api, env) {
     }
   }
   return { mount, reconcile, refresh: () => run("Refresh"), get ready() { return ready; }, get state() { return state; } };
+}
+
+// The service worker relays a notification click as a message. app.js starts this
+// at its first run, not with the push controller after the first list, so a click
+// during startup is not lost. reopen() starts a new visit for the open address,
+// which fires no navigation event (the thread can have changed since then).
+export function listenForNotificationClicks({ env = globalThis, reopen }) {
+  env.navigator?.serviceWorker?.addEventListener("message", ({ origin, data }) => {
+    if (origin !== env.location.origin || data?.type !== "postbox:open-thread") return;
+    if (typeof data.threadId !== "string" || !VALID_ID.test(data.threadId)) return;
+    const hash = `#thread/${data.threadId}`;
+    if (env.location.hash === hash) reopen();
+    else env.location.hash = hash;
+  });
 }
 
 export function initPush({ api, env = globalThis }) {

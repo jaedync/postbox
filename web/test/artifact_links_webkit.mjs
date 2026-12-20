@@ -243,7 +243,7 @@ test('link hold rejects malformed routes on cold load and hash changes', async t
   await page.setViewportSize(desktop);
   await page.locator('.is-split .thread-row').first().waitFor();
   await checkHeld(page, writes);
-  for (const hash of ['#/artifact/', '#/thread/', '#/artifact/garbled%20id']) {
+  for (const hash of ['#/artifact/', '#/thread/', '#/artifact/garbled%20id', '#%2Fthread%2', '#/thread%ff/' + id]) {
     await page.locator('.notice-bar.is-error .notice-dismiss').click();
     await visit(page, hash);
     await page.locator('.notice-bar.is-error').waitFor();
@@ -416,6 +416,155 @@ test('a notification click for the open address starts a new visit', async t => 
   await page.keyboard.press('#');
   await page.waitForTimeout(500);
   assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the next row is not read or trashed after the click');
+});
+
+const notify = (page, threadId) => page.evaluate(id => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+  origin: location.origin, data: { type: 'postbox:open-thread', threadId: id },
+})), threadId);
+
+test('Back to an older history entry with the same thread address starts a new visit', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const { id: a } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  const { id: c } = await api('/api/threads', { slug: 'third', title: 'A third request' });
+  await signIn(page, origin, password);
+  for (const tid of [a, c, a]) {
+    await notify(page, tid);
+    await page.locator(`.thread-detail[data-thread-id="${tid}"]`).waitFor();
+    await page.waitForTimeout(300);
+  }
+  await page.waitForTimeout(500);
+  await page.keyboard.press('Delete');
+  await page.getByText('Moved to Trash.').first().waitFor();
+  await page.waitForTimeout(800);
+  const writes = recordWrites(page);
+  await page.evaluate(() => history.go(-2));
+  await page.waitForTimeout(1500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the next row is not read or trashed');
+});
+
+test('a notification click before the first list arrives opens its thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const release = await holdLists(page);
+  const listed = page.waitForRequest(req => new URL(req.url()).pathname === '/api/threads');
+  await page.reload();
+  await listed;
+  await page.waitForTimeout(300);
+  await notify(page, other);
+  await page.waitForTimeout(300);
+  release();
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+});
+
+test('a notification click on the sign-in page opens its thread after sign-in', async t => {
+  const page = await newPage(t);
+  const { origin, password, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.goto(origin);
+  await page.locator('#password-input').fill(password);
+  await notify(page, other);
+  const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await signedIn;
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+  assert.equal(new URL(page.url()).hash, `#thread/${other}`);
+});
+
+test('Back to an artifact query with a Mail filter address opens the artifact, as at startup', async t => {
+  const page = await newPage(t);
+  const { origin, password, gallery, id, api, human } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  await page.goto(origin + '/a/' + gallery.id + '#/mail/inbox');
+  await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
+  await page.evaluate(value => { location.hash = value; }, `#/thread/${other}`);
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+  await api('/api/threads/' + other + '/trash', {}, human);
+  await page.waitForTimeout(1000);
+  const writes = recordWrites(page);
+  await page.goBack();
+  await page.waitForTimeout(1500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the gallery request is not read or trashed');
+  assert.ok(await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).count() > 0, 'Back shows the gallery again');
+});
+
+test('Forward to the Inbox address shows Inbox', async t => {
+  const page = await newPage(t);
+  const { origin, password } = await fixture(t);
+  await signIn(page, origin, password, phone);
+  await visit(page, '#/mail/all');
+  await page.locator('[data-mail-filter="all"][aria-selected="true"]').waitFor();
+  await visit(page, '#/mail/inbox');
+  await page.locator('[data-mail-filter="inbox"][aria-selected="true"]').waitFor();
+  await page.goBack();
+  await page.locator('[data-mail-filter="all"][aria-selected="true"]').waitFor();
+  await page.goForward();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('[data-mail-filter="inbox"][aria-selected="true"]').count(), 1, 'Inbox is the active filter');
+});
+
+test('a valid link clears the notice of an earlier invalid link', async t => {
+  const page = await newPage(t);
+  const { origin, password, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  await visit(page, '#/thread/');
+  await page.getByText('Invalid link.').waitFor();
+  await visit(page, `#/thread/${other}`);
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await page.getByText('Invalid link.').count(), 0);
+});
+
+test('an old Snooze result does not cancel a newer post visit to the same thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const first = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'First post.' });
+  const firstId = first.id ?? first.message?.id;
+  await signIn(page, origin, password, phone);
+  const reads = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(req.postDataJSON()?.last_read_message_id);
+  });
+  await visit(page, `#/thread/${id}/post/${firstId}`);
+  await page.locator(`.linked-post[data-message-id="${firstId}"]`).waitFor();
+  await visit(page, `#/thread/${id}`);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  await page.waitForTimeout(800);
+  const snoozeGate = Promise.withResolvers(), snoozed = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/command`, async route => {
+    const response = await route.fetch();
+    snoozed.resolve();
+    await snoozeGate.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const release = await holdLists(page);
+  await page.keyboard.press('s');
+  await snoozed.promise;
+  const second = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'Second post.' });
+  const secondId = second.id ?? second.message?.id;
+  await page.goBack();
+  await page.waitForTimeout(500);
+  release();
+  await page.waitForTimeout(1500);
+  snoozeGate.resolve();
+  await page.waitForTimeout(1500);
+  assert.ok(!reads.includes(secondId), 'the second post is not read: ' + JSON.stringify(reads));
+  assert.equal(await page.locator(`.linked-post[data-message-id="${firstId}"]`).count(), 1, 'the visited post stays highlighted');
 });
 
 test('an old timeline failure does not cancel a newer post visit in the same thread', async t => {

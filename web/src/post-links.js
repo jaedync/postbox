@@ -28,7 +28,8 @@ const navigation = new Set([
 ]);
 
 export function leavesPost(link, action, changedView) {
-  if (action.postVisit) return false;
+  // keepVisit: an old command result that a newer visit (Back, a link) outran.
+  if (action.postVisit || action.keepVisit) return false;
   if (action.type === 'CLOSE_OR_BACK') return changedView;
   if (action.type === 'THREAD_TRASHED' || action.type === 'THREAD_PURGED' ||
       (action.type === 'THREAD_PHASE_CHANGED' && action.state?.phase === 'snoozed')) {
