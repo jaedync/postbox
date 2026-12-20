@@ -777,6 +777,37 @@ test('a standalone report, a new sign-in or the sign-in screen does not choose a
   }
 });
 
+test('a change of the signed-in person clears the choice and an opened link; the first viewer load does not', () => {
+  const v1 = { handle: 'owner', via: 'human', principal_id: 'p-1' };
+  const v2 = { handle: 'other', via: 'human', principal_id: 'p-2' };
+  const first = reduce(reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-1' }), { type: 'VIEWER_LOADED', viewer: v1 });
+  assert.equal(chosenThreadId(first), 't-1', 'the first viewer load keeps the choice');
+  const same = reduce(first, { type: 'VIEWER_LOADED', viewer: { ...v1 } });
+  assert.equal(chosenThreadId(same), 't-1');
+  const other = reduce(first, { type: 'VIEWER_LOADED', viewer: v2 });
+  assert.equal(chosenThreadId(other), null);
+  assert.equal(keyActs(other), false);
+  assert.notEqual(other.chosenSerial, first.chosenSerial);
+  const opened = reduce(reduce(reduce(linkedMail(), { type: 'VIEWER_LOADED', viewer: v1 }), { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }), { type: 'LINK_OPENED' });
+  assert.equal(mayActOn(opened, 't-3'), true);
+  const switched = reduce(opened, { type: 'VIEWER_LOADED', viewer: v2 });
+  assert.notEqual(switched.linkHold.tag, 'Bound');
+  assert.equal(chosenThreadId(switched), null);
+});
+
+test('a snooze in an open thread on a phone names the row after the return to the list', () => {
+  const phone = reduce(reduce(createInitialState({ viewportWidth: 390 }), { type: 'THREADS_LOADED', threads: sampleThreads() }),
+    { type: 'OPEN_THREAD', id: 't-1' });
+  assert.equal(phone.view.tag, 'Thread');
+  const updates = [{ type: 'THREAD_PHASE_CHANGED', id: 't-1', state: { phase: 'snoozed' } }, { type: 'CLOSE_OR_BACK' }];
+  const token = advanceToken(phone, 't-1', updates);
+  assert.ok(token && token.to && token.to !== 't-1', 'a token for the next row');
+  const after = updates.reduce((s, u) => reduce(s, u), phone);
+  const advanced = reduce(after, { type: 'READER_ADVANCED', ...token });
+  assert.equal(chosenThreadId(advanced), token.to);
+  assert.deepEqual(mapKeyToAction(advanced, { key: 's', inEditable: false }), { type: 'COMMAND_THREAD', id: token.to, action: 'snooze' });
+});
+
 test('an accepted command on an opened link chooses that thread, so the queue can advance from it', () => {
   const opened = reduce(reduce(linkedMail(), { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }), { type: 'LINK_OPENED' });
   const update = { type: 'THREAD_TRASHED', id: 't-3' };

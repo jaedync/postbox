@@ -1582,8 +1582,11 @@ function readerAdvanced(token, route) {
 }
 
 async function runThreadCommand(threadId, action) {
+  // The prediction includes the return to the list after a snooze in the open thread.
+  const closes = state.view.tag === 'Thread' && state.view.id === threadId;
   const token = action === 'snooze'
-    ? advanceToken(state, threadId, { type: 'THREAD_PHASE_CHANGED', id: threadId, state: { phase: 'snoozed' } }) : null;
+    ? advanceToken(state, threadId, [{ type: 'THREAD_PHASE_CHANGED', id: threadId, state: { phase: 'snoozed' } },
+      ...(closes ? [{ type: 'CLOSE_OR_BACK' }] : [])]) : null;
   const visit = readerActing(threadId);
   const route = routeSeq;
   try {
@@ -5267,15 +5270,17 @@ function markVisibleDiscussionRead() {
 for (const type of ['pointerdown', 'input']) {
   document.addEventListener(type, event => {
     if (!event.isTrusted || state.sync.tag === 'AuthRequired') return;
-    const shown = event.target instanceof Element &&
-      event.target.closest('.thread-detail[data-thread-id], .agent-forum-stream[data-thread-id]');
+    const shown = event.target instanceof Element && event.target.closest(
+      '.thread-detail[data-thread-id], .agent-forum-stream[data-thread-id], .agent-forum-composer[data-thread-id]');
     const id = shown?.dataset.threadId;
-    if (!id || mayActOn(state, id)) return;
-    // The default desktop Agents preview has no selection yet: select what is shown.
-    if (state.view.tag === 'Agents' && shown.matches('.agent-forum-stream') &&
+    if (!id) return;
+    // An Agents conversation on screen without a selection (the default desktop
+    // preview) is selected, also when its thread is already chosen.
+    const conversation = state.view.tag === 'Agents' && !shown.matches('.thread-detail');
+    if (conversation && state.agentsSelectedConversation !== 'thread:' + id &&
       (state.linkHold.tag === 'None' || state.linkHold.tag === 'Bound')) {
       dispatch({ type: 'SELECT_AGENT_CONVERSATION', key: 'thread:' + id });
-    } else {
+    } else if (!mayActOn(state, id)) {
       dispatch({ type: 'READER_CHOSE', id });
     }
   }, true);

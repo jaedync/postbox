@@ -1494,12 +1494,10 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
     assert.ok(inputBefore);
     assert.ok(firstPostBefore);
     const composer = beforeNodes.find((n) => n.className === "agent-forum-composer");
-    // Focus alone (Tab) does not choose the topic; typing a reply does.
+    // Focus alone (Tab) does not choose the topic. A trusted press or typing does, at
+    // every width and every time: app.js handles it for the whole document.
     assert.equal(composer.listeners.get("focusin"), undefined, "focus alone does not select the default topic");
-    composer.listeners.get("input")?.({ target: inputBefore, isTrusted: false });
-    assert.equal(selectedConversation, null, "a synthetic event does not select the default topic");
-    composer.listeners.get("input")?.({ target: inputBefore, isTrusted: true });
-    assert.equal(selectedConversation, "thread:t-sse", "starting a reply selects the default topic");
+    assert.equal(composer.dataset.threadId, "t-sse", "the composer names its thread for that handler");
     inputBefore.value = "Draft surviving live SSE";
 
     // Simulate a new top topic, a peer timestamp update, and a new message in the selected thread.

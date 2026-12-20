@@ -2325,13 +2325,8 @@ function renderForumTopicStage(
   let composer = null;
   if (canReplyToTopic(topic, callbacks)) {
     composer = renderForumComposer(topic.threadId, () => callbacks.onPostForumReply);
-    // Editing the default desktop topic makes it an explicit selection before a resize.
-    // Focus alone (Tab) does not: only a pointer press or typing chooses it.
-    if (wide) {
-      const choose = event => { if (event.isTrusted) callbacks.onSelectConversation?.(topic.key); };
-      composer.addEventListener("pointerdown", choose, { once: true });
-      composer.addEventListener("input", choose, { once: true });
-    }
+    // A trusted press or typing in the composer selects and chooses its topic at every
+    // width (app.js, document listener). Focus alone (Tab) does not.
     stage.append(composer);
   }
 

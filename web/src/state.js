@@ -538,6 +538,8 @@ function transitionLinkHold(state, action, next) {
     case 'SYNC_AUTH_REQUIRED':
       // A new sign-in retires an opened link and its visit token.
       return hold.tag === 'Bound' ? { tag: 'None' } : hold;
+    case 'VIEWER_LOADED':
+      return hold.tag === 'Bound' && viewerSwitched(state, action) ? { tag: 'None' } : hold;
     case 'READER_ACTED': {
       if (action.ok) return { tag: 'None' };
       // A rejected command keeps the binding only while its thread is still on screen.
@@ -621,8 +623,13 @@ export function mayActOn(state, id) {
   return typeof id === 'string' && id !== '' && id === chosenThreadId(state);
 }
 
+// A change of the signed-in person (not the first viewer load) is a new sign-in.
+function viewerSwitched(state, action) {
+  return action.type === 'VIEWER_LOADED' && state.viewer != null && viewerChanged(state.viewer, action.viewer || null);
+}
+
 function transitionChosen(state, action, next) {
-  if (next.sync.tag === 'AuthRequired') return null;
+  if (next.sync.tag === 'AuthRequired' || viewerSwitched(state, action)) return null;
   const shown = () => activeThreadOf(next)?.id ?? null;
   switch (action.type) {
     case 'LINK_STARTED':
@@ -661,7 +668,8 @@ export function reduce(state, action) {
   const chosen = transitionChosen(state, action, held);
   const withChoice = held.chosen === chosen ? held : { ...held, chosen };
   const serial = state.chosenSerial ?? 0;
-  const changed = CHOICE_RESETS.has(action.type) || chosenThreadId(state) !== chosenThreadId(withChoice);
+  const changed = CHOICE_RESETS.has(action.type) || viewerSwitched(state, action) ||
+    chosenThreadId(state) !== chosenThreadId(withChoice);
   return changed ? { ...withChoice, chosenSerial: serial + 1 } : withChoice;
 }
 
@@ -672,7 +680,8 @@ export function advanceToken(state, from, update) {
   if (!update || !mayActOn(state, from)) return null;
   // An accepted command releases an opened link before its update (READER_ACTED).
   const base = state.linkHold.tag === 'Bound' ? { ...state, linkHold: { tag: 'None' } } : state;
-  const to = activeThreadOf(reduce(base, update))?.id ?? null;
+  const updates = Array.isArray(update) ? update : [update];
+  const to = activeThreadOf(updates.reduce((s, u) => reduce(s, u), base))?.id ?? null;
   return to && to !== from ? { from, to, serial: state.chosenSerial ?? 0 } : null;
 }
 
