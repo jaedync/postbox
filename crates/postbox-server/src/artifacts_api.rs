@@ -271,6 +271,12 @@ async fn publish_artifact(
         let res = store
             .publish_artifact(input, &principal, at)
             .map_err(map_artifact_err)?;
+        if res.artifact.kind == ArtifactKind::Form
+            && res.artifact.thread_id.is_some()
+            && let Some(push) = state.push.as_ref()
+        {
+            push.notify(&state, &mut store, crate::push::Trigger::Form(&res.artifact));
+        }
         let activity_handle = if let Principal::Agent { ref id } = effective {
             let _ = store.record_principal_activity(id, at);
             store.lookup_handle(id).ok().flatten()

@@ -34,12 +34,40 @@ fn config_rejects_incomplete_and_mismatched_keys() {
         ("owner", "", &public, &secret),
         ("owner", "mailto:invalid", &public, &secret),
         ("owner", "mailto:a@example.org\r\n", &public, &secret),
+        ("owner", "http://example.org/contact", &public, &secret),
+        ("owner", "https:example.org", &public, &secret),
+        ("owner", "https://", &public, &secret),
+        ("owner", "https:///contact", &public, &secret),
+        ("owner", "https://:443/contact", &public, &secret),
+        ("owner", "https://example.org:99999/", &public, &secret),
+        ("owner", "https://user@example.org/", &public, &secret),
+        ("owner", "https://@example.org/", &public, &secret),
+        ("owner", "https://user:info@example.org/", &public, &secret),
+        ("owner", "https://example.org\\other", &public, &secret),
+        ("owner", "https://example.org/\r\n", &public, &secret),
+        ("owner", "https://exa\tmple.org/", &public, &secret),
+        ("owner", "https://example.org/a b", &public, &secret),
+        ("owner", &format!("https://example.org/{}", "a".repeat(237)), &public, &secret),
         ("owner", SUBJECT, "", &secret),
         ("owner", SUBJECT, &public, ""),
         ("owner", SUBJECT, &public, "not-a-key"),
         ("owner", SUBJECT, &public_key(&ES256KeyPair::generate()), &secret),
     ] {
         assert!(ConfigKeys::parse(owner, subject, key, scalar).is_none());
+    }
+}
+
+#[test]
+fn https_contact_is_a_valid_vapid_subject() {
+    let pair = ES256KeyPair::generate();
+    let secret = B64::encode_string(&pair.to_bytes());
+    for subject in [
+        "https://example.org",
+        "https://example.org:8443/contact",
+        &format!("https://example.org/{}", "a".repeat(236)),
+    ] {
+        let keys = ConfigKeys::parse("owner", subject, &public_key(&pair), &secret).unwrap();
+        assert_eq!(keys.subject, subject);
     }
 }
 
@@ -116,6 +144,27 @@ impl Fixture {
         }
     }
 
+    async fn form(&self, thread_id: Option<&str>, artifact_id: Option<&str>) -> Value {
+        let body = json!({
+            "kind": "form", "title": "Private question", "artifact_id": artifact_id,
+            "thread_id": thread_id, "create_thread": thread_id.is_none() && artifact_id.is_none(),
+            "initial_phase": "inbox",
+            "payload": { "fields": [{ "type": "confirm", "id": "go", "label": "Proceed?" }] }
+        });
+        let (status, res) = self.req(&self.agent, "POST", "/api/artifacts", body).await;
+        assert_eq!(status, StatusCode::CREATED, "{res}");
+        res["artifact"].clone()
+    }
+
+    async fn expect_push(&mut self, tid: &str, count: u16) {
+        self.drain().await;
+        let request = self.sent.try_recv().expect("missing push");
+        let body = web_push_native::decrypt(request.into_body(), &self.device, &AUTH).unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value, json!({"thread_id": tid, "url": format!("/#thread/{tid}"), "count": count}));
+        assert!(self.sent.try_recv().is_err(), "duplicate push");
+    }
+
     async fn drain(&self) {
         let service = self.state.push.as_ref().unwrap();
         let _all = service.outstanding.acquire_many(MAX_OUTSTANDING).await.unwrap();
@@ -171,6 +220,7 @@ async fn burst_keeps_one_notification_per_pending_request_when_all_workers_are_b
     while let Ok(request) = f.sent.try_recv() {
         let body = web_push_native::decrypt(request.into_body(), &f.device, &AUTH).unwrap();
         let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["count"], 100, "count at send time, not enqueue time");
         assert!(expected.remove(payload["thread_id"].as_str().unwrap()));
     }
     assert_eq!(expected.len(), 0, "undelivered pending requests");
@@ -201,7 +251,146 @@ async fn signed_and_encrypted_only_for_new_human_requests() {
     assert_eq!(serde_json::to_value(claims).unwrap()["aud"], "https://fcm.googleapis.com");
     let payload = web_push_native::decrypt(request.into_body(), &f.device, &AUTH).unwrap();
     let value: Value = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(value, json!({"thread_id": f.tid, "url": format!("/#thread/{}", f.tid)}));
+    assert_eq!(value, json!({"thread_id": f.tid, "url": format!("/#thread/{}", f.tid), "count": 1}));
+}
+
+#[tokio::test]
+async fn inbox_form_notifications_are_bound_to_a_live_artifact_and_revision() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    f.enroll().await;
+    let first = f.form(None, None).await;
+    let tid = first["thread_id"].as_str().unwrap();
+    let id = first["id"].as_str().unwrap();
+    f.expect_push(tid, 1).await;
+    for rev in 2..=4 {
+        let revised = f.form(None, Some(id)).await;
+        assert_eq!(revised["current_rev"], rev);
+        f.expect_push(tid, 1).await;
+        let mut store = f.state.store.lock().unwrap();
+        assert!(store.reserve_pushes(tid, "owner").unwrap().is_empty());
+    }
+    // Different form, same thread, same initial server_rev.
+    f.form(Some(tid), None).await;
+    f.expect_push(tid, 1).await;
+    f.form(None, Some(id)).await; // A revision of a superseded form cannot ask again.
+    let (status, _) = f.req(&f.agent, "POST", "/api/artifacts", json!({
+        "kind":"markdown", "title":"Report", "body":"Private", "thread_id":tid
+    })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    f.drain().await;
+    assert!(f.sent.try_recv().is_err());
+    f.ask().await;
+    f.expect_push(&f.tid.clone(), 1).await; // The report is current, not the old form.
+}
+
+#[tokio::test]
+async fn queued_forms_skip_answers_and_revisions_that_still_wait_on_the_agent() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    f.enroll().await;
+    let busy = Arc::clone(&f.state.push.as_ref().unwrap().slots)
+        .acquire_many_owned(MAX_BATCHES).await.unwrap();
+    let form = f.form(None, None).await;
+    let tid = form["thread_id"].as_str().unwrap();
+    let id = form["id"].as_str().unwrap();
+    let (status, _) = f.req(&f.human, "POST", &format!("/api/artifacts/{id}/answers"), json!({
+        "server_rev":0, "artifact_rev":1, "answers":{"go":true}
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    drop(busy);
+    f.drain().await;
+    assert!(f.sent.try_recv().is_err());
+    f.form(None, Some(id)).await;
+    f.drain().await;
+    let thread = f.state.store.lock().unwrap().get_thread(tid).unwrap();
+    assert!(matches!(thread.record.state, postbox_core::ThreadState::WaitingAgent { .. }));
+    assert!(!thread.record.approval.pending);
+    assert_eq!(thread.delivery.unwrap().stage, postbox_store::DeliveryStage::WaitingHuman);
+    assert!(f.sent.try_recv().is_err());
+    f.ask().await;
+    f.expect_push(&f.tid.clone(), 1).await;
+}
+
+#[tokio::test]
+async fn count_includes_each_current_request_once_and_skips_snoozed_settled_and_trashed() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    f.enroll().await;
+    let busy = Arc::clone(&f.state.push.as_ref().unwrap().slots)
+        .acquire_many_owned(MAX_BATCHES).await.unwrap();
+    for action in ["trash", "snooze", "settle"] {
+        let form = f.form(None, None).await;
+        let tid = form["thread_id"].as_str().unwrap();
+        let mut store = f.state.store.lock().unwrap();
+        let principal = Principal::Human { id: "owner".into() };
+        let command = match action {
+            "snooze" => Command::HumanSnooze { principal: principal.clone(), wake_at: now_secs() + 3600 },
+            "settle" => Command::HumanSettle { principal: principal.clone() },
+            _ => {
+                store.trash_thread(tid, "owner", now_secs(), 3600).unwrap();
+                continue;
+            }
+        };
+        store.apply_command(tid, &command, &principal, now_secs()).unwrap();
+    }
+    let active = f.form(None, None).await;
+    let tid = active["thread_id"].as_str().unwrap();
+    f.form(None, active["id"].as_str()).await;
+    drop(busy);
+    f.expect_push(tid, 1).await;
+    f.ask().await;
+    f.expect_push(&f.tid.clone(), 2).await;
+    let scoped = f.form(Some(&f.tid), None).await;
+    f.expect_push(&f.tid.clone(), 2).await;
+    f.form(None, scoped["id"].as_str()).await;
+    f.expect_push(&f.tid.clone(), 2).await;
+}
+
+#[tokio::test]
+async fn overlapping_gate_and_form_coalesce_but_a_new_gate_can_ask_again() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    let tid = f.tid.clone();
+    f.enroll().await;
+    let busy = Arc::clone(&f.state.push.as_ref().unwrap().slots)
+        .acquire_many_owned(MAX_BATCHES).await.unwrap();
+    f.ask().await;
+    f.form(Some(&tid), None).await;
+    drop(busy);
+    f.expect_push(&tid, 1).await;
+
+    let human = Principal::Human { id: "owner".into() };
+    let handoff = Command::HumanHandoff { principal: human.clone(), next_target: Target::Any };
+    f.state.store.lock().unwrap().apply_command(&tid, &handoff, &human, now_secs()).unwrap();
+    f.ask().await;
+    f.expect_push(&tid, 1).await;
+}
+
+#[tokio::test]
+async fn an_old_form_edit_cannot_notify_a_new_device_about_an_unrelated_gate() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    f.ask().await;
+    let old = f.form(Some(&f.tid), None).await;
+    f.form(Some(&f.tid), None).await;
+    f.enroll().await;
+    // The gate still selects the newer form even though this edit is more recent.
+    f.form(None, old["id"].as_str()).await;
+    f.drain().await;
+    assert!(f.sent.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn encrypted_badge_count_saturates_at_999_requests() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    f.enroll().await;
+    {
+        let mut store = f.state.store.lock().unwrap();
+        let agent = Principal::Agent { id: "worker".into() };
+        for n in 0..999 {
+            let t = store.create_thread(&format!("task-{n}"), "Task", Store::target_any(), [], 1).unwrap();
+            store.apply_command(&t.id, &Command::AgentClaim { agent: "worker".into() }, &agent, 1).unwrap();
+            store.apply_command(&t.id, &Command::AgentAskHuman { agent: "worker".into() }, &agent, 1).unwrap();
+        }
+    }
+    f.ask().await;
+    f.expect_push(&f.tid.clone(), 999).await;
 }
 
 #[tokio::test]
@@ -309,7 +498,7 @@ async fn transport_error_and_disabled_service_send_nothing_twice() {
     assert!(calls.try_recv().is_err());
     // The subscription stays after a transport error, and the same request is not sent again.
     let service = f.state.push.as_ref().unwrap();
-    service.notify(f.state.clone(), f.tid.clone());
+    service.notify(&f.state, &mut f.state.store.lock().unwrap(), Trigger::AskHuman(&f.tid));
     f.drain().await;
     assert!(calls.try_recv().is_err());
     let (status, _) = f.req(&f.human, "DELETE", &format!("/api/push/subscriptions/{id}"), Value::Null).await;

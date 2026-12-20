@@ -28,6 +28,93 @@ fn migration_keeps_legacy_answer_keys_and_wire_shape() {
 }
 
 #[test]
+fn property_push_reservations_follow_the_current_form_across_edits_and_restores() {
+    use std::collections::HashSet;
+
+    use crate::DeliveryStage;
+    use postbox_core::ThreadState;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(0x5055_5348);
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent = Principal::Agent { id: "worker".into() };
+    let human = Principal::Human { id: "owner".into() };
+    let (token, _) = store.issue_scoped_token("human", "owner", "web", 1).unwrap();
+    for endpoint in ["https://example.org/one", "https://example.org/two"] {
+        store.upsert_push_subscription(endpoint, "point", "auth", None, &token, 1).unwrap();
+    }
+    let tid = store.create_thread("task", "Task", ThreadState::Inbox, [], 1).unwrap().id;
+    let mut published = Vec::new();
+    let mut trashed = Vec::new();
+    let mut seen = HashSet::new();
+    let mut last = None;
+    for step in 0..150 {
+        let at = 1 + step / 4; // Same-second mutations must not alias a different request.
+        let action = rng.random_range(0..7);
+        let index = rng.random_range(0..published.len().max(1));
+        match action {
+            0 if !published.is_empty() => {
+                let id: String = published.swap_remove(index);
+                store.trash_artifact(&id, "owner", at, 3600).unwrap();
+                trashed.push(id);
+            }
+            1 if !trashed.is_empty() => {
+                let id = trashed.pop().unwrap();
+                store.restore_artifact(&id, "owner", at).unwrap();
+                published.push(id);
+            }
+            2 if !published.is_empty() => {
+                let id = &published[index];
+                let form = store.get_artifact(id, None).unwrap().artifact;
+                let answers = [("go".into(), serde_json::json!(true))].into();
+                store.submit_form_answer(id, form.server_rev, Some(form.current_rev), answers, &human, at).unwrap();
+            }
+            3 => {
+                store.append_message(&tid, &agent, "comment", "Update", at).unwrap();
+            }
+            _ => {
+                let artifact_id = if action == 4 { published.get(index).cloned() } else { None };
+                let input = PublishArtifactInput {
+                    artifact_id,
+                    slug: "form".into(),
+                    title: "Question".into(),
+                    kind: ArtifactKind::Form,
+                    body: None,
+                    payload: Some(serde_json::json!({
+                        "fields":[{"id":"go", "type":"confirm", "label":"Go?"}]
+                    })),
+                    thread_id: Some(tid.clone()),
+                    create_thread: false,
+                    thread_slug: None,
+                    initial_phase: Default::default(),
+                    policy: PublishPolicy::default(),
+                    custom_infra_patterns: vec![],
+                };
+                let form = store.publish_artifact(input, &agent, at).unwrap().artifact;
+                if form.current_rev == 1 {
+                    published.push(form.id);
+                }
+            }
+        }
+        let thread = store.get_thread(&tid).unwrap();
+        let current = thread.delivery.filter(|d| {
+            d.stage == DeliveryStage::WaitingHuman && Some(&d.artifact_id) == thread.artifact_id.as_ref()
+        }).map(|d| (d.artifact_id, d.server_rev));
+        if let Some((version, job)) = &last {
+            assert_eq!(store.push_target(job).unwrap().is_some(), current.as_ref() == Some(version));
+        }
+        let fresh = current.as_ref().is_some_and(|version| seen.insert(version.clone()));
+        let jobs = store.reserve_pushes(&tid, "owner").unwrap();
+        assert_eq!(jobs.len(), if fresh { 2 } else { 0 }, "step {step}");
+        if let Some(job) = jobs.first() {
+            assert_ne!(job.subscription_id, jobs[1].subscription_id);
+            last = Some((current.unwrap(), job.clone()));
+        }
+        assert!(store.reserve_pushes(&tid, "owner").unwrap().is_empty());
+    }
+}
+
+#[test]
 fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human = Principal::Human { id: "owner".into() };
