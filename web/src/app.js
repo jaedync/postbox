@@ -487,8 +487,12 @@ function clearConsumedDeepLinkFromUrl() {
   }
 }
 
+// After a post visit ends, its thread keeps the visit's read limit until the shown
+// thread changes or the reader chooses it again (dispatch clears readLimit).
+let readLimit = null;
 function leavePost(clearUrl = true) {
   if (postLink.tag === 'Idle') return;
+  readLimit = postLink.target?.threadId ?? null;
   postLink = nextPostLink(postLink, { type: 'LEAVE' });
   mountedDetail?.stream.querySelector('.linked-post')?.classList.remove('linked-post');
   if (clearUrl) clearConsumedDeepLinkFromUrl();
@@ -496,9 +500,11 @@ function leavePost(clearUrl = true) {
 
 function missingPost(target) {
   if (postLink.target !== target || postLink.tag === 'Missing') return;
-  // The reader's own Trash from this visit explains the loss: end the visit quietly,
-  // so the choice stays and triage keeps advancing.
-  if (ownCommandExplains(target, 'trash')) return leavePost();
+  // The reader's own accepted Trash from this visit explains the loss: end the visit
+  // quietly, so the choice stays and triage keeps advancing. A pending Trash decides
+  // when it finishes (readerActed).
+  if (acceptedExplains(target, 'trash')) return leavePost();
+  if (pendingExplains(target, 'trash')) return void deferredPostEffects.set(target, 'trash');
   postLink = nextPostLink(postLink, { type: 'MISSING', target });
   failDeepLink(POST_UNAVAILABLE);
 }
@@ -1082,6 +1088,8 @@ function dispatch(action) {
   if (postLink.tag !== 'Idle') {
     if (action.type === 'SYNC_AUTH_REQUIRED') {
       postLink = nextPostLink(postLink, { type: 'AUTH' });
+      // The renewed visit is newer than every command that started before it.
+      routeSeq++;
     } else if (next !== prev && leavesPost(postLink, action, next.view !== prev.view)) {
       if (postLink.tag === 'Missing' && next.notice.text === POST_UNAVAILABLE) next = reduce(next, { type: 'NOTICE_CLEAR' });
       leavePost();
@@ -1125,6 +1133,8 @@ function dispatch(action) {
   }
 
   state = next;
+  if (readLimit && (activeThreadOf(state)?.id !== readLimit || action.type === 'READER_CHOSE' ||
+      (['OPEN_THREAD', 'SELECT_THREAD'].includes(action.type) && !action.linkVisit && !action.postVisit))) readLimit = null;
   if (prev.linkHold.tag !== next.linkHold.tag) saveNavigationState();
 
   if (action.type === "SYNC_AUTH_REQUIRED" && prev.view.tag === "Artifact" && !pendingDeepLink && postLink.tag === 'Idle') {
@@ -1404,7 +1414,8 @@ async function markActiveThreadRead(thread, conversation = null) {
   const stream = conversation ?? mountedDetail.stream;
   const post = conversation ? [...stream.querySelectorAll('[data-message-id]')].at(-1)
     : stream.querySelector('.forum-post:last-of-type');
-  if (!permitsRead(postLink, thread.id, lastId) || state.sync.tag === 'AuthRequired' || dom.detailPane.hidden) return;
+  if (!permitsRead(postLink, thread.id, lastId) || (postLink.tag === 'Idle' && readLimit === thread.id) ||
+      state.sync.tag === 'AuthRequired' || dom.detailPane.hidden) return;
   if (!post || post.dataset.messageId !== lastId) return;
   const frame = dom.detailPane.getBoundingClientRect();
   const body = post.querySelector('.forum-post-body, .agent-forum-post-body').getBoundingClientRect();
@@ -1578,9 +1589,28 @@ async function ensureThreadArtifact(threadId) {
 // link or reopening it. A newer visit to the same thread is a different target.
 const pendingPostEffects = new Map(); // target -> list of effects in flight
 const acceptedPostEffects = new WeakMap(); // target -> set of accepted effects
+// target -> effect that a refresh showed while only a pending command explained it
+const deferredPostEffects = new Map();
+function pendingExplains(target, effect) {
+  return Boolean(target) && (pendingPostEffects.get(target)?.includes(effect) ?? false);
+}
+function acceptedExplains(target, effect) {
+  return Boolean(target) && (acceptedPostEffects.get(target)?.has(effect) ?? false);
+}
 function ownCommandExplains(target, effect) {
-  return Boolean(target) && (pendingPostEffects.get(target)?.includes(effect) ||
-    acceptedPostEffects.get(target)?.has(effect) || false);
+  return pendingExplains(target, effect) || acceptedExplains(target, effect);
+}
+// When the last pending command that could explain a deferred change finishes: an
+// accepted one ends the visit quietly; otherwise a lost post fails the link and a
+// snoozed thread keeps the visit in view.
+function settleDeferredPost(id, post) {
+  const effect = deferredPostEffects.get(post);
+  if (!effect || pendingExplains(post, effect)) return;
+  deferredPostEffects.delete(post);
+  if (postLink.target !== post || postLink.tag === 'Idle' || postLink.tag === 'Missing') return;
+  if (acceptedExplains(post, effect)) leavePost();
+  else if (effect === 'trash') missingPost(post);
+  else keepNewerPostVisit(id);
 }
 function readerActing(id, effect = null) {
   const post = postLink.tag !== 'Idle' && postLink.target?.threadId === id ? postLink.target : null;
@@ -1594,7 +1624,7 @@ function keepNewerPostVisit(id) {
   const target = postLink.target;
   if (!target || target.threadId !== id || !['Opening', 'Linked'].includes(postLink.tag)) return;
   if (ownCommandExplains(target, 'snooze') || activeThreadOf(state)?.id === id) return;
-  postLink = nextPostLink(postLink, { type: 'OPEN', target });
+  postLink = nextPostLink(postLink, { type: 'REOPEN', target });
   dispatch({ type: 'OPEN_THREAD', id, postVisit: true });
 }
 function readerActed(id, ok, command) {
@@ -1607,6 +1637,8 @@ function readerActed(id, ok, command) {
     if (ok) acceptedPostEffects.set(post, new Set([...(acceptedPostEffects.get(post) ?? []), effect]));
   }
   dispatch({ type: 'READER_ACTED', id, ok, visit });
+  // After the command's own notices, so "Post unavailable" is the one that stays.
+  if (post) queueMicrotask(() => settleDeferredPost(id, post));
 }
 // After the local update of the reader's own accepted command on the chosen thread,
 // the row that the command named at its start becomes chosen (state.js advanceToken).
@@ -1910,18 +1942,22 @@ async function refreshThreads({ withFleet = true } = {}) {
     }
     // The live update can beat both the snooze response and the row animation.
     // Leave the visited post before selection advances, not on a cold link.
-    // Only the reader's own Snooze from this visit ends it; a newer visit stays.
-    if (target && postLink.target === target && postLink.tag !== 'Waiting' && ownCommandExplains(target, 'snooze') &&
-        state.view.tag === 'Mail' && ['inbox', 'artifacts'].includes(state.view.filter) &&
-        threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed')) leavePost();
+    // Only the reader's own accepted Snooze from this visit ends it; a pending one
+    // decides when it finishes; a newer visit stays.
+    const snoozedHere = target && postLink.target === target && postLink.tag !== 'Waiting' &&
+      state.view.tag === 'Mail' && ['inbox', 'artifacts'].includes(state.view.filter) &&
+      threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed');
+    const snoozeWaits = snoozedHere && !acceptedExplains(target, 'snooze') && pendingExplains(target, 'snooze');
+    if (snoozedHere && acceptedExplains(target, 'snooze')) leavePost();
+    if (snoozeWaits) deferredPostEffects.set(target, 'snooze');
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
     if (postLink.tag === 'Waiting' && !target) missingPost(null);
     if (target && postLink.target === target) {
       if (!threads.some(t => t.id === target.threadId && t.trashed_at == null)) {
         missingPost(target);
-      } else if (postLink.tag === 'Waiting' || activeThreadOf(state)?.id !== target.threadId) {
-        postLink = nextPostLink(postLink, { type: 'OPEN', target });
+      } else if (!snoozeWaits && (postLink.tag === 'Waiting' || activeThreadOf(state)?.id !== target.threadId)) {
+        postLink = nextPostLink(postLink, { type: postLink.tag === 'Waiting' ? 'OPEN' : 'REOPEN', target });
         dispatch({ type: 'OPEN_THREAD', id: target.threadId, postVisit: true });
       }
     }

@@ -27,6 +27,16 @@ test('search accepts old thread-only hits but rejects malformed post coordinates
   }
 });
 
+test('a reopened post visit reveals again, and only for its own target', () => {
+  const linked = { tag: 'Linked', target: first };
+  assert.deepEqual(nextPostLink(linked, { type: 'REOPEN', target: first }), { tag: 'Opening', target: first });
+  assert.equal(nextPostLink(linked, { type: 'REOPEN', target: second }), linked);
+  const idle = { tag: 'Idle' };
+  assert.equal(nextPostLink(idle, { type: 'REOPEN', target: first }), idle);
+  const missing = { tag: 'Missing', target: first };
+  assert.equal(nextPostLink(missing, { type: 'REOPEN', target: first }), missing);
+});
+
 test('only snoozing the linked thread consumes its post address', () => {
   const link = { tag: 'Linked', target: first };
   const snooze = { type: 'THREAD_PHASE_CHANGED', id: first.threadId, state: { phase: 'snoozed' } };
@@ -43,6 +53,7 @@ test('link transitions never acknowledge a fallback thread or a different latest
     { type: 'OPEN', target: first }, { type: 'OPEN', target: second },
     { type: 'REVEAL', target: first }, { type: 'REVEAL', target: second },
     { type: 'AUTH' }, { type: 'MISSING', target: second }, { type: 'LEAVE' },
+    { type: 'REOPEN', target: first }, { type: 'REOPEN', target: second },
   ];
   const seen = new Set();
   for (let i = 0; i < 12000; i++) {

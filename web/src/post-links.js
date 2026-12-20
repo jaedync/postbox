@@ -51,6 +51,9 @@ export function nextPostLink(state, action) {
     case 'REVEAL': return state.tag === 'Opening' && state.target === action.target
       ? { tag: 'Linked', target: state.target } : state;
     case 'MISSING': return state.target === action.target ? { tag: 'Missing', target: state.target } : state;
+    // A shown visit that lost its view opens again, so its reveal binds the link again.
+    case 'REOPEN': return (state.tag === 'Linked' || state.tag === 'Opening') && state.target === action.target
+      ? { tag: 'Opening', target: state.target } : state;
     default: throw new Error('Unknown post navigation action');
   }
 }
