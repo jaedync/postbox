@@ -1,11 +1,11 @@
 use postbox_artifacts::ArtifactError;
-use postbox_core::{ThreadRecord, ThreadState};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
+use crate::delivery::{DeliveryStage, LIVE_FORM_ORDER};
 use crate::{Store, StoredToken};
 
-use super::types::{ArtifactStoreError, StoredPushSubscription};
+use super::types::{ArtifactRecord, ArtifactStoreError, StoredPushSubscription};
 
 /// Maximum number of subscriptions that one request can reach.
 const MAX_TARGETS: i64 = 10;
@@ -15,15 +15,28 @@ const MAX_TARGETS: i64 = 10;
 pub struct PushJob {
     pub subscription_id: String,
     pub thread_id: String,
-    pub request_seq: i64,
+    request: PendingRequest,
 }
 
-/// Encryption material for one reserved delivery. Do not log these fields.
+/// A waiting form takes precedence over its gate. If the gate reopens without
+/// a form edit, it is still a new request. Audit IDs, unlike clocks, are unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingRequest {
+    Approval(i64),
+    Form {
+        artifact_id: String,
+        server_rev: u64,
+        approval_seq: Option<i64>,
+    },
+}
+
+/// Encryption material and the current badge count for one reserved delivery. Do not log these fields.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PushTarget {
     pub endpoint: String,
     pub p256dh: String,
     pub auth_key: String,
+    pub count: u16,
 }
 
 impl std::fmt::Debug for PushTarget {
@@ -41,30 +54,66 @@ fn require_live_human(token: &StoredToken) -> Result<(), ArtifactStoreError> {
     Ok(())
 }
 
-/// Return the audit sequence of the pending human request, or `None` when no request is pending.
-fn pending_request_seq(
+/// Match web/src/state.js isRequest without loading messages or participants.
+/// As in delivery::load_record, a missing or stale delivery row falls back to
+/// the human answer for this exact version (for example after a restore).
+fn requests_sql() -> String {
+    let current_artifact = crate::current_artifact_id_sql();
+    let waiting = DeliveryStage::WaitingHuman.as_str();
+    format!(
+        "SELECT t.id, json_extract(t.state_json, '$.approval.pending') AS pending,
+                a.id AS form_id, a.server_rev
+         FROM threads t
+         LEFT JOIN artifacts a ON a.id = {current_artifact}
+            AND a.id = (SELECT id FROM artifacts WHERE thread_id = t.id {LIVE_FORM_ORDER})
+            AND COALESCE(
+                (SELECT d.stage = '{waiting}' FROM form_deliveries d
+                 WHERE d.thread_id = t.id AND d.artifact_id = a.id AND d.server_rev = a.server_rev),
+                NOT EXISTS(SELECT 1 FROM artifact_form_answers fa
+                           WHERE fa.artifact_id = a.id AND fa.artifact_rev = a.current_rev
+                             AND fa.server_rev = a.server_rev AND fa.via = 'human'))
+         WHERE t.trashed_at IS NULL AND t.phase NOT IN ('settled', 'snoozed')
+           AND (t.phase = 'inbox' OR pending = 1)
+           AND (pending = 1 OR a.id IS NOT NULL)"
+    )
+}
+
+fn pending_request(
     conn: &rusqlite::Connection,
     thread_id: &str,
-) -> Result<Option<i64>, ArtifactStoreError> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT state_json FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+) -> Result<Option<PendingRequest>, ArtifactStoreError> {
+    let sql = format!("{} AND t.id = ?1", requests_sql());
+    let row = conn
+        .prepare_cached(&sql)?
+        .query_row([thread_id], |r| {
+            Ok((
+                r.get::<_, bool>("pending")?,
+                r.get::<_, Option<String>>("form_id")?,
+                r.get::<_, Option<u64>>("server_rev")?,
+            ))
+        })
+        .optional()?;
+    let Some((pending, form_id, server_rev)) = row else {
+        return Ok(None);
+    };
+    let approval_seq = if pending {
+        conn.query_row(
+            "SELECT MAX(id) FROM audit
+             WHERE thread_id = ?1 AND action = 'command' AND detail LIKE '{\"cmd\":\"agent_ask_human\"%'",
             params![thread_id],
             |r| r.get(0),
-        )
-        .optional()?;
-    let Some(raw) = raw else { return Ok(None) };
-    let record: ThreadRecord = serde_json::from_str(&raw)?;
-    if !(record.approval.pending && matches!(record.state, ThreadState::Inbox)) {
-        return Ok(None);
-    }
-    let seq: Option<i64> = conn.query_row(
-        "SELECT MAX(id) FROM audit
-         WHERE thread_id = ?1 AND action = 'command' AND detail LIKE '{\"cmd\":\"agent_ask_human\"%'",
-        params![thread_id],
-        |r| r.get(0),
-    )?;
-    Ok(seq)
+        )?
+    } else {
+        None
+    };
+    Ok(match (form_id, server_rev) {
+        (Some(artifact_id), Some(server_rev)) => Some(PendingRequest::Form {
+            artifact_id,
+            server_rev,
+            approval_seq,
+        }),
+        _ => approval_seq.map(PendingRequest::Approval),
+    })
 }
 
 impl Store {
@@ -179,22 +228,60 @@ impl Store {
     /// Record at most one delivery per subscription and pending request version.
     ///
     /// Returns only the jobs that this call reserved. A second call for the same
-    /// request version returns no jobs. Records for older versions of the thread are removed.
+    /// request version returns no jobs.
     pub fn reserve_pushes(
         &mut self,
         thread_id: &str,
         principal_id: &str,
     ) -> Result<Vec<PushJob>, ArtifactStoreError> {
+        self.reserve_matching_pushes(thread_id, principal_id, None)
+    }
+
+    /// A superseded form edit must never reserve a push for a different request.
+    pub fn reserve_form_pushes(
+        &mut self,
+        form: &ArtifactRecord,
+        principal_id: &str,
+    ) -> Result<Vec<PushJob>, ArtifactStoreError> {
+        let Some(thread_id) = form.thread_id.as_deref() else {
+            return Ok(Vec::new());
+        };
+        self.reserve_matching_pushes(thread_id, principal_id, Some(form))
+    }
+
+    fn reserve_matching_pushes(
+        &mut self,
+        thread_id: &str,
+        principal_id: &str,
+        published_form: Option<&ArtifactRecord>,
+    ) -> Result<Vec<PushJob>, ArtifactStoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(seq) = pending_request_seq(&tx, thread_id)? else {
+        let Some(request) = pending_request(&tx, thread_id)? else {
             return Ok(Vec::new());
         };
-        tx.execute(
-            "DELETE FROM push_deliveries WHERE thread_id = ?1 AND request_seq <> ?2",
-            params![thread_id, seq],
-        )?;
+        match &request {
+            PendingRequest::Approval(seq) => {
+                if published_form.is_some() {
+                    return Ok(Vec::new());
+                }
+                tx.execute(
+                    "DELETE FROM push_deliveries WHERE thread_id = ?1 AND request_seq <> ?2",
+                    params![thread_id, seq],
+                )?;
+            }
+            PendingRequest::Form { artifact_id, server_rev, .. } => {
+                if published_form.is_some_and(|f| f.id != *artifact_id || f.server_rev != *server_rev) {
+                    return Ok(Vec::new());
+                }
+                // Do not discard other forms: trash and restore can make one current again.
+                tx.execute(
+                    "DELETE FROM push_form_deliveries WHERE artifact_id = ?1 AND server_rev < ?2",
+                    params![artifact_id, server_rev],
+                )?;
+            }
+        }
         let ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT s.id FROM push_subscriptions s
@@ -208,16 +295,23 @@ impl Store {
         };
         let mut jobs = Vec::new();
         for id in ids {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO push_deliveries(subscription_id, thread_id, request_seq)
-                 VALUES(?1, ?2, ?3)",
-                params![id, thread_id, seq],
-            )?;
+            let inserted = match &request {
+                PendingRequest::Approval(seq) => tx.execute(
+                    "INSERT OR IGNORE INTO push_deliveries(subscription_id, thread_id, request_seq)
+                     VALUES(?1, ?2, ?3)",
+                    params![id, thread_id, seq],
+                )?,
+                PendingRequest::Form { artifact_id, server_rev, approval_seq } => tx.execute(
+                    "INSERT OR IGNORE INTO push_form_deliveries(subscription_id, artifact_id, server_rev, approval_seq)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![id, artifact_id, server_rev, approval_seq.unwrap_or(0)],
+                )?,
+            };
             if inserted == 1 {
                 jobs.push(PushJob {
                     subscription_id: id,
                     thread_id: thread_id.to_string(),
-                    request_seq: seq,
+                    request: request.clone(),
                 });
             }
         }
@@ -230,26 +324,30 @@ impl Store {
     /// The request must still be pending at the same version, and the subscription
     /// must still have a live human login token.
     pub fn push_target(&self, job: &PushJob) -> Result<Option<PushTarget>, ArtifactStoreError> {
-        if pending_request_seq(&self.conn, &job.thread_id)? != Some(job.request_seq) {
+        // Check the version, subscription and badge in one read snapshot.
+        let snapshot = self.conn.unchecked_transaction()?;
+        if pending_request(&snapshot, &job.thread_id)?.as_ref() != Some(&job.request) {
             return Ok(None);
         }
-        let target = self
-            .conn
-            .query_row(
-                "SELECT s.endpoint, s.p256dh, s.auth_key FROM push_subscriptions s
-                 JOIN tokens t ON t.id = s.token_id
-                 WHERE s.id = ?1 AND s.via = 'human'
-                   AND t.via = 'human' AND t.revoked_at IS NULL AND t.principal_id = s.principal_id",
-                params![job.subscription_id],
-                |r| {
-                    Ok(PushTarget {
-                        endpoint: r.get(0)?,
-                        p256dh: r.get(1)?,
-                        auth_key: r.get(2)?,
-                    })
-                },
-            )
+        let requests = requests_sql();
+        let sql = format!(
+            "SELECT s.endpoint, s.p256dh, s.auth_key, (SELECT COUNT(*) FROM ({requests} LIMIT 999))
+             FROM push_subscriptions s JOIN tokens t ON t.id = s.token_id
+             WHERE s.id = ?1 AND s.via = 'human'
+               AND t.via = 'human' AND t.revoked_at IS NULL AND t.principal_id = s.principal_id"
+        );
+        let target = snapshot
+            .prepare_cached(&sql)?
+            .query_row(params![job.subscription_id], |r| {
+                Ok(PushTarget {
+                    endpoint: r.get(0)?,
+                    p256dh: r.get(1)?,
+                    auth_key: r.get(2)?,
+                    count: r.get(3)?,
+                })
+            })
             .optional()?;
+        snapshot.commit()?;
         Ok(target)
     }
 }

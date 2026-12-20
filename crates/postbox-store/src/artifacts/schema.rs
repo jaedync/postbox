@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS push_deliveries (
     PRIMARY KEY (subscription_id, thread_id, request_seq)
 );
 
+-- A form can have no approval gate (approval_seq = 0), or a new gate on the same revision.
+CREATE TABLE IF NOT EXISTS push_form_deliveries (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    server_rev INTEGER NOT NULL,
+    approval_seq INTEGER NOT NULL,
+    subscription_id TEXT NOT NULL REFERENCES push_subscriptions(id) ON DELETE CASCADE,
+    PRIMARY KEY (artifact_id, server_rev, approval_seq, subscription_id)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_artifacts USING fts5(
     artifact_id UNINDEXED,
     source_kind UNINDEXED,

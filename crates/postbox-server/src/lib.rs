@@ -1071,7 +1071,7 @@ async fn post_command(
             .apply_command(&id, &cmd, &effective, at)
             .map_err(map_store_err)?;
         if let (Command::AgentAskHuman { .. }, Some(push)) = (&cmd, state.push.as_ref()) {
-            push.notify(Arc::clone(&state), id.clone());
+            push.notify(&state, &mut store, push::Trigger::AskHuman(&id));
         }
         let delivery_update = if let Command::AgentClaim { ref agent } = cmd {
             let handle = match synced_handle.as_deref() {

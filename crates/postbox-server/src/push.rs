@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, Request, StatusCode, Uri};
 use axum::Json;
 use base64ct::{Base64UrlUnpadded as B64, Encoding};
 use futures::future::BoxFuture;
-use postbox_store::artifacts::{ArtifactStoreError, PushJob};
+use postbox_store::artifacts::{ArtifactRecord, ArtifactStoreError, PushJob, PushTarget};
 use postbox_store::{Store, StoredToken};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -188,6 +188,11 @@ impl Transport for HttpTransport {
     }
 }
 
+pub(crate) enum Trigger<'a> {
+    AskHuman(&'a str),
+    Form(&'a ArtifactRecord),
+}
+
 pub(crate) struct Service {
     pub(crate) keys: ConfigKeys,
     transport: Arc<dyn Transport>,
@@ -215,35 +220,34 @@ impl Service {
         Some(Self::new(keys, Arc::new(transport)))
     }
 
-    /// Start delivery for a new pending human request. Call this only after `ask_human` succeeds.
-    pub(crate) fn notify(&self, state: Arc<AppState>, thread_id: String) {
+    /// Reserve the committed request while the command or publish handler still
+    /// owns the store lock. A queued job must never turn into a later request.
+    pub(crate) fn notify(&self, state: &Arc<AppState>, store: &mut Store, trigger: Trigger<'_>) {
         let Ok(permit) = Arc::clone(&self.outstanding).try_acquire_owned() else {
             tracing::warn!("web push skipped: too many deliveries in progress");
             return;
         };
+        let jobs = match trigger {
+            Trigger::AskHuman(thread_id) => store.reserve_pushes(thread_id, &self.keys.owner),
+            Trigger::Form(form) => store.reserve_form_pushes(form, &self.keys.owner),
+        };
+        let jobs = match jobs {
+            Ok(jobs) if jobs.is_empty() => return,
+            Ok(jobs) => jobs,
+            Err(_) => return tracing::warn!("web push skipped: reservation failed"),
+        };
+        let state = Arc::clone(state);
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(service) = state.push.as_ref() {
                 let Ok(_active) = service.slots.acquire().await else {
                     return tracing::warn!("web push skipped: worker pool closed");
                 };
-                service.deliver(&state, &thread_id).await;
+                for job in jobs {
+                    service.deliver_one(&state, &job).await;
+                }
             }
         });
-    }
-
-    async fn deliver(&self, state: &AppState, thread_id: &str) {
-        let jobs = match state.store.lock() {
-            Ok(mut store) => store.reserve_pushes(thread_id, &self.keys.owner),
-            Err(_) => return tracing::warn!("web push skipped: store lock poisoned"),
-        };
-        let jobs = match jobs {
-            Ok(jobs) => jobs,
-            Err(_) => return tracing::warn!("web push skipped: reservation failed"),
-        };
-        for job in jobs {
-            self.deliver_one(state, &job).await;
-        }
     }
 
     async fn deliver_one(&self, state: &AppState, job: &PushJob) {
@@ -251,9 +255,13 @@ impl Service {
             Ok(store) => store.push_target(job),
             Err(_) => return tracing::warn!("web push skipped: store lock poisoned"),
         };
-        // `None`: the request changed, the login was revoked or the subscription is gone.
-        let Ok(Some(target)) = target else { return };
-        let Some(req) = self.build(&target.endpoint, &target.p256dh, &target.auth_key, &job.thread_id) else {
+        let target = match target {
+            Ok(Some(target)) => target,
+            // The request changed, the login was revoked or the subscription is gone.
+            Ok(None) => return,
+            Err(_) => return tracing::warn!("web push skipped: request check failed"),
+        };
+        let Some(req) = self.build(&target, &job.thread_id) else {
             return tracing::warn!("web push skipped: stored subscription is not valid");
         };
         let status = match tokio::time::timeout(SEND_TIMEOUT, self.transport.send(req)).await {
@@ -274,10 +282,14 @@ impl Service {
         }
     }
 
-    fn build(&self, endpoint_url: &str, p256dh: &str, auth: &str, thread_id: &str) -> Option<Request<Vec<u8>>> {
-        let uri = endpoint(endpoint_url)?;
-        let (ua_public, ua_auth) = subscription_keys(p256dh, auth)?;
-        let payload = json!({ "thread_id": thread_id, "url": format!("/#thread/{thread_id}") });
+    fn build(&self, target: &PushTarget, thread_id: &str) -> Option<Request<Vec<u8>>> {
+        let uri = endpoint(&target.endpoint)?;
+        let (ua_public, ua_auth) = subscription_keys(&target.p256dh, &target.auth_key)?;
+        let payload = json!({
+            "thread_id": thread_id,
+            "url": format!("/#thread/{thread_id}"),
+            "count": target.count,
+        });
         let mut req = WebPushBuilder::new(uri, ua_public, ua_auth)
             .with_valid_duration(TTL)
             .with_vapid(&self.keys.pair, &self.keys.subject)

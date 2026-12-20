@@ -349,6 +349,20 @@ pub fn phase_label(state: &ThreadState) -> &'static str {
     }
 }
 
+/// The current attachment in the web inbox and in push notifications.
+/// A pending gate prefers the newest live form, even after a newer report.
+fn current_artifact_id_sql() -> String {
+    let live_form_order = delivery::LIVE_FORM_ORDER;
+    format!(
+        "COALESCE(
+            CASE WHEN json_extract(t.state_json, '$.approval.pending') = 1 THEN
+                (SELECT id FROM artifacts WHERE thread_id = t.id {live_form_order}) END,
+            (SELECT a2.id FROM artifacts a2
+             WHERE a2.thread_id = t.id AND a2.trashed_at IS NULL
+             ORDER BY a2.updated_at DESC, a2.id DESC LIMIT 1))"
+    )
+}
+
 pub(crate) fn insert_thread_on_tx(
     tx: &rusqlite::Transaction<'_>,
     slug: &str,
@@ -1206,7 +1220,7 @@ impl Store {
             SummaryScope::Phase(p) => ("t.trashed_at IS NULL AND t.phase = ?1", Some(p)),
             SummaryScope::Thread(id) => ("t.trashed_at IS NULL AND t.id = ?1", Some(id)),
         };
-        let live_form_order = delivery::LIVE_FORM_ORDER;
+        let current_artifact = current_artifact_id_sql();
         // The inbox is shared. A human cursor covers the newest post exactly when the IDs match.
         let sql = format!(
             "SELECT t.id, t.slug, t.title, t.state_json,
@@ -1219,12 +1233,7 @@ impl Store {
                     ) AS unread_for_human,
                     t.created_at, t.updated_at
              FROM threads t
-             LEFT JOIN artifacts a ON a.id = COALESCE(
-                 CASE WHEN json_extract(t.state_json, '$.approval.pending') = 1 THEN
-                     (SELECT id FROM artifacts WHERE thread_id = t.id {live_form_order}) END,
-                 (SELECT a2.id FROM artifacts a2
-                  WHERE a2.thread_id = t.id AND a2.trashed_at IS NULL
-                  ORDER BY a2.updated_at DESC, a2.id DESC LIMIT 1))
+             LEFT JOIN artifacts a ON a.id = {current_artifact}
              LEFT JOIN messages lm ON lm.rowid = (
                  SELECT m2.rowid FROM messages m2 WHERE m2.thread_id = t.id
                  ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1)
