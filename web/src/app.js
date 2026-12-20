@@ -65,6 +65,7 @@ import {
   visibleThreads,
 } from "./state.js";
 import { initPush, mountPushSettings } from "./push.js";
+import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
@@ -568,6 +569,10 @@ let lastNoticeSig = "";
 let threadReadSequence = 0;
 const formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
+let threadsLoadedOnce = false;
+const RESUME_DEBOUNCE_MS = 1500;
+// Past this, a returning page reloads its lists even when the stream looks healthy.
+const RESUME_REFRESH_AFTER_MS = 3000;
 let pendingSseNeedsActivity = false;
 const scrollMemory = new Map();
 let pendingScrollRestore = null;
@@ -674,6 +679,14 @@ function applyListWidthStyle(width = state.listWidth, limit = listWidthLimit()) 
   dom.workspacePane.style.setProperty("--list-w", `${width}px`);
   dom.paneResizer.setAttribute("aria-valuemax", String(limit));
   dom.paneResizer.setAttribute("aria-valuenow", String(Math.min(width, limit)));
+}
+
+const attention = createAttention();
+
+// The count must match the "Needs you" rows. Before the first list it stays plain.
+function syncAttention() {
+  if (state.sync.tag === "AuthRequired") attention.update(null);
+  else if (threadsLoadedOnce) attention.update(state.threads.filter(isRequest).length);
 }
 
 const calm = createCalmController({
@@ -1089,6 +1102,8 @@ function dispatch(action) {
     syncNavigationFocus(prev, focused);
   }
   syncCalm();
+  if (action.type === "THREADS_LOADED") threadsLoadedOnce = true;
+  syncAttention();
 
   if (pendingScrollRestore) {
     const restore = pendingScrollRestore;
@@ -4772,28 +4787,37 @@ if (!demoMode) {
     void refreshThreads();
     void uiVersion.checkServerVersionNow({ force: true });
   });
+  // A phone can suspend the page and leave the stream open but silent. On return,
+  // check the stream at once (timers were throttled) and reload the lists.
+  let lastResumeMs = 0;
+  const resumeLiveData = ({ restored = false } = {}) => {
+    // WebKit can report "visible" during load without a hidden phase. That is no return.
+    if (!restored && hiddenAtMs === 0) return;
+    const hiddenForMs = restored ? Infinity : Date.now() - hiddenAtMs;
+    hiddenAtMs = 0;
+    if (state.sync.tag === "AuthRequired") return;
+    if (Date.now() - lastResumeMs < RESUME_DEBOUNCE_MS) return;
+    lastResumeMs = Date.now();
+    if (state.sync.tag === "Offline" || state.sync.tag === "Error" || state.sync.tag === "Reconnecting") {
+      if (typeof unsubscribeEvents?.retryNow === "function") unsubscribeEvents.retryNow();
+      else reconnectEvents();
+      void refreshThreads();
+      return;
+    }
+    // checkLiveness replaces a silent stream; its reconnect reloads the lists too.
+    const healthy = typeof unsubscribeEvents?.checkLiveness === "function" && unsubscribeEvents.checkLiveness();
+    if (!healthy || hiddenForMs > RESUME_REFRESH_AFTER_MS) void refreshThreads();
+  };
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       hiddenAtMs = Date.now();
       return;
     }
-    if (document.visibilityState === "visible") {
-      const sleptLong = hiddenAtMs > 0 && Date.now() - hiddenAtMs > 30_000;
-      hiddenAtMs = 0;
-      if (state.sync.tag === "Offline" || state.sync.tag === "Error" || state.sync.tag === "Reconnecting") {
-        if (typeof unsubscribeEvents?.retryNow === "function") {
-          unsubscribeEvents.retryNow();
-        } else {
-          reconnectEvents();
-        }
-        void refreshThreads();
-      } else if (sleptLong && state.sync.tag !== "AuthRequired") {
-        if (typeof unsubscribeEvents?.retryNow === "function") {
-          unsubscribeEvents.retryNow();
-        }
-        void refreshThreads();
-      }
-    }
+    if (document.visibilityState === "visible") resumeLiveData();
+  });
+  // Safari restores a page from the back-forward cache without a visibility change.
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) resumeLiveData({ restored: true });
   });
 }
 

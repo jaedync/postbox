@@ -2020,6 +2020,9 @@ export function createApiClient({
       retryMaxMs = 15000,
       offlineAfterFailures = 3,
       stableAfterMs = 4000,
+      // The server beats every 15 s. Three missed beats mean the stream is dead even if
+      // it never errors: a suspended phone or an expired NAT entry leaves it open.
+      staleAfterMs = 45000,
     }) {
       const EventSourceCtor = EventSourceImpl ?? globalThis.EventSource;
       if (typeof EventSourceCtor !== "function") {
@@ -2033,6 +2036,7 @@ export function createApiClient({
       const safeMaxMs = Math.max(safeBaseMs, Number(retryMaxMs) || 15000);
       const safeOfflineThreshold = Math.max(1, Number(offlineAfterFailures) || 3);
       const safeStableMs = Math.max(0, Number(stableAfterMs ?? 4000));
+      const safeStaleMs = Math.max(20, Number(staleAfterMs) || 45000);
 
       onConnecting?.();
       let closed = false;
@@ -2044,6 +2048,13 @@ export function createApiClient({
       let consecutiveFailures = 0;
       let connectSeq = 0;
       let openNow = false;
+      let lastFrameAt = Date.now();
+      let watchdog = null;
+      // Events can arrive while a replaced stream was silent, so its successor must reload.
+      let replacedSilentStream = false;
+      const touch = () => {
+        lastFrameAt = Date.now();
+      };
 
       const clearRetryTimer = () => {
         if (retryTimer !== null) {
@@ -2091,6 +2102,7 @@ export function createApiClient({
 
       const handleEvent = (ev) => {
         if (closed) return;
+        touch();
         cursor += 1;
         openNow = true;
         consecutiveFailures = 0;
@@ -2125,10 +2137,14 @@ export function createApiClient({
         if (closed || mySeq !== connectSeq) return;
 
         const streamUrl = ticket
-          ? `${baseUrl}/api/events?ticket=${encodeURIComponent(ticket)}`
-          : `${baseUrl}/api/events`;
+          ? `${baseUrl}/api/events?ticket=${encodeURIComponent(ticket)}&heartbeat=true`
+          : `${baseUrl}/api/events?heartbeat=true`;
         const source = new EventSourceCtor(streamUrl);
         es = source;
+        touch();
+        source.addEventListener("heartbeat", () => {
+          if (!closed && es === source) touch();
+        });
 
         source.onopen = () => {
           if (closed || mySeq !== connectSeq || es !== source) {
@@ -2140,7 +2156,9 @@ export function createApiClient({
             return;
           }
           openNow = true;
-          const wasReconnect = hasConnectedOnce || consecutiveFailures > 0;
+          touch();
+          const wasReconnect = hasConnectedOnce || consecutiveFailures > 0 || replacedSilentStream;
+          replacedSilentStream = false;
           const hadSustainedFailure = consecutiveFailures >= 2;
           hasConnectedOnce = true;
           cursor += 1;
@@ -2182,6 +2200,7 @@ export function createApiClient({
         };
         source.onmessage = handleEvent;
         source.addEventListener("hello", (ev) => {
+          touch();
           try {
             const payload = JSON.parse(ev.data);
             if (typeof payload?.ui_version === "string" && typeof onServerUiVersion === "function") {
@@ -2203,14 +2222,30 @@ export function createApiClient({
         };
       }
 
+      // True when the stream is healthy. A silent stream is replaced at once; the
+      // replacement's onopen reports reconnected, so the app reloads its lists.
+      const checkLiveness = () => {
+        // No source: a retry is scheduled, a ticket is in flight, or sign-in stopped the stream.
+        if (closed || retryTimer !== null || !es) return false;
+        if (Date.now() - lastFrameAt <= safeStaleMs) return openNow;
+        touch();
+        replacedSilentStream = true;
+        void connect();
+        return false;
+      };
+      watchdog = setInterval(checkLiveness, Math.min(5000, Math.max(10, Math.floor(safeStaleMs / 4))));
+
       void connect();
 
       const unsubscribe = () => {
         closed = true;
         connectSeq += 1;
         clearRetryTimer();
+        clearInterval(watchdog);
         closeActiveSource();
       };
+      unsubscribe.checkLiveness = checkLiveness;
+      unsubscribe.lastFrameAgeMs = () => Date.now() - lastFrameAt;
       unsubscribe.retryNow = () => {
         if (closed) return;
         consecutiveFailures = 0;

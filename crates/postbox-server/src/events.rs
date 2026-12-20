@@ -1048,7 +1048,13 @@ pub struct EventsQuery {
     pub since: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub ticket: Option<String>,
+    /// Browser opt-in: send a named `heartbeat` event so the page can detect a silent stream.
+    #[serde(default)]
+    pub heartbeat: bool,
 }
+
+/// Interval of opt-in heartbeat events. The web client treats three missed beats as a dead stream.
+pub const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 fn resolve_since(query_since: Option<u64>, headers: &HeaderMap) -> Option<u64> {
     // EventSource reconnects to the original URL, including its original
@@ -1279,7 +1285,17 @@ pub async fn sse_events_handler(
     } else if journal_sub.missed > 0 {
         let _ = tx.try_send(Ok(build_resync_sse_event(journal_sub.missed)));
     }
+    let heartbeat = q.heartbeat;
     tokio::spawn(async move {
+        // The first tick completes at once, so a page learns at connect time that beats arrive.
+        let mut beat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if heartbeat {
+            beat.tick().await;
+            if tx.send(Ok(Event::default().event("heartbeat").data("{}"))).await.is_err() {
+                return;
+            }
+        }
         // First flush any replayed matches in strict seq order.
         while let Some(ev) = journal_sub.replayed.pop_front() {
             if ev.seq <= journal_sub.last_seq {
@@ -1295,6 +1311,11 @@ pub async fn sse_events_handler(
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
+                _ = beat.tick(), if heartbeat => {
+                    if tx.send(Ok(Event::default().event("heartbeat").data("{}"))).await.is_err() {
+                        break;
+                    }
+                }
                 maybe_item = journal_sub.next_item() => {
                     match maybe_item {
                         Some(JournalStreamItem::Event(ev)) => {

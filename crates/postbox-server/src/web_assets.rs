@@ -43,6 +43,7 @@ const SRC_PAINTINGS_JS: &str = include_str!("../../../web/src/paintings.js");
 const SRC_PALETTE_JS: &str = include_str!("../../../web/src/palette.js");
 const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
 const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
+const SRC_ATTENTION_JS: &str = include_str!("../../../web/src/attention.js");
 const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
 const SRC_FORUM_RECEIPTS_JS: &str = include_str!("../../../web/src/forum-receipts.js");
 const SRC_PROFILE_PHOTOS_JS: &str = include_str!("../../../web/src/profile-photos.js");
@@ -81,6 +82,7 @@ pub fn ui_version() -> &'static str {
             SRC_PALETTE_JS,
             SRC_DIFF_JS,
             SRC_TAP_GUARD_JS,
+            SRC_ATTENTION_JS,
             SRC_AVATARS_JS,
             SRC_PROFILE_PHOTOS_JS,
             SRC_FORUM_READING_JS,
@@ -346,6 +348,7 @@ async fn src_js(
         "palette.js" => SRC_PALETTE_JS,
         "diff.js" => SRC_DIFF_JS,
         "tap-guard.js" => SRC_TAP_GUARD_JS,
+        "attention.js" => SRC_ATTENTION_JS,
         "avatars.js" => SRC_AVATARS_JS,
         "profile-photos.js" => SRC_PROFILE_PHOTOS_JS,
         "forum-reading.js" => SRC_FORUM_READING_JS,

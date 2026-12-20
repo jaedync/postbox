@@ -177,6 +177,24 @@ async fn history_loss_is_visible_without_discarding_the_remaining_replay() {
 }
 
 #[tokio::test]
+async fn a_browser_stream_can_ask_for_visible_heartbeats() {
+    let hub = Hub::new();
+    // Keepalive comments never reach EventSource listeners, so a page cannot see them.
+    let mut beating = hub.stream("/api/events?heartbeat=true", None).await;
+    let beat = frame(&mut beating).await;
+    assert!(beat.contains("event: heartbeat\n"), "{beat}");
+    assert!(!beat.contains("id:"), "a heartbeat must not move Last-Event-ID: {beat}");
+    hub.publish(1);
+    assert!(frame(&mut beating).await.contains("id: 1\n"));
+
+    let mut quiet = hub.stream("/api/events?since=1", None).await;
+    assert!(
+        timeout(Duration::from_millis(200), quiet.next()).await.is_err(),
+        "streams without the opt-in keep the old frames"
+    );
+}
+
+#[tokio::test]
 async fn idle_sse_disconnect_releases_its_ask_watcher_without_another_publication() {
     let hub = Hub::new();
     let stream = hub.stream("/api/events?ask_id=idle", None).await;
