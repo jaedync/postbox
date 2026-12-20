@@ -34,12 +34,40 @@ fn config_rejects_incomplete_and_mismatched_keys() {
         ("owner", "", &public, &secret),
         ("owner", "mailto:invalid", &public, &secret),
         ("owner", "mailto:a@example.org\r\n", &public, &secret),
+        ("owner", "http://example.org/contact", &public, &secret),
+        ("owner", "https:example.org", &public, &secret),
+        ("owner", "https://", &public, &secret),
+        ("owner", "https:///contact", &public, &secret),
+        ("owner", "https://:443/contact", &public, &secret),
+        ("owner", "https://example.org:99999/", &public, &secret),
+        ("owner", "https://user@example.org/", &public, &secret),
+        ("owner", "https://@example.org/", &public, &secret),
+        ("owner", "https://user:info@example.org/", &public, &secret),
+        ("owner", "https://example.org\\other", &public, &secret),
+        ("owner", "https://example.org/\r\n", &public, &secret),
+        ("owner", "https://exa\tmple.org/", &public, &secret),
+        ("owner", "https://example.org/a b", &public, &secret),
+        ("owner", &format!("https://example.org/{}", "a".repeat(237)), &public, &secret),
         ("owner", SUBJECT, "", &secret),
         ("owner", SUBJECT, &public, ""),
         ("owner", SUBJECT, &public, "not-a-key"),
         ("owner", SUBJECT, &public_key(&ES256KeyPair::generate()), &secret),
     ] {
         assert!(ConfigKeys::parse(owner, subject, key, scalar).is_none());
+    }
+}
+
+#[test]
+fn https_contact_is_a_valid_vapid_subject() {
+    let pair = ES256KeyPair::generate();
+    let secret = B64::encode_string(&pair.to_bytes());
+    for subject in [
+        "https://example.org",
+        "https://example.org:8443/contact",
+        &format!("https://example.org/{}", "a".repeat(236)),
+    ] {
+        let keys = ConfigKeys::parse("owner", subject, &public_key(&pair), &secret).unwrap();
+        assert_eq!(keys.subject, subject);
     }
 }
 

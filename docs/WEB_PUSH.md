@@ -17,7 +17,11 @@ Set these variables only in the server environment:
 | `POSTBOX_PUSH_PRINCIPAL` | The human principal ID that receives requests. Password login uses `owner`. |
 | `POSTBOX_VAPID_PUBLIC_KEY` | The 65-byte uncompressed public point in base64url without padding. |
 | `POSTBOX_VAPID_PRIVATE_KEY` | The 32-byte private scalar in base64url without padding. |
-| `POSTBOX_VAPID_SUBJECT` | A `mailto:` URI for the operator. The push provider can see this address. |
+| `POSTBOX_VAPID_SUBJECT` | A `mailto:` or `https://` contact URI for the operator. The push provider can see this URI. |
+
+Use an HTTPS contact page to keep your email address private.
+Include a host, but no user information, in the HTTPS URL.
+Use at most 256 ASCII bytes for the subject. Do not include spaces or control characters.
 
 Keep the private key out of logs, command lines and source control.
 Protect the SQLite database and backups. They contain private subscription endpoints and authentication keys.

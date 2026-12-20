@@ -63,11 +63,21 @@ pub(crate) struct ConfigKeys {
 }
 
 fn valid_subject(subject: &str) -> bool {
+    if subject.len() > 256 || !subject.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    if let Some(rest) = subject.strip_prefix("https://") {
+        // Check the original authority too: URL parsing repairs missing hosts,
+        // backslashes and empty user info before it exposes the components.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        return !authority.is_empty()
+            && !authority.contains('@')
+            && !rest.contains('\\')
+            && reqwest::Url::parse(subject).is_ok_and(|url| url.has_host());
+    }
     let Some(address) = subject.strip_prefix("mailto:") else { return false };
     let Some((local, domain)) = address.split_once('@') else { return false };
-    subject.len() <= 256
-        && subject.bytes().all(|b| b.is_ascii_graphic())
-        && !local.is_empty()
+    !local.is_empty()
         && !domain.contains('@')
         && domain.contains('.')
         && !domain.starts_with('.')
