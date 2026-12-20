@@ -1493,8 +1493,10 @@ export function parseHashDeepLink(hash) {
   // Any other thread or artifact address (a query, an encoded or doubled slash, a
   // trailing slash, another case) is a broken link, never plain Mail. A page anchor
   // such as #thread-intro or #artifacts stays an anchor.
-  // A '%' left after the route name is a broken escape at the boundary, still a route.
-  if (/^#\/*(?:thread|artifact)(?=[/?#%]|$)/i.test(decodeHash(trimmed))) return { kind: 'malformed' };
+  // The route name ends at any character that cannot continue a word: a broken
+  // escape ('%'), a decoded space or dot, a slash. #threads and #thread-intro stay anchors.
+  const route = /^#\/*(?:thread|artifact)(?![A-Za-z0-9_-])/i;
+  if (route.test(trimmed) || route.test(decodeHash(trimmed))) return { kind: 'malformed' };
   return null;
 }
 

@@ -1596,14 +1596,15 @@ test('malformed thread and artifact routes do not fall through to Mail or a quer
     '#/thread?id=missing', '#/artifact?id=missing', '#/thread%2Fmissing', '#/artifact%2Fmissing', '#thread/t-1/', '#/THREAD/t-1',
     '#%2Fthread%2Ft-1', '#%2Fartifact%2Fa-1', '#//thread/t-1/post/p-1', '#//artifact/a-1', '#///thread/t-1',
     '#%2Fthread%2Ft-1%2', '#/artifact%2Fa-1%ff', '#%2fTHREAD%2ft-1%zz',
-    '#%2Fthread%2', '#%2Fartifact%2GART', '#/%74hread%ZZ/t-1', '#/thread%ff/t-1', '#%252Fthread%252Ft-1']) {
+    '#%2Fthread%2', '#%2Fartifact%2GART', '#/%74hread%ZZ/t-1', '#/thread%ff/t-1', '#%252Fthread%252Ft-1',
+    '#%2Fthread%2001a2', '#/artifact%2001a2', '#/thread%20/t-1', '#/artifact%20/a-1', '#/thread.t-1']) {
     assert.deepEqual(parseHashDeepLink(hash), { kind: 'malformed' });
     assert.deepEqual(parseDeepLinkLocation('?artifact=valid', hash), { kind: 'malformed' });
   }
 });
 
 test('page anchors that only start with a route name stay plain anchors', () => {
-  for (const hash of ['#thread-intro', '#artifacts', '#forum-stream', '#reply-text']) assert.equal(parseHashDeepLink(hash), null, hash);
+  for (const hash of ['#thread-intro', '#artifacts', '#forum-stream', '#reply-text', '#threads', '#thread_notes', '#artifact2']) assert.equal(parseHashDeepLink(hash), null, hash);
 });
 
 test('a command result releases only the visit that started it', () => {

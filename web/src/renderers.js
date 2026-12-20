@@ -1886,7 +1886,9 @@ export function renderHtmlArtifact(artifact, { theme, onTitle } = {}) {
       let entry = null;
       try {
         const key = window.navigation?.currentEntry?.key;
-        history.pushState({ ...history.state, htmlFullView: true }, '');
+        // No app entry key (app.js ENTRY_KEY): once the modal closes, a history move
+        // into this entry is a move like any other and starts a visit for its address.
+        history.pushState({ ...history.state, htmlFullView: true, postboxEntry: null }, '');
         entry = { key };
         window.addEventListener('popstate', back, { once: true });
       } catch (error) {

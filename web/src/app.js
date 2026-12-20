@@ -69,7 +69,8 @@ import {
   viewportForWidth,
   visibleThreads,
 } from "./state.js";
-import { initPush, listenForNotificationClicks, mountPushSettings } from "./push.js";
+import { initPush, mountPushSettings } from "./push.js";
+import { forgetOtherNotificationClick } from "./notification-clicks.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
@@ -269,7 +270,8 @@ const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
 const uiVersion = createUiVersionController({
   demoMode,
-  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document),
+  // A reload would drop a held link, after which the default row can be read.
+  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) || unresolvedLink(),
   onUpdatePending: () => {
     dispatch({
       type: "NOTICE_INFO",
@@ -1553,6 +1555,7 @@ async function runBulkCommand(ids, action) {
     await runTrashThreads(targets);
     return;
   }
+  const route = routeSeq;
   let okCount = 0;
   let lastError = null;
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
@@ -1567,6 +1570,7 @@ async function runBulkCommand(ids, action) {
         id,
         state: nextState,
         approval: res?.next?.approval,
+        keepVisit: route !== routeSeq,
       });
       okCount += 1;
     } catch (err) {
@@ -1587,6 +1591,7 @@ async function runTrashThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
+  const route = routeSeq;
   const trashedIds = [];
   let lastError = null;
 
@@ -1611,6 +1616,8 @@ async function runTrashThreads(ids) {
         id,
         trashed_at: res?.trashed_at,
         purge_at: res?.purge_at,
+        // A newer visit (Back to a post, a link) keeps its address and state.
+        keepVisit: route !== routeSeq,
       });
       trashedIds.push(id);
     } catch (err) {
@@ -1661,6 +1668,7 @@ async function runRestoreThreads(ids) {
 
 async function runPurgeThread(id) {
   const visit = readerActing(id);
+  const route = routeSeq;
   try {
     try {
       await api.purgeThread(id);
@@ -1670,7 +1678,7 @@ async function runPurgeThread(id) {
     }
     readerActed(id, true, visit);
     pendingPurgeId = null;
-    dispatch({ type: "THREAD_PURGED", id });
+    dispatch({ type: "THREAD_PURGED", id, keepVisit: route !== routeSeq });
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });
   } catch (err) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Permanent delete failed." });
@@ -5115,9 +5123,17 @@ function routeLocation({ force = false } = {}) {
   if (!force && isRoutedEntry()) return;
   markRouted();
   routeSeq++;
-  if (linkNotice && state.notice.text === linkNotice) dispatch({ type: 'NOTICE_CLEAR' });
+  forgetOtherNotificationClick();
+  const oldNotice = linkNotice;
   linkNotice = null;
   leavePost(false);
+  routeAddress();
+  // Clear the old link error only after the route has started its hold: the
+  // render that a notice change causes can read the selected row.
+  if (oldNotice && !linkNotice && state.notice.text === oldNotice) dispatch({ type: 'NOTICE_CLEAR' });
+}
+
+function routeAddress() {
   const hash = window.location.hash;
   // The startup order: a hash link, then an artifact query, then a Mail filter.
   const hashLink = isPostAddress(hash) || parseHashDeepLink(hash);
@@ -5134,17 +5150,18 @@ function routeLocation({ force = false } = {}) {
     dispatch({ type: 'NAVIGATE_MAIL', filter, fromHistory: true });
     return;
   }
-  if (unresolvedLink()) failDeepLink();
-  else if (!hash && (state.view.tag === 'Artifact' || state.view.tag === 'Thread')) dispatch({ type: 'CLOSE_OR_BACK' });
-  // The app saves Inbox as the bare address (rememberMailFilter).
-  else if (!hash && state.view.tag === 'Mail' && state.view.filter !== 'inbox') {
+  // The app saves Inbox as the bare address (rememberMailFilter). A held link stays
+  // held (NAVIGATE_MAIL from history keeps Held).
+  if (!hash && state.view.tag === 'Mail' && state.view.filter !== 'inbox') {
     dispatch({ type: 'NAVIGATE_MAIL', filter: 'inbox', fromHistory: true });
-  }
+  } else if (unresolvedLink()) failDeepLink();
+  else if (!hash && (state.view.tag === 'Artifact' || state.view.tag === 'Thread')) dispatch({ type: 'CLOSE_OR_BACK' });
 }
 window.addEventListener("hashchange", () => routeLocation());
 window.addEventListener("popstate", () => routeLocation());
+// first-paint.js sends this for a notification click on the address that is open.
+window.addEventListener("postbox-reopen", () => routeLocation({ force: true }));
 
-if (!demoMode) listenForNotificationClicks({ reopen: () => routeLocation({ force: true }) });
 
 function followLatest(stream) {
   if (stream === mountedDetail?.stream && postLink.tag === 'Linked') leavePost();

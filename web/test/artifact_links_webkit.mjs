@@ -243,7 +243,7 @@ test('link hold rejects malformed routes on cold load and hash changes', async t
   await page.setViewportSize(desktop);
   await page.locator('.is-split .thread-row').first().waitFor();
   await checkHeld(page, writes);
-  for (const hash of ['#/artifact/', '#/thread/', '#/artifact/garbled%20id', '#%2Fthread%2', '#/thread%ff/' + id]) {
+  for (const hash of ['#/artifact/', '#/thread/', '#/artifact/garbled%20id', '#%2Fthread%2', '#/thread%ff/' + id, '#/thread%20/' + id]) {
     await page.locator('.notice-bar.is-error .notice-dismiss').click();
     await visit(page, hash);
     await page.locator('.notice-bar.is-error').waitFor();
@@ -502,10 +502,14 @@ test('Back to an artifact query with a Mail filter address opens the artifact, a
   assert.ok(await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).count() > 0, 'Back shows the gallery again');
 });
 
-test('Forward to the Inbox address shows Inbox', async t => {
+for (const held of [false, true]) test(`Forward to the Inbox address shows Inbox${held ? ' while a link is held' : ''}`, async t => {
   const page = await newPage(t);
   const { origin, password } = await fixture(t);
   await signIn(page, origin, password, phone);
+  if (held) {
+    await visit(page, '#/thread/');
+    await page.getByText('Invalid link.').waitFor();
+  }
   await visit(page, '#/mail/all');
   await page.locator('[data-mail-filter="all"][aria-selected="true"]').waitFor();
   await visit(page, '#/mail/inbox');
@@ -530,12 +534,12 @@ test('a valid link clears the notice of an earlier invalid link', async t => {
   assert.equal(await page.getByText('Invalid link.').count(), 0);
 });
 
-test('an old Snooze result does not cancel a newer post visit to the same thread', async t => {
+for (const keys of [['s'], ['x', 's']]) test(`an old Snooze result (${keys.join(' then ')}) does not cancel a newer post visit to the same thread`, async t => {
   const page = await newPage(t);
   const { origin, password, id, api } = await fixture(t);
   const first = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'First post.' });
   const firstId = first.id ?? first.message?.id;
-  await signIn(page, origin, password, phone);
+  await signIn(page, origin, password, keys.length === 1 ? phone : desktop);
   const reads = [];
   page.on('request', req => {
     if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(req.postDataJSON()?.last_read_message_id);
@@ -553,7 +557,7 @@ test('an old Snooze result does not cancel a newer post visit to the same thread
     await route.fulfill({ response });
   }, { times: 1 });
   const release = await holdLists(page);
-  await page.keyboard.press('s');
+  for (const key of keys) await page.keyboard.press(key);
   await snoozed.promise;
   const second = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'Second post.' });
   const secondId = second.id ?? second.message?.id;
@@ -565,6 +569,149 @@ test('an old Snooze result does not cancel a newer post visit to the same thread
   await page.waitForTimeout(1500);
   assert.ok(!reads.includes(secondId), 'the second post is not read: ' + JSON.stringify(reads));
   assert.equal(await page.locator(`.linked-post[data-message-id="${firstId}"]`).count(), 1, 'the visited post stays highlighted');
+});
+
+test('a notification click before the app module runs opens its thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const gate = Promise.withResolvers();
+  await page.route(url => url.pathname.endsWith('.css'), async route => { await gate.promise; await route.continue(); });
+  const styled = page.waitForRequest(req => new URL(req.url()).pathname.endsWith('.css'));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await styled;
+  await notify(page, other);
+  gate.resolve();
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+});
+
+test('a notification click during a reload opens its thread in the new document', async t => {
+  const page = await newPage(t);
+  const { origin, password, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route(url => url.pathname === '/', async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    held.resolve();
+    await gate.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.evaluate(() => { setTimeout(() => location.reload(), 0); });
+  await held.promise;
+  await notify(page, other);
+  gate.resolve();
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+});
+
+test('a link that clears an old link error starts its hold before the next render', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const shown = await page.locator('.thread-detail').first().getAttribute('data-thread-id');
+  const [target, fallback] = shown === other ? [id, other] : [other, id];
+  await visit(page, '#/thread/');
+  await page.getByText('Invalid link.').waitFor();
+  const failRead = url => url.pathname === `/api/threads/${fallback}/read`;
+  await page.route(failRead, route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' }));
+  await api('/api/threads/' + fallback + '/messages', { kind: 'message', body: 'News on the other request.' });
+  await page.locator('[data-mail-filter="inbox"]').click();
+  await page.waitForTimeout(1500);
+  await page.unroute(failRead);
+  const writes = recordWrites(page);
+  await notify(page, target);
+  await page.locator(`.thread-detail[data-thread-id="${target}"]`).waitFor();
+  await page.waitForTimeout(800);
+  assert.deepEqual(writes.filter(w => w.includes(fallback)), [], 'the earlier default row is not read');
+});
+
+test('Forward into an old HTML full view entry starts a link visit', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const { id: html } = await api('/api/threads', { slug: 'page', title: 'A page request' });
+  await api(`/api/threads/${html}/command`, { action: 'claim' });
+  await api('/api/artifacts', { title: 'Page', kind: 'html', thread_id: html, body: '<h1>Page</h1><p>Body text.</p>' });
+  await api(`/api/threads/${html}/command`, { action: 'ask_human' });
+  await signIn(page, origin, password);
+  await visit(page, `#/thread/${html}`);
+  await page.locator(`.thread-detail[data-thread-id="${html}"]`).waitFor();
+  await page.getByRole('button', { name: 'Open full view' }).click();
+  await page.getByRole('button', { name: 'Close full view' }).waitFor();
+  await page.goBack();
+  await page.getByRole('button', { name: 'Open full view' }).waitFor();
+  await page.waitForTimeout(500);
+  await page.keyboard.press('Delete');
+  await page.getByText('Moved to Trash.').first().waitFor();
+  await page.waitForTimeout(800);
+  const writes = recordWrites(page);
+  await page.goForward();
+  await page.waitForTimeout(1500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the next row is not read or trashed');
+});
+
+test('an automatic UI update waits while a link is held', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  await visit(page, '#/thread/');
+  await page.getByText('Invalid link.').waitFor();
+  await page.goBack();
+  await page.waitForTimeout(800);
+  await page.route(url => url.pathname === '/api/threads', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
+  });
+  const writes = recordWrites(page);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(4000);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
+});
+
+test('an old Trash result keeps a newer failed post address', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  const first = await api('/api/threads/' + other + '/messages', { kind: 'message', body: 'First post.' });
+  const post = `#/thread/${other}/post/${first.id ?? first.message?.id}`;
+  await signIn(page, origin, password);
+  await visit(page, post);
+  await page.locator('.linked-post').waitFor();
+  await visit(page, `#/thread/${other}`);
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+  await page.waitForTimeout(800);
+  const gate = Promise.withResolvers(), done = Promise.withResolvers();
+  await page.route(`**/api/threads/${other}/trash`, async route => {
+    const response = await route.fetch();
+    done.resolve();
+    await gate.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.keyboard.press('Delete');
+  await done.promise;
+  await page.goBack();
+  await page.getByText('Post unavailable.').waitFor();
+  gate.resolve();
+  await page.waitForTimeout(1500);
+  assert.equal(new URL(page.url()).hash, post, 'the failed post address stays');
+  const writes = recordWrites(page);
+  await page.reload();
+  await page.waitForTimeout(2500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
 });
 
 test('an old timeline failure does not cancel a newer post visit in the same thread', async t => {

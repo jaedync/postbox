@@ -36,6 +36,7 @@ const SW_JS: &str = include_str!("../../../web/sw.js");
 const SRC_APP_JS: &str = include_str!("../../../web/src/app.js");
 const SRC_DECISIONS_JS: &str = include_str!("../../../web/src/decisions.js");
 const SRC_PUSH_JS: &str = include_str!("../../../web/src/push.js");
+const SRC_NOTIFICATION_CLICKS_JS: &str = include_str!("../../../web/src/notification-clicks.js");
 const SRC_API_JS: &str = include_str!("../../../web/src/api.js");
 const SRC_STATE_JS: &str = include_str!("../../../web/src/state.js");
 const SRC_RENDERERS_JS: &str = include_str!("../../../web/src/renderers.js");
@@ -75,6 +76,7 @@ pub fn ui_version() -> &'static str {
             SRC_APP_JS,
             SRC_DECISIONS_JS,
             SRC_PUSH_JS,
+            SRC_NOTIFICATION_CLICKS_JS,
             SW_JS,
             SRC_API_JS,
             SRC_STATE_JS,
@@ -358,6 +360,7 @@ async fn src_js(
         "app.js" => SRC_APP_JS,
         "decisions.js" => SRC_DECISIONS_JS,
         "push.js" => SRC_PUSH_JS,
+        "notification-clicks.js" => SRC_NOTIFICATION_CLICKS_JS,
         "api.js" => SRC_API_JS,
         "state.js" => SRC_STATE_JS,
         "renderers.js" => SRC_RENDERERS_JS,

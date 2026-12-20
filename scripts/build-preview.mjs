@@ -74,7 +74,9 @@ function offlineSource(name, source) {
     case "app.js": return offlineApp(source);
     case "api.js": return offlineApi(source);
     case "push.js":
-      return "export function initPush() {} export function listenForNotificationClicks() {} export function mountPushSettings() {}";
+      return "export function initPush() {} export function mountPushSettings() {}";
+    case "notification-clicks.js":
+      return "export function forgetOtherNotificationClick() {}";
     case "calm.js":
       source = replace(source, 'paintingBaseUrl = "/paintings"', 'paintingBaseUrl = ""');
       // Use the normal no-art fallback. Do not fetch or bundle the museum catalog.

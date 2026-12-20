@@ -248,16 +248,6 @@
 
   <script>
     (function () {
-      // A notification click can reach this page. Keep its thread in the address:
-      // sign-in reloads this URL, and the app opens the thread as a link.
-      if (navigator.serviceWorker) {
-        navigator.serviceWorker.addEventListener("message", function (ev) {
-          var d = ev.data;
-          if (ev.origin !== window.location.origin || !d || d.type !== "postbox:open-thread") return;
-          if (typeof d.threadId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(d.threadId)) return;
-          window.location.hash = "#thread/" + d.threadId;
-        });
-      }
       var form = document.getElementById("signin-form");
       var input = document.getElementById("password-input");
       var btn = document.getElementById("signin-btn");

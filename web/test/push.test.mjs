@@ -360,29 +360,18 @@ test("existing tab receives validated clicks without reloading a draft; worker r
   const { controller, click } = await mount(f);
   await click();
   f.calls.length = 0;
-  let focused = 0, reopened = 0;
-  const refresh = f.events.message;
-  const { listenForNotificationClicks } = await import("../src/push.js");
-  listenForNotificationClicks({ env: f.env, reopen: () => reopened++ });
-  const route = f.events.message;
+  let focused = 0;
+  const posted = [];
   const w = worker([{
     url: `${origin}/`,
-    postMessage(data) { refresh({ origin, data }); route({ origin, data }); },
+    // first-paint.js routes the click (first-paint.test.mjs); push.js only refreshes.
+    postMessage(data) { posted.push(data); f.events.message({ origin, data }); },
     async focus() { focused++; },
   }]);
   await w.push({ thread_id: "t_3" });
-  const shown = { ...[...w.visible.values()][0], close() {} };
-  await w.send("notificationclick", { notification: shown });
+  await w.send("notificationclick", { notification: { ...[...w.visible.values()][0], close() {} } });
   assert.equal(focused, 1);
-  assert.equal(f.env.location.hash, "#thread/t_3");
-  assert.equal(reopened, 0);
-  // A second click for the open address starts a new visit; it fires no hashchange.
-  await w.send("notificationclick", { notification: shown });
-  assert.equal(reopened, 1);
-  route({ origin: "https://other.example", data: { type: "postbox:open-thread", threadId: "t_4" } });
-  route({ origin, data: { type: "postbox:open-thread", threadId: "../t_4" } });
-  assert.equal(f.env.location.hash, "#thread/t_3");
-  assert.equal(reopened, 1);
+  assert.equal(JSON.stringify(posted), JSON.stringify([{ type: "postbox:open-thread", threadId: "t_3" }]));
   assert.deepEqual(w.opened, []);
   await w.send("pushsubscriptionchange");
   await controller.ready;
