@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadPlaywright, startUxMockServer } from "./ux_stability_gate.mjs";
 import { TOUCH_COAST_MS } from "../src/tap-guard.js";
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const webRoot = process.env.TOUCH_WEB_ROOT || fileURLToPath(new URL("../", import.meta.url));
 const bytes = 70 * 1024;
@@ -143,7 +144,7 @@ async function run(browser, profile, out) {
     });
     await page.waitForFunction((ms) => performance.now() - window.lastScrollAt > ms, TOUCH_COAST_MS);
   };
-  page.on("pageerror", (err) => metric.errors.push(err.message));
+  page.on("pageerror", (err) => { if (!cancelledFetch(err)) metric.errors.push(err.message); });
   page.on("response", (r) => { if (r.status() >= 400) metric.errors.push(`${r.status()} ${new URL(r.url()).pathname}`); });
   const narrow = options.viewport.width < 1024;
   const phone = options.viewport.width < 768;

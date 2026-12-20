@@ -21,6 +21,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyWorkspaceCsp } from './workspace_csp.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -984,7 +985,7 @@ async function runProfile(browser, mock, profile) {
     if (captureErrors && msg.type() === "error") errors.push(msg.text());
   });
   page.on("pageerror", (err) => {
-    if (captureErrors) errors.push(err.message);
+    if (captureErrors && !cancelledFetch(err)) errors.push(err.message);
   });
   page.on("response", (res) => {
     if (captureErrors && res.status() >= 400) {

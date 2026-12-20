@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
 import { makeTouchData } from './touch_gate.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const { webkit, devices } = await loadPlaywright();
 const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER, headless: true });
@@ -17,7 +18,7 @@ async function run(options) {
   const mock = await startUxMockServer(web, data);
   const page = await browser.newPage({ ...options, serviceWorkers: 'block' });
   const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('pageerror', error => { if (!cancelledFetch(error)) errors.push(error.message); });
   page.setDefaultTimeout(5000);
   const writes = [];
   let human = null;

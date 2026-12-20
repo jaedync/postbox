@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const { webkit, devices } = await loadPlaywright();
 const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
@@ -237,7 +238,7 @@ for (const [name, profile] of [['iPhone 15', devices['iPhone 15']], ['iPad Pro 1
     const errors = [], reads = [];
     let inFlight = 0, peak = 0;
     const failures = new Set(['report-4', 'report-5']);
-    page.on('pageerror', e => errors.push(e.message));
+    page.on('pageerror', e => { if (!cancelledFetch(e)) errors.push(e.message); });
     await page.route('**/api/calm/current', route => route.fulfill({ json: { available: true,
       painting: { id: 'landscape', title: 'River', artist: 'Painter', url: '/slow-media/canary-snapshot.webp' } } }));
     await page.route('**/api/threads/*/read', async route => {

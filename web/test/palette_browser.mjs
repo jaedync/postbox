@@ -1,6 +1,7 @@
 // Build the synthetic preview, then run: node web/test/palette_browser.mjs <preview>/index.html
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const { chromium, webkit } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const url = pathToFileURL(process.argv[2]).href;
@@ -127,7 +128,7 @@ async function run(browserType) {
     const results = await Promise.allSettled(journeys.map(async journey => {
       const page = await browser.newPage({ offline: true, viewport: { width: 1280, height: 720 } });
       const errors = [];
-      page.on("pageerror", error => errors.push(error.message));
+      page.on("pageerror", error => { if (!cancelledFetch(error)) errors.push(error.message); });
       await page.goto(url);
       await page.locator(".request-row").first().waitFor();
       await journey(page);

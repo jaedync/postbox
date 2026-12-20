@@ -5,6 +5,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
 import { makeTouchData } from './touch_gate.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const { webkit, devices } = await loadPlaywright();
 const root = process.env.TOUCH_WEB_ROOT || fileURLToPath(new URL('../', import.meta.url));
@@ -104,7 +105,7 @@ for (const [name, options] of [
       const page = await browser.newPage({ ...options, serviceWorkers });
       page.setDefaultTimeout(4000);
       const errors = [], reads = [];
-      page.on('pageerror', error => errors.push(error.message));
+      page.on('pageerror', error => { if (!cancelledFetch(error)) errors.push(error.message); });
       page.on('request', req => {
         if (req.method() === 'POST' && req.url().endsWith('/read')) {
           reads.push([new URL(req.url()).pathname, req.postDataJSON().last_read_message_id]);

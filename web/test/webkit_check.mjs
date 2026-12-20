@@ -18,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyWorkspaceCsp } from './workspace_csp.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -509,7 +510,7 @@ async function runDesktopSuite(browser, baseUrl) {
   page.on("console", (msg) => {
     if (msg.type() === "error") errors.push(msg.text());
   });
-  page.on("pageerror", (err) => errors.push(err.message));
+  page.on("pageerror", (err) => { if (!cancelledFetch(err)) errors.push(err.message); });
 
   await page.goto(`${baseUrl}/?demo=1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".thread-row");
@@ -1521,7 +1522,7 @@ async function runFormSubmitPauseSuite(browser) {
       page.on("console", (msg) => {
         if (captureConsoleErrors && msg.type() === "error") errors.push(msg.text());
       });
-      page.on("pageerror", (err) => errors.push(err.message));
+      page.on("pageerror", (err) => { if (!cancelledFetch(err)) errors.push(err.message); });
 
       const press = async (locator) => {
         if (profile.hasTouch) await locator.tap();

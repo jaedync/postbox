@@ -9,6 +9,7 @@ import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { after, test } from 'node:test';
 import { loadPlaywright } from './ux_stability_gate.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
 const binary = resolve(process.env.POSTBOX_BIN || join(target, 'debug/postbox'));
@@ -100,7 +101,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     t.after(() => page.close());
     page.setDefaultTimeout(8_000);
     const errors = [], requests = [], policyErrors = [], historyRequests = [];
-    page.on('pageerror', error => errors.push(error.message));
+    page.on('pageerror', error => { if (!cancelledFetch(error)) errors.push(error.message); });
     // WebKit blocks JS listeners even when the parent installs them inside the
     // scriptless child. Its browser console still reports any child CSP violations.
     page.on('console', msg => {

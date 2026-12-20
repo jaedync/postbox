@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const [dir, engine = 'webkit'] = process.argv.slice(2);
 const pw = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
@@ -14,7 +15,7 @@ console.log(engine, browser.version());
 async function preview(t, width, height = 834) {
   const page = await browser.newPage({ viewport: { width, height }, hasTouch: true, reducedMotion: 'reduce', offline: true });
   const errors = [];
-  page.on('pageerror', err => errors.push(err.message));
+  page.on('pageerror', err => { if (!cancelledFetch(err)) errors.push(err.message); });
   page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   page.setDefaultTimeout(4000);

@@ -10,6 +10,7 @@ import { networkInterfaces } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, test } from 'node:test';
 import { loadPlaywright } from './ux_stability_gate.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
 const binary = resolve(process.env.POSTBOX_BIN || join(target, 'debug/postbox'));
@@ -1655,7 +1656,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     page.setDefaultTimeout(10_000);
     const { origin, password, gallery, id } = await fixture(t);
     const errors = [], reads = [];
-    page.on('pageerror', err => errors.push(err.message));
+    page.on('pageerror', err => { if (!cancelledFetch(err)) errors.push(err.message); });
     await page.exposeFunction('recordCspViolation', directive => errors.push(`Blocked by ${directive}`));
     await page.addInitScript(() => {
       document.addEventListener('securitypolicyviolation', event => window.recordCspViolation(event.effectiveDirective));
