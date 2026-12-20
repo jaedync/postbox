@@ -102,6 +102,175 @@ async function newPage(t) {
   return page;
 }
 
+const phone = { width: 390, height: 844 };
+const desktop = { width: 1440, height: 1400 };
+const missingId = '01a20000-0000-7000-8000-000000000009';
+const visit = (page, hash) => page.evaluate(value => new Promise(resolve => {
+  window.addEventListener('hashchange', () => resolve(), { once: true });
+  location.hash = value;
+}), hash);
+
+async function whilePending(page, hash, pattern, run) {
+  const gate = Promise.withResolvers();
+  await page.route(pattern, async route => { await gate.promise; await route.continue(); }, { times: 1 });
+  const requested = page.waitForRequest(pattern);
+  await visit(page, hash);
+  const req = await requested;
+  try {
+    await run();
+  } finally {
+    gate.resolve();
+    await (await req.response()).finished();
+  }
+}
+
+async function checkHeld(page, writes) {
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('s');
+  const exposed = await page.locator([
+    '.thread-row.is-selected', '.thread-row-main[aria-current="true"]', '.thread-detail[data-thread-id]',
+    '.thread-tools', '.postbox-form', '.forum-composer', '.reaction-picker', '.trash-row-controls',
+    '.forum-topic-row.is-selected', '.agents-stage',
+  ].join(',')).evaluateAll(nodes => nodes.map(node => node.className));
+  assert.deepEqual(exposed, [], 'no selected row, topic, form or thread controls');
+  assert.deepEqual(writes, [], 'no unchosen thread was read or changed');
+}
+
+test('link hold removes the old Mail controls before the first GET finishes and after Back', async t => {
+  const page = await newPage(t);
+  const { origin, password, gallery } = await fixture(t);
+  await signIn(page, origin, password);
+  await page.locator('.thread-detail .postbox-form').waitFor();
+  const writes = recordWrites(page);
+  await whilePending(page, `#/artifact/${gallery.id}`, `**/api/artifacts/${gallery.id}`, async () => {
+    await checkHeld(page, writes);
+    await page.goBack();
+    await checkHeld(page, writes);
+  });
+  await checkHeld(page, writes);
+  await page.locator('.thread-row-main').click();
+  await page.locator('.postbox-form').waitFor();
+});
+
+test('link hold hides Mail while a post needs a thread outside the list', async t => {
+  const page = await newPage(t);
+  const { origin, password } = await fixture(t);
+  await signIn(page, origin, password);
+  await page.locator('.thread-detail .postbox-form').waitFor();
+  const writes = recordWrites(page);
+  await whilePending(page, `#/thread/${missingId}/post/missing`, `**/api/threads/${missingId}`,
+    () => checkHeld(page, writes));
+  await page.getByText('Post unavailable.').waitFor();
+  await checkHeld(page, writes);
+});
+
+test('link hold survives a rejected Search hit and Escape before a live list update', async t => {
+  const page = await newPage(t);
+  const { origin, password, api, id, unread } = await fixture(t);
+  await api(`/api/threads/${id}/messages`, { kind: 'comment', body: 'Still unread' });
+  await signIn(page, origin, password, phone);
+  const writes = recordWrites(page);
+  await visit(page, `#/artifact/${missingId}`);
+  await page.getByText(/not found/i).first().waitFor();
+  await page.setViewportSize(desktop);
+  const gate = Promise.withResolvers();
+  await page.route('**/api/threads', async route => { await gate.promise; await route.continue(); });
+  try {
+    await api('/api/threads', { slug: 'unlisted', title: 'Unlisted destination' });
+    await page.locator('#header-search-btn').click();
+    await page.locator('.search-form input').fill('Unlisted');
+    await page.locator('.search-form button').click();
+    const hit = page.locator('button.search-hit').filter({ hasText: 'Unlisted destination' });
+    await hit.click();
+    assert.ok(await hit.isVisible(), 'the list has not received the result yet');
+    await page.keyboard.press('Escape');
+    await page.locator('.thread-row-main').first().waitFor();
+    await checkHeld(page, writes);
+    assert.equal(await unread(), true);
+  } finally {
+    gate.resolve();
+  }
+});
+
+test('link hold leaves wide Agents without a default conversation until a topic click', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await api(`/api/threads/${id}/messages`, { kind: 'comment', body: 'A discussion' });
+  await signIn(page, origin, password, phone);
+  const writes = recordWrites(page);
+  await visit(page, `#/artifact/${missingId}`);
+  await page.getByText(/not found/i).first().waitFor();
+  await page.setViewportSize(desktop);
+  await page.locator('.notice-dismiss').click();
+  await page.locator('#nav-agents-btn').click();
+  const topic = page.locator(`.forum-topic-row[data-thread-id="${id}"]`);
+  await topic.waitFor();
+  await checkHeld(page, writes);
+  await topic.click();
+  await page.locator(`.agent-forum-stream[data-thread-id="${id}"] .reaction-trigger-btn`).first().waitFor();
+  await page.getByRole('button', { name: 'Follow', exact: true }).waitFor();
+});
+
+test('link hold rejects malformed routes on cold load and hash changes', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await api(`/api/threads/${id}/messages`, { kind: 'comment', body: 'Do not read' });
+  await signIn(page, origin, password, phone);
+  const writes = recordWrites(page);
+  await page.goto(`${origin}/#/thread/${missingId}/`);
+  await page.locator('html[data-startup="ready"]').waitFor();
+  await page.setViewportSize(desktop);
+  await page.locator('.is-split .thread-row').first().waitFor();
+  await checkHeld(page, writes);
+  for (const hash of ['#/artifact/', '#/thread/', '#/artifact/garbled%20id']) {
+    await page.locator('.notice-bar.is-error .notice-dismiss').click();
+    await visit(page, hash);
+    await page.locator('.notice-bar.is-error').waitFor();
+    await checkHeld(page, writes);
+  }
+});
+
+test('link hold survives Back to a Mail filter until the reader clicks that filter', async t => {
+  const page = await newPage(t);
+  const { origin, password, gallery } = await fixture(t);
+  await signIn(page, origin, password, phone);
+  const writes = recordWrites(page);
+  const all = page.locator('[data-mail-filter="all"]');
+  await all.click();
+  await whilePending(page, `#/artifact/${gallery.id}`, `**/api/artifacts/${gallery.id}`, async () => {
+    await page.goBack();
+    assert.equal(new URL(page.url()).hash, '#/mail/all');
+    await page.setViewportSize(desktop);
+    await page.locator('.is-split .thread-row').first().waitFor();
+    await checkHeld(page, writes);
+  });
+  await all.click();
+  await page.locator('.postbox-form').waitFor();
+});
+
+for (const kind of ['thread', 'artifact']) {
+  test(`Forward restores the ${kind} visit after Back to a linked post`, async t => {
+    const page = await newPage(t);
+    const { origin, password, api, form, id } = await fixture(t);
+    const other = await api('/api/threads', { slug: 'first', title: 'First thread' });
+    const message = await api(`/api/threads/${other.id}/messages`, { kind: 'comment', body: 'First post' });
+    await signIn(page, origin, password);
+    const post = `#/thread/${other.id}/post/${message.id}`;
+    const target = kind === 'thread' ? `#/thread/${id}` : `#/artifact/${form.id}`;
+    await visit(page, post);
+    await page.locator('.linked-post').waitFor();
+    await visit(page, target);
+    const formView = page.locator(`.thread-detail[data-thread-id="${id}"] .postbox-form`);
+    await formView.waitFor();
+    await page.goBack();
+    await page.locator('.linked-post').waitFor();
+    assert.equal(new URL(page.url()).hash, post);
+    await page.goForward();
+    assert.equal(new URL(page.url()).hash, target);
+    await formView.waitFor();
+  });
+}
+
 test('a failed link shows no thread or its controls until the reader chooses one', async t => {
   const page = await newPage(t);
   const { origin, password } = await fixture(t);
@@ -412,6 +581,11 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     const openThread = page.getByRole('link', { name: 'Open thread' });
     assert.equal(await openThread.getAttribute('href'), `#/thread/${id}`);
     await openThread.tap();
+    await page.locator('.postbox-form').waitFor();
+    await page.goBack();
+    await checkGallery(page, gallery);
+    await page.goForward();
+    assert.equal(new URL(page.url()).hash, `#/thread/${id}`);
     await page.locator('.postbox-form').waitFor();
     await page.goBack();
     await checkGallery(page, gallery);

@@ -317,6 +317,8 @@ const USER_NAV_ACTIONS = new Set([
   "OPEN_SETTINGS",
   "OPEN_THREAD",
   "SELECT_THREAD",
+  "MOVE_SELECTION",
+  "SELECT_AGENT_CONVERSATION",
 ]);
 
 function parseDeepLink() {
@@ -325,11 +327,13 @@ function parseDeepLink() {
     postLink = nextPostLink(postLink, { type: 'VISIT', target: parsePostHash(window.location.hash) });
     return null;
   }
-  return parseDeepLinkLocation(window.location.search, window.location.hash);
+  const link = parseDeepLinkLocation(window.location.search, window.location.hash);
+  if (!link && new URLSearchParams(window.location.search).has('artifact')) return { kind: 'malformed' };
+  return link;
 }
 
 function unresolvedLink() {
-  return pendingDeepLink != null || linkGuard.tag === 'Held' || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag);
+  return state.linkHold.tag !== 'None';
 }
 
 function rememberMailFilter(filter) {
@@ -365,7 +369,7 @@ function clearConsumedDeepLinkFromUrl() {
       url.searchParams.delete("artifact");
       changed = true;
     }
-    if (isPostAddress(url.hash) || /^#\/?(?:thread|artifact)\/[A-Za-z0-9_-]{1,128}$/.test(url.hash || "")) {
+    if (isPostAddress(url.hash) || parseHashDeepLink(url.hash)) {
       url.hash = "";
       changed = true;
     }
@@ -389,11 +393,7 @@ function leavePost(clearUrl = true) {
 function missingPost(target) {
   if (postLink.target !== target || postLink.tag === 'Missing') return;
   postLink = nextPostLink(postLink, { type: 'MISSING', target });
-  linkGuard = nextLinkGuard(linkGuard, 'LinkFailed');
-  // An older artifact visit was retired by this link; do not leave its loading view.
-  if (state.palette.tag === "Open") dispatch({ type: "PALETTE_CLOSE" });
-  if (state.view.tag === "Artifact") dispatch({ type: "CLOSE_OR_BACK" });
-  dispatch({ type: 'NOTICE_ERROR', text: POST_UNAVAILABLE });
+  failDeepLink(POST_UNAVAILABLE);
 }
 
 function syncLinkedPost(thread, resizing = false) {
@@ -408,16 +408,16 @@ function syncLinkedPost(thread, resizing = false) {
   if (!demoMode && !messagesLoadedFor.has(target.threadId)) return;
   if (!article || mountedDetail.isTrashed) return missingPost(target);
   postLink = nextPostLink(postLink, { type: 'REVEAL', target });
-  linkGuard = nextLinkGuard(linkGuard, 'LinkOpened');
-  syncMarkAllRead();
   revealPost(article);
+  if (tag === 'Opening') dispatch({ type: 'LINK_OPENED' });
   // The post can already be in place, so the reveal may fire no scroll event.
   queueMicrotask(markVisibleDiscussionRead);
 }
 
 function openLinkedThread(thread) {
-  // Selecting the default row first can send a read receipt for the wrong thread.
-  dispatch({ type: "OPEN_THREAD", id: thread.id, linkVisit: true });
+  dispatch({ type: 'OPEN_THREAD', id: thread.id, linkVisit: true });
+  if (activeThreadOf(state)?.id !== thread.id) return failDeepLink('Thread not found. It may have been deleted.');
+  dispatch({ type: 'LINK_OPENED' });
 }
 
 async function resolveThreadById(tid) {
@@ -428,7 +428,7 @@ async function resolveThreadById(tid) {
   if (thread) return thread;
   try {
     const fetched = await api.getThread(tid);
-    if (fetched?.id) {
+    if (fetched?.id === tid) {
       dispatch({ type: "THREAD_UPSERT", thread: fetched });
       return fetched;
     }
@@ -465,9 +465,10 @@ async function applyPendingDeepLink() {
   // Back can revisit the same URL while its earlier request is still in flight.
   if (deepLinkInFlight === target) return;
   deepLinkInFlight = target;
-  const epoch = linkGuard.epoch;
+  const visit = state.linkHold;
 
   try {
+    if (target.kind === 'malformed') return failDeepLink('Invalid link.');
     if (target.kind === "thread") {
       let thread = null;
       try {
@@ -487,8 +488,6 @@ async function applyPendingDeepLink() {
         return;
       }
       pendingDeepLink = null;
-      clearConsumedDeepLinkFromUrl();
-      linkGuard = nextLinkGuard(linkGuard, 'LinkOpened');
       openLinkedThread(thread);
       return;
     }
@@ -518,21 +517,11 @@ async function applyPendingDeepLink() {
       pendingDeepLink = null;
       dispatch({ type: "OPEN_ARTIFACT", id: target.id, requestId });
       const currentVisit = () => state.view.tag === "Artifact" && state.view.requestId === requestId &&
-        !pendingDeepLink && linkGuard.epoch === epoch && postLink.tag === 'Idle';
+        state.linkHold === visit;
       try {
         const normalized = await hydrateNormalizedArtifact(raw);
         if (!currentVisit()) return;
-        if (normalized?.id !== target.id) {
-          dispatch({
-            type: "ARTIFACT_FAILED",
-            id: target.id,
-            requestId,
-            error: "Artifact content is unavailable.",
-            status: 404,
-          });
-          clearConsumedDeepLinkFromUrl();
-          return;
-        }
+        if (normalized?.id !== target.id) return failDeepLink('Artifact content is unavailable.');
         // A summary can change during hydration. Use the thread reader only if it can show
         // this exact attachment now. Never replace a newer attachment in the shared cache.
         const matches = thread => thread.id === normalized.thread_id && thread.artifact_id === target.id &&
@@ -543,12 +532,11 @@ async function applyPendingDeepLink() {
           if (parent.artifact?.id !== target.id) {
             dispatch({ type: "THREAD_UPSERT", thread: { ...parent, artifact: normalized } });
           }
-          linkGuard = nextLinkGuard(linkGuard, 'LinkOpened');
           openLinkedThread(parent);
           return;
         }
-        linkGuard = nextLinkGuard(linkGuard, 'LinkOpened');
         dispatch({ type: "ARTIFACT_LOADED", id: target.id, requestId, artifact: normalized });
+        dispatch({ type: 'LINK_OPENED' });
       } catch (err) {
         if (!currentVisit()) return;
         if (err?.status === 401) {
@@ -556,14 +544,7 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        dispatch({
-          type: "ARTIFACT_FAILED",
-          id: target.id,
-          requestId,
-          error: describeDeepLinkError("artifact", err),
-          status: err?.status ?? null,
-        });
-        clearConsumedDeepLinkFromUrl();
+        failDeepLink(describeDeepLinkError('artifact', err));
       }
     }
   } finally {
@@ -969,54 +950,10 @@ function saveScrollForState(s, next) {
   }
 }
 
-// Reads and thread commands need a destination that the reader chose. While a link is
-// open or after it failed, the default selection is provisional (Held). Only a link
-// that opens its target or a reader choice makes it Free. A link start or failure also
-// starts a new epoch, which retires every older artifact visit (see currentVisit).
-// While Held, the split view shows no thread, so no control can act on the default row.
-// A reader choice also cancels a pending link (new epoch, no pending target).
-let linkGuard = { tag: pendingDeepLink || postLink.tag !== 'Idle' ? 'Held' : 'Free', epoch: 0 };
-function nextLinkGuard(guard, event) {
-  switch (event) {
-    case 'LinkStarted':
-    case 'LinkFailed':
-      return { tag: 'Held', epoch: guard.epoch + 1 };
-    case 'LinkOpened':
-      return { tag: 'Free', epoch: guard.epoch };
-    case 'ReaderChose':
-      return { tag: 'Free', epoch: guard.epoch + 1 };
-    default:
-      throw new Error('Unknown link guard event');
-  }
-}
-// Return to Mail so the list, j/k and Enter work. CLOSE_OR_BACK closes overlays
-// first, so close the palette, then repeat it until the view is Mail.
-function returnToMail() {
-  if (state.palette.tag === "Open") dispatch({ type: "PALETTE_CLOSE" });
-  for (let i = 0; i < 3 && (state.view.tag === "Artifact" || state.view.tag === "Thread"); i++) {
-    dispatch({ type: "CLOSE_OR_BACK" });
-  }
-}
 function failDeepLink(error) {
   pendingDeepLink = null;
-  linkGuard = nextLinkGuard(linkGuard, 'LinkFailed');
-  clearConsumedDeepLinkFromUrl();
-  returnToMail();
-  dispatch({ type: "NOTICE_ERROR", text: error });
-}
-// A post link that is opening shows its own thread, which is no default row.
-function holdsDefaultRow() {
-  return linkGuard.tag === 'Held' && postLink.tag !== 'Opening';
-}
-// A link that is still loading or has not opened its target.
-function linkInProgress() {
-  return pendingDeepLink != null || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag) ||
-    (state.view.tag === "Artifact" && state.view.phase === "Loading");
-}
-// Only these actions come from the reader. Opens made by a link do not free the guard.
-const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "MOVE_SELECTION", "NAVIGATE_MAIL", "SELECT_AGENT_CONVERSATION"]);
-function readerChoice(action) {
-  return READER_CHOICES.has(action?.type) && !action.postVisit && !action.linkVisit;
+  dispatch({ type: 'LINK_FAILED' });
+  if (error) dispatch({ type: 'NOTICE_ERROR', text: error });
 }
 
 function startupPending() {
@@ -1030,19 +967,12 @@ function revealWorkspace() {
 
 function dispatch(action) {
   const prev = state;
-  if (readerChoice(action)) {
-    if (pendingDeepLink) {
-      pendingDeepLink = null;
-      clearConsumedDeepLinkFromUrl();
-    }
-    linkGuard = nextLinkGuard(linkGuard, 'ReaderChose');
-  }
   let next = reduce(state, action);
 
   if (postLink.tag !== 'Idle') {
     if (action.type === 'SYNC_AUTH_REQUIRED') {
       postLink = nextPostLink(postLink, { type: 'AUTH' });
-    } else if (leavesPost(postLink, action, next.view !== prev.view)) {
+    } else if (next !== prev && leavesPost(postLink, action, next.view !== prev.view)) {
       if (postLink.tag === 'Missing' && next.notice.text === POST_UNAVAILABLE) next = reduce(next, { type: 'NOTICE_CLEAR' });
       leavePost();
     }
@@ -1076,10 +1006,12 @@ function dispatch(action) {
     }
   }
 
+  // Keep the address of an opened link for Back and Forward. Only accepted
+  // navigation away from the link may retire its request and replace its URL.
   const backToList = action.type === 'CLOSE_OR_BACK' && next.view !== prev.view;
-  if (pendingDeepLink && (backToList || USER_NAV_ACTIONS.has(action.type))) {
+  if (next !== prev && !action.linkVisit && !action.postVisit && (backToList || USER_NAV_ACTIONS.has(action.type))) {
     pendingDeepLink = null;
-    clearConsumedDeepLinkFromUrl();
+    if (!action.fromHistory) clearConsumedDeepLinkFromUrl();
   }
 
   state = next;
@@ -1097,6 +1029,7 @@ function dispatch(action) {
     viewerReadSequence++;
     activityReadSequence++;
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
+    if (pendingDeepLink || postLink.tag === 'Waiting') state = reduce(state, { type: 'LINK_STARTED' });
   }
   if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer && viewerChanged(prev.viewer, state.viewer))) {
     profilePhotos?.clear();
@@ -1131,15 +1064,12 @@ function dispatch(action) {
     writeStoredListWidth(state.listWidth);
     applyListWidthStyle();
   }
-  if (prev.view.tag !== state.view.tag || prev.lastMailFilter !== state.lastMailFilter) {
+  if (prev.view.tag !== state.view.tag || prev.lastMailFilter !== state.lastMailFilter || action.type === 'LINK_STARTED') {
     pendingPurgeId = null;
     closeActiveReactionPicker();
     profilePopover.close();
   } else if (state.sync.tag === 'AuthRequired' || prev.viewer?.handle !== state.viewer?.handle) {
     profilePopover.close();
-  }
-  if (prev.view.tag === "Artifact" && state.view.tag !== "Artifact" && !action.postVisit && action.type !== "SYNC_AUTH_REQUIRED") {
-    clearConsumedDeepLinkFromUrl();
   }
 
   const choseFilter = state.view.tag === 'Mail' && (action.type === 'NAVIGATE_MAIL' || action.type === 'NAVIGATE_BUCKET');
@@ -1223,7 +1153,7 @@ function dispatch(action) {
   void markOpenedReportRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
-    if (pendingDeepLink || holdsDefaultRow() || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
+    if (state.sync.tag === 'AuthRequired') return;
     syncLinkedPost(active, action.type === 'VIEWPORT_CHANGED');
     void ensureThreadArtifact(active.id);
     if (!readingHistory(mountedDetail?.stream)) void markActiveThreadRead(active);
@@ -1350,7 +1280,7 @@ async function savePostRead(id, lastId, viewer) {
 }
 
 async function markActiveThreadRead(thread, conversation = null) {
-  if (!isHumanViewer(state.viewer) || startupPending() || pendingDeepLink || linkGuard.tag === 'Held' || !thread ||
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !thread ||
       thread.trashed_at != null || pendingArtifactRead(thread, state.artifactReads)) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
@@ -2452,7 +2382,7 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   }
 
   // Trash row controls
-  const nextTrashSig = filter === "trash" ? (pendingPurgeId === thread.id ? "confirm" : "idle") : "";
+  const nextTrashSig = filter === 'trash' && !unresolvedLink() ? (pendingPurgeId === thread.id ? 'confirm' : 'idle') : '';
   if (nextTrashSig !== entry.trashSig) {
     entry.trashSig = nextTrashSig;
     if (!nextTrashSig) {
@@ -2558,7 +2488,7 @@ function renderThreadList(filter) {
     dom.listContent.append(threadListUl);
   }
 
-  const active = postLink.tag === 'Missing' ? null : activeThreadOf(state);
+  const active = activeThreadOf(state);
   const checkedSet = new Set(state.selectedIds);
   const isSelecting = filter !== "trash" && isBulkSelecting(state);
   threadListUl.classList.toggle("is-selecting", isSelecting);
@@ -3766,6 +3696,7 @@ function renderAgentsView() {
     },
     selectedAgent: state.agentsFilterHandle,
     selectedConversation: state.agentsSelectedConversation,
+    linkHold: state.linkHold,
     highlightedAgent: state.highlightedAgent,
     wide: isWideViewport(),
     onToggleAgent: (handle) => dispatch({ type: "TOGGLE_AGENT_FILTER", handle }),
@@ -3921,7 +3852,7 @@ function renderWorkspaceQueueOrThread() {
   const wide = isWideViewport();
   const filter = activeMailFilter(state);
   const list = visibleThreads(state);
-  const active = postLink.tag === 'Missing' ? null : activeThreadOf(state);
+  const active = activeThreadOf(state);
   const hasHeldThread = Boolean(heldThreadId(state) && active);
   const inboxZero =
     filter === "inbox" &&
@@ -3993,7 +3924,7 @@ function renderWorkspaceQueueOrThread() {
     if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
 
-    syncDetailPaneForThread(holdsDefaultRow() && state.view.tag === 'Mail' ? null : active, { showBackButton: false });
+    syncDetailPaneForThread(active, { showBackButton: false });
     return;
   }
 
@@ -4014,7 +3945,8 @@ function renderWorkspaceQueueOrThread() {
   dom.calmMount.hidden = true;
   if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   // Invalidate other views, but keep the mounted reader for the same thread.
-  if (!mountedDetail && dom.mainContent.childNodes.length > 0) {
+  if ((!mountedDetail || !active) && dom.mainContent.childNodes.length > 0) {
+    mountedDetail = null;
     dom.mainContent.replaceChildren();
   }
   lastDetailSig = null;
@@ -5091,38 +5023,19 @@ window.addEventListener("hashchange", () => {
   const filter = parseMailHash(hash);
   if (filter) {
     clearQueryDeepLinkFromUrl();
-    dispatch({ type: 'NAVIGATE_MAIL', filter });
+    dispatch({ type: 'NAVIGATE_MAIL', filter, fromHistory: true });
     return;
   }
-  if (isPostAddress(hash)) {
+  if (isPostAddress(hash) || parseHashDeepLink(hash)) {
     clearQueryDeepLinkFromUrl();
     pendingDeepLink = parseDeepLink();
-    linkGuard = nextLinkGuard(linkGuard, 'LinkStarted');
-    if (palette.isOpen()) dispatch({ type: 'PALETTE_CLOSE' });
-    void refreshThreads();
+    dispatch({ type: 'LINK_STARTED' });
+    if (postLink.tag === 'Waiting') void refreshThreads();
+    else void applyPendingDeepLink();
     return;
   }
-  const nextLink = parseHashDeepLink(hash);
-  if (!nextLink) {
-    if (!hash) {
-      // Back from a link that has not opened cancels it; the default row stays held.
-      if (linkInProgress() || linkGuard.tag === 'Held') {
-        pendingDeepLink = null;
-        leavePost(false);
-        linkGuard = nextLinkGuard(linkGuard, 'LinkFailed');
-        returnToMail();
-        return;
-      }
-      pendingDeepLink = null;
-      if (state.view.tag === 'Artifact' || state.view.tag === 'Thread') dispatch({type:'CLOSE_OR_BACK'});
-    }
-    return;
-  }
-  clearQueryDeepLinkFromUrl();
-  pendingDeepLink = nextLink;
-  linkGuard = nextLinkGuard(linkGuard, 'LinkStarted');
-  if (palette.isOpen()) dispatch({ type: 'PALETTE_CLOSE' });
-  void applyPendingDeepLink();
+  if (unresolvedLink()) failDeepLink();
+  else if (!hash && (state.view.tag === 'Artifact' || state.view.tag === 'Thread')) dispatch({ type: 'CLOSE_OR_BACK' });
 });
 
 function followLatest(stream) {
@@ -5163,8 +5076,9 @@ for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavB
 
 applyThemeAttribute();
 applyListWidthStyle();
-render();
+if (pendingDeepLink || postLink.tag !== 'Idle') dispatch({ type: 'LINK_STARTED' });
+else render();
 // A direct attachment link does not depend on the first page of thread summaries.
-if (pendingDeepLink?.kind === "artifact") void applyPendingDeepLink();
+if (pendingDeepLink && pendingDeepLink.kind !== 'thread') void applyPendingDeepLink();
 void refreshThreads().finally(revealWorkspace);
 reconnectEvents();
