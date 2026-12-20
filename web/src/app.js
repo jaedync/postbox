@@ -458,6 +458,7 @@ async function applyPendingDeepLink() {
   // Back can revisit the same URL while its earlier request is still in flight.
   if (deepLinkInFlight === target) return;
   deepLinkInFlight = target;
+  failedDeepLink = false;
 
   try {
     if (target.kind === "thread") {
@@ -470,15 +471,13 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        pendingDeepLink = null;
-        clearConsumedDeepLinkFromUrl();
+        failDeepLink();
         dispatch({ type: "NOTICE_ERROR", text: describeDeepLinkError("thread", err) });
         return;
       }
       if (pendingDeepLink !== target) return;
       if (!thread) {
-        pendingDeepLink = null;
-        clearConsumedDeepLinkFromUrl();
+        failDeepLink();
         dispatch({ type: "NOTICE_ERROR", text: "Thread not found. It may have been deleted." });
         return;
       }
@@ -500,15 +499,13 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        pendingDeepLink = null;
-        clearConsumedDeepLinkFromUrl();
+        failDeepLink();
         dispatch({ type: "NOTICE_ERROR", text: describeDeepLinkError("artifact", err) });
         return;
       }
       if (pendingDeepLink !== target) return;
       if ((raw?.artifact ?? raw)?.id !== target.id) {
-        pendingDeepLink = null;
-        clearConsumedDeepLinkFromUrl();
+        failDeepLink();
         dispatch({ type: "NOTICE_ERROR", text: "Artifact not found. It may have been deleted." });
         return;
       }
@@ -966,6 +963,16 @@ function saveScrollForState(s, next) {
   }
 }
 
+// A link that failed leaves the reader on Mail without choosing a thread. Until the
+// reader picks one, the default row is not "opened" and must not be marked read.
+let failedDeepLink = false;
+function failDeepLink() {
+  pendingDeepLink = null;
+  failedDeepLink = true;
+  clearConsumedDeepLinkFromUrl();
+}
+const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "NAVIGATE_MAIL", "OPEN_ARTIFACT"]);
+
 function startupPending() {
   const phase = document.documentElement.dataset.startup;
   return phase && phase !== 'ready';
@@ -977,6 +984,7 @@ function revealWorkspace() {
 
 function dispatch(action) {
   const prev = state;
+  if (READER_CHOICES.has(action?.type)) failedDeepLink = false;
   let next = reduce(state, action);
 
   if (postLink.tag !== 'Idle') {
@@ -1163,7 +1171,7 @@ function dispatch(action) {
   void markOpenedReportRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
-    if (pendingDeepLink || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
+    if (pendingDeepLink || failedDeepLink || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
     syncLinkedPost(active, action.type === 'VIEWPORT_CHANGED');
     void ensureThreadArtifact(active.id);
     if (!readingHistory(mountedDetail?.stream)) void markActiveThreadRead(active);

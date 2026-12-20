@@ -72,7 +72,8 @@ async function fixture(t) {
   });
   await api(command, { action: 'ask_human' });
   assert.equal((await api('/api/threads')).find(row => row.id === id).artifact_id, form.id);
-  return { origin, password, gallery, id };
+  const unread = async () => (await api('/api/threads', undefined, human)).find(row => row.id === id).unread_for_human;
+  return { origin, password, gallery, id, api, unread };
 }
 
 async function checkGallery(page, gallery) {
@@ -88,6 +89,32 @@ async function checkGallery(page, gallery) {
     return nodes.map(img => [img.getAttribute('src'), img.naturalWidth, img.naturalHeight]);
   }), sources.map(src => [src, 3, 2]));
 }
+
+test('a missing artifact link never reads the default row (desktop split)', async t => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const { origin, password, id, api, unread } = await fixture(t);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'A reply for the reader.' });
+  assert.equal(await unread(), true, 'precondition: the request has an unread reply');
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.goto(origin);
+  await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
+  const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await signedIn;
+  // Hold the 404 until the viewer and list are known, as in the reported order.
+  const reads = [];
+  page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(new URL(req.url()).pathname); });
+  const me = Promise.withResolvers();
+  page.on('response', res => { if (new URL(res.url()).pathname === '/api/me') me.resolve(); });
+  await page.route('**/api/artifacts/01a20000-0000-7000-8000-000000000000*', async route => { await me.promise; await route.continue(); });
+  await page.goto(origin + '/a/01a20000-0000-7000-8000-000000000000');
+  await page.getByText(/not found/i).first().waitFor();
+  await page.waitForTimeout(1500);
+  assert.deepEqual(reads, [], 'a failed link must not mark any thread read');
+  assert.equal(await unread(), true, 'the hub keeps the reply unread');
+});
 
 for (const profile of ['iPhone 15', 'iPad Pro 11']) {
   test(`${profile}: a gallery link survives sign-in, cold load, Back and a late list`, async t => {
@@ -116,7 +143,10 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await checkGallery(page, gallery);
     const response = await page.goto(link);
     await checkGallery(page, gallery);
-    assert.deepEqual(reads, [], 'opening an attachment must not read a different request');
+    // Opening the report records its own read marker. No other write may happen.
+    const own = new URL(`/api/artifacts/${gallery.id}/read`, origin).href;
+    assert.ok(reads.length > 0 && reads.every(url => url === own),
+      'opening an attachment reads only that attachment: ' + JSON.stringify(reads.map(url => new URL(url).pathname)));
     const csp = await response.headerValue('content-security-policy');
     assert.deepEqual(csp.split(';').map(s => s.trim()).filter(s => s.includes('data:')), [
       "img-src 'self' data: blob:", "font-src 'self' data:",
