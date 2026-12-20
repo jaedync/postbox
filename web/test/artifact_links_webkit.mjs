@@ -328,6 +328,47 @@ test('an opened thread link that another client trashes never falls back to anot
   assert.deepEqual(writes.filter(w => w.includes(fallback)), [], 'the fallback row is not read or trashed');
 });
 
+// Hold every list refresh until release(), so the cached summary of a trashed thread stays stale.
+async function holdLists(page) {
+  const gate = Promise.withResolvers();
+  await page.route(url => url.pathname === '/api/threads', async route => { await gate.promise; await route.continue(); });
+  return () => gate.resolve();
+}
+
+for (const step of ['Back', 'a rejected command']) {
+  test(`a stale link stays held after ${step} until the list catches up`, async t => {
+    const page = await newPage(t);
+    const { origin, password, id, api, human } = await fixture(t);
+    const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+    const compact = step === 'Back';
+    await signIn(page, origin, password, compact ? { width: 390, height: 844 } : undefined);
+    const shown = compact ? null : await page.locator('.thread-detail').first().getAttribute('data-thread-id');
+    const [target, fallback] = shown === other ? [id, other] : [other, id];
+    await api('/api/threads/' + fallback + '/messages', { kind: 'message', body: 'News on the other request.' });
+    await page.waitForTimeout(1000);
+    const release = await holdLists(page);
+    await api('/api/threads/' + target + '/trash', {}, human);
+    await page.evaluate(value => { location.hash = value; }, `#/thread/${target}`);
+    await page.waitForTimeout(1000);
+    const writes = recordWrites(page);
+    if (compact) {
+      await page.goBack();
+    } else {
+      await page.keyboard.press('Delete');
+      await page.keyboard.press('s');
+    }
+    await page.waitForTimeout(800);
+    release();
+    await page.waitForTimeout(1500);
+    if (compact) await page.setViewportSize({ width: 1440, height: 1400 });
+    await page.waitForTimeout(500);
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('#');
+    await page.waitForTimeout(500);
+    assert.deepEqual(writes.filter(w => w.includes(fallback)), [], 'the fallback row is not read or trashed');
+  });
+}
+
 test('an old timeline failure does not cancel a newer post visit in the same thread', async t => {
   const page = await newPage(t);
   const { origin, password, id, api } = await fixture(t);

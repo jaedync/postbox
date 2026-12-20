@@ -556,9 +556,32 @@ test('a link can show only its own thread until it opens or fails', () => {
         assert.ok(active == null || active.id === 't-2', change.type + ' must not select ' + active?.id);
         assert.equal(reduce(gone, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) }).activeThreadId !== 't-1', true);
       }
-      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-1' }).linkHold.tag, 'Bound', 'only the bound thread counts');
-      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-2' }).linkHold.tag, 'None');
-      assert.equal(reduce(target, { type: 'READER_ACTED', id: 't-2' }).linkHold.tag, 'Target', 'a pending link is not released');
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-1', ok: true }).linkHold.tag, 'Bound', 'only the bound thread counts');
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-2', ok: true }).linkHold.tag, 'None');
+      assert.equal(reduce(target, { type: 'READER_ACTED', id: 't-2', ok: true }).linkHold.tag, 'Target', 'a pending link is not released');
+      // A command stays bound until the hub accepts it, even when a list update removes the thread first.
+      const acting = reduce(opened, { type: 'READER_ACTING', id: 't-2' });
+      const removed = reduce(acting, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) });
+      assert.ok(activeThreadOf(removed) == null || activeThreadOf(removed).id === 't-2', 'no fallback while the command runs');
+      assert.equal(removed.linkHold.tag, 'Bound');
+      const rejected = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: false });
+      assert.equal(rejected.linkHold.tag, 'Held', 'a rejected command on a thread that left the list holds');
+      assert.equal(activeThreadOf(rejected), null);
+      const keptOnScreen = reduce(acting, { type: 'READER_ACTED', id: 't-2', ok: false });
+      assert.deepEqual(keptOnScreen.linkHold, { tag: 'Bound', threadId: 't-2' }, 'a rejected command on a visible thread stays bound');
+      const accepted = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: true });
+      assert.equal(accepted.linkHold.tag, 'None');
+      // In the split view the queue advances; a narrow Thread view goes back to the list after the command.
+      if (width === 1280) assert.equal(activeThreadOf(accepted)?.id, 't-1', 'an accepted command advances the queue');
+      // Going to another place is a deliberate move; normal use applies after it.
+      for (const action of [{ type: 'OPEN_SETTINGS' }, { type: 'OPEN_AGENTS' }]) {
+        assert.equal(reduce(opened, action).linkHold.tag, 'None', action.type);
+      }
+      // Back from a bound link returns to the list without a row choice.
+      if (width === 390) {
+        const back = reduce(opened, { type: 'CLOSE_OR_BACK' });
+        assert.equal(back.linkHold.tag, 'Held', 'Back from a bound thread');
+      }
       const chosen = reduce(opened, { type: 'OPEN_THREAD', id: 't-1' });
       assert.equal(chosen.linkHold.tag, 'None');
       assert.equal(activeThreadOf(chosen)?.id, 't-1');
@@ -597,6 +620,17 @@ test('a queue change cannot transfer a pending post visit to the next row', () =
   const opened = reduce(selected, { type: 'LINK_OPENED' });
   assert.equal(activeThreadOf(opened)?.id, 't-2');
   assert.deepEqual(reduce(opened, open).linkHold, { tag: 'Bound', threadId: 't-2' });
+});
+
+test('x checks only the thread on screen', () => {
+  const mail = reduce(createInitialState({ viewportWidth: 1280 }), { type: 'THREADS_LOADED', threads: sampleThreads() });
+  const list = visibleThreads(mail);
+  assert.ok(list.length >= 2);
+  const shown = { ...mail, activeThreadId: list[1].id, selectedIndex: 0 };
+  assert.equal(activeThreadOf(shown).id, list[1].id);
+  assert.equal(mapKeyToAction(shown, { key: 'x' }), null, 'the list index names another row');
+  const same = { ...mail, activeThreadId: list[0].id, selectedIndex: 0 };
+  assert.deepEqual(mapKeyToAction(same, { key: 'x' }), { type: 'BULK_TOGGLE', id: list[0].id });
 });
 
 test('j and k start at opposite ends of a held list and do nothing on an empty list', () => {
@@ -1245,13 +1279,14 @@ test("keyboard shortcuts during Holding target open held thread, never unseen in
   assert.equal(visibleThreads(s)[0]?.id, "t-2");
   assert.equal(activeThreadOf(s)?.id, "t-1");
 
-  // H1: s, Delete, Backspace, #, Enter must target held t-1, while x stays scoped to visible list (t-2)
+  // H1: s, Delete, Backspace, #, Enter must target held t-1. x checks only the thread on
+  // screen: t-2 is not selected, so x must not check it (a later Delete would trash it).
   assert.deepEqual(mapKeyToAction(s, { key: "s" }), { type: "COMMAND_THREAD", id: "t-1", action: "snooze" });
   assert.deepEqual(mapKeyToAction(s, { key: "Delete" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Backspace" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "#" }), { type: "TRASH_REQUEST", id: "t-1" });
   assert.deepEqual(mapKeyToAction(s, { key: "Enter" }), { type: "OPEN_THREAD", id: "t-1" });
-  assert.deepEqual(mapKeyToAction(s, { key: "x" }), { type: "BULK_TOGGLE", id: "t-2" });
+  assert.equal(mapKeyToAction(s, { key: "x" }), null);
 
 
   // L6: THREAD_UPSERT with trashed_at clears afterSend for held thread

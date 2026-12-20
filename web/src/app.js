@@ -1455,10 +1455,22 @@ async function ensureThreadArtifact(threadId) {
   }
 }
 
+// A bound link stays bound while a command runs; only a command that the hub
+// accepts releases it (READER_ACTED ok), so a rejected command cannot open a fallback.
+function readerActing(id) { dispatch({ type: 'READER_ACTING', id }); }
+function readerActed(id, ok) { dispatch({ type: 'READER_ACTED', id, ok }); }
+
 async function runThreadCommand(threadId, action) {
-  dispatch({ type: 'READER_ACTED', id: threadId });
+  readerActing(threadId);
   try {
-    const res = await api.sendCommand(threadId, action);
+    let res;
+    try {
+      res = await api.sendCommand(threadId, action);
+    } catch (err) {
+      readerActed(threadId, false);
+      throw err;
+    }
+    readerActed(threadId, true);
     if (action === "snooze") {
       const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(threadId)}"]`);
       if (rowEl) {
@@ -1496,9 +1508,11 @@ async function runBulkCommand(ids, action) {
   }
   let okCount = 0;
   let lastError = null;
+  for (const id of targets) readerActing(id);
   for (const id of targets) {
     try {
       const res = await api.sendCommand(id, action);
+      readerActed(id, true);
       const nextState =
         res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
       dispatch({
@@ -1509,6 +1523,7 @@ async function runBulkCommand(ids, action) {
       });
       okCount += 1;
     } catch (err) {
+      readerActed(id, false);
       lastError = err;
     }
   }
@@ -1524,13 +1539,20 @@ async function runBulkCommand(ids, action) {
 async function runTrashThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
-  for (const id of targets) dispatch({ type: 'READER_ACTED', id });
+  for (const id of targets) readerActing(id);
   const trashedIds = [];
   let lastError = null;
 
   for (const id of targets) {
     try {
-      const res = await api.trashThread(id);
+      let res;
+      try {
+        res = await api.trashThread(id);
+      } catch (err) {
+        readerActed(id, false);
+        throw err;
+      }
+      readerActed(id, true);
       if (targets.length === 1) {
         const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(id)}"]`);
         if (rowEl) {
@@ -1568,12 +1590,15 @@ async function runRestoreThreads(ids) {
   if (targets.length === 0) return;
   let okCount = 0;
   let lastError = null;
+  for (const id of targets) readerActing(id);
   for (const id of targets) {
     try {
       await api.restoreThread(id);
+      readerActed(id, true);
       dispatch({ type: "THREAD_RESTORED", id });
       okCount += 1;
     } catch (err) {
+      readerActed(id, false);
       lastError = err;
     }
   }
@@ -1588,9 +1613,15 @@ async function runRestoreThreads(ids) {
 }
 
 async function runPurgeThread(id) {
-  dispatch({ type: 'READER_ACTED', id });
+  readerActing(id);
   try {
-    await api.purgeThread(id);
+    try {
+      await api.purgeThread(id);
+    } catch (err) {
+      readerActed(id, false);
+      throw err;
+    }
+    readerActed(id, true);
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id });
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });

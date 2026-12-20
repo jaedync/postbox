@@ -526,8 +526,17 @@ function transitionLinkHold(state, action, next) {
     case 'LINK_OPENED':
       return hold.tag === 'Target' ? { tag: 'Bound', threadId: hold.threadId } : { tag: 'None' };
     case 'MOVE_SELECTION':
-    case 'READER_ACTED':
       return { tag: 'None' };
+    case 'READER_ACTING':
+      return { ...hold, acting: true };
+    case 'READER_ACTED': {
+      if (action.ok) return { tag: 'None' };
+      // A rejected command keeps the binding only while its thread is still on screen.
+      const shown = next.view.tag === 'Thread'
+        ? next.view.id === hold.threadId && next.threads.some(t => t.id === hold.threadId)
+        : visibleThreads(next).some(t => t.id === hold.threadId);
+      return shown ? { tag: 'Bound', threadId: hold.threadId } : { tag: 'Held' };
+    }
     case 'OPEN_THREAD':
     case 'SELECT_THREAD':
       if (!action.linkVisit && !action.postVisit) return { tag: 'None' };
@@ -546,12 +555,17 @@ function transitionLinkHold(state, action, next) {
     case 'OPEN_SETTINGS':
     case 'NAVIGATE_BUCKET':
       if (next.view === state.view) return hold;
+      // A pending link that loses its view chooses nothing. Back from an opened link
+      // returns to the list without a row choice. Going to another place (Agents,
+      // Settings, Search) is a deliberate move, after which normal use applies.
       if (hold.tag === 'Target') return { tag: 'Held' };
-      return hold.tag === 'Bound' ? { tag: 'None' } : hold;
+      if (hold.tag === 'Bound') return action.type === 'CLOSE_OR_BACK' ? { tag: 'Held' } : { tag: 'None' };
+      return hold;
     default:
       // A refresh can move the target out of this filter before its post loads.
       // Require a fresh selection of the target before a reveal can release it.
-      if (hold.tag === 'Bound' && next.activeThreadId !== hold.threadId) return { tag: 'Held' };
+      // While a command on the bound thread runs, its result decides (READER_ACTED).
+      if (hold.tag === 'Bound' && !hold.acting && next.activeThreadId !== hold.threadId) return { tag: 'Held' };
       if (hold.tag === 'Target' && (next.activeThreadId !== hold.threadId ||
           (action.type === 'THREAD_PHASE_CHANGED' && action.id === hold.threadId && action.state?.phase === 'snoozed'))) {
         return { tag: 'Held' };
@@ -591,6 +605,11 @@ export function reduce(state, action) {
   if (linkHold.tag === 'Held') {
     return { ...next, linkHold, activeThreadId: null, selectedIndex: -1, agentsSelectedConversation: null };
   }
+  // While a command on the bound thread runs, no fallback row may take its place.
+  if (linkHold.tag === 'Bound' && linkHold.acting && next.activeThreadId !== linkHold.threadId) {
+    const selectedIndex = visibleThreads(next).findIndex(t => t.id === linkHold.threadId);
+    return { ...next, linkHold, activeThreadId: linkHold.threadId, selectedIndex };
+  }
   return linkHold === state.linkHold ? next : { ...next, linkHold };
 }
 
@@ -608,9 +627,14 @@ function reduceWorkspace(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: 'AFTER_SEND_CLEAR' }),
       };
     }
+    case 'READER_ACTING':
+      return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id && !state.linkHold.acting
+        ? { ...state } : state;
     case 'READER_ACTED':
-      // A command on the bound thread is a reader choice; the queue then advances as usual.
-      return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id ? { ...state } : state;
+      // A command that the hub accepted on the bound thread is a reader choice; the
+      // queue then advances as usual. A rejected one returns to the binding or a hold.
+      if (state.linkHold.tag !== 'Bound' || state.linkHold.threadId !== action.id) return state;
+      return action.ok ? syncQueueSelection({ ...state }, true) : { ...state };
     case 'LINK_OPENED':
       if (state.linkHold.tag === 'Target' && activeThreadOf(state)) return { ...state };
       if (state.linkHold.tag === 'Held' && state.view.tag === 'Artifact' && state.view.phase === 'Ready') return { ...state };
@@ -1414,7 +1438,8 @@ export function mapKeyToAction(state, keyEvent) {
     if (key === "k") return { type: "MOVE_SELECTION", delta: -1 };
     if (key === "Enter" && active) return { type: "OPEN_THREAD", id: active.id };
     if (!isTrash) {
-      if (key === "x" && listActive) return { type: "BULK_TOGGLE", id: listActive.id };
+      // Check only the row that is on screen, never a stale list index.
+      if (key === "x" && listActive && listActive.id === active?.id) return { type: "BULK_TOGGLE", id: listActive.id };
       if (isBulkSelecting(state) && !state.selectedIds.length) return null;
       if (active && active.trashed_at == null) {
         if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
