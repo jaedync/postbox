@@ -288,9 +288,15 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
     constructor(url) {
       this.url = url;
       this.closed = false;
+      this.listeners = {};
       sources.push(this);
     }
-    addEventListener() {}
+    addEventListener(name, fn) {
+      this.listeners[name] = fn;
+    }
+    beat() {
+      this.listeners.heartbeat?.({ type: "heartbeat", data: "{}" });
+    }
     close() {
       this.closed = true;
     }
@@ -328,8 +334,9 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   assert.equal(sources[0].url, "/api/events?ticket=tkt-1&heartbeat=true");
   sources[0].onopen();
   assert.deepEqual(events.at(-1), ["live", 1, false]);
-  // Let stability dwell finish
+  // Let stability dwell finish, then a beat proves the stream.
   await new Promise((r) => setTimeout(r, 40));
+  sources[0].beat();
 
   // 1. Transient drop #1: closes broken source, stays quiet (zero false Offline flash!), re-mints fresh tkt-2!
   sources[0].onerror();
@@ -342,6 +349,7 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   sources[1].onopen();
   assert.deepEqual(events.at(-1), ["live", 2, true]);
   await new Promise((r) => setTimeout(r, 40));
+  sources[1].beat();
 
   // 2. Open-then-immediately-drop flap escalates backoff & reaches Offline instead of pinning at 600ms storm.
   sources[1].onerror(); // fail 1
@@ -452,6 +460,36 @@ test("subscribeEvents replaces a stream that goes silent and reports it as a rec
   assert.deepEqual(status.slice(0, 2), ["reconnecting", "offline"], "repeated silence is reported");
   unsub();
   assert.ok(sources.every(source => source.closed), "no stream stays open after unsubscribe");
+});
+
+test("streams that open but never send a frame still reach Offline", async () => {
+  const sources = [];
+  class OpenSilentSource {
+    constructor(url) {
+      this.url = url; this.closed = false; this.listeners = {}; sources.push(this);
+      // Like the hub: open, one heartbeat at connect, then silence.
+      queueMicrotask(() => { this.onopen?.(); this.listeners.heartbeat?.({ type: "heartbeat", data: "{}" }); });
+    }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    close() { this.closed = true; }
+  }
+  const api = createApiClient({
+    demoMode: false, getToken: () => "tok",
+    fetchImpl: async () => makeJsonResponse(200, { ticket: "t" }),
+    EventSourceImpl: OpenSilentSource,
+  });
+  const status = [];
+  const unsub = api.subscribeEvents({
+    staleAfterMs: 60, stableAfterMs: 20, retryBaseMs: 5, retryMaxMs: 10,
+    onReconnecting: () => status.push("reconnecting"),
+    onOffline: () => status.push("offline"),
+  });
+  for (let waited = 0; !status.includes("offline") && waited < 3000; waited += 5) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  unsub();
+  assert.ok(status.includes("offline"), "silent open streams must not reset the failure count: " + status.join(","));
+  assert.ok(sources.every((s) => s.closed));
 });
 
 test("normalizeArtifact converts server ArtifactWithRevision payloads for form, diff, gallery, and markdown", () => {

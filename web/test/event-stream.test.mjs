@@ -62,8 +62,12 @@ test('a stalled ticket times out, aborts and retries with backoff, including aft
   tickets.at(-1).finish();
   await drain();
   sources[0].onopen();
+  const before = tickets.length;
   advance(51_000);
   assert.ok(sources[0].closed);
+  // The silent stream counts as a failure; the replacement ticket follows the backoff.
+  for (let i = 0; i < 60 && tickets.length === before; i++) advance(1000);
+  assert.ok(tickets.length > before, 'a replacement ticket is requested');
   const replacement = tickets.at(-1);
   advance(135_000);
   assert.ok(replacement.signal.aborted);

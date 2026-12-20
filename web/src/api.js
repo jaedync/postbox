@@ -2133,8 +2133,10 @@ export function createApiClient({
             const open = { tag: 'Open', source: prev.source };
             connection = open;
             if (safeStableMs === 0) failures = 0;
+            // Stable needs a frame after the dwell (the hub beats at connect, so an
+            // early beat proves nothing) or an application event.
             else open.timer = setTimeout(() => {
-              if (connection === open) transition('Stable');
+              if (connection === open) open.stableDue = true;
             }, safeStableMs);
             // After repeated flaps, wait for a stable stream or a domain event.
             if (failures < 2) onLive?.(cursor, { opened: true, reconnected: attempts > 1 });
@@ -2182,7 +2184,10 @@ export function createApiClient({
         const frame = ev => {
           if (connection.source !== source || connection.tag !== 'Open') return;
           lastFrameAt = Date.now();
-          if (ev.type === 'heartbeat') return;
+          if (ev.type === 'heartbeat') {
+            if (connection.stableDue) transition('Stable');
+            return;
+          }
           let payload;
           try {
             payload = JSON.parse(ev.data);

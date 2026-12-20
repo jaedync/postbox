@@ -471,14 +471,12 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        failDeepLink();
-        dispatch({ type: "NOTICE_ERROR", text: describeDeepLinkError("thread", err) });
+        failDeepLink(describeDeepLinkError("thread", err));
         return;
       }
       if (pendingDeepLink !== target) return;
       if (!thread) {
-        failDeepLink();
-        dispatch({ type: "NOTICE_ERROR", text: "Thread not found. It may have been deleted." });
+        failDeepLink("Thread not found. It may have been deleted.");
         return;
       }
       pendingDeepLink = null;
@@ -499,14 +497,12 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        failDeepLink();
-        dispatch({ type: "NOTICE_ERROR", text: describeDeepLinkError("artifact", err) });
+        failDeepLink(describeDeepLinkError("artifact", err));
         return;
       }
       if (pendingDeepLink !== target) return;
       if ((raw?.artifact ?? raw)?.id !== target.id) {
-        failDeepLink();
-        dispatch({ type: "NOTICE_ERROR", text: "Artifact not found. It may have been deleted." });
+        failDeepLink("Artifact not found. It may have been deleted.");
         return;
       }
 
@@ -514,7 +510,7 @@ async function applyPendingDeepLink() {
       pendingDeepLink = null;
       dispatch({ type: "OPEN_ARTIFACT", id: target.id, requestId });
       const currentVisit = () => state.view.tag === "Artifact" && state.view.requestId === requestId &&
-        !pendingDeepLink && postLink.tag === 'Idle';
+        !pendingDeepLink && !failedDeepLink && postLink.tag === 'Idle';
       try {
         const normalized = await hydrateNormalizedArtifact(raw);
         if (!currentVisit()) return;
@@ -966,12 +962,19 @@ function saveScrollForState(s, next) {
 // A link that failed leaves the reader on Mail without choosing a thread. Until the
 // reader picks one, the default row is not "opened" and must not be marked read.
 let failedDeepLink = false;
-function failDeepLink() {
+function failDeepLink(error) {
   pendingDeepLink = null;
   failedDeepLink = true;
   clearConsumedDeepLinkFromUrl();
+  // Retire every older artifact visit (see currentVisit), so none can finish into a
+  // view the reader did not choose or leave a loading view behind.
+  artifactLoadSeq++;
+  // Return to Mail so the list, j/k and Enter work; the guard holds until the reader chooses.
+  if (state.view.tag === "Artifact") dispatch({ type: "CLOSE_OR_BACK" });
+  dispatch({ type: "NOTICE_ERROR", text: error });
 }
-const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "MOVE_SELECTION", "NAVIGATE_MAIL", "OPEN_ARTIFACT"]);
+// Only these actions come from the reader. Programmatic opens must not clear the guard.
+const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "MOVE_SELECTION", "NAVIGATE_MAIL"]);
 
 function startupPending() {
   const phase = document.documentElement.dataset.startup;

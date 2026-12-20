@@ -73,7 +73,7 @@ async function fixture(t) {
   await api(command, { action: 'ask_human' });
   assert.equal((await api('/api/threads')).find(row => row.id === id).artifact_id, form.id);
   const unread = async () => (await api('/api/threads', undefined, human)).find(row => row.id === id).unread_for_human;
-  return { origin, password, gallery, id, api, unread };
+  return { origin, password, gallery, form, id, api, unread };
 }
 
 async function checkGallery(page, gallery) {
@@ -119,6 +119,53 @@ test('a missing artifact link never reads the default row (desktop split)', asyn
   assert.deepEqual(reads, [], 'a failed link must not read or trash any thread');
   assert.equal(await unread(), true, 'the hub keeps the reply unread');
 });
+
+for (const order of ['older visit finishes last', 'older visit finishes first']) {
+  test(`a failed link retires an older artifact visit (${order})`, async t => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    const { origin, password, form } = await fixture(t);
+    await page.route(url => url.origin !== origin, route => route.abort());
+    await page.goto(origin);
+    await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
+    const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await signedIn;
+    await page.waitForTimeout(2500); // Linux WebKit "online" event, see attention_live.mjs.
+    const writes = [];
+    page.on('request', req => { if (req.method() === 'POST' && /\/api\/threads\/.*\/(read|trash)$/.test(req.url())) writes.push(new URL(req.url()).pathname); });
+    const holdA = Promise.withResolvers(), holdB = Promise.withResolvers();
+    const aHeld = Promise.withResolvers();
+    // A form visit hydrates its answers; hold that request.
+    await page.route(`**/api/artifacts/${form.id}/answers*`, async route => { aHeld.resolve(); await holdA.promise; await route.continue(); });
+    const missing = '01a20000-0000-7000-8000-000000000001';
+    await page.route(`**/api/artifacts/${missing}*`, async route => { await holdB.promise; await route.continue(); });
+    await page.evaluate(value => { location.hash = value; }, `#/artifact/${form.id}`);
+    await aHeld.promise;
+    await page.evaluate(value => { location.hash = value; }, `#/artifact/${missing}`);
+    if (order === 'older visit finishes last') {
+      holdB.resolve();
+      await page.getByText(/not found/i).first().waitFor();
+      holdA.resolve();
+    } else {
+      holdA.resolve();
+      await page.waitForTimeout(300);
+      holdB.resolve();
+    }
+    await page.getByText(/not found/i).first().waitFor();
+    await page.waitForTimeout(800);
+    assert.equal(await page.getByText('Loading artifact').count(), 0, 'no loading view is left behind');
+    // The split view may preview its default row; it stays unread and unchosen.
+    assert.ok(!new URL(page.url()).hash.includes(form.id), 'the older visit does not take over the address');
+    assert.ok(await page.locator('.thread-row').first().isVisible(), 'the reader is back on the list');
+    await page.keyboard.press('Delete');
+    await page.keyboard.press('#');
+    await page.waitForTimeout(500);
+    // Desktop sign-in opens the default row before the links, so only writes after it count.
+    assert.deepEqual(writes, [], 'no thread is read or trashed');
+  });
+}
 
 for (const profile of ['iPhone 15', 'iPad Pro 11']) {
   test(`${profile}: a gallery link survives sign-in, cold load, Back and a late list`, async t => {
