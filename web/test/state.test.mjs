@@ -24,7 +24,8 @@ import {
   mapKeyToAction,
   parseDeepLinkLocation,
   hasArtifactQuery,
-  readerChoseThread,
+  chosenThreadId,
+  mayActOn,
   parseHashDeepLink,
   parseMailHash,
   reduce,
@@ -671,47 +672,99 @@ test('only a valid conversation releases the hold in Agents', () => {
 
 const KEYS = ['Delete', 'Backspace', '#', 's'];
 const keyActs = s => KEYS.some(key => mapKeyToAction(s, { key, inEditable: false }) !== null);
+const keyTargets = s => KEYS.map(key => mapKeyToAction(s, { key, inEditable: false })).filter(Boolean).map(a => a.id);
+const desktopMail = () => reduce(createInitialState({ viewportWidth: 1280 }), { type: 'THREADS_LOADED', threads: sampleThreads() });
 
 test('after a page load no thread is chosen: reads and single-thread keys wait for a reader choice', () => {
-  const mail = reduce(createInitialState({ viewportWidth: 1280 }), { type: 'THREADS_LOADED', threads: sampleThreads() });
+  const mail = desktopMail();
   assert.equal(activeThreadOf(mail)?.id, 't-1', 'the desktop still shows its default row');
-  assert.equal(readerChoseThread(mail), false);
+  assert.equal(chosenThreadId(mail), null);
   assert.equal(keyActs(mail), false, 'no key acts on the default row');
-  for (const action of [{ type: 'SELECT_THREAD', id: 't-2' }, { type: 'OPEN_THREAD', id: 't-2' }, { type: 'MOVE_SELECTION', delta: 1 },
-    { type: 'OPEN_THREAD', id: 't-1' }]) {
+  for (const [action, id] of [[{ type: 'SELECT_THREAD', id: 't-2' }, 't-2'], [{ type: 'OPEN_THREAD', id: 't-2' }, 't-2'],
+    [{ type: 'MOVE_SELECTION', delta: 1 }, null], [{ type: 'OPEN_THREAD', id: 't-1' }, 't-1']]) {
     const s = reduce(mail, action);
-    assert.equal(readerChoseThread(s), true, action.type);
-    assert.equal(keyActs(s), true, action.type);
+    const shown = id ?? activeThreadOf(s)?.id;
+    assert.equal(chosenThreadId(s), shown, action.type);
+    assert.equal(mayActOn(s, shown), true, action.type);
+    assert.deepEqual([...new Set(keyTargets(s))], [shown], action.type);
   }
   for (const action of [{ type: 'THREADS_LOADED', threads: sampleThreads() }, { type: 'VIEWPORT_CHANGED', width: 1400 },
     { type: 'NAVIGATE_MAIL', filter: 'all' }, { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }, { type: 'OPEN_SEARCH' },
-    { type: 'THREAD_UPSERT', thread: sampleThreads()[0] }, { type: 'OPEN_THREAD', id: 'missing' }]) {
+    { type: 'THREAD_UPSERT', thread: sampleThreads()[0] }]) {
     const s = reduce(mail, action);
-    assert.equal(readerChoseThread(s), false, action.type);
+    assert.equal(chosenThreadId(s), null, action.type);
     assert.equal(keyActs(s), false, action.type);
   }
   // A tap, click or typing in the thread on screen chooses it; never another thread.
   assert.equal(reduce(mail, { type: 'READER_CHOSE', id: 't-2' }), mail, 'not the thread on screen');
-  assert.equal(readerChoseThread(reduce(mail, { type: 'READER_CHOSE', id: 't-1' })), true);
+  assert.equal(chosenThreadId(reduce(mail, { type: 'READER_CHOSE', id: 't-1' })), 't-1');
   const heldNow = reduce(mail, { type: 'LINK_STARTED' });
   assert.equal(reduce(heldNow, { type: 'READER_CHOSE', id: 't-1' }), heldNow, 'never behind a hold');
-  // A link that opens is a choice. A new link, a failed one or a new sign-in starts over.
+});
+
+test('the choice names one thread: a remote change or another filter does not move it to another row', () => {
+  for (const width of [390, 1280]) {
+    let s = reduce(reduce(createInitialState({ viewportWidth: width }), { type: 'THREADS_LOADED', threads: sampleThreads() }),
+      { type: 'OPEN_THREAD', id: 't-1' });
+    if (width < 1024) s = reduce(s, { type: 'CLOSE_OR_BACK' });
+    assert.equal(chosenThreadId(s), 't-1');
+    // Another client trashes the chosen thread; the live refresh selects the next row.
+    s = reduce(s, { type: 'THREAD_TRASHED', id: 't-1' });
+    assert.notEqual(activeThreadOf(s)?.id, 't-1');
+    assert.equal(mayActOn(s, activeThreadOf(s)?.id), false, `${width}: the next row is not chosen`);
+    assert.equal(keyActs(s), false, `${width}: no key acts on the next row`);
+  }
+  const all = reduce(reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-1' }), { type: 'NAVIGATE_MAIL', filter: 'all' });
+  if (activeThreadOf(all)?.id !== 't-1') assert.equal(keyActs(all), false, 'another filter keeps the choice on its thread');
+  // After the reader's own accepted command on the chosen thread, the queue advances
+  // and the next row is chosen (READER_ADVANCED). Not after a command on another thread.
+  const chosen = reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-1' });
+  const trashed = reduce(chosen, { type: 'THREAD_TRASHED', id: 't-1' });
+  const advanced = reduce(trashed, { type: 'READER_ADVANCED', from: 't-1' });
+  assert.equal(chosenThreadId(advanced), activeThreadOf(trashed)?.id);
+  assert.ok(chosenThreadId(advanced));
+  const other = reduce(reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-2' }), { type: 'THREAD_TRASHED', id: 't-1' });
+  assert.equal(chosenThreadId(reduce(other, { type: 'READER_ADVANCED', from: 't-1' })), 't-2');
+});
+
+test('a standalone report, a new sign-in or the sign-in screen does not choose a thread', () => {
+  // Closing a standalone report shows Mail with no chosen thread.
+  let s = reduce(desktopMail(), { type: 'LINK_STARTED' });
+  s = reduce(s, { type: 'OPEN_ARTIFACT', id: 'art-1', requestId: 1 });
+  s = reduce(s, { type: 'ARTIFACT_LOADED', id: 'art-1', requestId: 1, artifact: { id: 'art-1', kind: 'markdown', title: 'Report' } });
+  s = reduce(s, { type: 'LINK_OPENED' });
+  assert.equal(s.view.tag, 'Artifact');
+  s = reduce(s, { type: 'CLOSE_OR_BACK' });
+  assert.equal(s.view.tag, 'Mail');
+  assert.equal(keyActs(s), false, 'Escape from a standalone report');
+  assert.equal(mayActOn(s, activeThreadOf(s)?.id), false);
+  // A new sign-in retires an opened link and its visit token.
   const opened = reduce(reduce(linkedMail(), { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }), { type: 'LINK_OPENED' });
-  assert.equal(opened.linkHold.tag, 'Bound');
-  // An accepted command on the opened link advances the queue: a reader choice.
-  const acting = reduce({ ...opened, chosen: false }, { type: 'READER_ACTING', id: 't-3' });
-  const acted = reduce(acting, { type: 'READER_ACTED', id: 't-3', ok: true, visit: acting.linkHold.visit });
-  assert.equal(acted.linkHold.tag, 'None');
-  assert.equal(readerChoseThread(acted), true, 'the next row after an accepted command');
-  const left = reduce(opened, { type: 'NAVIGATE_MAIL', filter: 'all' });
-  assert.equal(readerChoseThread(left), true, 'the opened link stays a choice after the reader moves on');
-  for (const action of [{ type: 'LINK_STARTED' }, { type: 'LINK_FAILED' }, { type: 'SYNC_AUTH_REQUIRED' }]) {
-    const s = reduce(reduce(left, action), { type: 'THREADS_LOADED', threads: sampleThreads() });
-    assert.equal(readerChoseThread(s), false, action.type);
+  assert.equal(mayActOn(opened, 't-3'), true);
+  const acting = reduce(opened, { type: 'READER_ACTING', id: 't-3' });
+  const visit = acting.linkHold.visit;
+  const signedOut = reduce(acting, { type: 'SYNC_AUTH_REQUIRED' });
+  assert.notEqual(signedOut.linkHold.tag, 'Bound');
+  assert.equal(chosenThreadId(signedOut), null);
+  const late = reduce(signedOut, { type: 'READER_ACTED', id: 't-3', ok: true, visit });
+  assert.equal(chosenThreadId(late), null, 'an old command result after a new sign-in');
+  assert.equal(chosenThreadId(reduce(late, { type: 'READER_ADVANCED', from: 't-3' })), null);
+  // On the sign-in screen no key maps to a list or thread action, and nothing is chosen.
+  for (const key of ['j', 'k', 'Enter', 'x', ...KEYS]) assert.equal(mapKeyToAction(signedOut, { key, inEditable: false }), null, key);
+  for (const action of [{ type: 'MOVE_SELECTION', delta: 1 }, { type: 'SELECT_THREAD', id: 't-1' }, { type: 'READER_CHOSE', id: 't-1' }]) {
+    assert.equal(chosenThreadId(reduce(signedOut, action)), null, action.type);
   }
 });
 
-test('property: random actions never let a single-thread key act before the reader chooses a thread', () => {
+test('an accepted command on an opened link chooses that thread, so the queue can advance from it', () => {
+  const opened = reduce(reduce(linkedMail(), { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }), { type: 'LINK_OPENED' });
+  const acting = reduce(opened, { type: 'READER_ACTING', id: 't-3' });
+  const acted = reduce(acting, { type: 'READER_ACTED', id: 't-3', ok: true, visit: acting.linkHold.visit });
+  assert.equal(acted.linkHold.tag, 'None');
+  assert.equal(chosenThreadId(acted), 't-3');
+});
+
+test('property: random actions let reads and single-thread keys reach only the chosen thread', () => {
   const actions = [
     { type: 'LINK_STARTED' }, { type: 'LINK_FAILED' }, { type: 'LINK_OPENED' }, { type: 'SYNC_AUTH_REQUIRED' },
     { type: 'THREADS_LOADED', threads: sampleThreads() }, { type: 'TRASH_LOADED', threads: sampleTrash() },
@@ -722,29 +775,28 @@ test('property: random actions never let a single-thread key act before the read
     { type: 'OPEN_THREAD', id: 'missing' }, { type: 'SELECT_THREAD', id: 't-1' }, { type: 'SELECT_THREAD', id: 'missing' },
     { type: 'MOVE_SELECTION', delta: -1 }, { type: 'MOVE_SELECTION', delta: 1 },
     { type: 'SELECT_AGENT_CONVERSATION', key: 'thread:t-3' }, { type: 'OPEN_THREAD', id: 't-4' },
-    { type: 'THREAD_UPSERT', thread: sampleThreads()[1] },
-    { type: 'READER_CHOSE', id: 't-1' }, { type: 'READER_CHOSE', id: 't-3' },
+    { type: 'THREAD_UPSERT', thread: sampleThreads()[1] }, { type: 'THREAD_TRASHED', id: 't-1' }, { type: 'THREAD_TRASHED', id: 't-2' },
+    { type: 'READER_CHOSE', id: 't-1' }, { type: 'READER_CHOSE', id: 't-3' }, { type: 'READER_ADVANCED', from: 't-1' },
   ];
-  const resets = new Set(['LINK_STARTED', 'LINK_FAILED', 'SYNC_AUTH_REQUIRED']);
-  const choice = a => (['OPEN_THREAD', 'SELECT_THREAD'].includes(a.type) && !a.linkVisit && !a.postVisit) ||
-    a.type === 'MOVE_SELECTION' || a.type === 'LINK_OPENED' || a.type === 'READER_CHOSE' ||
-    (a.type === 'SELECT_AGENT_CONVERSATION' && a.key);
+  const moves = new Set(['OPEN_THREAD', 'SELECT_THREAD', 'MOVE_SELECTION', 'LINK_OPENED', 'READER_CHOSE', 'READER_ADVANCED',
+    'SELECT_AGENT_CONVERSATION', 'READER_ACTED']);
   for (const start of [1280, 390]) {
     let s = reduce(createInitialState({ viewportWidth: start }), { type: 'THREADS_LOADED', threads: sampleThreads() });
-    let chose = false, seed = 4242 + start;
+    let seed = 4242 + start;
     for (let i = 0; i < 4096; i++) {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       const action = actions[seed % actions.length];
       const before = s;
       s = reduce(s, action);
-      if (s !== before && resets.has(action.type)) chose = false;
-      else if (s !== before && choice(action)) chose = true;
-      assert.equal(s.chosen, chose, `${i} ${action.type}`);
-      if (action.type === 'READER_CHOSE' && s !== before) {
-        const shown = activeThreadOf(before)?.id === action.id || before.agentsSelectedConversation === 'thread:' + action.id;
-        assert.ok(shown && ['None', 'Bound'].includes(before.linkHold.tag), `${i} chose a thread that was not on screen`);
+      const label = `${start} ${i} ${action.type}`;
+      if (s.sync.tag === 'AuthRequired') assert.equal(s.chosen, null, label);
+      else if (!moves.has(action.type) || action.linkVisit || action.postVisit) {
+        // Only a reader choice moves the choice; a reset clears it.
+        if (['LINK_STARTED', 'LINK_FAILED'].includes(action.type) && s !== before) assert.equal(s.chosen, null, label);
+        else assert.equal(s.chosen, before.chosen, label);
       }
-      if (!readerChoseThread(s)) assert.equal(keyActs(s), false, `${i} ${action.type}`);
+      for (const id of keyTargets(s)) assert.equal(id, chosenThreadId(s), label);
+      if (action.type === 'READER_CHOSE' && s !== before) assert.equal(activeThreadOf(before)?.id ?? action.id, action.id, label);
     }
   }
 });

@@ -62,7 +62,7 @@ import {
   mapKeyToAction,
   parseDeepLinkLocation,
   parseHashDeepLink,
-  readerChoseThread,
+  mayActOn,
   hasArtifactQuery,
   isArtifactQueryKey,
   parseMailHash,
@@ -1325,9 +1325,10 @@ async function loadNormalizedArtifact(artifactId) {
 
 function markSelectedConversationRead() {
   // A default desktop preview is not a deliberate visit.
-  if (postLink.tag !== 'Idle' || !readerChoseThread(state) || !state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
+  if (postLink.tag !== 'Idle' || !state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
   const stream = dom.mainContent.querySelector('.agent-forum-stream');
   const id = stream?.dataset.threadId;
+  if (!mayActOn(state, id)) return;
   if (!id || state.agentsSelectedConversation !== 'thread:' + id || readingHistory(stream)) return;
   const thread = state.threads.find(t => t.id === id);
   if (thread?.unread_for_human) void markActiveThreadRead(thread, stream);
@@ -1343,11 +1344,13 @@ async function saveReportRead(id, rev, viewer) {
 }
 
 async function markOpenedReportRead() {
-  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !readerChoseThread(state) ||
-    document.hidden || dom.detailPane.hidden) return;
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || document.hidden || dom.detailPane.hidden) return;
   const view = state.view;
   const standalone = view.tag === 'Artifact' && view.phase === 'Ready';
   const thread = standalone ? null : activeThreadOf(state);
+  // A standalone report keeps its own rule (opened by its link); a thread report
+  // needs the reader's choice of its thread.
+  if (!standalone && !mayActOn(state, thread?.id)) return;
   const report = standalone ? view.artifact : thread?.artifact;
   if (!report || report.kind === 'form') return;
   const { id, artifact_rev: rev } = report;
@@ -1388,7 +1391,7 @@ async function savePostRead(id, lastId, viewer) {
 }
 
 async function markActiveThreadRead(thread, conversation = null) {
-  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !readerChoseThread(state) || !thread ||
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !mayActOn(state, thread?.id) || !thread ||
       thread.trashed_at != null || pendingArtifactRead(thread, state.artifactReads)) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
@@ -1570,6 +1573,11 @@ function readerActing(id) {
   return state.linkHold.visit;
 }
 function readerActed(id, ok, visit) { dispatch({ type: 'READER_ACTED', id, ok, visit }); }
+// After the local update of the reader's own accepted command: if it acted on the
+// chosen thread, the next row becomes chosen. A newer visit owns the view otherwise.
+function readerAdvanced(id, route) {
+  if (route === routeSeq) dispatch({ type: 'READER_ADVANCED', from: id });
+}
 
 async function runThreadCommand(threadId, action) {
   const visit = readerActing(threadId);
@@ -1602,6 +1610,7 @@ async function runThreadCommand(threadId, action) {
     if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
+    readerAdvanced(threadId, route);
     const counts = mailFilterCounts(state.threads, state.trashedThreads);
     if (state.view.tag === "Mail" && state.view.filter === "inbox" && counts.inbox === 0) {
       dispatch({ type: "NOTICE_CLEAR" });
@@ -1637,6 +1646,7 @@ async function runBulkCommand(ids, action) {
         approval: res?.next?.approval,
         keepVisit: route !== routeSeq,
       });
+      readerAdvanced(id, route);
       okCount += 1;
     } catch (err) {
       readerActed(id, false, visits.get(id));
@@ -1684,6 +1694,7 @@ async function runTrashThreads(ids) {
         // A newer visit (Back to a post, a link) keeps its address and state.
         keepVisit: route !== routeSeq,
       });
+      readerAdvanced(id, route);
       trashedIds.push(id);
     } catch (err) {
       lastError = err;
@@ -1744,6 +1755,7 @@ async function runPurgeThread(id) {
     readerActed(id, true, visit);
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id, keepVisit: route !== routeSeq });
+    readerAdvanced(id, route);
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });
   } catch (err) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Permanent delete failed." });
@@ -5136,7 +5148,7 @@ window.addEventListener("keydown", (e) => {
   });
 
   // A provisional selection is not the destination of the current link.
-  if ((unresolvedLink() || !readerChoseThread(state)) && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
+  if ((unresolvedLink() || !mayActOn(state, action?.id)) && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
   if (action?.type === "TRASH_REQUEST") {
     const check = keyGuard.canRunDestructive({ repeat: e.repeat });
     if (!check.allowed) {
@@ -5242,14 +5254,14 @@ function markVisibleDiscussionRead() {
   }
 }
 
-// A tap, click or typing in the thread on screen chooses that thread (readerChoseThread).
+// A tap, click or typing in the thread on screen chooses that thread (chosenThreadId).
 // Scrolling alone does not.
 for (const type of ['pointerdown', 'input']) {
   document.addEventListener(type, event => {
-    if (!event.isTrusted || readerChoseThread(state)) return;
+    if (!event.isTrusted || state.sync.tag === 'AuthRequired') return;
     const shown = event.target instanceof Element &&
       event.target.closest('.thread-detail[data-thread-id], .agent-forum-stream[data-thread-id]');
-    if (shown) dispatch({ type: 'READER_CHOSE', id: shown.dataset.threadId });
+    if (shown && !mayActOn(state, shown.dataset.threadId)) dispatch({ type: 'READER_CHOSE', id: shown.dataset.threadId });
   }, true);
 }
 

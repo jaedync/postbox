@@ -1055,6 +1055,30 @@ test('after a page load the desktop shows its default row unread until the reade
   assert.equal(await unread(), false, 'a click in the shown thread reads it');
 });
 
+test('when another client trashes the chosen thread, the next row waits for a new choice', async t => {
+  for (const viewport of [desktop, phone]) {
+    const page = await newPage(t);
+    const { origin, password, id, api, human } = await fixture(t);
+    const { id: b } = await api('/api/threads', { slug: 'other', title: 'Another request' });
+    await api('/api/threads/' + b + '/messages', { kind: 'message', body: 'News on the other request.' });
+    await api('/api/threads/' + b + '/command', { action: 'claim' });
+    await api('/api/threads/' + b + '/command', { action: 'ask_human' });
+    await signIn(page, origin, password, viewport);
+    await page.locator(`.thread-row[data-thread-id="${id}"] .thread-row-main`).click();
+    await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+    if (viewport === phone) await page.goBack();
+    await page.waitForTimeout(1000);
+    const writes = recordWrites(page);
+    await api('/api/threads/' + id + '/trash', {}, human);
+    await page.waitForTimeout(2500);
+    if (viewport === desktop) await page.locator(`.thread-detail[data-thread-id="${b}"]`).waitFor();
+    for (const key of ['Delete', '#', 's']) await page.keyboard.press(key);
+    await page.waitForTimeout(800);
+    assert.deepEqual(writes.filter(w => w.includes('/threads/' + b + '/')), [], `${viewport.width}: the next row is not read or changed`);
+    await page.close();
+  }
+});
+
 test('an earlier notification click does not replace a newer link', async t => {
   const page = await newPage(t);
   const { origin, password, gallery, api } = await fixture(t);
