@@ -102,8 +102,15 @@ async function readerChecks() {
     const nextForm = page.locator(`.forum-composer[data-thread-id="${next.id}"]`);
     await nextForm.waitFor();
     assert.equal(new URL(page.url()).hash, '', 'snoozing a linked post must clear its address');
-    await Promise.all([readNext(), page.reload()]);
+    // After a reload the shown row waits for a reader choice.
+    const readsAfterReload = [];
+    const countRead = req => { if (req.url().includes(`/api/threads/${next.id}/read`)) readsAfterReload.push(req.url()); };
+    page.on('request', countRead);
+    await page.reload();
     await nextForm.waitFor();
+    await page.waitForTimeout(1500);
+    page.off('request', countRead);
+    assert.deepEqual(readsAfterReload, [], 'after a reload the default row is not read');
     // A deliberate new visit to the snoozed topic is still valid.
     await page.goto(`${mock.url}/?visit=2#/thread/${topic.id}/post/post-only`);
     await page.locator('#forum-stream .linked-post[data-message-id="post-only"]').waitFor();

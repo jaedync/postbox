@@ -1023,6 +1023,38 @@ test('an automatic update from the previous release keeps a notification that ar
   await checkNoWrites(page, origin, api, id, writes);
 });
 
+test('after a page load the desktop shows its default row unread until the reader chooses a thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, unread } = await fixture(t);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'The pictures are ready.' });
+  const writes = recordWrites(page);
+  await signIn(page, origin, password);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  await page.waitForTimeout(1500);
+  const onRow = () => writes.filter(w => w.includes('/threads/' + id + '/'));
+  assert.deepEqual(onRow(), [], 'the default row is shown but not read');
+  assert.equal(await unread(), true);
+  for (const key of ['Delete', '#', 's']) await page.keyboard.press(key);
+  await page.waitForTimeout(800);
+  assert.deepEqual(onRow(), [], 'no key acts before a choice');
+  await page.locator(`.thread-row[data-thread-id="${id}"] .thread-row-main`).click();
+  await page.waitForTimeout(1500);
+  assert.ok(onRow().some(w => w.endsWith('/read')), 'a click reads the thread: ' + onRow());
+  assert.equal(await unread(), false);
+  // A new page load starts over.
+  await page.reload();
+  await page.locator('html[data-startup="ready"]').waitFor();
+  const before = onRow().length;
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'More news on the gallery request.' });
+  await page.waitForTimeout(2500);
+  assert.equal(onRow().length, before, 'after a reload the new post stays unread');
+  assert.equal(await unread(), true);
+  // A click in the thread on screen also chooses it.
+  await page.locator(`.thread-detail[data-thread-id="${id}"] .forum-post-body`).last().click();
+  await page.waitForTimeout(1500);
+  assert.equal(await unread(), false, 'a click in the shown thread reads it');
+});
+
 test('an earlier notification click does not replace a newer link', async t => {
   const page = await newPage(t);
   const { origin, password, gallery, api } = await fixture(t);

@@ -62,6 +62,7 @@ import {
   mapKeyToAction,
   parseDeepLinkLocation,
   parseHashDeepLink,
+  readerChoseThread,
   hasArtifactQuery,
   isArtifactQueryKey,
   parseMailHash,
@@ -1324,7 +1325,7 @@ async function loadNormalizedArtifact(artifactId) {
 
 function markSelectedConversationRead() {
   // A default desktop preview is not a deliberate visit.
-  if (postLink.tag !== 'Idle' || !state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
+  if (postLink.tag !== 'Idle' || !readerChoseThread(state) || !state.agentsSelectedConversation || state.agentsMode !== 'conversations') return;
   const stream = dom.mainContent.querySelector('.agent-forum-stream');
   const id = stream?.dataset.threadId;
   if (!id || state.agentsSelectedConversation !== 'thread:' + id || readingHistory(stream)) return;
@@ -1342,7 +1343,8 @@ async function saveReportRead(id, rev, viewer) {
 }
 
 async function markOpenedReportRead() {
-  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || document.hidden || dom.detailPane.hidden) return;
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !readerChoseThread(state) ||
+    document.hidden || dom.detailPane.hidden) return;
   const view = state.view;
   const standalone = view.tag === 'Artifact' && view.phase === 'Ready';
   const thread = standalone ? null : activeThreadOf(state);
@@ -1386,7 +1388,7 @@ async function savePostRead(id, lastId, viewer) {
 }
 
 async function markActiveThreadRead(thread, conversation = null) {
-  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !thread ||
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || !readerChoseThread(state) || !thread ||
       thread.trashed_at != null || pendingArtifactRead(thread, state.artifactReads)) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
@@ -5134,7 +5136,7 @@ window.addEventListener("keydown", (e) => {
   });
 
   // A provisional selection is not the destination of the current link.
-  if (unresolvedLink() && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
+  if ((unresolvedLink() || !readerChoseThread(state)) && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
   if (action?.type === "TRASH_REQUEST") {
     const check = keyGuard.canRunDestructive({ repeat: e.repeat });
     if (!check.allowed) {
@@ -5238,6 +5240,17 @@ function markVisibleDiscussionRead() {
     const active = activeThreadOf(state);
     if (active?.id === mountedDetail.threadId) void markActiveThreadRead(active);
   }
+}
+
+// A tap, click or typing in the thread on screen chooses that thread (readerChoseThread).
+// Scrolling alone does not.
+for (const type of ['pointerdown', 'input']) {
+  document.addEventListener(type, event => {
+    if (!event.isTrusted || readerChoseThread(state)) return;
+    const shown = event.target instanceof Element &&
+      event.target.closest('.thread-detail[data-thread-id], .agent-forum-stream[data-thread-id]');
+    if (shown) dispatch({ type: 'READER_CHOSE', id: shown.dataset.threadId });
+  }, true);
 }
 
 dom.detailPane.addEventListener('scroll', event => {

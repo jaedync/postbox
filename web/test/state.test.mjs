@@ -24,6 +24,7 @@ import {
   mapKeyToAction,
   parseDeepLinkLocation,
   hasArtifactQuery,
+  readerChoseThread,
   parseHashDeepLink,
   parseMailHash,
   reduce,
@@ -668,6 +669,86 @@ test('only a valid conversation releases the hold in Agents', () => {
   }
 });
 
+const KEYS = ['Delete', 'Backspace', '#', 's'];
+const keyActs = s => KEYS.some(key => mapKeyToAction(s, { key, inEditable: false }) !== null);
+
+test('after a page load no thread is chosen: reads and single-thread keys wait for a reader choice', () => {
+  const mail = reduce(createInitialState({ viewportWidth: 1280 }), { type: 'THREADS_LOADED', threads: sampleThreads() });
+  assert.equal(activeThreadOf(mail)?.id, 't-1', 'the desktop still shows its default row');
+  assert.equal(readerChoseThread(mail), false);
+  assert.equal(keyActs(mail), false, 'no key acts on the default row');
+  for (const action of [{ type: 'SELECT_THREAD', id: 't-2' }, { type: 'OPEN_THREAD', id: 't-2' }, { type: 'MOVE_SELECTION', delta: 1 },
+    { type: 'OPEN_THREAD', id: 't-1' }]) {
+    const s = reduce(mail, action);
+    assert.equal(readerChoseThread(s), true, action.type);
+    assert.equal(keyActs(s), true, action.type);
+  }
+  for (const action of [{ type: 'THREADS_LOADED', threads: sampleThreads() }, { type: 'VIEWPORT_CHANGED', width: 1400 },
+    { type: 'NAVIGATE_MAIL', filter: 'all' }, { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }, { type: 'OPEN_SEARCH' },
+    { type: 'THREAD_UPSERT', thread: sampleThreads()[0] }, { type: 'OPEN_THREAD', id: 'missing' }]) {
+    const s = reduce(mail, action);
+    assert.equal(readerChoseThread(s), false, action.type);
+    assert.equal(keyActs(s), false, action.type);
+  }
+  // A tap, click or typing in the thread on screen chooses it; never another thread.
+  assert.equal(reduce(mail, { type: 'READER_CHOSE', id: 't-2' }), mail, 'not the thread on screen');
+  assert.equal(readerChoseThread(reduce(mail, { type: 'READER_CHOSE', id: 't-1' })), true);
+  const heldNow = reduce(mail, { type: 'LINK_STARTED' });
+  assert.equal(reduce(heldNow, { type: 'READER_CHOSE', id: 't-1' }), heldNow, 'never behind a hold');
+  // A link that opens is a choice. A new link, a failed one or a new sign-in starts over.
+  const opened = reduce(reduce(linkedMail(), { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }), { type: 'LINK_OPENED' });
+  assert.equal(opened.linkHold.tag, 'Bound');
+  // An accepted command on the opened link advances the queue: a reader choice.
+  const acting = reduce({ ...opened, chosen: false }, { type: 'READER_ACTING', id: 't-3' });
+  const acted = reduce(acting, { type: 'READER_ACTED', id: 't-3', ok: true, visit: acting.linkHold.visit });
+  assert.equal(acted.linkHold.tag, 'None');
+  assert.equal(readerChoseThread(acted), true, 'the next row after an accepted command');
+  const left = reduce(opened, { type: 'NAVIGATE_MAIL', filter: 'all' });
+  assert.equal(readerChoseThread(left), true, 'the opened link stays a choice after the reader moves on');
+  for (const action of [{ type: 'LINK_STARTED' }, { type: 'LINK_FAILED' }, { type: 'SYNC_AUTH_REQUIRED' }]) {
+    const s = reduce(reduce(left, action), { type: 'THREADS_LOADED', threads: sampleThreads() });
+    assert.equal(readerChoseThread(s), false, action.type);
+  }
+});
+
+test('property: random actions never let a single-thread key act before the reader chooses a thread', () => {
+  const actions = [
+    { type: 'LINK_STARTED' }, { type: 'LINK_FAILED' }, { type: 'LINK_OPENED' }, { type: 'SYNC_AUTH_REQUIRED' },
+    { type: 'THREADS_LOADED', threads: sampleThreads() }, { type: 'TRASH_LOADED', threads: sampleTrash() },
+    { type: 'VIEWPORT_CHANGED', width: 390 }, { type: 'VIEWPORT_CHANGED', width: 1300 },
+    { type: 'PALETTE_OPEN' }, { type: 'CLOSE_OR_BACK' }, { type: 'OPEN_SEARCH' }, { type: 'OPEN_AGENTS' },
+    { type: 'OPEN_THREAD', id: 't-2', postVisit: true }, { type: 'OPEN_THREAD', id: 't-3', linkVisit: true },
+    { type: 'NAVIGATE_MAIL', filter: 'inbox', fromHistory: true }, { type: 'NAVIGATE_MAIL', filter: 'all' },
+    { type: 'OPEN_THREAD', id: 'missing' }, { type: 'SELECT_THREAD', id: 't-1' }, { type: 'SELECT_THREAD', id: 'missing' },
+    { type: 'MOVE_SELECTION', delta: -1 }, { type: 'MOVE_SELECTION', delta: 1 },
+    { type: 'SELECT_AGENT_CONVERSATION', key: 'thread:t-3' }, { type: 'OPEN_THREAD', id: 't-4' },
+    { type: 'THREAD_UPSERT', thread: sampleThreads()[1] },
+    { type: 'READER_CHOSE', id: 't-1' }, { type: 'READER_CHOSE', id: 't-3' },
+  ];
+  const resets = new Set(['LINK_STARTED', 'LINK_FAILED', 'SYNC_AUTH_REQUIRED']);
+  const choice = a => (['OPEN_THREAD', 'SELECT_THREAD'].includes(a.type) && !a.linkVisit && !a.postVisit) ||
+    a.type === 'MOVE_SELECTION' || a.type === 'LINK_OPENED' || a.type === 'READER_CHOSE' ||
+    (a.type === 'SELECT_AGENT_CONVERSATION' && a.key);
+  for (const start of [1280, 390]) {
+    let s = reduce(createInitialState({ viewportWidth: start }), { type: 'THREADS_LOADED', threads: sampleThreads() });
+    let chose = false, seed = 4242 + start;
+    for (let i = 0; i < 4096; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const action = actions[seed % actions.length];
+      const before = s;
+      s = reduce(s, action);
+      if (s !== before && resets.has(action.type)) chose = false;
+      else if (s !== before && choice(action)) chose = true;
+      assert.equal(s.chosen, chose, `${i} ${action.type}`);
+      if (action.type === 'READER_CHOSE' && s !== before) {
+        const shown = activeThreadOf(before)?.id === action.id || before.agentsSelectedConversation === 'thread:' + action.id;
+        assert.ok(shown && ['None', 'Bound'].includes(before.linkHold.tag), `${i} chose a thread that was not on screen`);
+      }
+      if (!readerChoseThread(s)) assert.equal(keyActs(s), false, `${i} ${action.type}`);
+    }
+  }
+});
+
 test('random link and reader actions never expose a fallback during a hold', () => {
   const actions = [
     { type: 'LINK_STARTED' }, { type: 'LINK_FAILED' }, { type: 'LINK_OPENED' },
@@ -1035,7 +1116,8 @@ test("THREADS_LOADED preserves loaded artifact while adopting server approval an
 });
 
 test("keyboard shortcut dispatcher maps Cmd+K, j/k/x/Delete/Enter/c/s///Escape and removes e settle", () => {
-  const s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  // The reader chose the row; after a page load alone, single-thread keys wait.
+  const s = reduce(reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() }), { type: 'SELECT_THREAD', id: 't-1' });
 
   assert.deepEqual(mapKeyToAction(s, { key: "k", metaKey: true }), { type: "PALETTE_TOGGLE" });
   assert.deepEqual(mapKeyToAction(s, { key: "K", ctrlKey: true }), { type: "PALETTE_TOGGLE" });
@@ -1267,7 +1349,8 @@ test("mobile Thread view opened from inbox advances to next inbox thread or inbo
 });
 
 test("keyboard shortcuts during Holding target open held thread, never unseen inbox item, and L6 guards hold/trash", () => {
-  let s = reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() });
+  // The reader chose t-1 and replied in it.
+  let s = reduce(reduce(createInitialState(), { type: "THREADS_LOADED", threads: sampleThreads() }), { type: 'SELECT_THREAD', id: 't-1' });
 
   // L6: AFTER_SEND_HOLD ignores missing or trashed thread IDs
   s = reduce(s, { type: "AFTER_SEND_HOLD", threadId: "missing-thread", submittedAt: 1000 });

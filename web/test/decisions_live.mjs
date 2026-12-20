@@ -400,6 +400,8 @@ test('a timeline below a long decision does not send a read for unseen posts', a
   await ask({type:'choice',label:'Select one',options:Array.from({length:36},(_,i)=>'Route '+(i+1))});
   await post('At the end of this topic.');
   const page = await open();
+  // The reader chooses the thread; after a page load alone, nothing is read.
+  await page.locator('.thread-row .thread-row-main').first().click();
   const note=page.locator('.forum-post-body').first();
   await note.waitFor();
   assert.equal(await note.evaluate(el=>el.getBoundingClientRect().top>innerHeight),true);

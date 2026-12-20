@@ -140,6 +140,8 @@ export function createInitialState(overrides = {}) {
     sync: { tag: "Idle" },
     afterSend: { tag: "Idle" },
     linkHold: { tag: 'None' },
+    // No thread is chosen after a page load: see readerChoseThread.
+    chosen: false,
     notice: { tag: "None" },
     palette: { tag: "Closed" },
     drawerOpen: false,
@@ -598,10 +600,44 @@ function validConversation(state, key) {
   return state.activity.some(item => peerConversationKey(item) === key.slice(5));
 }
 
+// A page load can lose or break a link in more ways than the link code can see. So
+// after a page load, a new link, a failed link or a new sign-in, the app reads no
+// thread and no single-thread key acts until the reader chooses a thread: a row,
+// j or k, Enter, a conversation, or a link that opens. An opened link (Bound) may
+// act on its own thread.
+export function readerChoseThread(state) {
+  return state.chosen === true || state.linkHold.tag === 'Bound';
+}
+
+function transitionChosen(state, action) {
+  switch (action.type) {
+    case 'LINK_STARTED':
+    case 'LINK_FAILED':
+    case 'SYNC_AUTH_REQUIRED':
+      return false;
+    case 'OPEN_THREAD':
+    case 'SELECT_THREAD':
+      return action.linkVisit || action.postVisit ? state.chosen === true : true;
+    case 'MOVE_SELECTION':
+    case 'LINK_OPENED':
+    case 'READER_CHOSE':
+      return true;
+    case 'READER_ACTED':
+      // The hub accepted the reader's command on the bound thread; the queue advances.
+      return action.ok ? true : state.chosen === true;
+    case 'SELECT_AGENT_CONVERSATION':
+      return action.key ? true : state.chosen === true;
+    default:
+      return state.chosen === true;
+  }
+}
+
 export function reduce(state, action) {
   if (!action || typeof action.type !== 'string') return state;
-  const next = reduceWorkspace(state, action);
-  if (next === state) return state;
+  const changed = reduceWorkspace(state, action);
+  if (changed === state) return state;
+  const chosen = transitionChosen(state, action);
+  const next = changed.chosen === chosen ? changed : { ...changed, chosen };
   const linkHold = transitionLinkHold(state, action, next);
   // Apply the constraint after queue synchronization, including live updates,
   // viewport changes and late completions of an earlier form submission.
@@ -634,6 +670,13 @@ function reduceWorkspace(state, action) {
     case 'READER_ACTING':
       return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id && !state.linkHold.acting
         ? { ...state } : state;
+    case 'READER_CHOSE': {
+      // A tap, click or typing in the thread on screen chooses it; never one behind a hold.
+      if (state.chosen === true || (state.linkHold.tag !== 'None' && state.linkHold.tag !== 'Bound')) return state;
+      const shown = activeThreadOf(state)?.id === action.id ||
+        (state.view.tag === 'Agents' && state.agentsSelectedConversation === 'thread:' + action.id);
+      return shown ? { ...state } : state;
+    }
     case 'READER_ACTED':
       // A command that the hub accepted on the bound thread is a reader choice; the
       // queue then advances as usual. A rejected one returns to the binding or a hold.
@@ -1446,7 +1489,7 @@ export function mapKeyToAction(state, keyEvent) {
       // Check only the row that is on screen, never a stale list index.
       if (key === "x" && listActive && listActive.id === active?.id) return { type: "BULK_TOGGLE", id: listActive.id };
       if (isBulkSelecting(state) && !state.selectedIds.length) return null;
-      if (active && active.trashed_at == null) {
+      if (active && active.trashed_at == null && readerChoseThread(state)) {
         if (key === "s") return { type: "COMMAND_THREAD", id: active.id, action: "snooze" };
         if (key === "Delete" || key === "Backspace" || key === "#") {
           return { type: "TRASH_REQUEST", id: active.id };
@@ -1456,7 +1499,7 @@ export function mapKeyToAction(state, keyEvent) {
     return null;
   }
 
-  if (state.view.tag === "Thread" && (state.linkHold.tag === 'None' || state.linkHold.tag === 'Bound')) {
+  if (state.view.tag === "Thread" && (state.linkHold.tag === 'None' || state.linkHold.tag === 'Bound') && readerChoseThread(state)) {
     const isTrashed = state.trashedThreads?.some((t) => t.id === state.view.id);
     if (!isTrashed) {
       if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
