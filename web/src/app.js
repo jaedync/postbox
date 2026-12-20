@@ -1719,6 +1719,8 @@ async function refreshThreads({ withFleet = true } = {}) {
     ) {
       if (unsubscribeEvents?.isStable?.()) {
         dispatch({ type: "SYNC_LIVE", cursor: state.sync.cursor || 1 });
+      } else if (unsubscribeEvents?.isOpen?.()) {
+        if (state.sync.tag === 'Error') dispatch({ type: 'SYNC_RECONNECTING' });
       } else if (typeof unsubscribeEvents?.retry === "function") {
         unsubscribeEvents.retry();
       } else {
@@ -1840,6 +1842,10 @@ function reconnectEvents() {
   unsubscribeEvents = api.subscribeEvents({
     onConnecting: () => dispatch({ type: "SYNC_CONNECTING" }),
     onReconnecting: () => dispatch({ type: "SYNC_RECONNECTING" }),
+    // An HTTP retry can finish after the initial Open but before the next beat.
+    onStable: cursor => {
+      if (state.sync.tag === 'Reconnecting') dispatch({ type: 'SYNC_LIVE', cursor });
+    },
     onLive: (cursor, meta) => {
       if (offlineVersionCheckTimer !== null) {
         window.clearTimeout(offlineVersionCheckTimer);

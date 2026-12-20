@@ -301,6 +301,26 @@ test('a successful list refresh cannot make a flapping stream Live', async t => 
   assert.equal(await status(), 'live');
 });
 
+test('a list retry during the first dwell heals when a later heartbeat proves the stream', async t => {
+  const h = await hub(t);
+  const page = await controlledPage(t, h, true);
+  await page.clock.install();
+  await page.goto(h.origin);
+  const badge = page.locator('#sync-status');
+  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+  await page.evaluate(() => window.sources[0].dispatchEvent(new MessageEvent('heartbeat')));
+  await page.route('**/api/threads', route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await page.evaluate(() => window.restorePage());
+  await page.locator('[data-sync="error"]').first().waitFor({ state: 'attached' });
+  const refreshed = page.waitForResponse('**/api/trash');
+  await badge.evaluate(node => node.click());
+  await (await refreshed).finished();
+  assert.equal(await badge.getAttribute('data-sync'), 'reconnecting');
+  await page.clock.fastForward(4500);
+  await page.evaluate(() => window.sources[0].dispatchEvent(new MessageEvent('heartbeat')));
+  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+});
+
 test('a restored offline page keeps its connecting stream when HTTP finishes first', async t => {
   const h = await hub(t);
   const page = await controlledPage(t, h, true);

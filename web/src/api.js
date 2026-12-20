@@ -2038,6 +2038,7 @@ export function createApiClient({
       onConnecting,
       onReconnecting,
       onLive,
+      onStable,
       onEvent,
       onOffline,
       onAuthRequired,
@@ -2149,6 +2150,7 @@ export function createApiClient({
             failures = 0;
             clearTimeout(prev.timer);
             if (recovering) onLive?.(cursor, { opened: true, reconnected: true });
+            if (connection === prev) onStable?.(cursor);
             return;
           }
           default: throw new Error('Unknown connection transition');
