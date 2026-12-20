@@ -144,40 +144,28 @@
   window.addEventListener('error', assetError, true);
   window.addEventListener('postbox-ready', ready);
   document.addEventListener('click', event => {
-    if (event.target.id === 'startup-reload') location.reload();
+    if (event.target.id === 'startup-reload') {
+      window.postboxReloadPending = true;
+      location.reload();
+    }
   });
 })();
 // Notification clicks. The service worker relays a click to an open page as a
 // message (sw.js openRequest). This script runs first in both documents, so a click
-// that arrives before the app module runs, on the sign-in page, or while a reload is
-// in flight still opens its thread: the address names it, and a short-lived copy in
-// sessionStorage lets the next document of this tab apply it.
+// that arrives before the app module runs or on the sign-in page still opens its
+// thread: the address names it. A reload that this page started (sign-in, a UI
+// update, Retry) sets window.postboxReloadPending first; that reload carries the old
+// address, so start it again from the new one.
 (() => {
-  const KEY = 'postbox.open_thread.v1';
-  const TTL_MS = 15000;
   const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/;
-  if (typeof sessionStorage === 'undefined' || typeof location === 'undefined') return;
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(KEY) || 'null');
-    sessionStorage.removeItem(KEY);
-    const age = Date.now() - Number(saved?.at);
-    if (VALID_ID.test(saved?.id) && age >= 0 && age < TTL_MS && location.hash !== '#thread/' + saved.id) {
-      history.replaceState(history.state, '', '#thread/' + saved.id);
-    }
-  } catch (error) {
-    console.warn('Could not read a saved notification click.', error?.name);
-  }
+  if (typeof navigator === 'undefined' || typeof location === 'undefined') return;
   navigator.serviceWorker?.addEventListener('message', ({ origin, data }) => {
     if (origin !== location.origin || data?.type !== 'postbox:open-thread') return;
     if (typeof data.threadId !== 'string' || !VALID_ID.test(data.threadId)) return;
-    try {
-      sessionStorage.setItem(KEY, JSON.stringify({ id: data.threadId, at: Date.now() }));
-    } catch (error) {
-      console.warn('Could not save a notification click.', error?.name);
-    }
     const hash = '#thread/' + data.threadId;
     // A click for the open address fires no navigation event, but it is a new visit.
     if (location.hash === hash) window.dispatchEvent(new Event('postbox-reopen'));
     else location.hash = hash;
+    if (window.postboxReloadPending) location.reload();
   });
 })();

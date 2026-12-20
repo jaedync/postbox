@@ -70,7 +70,6 @@ import {
   visibleThreads,
 } from "./state.js";
 import { initPush, mountPushSettings } from "./push.js";
-import { forgetOtherNotificationClick } from "./notification-clicks.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
@@ -272,6 +271,11 @@ const uiVersion = createUiVersionController({
   demoMode,
   // A reload would drop a held link, after which the default row can be read.
   hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) || unresolvedLink(),
+  // routeLocation and first-paint.js start the reload again if the address changes.
+  reload: () => {
+    window.postboxReloadPending = true;
+    window.location.reload();
+  },
   onUpdatePending: () => {
     dispatch({
       type: "NOTICE_INFO",
@@ -5123,7 +5127,8 @@ function routeLocation({ force = false } = {}) {
   if (!force && isRoutedEntry()) return;
   markRouted();
   routeSeq++;
-  forgetOtherNotificationClick();
+  // A reload that the app started carries the old address; start it from this one.
+  if (window.postboxReloadPending) window.location.reload();
   const oldNotice = linkNotice;
   linkNotice = null;
   leavePost(false);

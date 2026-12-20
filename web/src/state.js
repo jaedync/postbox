@@ -1496,7 +1496,11 @@ export function parseHashDeepLink(hash) {
   // The route name ends at any character that cannot continue a word: a broken
   // escape ('%'), a decoded space or dot, a slash. #threads and #thread-intro stay anchors.
   const route = /^#\/*(?:thread|artifact)(?![A-Za-z0-9_-])/i;
-  if (route.test(trimmed) || route.test(decodeHash(trimmed))) return { kind: 'malformed' };
+  const decoded = decodeHash(trimmed);
+  if (route.test(trimmed) || route.test(decoded)) return { kind: 'malformed' };
+  // An escape can also join the route name to the next character (%30 before an ID
+  // that starts with 0). A real page anchor needs no escape to name a route.
+  if (trimmed.includes('%') && /^#\/*(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
   return null;
 }
 

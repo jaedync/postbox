@@ -52,33 +52,26 @@ test('delayed startup can finish but an error cannot reveal a partial interface'
 });
 
 // Notification clicks: the worker can message the page before app modules run, on
-// the sign-in page, or while a reload is in flight.
-function startClicks({ hash = '', saved = null, now = 1_000_000 } = {}) {
-  const store = new Map(saved ? [['postbox.open_thread.v1', JSON.stringify(saved)]] : []);
-  const location = { origin: 'https://hub.test', hash };
+// the sign-in page, or while a reload that the page started is in flight.
+function startClicks({ hash = '', reloading = false } = {}) {
+  const location = { origin: 'https://hub.test', hash, reloads: 0, reload() { this.reloads++; } };
   const fired = [];
-  const replaced = [];
   let onMessage = null;
-  const DateNow = class extends Date { static now() { return now; } };
+  const window = { addEventListener(){}, removeEventListener(){}, dispatchEvent: event => fired.push(event.type), postboxReloadPending: reloading };
   script.runInNewContext({
     document: {documentElement:{style:{setProperty(){}},dataset:{startup:'loading'},hasAttribute:()=>true},querySelectorAll:()=>[],addEventListener(){}},
-    window: {addEventListener(){},removeEventListener(){},dispatchEvent:event=>fired.push(event.type)},
-    getComputedStyle:()=>({getPropertyValue:()=> '1'}),
+    window, getComputedStyle:()=>({getPropertyValue:()=> '1'}),
     setTimeout(){}, clearTimeout(){}, matchMedia:()=>({matches:false}), localStorage:{getItem:()=>null},
-    Event: class { constructor(type) { this.type = type; } }, Date: DateNow, JSON,
-    location,
-    history: { state: { keep: 1 }, replaceState(state, _title, url) { replaced.push([state, url]); location.hash = url; } },
-    sessionStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value), removeItem: key => store.delete(key) },
+    Event: class { constructor(type) { this.type = type; } }, location,
     navigator: { serviceWorker: { addEventListener(type, fn) { if (type === 'message') onMessage = fn; } } },
   });
-  return { location, fired, replaced, store, send: (data, origin = location.origin) => onMessage({ origin, data }) };
+  return { location, fired, send: (data, origin = location.origin) => onMessage({ origin, data }) };
 }
 
-test('a notification click sets the thread address and keeps it for a reload in flight', () => {
+test('a notification click sets the thread address or starts a new visit for the open one', () => {
   const page = startClicks({ hash: '#/mail/all' });
   page.send({ type: 'postbox:open-thread', threadId: 't_3' });
   assert.equal(page.location.hash, '#thread/t_3');
-  assert.deepEqual(JSON.parse(page.store.get('postbox.open_thread.v1')), { id: 't_3', at: 1_000_000 });
   page.send({ type: 'postbox:open-thread', threadId: 't_3' });
   assert.deepEqual(page.fired, ['postbox-reopen'], 'a click for the open address starts a new visit');
   page.send({ type: 'postbox:open-thread', threadId: 't_4' }, 'https://other.test');
@@ -86,17 +79,12 @@ test('a notification click sets the thread address and keeps it for a reload in 
   page.send({ type: 'postbox:refresh-push' });
   assert.equal(page.location.hash, '#thread/t_3');
   assert.deepEqual(page.fired, ['postbox-reopen']);
+  assert.equal(page.location.reloads, 0, 'no reload without one in flight');
 });
 
-test('a new document applies a recent saved click once and drops an old one', () => {
-  const recent = startClicks({ saved: { id: 't_3', at: 1_000_000 - 2000 } });
-  assert.deepEqual(recent.replaced, [[{ keep: 1 }, '#thread/t_3']]);
-  assert.equal(recent.store.size, 0);
-  const same = startClicks({ hash: '#thread/t_3', saved: { id: 't_3', at: 1_000_000 - 2000 } });
-  assert.deepEqual(same.replaced, []);
-  for (const saved of [{ id: 't_3', at: 1_000_000 - 60_000 }, { id: 't_3', at: 1_000_000 + 5000 }, { id: '../x', at: 1_000_000 }, 'junk']) {
-    const page = startClicks({ hash: '#/mail/all', saved });
-    assert.deepEqual(page.replaced, [], JSON.stringify(saved));
-    assert.equal(page.store.size, 0);
-  }
+test('a notification click during a reload that the page started reloads from the new address', () => {
+  const page = startClicks({ reloading: true });
+  page.send({ type: 'postbox:open-thread', threadId: 't_3' });
+  assert.equal(page.location.hash, '#thread/t_3');
+  assert.equal(page.location.reloads, 1);
 });
