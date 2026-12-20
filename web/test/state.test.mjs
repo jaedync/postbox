@@ -26,6 +26,7 @@ import {
   hasArtifactQuery,
   chosenThreadId,
   mayActOn,
+  advanceToken,
   parseHashDeepLink,
   parseMailHash,
   reduce,
@@ -716,15 +717,35 @@ test('the choice names one thread: a remote change or another filter does not mo
   }
   const all = reduce(reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-1' }), { type: 'NAVIGATE_MAIL', filter: 'all' });
   if (activeThreadOf(all)?.id !== 't-1') assert.equal(keyActs(all), false, 'another filter keeps the choice on its thread');
-  // After the reader's own accepted command on the chosen thread, the queue advances
-  // and the next row is chosen (READER_ADVANCED). Not after a command on another thread.
+});
+
+test('the queue advances after the reader own command only to the row it named when the command started', () => {
+  const trash = { type: 'THREAD_TRASHED', id: 't-1' };
   const chosen = reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-1' });
-  const trashed = reduce(chosen, { type: 'THREAD_TRASHED', id: 't-1' });
-  const advanced = reduce(trashed, { type: 'READER_ADVANCED', from: 't-1' });
-  assert.equal(chosenThreadId(advanced), activeThreadOf(trashed)?.id);
-  assert.ok(chosenThreadId(advanced));
-  const other = reduce(reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-2' }), { type: 'THREAD_TRASHED', id: 't-1' });
-  assert.equal(chosenThreadId(reduce(other, { type: 'READER_ADVANCED', from: 't-1' })), 't-2');
+  const token = advanceToken(chosen, 't-1', trash);
+  assert.ok(token && token.to && token.to !== 't-1');
+  // Normal triage: the result names the row that the update shows.
+  const advanced = reduce(reduce(chosen, trash), { type: 'READER_ADVANCED', ...token });
+  assert.equal(chosenThreadId(advanced), token.to);
+  // No token for a thread that is not chosen.
+  assert.equal(advanceToken(reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-2' }), 't-1', trash), null);
+  // The intended next row left (another client trashed it): no advance.
+  const gone = reduce(reduce(chosen, trash), { type: 'THREAD_TRASHED', id: token.to });
+  assert.equal(chosenThreadId(reduce(gone, { type: 'READER_ADVANCED', ...token })), 't-1');
+  assert.equal(keyActs(reduce(gone, { type: 'READER_ADVANCED', ...token })), false);
+  // Another filter shows another row: no advance.
+  const filter = reduce(reduce(chosen, trash), { type: 'NAVIGATE_MAIL', filter: 'trash' });
+  assert.notEqual(chosenThreadId(reduce(filter, { type: 'READER_ADVANCED', ...token })), token.to === activeThreadOf(filter)?.id ? 'x' : token.to);
+  // A new sign-in, then the same thread chosen again: the old result does not advance.
+  let again = reduce(reduce(chosen, { type: 'SYNC_AUTH_REQUIRED' }), { type: 'THREADS_LOADED', threads: sampleThreads() });
+  again = reduce({ ...again, sync: { tag: 'Live', cursor: 1 } }, { type: 'SELECT_THREAD', id: 't-1' });
+  assert.equal(chosenThreadId(again), 't-1');
+  const late = reduce(reduce(again, trash), { type: 'READER_ADVANCED', ...token });
+  assert.equal(chosenThreadId(late), 't-1', 'an old result after a new sign-in');
+  // A late command result keeps the sign-in screen.
+  const signedOut = reduce(chosen, { type: 'SYNC_AUTH_REQUIRED' });
+  const result = reduce(signedOut, { type: 'THREAD_PHASE_CHANGED', id: 't-2', state: { phase: 'snoozed' } });
+  assert.equal(result.sync.tag, 'AuthRequired');
 });
 
 test('a standalone report, a new sign-in or the sign-in screen does not choose a thread', () => {
@@ -758,10 +779,15 @@ test('a standalone report, a new sign-in or the sign-in screen does not choose a
 
 test('an accepted command on an opened link chooses that thread, so the queue can advance from it', () => {
   const opened = reduce(reduce(linkedMail(), { type: 'OPEN_THREAD', id: 't-3', linkVisit: true }), { type: 'LINK_OPENED' });
+  const update = { type: 'THREAD_TRASHED', id: 't-3' };
+  const token = advanceToken(opened, 't-3', update);
+  assert.ok(token && token.to !== 't-3', 'the token names the row after the opened link');
   const acting = reduce(opened, { type: 'READER_ACTING', id: 't-3' });
   const acted = reduce(acting, { type: 'READER_ACTED', id: 't-3', ok: true, visit: acting.linkHold.visit });
   assert.equal(acted.linkHold.tag, 'None');
   assert.equal(chosenThreadId(acted), 't-3');
+  const advanced = reduce(reduce(acted, update), { type: 'READER_ADVANCED', ...token });
+  assert.equal(chosenThreadId(advanced), token.to);
 });
 
 test('property: random actions let reads and single-thread keys reach only the chosen thread', () => {

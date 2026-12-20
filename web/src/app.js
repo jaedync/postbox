@@ -63,6 +63,7 @@ import {
   parseDeepLinkLocation,
   parseHashDeepLink,
   mayActOn,
+  advanceToken,
   hasArtifactQuery,
   isArtifactQueryKey,
   parseMailHash,
@@ -1573,13 +1574,16 @@ function readerActing(id) {
   return state.linkHold.visit;
 }
 function readerActed(id, ok, visit) { dispatch({ type: 'READER_ACTED', id, ok, visit }); }
-// After the local update of the reader's own accepted command: if it acted on the
-// chosen thread, the next row becomes chosen. A newer visit owns the view otherwise.
-function readerAdvanced(id, route) {
-  if (route === routeSeq) dispatch({ type: 'READER_ADVANCED', from: id });
+// After the local update of the reader's own accepted command on the chosen thread,
+// the row that the command named at its start becomes chosen (state.js advanceToken).
+// A newer visit owns the view otherwise.
+function readerAdvanced(token, route) {
+  if (token && route === routeSeq) dispatch({ type: 'READER_ADVANCED', ...token });
 }
 
 async function runThreadCommand(threadId, action) {
+  const token = action === 'snooze'
+    ? advanceToken(state, threadId, { type: 'THREAD_PHASE_CHANGED', id: threadId, state: { phase: 'snoozed' } }) : null;
   const visit = readerActing(threadId);
   const route = routeSeq;
   try {
@@ -1610,7 +1614,7 @@ async function runThreadCommand(threadId, action) {
     if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
-    readerAdvanced(threadId, route);
+    readerAdvanced(token, route);
     const counts = mailFilterCounts(state.threads, state.trashedThreads);
     if (state.view.tag === "Mail" && state.view.filter === "inbox" && counts.inbox === 0) {
       dispatch({ type: "NOTICE_CLEAR" });
@@ -1632,6 +1636,8 @@ async function runBulkCommand(ids, action) {
   const route = routeSeq;
   let okCount = 0;
   let lastError = null;
+  const tokens = new Map(action === 'snooze' ? targets.map(id =>
+    [id, advanceToken(state, id, { type: 'THREAD_PHASE_CHANGED', id, state: { phase: 'snoozed' } })]) : []);
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
   for (const id of targets) {
     try {
@@ -1646,7 +1652,7 @@ async function runBulkCommand(ids, action) {
         approval: res?.next?.approval,
         keepVisit: route !== routeSeq,
       });
-      readerAdvanced(id, route);
+      readerAdvanced(tokens.get(id), route);
       okCount += 1;
     } catch (err) {
       readerActed(id, false, visits.get(id));
@@ -1665,6 +1671,7 @@ async function runBulkCommand(ids, action) {
 async function runTrashThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
+  const tokens = new Map(targets.map(id => [id, advanceToken(state, id, { type: 'THREAD_TRASHED', id })]));
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
   const route = routeSeq;
   const trashedIds = [];
@@ -1694,7 +1701,7 @@ async function runTrashThreads(ids) {
         // A newer visit (Back to a post, a link) keeps its address and state.
         keepVisit: route !== routeSeq,
       });
-      readerAdvanced(id, route);
+      readerAdvanced(tokens.get(id), route);
       trashedIds.push(id);
     } catch (err) {
       lastError = err;
@@ -1743,6 +1750,7 @@ async function runRestoreThreads(ids) {
 }
 
 async function runPurgeThread(id) {
+  const token = advanceToken(state, id, { type: 'THREAD_PURGED', id });
   const visit = readerActing(id);
   const route = routeSeq;
   try {
@@ -1755,7 +1763,7 @@ async function runPurgeThread(id) {
     readerActed(id, true, visit);
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id, keepVisit: route !== routeSeq });
-    readerAdvanced(id, route);
+    readerAdvanced(token, route);
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });
   } catch (err) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Permanent delete failed." });
@@ -5261,7 +5269,15 @@ for (const type of ['pointerdown', 'input']) {
     if (!event.isTrusted || state.sync.tag === 'AuthRequired') return;
     const shown = event.target instanceof Element &&
       event.target.closest('.thread-detail[data-thread-id], .agent-forum-stream[data-thread-id]');
-    if (shown && !mayActOn(state, shown.dataset.threadId)) dispatch({ type: 'READER_CHOSE', id: shown.dataset.threadId });
+    const id = shown?.dataset.threadId;
+    if (!id || mayActOn(state, id)) return;
+    // The default desktop Agents preview has no selection yet: select what is shown.
+    if (state.view.tag === 'Agents' && shown.matches('.agent-forum-stream') &&
+      (state.linkHold.tag === 'None' || state.linkHold.tag === 'Bound')) {
+      dispatch({ type: 'SELECT_AGENT_CONVERSATION', key: 'thread:' + id });
+    } else {
+      dispatch({ type: 'READER_CHOSE', id });
+    }
   }, true);
 }
 

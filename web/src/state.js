@@ -142,6 +142,8 @@ export function createInitialState(overrides = {}) {
     linkHold: { tag: 'None' },
     // The thread that the reader chose since the page load: see chosenThreadId.
     chosen: null,
+    // Changes with each reset or change of the chosen thread (advanceToken).
+    chosenSerial: 0,
     notice: { tag: "None" },
     palette: { tag: "Closed" },
     drawerOpen: false,
@@ -631,8 +633,9 @@ function transitionChosen(state, action, next) {
     case 'SELECT_THREAD':
       return action.linkVisit || action.postVisit ? state.chosen ?? null : action.id;
     case 'MOVE_SELECTION':
-    case 'READER_ADVANCED':
       return shown();
+    case 'READER_ADVANCED':
+      return action.to;
     case 'LINK_OPENED':
       return next.linkHold.tag === 'Bound' ? next.linkHold.threadId : null;
     case 'READER_CHOSE':
@@ -648,13 +651,29 @@ function transitionChosen(state, action, next) {
   }
 }
 
+const CHOICE_RESETS = new Set(['LINK_STARTED', 'LINK_FAILED', 'SYNC_AUTH_REQUIRED']);
+
 export function reduce(state, action) {
   if (!action || typeof action.type !== 'string') return state;
   const next = reduceWorkspace(state, action);
   if (next === state) return state;
   const held = applyLinkHold(state, action, next);
   const chosen = transitionChosen(state, action, held);
-  return held.chosen === chosen ? held : { ...held, chosen };
+  const withChoice = held.chosen === chosen ? held : { ...held, chosen };
+  const serial = state.chosenSerial ?? 0;
+  const changed = CHOICE_RESETS.has(action.type) || chosenThreadId(state) !== chosenThreadId(withChoice);
+  return changed ? { ...withChoice, chosenSerial: serial + 1 } : withChoice;
+}
+
+// Taken when the reader's command on the chosen thread starts: the row that the queue
+// shows after the command's own update, and the choice serial. The result may choose
+// that row only while the same choice holds and that row is still the one on screen.
+export function advanceToken(state, from, update) {
+  if (!update || !mayActOn(state, from)) return null;
+  // An accepted command releases an opened link before its update (READER_ACTED).
+  const base = state.linkHold.tag === 'Bound' ? { ...state, linkHold: { tag: 'None' } } : state;
+  const to = activeThreadOf(reduce(base, update))?.id ?? null;
+  return to && to !== from ? { from, to, serial: state.chosenSerial ?? 0 } : null;
 }
 
 function applyLinkHold(state, action, next) {
@@ -690,9 +709,14 @@ function reduceWorkspace(state, action) {
     case 'READER_ACTING':
       return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id && !state.linkHold.acting
         ? { ...state } : state;
-    case 'READER_ADVANCED':
-      // The reader's own command on the chosen thread succeeded: the next row follows.
-      return typeof action.from === 'string' && chosenThreadId(state) === action.from ? { ...state } : state;
+    case 'READER_ADVANCED': {
+      // The reader's own command on the chosen thread succeeded: the row that it named
+      // at its start follows, if the choice did not change and that row is on screen.
+      const current = typeof action.from === 'string' && typeof action.to === 'string' &&
+        action.serial === (state.chosenSerial ?? 0) && chosenThreadId(state) === action.from &&
+        activeThreadOf(state)?.id === action.to;
+      return current ? { ...state } : state;
+    }
     case 'READER_CHOSE': {
       // A tap, click or typing in the thread on screen chooses it; never one behind a hold.
       if (state.sync.tag === 'AuthRequired' || chosenThreadId(state) === action.id ||
@@ -820,12 +844,8 @@ function reduceWorkspace(state, action) {
         heldThreadId(state) === action.id && action.state?.phase === "snoozed"
           ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
           : state.afterSend;
-      const next = {
-        ...state,
-        threads,
-        afterSend,
-        sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
-      };
+      // A late command result is not a sign-in: the sign-in screen stays.
+      const next = { ...state, threads, afterSend };
       return syncQueueSelection(next, true);
     }
 
