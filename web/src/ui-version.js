@@ -6,6 +6,9 @@ export const UI_VERSION_META_NAME = "postbox-ui-version";
 export const UI_VERSION_HEADER = "x-postbox-ui-version";
 export const UI_VERSION_PLACEHOLDER = "__POSTBOX_UI_VERSION__";
 export const RELOAD_GUARD_STORAGE_KEY = "postbox.ui_reload_guard.v1";
+// The newest address (and whether a link was held) while an automatic reload is in
+// flight. The page that replaces this one applies it once (first-paint.js).
+export const RELOAD_TARGET_STORAGE_KEY = "postbox.reload_target.v1";
 export const RELOAD_GUARD_COOLDOWN_MS = 30_000;
 export const VISIBILITY_CHECK_MIN_INTERVAL_MS = 15_000;
 
@@ -239,9 +242,31 @@ export function createUiVersionController({
     doc.addEventListener("visibilitychange", onVisibilityChange);
   }
 
+  function noteReloadTarget({ href, held }) {
+    if (!reloading || !storage || typeof storage.setItem !== "function") return false;
+    try {
+      storage.setItem(RELOAD_TARGET_STORAGE_KEY, JSON.stringify({ href: String(href), held: held === true, at: now() }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // The browser restored this page (back-forward cache): its reload did not happen.
+  function cancelReload() {
+    reloading = false;
+    try {
+      storage?.removeItem?.(RELOAD_TARGET_STORAGE_KEY);
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }
+
   return {
     bootedVersion: cleanBooted,
     getPendingVersion: () => pendingVersion,
+    noteReloadTarget,
+    cancelReload,
     observeServerVersion,
     flushPendingIfIdle,
     checkServerVersionNow,

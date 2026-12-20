@@ -270,12 +270,16 @@ const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 const uiVersion = createUiVersionController({
   demoMode,
   // A reload would drop a held link, after which the default row can be read.
-  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) || unresolvedLink(),
+  // While any link is active (pending, held, opened or a linked post) the update
+  // waits: a list change after the reload starts could end the link on this page.
+  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) ||
+    state.linkHold.tag !== 'None' || postLink.tag !== 'Idle',
+  onReloading: () => noteReloadAddress(),
   // routeLocation and first-paint.js start the reload again if the address changes.
   reload: () => {
     window.postboxReloadPending = true;
     window.location.reload();
-  },
+  }, // first-paint.js postboxStartReload adds nothing here: the router restarts it.
   onUpdatePending: () => {
     dispatch({
       type: "NOTICE_INFO",
@@ -302,6 +306,8 @@ let state = createInitialState({
   listWidth: readStoredListWidth(),
   demoMode,
 });
+// The page this one replaced held a link (first-paint.js reload target): stay held.
+if (window.postboxStartHeld) state = reduce(state, { type: 'LINK_FAILED' });
 
 const artifactLoadsInFlight = new Set();
 const messagesLoadedFor = new Set();
@@ -343,22 +349,21 @@ function replaceAddress(stateObject, url) {
   const key = currentEntryKey();
   window.history.replaceState(key == null ? stateObject : { ...stateObjectOf(stateObject), [ENTRY_KEY]: key }, '', url);
   routed = { href: window.location.href, key: currentEntryKey() };
-  restartPendingReload();
+  noteReloadAddress();
 }
 
-// A reload that the app started (UI update, sign-in, Retry) carries the address it
-// had then. After the address changes, start it again from the new address. The new
-// page cannot know that this page holds a link, so keep this page while Held.
-function restartPendingReload() {
+// An automatic reload carries the address it had when it started. Record the newest
+// address and a held link for the page that replaces this one (first-paint.js).
+function noteReloadAddress() {
   if (!window.postboxReloadPending) return;
-  if (state.linkHold.tag === 'Held') {
-    window.postboxReloadPending = false;
-    window.stop();
-    return;
-  }
-  window.location.reload();
+  uiVersion.noteReloadTarget({ href: window.location.href, held: state?.linkHold.tag === 'Held' });
 }
 window.postboxRouter = true;
+window.addEventListener('pageshow', event => {
+  if (!event.persisted || !window.postboxReloadPending) return;
+  window.postboxReloadPending = false;
+  uiVersion.cancelReload();
+});
 markRouted();
 let pendingDeepLink = parseDeepLink();
 let deepLinkInFlight = null;
@@ -5149,7 +5154,7 @@ function routeLocation({ force = false } = {}) {
   // Clear the old link error only after the route has started its hold: the
   // render that a notice change causes can read the selected row.
   if (oldNotice && !linkNotice && state.notice.text === oldNotice) dispatch({ type: 'NOTICE_CLEAR' });
-  restartPendingReload();
+  noteReloadAddress();
 }
 
 function routeAddress() {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   RELOAD_GUARD_COOLDOWN_MS,
+  RELOAD_TARGET_STORAGE_KEY,
   UI_VERSION_HEADER,
   UI_VERSION_PLACEHOLDER,
   createUiVersionController,
@@ -132,4 +133,23 @@ test("checkServerVersionNow polls /healthz header and triggers reload when newer
   const seen = await ctrl.checkServerVersionNow({ force: true });
   assert.equal(seen, "ffff999988887777");
   assert.equal(reloads, 1);
+});
+
+test('a reload target records the newest address only while a reload is in flight', () => {
+  const store = new Map();
+  const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) };
+  let reloads = 0;
+  const controller = createUiVersionController({
+    bootedVersion: 'aaaaaaaaaaaaaaaa', storage, hasDraft: () => false, reload: () => { reloads++; },
+    now: () => 5000, fetchImpl: null, doc: null,
+  });
+  assert.equal(controller.noteReloadTarget({ href: 'https://hub.test/#/mail/all', held: false }), false, 'idle: nothing saved');
+  assert.equal(store.has(RELOAD_TARGET_STORAGE_KEY), false);
+  controller.observeServerVersion('bbbbbbbbbbbbbbbb');
+  assert.equal(reloads, 1);
+  assert.equal(controller.noteReloadTarget({ href: 'https://hub.test/#/thread/', held: true }), true);
+  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)), { href: 'https://hub.test/#/thread/', held: true, at: 5000 });
+  controller.cancelReload();
+  assert.equal(store.has(RELOAD_TARGET_STORAGE_KEY), false, 'a cancelled reload leaves no target');
+  assert.equal(controller.noteReloadTarget({ href: 'https://hub.test/', held: false }), false);
 });

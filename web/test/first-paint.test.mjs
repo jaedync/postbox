@@ -70,7 +70,7 @@ function startClicks({ hash = '', reloading = false, router = false } = {}) {
     navigator: { serviceWorker: { addEventListener(type, fn) { if (type === 'message') onMessage = fn; } } },
   });
   return {
-    location, fired, send: (data, origin = location.origin) => onMessage({ origin, data }),
+    location, fired, window, send: (data, origin = location.origin) => onMessage({ origin, data }),
     move: type => listeners[type]?.forEach(fn => fn()),
   };
 }
@@ -91,16 +91,58 @@ test('a notification click sets the thread address or starts a new visit for the
 
 test('a history move during a reload that a page without the app router started restarts it', () => {
   for (const type of ['hashchange', 'popstate']) {
-    const page = startClicks({ reloading: true });
+    const page = startClicks();
+    page.window.postboxStartReload();
+    assert.equal(page.location.reloads, 1);
     page.send({ type: 'postbox:open-thread', threadId: 't_3' });
     assert.equal(page.location.hash, '#thread/t_3');
     page.move(type);
-    assert.equal(page.location.reloads, 1, type);
+    assert.equal(page.location.reloads, 2, type);
   }
   const idle = startClicks();
   idle.move('hashchange');
-  assert.equal(idle.location.reloads, 0, 'no reload without one in flight');
-  const app = startClicks({ reloading: true, router: true });
+  idle.move('popstate');
+  assert.equal(idle.location.reloads, 0, 'no history listener without a reload in flight');
+  const app = startClicks({ router: true });
+  app.window.postboxStartReload();
   app.move('popstate');
-  assert.equal(app.location.reloads, 0, 'the app router decides');
+  assert.equal(app.location.reloads, 1, 'the app router decides');
+});
+
+function startTarget(saved, { hash = '', now = 100_000, origin = 'https://hub.test' } = {}) {
+  const store = new Map(saved === undefined ? [] : [['postbox.reload_target.v1', typeof saved === 'string' ? saved : JSON.stringify(saved)]]);
+  const location = { origin, href: origin + '/' + hash, hash, reload() {} };
+  const replaced = [];
+  const window = { addEventListener(){}, removeEventListener(){}, dispatchEvent(){} };
+  script.runInNewContext({
+    document: {documentElement:{style:{setProperty(){}},dataset:{startup:'loading'},hasAttribute:()=>true},querySelectorAll:()=>[],addEventListener(){}},
+    window, getComputedStyle:()=>({getPropertyValue:()=> '1'}),
+    setTimeout(){}, clearTimeout(){}, matchMedia:()=>({matches:false}), localStorage:{getItem:()=>null},
+    Event: class {}, location, URL, JSON, Date: class extends Date { static now() { return now; } },
+    history: { state: { k: 1 }, replaceState(state, _t, url) { replaced.push([state, url]); } },
+    sessionStorage: { getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k) },
+    navigator: { serviceWorker: { addEventListener(){} } },
+  });
+  return { replaced, store, window };
+}
+
+test('a new page applies the reload target of the page it replaced, once', () => {
+  const page = startTarget({ href: 'https://hub.test/#/thread/', held: true, at: 99_000 });
+  assert.deepEqual(page.replaced, [[{ k: 1 }, 'https://hub.test/#/thread/']]);
+  assert.equal(page.window.postboxStartHeld, true);
+  assert.equal(page.store.size, 0);
+  const same = startTarget({ href: 'https://hub.test/', held: false, at: 99_000 });
+  assert.deepEqual(same.replaced, []);
+  assert.equal(same.window.postboxStartHeld, undefined);
+  for (const saved of [
+    { href: 'https://hub.test/#/thread/', held: true, at: 100_000 - 31_000 },
+    { href: 'https://hub.test/#/thread/', held: true, at: 100_000 + 1000 },
+    { href: 'https://other.test/#/thread/', held: true, at: 99_000 },
+    { href: 42, held: true, at: 99_000 }, 'junk',
+  ]) {
+    const page = startTarget(saved);
+    assert.deepEqual(page.replaced, [], JSON.stringify(saved));
+    assert.equal(page.window.postboxStartHeld, undefined);
+    assert.equal(page.store.size, 0);
+  }
 });

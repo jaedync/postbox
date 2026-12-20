@@ -1476,9 +1476,19 @@ const DEEP_LINK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 // changes, so a route encoded many times is found too. Each pass that changes the
 // text makes it shorter, so the loop ends.
 function decodeHash(hash) {
+  const ascii = run => run.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   let text = hash;
   for (;;) {
-    const next = text.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    // A valid UTF-8 run (a no-break space, for example) decodes whole; a broken run
+    // decodes only its ASCII escapes.
+    const next = text.replace(/(?:%[0-9a-f]{2})+/gi, run => {
+      try {
+        return decodeURIComponent(run);
+      } catch (error) {
+        if (error instanceof URIError) return ascii(run);
+        throw error;
+      }
+    });
     if (next === text) return text;
     text = next;
   }
@@ -1495,13 +1505,15 @@ export function parseHashDeepLink(hash) {
   // such as #thread-intro or #artifacts stays an anchor.
   // The route name ends at any character that cannot continue a word: a broken
   // escape ('%'), a decoded space or dot, a slash. #threads and #thread-intro stay anchors.
-  // Spaces, slashes and backslashes before the name are part of a broken route too.
-  const route = /^#[\s/\\]*(?:thread|artifact)(?![A-Za-z0-9_-])/i;
+  // Any characters that are not letters or digits before the name (spaces of any
+  // kind, slashes, a second '#') are part of a broken route too.
+  const route = /^#[^A-Za-z0-9]*(?:thread|artifact)(?![A-Za-z0-9_-])/i;
   const decoded = decodeHash(trimmed);
   if (route.test(trimmed) || route.test(decoded)) return { kind: 'malformed' };
   // An escape can also join the route name to the next character (%30 before an ID
-  // that starts with 0). A real page anchor needs no escape to name a route.
-  if (trimmed.includes('%') && /^#[\s/\\]*(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
+  // that starts with 0), or leave a digit before it (%2thread). A real page anchor
+  // needs no escape to name a route.
+  if (trimmed.includes('%') && /^#[^A-Za-z]{0,16}(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
   return null;
 }
 

@@ -286,8 +286,8 @@
               // Fetch the shell with the new session cookie. Replacing a URL with
               // the same fragment can stay on this sign-in document in WebKit.
               // first-paint.js starts it again if a notification click changes the address.
-              window.postboxReloadPending = true;
-              window.location.reload();
+              if (window.postboxStartReload) window.postboxStartReload();
+              else window.location.reload();
               return;
             }
             if (res.status === 429) {

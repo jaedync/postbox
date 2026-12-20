@@ -144,27 +144,52 @@
   window.addEventListener('error', assetError, true);
   window.addEventListener('postbox-ready', ready);
   document.addEventListener('click', event => {
-    if (event.target.id === 'startup-reload') {
-      window.postboxReloadPending = true;
-      location.reload();
-    }
+    if (event.target.id === 'startup-reload') window.postboxStartReload();
   });
 })();
 // Notification clicks. The service worker relays a click to an open page as a
 // message (sw.js openRequest). This script runs first in both documents, so a click
 // that arrives before the app module runs or on the sign-in page still opens its
-// thread: the address names it. A reload that this page started (sign-in, a UI
-// update, Retry) sets window.postboxReloadPending first; that reload carries the old
-// address, so start it again from the new one. In the app the router decides
-// (window.postboxRouter): it keeps the page when the new address holds a link.
+// thread: the address names it.
+// A reload that this page starts (sign-in, Retry, a UI update) carries the address it
+// had then. Until the new page loads, a history move or a notification click starts
+// it again from the new address. In the app the router decides (window.postboxRouter):
+// it keeps the page when the new address holds a link. The history listeners exist
+// only while a reload is pending: an idle popstate listener here changed how WebKit
+// returns from the HTML full view.
 (() => {
   const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/;
   if (typeof navigator === 'undefined' || typeof location === 'undefined') return;
+  // An automatic UI reload records the newest address of the page it replaces, and
+  // whether a link was held there (ui-version.js noteReloadTarget). Apply it once.
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem('postbox.reload_target.v1');
+      sessionStorage.removeItem('postbox.reload_target.v1');
+      const saved = JSON.parse(raw || 'null');
+      const age = Date.now() - Number(saved?.at);
+      const url = typeof saved?.href === 'string' && age >= 0 && age < 30000 ? new URL(saved.href, location.href) : null;
+      if (url && url.origin === location.origin) {
+        if (url.href !== location.href) history.replaceState(history.state, '', url.href);
+        if (saved.held === true) window.postboxStartHeld = true;
+      }
+    } catch (error) {
+      console.warn('Could not read the reload target.', error?.name);
+    }
+  }
   const restart = () => {
     if (window.postboxReloadPending && !window.postboxRouter) location.reload();
   };
-  window.addEventListener('hashchange', restart);
-  window.addEventListener('popstate', restart);
+  window.postboxStartReload = () => {
+    if (!window.postboxReloadPending) {
+      window.postboxReloadPending = true;
+      if (!window.postboxRouter) {
+        window.addEventListener('hashchange', restart);
+        window.addEventListener('popstate', restart);
+      }
+    }
+    location.reload();
+  };
   navigator.serviceWorker?.addEventListener('message', ({ origin, data }) => {
     if (origin !== location.origin || data?.type !== 'postbox:open-thread') return;
     if (typeof data.threadId !== 'string' || !VALID_ID.test(data.threadId)) return;

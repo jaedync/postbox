@@ -654,7 +654,14 @@ test('a held link stops an automatic UI reload instead of losing the hold', asyn
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
   await held.promise;
   await page.evaluate(() => { location.hash = '#/thread/'; });
-  await page.getByText('Invalid link.').waitFor();
+  // Playwright locators wait for the held navigation; poll from the page.
+  await page.evaluate(() => new Promise(done => {
+    const timer = setInterval(() => {
+      if (!document.body.textContent.includes('Invalid link.')) return;
+      clearInterval(timer);
+      done();
+    }, 50);
+  }));
   await page.evaluate(() => history.back());
   await page.waitForTimeout(800);
   gate.resolve();
@@ -670,7 +677,7 @@ test('a held link stops an automatic UI reload instead of losing the hold', asyn
   assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
 });
 
-test('a filter click during an automatic UI reload keeps the filter', async t => {
+test('an automatic UI update waits at an opened link; a filter click during a later reload is kept', async t => {
   const page = await newPage(t);
   const { origin, password, id, api } = await fixture(t);
   const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
@@ -681,24 +688,61 @@ test('a filter click during an automatic UI reload keeps the filter', async t =>
     const response = await route.fetch();
     await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
   });
+  const documents = [];
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
   await page.route(url => url.pathname === '/', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
+    documents.push(route.request().url());
     held.resolve();
     await gate.promise;
     await route.continue().catch(() => {});
   }, { times: 1 });
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(2500);
+  assert.deepEqual(documents, [], 'no reload while the link is open');
+  // The reader leaves the link; the next list response starts the update.
+  await page.locator('[data-mail-filter="all"]').click();
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'More news on the gallery request.' });
   await held.promise;
   // Playwright's click waits for the held navigation; click from the page.
-  await page.evaluate(() => document.querySelector('[data-mail-filter="all"]').click());
+  await page.evaluate(() => document.querySelector('[data-mail-filter="snoozed"]').click());
   await page.waitForTimeout(500);
   await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.route(url => url.origin !== origin, route => route.abort());
   gate.resolve();
-  await page.locator('html[data-startup="ready"]').waitFor({ timeout: 20_000 });
+  await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready' && performance.getEntriesByType('navigation')[0]?.type === 'reload', null, { timeout: 20_000 });
+  await page.waitForTimeout(1000);
+  assert.equal(new URL(page.url()).hash, '#/mail/snoozed');
+});
+
+test('a remote Snooze in the same list as a UI update does not reload away from a post link', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, human } = await fixture(t);
+  const { id: a } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await api(`/api/threads/${a}/command`, { action: 'claim' });
+  const first = await api('/api/threads/' + a + '/messages', { kind: 'message', body: 'First post.' });
+  await api(`/api/threads/${a}/command`, { action: 'ask_human' });
+  await signIn(page, origin, password);
+  await visit(page, `#/thread/${a}/post/${first.id ?? first.message?.id}`);
+  await page.locator('.linked-post').waitFor();
+  await page.waitForTimeout(800);
+  await page.route(url => url.pathname === '/api/threads', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
+  });
+  const writes = recordWrites(page);
+  await api(`/api/threads/${a}/command`, { action: 'snooze', wake_at: Math.floor(Date.now() / 1000) + 3600 }, human);
+  await page.waitForTimeout(3000);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.locator('html[data-startup="ready"]').waitFor();
   await page.waitForTimeout(1500);
-  assert.equal(new URL(page.url()).hash, '#/mail/all');
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
 });
 
 test('an earlier notification click does not replace a newer link', async t => {
