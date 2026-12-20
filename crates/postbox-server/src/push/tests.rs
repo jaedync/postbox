@@ -58,6 +58,14 @@ fn config_rejects_incomplete_and_mismatched_keys() {
 }
 
 #[test]
+fn https_subject_rejects_invalid_octets_before_url_repair() {
+    for path in ["%xy", "%", "%a", "%0g", "%f%20", "<contact>", "\"contact\"", "a b", "a\\b", "π", "a|b", "{x}"] {
+        assert!(!valid_subject(&format!("https://example.org/{path}")), "{path}");
+    }
+    assert!(valid_subject("https://example.org/contact%20us?ref=%2F"));
+}
+
+#[test]
 fn https_contact_is_a_valid_vapid_subject() {
     let pair = ES256KeyPair::generate();
     let secret = B64::encode_string(&pair.to_bytes());

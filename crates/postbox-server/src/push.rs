@@ -72,7 +72,11 @@ fn valid_subject(subject: &str) -> bool {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         return !authority.is_empty()
             && !authority.contains('@')
-            && !rest.contains('\\')
+            // The original string goes into the contact claim, not URL's repaired serialization.
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&b))
+            && rest.split('%').skip(1).all(|tail| {
+                tail.as_bytes().get(..2).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            })
             && reqwest::Url::parse(subject).is_ok_and(|url| url.has_host());
     }
     let Some(address) = subject.strip_prefix("mailto:") else { return false };
