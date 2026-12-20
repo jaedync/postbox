@@ -116,7 +116,8 @@ async function retry(options, path) {
     await page.unroute('**/'+path);
     await reload.tap();
     await page.locator('html[data-startup="ready"] #forum-stream').waitFor();
-    assert.equal(new URL(page.url()).hash,'');
+    // An opened link keeps its address, so Back, Forward and reload return to it.
+    assert.equal(new URL(page.url()).hash,'#/thread/t-ux-3');
     assert.equal(await page.locator('#startup').isVisible(),false);
   } finally {await page.close()}
 }
