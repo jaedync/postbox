@@ -1616,13 +1616,15 @@ export function createApiClient({
     return res.json();
   }
 
-  async function requestEventTicket() {
+  async function requestEventTicket(signal) {
     const res = await doFetch(`${baseUrl}/api/events/ticket`, {
+      signal,
       method: "POST",
       credentials: "same-origin",
       headers: authHeaders(),
       body: JSON.stringify({}),
     });
+    signal?.throwIfAborted();
     notifyUiVersionFromResponse(res);
     if (res.status === 404 || res.status === 405) {
       return null;
@@ -1630,8 +1632,9 @@ export function createApiClient({
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
-    const data = await res.json().catch(() => null);
-    return typeof data?.ticket === "string" && data.ticket.length > 0 ? data.ticket : null;
+    const data = await res.json();
+    if (typeof data?.ticket !== 'string' || !data.ticket) throw new Error('Invalid event ticket');
+    return data.ticket;
   }
 
   return {
@@ -2045,220 +2048,156 @@ export function createApiClient({
       const safeStableMs = Math.max(0, Number(stableAfterMs ?? 4000));
       const safeStaleMs = Math.max(20, Number(staleAfterMs) || 45000);
 
-      onConnecting?.();
-      let closed = false;
-      let es = null;
-      let retryTimer = null;
-      let stabilityTimer = null;
+      const ticketTimeoutMs = 15000;
+      let connection = { tag: 'Idle' };
       let cursor = 0;
-      let hasConnectedOnce = false;
-      let consecutiveFailures = 0;
-      let connectSeq = 0;
-      let openNow = false;
+      let failures = 0;
+      let attempts = 0;
       let lastFrameAt = Date.now();
-      let watchdog = null;
-      // Events can arrive while a replaced stream was silent, so its successor must reload.
-      let replacedSilentStream = false;
-      const touch = () => {
-        lastFrameAt = Date.now();
-      };
 
-      const clearRetryTimer = () => {
-        if (retryTimer !== null) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-      };
-
-      const clearStabilityTimer = () => {
-        if (stabilityTimer !== null) {
-          clearTimeout(stabilityTimer);
-          stabilityTimer = null;
-        }
-      };
-
-      const closeActiveSource = () => {
-        clearStabilityTimer();
-        openNow = false;
-        if (es) {
-          try {
-            es.close();
-          } catch {
-            // Ignore close errors from already-closed EventSource instances.
-          }
-          es = null;
-        }
-      };
-
-      const scheduleRetry = (reason) => {
-        if (closed) return;
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= safeOfflineThreshold) {
-          onOffline?.(reason || "Stream disconnected");
-        } else if (consecutiveFailures >= 2) {
-          onReconnecting?.(reason || "Reconnecting", consecutiveFailures);
-        }
-        const exp = Math.min(consecutiveFailures - 1, 5);
-        const delay = Math.min(safeMaxMs, Math.round(safeBaseMs * Math.pow(2, exp)));
-        clearRetryTimer();
-        retryTimer = setTimeout(() => {
-          retryTimer = null;
-          void connect();
-        }, delay);
-      };
-
-      const handleEvent = (ev) => {
-        if (closed) return;
-        touch();
-        cursor += 1;
-        openNow = true;
-        consecutiveFailures = 0;
-        clearStabilityTimer();
-        hasConnectedOnce = true;
-        onLive?.(cursor, { reconnected: false });
-        try {
-          onEvent?.(JSON.parse(ev.data), ev.type || "message");
-        } catch {
-          // Ignore malformed event payloads.
-        }
-      };
-
-      async function connect() {
-        const mySeq = ++connectSeq;
-        clearRetryTimer();
-        closeActiveSource();
-        if (closed) return;
-
-        let ticket = null;
-        try {
-          ticket = await requestEventTicket();
-        } catch (err) {
-          if (closed || mySeq !== connectSeq) return;
-          if (err?.status === 401 || err?.status === 403) {
-            onAuthRequired?.(err?.message || "Authentication required");
+      // Each attempt owns its resources. A late fetch, frame or timer must still
+      // belong to the current attempt before it can change the connection.
+      function transition(event, data) {
+        const prev = connection;
+        if (prev.tag === 'Stopped') return;
+        switch (event) {
+          case 'Stop':
+          case 'Auth':
+            connection = { tag: 'Stopped' };
+            clearInterval(watchdog);
+            release(prev);
+            if (event === 'Auth') onAuthRequired?.(data);
+            return;
+          case 'Retry':
+            if (prev.tag !== 'Idle' && prev.tag !== 'Waiting') return;
+            if (data === 'manual') failures = 0;
+            break;
+          case 'Check':
+            if (prev.tag === 'FetchingTicket' && Date.now() >= prev.deadline) {
+              transition('Failed', 'Event ticket timed out');
+              return;
+            }
+            if (!prev.source || Date.now() - lastFrameAt <= safeStaleMs) return;
+            break; // Replace a silent source even if it never opened.
+          case 'Failed': {
+            if (prev.tag === 'Waiting') return;
+            failures++;
+            const delay = Math.min(safeMaxMs, safeBaseMs * 2 ** Math.min(failures - 1, 5));
+            const waiting = { tag: 'Waiting', timer: setTimeout(() => {
+              if (connection === waiting) transition('Retry');
+            }, delay) };
+            connection = waiting;
+            release(prev);
+            if (failures >= safeOfflineThreshold) onOffline?.(data);
+            else if (failures >= 2) onReconnecting?.(data, failures);
             return;
           }
-          scheduleRetry(err?.message || "Event stream unreachable");
-          return;
-        }
-        if (closed || mySeq !== connectSeq) return;
-
-        const streamUrl = ticket
-          ? `${baseUrl}/api/events?ticket=${encodeURIComponent(ticket)}&heartbeat=true`
-          : `${baseUrl}/api/events?heartbeat=true`;
-        const source = new EventSourceCtor(streamUrl);
-        es = source;
-        touch();
-        source.addEventListener("heartbeat", () => {
-          if (!closed && es === source) touch();
-        });
-
-        source.onopen = () => {
-          if (closed || mySeq !== connectSeq || es !== source) {
+          case 'Ticket': {
+            if (prev.tag !== 'FetchingTicket') return;
+            let source;
             try {
-              source.close();
+              const query = data ? `ticket=${encodeURIComponent(data)}&` : '';
+              source = new EventSourceCtor(`${baseUrl}/api/events?${query}heartbeat=true`);
             } catch {
-              // Ignore stale close error.
+              transition('Failed', 'Cannot open event stream');
+              return;
             }
+            clearTimeout(prev.timer);
+            connection = { tag: 'Connecting', source };
+            lastFrameAt = Date.now();
+            listen(source);
             return;
           }
-          openNow = true;
-          touch();
-          const wasReconnect = hasConnectedOnce || consecutiveFailures > 0 || replacedSilentStream;
-          replacedSilentStream = false;
-          const hadSustainedFailure = consecutiveFailures >= 2;
-          hasConnectedOnce = true;
-          cursor += 1;
-          clearStabilityTimer();
-          if (safeStableMs === 0) {
-            consecutiveFailures = 0;
-          } else {
-            stabilityTimer = setTimeout(() => {
-              stabilityTimer = null;
-              if (!closed && es === source && openNow) {
-                consecutiveFailures = 0;
-              }
+          case 'Opened': {
+            if (prev.tag !== 'Connecting') return;
+            lastFrameAt = Date.now();
+            cursor++;
+            const open = { tag: 'Open', source: prev.source };
+            connection = open;
+            if (safeStableMs === 0) failures = 0;
+            else open.timer = setTimeout(() => {
+              if (connection === open) transition('Stable');
             }, safeStableMs);
+            // After repeated flaps, wait for a stable stream or a domain event.
+            if (failures < 2) onLive?.(cursor, { opened: true, reconnected: attempts > 1 });
+            return;
           }
-          // Avoid flapping back to Live + triggering full HTTP refresh storm if the stream
-          // is repeatedly opening and dropping immediately; wait for stability dwell or domain event.
-          if (!hadSustainedFailure) {
-            onLive?.(cursor, { reconnected: wasReconnect });
-          } else {
-            const onStableLive = () => {
-              if (!closed && es === source && openNow) {
-                onLive?.(cursor, { reconnected: true });
-              }
-            };
-            if (safeStableMs === 0) {
-              onStableLive();
-            } else {
-              const prevTimer = stabilityTimer;
-              clearTimeout(prevTimer);
-              stabilityTimer = setTimeout(() => {
-                stabilityTimer = null;
-                if (!closed && es === source && openNow) {
-                  consecutiveFailures = 0;
-                  onStableLive();
-                }
-              }, safeStableMs);
-            }
-          }
-        };
-        source.onmessage = handleEvent;
-        source.addEventListener("hello", (ev) => {
-          touch();
-          try {
-            const payload = JSON.parse(ev.data);
-            if (typeof payload?.ui_version === "string" && typeof onServerUiVersion === "function") {
-              onServerUiVersion(payload.ui_version);
-            }
-          } catch {
-            // Ignore malformed hello payloads.
-          }
-        });
-        for (const name of SSE_EVENT_NAMES) {
-          source.addEventListener(name, handleEvent);
+          case 'Stable':
+            if (prev.tag !== 'Open') return;
+            if (failures >= 2) onLive?.(cursor, { opened: true, reconnected: true });
+            failures = 0;
+            clearTimeout(prev.timer);
+            return;
+          default: throw new Error('Unknown connection transition');
         }
-        source.onerror = () => {
-          if (closed || mySeq !== connectSeq || es !== source) return;
-          // Immediately close the broken EventSource so the browser never auto-retries
-          // a stale/expired `?ticket=` URL into a permanent 401 CLOSED loop.
-          closeActiveSource();
-          scheduleRetry("Stream disconnected");
-        };
+        release(prev);
+        attempts++;
+        const controller = new AbortController();
+        const attempt = { tag: 'FetchingTicket', controller, deadline: Date.now() + ticketTimeoutMs,
+          timer: setTimeout(() => {
+            if (connection === attempt) transition('Failed', 'Event ticket timed out');
+          }, ticketTimeoutMs) };
+        connection = attempt;
+        requestEventTicket(controller.signal).then(ticket => {
+          if (connection === attempt) transition('Ticket', ticket);
+        }, err => {
+          if (connection !== attempt) return;
+          transition(err?.status === 401 || err?.status === 403 ? 'Auth' : 'Failed',
+            err?.message || 'Event stream unreachable');
+        });
       }
 
-      // True when the stream is healthy. A silent stream is replaced at once; the
-      // replacement's onopen reports reconnected, so the app reloads its lists.
+      function release(previous) {
+        clearTimeout(previous.timer);
+        previous.controller?.abort();
+        // Do not let the browser retry a stale ticket.
+        previous.source?.close();
+      }
+
+      function listen(source) {
+        source.onopen = () => {
+          if (connection.source === source) transition('Opened');
+        };
+        source.onerror = () => {
+          if (connection.source === source) transition('Failed', 'Stream disconnected');
+        };
+        const frame = ev => {
+          if (connection.source !== source || connection.tag !== 'Open') return;
+          lastFrameAt = Date.now();
+          if (ev.type === 'heartbeat') return;
+          let payload;
+          try {
+            payload = JSON.parse(ev.data);
+          } catch {
+            console.warn('Invalid event stream data');
+            return;
+          }
+          if (ev.type === 'hello') {
+            if (typeof payload?.ui_version === 'string') onServerUiVersion?.(payload.ui_version);
+            return;
+          }
+          transition('Stable');
+          if (connection.source !== source) return;
+          onLive?.(++cursor, { reconnected: false });
+          if (connection.source === source) onEvent?.(payload, ev.type || 'message');
+        };
+        source.onmessage = frame;
+        for (const name of ['heartbeat', 'hello', ...SSE_EVENT_NAMES]) source.addEventListener(name, frame);
+      }
+
       const checkLiveness = () => {
-        // No source: a retry is scheduled, a ticket is in flight, or sign-in stopped the stream.
-        if (closed || retryTimer !== null || !es) return false;
-        if (Date.now() - lastFrameAt <= safeStaleMs) return openNow;
-        touch();
-        replacedSilentStream = true;
-        void connect();
-        return false;
+        transition('Check');
+        return connection.tag === 'Open';
       };
-      watchdog = setInterval(checkLiveness, Math.min(5000, Math.max(10, Math.floor(safeStaleMs / 4))));
-
-      void connect();
-
-      const unsubscribe = () => {
-        closed = true;
-        connectSeq += 1;
-        clearRetryTimer();
-        clearInterval(watchdog);
-        closeActiveSource();
-      };
+      const watchdog = setInterval(checkLiveness, Math.min(5000, Math.max(10, Math.floor(safeStaleMs / 4))));
+      onConnecting?.();
+      transition('Retry');
+      const unsubscribe = () => transition('Stop');
       unsubscribe.checkLiveness = checkLiveness;
       unsubscribe.lastFrameAgeMs = () => Date.now() - lastFrameAt;
-      unsubscribe.retryNow = () => {
-        if (closed) return;
-        consecutiveFailures = 0;
-        void connect();
-      };
-      unsubscribe.isOpen = () => openNow && !closed;
+      unsubscribe.retryNow = () => transition('Retry', 'manual');
+      unsubscribe.offline = () => transition('Failed', 'Browser offline');
+      unsubscribe.isOpen = () => connection.tag === 'Open';
       return unsubscribe;
     },
   };

@@ -4853,6 +4853,7 @@ if (!demoMode) {
   let hiddenAtMs = 0;
   window.addEventListener("offline", () => {
     if (state.sync.tag === "AuthRequired") return;
+    unsubscribeEvents?.offline?.();
     dispatch({ type: "SYNC_OFFLINE", error: "Browser offline" });
   });
   window.addEventListener("online", () => {
