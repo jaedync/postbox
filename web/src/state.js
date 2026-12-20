@@ -4,8 +4,8 @@
 
 import { validLinkId } from './post-links.js';
 
-export const MAIL_FILTERS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
-export const HUMAN_BUCKETS = Object.freeze(["inbox", "snoozed", "all", "trash"]);
+export const MAIL_FILTERS = Object.freeze(["inbox", "artifacts", "snoozed", "all", "trash"]);
+export const HUMAN_BUCKETS = MAIL_FILTERS;
 export const AGENT_BUCKETS = Object.freeze(["working", "waiting_agent"]);
 export const BUCKETS = Object.freeze([
   "inbox",
@@ -51,6 +51,11 @@ export function viewportForWidth(width = 768) {
 
 export function normalizeMailFilter(filter) {
   return MAIL_FILTER_SET.has(filter) ? filter : null;
+}
+
+export function parseMailHash(hash) {
+  const match = /^#\/?mail\/([a-z]+)$/.exec(hash);
+  return normalizeMailFilter(match?.[1]);
 }
 
 export function formatDeliveryStatus(delivery) {
@@ -120,10 +125,12 @@ export function transitionAfterSend(current, action) {
 
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
+  const filter = normalizeMailFilter(overrides.mailFilter) ?? 'inbox';
   return {
-    view: { tag: "Mail", filter: "inbox" },
+    view: { tag: "Mail", filter },
     viewport: viewportForWidth(overrides.viewportWidth),
-    lastMailFilter: "inbox",
+    lastMailFilter: filter,
+    artifactReads: { tag: "Idle" },
     agentsMode: "conversations",
     topicFilter: 'all',
     agentsFilterHandle: null,
@@ -273,10 +280,15 @@ export function bucketOfThread(thread) {
   }
 }
 
+export function isReadOnlyArtifact(thread) {
+  return thread?.trashed_at == null && typeof thread?.artifact_id === 'string' && thread.artifact_id.trim() !== '' &&
+    thread.artifact_kind !== 'form' && !thread.record?.approval?.pending && !isRequest(thread);
+}
+
 export function mailFilterOfThread(thread) {
   if (thread?.trashed_at != null) return "trash";
-  const phase = thread?.record?.state?.phase;
-  if (phase === "snoozed") return "snoozed";
+  if (thread?.record?.state?.phase === "snoozed") return "snoozed";
+  if (isReadOnlyArtifact(thread)) return "artifacts";
   if (needsHumanAttention(thread)) return "inbox";
   return "all";
 }
@@ -290,9 +302,20 @@ export function needsHumanAttention(thread) {
   return false;
 }
 
-export function mailFilterCounts(threads, trashedThreads = []) {
+// Keep the server flags intact during a batch. A refresh can confirm another
+// reader's receipt, or bring a newer post that the batch must not cover.
+export function pendingArtifactRead(thread, batch) {
+  const target = batch?.tag === 'Saving' && batch.targets.get(thread?.id);
+  return !!target && mailFilterOfThread(thread) === 'artifacts' &&
+    target.artifact_id === thread.artifact_id && target.artifact_rev === thread.artifact_rev &&
+    target.artifact_server_rev === thread.artifact_server_rev &&
+    target.updated_at === thread.updated_at && target.message_count === thread.message_count;
+}
+
+export function mailFilterCounts(threads, trashedThreads = [], artifactReads) {
   const counts = {
     inbox: 0,
+    artifacts: 0,
     snoozed: 0,
     all: 0,
     trash: 0,
@@ -300,11 +323,11 @@ export function mailFilterCounts(threads, trashedThreads = []) {
   for (const thread of threads || []) {
     if (!thread || thread.trashed_at != null) continue;
     counts.all += 1;
-    if (needsHumanAttention(thread)) {
-      counts.inbox += 1;
+    const filter = mailFilterOfThread(thread);
+    if (filter === 'inbox' || filter === 'snoozed') counts[filter] += 1;
+    if (filter === 'artifacts' && thread.unread_for_human && !pendingArtifactRead(thread, artifactReads)) {
+      counts.artifacts += 1;
     }
-    const phase = thread.record?.state?.phase;
-    if (phase === "snoozed") counts.snoozed += 1;
   }
   for (const trashed of trashedThreads || []) {
     if (trashed) counts.trash += 1;
@@ -364,15 +387,8 @@ export function visibleThreads(state) {
       (a, b) => (b.trashed_at || b.updated_at || 0) - (a.trashed_at || a.updated_at || 0),
     );
   }
-  const active = (state.threads || []).filter((t) => t && t.trashed_at == null);
-  let filtered;
-  if (filter === "all") {
-    filtered = active;
-  } else if (filter === "inbox") {
-    filtered = active.filter((t) => needsHumanAttention(t));
-  } else {
-    filtered = active.filter((t) => bucketOfThread(t) === filter);
-  }
+  const filtered = (state.threads || []).filter(t =>
+    t && t.trashed_at == null && (filter === 'all' || mailFilterOfThread(t) === filter));
   return filtered.sort((a, b) => {
     if (filter === "inbox") {
       const priority = Number(isRequest(b)) - Number(isRequest(a));
@@ -472,8 +488,25 @@ export function reduce(state, action) {
   if (!action || typeof action.type !== "string") return state;
 
   switch (action.type) {
-    case "VIEWER_LOADED":
-      return { ...state, viewer: action.viewer || null };
+    case "VIEWER_LOADED": {
+      const viewer = action.viewer || null;
+      const changed = state.viewer && (state.viewer.handle !== viewer?.handle || state.viewer.via !== viewer?.via);
+      return { ...state, viewer, artifactReads: changed ? { tag: 'Idle' } : state.artifactReads };
+    }
+
+    case 'ARTIFACTS_READ_START': {
+      if (state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
+          state.view.tag !== 'Mail' || state.view.filter !== 'artifacts' || isBulkSelecting(state)) return state;
+      const targets = new Map(visibleThreads(state).filter(t => t.unread_for_human).map(t => [t.id, t]));
+      return targets.size ? { ...state, artifactReads: { tag: 'Saving', targets } } : state;
+    }
+
+    case 'ARTIFACTS_READ_DONE': {
+      if (state.artifactReads.tag !== 'Saving' || state.artifactReads !== action.batch) return state;
+      const threads = state.threads.map(t => action.saved.has(t.id) && pendingArtifactRead(t, action.batch)
+        ? { ...t, unread_for_human: false } : t);
+      return { ...state, threads, artifactReads: { tag: 'Idle' } };
+    }
 
     case "PASSWORD_STATUS_UPDATED":
       return { ...state, isDefaultPassword: Boolean(action.isDefaultPassword) };
@@ -1096,6 +1129,7 @@ export function reduce(state, action) {
       return {
         ...state,
         sync: { tag: "AuthRequired" },
+        artifactReads: { tag: 'Idle' },
         viewer: null,
         topicFilter: 'all',
         drawerOpen: false,

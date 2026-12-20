@@ -18,11 +18,13 @@ import {
   formatDeliveryStatus,
   heldThreadId,
   isBulkSelecting,
+  isReadOnlyArtifact,
   mailFilterCounts,
   mailFilterOfThread,
   mapKeyToAction,
   parseDeepLinkLocation,
   parseHashDeepLink,
+  parseMailHash,
   reduce,
   syncDisplayOf,
   transitionAfterSend,
@@ -193,7 +195,7 @@ test("initial state has closed Mail view, Agents defaults, password status, calm
   assert.deepEqual(s.trashedThreads, []);
   assert.equal(s.listWidth, DEFAULT_LIST_WIDTH);
   assert.deepEqual(THEMES, ["system", "light", "dark"]);
-  assert.deepEqual(MAIL_FILTERS, ["inbox", "snoozed", "all", "trash"]);
+  assert.deepEqual(MAIL_FILTERS, ["inbox", "artifacts", "snoozed", "all", "trash"]);
   assert.deepEqual(AGENTS_MODES, ["conversations", "feed"]);
   assert.deepEqual(BUCKETS, ["inbox", "all", "working", "waiting_agent", "snoozed", "settled", "trash"]);
 });
@@ -309,7 +311,7 @@ test("bucketOfThread and mailFilterOfThread map all phases cleanly", () => {
 
 test("mailFilterCounts and bucketCounts compute exact filter and trash totals", () => {
   const mCounts = mailFilterCounts(sampleThreads(), sampleTrash());
-  assert.deepEqual(mCounts, { inbox: 2, snoozed: 1, all: 5, trash: 1 });
+  assert.deepEqual(mCounts, { inbox: 2, artifacts: 0, snoozed: 1, all: 5, trash: 1 });
 
   const counts = bucketCounts(sampleThreads(), sampleTrash());
   assert.deepEqual(counts, {
@@ -321,6 +323,124 @@ test("mailFilterCounts and bucketCounts compute exact filter and trash totals", 
     settled: 1,
     trash: 1,
   });
+});
+
+const report = (id, phase = 'inbox', unread = true) => ({
+  id, artifact_id: `art-${id}`, artifact_kind: 'markdown', unread_for_human: unread,
+  record: { state: { phase }, approval: { pending: false } }, updated_at: 10, message_count: 1,
+});
+
+test('read-only artifacts exclude forms, requests, approvals and trash, even with stale delivery', () => {
+  const item = report('one');
+  const waiting = { stage: 'waiting_human', artifact_id: item.artifact_id };
+  for (const kind of ['markdown', 'html', 'diff', 'dashboard', 'motion', 'gallery', 'card', 'other', null, undefined]) {
+    assert.equal(isReadOnlyArtifact({ ...item, artifact_kind: kind }), true);
+  }
+  for (const other of [null, {}, { ...item, artifact_id: '' }, { ...item, artifact_id: null },
+    { ...item, artifact_kind: 'form' }, { ...item, trashed_at: 0 }, { ...item, delivery: waiting },
+    { ...item, record: { state: { phase: 'settled' }, approval: { pending: true } } }]) {
+    assert.equal(isReadOnlyArtifact(other), false);
+  }
+  assert.equal(isReadOnlyArtifact({ ...item, delivery: { ...waiting, artifact_id: 'old' } }), true);
+  assert.equal(mailFilterOfThread({ ...item, delivery: waiting }), 'inbox');
+  assert.equal(mailFilterOfThread(report('later', 'snoozed')), 'snoozed');
+});
+
+test('Mail counts all Inbox items, but only unread reports. Artifacts shows read reports too, newest first', () => {
+  const threads = [
+    { ...report('old', 'settled', false), updated_at: 2 }, report('new', 'working'),
+    { ...report('active', 'waiting_agent'), updated_at: 15 }, { ...report('request'), delivery: { stage: 'waiting_human' } },
+    report('later', 'snoozed'), { ...report('gone'), trashed_at: 8 }, report('read', 'inbox', false),
+    { ...report('message'), artifact_id: null, updated_at: 100 },
+  ];
+  const state = reduce(createInitialState(), { type: 'THREADS_LOADED', threads });
+  assert.deepEqual(mailFilterCounts(threads, sampleTrash()), { inbox: 2, artifacts: 2, snoozed: 1, all: 7, trash: 1 });
+  assert.deepEqual(visibleThreads(state).map(t => t.id), ['request', 'message']);
+  const list = reduce(state, { type: 'NAVIGATE_MAIL', filter: 'artifacts' });
+  assert.deepEqual(visibleThreads(list).map(t => t.id), ['active', 'new', 'read', 'old']);
+  const opened = reduce(state, { type: 'OPEN_THREAD', id: 'old' });
+  assert.equal(opened.lastMailFilter, 'artifacts');
+  assert.equal(activeThreadOf(reduce(opened, { type: 'VIEWPORT_CHANGED', width: 1200 })).id, 'old');
+  const allRead = Array.from({ length: 38 }, (_, i) => report(String(i), 'inbox', false));
+  assert.deepEqual(mailFilterCounts(allRead), { inbox: 0, artifacts: 0, snoozed: 0, all: 38, trash: 0 });
+});
+
+test('property: Inbox and Artifacts partition the inbox phase. Neither includes snoozed or trashed items', () => {
+  let state = createInitialState();
+  for (const kind of [undefined, 'markdown', 'html', 'form', 'unknown']) {
+    for (const artifact_id of [null, 'a']) for (const pending of [true, false]) {
+      for (const delivery of [null, { stage: 'sent' }, { stage: 'waiting_human', artifact_id: 'a' },
+        { stage: 'waiting_human', artifact_id: 'old' }]) for (const unread_for_human of [false, true]) {
+        const thread = { ...report('one'), artifact_id, artifact_kind: kind, delivery, unread_for_human };
+        state = reduce(state, { type: 'THREAD_UPSERT', thread });
+        for (const phase of ['inbox', 'snoozed', 'inbox', 'working', 'waiting_agent', 'settled', 'inbox']) {
+          state = reduce(state, { type: 'THREAD_PHASE_CHANGED', id: 'one', state: { phase }, approval: { pending } });
+          const list = filter => visibleThreads(reduce(state, { type: 'NAVIGATE_MAIL', filter }));
+          const inbox = list('inbox').length, artifacts = list('artifacts').length;
+          assert.ok(inbox + artifacts <= 1);
+          if (phase === 'inbox') assert.equal(inbox + artifacts, 1);
+          if (phase === 'snoozed') assert.equal(inbox + artifacts, 0);
+          const counts = mailFilterCounts(state.threads);
+          assert.equal(counts.inbox, inbox);
+          assert.equal(counts.artifacts, unread_for_human ? artifacts : 0);
+        }
+        state = reduce(state, { type: 'THREAD_TRASHED', id: 'one', trashed_at: 10 });
+        for (const filter of ['inbox', 'artifacts']) {
+          assert.equal(visibleThreads(reduce(state, { type: 'NAVIGATE_MAIL', filter })).length, 0);
+        }
+        state = reduce(state, { type: 'THREAD_RESTORED', id: 'one' });
+      }
+    }
+  }
+});
+
+test('only valid Mail addresses restore a filter on reload', () => {
+  for (const filter of MAIL_FILTERS) {
+    const parsed = parseMailHash(`#/mail/${filter}`);
+    assert.equal(parsed, filter);
+    assert.deepEqual(createInitialState({ mailFilter: parsed }).view, { tag: 'Mail', filter });
+    assert.equal(createInitialState({ mailFilter: parsed }).lastMailFilter, filter);
+  }
+  for (const other of ['#/thread/x', '#/artifact/x', '#/thread/t/post/m', '#/mail/unknown', '#/mail/artifacts/extra']) {
+    assert.equal(parseMailHash(other), null);
+  }
+  assert.equal(createInitialState({ mailFilter: 'bad' }).lastMailFilter, 'inbox');
+});
+
+test('property: marking a batch read survives refreshes and never overwrites newer posts, failures or another sign-in', () => {
+  const start = { type: 'ARTIFACTS_READ_START' };
+  const count = s => mailFilterCounts(s.threads, [], s.artifactReads).artifacts;
+  for (let mask = 0; mask < 64; mask++) {
+    const items = [report('a'), report('b'), report('c')];
+    const base = [report('later', 'snoozed'), report('read', 'inbox', false), { ...report('form'), artifact_kind: 'form' }];
+    const load = threads => ({ type: 'THREADS_LOADED', threads: [...base, ...threads] });
+    let state = reduce(createInitialState(), load(items));
+    assert.equal(reduce(state, start), state);
+    state = reduce(state, { type: 'NAVIGATE_MAIL', filter: 'artifacts' });
+    state = reduce(state, start);
+    const batch = state.artifactReads;
+    assert.equal(batch.tag, 'Saving');
+    assert.deepEqual([...batch.targets.keys()], ['a', 'b', 'c']);
+    assert.equal(count(state), 0);
+    assert.equal(reduce(state, start), state);
+    const saved = new Set(items.filter((_, i) => mask & (1 << i)).map(t => t.id));
+    const changed = i => Boolean(mask & (8 << i));
+    const latest = items.map((t, i) => ({ ...t, title: 'Live', message_count: changed(i) ? 2 : 1 }));
+    state = reduce(state, load([...latest, report('new')]));
+    assert.equal(count(state), latest.filter((_, i) => changed(i)).length + 1);
+    const complete = { type: 'ARTIFACTS_READ_DONE', batch, saved };
+    const locked = reduce(state, { type: 'SYNC_AUTH_REQUIRED' });
+    assert.equal(reduce(locked, complete), locked);
+    assert.equal(count(locked), 4);
+    state = reduce(state, { type: 'OPEN_AGENTS' });
+    const before = state.threads;
+    state = reduce(state, complete);
+    assert.equal(state.artifactReads.tag, 'Idle');
+    assert.equal(count(state), latest.filter((t, i) => changed(i) || !saved.has(t.id)).length + 1);
+    assert.deepEqual(state.threads, before.map(t => saved.has(t.id) && t.message_count === 1
+      ? { ...t, unread_for_human: false } : t));
+    assert.equal(reduce(state, complete), state);
+  }
 });
 
 test("split-pane activeThreadId tracks selection on load, j/k navigation, and inline Mail filter switch", () => {
@@ -935,6 +1055,7 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "THREADS_LOADED", threads: sampleThreads() },
     { type: "TRASH_LOADED", threads: sampleTrash() },
     { type: "NAVIGATE_MAIL", filter: "inbox" },
+    { type: "NAVIGATE_MAIL", filter: "artifacts" },
     { type: "NAVIGATE_MAIL", filter: "snoozed" },
     { type: "NAVIGATE_MAIL", filter: "all" },
     { type: "NAVIGATE_MAIL", filter: "trash" },

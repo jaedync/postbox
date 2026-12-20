@@ -1,0 +1,207 @@
+// Use the PLAYWRIGHT_MODULE and WEBKIT_LAUNCHER overrides from touch_gate.mjs.
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
+
+const { webkit, devices } = await loadPlaywright();
+const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
+const root = fileURLToPath(new URL('../', import.meta.url));
+after(() => browser.close());
+
+function fixture() {
+  const data = { threads: [], trashedThreads: [], artifacts: {}, timelines: {}, peers: [], activity: [] };
+  function add(id, phase, unread, pending = false) {
+    const title = `Review ${id}`;
+    const artifact_id = `art-${id}`;
+    data.threads.push({ id, title, artifact_id, artifact_kind: 'markdown', unread_for_human: unread,
+      message_count: 1, updated_at: 100 - data.threads.length, record: { state: { phase }, approval: { pending } } });
+    data.artifacts[artifact_id] = {
+      artifact: { id: artifact_id, thread_id: id, kind: 'markdown', title, server_rev: 1, current_rev: 1 },
+      revision: { rev: 1, body_text: 'All samples passed.' },
+    };
+    data.timelines[id] = { messages: [{ id: `post-${id}`, author_handle: 'editor', via: 'agent', body: 'Final sample.', created_at: 1 }] };
+  }
+  add('request', 'inbox', true, true);
+  add('later', 'snoozed', true);
+  add('seen', 'settled', false);
+  for (let i = 1; i <= 8; i++) add(`report-${i}`, i === 8 ? 'working' : 'inbox', true);
+  return data;
+}
+
+const pill = name => `[data-mail-filter="${name}"]`;
+const row = id => `.thread-row[data-thread-id="${id}"] .thread-row-main`;
+const count = `${pill('artifacts')} .mail-filter-count`;
+const rows = page => page.locator('.thread-row').evaluateAll(items => items.map(n => n.dataset.threadId));
+const markAll = page => page.getByRole('button', { name: 'Mark all read' });
+
+async function painting(page) {
+  const result = await page.locator('.is-calm .calm.done img').evaluate(async image => {
+    await Promise.all(image.getAnimations().map(a => a.finished));
+    const hit = (node, x, y) => {
+      const r = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(r.left + r.width * x, r.top + r.height * y));
+    };
+    const tab = document.querySelector('[data-mail-filter="artifacts"]');
+    const { width, height, top } = image.getBoundingClientRect();
+    return {
+      width, height, loaded: image.complete && image.naturalWidth > 0, opacity: getComputedStyle(image).opacity,
+      uncovered: [.2, .5, .8].every(x => [.2, .5, .8].every(y => hit(image, x, y))),
+      reachable: tab.getBoundingClientRect().bottom <= top && hit(tab, .5, .5) && hit(tab.querySelector('.mail-filter-count'), .5, .5),
+    };
+  });
+  assert.ok(result.loaded && result.width >= 300 && result.height >= 180 && result.opacity === '1' && result.uncovered && result.reachable,
+    JSON.stringify(result));
+  return result;
+}
+
+for (const [name, profile] of [['iPhone 15', devices['iPhone 15']], ['iPad Pro 11', devices['iPad Pro 11']],
+  ['iPad Pro 11 landscape', { ...devices['iPad Pro 11'], viewport: { width: 1194, height: 834 } }]]) {
+  test(`${name}: reports leave Inbox clear, open and mark read without losing a failed receipt`, async t => {
+    const data = fixture();
+    const mock = await startUxMockServer(root, data);
+    const page = await browser.newPage({ ...profile, serviceWorkers: 'block' });
+    const compact = profile.viewport.width < 1024;
+    const release = Promise.withResolvers();
+    t.after(async () => { release.resolve(); await page.close(); mock.closeAll(); });
+    page.setDefaultTimeout(6000);
+    const errors = [], reads = [];
+    let inFlight = 0, peak = 0;
+    const failures = new Set(['report-4', 'report-5']);
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/api/calm/current', route => route.fulfill({ json: { available: true,
+      painting: { id: 'landscape', title: 'River', artist: 'Painter', url: '/slow-media/canary-snapshot.webp' } } }));
+    await page.route('**/api/threads/*/read', async route => {
+      const id = new URL(route.request().url()).pathname.split('/').at(-2);
+      if (!id.startsWith('report-')) return route.continue();
+      reads.push([id, route.request().postDataJSON().last_read_message_id]);
+      peak = Math.max(peak, ++inFlight);
+      if (id !== 'report-1') await release.promise;
+      inFlight--;
+      if (failures.delete(id)) return id === 'report-4'
+        ? route.fulfill({ status: 503, json: {} })
+        : route.fulfill({ json: { thread_id: id, reads: 'invalid' } });
+      data.threads.find(item => item.id === id).unread_for_human = false;
+      return route.fulfill({ json: { thread_id: id, reads: [] } });
+    });
+    await page.goto(mock.url);
+    await page.locator(row('request')).waitFor();
+    assert.deepEqual(await rows(page), ['request']);
+    assert.match(await page.locator('.queue-heading:visible').innerText(), /^Needs you/);
+    assert.deepEqual(await page.locator('.mail-filter-label').allTextContents(), ['Inbox', 'Artifacts', 'Snoozed', 'All', 'Trash']);
+    assert.equal(await page.locator(count).innerText(), '8');
+    assert.equal(await page.locator('.mail-filter-tabs').evaluate(n => n.scrollWidth - n.clientWidth), 0);
+    assert.equal(await page.locator('#nav-mail-badge').textContent(), '1');
+    assert.equal(await page.locator('#mobile-tab-mail-badge').textContent(), '1');
+    assert.equal(await markAll(page).count(), 0);
+    if (compact) await page.locator(row('request')).tap();
+    await page.locator('.thread-tools summary').tap();
+    await page.locator('.thread-commands').getByText('Snooze', { exact: true }).tap();
+    const art = await painting(page);
+    t.diagnostic(`Uncovered painting: ${art.width} x ${art.height} CSS px`);
+    assert.equal(await page.locator('#nav-mail-badge').textContent(), '');
+    assert.equal(await page.locator(count).innerText(), '8');
+    await page.locator(pill('artifacts')).tap();
+    const reports = data.threads.slice(2).map(item => item.id);
+    assert.deepEqual(await rows(page), reports);
+    assert.equal(await page.locator('.unread-dot:visible').count(), 8);
+    assert.deepEqual(reads, []);
+    await page.locator(row('report-1')).tap();
+    await page.locator('.thread-detail[data-thread-id="report-1"] .forum-post-body').waitFor();
+    if (compact) await page.getByRole('button', { name: 'Back to Artifacts' }).tap();
+    await page.locator(count).filter({ hasText: /^7$/ }).waitFor();
+    assert.deepEqual(reads, [['report-1', 'post-report-1']]);
+    assert.equal(await page.locator(`${row('report-1')} .unread-dot`).isVisible(), false);
+    await markAll(page).tap();
+    // Hold the writes so a summary refresh cannot hide a non-optimistic UI.
+    await page.locator(count).waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('.unread-dot:visible').count(), 0);
+    const refreshed = page.waitForResponse('**/api/trash');
+    mock.emitSse('thread_read', { thread_id: 'seen' });
+    await (await refreshed).finished();
+    assert.equal(await page.locator(count).textContent(), '');
+    release.resolve();
+    await page.locator('.notice-bar.is-error').waitFor();
+    assert.ok(peak >= 1 && peak <= 4, `Peak writes: ${peak}`);
+    assert.deepEqual(reads.slice().sort(), reports.slice(1).map(id => [id, `post-${id}`]));
+    assert.equal(await page.locator(count).innerText(), '2');
+    for (const id of ['report-4', 'report-5']) assert.equal(await page.locator(`${row(id)} .unread-dot`).isVisible(), true);
+    assert.deepEqual(await rows(page), reports);
+    const retry = Promise.all(['report-4', 'report-5'].map(id => page.waitForResponse(`**/api/threads/${id}/read`)));
+    await markAll(page).tap();
+    await page.locator(count).waitFor({ state: 'hidden' });
+    assert.ok((await retry).every(response => response.ok()));
+    await page.reload();
+    await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+    assert.equal(await markAll(page).count(), 0);
+    assert.equal(await page.locator(count).textContent(), '');
+    assert.deepEqual(await rows(page), reports);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const name of ['iPhone 15', 'iPad Pro 11']) {
+  test(`${name}: the in-browser demo keeps the full painting and the Artifacts address`, async t => {
+    const mock = await startUxMockServer(root);
+    const page = await browser.newPage({ ...devices[name], serviceWorkers: 'block' });
+    t.after(async () => { await page.close(); mock.closeAll(); });
+    page.setDefaultTimeout(6000);
+    await page.route('**/paintings/*.webp', route => route.fulfill({ contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="960"><rect width="1400" height="960" fill="#c8bfaa"/></svg>' }));
+    await page.goto(`${mock.url}/?demo=1`);
+    await page.locator(row('t-form')).waitFor();
+    assert.deepEqual(await rows(page), ['t-form']);
+    await page.locator(row('t-form')).tap();
+    await page.locator('.thread-tools summary').tap();
+    await page.locator('.thread-commands').getByText('Snooze', { exact: true }).tap();
+    const result = await painting(page);
+    assert.equal(result.width, devices[name].viewport.width - (name === 'iPhone 15' ? 32 : 64));
+    t.diagnostic(`Full-size fixture: ${result.width} x ${result.height} CSS px`);
+    await page.locator(pill('artifacts')).tap();
+    assert.equal(await page.locator(count).innerText(), '2');
+    assert.equal((await rows(page)).length, 5);
+    if (name === 'iPhone 15') {
+      // The latest post below the long report is not visible on this screen.
+      await page.locator(row('t-report')).tap();
+      await page.getByRole('button', { name: 'Back to Artifacts' }).tap();
+      assert.equal(await page.locator(count).innerText(), '2');
+    }
+    await page.locator(row('t-settled')).tap();
+    await page.getByRole('button', { name: 'Back to Artifacts' }).tap();
+    assert.equal(await page.locator(count).innerText(), '1');
+    await markAll(page).tap();
+    await page.locator(count).waitFor({ state: 'hidden' });
+    assert.equal(await markAll(page).count(), 0);
+    await page.reload();
+    await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+    assert.equal((await rows(page)).length, 5);
+  });
+}
+
+test('demo: the Artifacts filter and the command palette open the same reports', async t => {
+  const mock = await startUxMockServer(root);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  t.after(async () => { await page.close(); mock.closeAll(); });
+  page.setDefaultTimeout(6000);
+  await page.goto(`${mock.url}/?demo=1`);
+  await page.locator(row('t-form')).waitFor();
+  assert.deepEqual(await rows(page), ['t-form']);
+  assert.equal(await page.locator(count).innerText(), '2');
+  await page.keyboard.press('Control+k');
+  await page.locator('#palette-input').fill('Artifacts');
+  await page.keyboard.press('Enter');
+  await page.locator(row('t-report')).waitFor();
+  assert.ok((await rows(page)).includes('t-diff'));
+  assert.equal(new URL(page.url()).hash, '#/mail/artifacts');
+  await page.locator('#nav-agents-btn').click();
+  await page.locator('#nav-mail-btn').click();
+  await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+  await page.locator('#header-search-btn').click();
+  await page.locator('.search-form input').fill('v0.4 deployment');
+  await page.locator('.search-form input').press('Enter');
+  await page.locator('.search-hit').click();
+  await page.locator(`${pill('inbox')}[aria-selected="true"]`).waitFor();
+  assert.equal(new URL(page.url()).hash, '', 'Search must not leave a stale Artifacts address');
+  await page.evaluate(() => { location.hash = '#/mail/artifacts'; });
+  await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+});

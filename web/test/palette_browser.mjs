@@ -67,9 +67,10 @@ async function refilter(page) {
   await input.fill("Snooze");
   assert.equal(await page.locator(`${active} .palette-option-title`).textContent(), "Snooze");
   await input.fill("");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  assert.equal(await page.locator(`${active} .palette-option-title`).textContent(), "All");
+  for (const filter of ['Artifacts', 'Snoozed', 'All']) {
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await page.locator(`${active} .palette-option-title`).textContent(), filter);
+  }
   await page.keyboard.press("Enter");
   assert.equal(await page.locator('.mail-filter-pill[aria-selected="true"]').getAttribute("data-mail-filter"), "all");
 }

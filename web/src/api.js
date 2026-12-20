@@ -435,6 +435,8 @@ function buildDemoFixtures() {
         },
         created_at: now - 7200,
         updated_at: now - 540,
+        message_count: 1,
+        unread_for_human: true,
         messages: [
           {
             id: "m-2",
@@ -679,7 +681,12 @@ function buildDemoFixtures() {
         },
         created_at: now - 86400,
         updated_at: now - 14400,
-        messages: [],
+        message_count: 1,
+        unread_for_human: true,
+        messages: [{
+          id: 'm-schema', via: 'agent', author: 'release-bot', kind: 'note',
+          body: 'Search is available again.', created_at: now - 14400,
+        }],
         artifact: {
           id: "art-settled-1",
           kind: "markdown",

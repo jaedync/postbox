@@ -633,6 +633,8 @@ select {
   transition: background-color 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
 }
 
+.mail-filter-pill svg { display: none; }
+
 .mail-filter-pill:hover {
   background: var(--bg-hover);
   color: var(--accent-ink);
@@ -871,14 +873,29 @@ body.resizing .pane-resizer::after {
   .bulk-bar { padding-inline: 4px; }
   .bulk-actions { gap: 0; }
   .bulk-actions .btn { padding-inline: 4px; }
-  .mail-filter-bar { padding-inline: 4px; gap: 0; }
+}
+
+/* Fit all five filters in one row without shrinking the touch targets or the painting. */
+@container list-head (max-width: 440px) {
+  .mail-filter-bar { padding-inline: 6px; gap: 0; }
   .mail-filter-tabs { gap: 0; }
-  .mail-filter-tabs .mail-filter-pill { padding: 0 4px; }
-  .mail-filter-bar .btn.mail-select-toggle-btn { padding: 0 4px; margin: 0; }
+  .mail-filter-tabs .mail-filter-pill { padding-inline: 5px; gap: 3px; }
+  .mail-filter-bar .btn.mail-select-toggle-btn { padding-inline: 5px; margin: 0; }
+}
+@container list-head (max-width: 386px) {
+  .mail-filter-bar { padding-inline: 4px; }
+  .mail-filter-tabs .mail-filter-pill, .mail-filter-bar .btn.mail-select-toggle-btn { padding-inline: 4px; font-size: 13px; }
+}
+@container list-head (max-width: 358px) {
+  .mail-filter-pill svg { display: block; }
+  .mail-filter-pill svg + .mail-filter-label { position: absolute; clip-path: inset(50%); }
+}
+@container list-head (max-width: 330px) {
+  [data-mail-filter="inbox"] .mail-filter-count { position: absolute; clip-path: inset(50%); }
 }
 @container list-head (max-width: 290px) {
-  .mail-filter-tabs .mail-filter-pill, .mail-filter-bar .btn.mail-select-toggle-btn { padding: 0 2px; font-size: 13px; }
-  .mail-filter-count { position: absolute; clip-path: inset(50%); }
+  .mail-filter-tabs .mail-filter-pill, .mail-filter-bar .btn.mail-select-toggle-btn { padding-inline: 2px; }
+  [data-mail-filter="snoozed"] .mail-filter-count { position: absolute; clip-path: inset(50%); }
   .bulk-actions .btn { font-size: 13px; }
 }
 

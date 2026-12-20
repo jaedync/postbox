@@ -47,6 +47,7 @@ async function checkEditor(page, resize, selector, widths) {
 
 test('a reply stays mounted across tablet, desktop and phone layouts', async t => {
   const { page, resize } = await preview(t, 834);
+  await page.locator('[data-mail-filter="artifacts"]').tap();
   await page.locator(report).click();
   await checkEditor(page, resize, reply, [1194, 1023, 1024, 767, 768, 1024]);
   assert.equal(await page.locator('.thread-row.is-selected').getAttribute('data-thread-id'), 'sample-report-0');
@@ -64,6 +65,7 @@ test('a focused desktop form and a held receipt both survive rotation', async t 
 
 test('Select and keyboard navigation work after widening a thread or pressing Enter', async t => {
   const { page, resize } = await preview(t, 834);
+  await page.locator('[data-mail-filter="artifacts"]').tap();
   await page.locator(report).click();
   await page.locator(reply).fill('Keep me when selecting');
   await resize(1194);
@@ -90,26 +92,32 @@ test('Select and keyboard navigation work after widening a thread or pressing En
 
 test('a narrow reader returns to the same list position after a round trip', async t => {
   const { page, resize } = await preview(t, 834, 550);
+  // All still has a long list. Width changes can reflow rows above the anchor.
+  await page.locator('[data-mail-filter="all"]').tap();
   const list = page.locator('#list-content');
   const detail = page.locator('#detail-pane');
-  await list.evaluate(el => { el.scrollTop = 320; });
-  await page.locator('[data-thread-id="sample-request-7"] .thread-row-main').click();
+  const row = page.locator('[data-thread-id="sample-request-7"] .thread-row-main');
+  const offset = () => row.evaluate(el => el.getBoundingClientRect().top - el.closest('#list-content').getBoundingClientRect().top);
+  await list.evaluate(el => { el.scrollTop = 420; });
+  assert.equal(await list.evaluate(el => el.scrollTop), 420);
+  const before = await offset();
+  await row.click();
   await detail.evaluate(el => { el.scrollTop = 130; });
   for (const width of [1024, 1023, 767]) {
     await resize(width);
     assert.equal(await detail.evaluate(el => el.scrollTop), 130, `reading position at ${width}`);
   }
   await page.locator('#mobile-back-btn').click();
-  assert.equal(await list.evaluate(el => el.scrollTop), 320);
+  assert.ok(Math.abs((await offset()) - before) <= 1, 'Keep the same row under the reader’s finger');
 });
 
-test('resize preserves a search in progress, but starting a new search resets it', async t => {
+test('resize and reopening Search preserve the last query', async t => {
   const { page, resize } = await preview(t, 834);
   await page.locator('#header-search-btn').click();
   await checkEditor(page, resize, '.search-form input', [1024, 767, 768]);
   await page.keyboard.press('Escape');
   await page.locator('#header-search-btn').click();
-  assert.equal(await page.locator('.search-form input').inputValue(), '');
+  assert.equal(await page.locator('.search-form input').inputValue(), 'Check the map again');
 });
 
 test('only the visible navigation accepts focus and a drawer cannot cover a wider layout', async t => {

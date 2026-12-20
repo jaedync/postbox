@@ -1,7 +1,7 @@
 // Playwright WebKit verification suite for Postbox Web PWA v0.5.
 // Covers Desktop (1440x900 light & dark), iPad Pro 12.9 (1024x1366, hasTouch),
 // iPhone (390x844, hasTouch), and a live-mode mock server exercising password login,
-// password status/change, minimal 3-item sidebar, 4 inline Mail filters (Inbox/Snoozed/All/Trash),
+// password status/change, minimal 3-item sidebar, 5 inline Mail filters (Inbox/Artifacts/Snoozed/All/Trash),
 // zero Settle controls, pure-vector geometric avatars, live peer_updated SSE,
 // interactive Agents workspace, and full-bleed Inbox Zero calm watercolor.
 //
@@ -522,16 +522,18 @@ async function runDesktopSuite(browser, baseUrl) {
   });
   assert.equal(sidebarCheck.items.length, 3, `Sidebar must have exactly 3 nav items, got ${JSON.stringify(sidebarCheck.items)}`);
   assert.equal(sidebarCheck.dotVisible, true, "Default password dot must be visible in demo mode");
-  assert.equal(sidebarCheck.mailBadge, "1", "The badge counts requests, not updates");
+  assert.equal(sidebarCheck.mailBadge, "1", "The badge counts Inbox items, not reports");
   assert.equal(sidebarCheck.agentsBadge, "3");
   await checkNavigation(page);
   await checkFilterPositions(page);
+  await page.locator('[data-mail-filter="artifacts"]').click();
   await checkSelectionBar(page);
+  await page.locator('[data-mail-filter="inbox"]').click();
   await page.locator('.artifact-form').waitFor();
 
-  // 2. Inline Mail filter bar (4 natural filters: Inbox, Snoozed, All, Trash) & single Waiting on you pill (no triple repetition)
+  // 2. Inline Mail filter bar and a single Waiting on you pill.
   const filterLabels = await page.locator(".mail-filter-pill .mail-filter-label").allTextContents();
-  assert.deepEqual(filterLabels, ["Inbox", "Snoozed", "All", "Trash"], "Mail filter bar must show 4 pills");
+  assert.deepEqual(filterLabels, ["Inbox", "Artifacts", "Snoozed", "All", "Trash"]);
   assert.equal(
     await page.locator(".form-delivery-bar").count(),
     0,
@@ -555,7 +557,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.locator(".row-check-btn").first().click();
   await page.waitForSelector("#bulk-bar:not([hidden])");
   const bulkButtons = await page.locator("#bulk-bar button").allTextContents();
-  assert.deepEqual(bulkButtons, ["Snooze", "Trash", "Select all", "Clear"]);
+  assert.deepEqual(bulkButtons, ["Snooze", "Trash", "Clear"], 'The only Inbox item is already selected');
   await page.locator("#bulk-bar button", { hasText: "Clear" }).click();
   assert.equal(await page.locator(".row-check-btn").count(), 0, "Checkboxes must disappear after exiting Select mode");
 
@@ -792,8 +794,8 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.locator('.more-schemes summary').click();
   await page.locator('[data-theme-preset="warm-paper-light"]').click();
 
-  // 5. Clear all Inbox threads via Snooze -> Full-bleed Inbox Zero watercolor with unobtrusive filter strip & zero "0" badges
-  await page.locator("#nav-mail-btn").click();
+  // 5. Start a fresh demo request after the prior answer cleared Inbox. Snooze it to show the watercolor.
+  await page.goto(`${baseUrl}/?demo=1`);
   await page.waitForSelector(".thread-row");
   // Verify checkboxes stay absent at rest AND on hover (opt-in Select button only)
   const padBeforeHover = await page.evaluate(() => {
@@ -1429,6 +1431,11 @@ function startFormPauseMockServer(rootDir) {
           return;
         }
 
+        if (pathname.endsWith('/notifications')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[]');
+          return;
+        }
         if (pathname.endsWith("/timeline") || pathname.endsWith("/read")) {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ messages: [], events: [], reads: [], participants: [] }));
