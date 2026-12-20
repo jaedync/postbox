@@ -1348,7 +1348,7 @@ async function ensureThreadArtifact(threadId) {
     state.threads.find((t) => t.id === threadId) ||
     state.trashedThreads.find((t) => t.id === threadId);
   if (!current) return;
-  const needsArtifact = !current.artifact;
+  const needsArtifact = !current.artifact && Boolean(current.artifact_id);
   const needsMessages = !messagesLoadedFor.has(threadId);
   if (!needsArtifact && !needsMessages) return;
 
@@ -1364,18 +1364,8 @@ async function ensureThreadArtifact(threadId) {
       return null;
     }) : Promise.resolve(null);
 
-    let artifactId = current.artifact_id || null;
-    let loaded = current.artifact || null;
-    if (needsArtifact) {
-      if (!artifactId) {
-        const listed = await api.listArtifacts({ limit: 100 }).catch(() => null);
-        const match = (listed?.artifacts || []).find((a) => a.thread_id === threadId);
-        artifactId = match?.id || null;
-      }
-      if (artifactId) {
-        loaded = await loadNormalizedArtifact(artifactId);
-      }
-    }
+    const artifactId = current.artifact_id;
+    let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId) : current.artifact;
 
     const response = await timelinePromise;
     const latest =

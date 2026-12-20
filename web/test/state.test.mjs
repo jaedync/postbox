@@ -738,6 +738,25 @@ test("reducer updates thread phase via THREAD_PHASE_CHANGED and returns to inbox
   assert.equal(s.activeThreadId, null);
 });
 
+test('complete summaries remove trashed artifacts and expired delivery records, partial updates do not', () => {
+  const summary = report('one');
+  const row = { ...summary, artifact: { id: summary.artifact_id, kind: 'markdown' }, delivery: { stage: 'sent' } };
+  const loaded = reduce(createInitialState(), { type: 'THREADS_LOADED', threads: [row] });
+  const partial = reduce(loaded, { type: 'THREAD_PHASE_CHANGED', id: row.id, state: { phase: 'inbox' } });
+  assert.equal(partial.threads[0].delivery, row.delivery);
+  assert.equal(partial.threads[0].artifact, row.artifact);
+  const next = { id: row.id, record: row.record, message_count: 2, unread_for_human: true };
+  const warm = reduce(partial, { type: 'THREADS_LOADED', threads: [next] });
+  assert.deepEqual(mailFilterCounts(warm.threads), mailFilterCounts([next]));
+  assert.equal(warm.threads[0].artifact_id, undefined);
+  assert.equal(warm.threads[0].artifact_kind, undefined);
+  assert.equal(warm.threads[0].artifact, null);
+  assert.equal(warm.threads[0].delivery, undefined);
+  const noDelivery = reduce(loaded, { type: 'THREADS_LOADED', threads: [summary] });
+  assert.equal(noDelivery.threads[0].delivery, undefined);
+  assert.equal(noDelivery.threads[0].artifact, row.artifact);
+});
+
 test("THREADS_LOADED preserves loaded artifact while adopting server approval and delivery state", () => {
   let s = createInitialState();
   s = reduce(s, {
@@ -761,6 +780,8 @@ test("THREADS_LOADED preserves loaded artifact while adopting server approval an
         id: "t-1",
         slug: "release-check",
         title: "Release v0.4 checklist",
+        artifact_id: "art-1",
+        artifact_kind: "form",
         record: { state: { phase: "waiting_agent" }, approval: { pending: false, approved_by: "human" } },
         delivery: { stage: "delivered", artifact_id: "art-1", delivered_to_handle: "release-bot", updated_at: 310 },
         updated_at: 310,

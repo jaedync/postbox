@@ -478,7 +478,7 @@ function cachedArtifact(incoming, previous) {
   if (incoming.artifact) return incoming.artifact;
   const cached = previous.artifact;
   if (!cached) return null;
-  if (incoming.artifact_id !== undefined && incoming.artifact_id !== cached.id) return null;
+  if (!incoming.artifact_id || incoming.artifact_id !== cached.id) return null;
   if (incoming.artifact_rev != null && incoming.artifact_rev !== cached.artifact_rev) return null;
   if (incoming.artifact_server_rev != null && incoming.artifact_server_rev !== cached.server_rev) return null;
   return cached;
@@ -525,13 +525,12 @@ export function reduce(state, action) {
             if (!prev) return incoming;
             return {
               ...incoming,
-              artifact_id: incoming.artifact_id === undefined ? prev.artifact_id : incoming.artifact_id,
+              // List rows are complete. Only the separately fetched detail can survive a refresh.
               artifact: cachedArtifact(incoming, prev),
               messages: incoming.messages ?? prev.messages,
               events: incoming.events ?? prev.events,
               reads: incoming.reads ?? prev.reads,
               participants: incoming.participants ?? prev.participants,
-              delivery: incoming.delivery !== undefined ? incoming.delivery : prev.delivery,
             };
           })
         : [];
