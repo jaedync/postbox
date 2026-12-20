@@ -22,6 +22,7 @@ use tower::ServiceExt;
 struct TestHarness {
     app: axum::Router,
     human_tok: String,
+    reader_tok: String,
     agent_tok: String,
     agent2_tok: String,
 }
@@ -31,6 +32,9 @@ impl TestHarness {
         let mut store = Store::open_in_memory(Config::default()).unwrap();
         let human_tok = store
             .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+            .unwrap();
+        let reader_tok = store
+            .issue_token(&Principal::Human { id: "reader".into() }, "web", 1)
             .unwrap();
         let agent_tok = store
             .issue_token(&Principal::Agent { id: "worker-1".into() }, "pi", 1)
@@ -43,6 +47,7 @@ impl TestHarness {
         Self {
             app,
             human_tok,
+            reader_tok,
             agent_tok,
             agent2_tok,
         }
@@ -93,6 +98,54 @@ impl TestHarness {
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+#[tokio::test]
+async fn report_reads_are_human_personal_and_bound_to_the_displayed_revision() {
+    let h = TestHarness::new();
+    let owner = Some(h.human_tok.as_str());
+    let agent = Some(h.agent_tok.as_str());
+    let (status, report) = h.json_req("POST", "/api/artifacts", agent, Some(json!({
+        "kind": "markdown", "title": "Summary", "body": "One", "create_thread": true
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = report["artifact"]["id"].as_str().unwrap();
+    let tid = report["artifact"]["thread_id"].as_str().unwrap();
+    let read = format!("/api/artifacts/{id}/read");
+    let thread = format!("/api/threads/{tid}");
+    let (status, list) = h.json_req("GET", "/api/threads", owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list[0]["message_count"], 0);
+    assert_eq!(list[0]["artifact_unread"], true);
+
+    let first = Some(json!({"artifact_rev": 1}));
+    for (viewer, expected) in [(agent, StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
+        let (status, _) = h.json_req("POST", &read, viewer, first.clone()).await;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(h.json_req("GET", &thread, owner, None).await.1["artifact_unread"], true);
+    for _ in 0..2 {
+        let (status, receipt) = h.json_req("POST", &read, owner, first.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["artifact_id"], id);
+        assert_eq!(receipt["artifact_rev"], 1);
+        assert_eq!(receipt["via"], "human");
+        assert_eq!(receipt["principal_id"], "owner");
+        assert_eq!(h.json_req("GET", &thread, owner, None).await.1["artifact_unread"], false);
+    }
+    let reader = Some(h.reader_tok.as_str());
+    assert_eq!(h.json_req("GET", &thread, reader, None).await.1["artifact_unread"], true);
+    let (status, _) = h.json_req("POST", "/api/artifacts", agent, Some(json!({
+        "kind": "markdown", "title": "Summary", "body": "Two", "artifact_id": id
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(h.json_req("POST", &read, owner, first).await.0, StatusCode::CONFLICT);
+    let list = h.json_req("GET", "/api/threads", owner, None).await.1;
+    assert_eq!(list[0]["artifact_rev"], 2);
+    assert_eq!(list[0]["artifact_unread"], true);
+    let (status, _) = h.json_req("POST", &read, owner, Some(json!({"artifact_rev": 2}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.json_req("GET", &thread, owner, None).await.1["artifact_unread"], false);
 }
 
 #[tokio::test]

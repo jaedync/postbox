@@ -7,6 +7,29 @@ use crate::Store;
 use super::*;
 
 #[test]
+fn report_read_migration_backfills_only_the_revisions_present_at_upgrade() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    migrate(&db).unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS artifact_reads;
+         INSERT INTO artifacts(id, slug, title, kind, current_rev, author, via, created_at, updated_at)
+         VALUES ('a', 'a', 'A', 'markdown', 3, 'worker', 'agent', 1, 1),
+                ('b', 'b', 'B', 'html', 1, 'worker', 'agent', 2, 2);",
+    ).unwrap();
+    migrate(&db).unwrap();
+    db.execute_batch(
+        "UPDATE artifacts SET current_rev = 4 WHERE id = 'a';
+         INSERT INTO artifacts(id, slug, title, kind, current_rev, author, via, created_at, updated_at)
+         VALUES ('c', 'c', 'C', 'markdown', 1, 'worker', 'agent', 3, 3);",
+    ).unwrap();
+    migrate(&db).unwrap();
+    let mut stmt = db.prepare("SELECT artifact_id, artifact_rev FROM artifact_reads ORDER BY artifact_id").unwrap();
+    let markers = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))
+        .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(markers, vec![("a".into(), 3), ("b".into(), 1)]);
+}
+
+#[test]
 fn migration_keeps_legacy_answer_keys_and_wire_shape() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(

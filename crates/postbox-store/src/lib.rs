@@ -234,6 +234,9 @@ pub struct ThreadSummary {
     pub message_count: u64,
     #[serde(default)]
     pub unread_for_human: bool,
+    /// The signed-in human's report cursor is independent of the shared discussion cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_unread: Option<bool>,
     /// A personal view preference, never an agent wake subscription.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub following: bool,
@@ -996,6 +999,7 @@ impl Store {
             contributors: Vec::new(),
             message_count: 0,
             unread_for_human: false,
+            artifact_unread: None,
             following: false,
             last_message_preview: None,
             delivery: None,
@@ -1308,6 +1312,7 @@ impl Store {
                 owner_handle,
                 message_count: row.message_count,
                 unread_for_human: row.unread_for_human,
+                artifact_unread: None,
                 following: false,
                 last_message_preview: row.last_message_preview,
                 delivery,

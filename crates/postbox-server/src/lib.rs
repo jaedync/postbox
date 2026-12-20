@@ -744,7 +744,7 @@ async fn list_threads(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
     let mut threads = store.list_threads(q.phase.as_deref()).map_err(map_store_err)?;
     if let federation::AuthContext::Scoped { scope: federation::TokenScope::Human, principal_id } = viewer {
-        store.load_follows(&principal_id, &mut threads).map_err(map_store_err)?;
+        store.load_human_state(&principal_id, &mut threads).map_err(map_store_err)?;
     }
     Ok(Json(threads))
 }
@@ -1327,7 +1327,7 @@ async fn thread_summary(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
     let mut thread = store.get_thread(&id).map_err(map_store_err)?;
     if let federation::AuthContext::Scoped { scope: federation::TokenScope::Human, principal_id } = viewer {
-        store.load_follows(&principal_id, std::slice::from_mut(&mut thread)).map_err(map_store_err)?;
+        store.load_human_state(&principal_id, std::slice::from_mut(&mut thread)).map_err(map_store_err)?;
     }
     Ok(Json(thread))
 }

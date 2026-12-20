@@ -224,6 +224,26 @@ fn migrate_gallery_decisions_rev_pk(conn: &Connection) -> Result<(), StoreError>
     Ok(())
 }
 
+/// The empty principal is reserved for the pre-upgrade baseline, not an identity.
+/// Check and create in one write transaction: a second opener must not mark new reports read.
+fn migrate_report_reads(conn: &Connection) -> Result<(), StoreError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !table_has_column(&tx, "artifact_reads", "artifact_rev")? {
+        tx.execute_batch(
+            "CREATE TABLE artifact_reads (
+                 principal_id TEXT NOT NULL,
+                 artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+                 artifact_rev INTEGER NOT NULL CHECK (artifact_rev > 0),
+                 PRIMARY KEY (principal_id, artifact_id)
+             );
+             INSERT INTO artifact_reads(principal_id, artifact_id, artifact_rev)
+             SELECT '', id, current_rev FROM artifacts WHERE kind != 'form';",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(ARTIFACT_SCHEMA)?;
     if !table_has_column(conn, "artifact_form_answers", "feedback")? {
@@ -235,6 +255,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    migrate_report_reads(conn)?;
     migrate_push_token_column(conn)?;
     migrate_revisions_private_column(conn)?;
     migrate_hunk_reviews_rev_pk(conn)?;

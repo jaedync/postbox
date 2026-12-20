@@ -18,7 +18,7 @@ use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetad
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
 use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
-    AddCommentInput, ArtifactStoreError, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
+    AddCommentInput, ArtifactReadReceipt, ArtifactStoreError, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
     StoredFormAnswer, SubmitAnswerInput,
 };
 use postbox_store::{
@@ -303,12 +303,51 @@ async fn publish_artifact(
     }
     if matches!(effective, Principal::Agent { .. }) {
         state.broadcast_peer_activity_for(res.artifact.thread_id.clone(), activity_handle, at);
+    } else if (had_artifact_id || had_thread_id) && let Some(tid) = &res.artifact.thread_id {
+        notify_thread_changed(&state, tid.clone(), at);
     }
     let mut out = serde_json::to_value(res).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert("event_seq".into(), serde_json::json!(event_seq));
     }
     Ok((StatusCode::CREATED, Json(out)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactReadBody {
+    artifact_rev: u64,
+}
+
+async fn mark_artifact_read(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ArtifactReadBody>,
+) -> Result<Json<ArtifactReadReceipt>, ApiError> {
+    let principal = auth_principal(&state, &headers)?;
+    let (receipt, changed_thread) = lock_store(&state)?
+        .mark_artifact_read(&id, body.artifact_rev, &principal)
+        .map_err(map_artifact_err)?;
+    if let Some(tid) = changed_thread {
+        notify_thread_changed(&state, tid, now_secs());
+    }
+    Ok(Json(receipt))
+}
+
+// Other devices reload their own summaries. Never broadcast a personal marker.
+fn notify_thread_changed(state: &AppState, thread_id: String, at: u64) {
+    let event = HubEvent {
+        kind: "thread_updated".into(),
+        thread_id: Some(thread_id),
+        phase: None,
+        actor_handle: None,
+        deliveries: Vec::new(),
+        at,
+    };
+    if state.events.send(event).is_err() {
+        tracing::debug!("no active event subscribers");
+    }
 }
 
 async fn list_artifacts(
@@ -983,6 +1022,7 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_artifact).delete(crate::trash_api::purge_artifact),
         )
         .route("/api/artifacts/{id}/revisions", get(list_revisions))
+        .route("/api/artifacts/{id}/read", post(mark_artifact_read))
         .route("/api/artifacts/{id}/export", get(export_artifact))
         .route(
             "/api/artifacts/{id}/answers",
