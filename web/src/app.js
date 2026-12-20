@@ -707,9 +707,9 @@ function applyListWidthStyle(width = state.listWidth, limit = listWidthLimit()) 
 const attention = createAttention();
 
 // The count must match the "Needs you" rows. Before the first list it stays plain.
-function syncAttention() {
-  if (state.sync.tag === "AuthRequired") attention.update(null);
-  else if (threadsLoadedOnce) attention.update(state.threads.filter(isRequest).length);
+function syncAttention(reconcile = false) {
+  if (state.sync.tag === "AuthRequired") attention.update(null, { reconcile });
+  else if (threadsLoadedOnce) attention.update(state.threads.filter(isRequest).length, { reconcile });
 }
 
 const calm = createCalmController({
@@ -1134,7 +1134,7 @@ function dispatch(action) {
   }
   syncCalm();
   if (action.type === "THREADS_LOADED") threadsLoadedOnce = true;
-  syncAttention();
+  syncAttention(action.type === 'THREADS_LOADED' || action.type === 'SYNC_AUTH_REQUIRED');
 
   if (pendingScrollRestore) {
     const restore = pendingScrollRestore;
@@ -4701,8 +4701,8 @@ function renderSettingsView() {
       // Clear local session even if server logout fails.
     }
     saveStoredToken("");
+    dispatch({ type: "SYNC_AUTH_REQUIRED" });
     if (demoMode) {
-      dispatch({ type: "SYNC_AUTH_REQUIRED" });
       dispatch({ type: "NOTICE_INFO", text: "Signed out." });
       signOutBtn.disabled = false;
     } else {
@@ -4901,6 +4901,7 @@ if (!demoMode) {
     if (!restored && hiddenAtMs === 0) return;
     const hiddenForMs = restored ? Infinity : Date.now() - hiddenAtMs;
     hiddenAtMs = 0;
+    syncAttention(true);
     if (state.sync.tag === "AuthRequired") return;
     if (Date.now() - lastResumeMs < RESUME_DEBOUNCE_MS) return;
     lastResumeMs = Date.now();

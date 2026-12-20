@@ -46,6 +46,20 @@ test("a waiting request marks the title, the tab icon and the app badge, and cle
   assert.equal(doc.head.children.some(n => n.rel === "apple-touch-icon"), true, "the Home Screen icon stays");
 });
 
+test('the first empty list, resume and sign-out each clear an old push badge', () => {
+  let badge = 7;
+  const nav = { clearAppBadge() { badge = 0; } };
+  const attention = createAttention({ doc: fakeDocument(), nav });
+  attention.update(0);
+  assert.equal(badge, 0);
+  badge = 7;
+  attention.update(0, { reconcile: true });
+  assert.equal(badge, 0);
+  badge = 7;
+  attention.update(null, { reconcile: true });
+  assert.equal(badge, 0);
+});
+
 test("signed out shows no count", () => {
   const doc = fakeDocument(), nav = fakeNavigator();
   const attention = createAttention({ doc, nav, renderIcon: () => "data:x" });
@@ -70,7 +84,7 @@ test("any sequence of counts ends in the state of the last count", () => {
   for (let run = 0; run < 300; run++) {
     const doc = fakeDocument(), nav = fakeNavigator();
     const attention = createAttention({ doc, nav, renderIcon: () => "data:hot" });
-    let last = null, changes = 0, prev = 0;
+    let last = null, changes = 0, prev = null;
     for (let i = 0; i < 1 + next() % 12; i++) {
       const pick = next() % 6;
       last = pick === 5 ? null : pick === 4 ? 120 : pick % 3;

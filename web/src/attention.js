@@ -54,7 +54,8 @@ export function createAttention({
   report = message => console.warn(message),
 } = {}) {
   const originals = Array.from(doc.head.querySelectorAll('link[rel~="icon"]'));
-  let shown = 0;
+  // The browser or a push can leave a badge even when this page has never set one.
+  let shown = null;
   let marked = null;
   let iconUrl;
   let badgeFailed = false;
@@ -101,12 +102,13 @@ export function createAttention({
 
   return {
     // count: requests that wait on the reader, or null while signed out.
-    update(count) {
+    update(count, { reconcile = false } = {}) {
       const next = validCount(count);
-      if (next === shown) return;
-      shown = next;
-      doc.title = attentionTitle(base, shown);
-      setIcon();
+      if (next !== shown) {
+        shown = next;
+        doc.title = attentionTitle(base, shown);
+        setIcon();
+      } else if (!reconcile) return;
       setBadge();
     },
     get count() {
