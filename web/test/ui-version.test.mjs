@@ -135,21 +135,31 @@ test("checkServerVersionNow polls /healthz header and triggers reload when newer
   assert.equal(reloads, 1);
 });
 
-test('a reload target records the newest address only while a reload is in flight', () => {
+test('the saved navigation state mirrors the page and reports a failed write', () => {
   const store = new Map();
-  const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) };
+  let full = false;
+  const storage = {
+    getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k),
+    setItem: (k, v) => { if (full) throw new Error('QuotaExceededError'); store.set(k, v); },
+  };
   let reloads = 0;
   const controller = createUiVersionController({
     bootedVersion: 'aaaaaaaaaaaaaaaa', storage, hasDraft: () => false, reload: () => { reloads++; },
     now: () => 5000, fetchImpl: null, doc: null,
   });
-  assert.equal(controller.noteReloadTarget({ href: 'https://hub.test/#/mail/all', held: false }), false, 'idle: nothing saved');
-  assert.equal(store.has(RELOAD_TARGET_STORAGE_KEY), false);
+  assert.equal(controller.saveNavigation({ href: 'https://hub.test/#/mail/all', held: false }), true);
+  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)), { href: 'https://hub.test/#/mail/all', held: false });
+  assert.equal(controller.saveNavigation({ href: 'https://hub.test/#/thread/', held: true }), true);
+  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)), { href: 'https://hub.test/#/thread/', held: true });
+  full = true;
+  assert.equal(controller.saveNavigation({ href: 'https://hub.test/', held: false }), false);
+  assert.equal(store.has(RELOAD_TARGET_STORAGE_KEY), false, 'a failed write leaves no older state behind');
+  full = false;
   controller.observeServerVersion('bbbbbbbbbbbbbbbb');
   assert.equal(reloads, 1);
-  assert.equal(controller.noteReloadTarget({ href: 'https://hub.test/#/thread/', held: true }), true);
-  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)), { href: 'https://hub.test/#/thread/', held: true, at: 5000 });
+  controller.observeServerVersion('bbbbbbbbbbbbbbbb');
+  assert.equal(reloads, 1, 'one reload in flight');
   controller.cancelReload();
-  assert.equal(store.has(RELOAD_TARGET_STORAGE_KEY), false, 'a cancelled reload leaves no target');
-  assert.equal(controller.noteReloadTarget({ href: 'https://hub.test/', held: false }), false);
+  controller.reloadNow();
+  assert.equal(reloads, 2, 'after a failed reload an update can start again');
 });

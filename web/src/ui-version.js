@@ -6,8 +6,9 @@ export const UI_VERSION_META_NAME = "postbox-ui-version";
 export const UI_VERSION_HEADER = "x-postbox-ui-version";
 export const UI_VERSION_PLACEHOLDER = "__POSTBOX_UI_VERSION__";
 export const RELOAD_GUARD_STORAGE_KEY = "postbox.ui_reload_guard.v1";
-// The newest address (and whether a link was held) while an automatic reload is in
-// flight. The page that replaces this one applies it once (first-paint.js).
+// The page's current address and whether a link is held. app.js keeps it current;
+// first-paint.js applies it only when this page is reloaded, and clears it on any
+// page load.
 export const RELOAD_TARGET_STORAGE_KEY = "postbox.reload_target.v1";
 export const RELOAD_GUARD_COOLDOWN_MS = 30_000;
 export const VISIBILITY_CHECK_MIN_INTERVAL_MS = 15_000;
@@ -242,30 +243,32 @@ export function createUiVersionController({
     doc.addEventListener("visibilitychange", onVisibilityChange);
   }
 
-  function noteReloadTarget({ href, held }) {
-    if (!reloading || !storage || typeof storage.setItem !== "function") return false;
+  // Returns false when the state could not be saved; then no older state stays behind.
+  function saveNavigation({ href, held }) {
+    if (!storage || typeof storage.setItem !== "function") return false;
     try {
-      storage.setItem(RELOAD_TARGET_STORAGE_KEY, JSON.stringify({ href: String(href), held: held === true, at: now() }));
+      storage.setItem(RELOAD_TARGET_STORAGE_KEY, JSON.stringify({ href: String(href), held: held === true }));
       return true;
     } catch {
+      try {
+        storage.removeItem?.(RELOAD_TARGET_STORAGE_KEY);
+      } catch {
+        // Storage is unavailable; first-paint.js then finds nothing to apply.
+      }
       return false;
     }
   }
 
-  // The browser restored this page (back-forward cache): its reload did not happen.
+  // The reload did not replace this page (restored from the back-forward cache, an
+  // aborted or empty response): let a later update start again.
   function cancelReload() {
     reloading = false;
-    try {
-      storage?.removeItem?.(RELOAD_TARGET_STORAGE_KEY);
-    } catch {
-      // Ignore storage restrictions.
-    }
   }
 
   return {
     bootedVersion: cleanBooted,
     getPendingVersion: () => pendingVersion,
-    noteReloadTarget,
+    saveNavigation,
     cancelReload,
     observeServerVersion,
     flushPendingIfIdle,

@@ -745,6 +745,168 @@ test('a remote Snooze in the same list as a UI update does not reload away from 
   assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
 });
 
+async function holdUpdate(page, { times = 1 } = {}) {
+  await page.route(url => url.pathname === '/api/threads', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
+  });
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  const documents = [];
+  await page.route(url => url.pathname === '/', async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    documents.push(route.request().url());
+    held.resolve();
+    const action = await gate.promise;
+    await (action === 'abort' ? route.abort() : route.continue()).catch(() => {});
+  }, { times });
+  return { held: held.promise, release: () => gate.resolve('continue'), abort: () => gate.resolve('abort'), documents };
+}
+
+async function pageText(page, text) {
+  // Playwright locators wait for a held navigation; poll from the page.
+  await page.evaluate(value => new Promise(done => {
+    const timer = setInterval(() => {
+      if (!document.body.textContent.includes(value)) return;
+      clearInterval(timer);
+      done();
+    }, 50);
+  }), text);
+}
+
+async function checkNoWrites(page, origin, api, id, writes) {
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'More news on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
+}
+
+test('a newer page load in the tab does not take the saved state of an earlier reload', async t => {
+  const page = await newPage(t);
+  const { origin, password, gallery, id, api } = await fixture(t);
+  const { id: a } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const update = await holdUpdate(page);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await update.held;
+  await notify(page, a);
+  await page.waitForTimeout(500);
+  // The earlier reload fails; the reader then opens another page in the same tab.
+  update.abort();
+  await page.waitForTimeout(500);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.goto(origin + '/a/' + gallery.id);
+  await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
+  await page.waitForTimeout(1000);
+  assert.ok(!page.url().includes(a), 'the address does not name the earlier thread: ' + page.url());
+  assert.ok(await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).count() > 0);
+});
+
+test('a slow automatic reload keeps a held link from a notification', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  const update = await holdUpdate(page);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await update.held;
+  await notify(page, missingId);
+  await page.waitForTimeout(31_500);
+  const writes = recordWrites(page);
+  update.release();
+  await page.waitForFunction(() => performance.getEntriesByType('navigation')[0]?.type === 'reload' && document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
+  await page.waitForTimeout(2500);
+  await checkNoWrites(page, origin, api, id, writes);
+});
+
+test('Retry after the router started keeps a notification that arrives during its reload', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  const lists = await holdLists(page);
+  await page.reload();
+  await page.locator('#startup-reload').waitFor({ state: 'visible', timeout: 15_000 });
+  lists();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await page.route(url => url.origin !== origin, route => route.abort());
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route(url => url.pathname === '/', async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    held.resolve();
+    await gate.promise;
+    await route.continue().catch(() => {});
+  }, { times: 1 });
+  await page.evaluate(() => document.getElementById('startup-reload').click());
+  await held;
+  await notify(page, missingId);
+  await page.waitForTimeout(500);
+  const writes = recordWrites(page);
+  gate.resolve();
+  await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
+  await page.waitForTimeout(2500);
+  await checkNoWrites(page, origin, api, id, writes);
+});
+
+test('automatic updates wait when the page cannot save its navigation state', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  // Leave no room for any write, also after the app removes its own saved state.
+  await page.evaluate(() => {
+    let n = 0;
+    const fill = () => {
+      for (const size of [262144, 16384, 1024, 64, 1]) {
+        const block = 'x'.repeat(size);
+        for (;;) {
+          try { sessionStorage.setItem('fill-' + n++, block); } catch { break; }
+        }
+      }
+    };
+    fill();
+    sessionStorage.removeItem('postbox.reload_target.v1');
+    fill();
+  });
+  const update = await holdUpdate(page);
+  await page.locator('[data-mail-filter="all"]').click();
+  await page.waitForTimeout(500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(2500);
+  assert.deepEqual(update.documents, [], 'no reload while navigation state cannot be saved');
+  update.release();
+});
+
+test('a failed automatic reload lets a later update try again', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  await page.route(url => url.pathname === '/api/threads', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
+  });
+  const documents = [];
+  await page.route(url => url.pathname === '/', async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    documents.push(Date.now());
+    if (documents.length === 1) return route.fulfill({ status: 204, body: '' });
+    return route.abort();
+  });
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  assert.equal(documents.length, 1, 'the first update started');
+  await page.waitForTimeout(21_000);
+  // The loop guard defers the next automatic try and offers Refresh now. The failed
+  // load also dropped the event stream; a network return checks the version again.
+  await page.context().setOffline(true);
+  await page.waitForTimeout(300);
+  await page.context().setOffline(false);
+  await page.getByRole('button', { name: 'Refresh now' }).click();
+  await page.waitForTimeout(2000);
+  assert.equal(documents.length, 2, 'Refresh now starts a second reload');
+});
+
 test('an earlier notification click does not replace a newer link', async t => {
   const page = await newPage(t);
   const { origin, password, gallery, api } = await fixture(t);

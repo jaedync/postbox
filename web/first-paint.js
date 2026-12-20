@@ -160,15 +160,17 @@
 (() => {
   const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/;
   if (typeof navigator === 'undefined' || typeof location === 'undefined') return;
-  // An automatic UI reload records the newest address of the page it replaces, and
-  // whether a link was held there (ui-version.js noteReloadTarget). Apply it once.
+  // The app saves its current address and whether a link is held (ui-version.js
+  // saveNavigation). Only a reload of this page takes it: the reload request carries
+  // the address of the moment it started. Any other page load clears it.
   if (typeof sessionStorage !== 'undefined') {
     try {
       const raw = sessionStorage.getItem('postbox.reload_target.v1');
       sessionStorage.removeItem('postbox.reload_target.v1');
       const saved = JSON.parse(raw || 'null');
-      const age = Date.now() - Number(saved?.at);
-      const url = typeof saved?.href === 'string' && age >= 0 && age < 30000 ? new URL(saved.href, location.href) : null;
+      const reloaded = typeof performance !== 'undefined' &&
+        performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload';
+      const url = reloaded && typeof saved?.href === 'string' ? new URL(saved.href, location.href) : null;
       if (url && url.origin === location.origin) {
         if (url.href !== location.href) history.replaceState(history.state, '', url.href);
         if (saved.held === true) window.postboxStartHeld = true;

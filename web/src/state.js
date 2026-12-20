@@ -1514,6 +1514,11 @@ export function parseHashDeepLink(hash) {
   // that starts with 0), or leave a digit before it (%2thread). A real page anchor
   // needs no escape to name a route.
   if (trimmed.includes('%') && /^#[^A-Za-z]{0,16}(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
+  // A broken or partial escape before the name can take its first letter (%2a before
+  // "rtifact") or leave letters (%ff, %ZZ). Look for the rest of the name after it.
+  if (/^#[^A-Za-z]*%[^]{0,24}?(?:hread|rtifact)/i.test(trimmed) || /^#[^A-Za-z]*%[^]{0,24}?(?:hread|rtifact)/i.test(decoded)) {
+    return { kind: 'malformed' };
+  }
   return null;
 }
 

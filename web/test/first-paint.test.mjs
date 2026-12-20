@@ -109,7 +109,7 @@ test('a history move during a reload that a page without the app router started 
   assert.equal(app.location.reloads, 1, 'the app router decides');
 });
 
-function startTarget(saved, { hash = '', now = 100_000, origin = 'https://hub.test' } = {}) {
+function startTarget(saved, { hash = '', origin = 'https://hub.test', navigation = 'reload' } = {}) {
   const store = new Map(saved === undefined ? [] : [['postbox.reload_target.v1', typeof saved === 'string' ? saved : JSON.stringify(saved)]]);
   const location = { origin, href: origin + '/' + hash, hash, reload() {} };
   const replaced = [];
@@ -118,7 +118,8 @@ function startTarget(saved, { hash = '', now = 100_000, origin = 'https://hub.te
     document: {documentElement:{style:{setProperty(){}},dataset:{startup:'loading'},hasAttribute:()=>true},querySelectorAll:()=>[],addEventListener(){}},
     window, getComputedStyle:()=>({getPropertyValue:()=> '1'}),
     setTimeout(){}, clearTimeout(){}, matchMedia:()=>({matches:false}), localStorage:{getItem:()=>null},
-    Event: class {}, location, URL, JSON, Date: class extends Date { static now() { return now; } },
+    Event: class {}, location, URL, JSON,
+    performance: { getEntriesByType: type => type === 'navigation' ? [{ type: navigation }] : [] },
     history: { state: { k: 1 }, replaceState(state, _t, url) { replaced.push([state, url]); } },
     sessionStorage: { getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k) },
     navigator: { serviceWorker: { addEventListener(){} } },
@@ -126,23 +127,24 @@ function startTarget(saved, { hash = '', now = 100_000, origin = 'https://hub.te
   return { replaced, store, window };
 }
 
-test('a new page applies the reload target of the page it replaced, once', () => {
-  const page = startTarget({ href: 'https://hub.test/#/thread/', held: true, at: 99_000 });
+test('only a reload of the page takes its saved navigation state, and any page load clears it', () => {
+  const page = startTarget({ href: 'https://hub.test/#/thread/', held: true });
   assert.deepEqual(page.replaced, [[{ k: 1 }, 'https://hub.test/#/thread/']]);
   assert.equal(page.window.postboxStartHeld, true);
   assert.equal(page.store.size, 0);
-  const same = startTarget({ href: 'https://hub.test/', held: false, at: 99_000 });
+  const same = startTarget({ href: 'https://hub.test/', held: false });
   assert.deepEqual(same.replaced, []);
   assert.equal(same.window.postboxStartHeld, undefined);
-  for (const saved of [
-    { href: 'https://hub.test/#/thread/', held: true, at: 100_000 - 31_000 },
-    { href: 'https://hub.test/#/thread/', held: true, at: 100_000 + 1000 },
-    { href: 'https://other.test/#/thread/', held: true, at: 99_000 },
-    { href: 42, held: true, at: 99_000 }, 'junk',
-  ]) {
-    const page = startTarget(saved);
-    assert.deepEqual(page.replaced, [], JSON.stringify(saved));
-    assert.equal(page.window.postboxStartHeld, undefined);
-    assert.equal(page.store.size, 0);
+  for (const navigation of ['navigate', 'back_forward', 'prerender']) {
+    const other = startTarget({ href: 'https://hub.test/#/thread/', held: true }, { navigation });
+    assert.deepEqual(other.replaced, [], navigation);
+    assert.equal(other.window.postboxStartHeld, undefined);
+    assert.equal(other.store.size, 0);
+  }
+  for (const saved of [{ href: 'https://other.test/#/thread/', held: true }, { href: 42, held: true }, 'junk']) {
+    const bad = startTarget(saved);
+    assert.deepEqual(bad.replaced, [], JSON.stringify(saved));
+    assert.equal(bad.window.postboxStartHeld, undefined);
+    assert.equal(bad.store.size, 0);
   }
 });

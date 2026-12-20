@@ -272,14 +272,21 @@ const uiVersion = createUiVersionController({
   // A reload would drop a held link, after which the default row can be read.
   // While any link is active (pending, held, opened or a linked post) the update
   // waits: a list change after the reload starts could end the link on this page.
+  // It also waits while the page cannot save its navigation state for the reload.
   hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) ||
-    state.linkHold.tag !== 'None' || postLink.tag !== 'Idle',
-  onReloading: () => noteReloadAddress(),
-  // routeLocation and first-paint.js start the reload again if the address changes.
+    state.linkHold.tag !== 'None' || postLink.tag !== 'Idle' || !navigationSaved,
   reload: () => {
+    saveNavigationState({ force: true });
+    if (!navigationSaved) return uiVersion.cancelReload();
     window.postboxReloadPending = true;
+    // A reload that has not replaced this page after 20 s failed (aborted, empty).
+    setTimeout(() => {
+      if (!window.postboxReloadPending) return;
+      window.postboxReloadPending = false;
+      uiVersion.cancelReload();
+    }, RELOAD_STALL_MS);
     window.location.reload();
-  }, // first-paint.js postboxStartReload adds nothing here: the router restarts it.
+  },
   onUpdatePending: () => {
     dispatch({
       type: "NOTICE_INFO",
@@ -349,14 +356,28 @@ function replaceAddress(stateObject, url) {
   const key = currentEntryKey();
   window.history.replaceState(key == null ? stateObject : { ...stateObjectOf(stateObject), [ENTRY_KEY]: key }, '', url);
   routed = { href: window.location.href, key: currentEntryKey() };
-  noteReloadAddress();
+  saveNavigationState();
 }
 
-// An automatic reload carries the address it had when it started. Record the newest
-// address and a held link for the page that replaces this one (first-paint.js).
-function noteReloadAddress() {
-  if (!window.postboxReloadPending) return;
-  uiVersion.noteReloadTarget({ href: window.location.href, held: state?.linkHold.tag === 'Held' });
+// A reload request carries the address of the moment it started. Keep the current
+// address and a held link saved, so that a reload of this page (an update, Retry, the
+// browser) starts where the reader is (first-paint.js). If the state cannot be saved,
+// automatic updates wait (hasDraft), and a reload in flight stops.
+const RELOAD_STALL_MS = 20_000;
+let navigationSaved = true;
+let savedNavigation = '';
+function saveNavigationState({ force = false } = {}) {
+  if (demoMode) return;
+  const target = { href: window.location.href, held: state.linkHold.tag === 'Held' };
+  const key = `${target.held} ${target.href}`;
+  if (!force && navigationSaved && key === savedNavigation) return;
+  savedNavigation = key;
+  navigationSaved = uiVersion.saveNavigation(target);
+  if (!navigationSaved && window.postboxReloadPending) {
+    window.postboxReloadPending = false;
+    window.stop();
+    uiVersion.cancelReload();
+  }
 }
 window.postboxRouter = true;
 window.addEventListener('pageshow', event => {
@@ -1082,6 +1103,7 @@ function dispatch(action) {
   }
 
   state = next;
+  if (prev.linkHold.tag !== next.linkHold.tag) saveNavigationState();
 
   if (action.type === "SYNC_AUTH_REQUIRED" && prev.view.tag === "Artifact" && !pendingDeepLink && postLink.tag === 'Idle') {
     pendingDeepLink = { kind: "artifact", id: prev.view.id };
@@ -5154,7 +5176,7 @@ function routeLocation({ force = false } = {}) {
   // Clear the old link error only after the route has started its hold: the
   // render that a notice change causes can read the selected row.
   if (oldNotice && !linkNotice && state.notice.text === oldNotice) dispatch({ type: 'NOTICE_CLEAR' });
-  noteReloadAddress();
+  saveNavigationState();
 }
 
 function routeAddress() {
@@ -5183,6 +5205,7 @@ function routeAddress() {
 }
 window.addEventListener("hashchange", () => routeLocation());
 window.addEventListener("popstate", () => routeLocation());
+saveNavigationState();
 // first-paint.js sends this for a notification click on the address that is open.
 window.addEventListener("postbox-reopen", () => routeLocation({ force: true }));
 
