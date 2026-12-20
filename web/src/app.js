@@ -389,6 +389,10 @@ function leavePost(clearUrl = true) {
 function missingPost(target) {
   if (postLink.target !== target || postLink.tag === 'Missing') return;
   postLink = nextPostLink(postLink, { type: 'MISSING', target });
+  linkGuard = nextLinkGuard(linkGuard, 'LinkFailed');
+  // An older artifact visit was retired by this link; do not leave its loading view.
+  if (state.palette.tag === "Open") dispatch({ type: "PALETTE_CLOSE" });
+  if (state.view.tag === "Artifact") dispatch({ type: "CLOSE_OR_BACK" });
   dispatch({ type: 'NOTICE_ERROR', text: POST_UNAVAILABLE });
 }
 
@@ -404,13 +408,16 @@ function syncLinkedPost(thread, resizing = false) {
   if (!demoMode && !messagesLoadedFor.has(target.threadId)) return;
   if (!article || mountedDetail.isTrashed) return missingPost(target);
   postLink = nextPostLink(postLink, { type: 'REVEAL', target });
+  linkGuard = nextLinkGuard(linkGuard, 'LinkOpened');
   syncMarkAllRead();
   revealPost(article);
+  // The post can already be in place, so the reveal may fire no scroll event.
+  queueMicrotask(markVisibleDiscussionRead);
 }
 
 function openLinkedThread(thread) {
   // Selecting the default row first can send a read receipt for the wrong thread.
-  dispatch({ type: "OPEN_THREAD", id: thread.id });
+  dispatch({ type: "OPEN_THREAD", id: thread.id, linkVisit: true });
 }
 
 async function resolveThreadById(tid) {
@@ -966,33 +973,51 @@ function saveScrollForState(s, next) {
 // open or after it failed, the default selection is provisional (Held). Only a link
 // that opens its target or a reader choice makes it Free. A link start or failure also
 // starts a new epoch, which retires every older artifact visit (see currentVisit).
-let linkGuard = { tag: pendingDeepLink ? 'Held' : 'Free', epoch: 0 };
+// While Held, the split view shows no thread, so no control can act on the default row.
+// A reader choice also cancels a pending link (new epoch, no pending target).
+let linkGuard = { tag: pendingDeepLink || postLink.tag !== 'Idle' ? 'Held' : 'Free', epoch: 0 };
 function nextLinkGuard(guard, event) {
   switch (event) {
     case 'LinkStarted':
     case 'LinkFailed':
       return { tag: 'Held', epoch: guard.epoch + 1 };
     case 'LinkOpened':
-    case 'ReaderChose':
       return { tag: 'Free', epoch: guard.epoch };
+    case 'ReaderChose':
+      return { tag: 'Free', epoch: guard.epoch + 1 };
     default:
       throw new Error('Unknown link guard event');
+  }
+}
+// Return to Mail so the list, j/k and Enter work. CLOSE_OR_BACK closes overlays
+// first, so close the palette, then repeat it until the view is Mail.
+function returnToMail() {
+  if (state.palette.tag === "Open") dispatch({ type: "PALETTE_CLOSE" });
+  for (let i = 0; i < 3 && (state.view.tag === "Artifact" || state.view.tag === "Thread"); i++) {
+    dispatch({ type: "CLOSE_OR_BACK" });
   }
 }
 function failDeepLink(error) {
   pendingDeepLink = null;
   linkGuard = nextLinkGuard(linkGuard, 'LinkFailed');
   clearConsumedDeepLinkFromUrl();
-  // Return to Mail so the list, j/k and Enter work. CLOSE_OR_BACK closes overlays
-  // first, so repeat it until the view is Mail (or another view the reader chose).
-  if (state.palette.tag === "Open") dispatch({ type: "PALETTE_CLOSE" });
-  for (let i = 0; i < 3 && (state.view.tag === "Artifact" || state.view.tag === "Thread"); i++) {
-    dispatch({ type: "CLOSE_OR_BACK" });
-  }
+  returnToMail();
   dispatch({ type: "NOTICE_ERROR", text: error });
 }
-// Only these actions come from the reader. Programmatic opens must not free the guard.
+// A post link that is opening shows its own thread, which is no default row.
+function holdsDefaultRow() {
+  return linkGuard.tag === 'Held' && postLink.tag !== 'Opening';
+}
+// A link that is still loading or has not opened its target.
+function linkInProgress() {
+  return pendingDeepLink != null || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag) ||
+    (state.view.tag === "Artifact" && state.view.phase === "Loading");
+}
+// Only these actions come from the reader. Opens made by a link do not free the guard.
 const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "MOVE_SELECTION", "NAVIGATE_MAIL", "SELECT_AGENT_CONVERSATION"]);
+function readerChoice(action) {
+  return READER_CHOICES.has(action?.type) && !action.postVisit && !action.linkVisit;
+}
 
 function startupPending() {
   const phase = document.documentElement.dataset.startup;
@@ -1005,7 +1030,13 @@ function revealWorkspace() {
 
 function dispatch(action) {
   const prev = state;
-  if (READER_CHOICES.has(action?.type)) linkGuard = nextLinkGuard(linkGuard, 'ReaderChose');
+  if (readerChoice(action)) {
+    if (pendingDeepLink) {
+      pendingDeepLink = null;
+      clearConsumedDeepLinkFromUrl();
+    }
+    linkGuard = nextLinkGuard(linkGuard, 'ReaderChose');
+  }
   let next = reduce(state, action);
 
   if (postLink.tag !== 'Idle') {
@@ -1192,7 +1223,7 @@ function dispatch(action) {
   void markOpenedReportRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
-    if (pendingDeepLink || linkGuard.tag === 'Held' || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
+    if (pendingDeepLink || holdsDefaultRow() || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
     syncLinkedPost(active, action.type === 'VIEWPORT_CHANGED');
     void ensureThreadArtifact(active.id);
     if (!readingHistory(mountedDetail?.stream)) void markActiveThreadRead(active);
@@ -3962,7 +3993,7 @@ function renderWorkspaceQueueOrThread() {
     if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
     dom.mainContent.hidden = false;
 
-    syncDetailPaneForThread(active, { showBackButton: false });
+    syncDetailPaneForThread(holdsDefaultRow() && state.view.tag === 'Mail' ? null : active, { showBackButton: false });
     return;
   }
 
@@ -5066,6 +5097,7 @@ window.addEventListener("hashchange", () => {
   if (isPostAddress(hash)) {
     clearQueryDeepLinkFromUrl();
     pendingDeepLink = parseDeepLink();
+    linkGuard = nextLinkGuard(linkGuard, 'LinkStarted');
     if (palette.isOpen()) dispatch({ type: 'PALETTE_CLOSE' });
     void refreshThreads();
     return;
@@ -5073,6 +5105,14 @@ window.addEventListener("hashchange", () => {
   const nextLink = parseHashDeepLink(hash);
   if (!nextLink) {
     if (!hash) {
+      // Back from a link that has not opened cancels it; the default row stays held.
+      if (linkInProgress() || linkGuard.tag === 'Held') {
+        pendingDeepLink = null;
+        leavePost(false);
+        linkGuard = nextLinkGuard(linkGuard, 'LinkFailed');
+        returnToMail();
+        return;
+      }
       pendingDeepLink = null;
       if (state.view.tag === 'Artifact' || state.view.tag === 'Thread') dispatch({type:'CLOSE_OR_BACK'});
     }

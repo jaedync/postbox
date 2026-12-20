@@ -76,6 +76,102 @@ async function fixture(t) {
   return { origin, password, gallery, form, id, api, unread };
 }
 
+async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }) {
+  await page.setViewportSize(viewport);
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.goto(origin);
+  await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
+  const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await signedIn;
+  await page.waitForTimeout(2500); // Linux WebKit "online" event, see attention_live.mjs.
+}
+
+function recordWrites(page) {
+  const writes = [];
+  page.on('request', req => {
+    if (req.method() !== 'GET' && /\/api\/(threads|artifacts)\//.test(req.url())) writes.push(req.method() + ' ' + new URL(req.url()).pathname);
+  });
+  return writes;
+}
+
+async function newPage(t) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  return page;
+}
+
+test('a failed link shows no thread or its controls until the reader chooses one', async t => {
+  const page = await newPage(t);
+  const { origin, password } = await fixture(t);
+  await signIn(page, origin, password);
+  assert.ok(await page.locator('.thread-detail').count() > 0, 'precondition: the split view shows a thread');
+  const writes = recordWrites(page);
+  await page.evaluate(() => { location.hash = '#/artifact/01a20000-0000-7000-8000-000000000005'; });
+  await page.getByText(/not found/i).first().waitFor();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('.thread-detail').count(), 0, 'no provisional thread, Actions, form or reply box');
+  assert.deepEqual(writes, []);
+  await page.locator('.thread-row').first().click();
+  await page.locator('.thread-detail').waitFor();
+});
+
+test('a missing post stays held after a resize and Back', async t => {
+  const page = await newPage(t);
+  const { origin, password, id } = await fixture(t);
+  await signIn(page, origin, password, { width: 390, height: 844 });
+  const writes = recordWrites(page);
+  await page.evaluate(value => { location.hash = value; }, `#/thread/${id}/post/missing-message`);
+  await page.getByText('Post unavailable.').first().waitFor();
+  await page.setViewportSize({ width: 1440, height: 1400 });
+  await page.waitForTimeout(300);
+  await page.goBack();
+  await page.waitForTimeout(800);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes, [], 'no thread is read or trashed before the reader chooses one');
+});
+
+test('Back with the palette open cancels a loading artifact link', async t => {
+  const page = await newPage(t);
+  const { origin, password, form } = await fixture(t);
+  await signIn(page, origin, password);
+  const writes = recordWrites(page);
+  const holdA = Promise.withResolvers(), aHeld = Promise.withResolvers();
+  await page.route(`**/api/artifacts/${form.id}/answers*`, async route => { aHeld.resolve(); await holdA.promise; await route.continue(); });
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${form.id}`);
+  await aHeld.promise;
+  await page.keyboard.press('Control+k');
+  await page.waitForTimeout(200);
+  await page.goBack();
+  await page.waitForTimeout(300);
+  holdA.resolve();
+  await page.waitForTimeout(1000);
+  assert.equal(await page.getByText('Loading artifact').count(), 0, 'no loading view is left behind');
+  assert.equal(await page.locator('.postbox-form').count(), 0, 'the cancelled link does not open');
+  assert.deepEqual(writes.filter(w => w.endsWith('/read')), [], 'nothing is read');
+});
+
+test('j during a pending artifact link cancels the link', async t => {
+  const page = await newPage(t);
+  const { origin, password, gallery, api } = await fixture(t);
+  await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const holdG = Promise.withResolvers(), gHeld = Promise.withResolvers();
+  await page.route(`**/api/artifacts/${gallery.id}`, async route => { gHeld.resolve(); await holdG.promise; await route.continue(); });
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${gallery.id}`);
+  await gHeld.promise;
+  await page.keyboard.press('j');
+  await page.waitForTimeout(300);
+  const chosen = await page.locator('.thread-detail-title').first().textContent();
+  holdG.resolve();
+  await page.waitForTimeout(1000);
+  assert.equal(await page.locator('.artifact-gallery').count(), 0, 'the cancelled gallery does not take over');
+  assert.equal(await page.locator('.thread-detail-title').first().textContent(), chosen, 'the chosen thread stays');
+});
+
 async function checkGallery(page, gallery) {
   const view = page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`);
   await view.waitFor();
@@ -151,7 +247,8 @@ test('a timeline that arrives after a failed link does not read the default row'
   holdTimeline.resolve();
   holdA.resolve();
   await page.waitForTimeout(2000);
-  assert.ok(await page.getByText('Line 80 of a long reply').count() > 0, 'precondition: the preview shows the newest post');
+  // The split view shows no provisional thread, so nothing scrolls the reply into view.
+  assert.equal(await page.locator('.thread-detail').count(), 0, 'no provisional preview');
   assert.deepEqual(writes, [], 'the default preview is not read');
   assert.equal(await unread(), true);
 });
