@@ -1693,7 +1693,7 @@ async function runThreadCommand(threadId, action) {
       dispatch({ type: "NOTICE_INFO", text: COMMAND_NOTICE_LABELS[action] || "Updated thread." });
     }
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Command failed." });
+    if (state.notice.text !== POST_UNAVAILABLE) dispatch({ type: "NOTICE_ERROR", text: err?.message || "Command failed." });
   }
 }
 
@@ -1782,7 +1782,8 @@ async function runTrashThreads(ids) {
 
   dispatch({ type: "BULK_CLEAR" });
   if (trashedIds.length === 0 && lastError) {
-    dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Failed to move to Trash." });
+    // "Post unavailable" explains a rejected Trash of a lost post better than its error.
+    if (state.notice.text !== POST_UNAVAILABLE) dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Failed to move to Trash." });
     return;
   }
   if (trashedIds.length > 0) {
@@ -5326,8 +5327,10 @@ saveNavigationState();
 window.addEventListener("postbox-reopen", () => routeLocation({ force: true }));
 
 
+// The reader's explicit catch-up ("1 new post", forum-reading.js).
 function followLatest(stream) {
   if (stream === mountedDetail?.stream && postLink.tag === 'Linked') leavePost();
+  if (stream === mountedDetail?.stream && readLimit === mountedDetail.threadId) readLimit = null;
   markVisibleDiscussionRead();
 }
 
@@ -5349,6 +5352,8 @@ for (const type of ['pointerdown', 'input']) {
       '.agent-forum-composer[data-thread-id]');
     const id = shown?.dataset.threadId;
     if (!id) return;
+    // The reader acts on this thread, so the read limit of an ended post visit ends.
+    if (readLimit === id) readLimit = null;
     // In the conversation header only the title and empty space choose; its controls
     // (Follow, the roster, links) keep their own meaning.
     if (shown.matches('.agent-forum-head') && event.target.closest('button, a, summary, details, select, input')) return;

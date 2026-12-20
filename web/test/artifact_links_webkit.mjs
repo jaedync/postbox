@@ -1209,11 +1209,11 @@ test('a Snooze held before the hub does not end a newer post visit to the same t
   assert.ok((Array.isArray(trash) ? trash : trash.threads ?? []).some(t => t.id === id), 'Delete trashes the reopened thread');
 });
 
-test('a pending Delete that the hub rejects after a Trash from a second tab reports the post as unavailable', async t => {
+for (const [size, viewport] of [['desktop', desktop], ['phone', phone]]) test(`a pending Delete that the hub rejects after a Trash from a second tab reports the post as unavailable (${size})`, async t => {
   const page = await newPage(t);
   const { origin, password, id, api, human } = await fixture(t);
   const [first] = await threePosts(api, id);
-  await signIn(page, origin, password);
+  await signIn(page, origin, password, viewport);
   await visit(page, `#/thread/${id}/post/${first}`);
   await page.locator(`.linked-post[data-message-id="${first}"]`).waitFor();
   await page.waitForTimeout(500);
@@ -1229,6 +1229,8 @@ test('a pending Delete that the hub rejects after a Trash from a second tab repo
   await page.waitForTimeout(1500);
   gate.resolve();
   await page.getByText('Post unavailable').first().waitFor({ timeout: 5000 });
+  await page.waitForTimeout(500);
+  assert.equal(await page.getByText('Post unavailable').count() > 0, true, 'the command error does not replace the notice');
   await api('/api/threads/' + id + '/restore', {}, human);
   await page.waitForTimeout(1500);
   await page.keyboard.press('Delete');
@@ -1269,6 +1271,32 @@ test('a newer post visit with its own rejected Snooze stays after an older Snooz
   await page.waitForTimeout(1500);
   assert.ok(!reads.includes(third), 'the newest post is not read: ' + JSON.stringify(reads));
   assert.equal(await page.locator(`.linked-post[data-message-id="${second}"]`).count(), 1, 'the newer visit stays');
+});
+
+test('after Snooze on an opened post link, the explicit catch-up reads the new post', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const posts = [];
+  for (let i = 1; i <= 20; i++) {
+    const posted = await api('/api/threads/' + id + '/messages', { kind: 'message', body: `Post ${i}. ` + 'Some words to fill the line. '.repeat(12) });
+    posts.push(posted.id ?? posted.message?.id);
+  }
+  await signIn(page, origin, password);
+  await page.locator('[data-mail-filter="all"]').click();
+  await page.locator('[data-mail-filter="all"].is-active').waitFor();
+  const reads = recordReads(page);
+  await visit(page, `#/thread/${id}/post/${posts[0]}`);
+  await page.locator(`.linked-post[data-message-id="${posts[0]}"]`).waitFor();
+  await page.waitForTimeout(500);
+  await page.keyboard.press('s');
+  await page.waitForTimeout(1500);
+  const latest = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'Post 21.' });
+  const latestId = latest.id ?? latest.message?.id;
+  const catchUp = page.locator('button.new-posts');
+  await catchUp.waitFor({ timeout: 10000 });
+  await catchUp.click();
+  await page.waitForTimeout(2000);
+  assert.ok(reads.includes(latestId), 'the new post is read after the catch-up: ' + JSON.stringify(reads.slice(-3)));
 });
 
 test('an old Snooze result does not close a post visit renewed by a new sign-in', async t => {
