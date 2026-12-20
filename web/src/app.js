@@ -487,12 +487,13 @@ function clearConsumedDeepLinkFromUrl() {
   }
 }
 
-// After a post visit ends, its thread keeps the visit's read limit until the shown
-// thread changes or the reader chooses it again (dispatch clears readLimit).
+// When the reader's own Trash or Snooze result ends a post visit, its thread keeps the
+// visit's read limit until the shown thread changes or the reader chooses it again
+// (dispatch clears readLimit). Explicit moves (catch-up, scroll to the end) set none.
 let readLimit = null;
-function leavePost(clearUrl = true) {
+function leavePost(clearUrl = true, keepReadLimit = false) {
   if (postLink.tag === 'Idle') return;
-  readLimit = postLink.target?.threadId ?? null;
+  if (keepReadLimit) readLimit = postLink.target?.threadId ?? null;
   postLink = nextPostLink(postLink, { type: 'LEAVE' });
   mountedDetail?.stream.querySelector('.linked-post')?.classList.remove('linked-post');
   if (clearUrl) clearConsumedDeepLinkFromUrl();
@@ -503,7 +504,7 @@ function missingPost(target) {
   // The reader's own accepted Trash from this visit explains the loss: end the visit
   // quietly, so the choice stays and triage keeps advancing. A pending Trash decides
   // when it finishes (readerActed).
-  if (acceptedExplains(target, 'trash')) return leavePost();
+  if (acceptedExplains(target, 'trash')) return leavePost(true, true);
   if (pendingExplains(target, 'trash')) return void deferredPostEffects.set(target, 'trash');
   postLink = nextPostLink(postLink, { type: 'MISSING', target });
   failDeepLink(POST_UNAVAILABLE);
@@ -1092,7 +1093,7 @@ function dispatch(action) {
       routeSeq++;
     } else if (next !== prev && leavesPost(postLink, action, next.view !== prev.view)) {
       if (postLink.tag === 'Missing' && next.notice.text === POST_UNAVAILABLE) next = reduce(next, { type: 'NOTICE_CLEAR' });
-      leavePost();
+      leavePost(true, ['THREAD_TRASHED', 'THREAD_PURGED', 'THREAD_PHASE_CHANGED'].includes(action.type));
     }
   }
 
@@ -1608,7 +1609,7 @@ function settleDeferredPost(id, post) {
   if (!effect || pendingExplains(post, effect)) return;
   deferredPostEffects.delete(post);
   if (postLink.target !== post || postLink.tag === 'Idle' || postLink.tag === 'Missing') return;
-  if (acceptedExplains(post, effect)) leavePost();
+  if (acceptedExplains(post, effect)) leavePost(true, true);
   else if (effect === 'trash') missingPost(post);
   else keepNewerPostVisit(id);
 }
@@ -1948,7 +1949,7 @@ async function refreshThreads({ withFleet = true } = {}) {
       state.view.tag === 'Mail' && ['inbox', 'artifacts'].includes(state.view.filter) &&
       threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed');
     const snoozeWaits = snoozedHere && !acceptedExplains(target, 'snooze') && pendingExplains(target, 'snooze');
-    if (snoozedHere && acceptedExplains(target, 'snooze')) leavePost();
+    if (snoozedHere && acceptedExplains(target, 'snooze')) leavePost(true, true);
     if (snoozeWaits) deferredPostEffects.set(target, 'snooze');
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
