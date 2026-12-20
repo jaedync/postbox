@@ -41,6 +41,21 @@ impl Store {
         Ok(())
     }
 
+    /// Look up one standalone report without changing its read marker.
+    pub fn artifact_unread_for(
+        &self,
+        viewer: &str,
+        artifact_id: &str,
+        rev: u64,
+    ) -> Result<bool, ArtifactStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM artifact_reads
+             WHERE principal_id IN ('', ?1) AND artifact_id = ?2 AND artifact_rev >= ?3)",
+            params![viewer, artifact_id, rev],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Return a receipt and, only for a new read, the linked thread to refresh.
     /// Never advance a post cursor or approve a request when opening a report.
     pub fn mark_artifact_read(

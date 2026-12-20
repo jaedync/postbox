@@ -47,7 +47,7 @@ async function splitReports(t, profile = { viewport: { width: 1440, height: 900 
     const path = new URL(req.url()).pathname;
     if (req.method() === 'POST' && /\/(read|trash)$/.test(path)) writes.push(path);
   });
-  return { page, data, writes, url: mock.url };
+  return { page, data, writes, mock, url: mock.url };
 }
 
 test('opening a palette result after an Agents preview reads only the selected report', async t => {
@@ -125,6 +125,78 @@ test('Mark all read rejects agent receipts and human receipts for another post',
       ? { via: 'agent', principal_id: 'owner', last_read_message_id: `post-${id}` }
       : { via: 'human', principal_id: 'owner', last_read_message_id: 'old' };
     return route.fulfill({ json: { thread_id: id, reads: [receipt] } });
+  });
+  await page.goto(url + '/#/mail/artifacts');
+  await markAll(page).tap();
+  await page.locator('.notice-bar.is-error').waitFor();
+  assert.equal(await page.locator(count).innerText(), '2');
+});
+
+test('a standalone report link marks only the displayed revision', async t => {
+  const { page, data, url, writes } = await splitReports(t, devices['iPhone 15']);
+  data.artifacts.single = {
+    artifact: { id: 'single', title: 'Standalone report', kind: 'markdown', current_rev: 4 },
+    revision: { rev: 4, body_text: 'Stand-alone report' }, artifact_unread: true,
+  };
+  const receipt = page.waitForRequest('**/api/artifacts/single/read');
+  await page.route('**/api/artifacts/single/read', route => route.fulfill({ json: {
+    artifact_id: 'single', artifact_rev: 4, via: 'human', principal_id: 'owner',
+  } }));
+  await page.goto(url + '/#/artifact/single');
+  await page.locator('.standalone-artifact-detail .artifact-markdown').waitFor();
+  assert.deepEqual((await receipt).postDataJSON(), { artifact_rev: 4 });
+  assert.deepEqual(writes, ['/api/artifacts/single/read']);
+});
+
+function reportsWithoutPosts(data) {
+  for (const thread of data.threads) {
+    Object.assign(thread, { artifact_unread: true, artifact_rev: 1, message_count: 0, unread_for_human: false });
+    data.timelines[thread.id].messages = [];
+  }
+}
+
+test('only a deliberate open reads a report revision, and Mark all read uses the same receipt', async t => {
+  const { page, data, writes, mock, url } = await splitReports(t);
+  reportsWithoutPosts(data);
+  const revisions = [];
+  await page.route('**/api/artifacts/*/read', route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2);
+    const rev = route.request().postDataJSON().artifact_rev;
+    revisions.push([id, rev]);
+    data.threads.find(item => item.artifact_id === id).artifact_unread = false;
+    return route.fulfill({ json: { artifact_id: id, artifact_rev: rev, via: 'human', principal_id: 'owner' } });
+  });
+  await page.goto(url + '/#/mail/artifacts');
+  await page.locator('.thread-detail .artifact-markdown').waitFor();
+  assert.equal(await page.locator(count).textContent(), '2');
+  assert.deepEqual(writes, [], 'the split preview is not a deliberate open');
+  await page.locator(row('report-1')).click();
+  await page.locator(count).filter({ hasText: /^1$/ }).waitFor();
+  assert.deepEqual(revisions, [['art-report-1', 1]]);
+  Object.assign(data.threads[0], { artifact_unread: true, artifact_rev: 2 });
+  const next = data.artifacts['art-report-1'];
+  next.artifact.current_rev = 2;
+  next.revision = { rev: 2, body_text: 'Revised report' };
+  mock.emitSse('thread_updated', { thread_id: 'report-1' });
+  await page.locator('.thread-detail .artifact-markdown').getByText('Revised report', { exact: true }).waitFor();
+  assert.equal(await page.locator(count).textContent(), '2');
+  const finished = Promise.all(data.threads.map(item => page.waitForResponse(`**/api/artifacts/${item.artifact_id}/read`)));
+  await markAll(page).click();
+  await finished;
+  assert.deepEqual(revisions.sort(), [['art-report-1', 1], ['art-report-1', 2], ['art-report-2', 1]]);
+  assert.ok(writes.every(path => path.startsWith('/api/artifacts/')));
+  await page.reload();
+  await page.locator(row('report-1')).waitFor();
+  assert.equal(await page.locator(count).textContent(), '');
+});
+
+test('a different revision or reader cannot clear an unread report', async t => {
+  const { page, data, url } = await splitReports(t, devices['iPhone 15']);
+  reportsWithoutPosts(data);
+  await page.route('**/api/artifacts/*/read', route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2);
+    const wrong = id.endsWith('-1') ? { artifact_rev: 2 } : { principal_id: 'other' };
+    return route.fulfill({ json: { artifact_id: id, artifact_rev: 1, via: 'human', principal_id: 'owner', ...wrong } });
   });
   await page.goto(url + '/#/mail/artifacts');
   await markAll(page).tap();

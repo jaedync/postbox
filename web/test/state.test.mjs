@@ -407,6 +407,26 @@ test('only valid Mail addresses restore a filter on reload', () => {
   assert.equal(createInitialState({ mailFilter: 'bad' }).lastMailFilter, 'inbox');
 });
 
+test('new revisions count once, even with no posts, and an older batch cannot read a new revision', () => {
+  const first = { ...report('one', 'inbox', false), artifact_unread: true, artifact_rev: 1, message_count: 0 };
+  const both = { ...report('two'), artifact_unread: true, artifact_rev: 1 };
+  const load = threads => ({ type: 'THREADS_LOADED', threads });
+  let state = reduce(createInitialState({ mailFilter: 'artifacts' }), load([first, both]));
+  state = reduce(state, { type: 'VIEWER_LOADED', viewer: { via: 'human', principal_id: 'owner' } });
+  const count = () => mailFilterCounts(state.threads, [], state.artifactReads).artifacts;
+  assert.equal(count(), 2);
+  state = reduce(state, { type: 'ARTIFACTS_READ_START' });
+  const batch = state.artifactReads;
+  assert.equal(count(), 0);
+  state = reduce(state, load([{ ...first, artifact_rev: 2 }, both]));
+  assert.equal(count(), 1);
+  state = reduce(state, { type: 'ARTIFACTS_READ_DONE', batch, saved: new Set(['one', 'two']) });
+  assert.equal(count(), 1);
+  assert.equal(state.threads[0].artifact_unread, true);
+  assert.equal(state.threads[1].artifact_unread, false);
+  assert.equal(state.threads[1].unread_for_human, false);
+});
+
 test('a report batch needs the current human and cancels when the principal changes', () => {
   const mail = reduce(createInitialState({ mailFilter: 'artifacts' }), { type: 'THREADS_LOADED', threads: [report('one')] });
   const start = { type: 'ARTIFACTS_READ_START' };

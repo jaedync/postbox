@@ -742,7 +742,7 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
         if (artMatch && data.artifacts[artMatch[1]]) {
           const item = data.artifacts[artMatch[1]];
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ artifact: item.artifact, revision: item.revision }));
+          res.end(JSON.stringify({ artifact: item.artifact, revision: item.revision, artifact_unread: item.artifact_unread }));
           return;
         }
 

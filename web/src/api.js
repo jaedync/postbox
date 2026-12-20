@@ -112,6 +112,7 @@ export function normalizeArtifact(raw, extras = {}) {
     kind: meta.kind,
     server_rev: meta.server_rev ?? 0,
     artifact_rev: revision.rev ?? meta.current_rev ?? 1,
+    artifact_unread: raw.artifact_unread === true,
     rev: revision.rev ?? meta.current_rev ?? 1,
     current_rev: meta.current_rev ?? revision.rev ?? 1,
     thread_id: meta.thread_id ?? null,
@@ -1403,6 +1404,12 @@ export function createApiClient({
         }
         return { message_id: messageId, toggled, handle: "owner", reactions: structuredClone(msg.reactions) };
       },
+      async markArtifactRead(artifactId, rev) {
+        const t = db.threads.find(x => x.artifact?.id === artifactId && x.artifact.artifact_rev === rev);
+        if (!t) throw new Error('Unknown report revision');
+        t.artifact_unread = false;
+        return { artifact_id: artifactId, artifact_rev: rev, principal_id: 'owner', via: 'human' };
+      },
       async markThreadRead(threadId, lastReadMessageId = null) {
         const t = db.threads.find((x) => x.id === threadId);
         if (!t) return { thread_id: threadId, handle: "owner", reads: [] };
@@ -1927,6 +1934,11 @@ export function createApiClient({
           body: JSON.stringify({ emoji }),
         },
       );
+    },
+    async markArtifactRead(artifactId, rev) {
+      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/read`, {
+        method: 'POST', body: JSON.stringify({ artifact_rev: rev }),
+      });
     },
     async markThreadRead(threadId, lastReadMessageId = null) {
       const body = lastReadMessageId ? { last_read_message_id: lastReadMessageId } : {};

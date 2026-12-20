@@ -68,7 +68,11 @@ async function hub(t) {
     await api(command, { action: "ask_human" }, agent);
     return id;
   }
-  return { origin, password, request };
+  const report = (body, id) => api('/api/artifacts', {
+    title: 'Summary', kind: 'markdown', body, ...(id ? { artifact_id: id } : { create_thread: true }),
+  }, agent);
+  const reply = id => api(`/api/threads/${id}/messages`, { kind: 'comment', body: 'New finding' }, agent);
+  return { origin, password, request, report, reply, list: () => api('/api/threads', undefined, human) };
 }
 
 async function signIn(page, origin, password) {
@@ -195,6 +199,38 @@ async function controlledPage(t, h, fakeSource = false) {
   }, fakeSource);
   return page;
 }
+
+test('a zero-post report and its revision remain unread until opened or marked read', async t => {
+  const h = await hub(t);
+  const page = await controlledPage(t, h);
+  await page.goto(h.origin + '/#/mail/artifacts');
+  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+  const { artifact } = await h.report('First result');
+  const badge = page.locator('[data-mail-filter="artifacts"] .mail-filter-count');
+  const row = page.locator('.thread-row-main');
+  await row.waitFor();
+  assert.equal(await badge.innerText(), '1');
+  const firstRead = page.waitForResponse(`**/api/artifacts/${artifact.id}/read`);
+  await row.tap();
+  assert.equal((await firstRead).status(), 200);
+  await page.getByRole('button', { name: 'Back to Artifacts' }).tap();
+  await badge.waitFor({ state: 'hidden' });
+  assert.equal((await h.list())[0].artifact_unread, false);
+  await h.report('Another result', artifact.id);
+  await badge.filter({ hasText: /^1$/ }).waitFor();
+  await h.reply(artifact.thread_id);
+  await page.reload();
+  await row.waitFor();
+  assert.equal(await badge.innerText(), '1', 'count a report and its new post only once');
+  const writes = Promise.all([page.waitForResponse(`**/api/artifacts/${artifact.id}/read`),
+    page.waitForResponse(`**/api/threads/${artifact.thread_id}/read`)]);
+  await page.getByRole('button', { name: 'Mark all read' }).tap();
+  assert.ok((await writes).every(response => response.ok()));
+  const [thread] = await h.list();
+  assert.equal(thread.artifact_rev, 2);
+  assert.equal(thread.artifact_unread, false);
+  assert.equal(thread.unread_for_human, false);
+});
 
 test('the first stream reconciles requests made after the initial list read', async t => {
   const h = await hub(t);

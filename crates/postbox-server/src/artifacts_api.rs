@@ -404,6 +404,13 @@ async fn get_artifact(
     check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
 
     let mut extra = serde_json::Map::new();
+    if let Principal::Human { id: viewer } = &principal
+        && fetched.artifact.kind != ArtifactKind::Form
+        && fetched.revision.rev == fetched.artifact.current_rev
+    {
+        let unread = store.artifact_unread_for(viewer, &id, fetched.revision.rev).map_err(map_artifact_err)?;
+        extra.insert("artifact_unread".into(), unread.into());
+    }
     match fetched.artifact.kind {
         ArtifactKind::Diff => {
             let reviews = store

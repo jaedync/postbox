@@ -118,6 +118,9 @@ async fn report_reads_are_human_personal_and_bound_to_the_displayed_revision() {
     assert_eq!(list[0]["message_count"], 0);
     assert_eq!(list[0]["artifact_unread"], true);
 
+    let detail = format!("/api/artifacts/{id}");
+    assert_eq!(h.json_req("GET", &detail, owner, None).await.1["artifact_unread"], true);
+    assert!(h.json_req("GET", &detail, agent, None).await.1.get("artifact_unread").is_none());
     let first = Some(json!({"artifact_rev": 1}));
     for (viewer, expected) in [(agent, StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
         let (status, _) = h.json_req("POST", &read, viewer, first.clone()).await;
@@ -134,6 +137,7 @@ async fn report_reads_are_human_personal_and_bound_to_the_displayed_revision() {
         assert_eq!(h.json_req("GET", &thread, owner, None).await.1["artifact_unread"], false);
     }
     let reader = Some(h.reader_tok.as_str());
+    assert_eq!(h.json_req("GET", &detail, owner, None).await.1["artifact_unread"], false);
     assert_eq!(h.json_req("GET", &thread, reader, None).await.1["artifact_unread"], true);
     let (status, _) = h.json_req("POST", "/api/artifacts", agent, Some(json!({
         "kind": "markdown", "title": "Summary", "body": "Two", "artifact_id": id

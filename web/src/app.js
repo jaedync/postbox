@@ -53,6 +53,7 @@ import {
   createInitialState,
   formatDeliveryStatus,
   heldThreadId,
+  hasUnreadMail,
   isBulkSelecting,
   isHumanViewer,
   viewerChanged,
@@ -1179,6 +1180,7 @@ function dispatch(action) {
   }
 
   if (state.view.tag === 'Agents') markSelectedConversationRead();
+  void markOpenedReportRead();
   const active = activeThreadOf(state);
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
     if (pendingDeepLink || postLink.tag === 'Waiting' || postLink.tag === 'Missing' || state.sync.tag === 'AuthRequired') return;
@@ -1252,6 +1254,49 @@ function markSelectedConversationRead() {
   if (thread?.unread_for_human) void markActiveThreadRead(thread, stream);
 }
 
+async function saveReportRead(id, rev, viewer) {
+  if (!validLinkId(id) || !Number.isSafeInteger(rev) || rev < 1) throw new Error('Invalid report revision');
+  const receipt = await api.markArtifactRead(id, rev);
+  if (receipt?.via !== 'human' || receipt.principal_id !== viewer.principal_id ||
+      receipt.artifact_id !== id || receipt.artifact_rev !== rev) {
+    throw new Error('Invalid report read receipt');
+  }
+}
+
+async function markOpenedReportRead() {
+  if (!isHumanViewer(state.viewer) || startupPending() || unresolvedLink() || document.hidden || dom.detailPane.hidden) return;
+  const view = state.view;
+  const standalone = view.tag === 'Artifact' && view.phase === 'Ready';
+  const thread = standalone ? null : activeThreadOf(state);
+  const report = standalone ? view.artifact : thread?.artifact;
+  if (!report || report.kind === 'form') return;
+  const { id, artifact_rev: rev } = report;
+  if (standalone) {
+    if (!report.artifact_unread || view.id !== id) return;
+  } else if (!view.openedReport || view.openedReport.id !== id || view.openedReport.rev !== rev ||
+      !thread.artifact_unread || thread.artifact_id !== id || thread.artifact_rev !== rev ||
+      thread.trashed_at != null || mountedDetail?.threadId !== thread.id || mountedDetail.artifactSlot.hidden ||
+      pendingArtifactRead(thread, state.artifactReads)) return;
+
+  const seen = readMarkedFor;
+  const key = `report/${id}/${rev}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  try {
+    await saveReportRead(id, rev, state.viewer);
+    if (seen !== readMarkedFor || standalone) return;
+    const latest = state.threads.find(t => t.id === thread.id);
+    if (latest?.artifact_id === id && latest.artifact_rev === rev && latest.artifact_unread) {
+      dispatch({ type: 'THREAD_UPSERT', thread: { ...latest, artifact_unread: false } });
+    }
+  } catch (error) {
+    if (seen !== readMarkedFor) return;
+    seen.delete(key);
+    if (error?.status === 401) return dispatch({ type: 'SYNC_AUTH_REQUIRED' });
+    console.warn('Could not mark the report as read.', error?.status);
+  }
+}
+
 async function savePostRead(id, lastId, viewer) {
   const result = await api.markThreadRead(id, lastId);
   if (result?.thread_id !== id || !Array.isArray(result.reads) ||
@@ -1309,24 +1354,30 @@ async function markAllArtifactsRead() {
   let failed = false;
   const stillPending = id => {
     const latest = state.threads.find(t => t.id === id);
-    return state.artifactReads === batch && latest?.unread_for_human && pendingArtifactRead(latest, batch);
+    return state.artifactReads === batch && hasUnreadMail(latest) && pendingArtifactRead(latest, batch);
   };
   async function worker() {
     for (const thread of queue) {
       const { id } = thread;
       if (!stillPending(id)) continue;
       try {
-        // An empty POST reads through the server's latest post, which may have
-        // arrived after the tap. Bind each write to the original post count.
-        const count = thread.message_count ?? thread.messages?.length;
-        if (!validLinkId(id) || !Number.isSafeInteger(count) || count < 1) throw new Error('Invalid read target');
-        const messages = thread.messages?.length === count ? thread.messages : await api.listMessages(id);
-        if (!stillPending(id)) continue;
-        const last = messages[count - 1];
-        if (!validLinkId(last?.id) || (last.thread_id != null && last.thread_id !== id)) throw new Error('Invalid post');
-        await savePostRead(id, last.id, state.viewer);
-        if (state.artifactReads !== batch) return;
-        readMarkedFor.add(`${id}:${last.id}`);
+        if (thread.artifact_unread) {
+          await saveReportRead(thread.artifact_id, thread.artifact_rev, state.viewer);
+          if (!stillPending(id)) continue;
+        }
+        if (thread.unread_for_human) {
+          // An empty POST reads through the server's latest post, which may have
+          // arrived after the tap. Bind each write to the original post count.
+          const count = thread.message_count ?? thread.messages?.length;
+          if (!validLinkId(id) || !Number.isSafeInteger(count) || count < 1) throw new Error('Invalid read target');
+          const messages = thread.messages?.length === count ? thread.messages : await api.listMessages(id);
+          if (!stillPending(id)) continue;
+          const last = messages[count - 1];
+          if (!validLinkId(last?.id) || (last.thread_id != null && last.thread_id !== id)) throw new Error('Invalid post');
+          await savePostRead(id, last.id, state.viewer);
+          if (state.artifactReads !== batch) return;
+          readMarkedFor.add(`${id}:${last.id}`);
+        }
         saved.add(id);
       } catch (error) {
         if (state.artifactReads !== batch) return;
@@ -2307,7 +2358,7 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   const nextTitle = thread.title || "";
   setText(entry.titleEl, nextTitle);
 
-  const showUnread = Boolean(thread.unread_for_human && filter !== 'trash' && !pendingArtifactRead(thread, state.artifactReads));
+  const showUnread = hasUnreadMail(thread) && filter !== 'trash' && !pendingArtifactRead(thread, state.artifactReads);
   if (entry.unreadDot.hidden === showUnread) entry.unreadDot.hidden = !showUnread;
 
   const nextAge = formatAge(filter === "trash" ? thread.trashed_at : thread.updated_at);
@@ -4899,6 +4950,7 @@ if (!demoMode) {
     hiddenAtMs = 0;
     syncAttention(true);
     if (state.sync.tag === "AuthRequired") return;
+    void markOpenedReportRead();
     if (Date.now() - lastResumeMs < RESUME_DEBOUNCE_MS) return;
     lastResumeMs = Date.now();
     if (state.sync.tag === "Offline" || state.sync.tag === "Error" || state.sync.tag === "Reconnecting") {

@@ -312,6 +312,17 @@ export function needsHumanAttention(thread) {
   return false;
 }
 
+export function hasUnreadMail(thread) {
+  return thread?.unread_for_human === true || thread?.artifact_unread === true;
+}
+
+// A live revision can replace the one in the reader. A preview or a link to a post
+// is not a visit to that report. Carry only the revision the human actually opened.
+function reportAtOpen(thread) {
+  return thread?.artifact_unread === true
+    ? { openedReport: { id: thread.artifact_id, rev: thread.artifact_rev } } : {};
+}
+
 // Keep the server flags intact during a batch. A refresh can confirm another
 // reader's receipt, or bring a newer post that the batch must not cover.
 export function pendingArtifactRead(thread, batch) {
@@ -335,7 +346,7 @@ export function mailFilterCounts(threads, trashedThreads = [], artifactReads) {
     counts.all += 1;
     const filter = mailFilterOfThread(thread);
     if (filter === 'inbox' || filter === 'snoozed') counts[filter] += 1;
-    if (filter === 'artifacts' && thread.unread_for_human && !pendingArtifactRead(thread, artifactReads)) {
+    if (filter === 'artifacts' && hasUnreadMail(thread) && !pendingArtifactRead(thread, artifactReads)) {
       counts.artifacts += 1;
     }
   }
@@ -507,14 +518,18 @@ export function reduce(state, action) {
     case 'ARTIFACTS_READ_START': {
       if (!isHumanViewer(state.viewer) || state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
           state.view.tag !== 'Mail' || state.view.filter !== 'artifacts' || isBulkSelecting(state)) return state;
-      const targets = new Map(visibleThreads(state).filter(t => t.unread_for_human).map(t => [t.id, t]));
+      const targets = new Map(visibleThreads(state).filter(hasUnreadMail).map(t => [t.id, t]));
       return targets.size ? { ...state, artifactReads: { tag: 'Saving', targets } } : state;
     }
 
     case 'ARTIFACTS_READ_DONE': {
       if (state.artifactReads.tag !== 'Saving' || state.artifactReads !== action.batch) return state;
-      const threads = state.threads.map(t => action.saved.has(t.id) && pendingArtifactRead(t, action.batch)
-        ? { ...t, unread_for_human: false } : t);
+      const threads = state.threads.map(t => {
+        if (!action.saved.has(t.id) || !pendingArtifactRead(t, action.batch)) return t;
+        const target = action.batch.targets.get(t.id);
+        return { ...t, ...(target.unread_for_human && { unread_for_human: false }),
+          ...(target.artifact_unread && { artifact_unread: false }) };
+      });
       return { ...state, threads, artifactReads: { tag: 'Idle' } };
     }
 
@@ -697,14 +712,15 @@ export function reduce(state, action) {
         const filter = active && !heldThreadId(state) && !visibleThreads(state).some(t => t.id === id)
           ? mailFilterOfThread(active) : state.lastMailFilter;
         return syncQueueSelection({
-          ...next, view: { tag: "Mail", filter, readingId: id }, lastMailFilter: filter, activeThreadId: id,
+          ...next, view: { tag: "Mail", filter, readingId: id, openedReport: state.view.openedReport },
+          lastMailFilter: filter, activeThreadId: id,
         });
       }
       if (state.viewport === "split" && state.view.tag === "Mail" && !isBulkSelecting(state)) {
         // A passive preview collapses to the list. Keep an explicit reader or editor open.
         const active = activeThreadOf(state);
         if (active && (action.reading || state.view.readingId === active.id || heldThreadId(state) === active.id)) {
-          return { ...next, view: { tag: "Thread", id: active.id } };
+          return { ...next, view: { tag: "Thread", id: active.id, openedReport: state.view.openedReport } };
         }
       }
       return next;
@@ -812,7 +828,7 @@ export function reduce(state, action) {
         selectedIndex: idx,
         activeThreadId: action.id,
         view: state.viewport === "split" && state.view.tag === "Mail"
-          ? { ...state.view, readingId: action.id } : state.view,
+          ? { tag: 'Mail', filter: state.view.filter, readingId: action.id, ...reportAtOpen(list[idx]) } : state.view,
         drawerOpen: false,
       };
     }
@@ -831,11 +847,12 @@ export function reduce(state, action) {
         heldThreadId(state) !== action.id
           ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
           : state.afterSend;
+      const report = action.postVisit ? {} : reportAtOpen(found);
       const next = {
         ...state,
         view: state.viewport === "split"
-          ? { tag: "Mail", filter: nextFilter, readingId: action.id }
-          : { tag: "Thread", id: action.id },
+          ? { tag: "Mail", filter: nextFilter, readingId: action.id, ...report }
+          : { tag: "Thread", id: action.id, ...report },
         lastMailFilter: nextFilter,
         afterSend,
         activeThreadId: action.id,
