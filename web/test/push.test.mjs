@@ -37,7 +37,7 @@ function worker(windows = []) {
     await completion;
   }
   return {
-    visible, opened, listeners, send,
+    self, visible, opened, listeners, send,
     push: (payload) => send("push", { data: { json: () => payload } }),
   };
 }
@@ -53,6 +53,59 @@ test("push displays only fixed copy and collapses retries, not different request
     assert.ok(n.body);
     assert.doesNotMatch(JSON.stringify(n), /sensitive|other\.example/);
     assert.equal(n.renotify, false);
+  }
+});
+
+test("push updates the badge only for integer counts in range, on either Badging API", async () => {
+  for (const host of ["registration", "navigator"]) {
+    const w = worker();
+    const calls = [];
+    w.self.navigator = {};
+    Object.assign(w.self[host], {
+      setAppBadge(count) { assert.equal(this, w.self[host]); calls.push(count); },
+      clearAppBadge() { assert.equal(this, w.self[host]); calls.push("clear"); },
+    });
+    let id = 0;
+    const invalid = [-1, 1000, 2.5, NaN, Infinity, null, undefined, "5", false, [], {}];
+    // Any sequence of malformed or legacy payloads preserves the last valid badge.
+    for (const previous of [1, 999, 0, 23]) {
+      await w.push({ thread_id: `t-${++id}`, count: previous });
+      const expected = [previous === 0 ? "clear" : previous];
+      for (const count of invalid) {
+        await w.push({ thread_id: `t-${++id}`, count });
+        assert.equal(w.visible.size, id);
+        assert.deepEqual(calls, expected);
+      }
+      calls.length = 0;
+    }
+  }
+});
+
+test("push starts the alert promptly and keeps both operations alive until the badge settles", async () => {
+  const w = worker();
+  const badge = Promise.withResolvers();
+  w.self.navigator = { setAppBadge() { return badge.promise; } };
+  const complete = w.push({ thread_id: "t", count: 3 }).then(() => "complete");
+  assert.equal(w.visible.size, 1);
+  assert.equal(await Promise.race([complete, new Promise(resolve => setImmediate(resolve, "pending"))]), "pending");
+  badge.resolve();
+  assert.equal(await complete, "complete");
+});
+
+test("a denied or broken badge never suppresses the visible alert", async () => {
+  const w = worker();
+  w.self.navigator = {
+    setAppBadge() { throw new Error("Unsupported"); },
+    async clearAppBadge() { throw new Error("Not allowed"); },
+  };
+  for (const count of [1, 0]) {
+    await w.push({ thread_id: `t-${count}`, count, title: "private", body: "private" });
+  }
+  assert.equal(w.visible.size, 2);
+  for (const n of w.visible.values()) {
+    assert.equal(n.title, "Postbox");
+    assert.equal(n.body, "Open Postbox to check your inbox.");
+    assert.doesNotMatch(JSON.stringify(n), /private|count/);
   }
 });
 

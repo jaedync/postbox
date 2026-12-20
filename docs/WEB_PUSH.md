@@ -1,7 +1,17 @@
 # Private Web Push
 
-Postbox sends a notification when an agent asks a human for a decision.
+Postbox sends a notification when a request needs your attention in the Inbox.
 The notification opens the thread. It cannot approve a request.
+
+## Turn on notifications
+
+Use HTTPS. Open Postbox in Safari on macOS, Chrome, Firefox or another supported browser.
+On an iPhone or iPad, use iOS or iPadOS 16.4 or later.
+Add Postbox to the Home Screen. Open the app from that icon, not a browser tab.
+
+Sign in with the configured human account.
+In **Settings**, select **Turn on** under **Decision alerts**. Allow notifications when the browser asks.
+Repeat these steps on each device that needs alerts.
 
 ## Configure the server
 
@@ -57,10 +67,29 @@ Revocation stops future delivery. Old subscriptions without a token need a new o
 
 ## Delivery
 
-Only a successful `ask_human` command starts delivery.
-Messages, claims, artifact edits and other activity do not start delivery.
-The encrypted payload contains `thread_id` and `url` (`/#thread/<uuid>`).
-Do not show thread data on the lock screen.
+Two events can start delivery:
+
+- An agent runs `ask_human` successfully.
+- A new form or a new revision of the current form enters `waiting_human` on a thread that needs human attention.
+
+A standalone form has no thread to open. For a new Inbox thread, set `create_thread: true` and `initial_phase: "inbox"`.
+A form on a thread that waits for an agent needs a pending approval to qualify.
+Messages, reports, claims and form answers do not trigger notifications.
+The server skips requests in Trash and threads that are snoozed or settled.
+
+The encrypted payload has three fields:
+
+- `thread_id`: the thread ID.
+- `url`: the relative link `/#thread/<uuid>`. The app builds its own link from the validated ID.
+- `count`: the number of threads with requests in the Inbox when the server sends the alert. The value is an integer from 0 to 999.
+
+A pending approval and an unanswered current form on the same thread count once.
+On supported devices, the app sets the icon badge to `count`. Zero clears the badge.
+A missing or invalid count leaves the badge unchanged.
+Each push shows a notification, even if the device cannot update the badge.
+A badge alone does not meet the iOS requirement for a visible notification.
+The lock screen shows no thread title, agent name or message text.
+A new alert for the same thread replaces the previous alert where the browser supports notification tags.
 The provider can see the delivery time and the size of the encrypted message.
 
 Delivery is best effort. Postbox records at most one attempt per subscription and request before it sends the message.

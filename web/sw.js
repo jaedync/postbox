@@ -70,21 +70,37 @@ function validThreadId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : null;
 }
 
-self.addEventListener("push", (event) => {
-  let threadId;
+async function updateAppBadge(count) {
+  if (!Number.isInteger(count) || count < 0 || count > 999) return;
   try {
-    threadId = validThreadId(event.data?.json()?.thread_id);
+    const method = count === 0 ? "clearAppBadge" : "setAppBadge";
+    const host = typeof self.navigator?.[method] === "function" ? self.navigator : self.registration;
+    if (typeof host[method] !== "function") return;
+    if (count === 0) await host.clearAppBadge();
+    else await host.setAppBadge(count);
+  } catch {
+    console.warn("Postbox could not update the app badge.");
+  }
+}
+
+self.addEventListener("push", (event) => {
+  let payload;
+  try {
+    payload = event.data?.json();
   } catch {
     // A push without a usable payload still requires a visible notification.
-    threadId = null;
+    payload = null;
   }
-  event.waitUntil(self.registration.showNotification("Postbox", {
+  const threadId = validThreadId(payload?.thread_id);
+  // Start the required visible alert independently of optional badge support.
+  const alert = self.registration.showNotification("Postbox", {
     body: "Open Postbox to check your inbox.",
     // Native replacement coalesces concurrent retries, including across worker restarts.
     tag: threadId ? `postbox-thread-${threadId}` : "postbox-inbox",
     renotify: false,
     data: { threadId },
-  }));
+  });
+  event.waitUntil(Promise.all([alert, updateAppBadge(payload?.count)]));
 });
 
 async function appWindows() {
