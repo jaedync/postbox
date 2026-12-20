@@ -171,7 +171,7 @@ for (const profile of ["iPhone 15", "iPad Pro 11"]) {
   });
 }
 
-test("cold load reads the thread list once", async t => {
+test("cold load reads the thread list at most twice", async t => {
   const h = await hub(t);
   const page = await open(t, h, "iPhone 15", false);
   const lists = [];
