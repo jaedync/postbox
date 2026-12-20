@@ -1079,6 +1079,32 @@ test('when another client trashes the chosen thread, the next row waits for a ne
   }
 });
 
+test('Delete on an opened post link advances through the queue', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, human } = await fixture(t);
+  const ids = [id];
+  for (const slug of ['second', 'third']) {
+    const { id: other } = await api('/api/threads', { slug, title: 'Request ' + slug });
+    await api('/api/threads/' + other + '/messages', { kind: 'message', body: 'News on ' + slug + '.' });
+    await api('/api/threads/' + other + '/command', { action: 'claim' });
+    await api('/api/threads/' + other + '/command', { action: 'ask_human' });
+    ids.push(other);
+  }
+  const posted = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'The linked post.' });
+  const messageId = posted.id ?? posted.message?.id;
+  assert.ok(messageId, 'the post has an ID');
+  await signIn(page, origin, password);
+  await visit(page, `#/thread/${id}/post/${messageId}`);
+  await page.locator(`#forum-stream .linked-post[data-message-id="${messageId}"]`).waitFor();
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press('Delete');
+    await page.waitForTimeout(1200);
+  }
+  const trash = await api('/api/trash', undefined, human);
+  const trashed = (Array.isArray(trash) ? trash : trash.threads ?? []).map(t => t.id);
+  assert.deepEqual([...ids].sort(), trashed.filter(t => ids.includes(t)).sort(), 'three Delete presses trash the three requests');
+});
+
 test('an earlier notification click does not replace a newer link', async t => {
   const page = await newPage(t);
   const { origin, password, gallery, api } = await fixture(t);

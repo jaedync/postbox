@@ -1569,11 +1569,22 @@ async function ensureThreadArtifact(threadId) {
 // A bound link stays bound while a command runs; only a command that the hub
 // accepts releases it (READER_ACTED ok), so a rejected command cannot open a fallback.
 // The visit token ties a result to the link visit that started the command.
+// The post visit that was open on each thread when the reader's command started.
+const postAtCommand = new Map();
 function readerActing(id) {
+  postAtCommand.set(id, postLink.tag !== 'Idle' && postLink.target?.threadId === id ? postLink.target : null);
   dispatch({ type: 'READER_ACTING', id });
   return state.linkHold.visit;
 }
-function readerActed(id, ok, visit) { dispatch({ type: 'READER_ACTED', id, ok, visit }); }
+function readerActed(id, ok, visit) {
+  // The reader's own accepted command ends the post visit it started from, so a live
+  // refresh during the exit animation cannot fail it (and reset the choice). A newer
+  // visit to the same thread stays.
+  const started = postAtCommand.get(id);
+  postAtCommand.delete(id);
+  if (ok && started && postLink.tag !== 'Idle' && postLink.target === started) leavePost();
+  dispatch({ type: 'READER_ACTED', id, ok, visit });
+}
 // After the local update of the reader's own accepted command on the chosen thread,
 // the row that the command named at its start becomes chosen (state.js advanceToken).
 // A newer visit owns the view otherwise.
@@ -5275,6 +5286,9 @@ for (const type of ['pointerdown', 'input']) {
       '.agent-forum-composer[data-thread-id]');
     const id = shown?.dataset.threadId;
     if (!id) return;
+    // In the conversation header only the title and empty space choose; its controls
+    // (Follow, the roster, links) keep their own meaning.
+    if (shown.matches('.agent-forum-head') && event.target.closest('button, a, summary, details, select, input')) return;
     // An Agents conversation on screen without a selection (the default desktop
     // preview) is selected, also when its thread is already chosen.
     const conversation = state.view.tag === 'Agents' && !shown.matches('.thread-detail');
