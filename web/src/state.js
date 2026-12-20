@@ -1514,12 +1514,38 @@ export function parseHashDeepLink(hash) {
   // that starts with 0), or leave a digit before it (%2thread). A real page anchor
   // needs no escape to name a route.
   if (trimmed.includes('%') && /^#[^A-Za-z]{0,16}(?:thread|artifact)/i.test(decoded)) return { kind: 'malformed' };
-  // A broken or partial escape before the name can take its first letter (%2a before
-  // "rtifact") or leave letters (%ff, %ZZ). Look for the rest of the name after it.
-  if (/^#[^A-Za-z]*%[^]{0,24}?(?:hread|rtifact)/i.test(trimmed) || /^#[^A-Za-z]*%[^]{0,24}?(?:hread|rtifact)/i.test(decoded)) {
+  // With any escape in the address, look at its letters only: in what the escapes
+  // decode to, and in what is left when each escape (valid or broken, with up to two
+  // letters or digits) is dropped. A route name at the start, also one that an escape
+  // took the first letter of (%2a before "rtifact"), is a broken route.
+  if (trimmed.includes('%') && [decoded, dropEscapes(trimmed), dropEscapes(decoded)].some(namesRoute)) {
+    return { kind: 'malformed' };
+  }
+  // A route name right after the leading slash, joined to an ID (#/thread01a2) or
+  // before a post address (#thread01a2/post/p-1), is a broken route too.
+  if (/^#\/+(?:thread|artifact)/i.test(trimmed) || /^#[^A-Za-z0-9]*thread[^/]*\/post\//i.test(trimmed)) {
     return { kind: 'malformed' };
   }
   return null;
+}
+
+function dropEscapes(text) {
+  return text.replace(/%[0-9A-Za-z]{0,2}/g, '');
+}
+
+function namesRoute(text) {
+  return /^(?:t?hread|a?rtifact)/i.test(text.replace(/[^A-Za-z]/g, ''));
+}
+
+// A query key that names the artifact link in another form (another case, an escaped
+// "=", a space, a broken escape) is a broken artifact link, never plain Mail.
+export function isArtifactQueryKey(key) {
+  const text = String(key);
+  return /^artifact/i.test(text.replace(/[^A-Za-z]/g, '')) || /^a?rtifact/i.test(dropEscapes(text).replace(/[^A-Za-z]/g, ''));
+}
+
+export function hasArtifactQuery(search) {
+  return [...new URLSearchParams(String(search || '')).keys()].some(isArtifactQueryKey);
 }
 
 export function parseDeepLinkLocation(search, hash) {

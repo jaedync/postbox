@@ -62,6 +62,8 @@ import {
   mapKeyToAction,
   parseDeepLinkLocation,
   parseHashDeepLink,
+  hasArtifactQuery,
+  isArtifactQueryKey,
   parseMailHash,
   pendingArtifactRead,
   reduce,
@@ -279,11 +281,11 @@ const uiVersion = createUiVersionController({
     saveNavigationState({ force: true });
     if (!navigationSaved) return uiVersion.cancelReload();
     window.postboxReloadPending = true;
-    // A reload that has not replaced this page after 20 s failed (aborted, empty).
+    // A reload that has not replaced this page after 20 s failed (aborted, empty), or
+    // is slow: a later update may start again. Its request can still run, so a state
+    // that cannot be saved still stops it (postboxReloadPending stays set).
     setTimeout(() => {
-      if (!window.postboxReloadPending) return;
-      window.postboxReloadPending = false;
-      uiVersion.cancelReload();
+      if (window.postboxReloadPending) uiVersion.cancelReload();
     }, RELOAD_STALL_MS);
     window.location.reload();
   },
@@ -366,22 +368,35 @@ function replaceAddress(stateObject, url) {
 const RELOAD_STALL_MS = 20_000;
 let navigationSaved = true;
 let savedNavigation = '';
-function saveNavigationState({ force = false } = {}) {
+let hiddenAt = 0;
+function saveNavigationState({ force = false, leaving = false } = {}) {
   if (demoMode) return;
-  const target = { href: window.location.href, held: state.linkHold.tag === 'Held' };
-  const key = `${target.held} ${target.href}`;
+  const target = {
+    href: window.location.href, held: state.linkHold.tag === 'Held',
+    notice: Number(window.postboxNoticeAt) || 0, hidden: hiddenAt,
+  };
+  const key = `${target.held} ${target.notice} ${target.hidden} ${target.href}`;
   if (!force && navigationSaved && key === savedNavigation) return;
   savedNavigation = key;
   navigationSaved = uiVersion.saveNavigation(target);
-  if (!navigationSaved && window.postboxReloadPending) {
+  if (!navigationSaved && !leaving && window.postboxReloadPending) {
     window.postboxReloadPending = false;
     window.stop();
     uiVersion.cancelReload();
   }
 }
 window.postboxRouter = true;
+window.addEventListener('postbox-notice', () => saveNavigationState());
+// The page that replaces this one compares this time with the start of its own load.
+window.addEventListener('pagehide', () => {
+  hiddenAt = Date.now();
+  saveNavigationState({ leaving: true });
+});
 window.addEventListener('pageshow', event => {
-  if (!event.persisted || !window.postboxReloadPending) return;
+  if (!event.persisted) return;
+  hiddenAt = 0;
+  saveNavigationState();
+  if (!window.postboxReloadPending) return;
   window.postboxReloadPending = false;
   uiVersion.cancelReload();
 });
@@ -412,7 +427,7 @@ function parseDeepLink() {
     return null;
   }
   const link = parseDeepLinkLocation(window.location.search, window.location.hash);
-  if (!link && new URLSearchParams(window.location.search).has('artifact')) return { kind: 'malformed' };
+  if (!link && hasArtifactQuery(window.location.search)) return { kind: 'malformed' };
   return link;
 }
 
@@ -437,8 +452,7 @@ function rememberMailFilter(filter) {
 function clearQueryDeepLinkFromUrl(replacementHash) {
   try {
     const url = new URL(window.location.href);
-    if (!url.searchParams.has("artifact")) return;
-    url.searchParams.delete("artifact");
+    if (!deleteArtifactQuery(url)) return;
     if (replacementHash) url.hash = replacementHash;
     replaceAddress(window.history.state, url);
   } catch (error) {
@@ -446,14 +460,17 @@ function clearQueryDeepLinkFromUrl(replacementHash) {
   }
 }
 
+// Removes the artifact link and any broken form of its key; true when one was there.
+function deleteArtifactQuery(url) {
+  const keys = [...new Set(url.searchParams.keys())].filter(isArtifactQueryKey);
+  keys.forEach(key => url.searchParams.delete(key));
+  return keys.length > 0;
+}
+
 function clearConsumedDeepLinkFromUrl() {
   try {
     const url = new URL(window.location.href);
-    let changed = false;
-    if (url.searchParams.has("artifact")) {
-      url.searchParams.delete("artifact");
-      changed = true;
-    }
+    let changed = deleteArtifactQuery(url);
     if (isPostAddress(url.hash) || parseHashDeepLink(url.hash)) {
       url.hash = "";
       changed = true;
@@ -5183,7 +5200,7 @@ function routeAddress() {
   const hash = window.location.hash;
   // The startup order: a hash link, then an artifact query, then a Mail filter.
   const hashLink = isPostAddress(hash) || parseHashDeepLink(hash);
-  if (hashLink || new URLSearchParams(window.location.search).has('artifact')) {
+  if (hashLink || hasArtifactQuery(window.location.search)) {
     if (hashLink) clearQueryDeepLinkFromUrl();
     pendingDeepLink = parseDeepLink();
     dispatch({ type: 'LINK_STARTED' });

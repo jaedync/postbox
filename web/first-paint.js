@@ -160,17 +160,23 @@
 (() => {
   const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/;
   if (typeof navigator === 'undefined' || typeof location === 'undefined') return;
-  // The app saves its current address and whether a link is held (ui-version.js
-  // saveNavigation). Only a reload of this page takes it: the reload request carries
-  // the address of the moment it started. Any other page load clears it.
+  // The app saves its current address, whether a link is held, the time of the last
+  // notification click and the time it left (ui-version.js saveNavigation). A request
+  // carries the address of the moment it started (performance.timeOrigin), so only a
+  // load that began while that app page was still open takes the state: a reload of
+  // it, or any load when a notification came after the load began. A page between
+  // them (an error page that tries again) left the app page before this load began.
+  // Any page load clears the state.
   if (typeof sessionStorage !== 'undefined') {
     try {
       const raw = sessionStorage.getItem('postbox.reload_target.v1');
       sessionStorage.removeItem('postbox.reload_target.v1');
       const saved = JSON.parse(raw || 'null');
-      const reloaded = typeof performance !== 'undefined' &&
-        performance.getEntriesByType?.('navigation')?.[0]?.type === 'reload';
-      const url = reloaded && typeof saved?.href === 'string' ? new URL(saved.href, location.href) : null;
+      const started = typeof performance !== 'undefined' ? Number(performance.timeOrigin) : NaN;
+      const type = typeof performance !== 'undefined' ? performance.getEntriesByType?.('navigation')?.[0]?.type : null;
+      const fromApp = Number(saved?.hidden) >= started;
+      const newer = type === 'reload' || Number(saved?.notice) >= Math.floor(started);
+      const url = fromApp && newer && typeof saved?.href === 'string' ? new URL(saved.href, location.href) : null;
       if (url && url.origin === location.origin) {
         if (url.href !== location.href) history.replaceState(history.state, '', url.href);
         if (saved.held === true) window.postboxStartHeld = true;
@@ -196,8 +202,11 @@
     if (origin !== location.origin || data?.type !== 'postbox:open-thread') return;
     if (typeof data.threadId !== 'string' || !VALID_ID.test(data.threadId)) return;
     const hash = '#thread/' + data.threadId;
+    // The app saves this time: a load that began earlier then takes this visit.
+    window.postboxNoticeAt = Date.now();
     // A click for the open address fires no navigation event, but it is a new visit.
     if (location.hash === hash) window.dispatchEvent(new Event('postbox-reopen'));
     else location.hash = hash; // hashchange restarts a pending reload
+    window.dispatchEvent(new Event('postbox-notice'));
   });
 })();

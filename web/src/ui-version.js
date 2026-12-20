@@ -148,7 +148,12 @@ export function createUiVersionController({
     if (disposed || reloading) return false;
     reloading = true;
     if (!manual && isValidUiVersion(targetVersion)) {
-      writeReloadGuard(storage, targetVersion, now());
+      if (!writeReloadGuard(storage, targetVersion, now())) {
+        // Without its guard an update could reload again and again: the reader decides.
+        reloading = false;
+        onUpdatePending?.(targetVersion, { loopGuarded: true });
+        return false;
+      }
     } else if (manual) {
       clearReloadGuard(storage);
     }
@@ -187,7 +192,9 @@ export function createUiVersionController({
       return { action: "deferred", reason: "unsaved_draft", version: serverVersion };
     }
 
-    performReload(serverVersion, { manual: false });
+    if (!performReload(serverVersion, { manual: false })) {
+      return { action: "deferred", reason: "no_guard", version: serverVersion };
+    }
     return { action: "reloading", version: serverVersion };
   }
 
@@ -244,10 +251,15 @@ export function createUiVersionController({
   }
 
   // Returns false when the state could not be saved; then no older state stays behind.
-  function saveNavigation({ href, held }) {
+  // notice is the time of the last notification click, hidden the time the page left
+  // (pagehide). Both have a fixed width, so that recording them never needs more room.
+  function saveNavigation({ href, held, notice = 0, hidden = 0 }) {
     if (!storage || typeof storage.setItem !== "function") return false;
+    const time = value => String(Math.max(0, Math.floor(Number(value) || 0))).padStart(13, "0");
     try {
-      storage.setItem(RELOAD_TARGET_STORAGE_KEY, JSON.stringify({ href: String(href), held: held === true }));
+      storage.setItem(RELOAD_TARGET_STORAGE_KEY, JSON.stringify({
+        href: String(href), held: held === true, notice: time(notice), hidden: time(hidden),
+      }));
       return true;
     } catch {
       try {

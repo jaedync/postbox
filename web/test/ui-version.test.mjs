@@ -135,6 +135,24 @@ test("checkServerVersionNow polls /healthz header and triggers reload when newer
   assert.equal(reloads, 1);
 });
 
+test('an automatic update waits and offers Refresh now when it cannot write its loop guard', () => {
+  const store = new Map();
+  const storage = { getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k), setItem: () => { throw new Error('QuotaExceededError'); } };
+  let reloads = 0;
+  const pending = [];
+  const controller = createUiVersionController({
+    bootedVersion: 'aaaaaaaaaaaaaaaa', storage, hasDraft: () => false, reload: () => { reloads++; },
+    onUpdatePending: (version, info) => pending.push([version, info?.loopGuarded]),
+    now: () => 5000, fetchImpl: null, doc: null,
+  });
+  controller.observeServerVersion('bbbbbbbbbbbbbbbb');
+  controller.observeServerVersion('bbbbbbbbbbbbbbbb');
+  assert.equal(reloads, 0, 'no automatic reload without a loop guard');
+  assert.deepEqual(pending.at(-1), ['bbbbbbbbbbbbbbbb', true]);
+  controller.reloadNow();
+  assert.equal(reloads, 1, 'Refresh now still reloads');
+});
+
 test('the saved navigation state mirrors the page and reports a failed write', () => {
   const store = new Map();
   let full = false;
@@ -148,9 +166,15 @@ test('the saved navigation state mirrors the page and reports a failed write', (
     now: () => 5000, fetchImpl: null, doc: null,
   });
   assert.equal(controller.saveNavigation({ href: 'https://hub.test/#/mail/all', held: false }), true);
-  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)), { href: 'https://hub.test/#/mail/all', held: false });
+  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)),
+    { href: 'https://hub.test/#/mail/all', held: false, notice: '0000000000000', hidden: '0000000000000' });
   assert.equal(controller.saveNavigation({ href: 'https://hub.test/#/thread/', held: true }), true);
-  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)), { href: 'https://hub.test/#/thread/', held: true });
+  const before = store.get(RELOAD_TARGET_STORAGE_KEY);
+  // The times have a fixed width: a page that leaves can record them in full storage.
+  assert.equal(controller.saveNavigation({ href: 'https://hub.test/#/thread/', held: true, notice: 1_800_000_000_123, hidden: 1_800_000_000_456 }), true);
+  assert.deepEqual(JSON.parse(store.get(RELOAD_TARGET_STORAGE_KEY)),
+    { href: 'https://hub.test/#/thread/', held: true, notice: '1800000000123', hidden: '1800000000456' });
+  assert.equal(store.get(RELOAD_TARGET_STORAGE_KEY).length, before.length);
   full = true;
   assert.equal(controller.saveNavigation({ href: 'https://hub.test/', held: false }), false);
   assert.equal(store.has(RELOAD_TARGET_STORAGE_KEY), false, 'a failed write leaves no older state behind');

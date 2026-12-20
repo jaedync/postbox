@@ -840,7 +840,7 @@ test('Retry after the router started keeps a notification that arrives during it
     await route.continue().catch(() => {});
   }, { times: 1 });
   await page.evaluate(() => document.getElementById('startup-reload').click());
-  await held;
+  await held.promise;
   await notify(page, missingId);
   await page.waitForTimeout(500);
   const writes = recordWrites(page);
@@ -897,14 +897,92 @@ test('a failed automatic reload lets a later update try again', async t => {
   await page.waitForTimeout(1500);
   assert.equal(documents.length, 1, 'the first update started');
   await page.waitForTimeout(21_000);
-  // The loop guard defers the next automatic try and offers Refresh now. The failed
-  // load also dropped the event stream; a network return checks the version again.
-  await page.context().setOffline(true);
-  await page.waitForTimeout(300);
-  await page.context().setOffline(false);
+  // The loop guard defers the next automatic try and offers Refresh now. A version
+  // check when the page becomes visible again finds the newer UI.
+  await page.route(url => url.pathname === '/healthz', route => route.fulfill({
+    contentType: 'application/json', body: JSON.stringify({ status: 'ok', ui_version: 'ffffffffffffffff' }),
+  }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await page.getByRole('button', { name: 'Refresh now' }).click();
   await page.waitForTimeout(2000);
   assert.equal(documents.length, 2, 'Refresh now starts a second reload');
+});
+
+test('a notification for the open address replaces an earlier navigation in the tab', async t => {
+  const page = await newPage(t);
+  const { origin, password, form, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  await visit(page, '#thread/' + missingId);
+  await page.waitForTimeout(1500);
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route(url => url.pathname === '/a/' + form.id, async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    held.resolve();
+    await gate.promise;
+    await route.continue().catch(() => {});
+  }, { times: 1 });
+  await page.evaluate(href => { location.assign(href); }, '/a/' + form.id);
+  await held.promise;
+  // The notification names the address that is open now: no hash change happens.
+  await notify(page, missingId);
+  await page.waitForTimeout(500);
+  const writes = recordWrites(page);
+  gate.resolve();
+  await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
+  await page.waitForTimeout(2500);
+  await checkNoWrites(page, origin, api, id, writes);
+});
+
+test('a page between the app and a reload of it does not take the saved state of the app', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  await visit(page, '#/thread/' + id);
+  await page.waitForTimeout(1500);
+  const writes = recordWrites(page);
+  let served = 0;
+  await page.route(url => url.pathname === '/' && url.searchParams.get('artifact') === missingId, async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    // A temporary error page that tries again by itself: the next load is a reload.
+    if (served++ === 0) {
+      return route.fulfill({ status: 503, headers: { 'content-type': 'text/html', refresh: '1' }, body: '<p>Try again soon.</p>' });
+    }
+    return route.continue();
+  });
+  await page.evaluate(href => { location.assign(href); }, '/?artifact=' + missingId);
+  await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready' &&
+    performance.getEntriesByType('navigation')[0]?.type === 'reload', null, { timeout: 20_000 });
+  assert.equal(served, 2, 'the error page loaded the app again');
+  await page.waitForTimeout(2500);
+  await checkNoWrites(page, origin, api, id, writes);
+});
+
+test('a reload that runs past its stall time still stops when a newer link cannot be saved', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  await signIn(page, origin, password);
+  await page.evaluate(() => {
+    // An older guard of the same size, so that the update can still write its guard.
+    sessionStorage.setItem('postbox.ui_reload_guard.v1', JSON.stringify({ targetVersion: '0000000000000000', at: Date.now() - 3_600_000 }));
+    let n = 0;
+    for (const size of [262144, 16384, 1024, 64, 1]) {
+      const block = 'x'.repeat(size);
+      for (;;) {
+        try { sessionStorage.setItem('fill-' + n++, block); } catch { break; }
+      }
+    }
+  });
+  const update = await holdUpdate(page);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await update.held;
+  await page.waitForTimeout(21_000);
+  await notify(page, missingId);
+  await page.waitForTimeout(500);
+  const writes = recordWrites(page);
+  update.release();
+  await page.waitForTimeout(3000);
+  await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
+  await checkNoWrites(page, origin, api, id, writes);
 });
 
 test('an earlier notification click does not replace a newer link', async t => {

@@ -80,12 +80,17 @@ test('a notification click sets the thread address or starts a new visit for the
   page.send({ type: 'postbox:open-thread', threadId: 't_3' });
   assert.equal(page.location.hash, '#thread/t_3');
   page.send({ type: 'postbox:open-thread', threadId: 't_3' });
-  assert.deepEqual(page.fired, ['postbox-reopen'], 'a click for the open address starts a new visit');
+  // Each click also records its time for the app to save (postbox-notice).
+  const clicks = ['postbox-notice', 'postbox-reopen', 'postbox-notice'];
+  assert.deepEqual(page.fired, clicks, 'a click for the open address starts a new visit');
+  assert.equal(typeof page.window.postboxNoticeAt, 'number');
+  const noticeAt = page.window.postboxNoticeAt;
   page.send({ type: 'postbox:open-thread', threadId: 't_4' }, 'https://other.test');
   page.send({ type: 'postbox:open-thread', threadId: '../t_4' });
   page.send({ type: 'postbox:refresh-push' });
   assert.equal(page.location.hash, '#thread/t_3');
-  assert.deepEqual(page.fired, ['postbox-reopen']);
+  assert.deepEqual(page.fired, clicks);
+  assert.equal(page.window.postboxNoticeAt, noticeAt, 'a refused message records no time');
   assert.equal(page.location.reloads, 0, 'no reload without one in flight');
 });
 
@@ -109,7 +114,12 @@ test('a history move during a reload that a page without the app router started 
   assert.equal(app.location.reloads, 1, 'the app router decides');
 });
 
-function startTarget(saved, { hash = '', origin = 'https://hub.test', navigation = 'reload' } = {}) {
+const STARTED = 1_800_000_000_000.4;
+const pad = n => String(n).padStart(13, '0');
+// A state that the app page saved and then left (pagehide) after this navigation began.
+const left = (state, { hidden = STARTED + 900, notice = 0 } = {}) => ({ ...state, notice: pad(notice), hidden: pad(Math.floor(hidden)) });
+
+function startTarget(saved, { hash = '', origin = 'https://hub.test', navigation = 'reload', timeOrigin = STARTED } = {}) {
   const store = new Map(saved === undefined ? [] : [['postbox.reload_target.v1', typeof saved === 'string' ? saved : JSON.stringify(saved)]]);
   const location = { origin, href: origin + '/' + hash, hash, reload() {} };
   const replaced = [];
@@ -119,7 +129,7 @@ function startTarget(saved, { hash = '', origin = 'https://hub.test', navigation
     window, getComputedStyle:()=>({getPropertyValue:()=> '1'}),
     setTimeout(){}, clearTimeout(){}, matchMedia:()=>({matches:false}), localStorage:{getItem:()=>null},
     Event: class {}, location, URL, JSON,
-    performance: { getEntriesByType: type => type === 'navigation' ? [{ type: navigation }] : [] },
+    performance: { timeOrigin, getEntriesByType: type => type === 'navigation' ? [{ type: navigation }] : [] },
     history: { state: { k: 1 }, replaceState(state, _t, url) { replaced.push([state, url]); } },
     sessionStorage: { getItem: k => store.get(k) ?? null, removeItem: k => store.delete(k) },
     navigator: { serviceWorker: { addEventListener(){} } },
@@ -127,21 +137,40 @@ function startTarget(saved, { hash = '', origin = 'https://hub.test', navigation
   return { replaced, store, window };
 }
 
+test('only a load that replaces the app page takes its saved state: a reload, or a notification newer than the load', () => {
+  const held = { href: 'https://hub.test/#/thread/', held: true };
+  // An error page between the app and this reload: the app page left before it began.
+  for (const saved of [left(held, { hidden: STARTED - 1000 }), held, left(held, { hidden: 0 })]) {
+    const between = startTarget(saved);
+    assert.deepEqual(between.replaced, [], JSON.stringify(saved));
+    assert.equal(between.window.postboxStartHeld, undefined);
+    assert.equal(between.store.size, 0);
+  }
+  // A notification after this navigation began is newer than the address it carries.
+  for (const navigation of ['navigate', 'back_forward']) {
+    const newer = startTarget(left(held, { notice: STARTED + 300 }), { navigation });
+    assert.deepEqual(newer.replaced, [[{ k: 1 }, 'https://hub.test/#/thread/']], navigation);
+    assert.equal(newer.window.postboxStartHeld, true);
+    const older = startTarget(left(held, { notice: STARTED - 300 }), { navigation });
+    assert.deepEqual(older.replaced, [], navigation);
+  }
+});
+
 test('only a reload of the page takes its saved navigation state, and any page load clears it', () => {
-  const page = startTarget({ href: 'https://hub.test/#/thread/', held: true });
+  const page = startTarget(left({ href: 'https://hub.test/#/thread/', held: true }));
   assert.deepEqual(page.replaced, [[{ k: 1 }, 'https://hub.test/#/thread/']]);
   assert.equal(page.window.postboxStartHeld, true);
   assert.equal(page.store.size, 0);
-  const same = startTarget({ href: 'https://hub.test/', held: false });
+  const same = startTarget(left({ href: 'https://hub.test/', held: false }));
   assert.deepEqual(same.replaced, []);
   assert.equal(same.window.postboxStartHeld, undefined);
   for (const navigation of ['navigate', 'back_forward', 'prerender']) {
-    const other = startTarget({ href: 'https://hub.test/#/thread/', held: true }, { navigation });
+    const other = startTarget(left({ href: 'https://hub.test/#/thread/', held: true }), { navigation });
     assert.deepEqual(other.replaced, [], navigation);
     assert.equal(other.window.postboxStartHeld, undefined);
     assert.equal(other.store.size, 0);
   }
-  for (const saved of [{ href: 'https://other.test/#/thread/', held: true }, { href: 42, held: true }, 'junk']) {
+  for (const saved of [left({ href: 'https://other.test/#/thread/', held: true }), left({ href: 42, held: true }), 'junk']) {
     const bad = startTarget(saved);
     assert.deepEqual(bad.replaced, [], JSON.stringify(saved));
     assert.equal(bad.window.postboxStartHeld, undefined);

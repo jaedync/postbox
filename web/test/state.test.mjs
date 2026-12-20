@@ -23,6 +23,7 @@ import {
   mailFilterOfThread,
   mapKeyToAction,
   parseDeepLinkLocation,
+  hasArtifactQuery,
   parseHashDeepLink,
   parseMailHash,
   reduce,
@@ -1603,10 +1604,22 @@ test('malformed thread and artifact routes do not fall through to Mail or a quer
     '#' + [1, 2, 3, 4, 5, 6].reduce(text => encodeURIComponent(text), '/thread/t-1'),
     '#%C2%A0/thread/t-1/post/p-1', '#/%C2%A0artifact/a-1', '#%E2%80%89/thread/t-1', '#%E3%80%80/thread/t-1',
     '##/thread/t-1/post/p-1', '#%2thread/t-1', '#%C2%A0%2Fthread%2Ft-1',
-    '#%2artifact/a-1', '#/%A0artifact/a-1', '#%ff/thread/t-1/post/p-1', '#%2F%2artifact/a-1', '#/%E2%80/thread/t-1', '#/%ZZ/thread/t-1']) {
+    '#%2artifact/a-1', '#/%A0artifact/a-1', '#%ff/thread/t-1/post/p-1', '#%2F%2artifact/a-1', '#/%E2%80/thread/t-1', '#/%ZZ/thread/t-1',
+    '#%2art%69fact/a-1', '#%2%61%72%74%69%66%61%63%74%2Fa-1', '#%ff%E3%80%80%E3%80%80%E3%80%80/thread/t-1/post/p-1',
+    '#%aartifact/a-1', '#%2t%68read/t-1', '#/thread01a2/post/p-1', '#/thread01a2', '#/artifact01a2', '#thread01a2/post/p-1']) {
     assert.deepEqual(parseHashDeepLink(hash), { kind: 'malformed' });
     assert.deepEqual(parseDeepLinkLocation('?artifact=valid', hash), { kind: 'malformed' });
   }
+});
+
+test('an artifact query key in another form is a broken artifact link', () => {
+  for (const search of ['?artifact%3Da-1', '?artifact%20=a-1', '?Artifact=a-1', '?%2artifact=a-1', '?artifact=', '?artifact=a%20b', '?x=1&artifact%3D=a-1']) {
+    assert.equal(hasArtifactQuery(search), true, search);
+  }
+  for (const search of ['', '?demo=1', '?q=artifact', '?view=artifacts-list'.replace('artifacts-list', 'list')]) {
+    assert.equal(hasArtifactQuery(search), false, search);
+  }
+  assert.deepEqual(parseDeepLinkLocation('?artifact=a-1', ''), { kind: 'artifact', id: 'a-1' });
 });
 
 test('page anchors that only start with a route name stay plain anchors', () => {
