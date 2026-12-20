@@ -35,6 +35,75 @@ const count = `${pill('artifacts')} .mail-filter-count`;
 const rows = page => page.locator('.thread-row').evaluateAll(items => items.map(n => n.dataset.threadId));
 const markAll = page => page.getByRole('button', { name: 'Mark all read' });
 
+async function splitReports(t) {
+  const data = fixture();
+  data.threads = data.threads.filter(item => ['report-1', 'report-2'].includes(item.id));
+  const mock = await startUxMockServer(root, data);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  t.after(async () => { await page.close(); mock.closeAll(); });
+  const writes = [];
+  page.on('request', req => {
+    const path = new URL(req.url()).pathname;
+    if (req.method() === 'POST' && /\/(read|trash)$/.test(path)) writes.push(path);
+  });
+  return { page, data, writes, url: mock.url };
+}
+
+test('opening a palette result after an Agents preview reads only the selected report', async t => {
+  const { page, writes, url } = await splitReports(t);
+  await page.goto(url);
+  await page.locator('#nav-agents-btn').click();
+  await page.locator('.agent-forum-stream[data-thread-id="report-1"] [data-message-id]').first().waitFor();
+  await page.locator('#nav-mail-btn').click();
+  await page.keyboard.press('Control+k');
+  await page.locator('#palette-input').fill('Review report-2');
+  const selected = page.waitForResponse('**/api/threads/report-2/read');
+  await page.keyboard.press('Enter');
+  await selected;
+  assert.deepEqual(writes, ['/api/threads/report-2/read']);
+});
+
+test('a pending thread link cancels the previous palette action', async t => {
+  const { page, writes, url } = await splitReports(t);
+  const gate = Promise.withResolvers();
+  await page.route('**/api/threads/other', async route => {
+    await gate.promise;
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto(url + '/#/mail/artifacts');
+  await page.locator(row('report-1')).waitFor();
+  await page.keyboard.press('Control+k');
+  await page.locator('#palette-input').fill('Move to Trash');
+  await page.locator('.palette-option[aria-selected="true"]').getByText('Move to Trash').waitFor();
+  const request = page.waitForRequest('**/api/threads/other');
+  await page.evaluate(() => { location.hash = '#/thread/other'; });
+  await request;
+  await page.keyboard.press('Enter');
+  gate.resolve();
+  await page.locator('.notice-bar.is-error').waitFor();
+  assert.deepEqual(writes.filter(path => path.endsWith('/trash')), []);
+});
+
+test('linking to an older post enables Mark all read after the post appears', async t => {
+  const { page, data, url } = await splitReports(t);
+  data.threads[0].message_count++;
+  data.timelines['report-1'].messages.push({ id: 'new', via: 'agent', body: 'New', created_at: 2 });
+  const gate = Promise.withResolvers();
+  await page.route('**/api/threads/report-1/timeline', async route => {
+    await gate.promise;
+    return route.continue();
+  });
+  const viewer = page.waitForResponse('**/api/me');
+  await page.goto(url + '/#/thread/report-1/post/post-report-1');
+  await (await viewer).finished();
+  await markAll(page).waitFor();
+  assert.ok(await markAll(page).isDisabled());
+  gate.resolve();
+  await page.locator('.linked-post').waitFor();
+  assert.ok(await markAll(page).isEnabled());
+});
+
 async function painting(page) {
   const result = await page.locator('.is-calm .calm.done img').evaluate(async image => {
     await Promise.all(image.getAnimations().map(a => a.finished));

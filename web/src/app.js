@@ -404,6 +404,7 @@ function syncLinkedPost(thread, resizing = false) {
   if (!demoMode && !messagesLoadedFor.has(target.threadId)) return;
   if (!article || mountedDetail.isTrashed) return missingPost(target);
   postLink = nextPostLink(postLink, { type: 'REVEAL', target });
+  syncMarkAllRead();
   revealPost(article);
 }
 
@@ -827,7 +828,11 @@ function buildPaletteCommands() {
         subtitle,
         shortcut: "s",
         keywords: "later defer",
-        run: () => void (bulk ? runBulkCommand(ids, 'snooze') : runThreadCommand(ids[0], 'snooze')),
+        run: () => {
+          if (unresolvedLink()) return;
+          if (bulk) void runBulkCommand(ids, 'snooze');
+          else void runThreadCommand(ids[0], 'snooze');
+        },
       },
       {
         id: 'act-trash-' + key,
@@ -836,7 +841,7 @@ function buildPaletteCommands() {
         subtitle,
         shortcut: "Del",
         keywords: "delete remove discard",
-        run: () => void runTrashThreads(ids),
+        run: () => { if (!unresolvedLink()) void runTrashThreads(ids); },
       },
     );
   }
@@ -889,15 +894,8 @@ const palette = createPaletteController({
     threads: state.threads,
   }),
   onSelectThread: (thread) => {
-    if (isWideViewport()) {
-      const filter = mailFilterOfThread(thread);
-      dispatch({ type: "NAVIGATE_MAIL", filter });
-      dispatch({ type: "SELECT_THREAD", id: thread.id });
-      dom.listContent.querySelector('.thread-row-main[aria-current="true"]')?.focus();
-    } else {
-      dispatch({ type: "OPEN_THREAD", id: thread.id });
-      dom.mobileBackBtn.focus({ preventScroll: true });
-    }
+    dispatch({ type: "OPEN_THREAD", id: thread.id });
+    if (state.view.tag === 'Mail') rememberMailFilter(state.view.filter);
   },
   onClose: () => {
     if (state.palette.tag === "Open") {
@@ -2000,6 +1998,10 @@ function ensureMailFilterBarNodes() {
   return filterBarNodes;
 }
 
+function syncMarkAllRead() {
+  dom.markArtifactsRead.disabled = unresolvedLink() || state.artifactReads.tag === 'Saving';
+}
+
 function renderMailFilterBar(counts) {
   if (!dom.mailFilterBar) return;
   const nodes = ensureMailFilterBarNodes();
@@ -2012,7 +2014,7 @@ function renderMailFilterBar(counts) {
   }
   dom.mailFilterBar.hidden = !isMailContext || isSelecting;
   dom.markArtifactsRead.hidden = !isMailContext || isSelecting || current !== 'artifacts' || !counts.artifacts;
-  dom.markArtifactsRead.disabled = unresolvedLink() || state.artifactReads.tag === 'Saving';
+  syncMarkAllRead();
   if (!isMailContext) return;
 
   const list = visibleThreads(state);
@@ -4990,6 +4992,7 @@ window.addEventListener("hashchange", () => {
   if (isPostAddress(hash)) {
     clearQueryDeepLinkFromUrl();
     pendingDeepLink = parseDeepLink();
+    if (palette.isOpen()) dispatch({ type: 'PALETTE_CLOSE' });
     void refreshThreads();
     return;
   }
@@ -5003,6 +5006,7 @@ window.addEventListener("hashchange", () => {
   }
   clearQueryDeepLinkFromUrl();
   pendingDeepLink = nextLink;
+  if (palette.isOpen()) dispatch({ type: 'PALETTE_CLOSE' });
   void applyPendingDeepLink();
 });
 
