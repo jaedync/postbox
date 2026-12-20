@@ -30,7 +30,17 @@ fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Er
     })
 }
 
-fn row_to_revision(r: &rusqlite::Row<'_>) -> Result<ArtifactRevision, rusqlite::Error> {
+fn row_to_revision(
+    r: &rusqlite::Row<'_>,
+    kind: ArtifactKind,
+) -> Result<ArtifactRevision, rusqlite::Error> {
+    let body_text: String = r.get(3)?;
+    // Legacy HTML caches lost all styles and SVG. Apply today's policy to the immutable
+    // source, including historical revisions. Do not rewrite the source or its hash.
+    let rendered_html = match kind {
+        ArtifactKind::Html => Some(postbox_artifacts::html::sanitize_document(&body_text)),
+        _ => r.get(5)?,
+    };
     let payload_raw: String = r.get(4)?;
     let payload: serde_json::Value =
         serde_json::from_str(&payload_raw).unwrap_or_else(|_| serde_json::json!({}));
@@ -38,9 +48,9 @@ fn row_to_revision(r: &rusqlite::Row<'_>) -> Result<ArtifactRevision, rusqlite::
         artifact_id: r.get(0)?,
         rev: r.get::<_, i64>(1)? as u64,
         title: r.get(2)?,
-        body_text: r.get(3)?,
+        body_text,
         payload,
-        rendered_html: r.get(5)?,
+        rendered_html,
         content_hash: r.get(6)?,
         author: r.get(7)?,
         via: r.get(8)?,
@@ -489,7 +499,7 @@ impl Store {
                 "SELECT artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private
                  FROM artifact_revisions WHERE artifact_id = ?1 AND rev = ?2",
                 params![artifact_id, target_rev as i64],
-                row_to_revision,
+                |r| row_to_revision(r, artifact.kind),
             )
             .optional()?
             .ok_or_else(|| {
@@ -503,13 +513,13 @@ impl Store {
         &self,
         artifact_id: &str,
     ) -> Result<Vec<ArtifactRevision>, ArtifactStoreError> {
-        let _ = self.get_artifact(artifact_id, None)?;
+        let kind = self.get_artifact(artifact_id, None)?.artifact.kind;
         let mut stmt = self.conn.prepare(
             "SELECT artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private
              FROM artifact_revisions WHERE artifact_id = ?1 ORDER BY rev ASC",
         )?;
         let revs = stmt
-            .query_map(params![artifact_id], row_to_revision)?
+            .query_map(params![artifact_id], |r| row_to_revision(r, kind))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(revs)
     }

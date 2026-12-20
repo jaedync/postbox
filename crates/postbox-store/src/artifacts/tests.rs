@@ -115,6 +115,49 @@ fn property_push_reservations_follow_the_current_form_across_edits_and_restores(
 }
 
 #[test]
+fn legacy_html_renders_again_from_immutable_source_on_every_read_path() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let source = "<!doctype html><style>main{color:red}</style><main><svg><circle r='3'/></svg></main><script>probe()</script>";
+    let input = PublishArtifactInput {
+        artifact_id: None,
+        slug: "prototype".into(),
+        title: "Prototype".into(),
+        kind: ArtifactKind::Html,
+        body: Some(source.into()),
+        payload: None,
+        thread_id: None,
+        create_thread: false,
+        thread_slug: None,
+        initial_phase: Default::default(),
+        policy: PublishPolicy::default(),
+        custom_infra_patterns: vec![],
+    };
+    let agent = Principal::Agent { id: "worker".into() };
+    let published = store.publish_artifact(input, &agent, 42).unwrap();
+    let id = &published.artifact.id;
+    let legacy = postbox_artifacts::markdown::sanitize_html(source);
+    assert!(!legacy.contains("<style") && !legacy.contains("<svg"));
+    store.conn.execute(
+        "UPDATE artifact_revisions SET rendered_html = ? WHERE artifact_id = ?",
+        (&legacy, id),
+    ).unwrap();
+    for revision in [
+        store.get_artifact(id, None).unwrap().revision,
+        store.get_artifact(id, Some(1)).unwrap().revision,
+        store.list_artifact_revisions(id).unwrap().remove(0),
+    ] {
+        let html = revision.rendered_html.as_deref().unwrap();
+        assert!(html.contains("<style>main{color:red}</style>"), "{html}");
+        assert!(html.contains("<svg>"), "{html}");
+        assert!(!html.contains("probe()"));
+        assert_eq!(revision.body_text, source);
+        assert_eq!(revision.content_hash, published.revision.content_hash);
+        assert_eq!(revision.rendered_html, published.revision.rendered_html);
+        assert_eq!((revision.rev, revision.created_at), (1, 42));
+    }
+}
+
+#[test]
 fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human = Principal::Human { id: "owner".into() };
