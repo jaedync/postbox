@@ -7,6 +7,7 @@ use base64::Engine;
 use regex::Regex;
 
 use crate::exif::strip_jpeg_exif;
+use crate::media::is_safe_data_image;
 use crate::{ArtifactError, ArtifactKind};
 
 pub fn escape_html(input: &str) -> String {
@@ -46,21 +47,7 @@ fn is_safe_link_url(url: &str) -> bool {
 }
 
 fn is_safe_image_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:image/png;base64,")
-        || lower.starts_with("data:image/jpeg;base64,")
-        || lower.starts_with("data:image/jpg;base64,")
-        || lower.starts_with("data:image/gif;base64,")
-        || lower.starts_with("data:image/webp;base64,")
-        || lower.starts_with("data:image/avif;base64,")
-    {
-        return true;
-    }
-    is_safe_link_url(trimmed)
+    is_safe_data_image(url) || is_safe_link_url(url)
 }
 
 fn render_inline_safe(raw: &str) -> String {
@@ -444,28 +431,9 @@ fn is_safe_sanitized_link_url(decoded: &str) -> bool {
 }
 
 fn is_safe_sanitized_image_url(decoded: &str) -> bool {
-    let trimmed = decoded.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in [
-        "data:image/png;base64,",
-        "data:image/jpeg;base64,",
-        "data:image/gif;base64,",
-        "data:image/webp;base64,",
-    ] {
-        if let Some(payload) = lower.strip_prefix(prefix) {
-            return !payload.is_empty()
-                && payload
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b' '));
-        }
-    }
-    if lower.starts_with("mailto:") {
-        return false;
-    }
-    is_safe_sanitized_link_url(trimmed)
+    is_safe_data_image(decoded)
+        || (!decoded.trim().to_ascii_lowercase().starts_with("mailto:")
+            && is_safe_sanitized_link_url(decoded))
 }
 
 fn is_safe_class_attr(decoded: &str) -> bool {

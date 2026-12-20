@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   applyDiffDecision,
@@ -10,8 +11,10 @@ import {
   parseMarkdownBlocks,
   renderFormArtifact,
   renderFormMediaList,
+  renderGalleryArtifact,
   renderMarkdownFragment,
   safeHref,
+  safeImageSrc,
   splitMatchSegments,
   validateFormSubmission,
 } from "../src/renderers.js";
@@ -26,6 +29,18 @@ test("safeHref allows http, https, and relative paths, and blocks javascript/dat
   assert.equal(safeHref("  JaVaScRiPt:alert(1)"), null);
   assert.equal(safeHref("data:text/html,<script>alert(1)</script>"), null);
   assert.equal(safeHref("vbscript:msgbox(1)"), null);
+});
+
+test("safeImageSrc matches the server and never enables data links", () => {
+  const table = new URL("../../crates/postbox-artifacts/tests/image_sources.json", import.meta.url);
+  for (const [src, allowed] of JSON.parse(readFileSync(table))) {
+    assert.equal(safeImageSrc(src), allowed ? src : null, JSON.stringify(src));
+    if (/^data:/i.test(src)) assert.equal(safeHref(src), null);
+  }
+  for (const value of [null, undefined, {}, 12]) assert.equal(safeImageSrc(value), null);
+  const nearLimit = "data:image/png;base64," + "A".repeat(2 * 1024 * 1024 - 24);
+  assert.ok(safeImageSrc(nearLimit) === nearLimit);
+  assert.ok(safeImageSrc(nearLimit + "AAAA") === null);
 });
 
 test("parseMarkdownBlocks parses headings, paragraphs, lists, tables, and fenced code safely", () => {
@@ -316,6 +331,10 @@ function createFakeDom() {
         }
       }
     }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
     addEventListener(ev, fn) {
       this.listeners.set(ev, fn);
     }
@@ -358,6 +377,56 @@ function collectFakeText(node) {
   const own = node.children.length === 0 ? node.textContent || "" : "";
   return own + node.children.map(collectFakeText).join("");
 }
+
+test("data images render in galleries, Markdown, zoom, forms and posters, not links or video sources", t => {
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  t.after(() => { globalThis.document = prevDoc; });
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const webp = "data:image/webp;base64,UklGRg==";
+  const images = node => walkFake(node).filter(n => n.tagName === "IMG");
+  const gallery = renderGalleryArtifact({ items: [{ src: webp }, { src: png }] }, {});
+  assert.deepEqual(images(gallery).map(img => img.src), [webp, png]);
+  const md = renderMarkdownFragment(`![One](${png})\n\nTwo: ![Two](${webp}) and [link](${png})`);
+  assert.deepEqual(images(md).map(img => img.src), [png, webp]);
+  assert.ok(!walkFake(md).some(n => n.tagName === "A"));
+  images(md)[1].listeners.get("click")();
+  assert.equal(images(document.body)[0].src, webp);
+  walkFake(document.body).find(n => n.tagName === "BUTTON").listeners.get("click")();
+  const media = renderFormMediaList([
+    { kind: "image", url: png }, { kind: "video", url: webp },
+    { kind: "video", url: "/movie.mp4", poster: webp },
+  ]);
+  assert.equal(images(media)[0].src, png);
+  assert.deepEqual(walkFake(media).filter(n => n.tagName === "VIDEO").map(n => n.poster), [webp]);
+});
+
+test("rejected images show a clear state and log the reason once without their source", t => {
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  t.after(() => { globalThis.document = prevDoc; });
+  const warn = t.mock.method(console, "warn", () => {});
+  const src = "data:image/svg+xml;base64,PHN2Zy8+";
+  const gallery = renderGalleryArtifact({ items: [{ src }, { src, swatch: "#fff" }] }, {});
+  assert.ok(!walkFake(gallery).some(n => n.tagName === "IMG" || n.tagName === "SVG"));
+  assert.equal(collectFakeText(gallery).match(/Image unavailable/g)?.length, 2);
+  const md = renderMarkdownFragment(`![One](${src})\n\nAnother: ![Two](${src})`);
+  assert.equal(collectFakeText(md).match(/Image unavailable/g)?.length, 2);
+  assert.match(collectFakeText(renderFormMediaList([{ kind: "image", url: src }])), /Image unavailable/);
+  assert.equal(warn.mock.callCount(), 1);
+  const reason = warn.mock.calls[0].arguments.join(" ");
+  assert.match(reason, /invalid|unsupported|unsafe/i);
+  assert.ok(!reason.includes(src));
+
+  const broken = renderGalleryArtifact({ items: [{ src: "data:image/png;base64,AA==" }] }, {});
+  const img = walkFake(broken).find(n => n.tagName === "IMG");
+  let replacement;
+  img.replaceWith = node => { replacement = node; };
+  img.listeners.get("error")();
+  assert.equal(collectFakeText(replacement), "Image unavailable");
+  assert.equal(warn.mock.callCount(), 2);
+  assert.match(warn.mock.calls[1].arguments.join(" "), /decode/i);
+});
 
 test("parseMarkdownBlocks & renderMarkdownFragment support ordered lists, callouts, blockquotes, hr, line breaks, italics, images, and reject XSS", () => {
   const src = [
@@ -548,8 +617,8 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
     assert.ok(walkFake(choiceSpans[1]).some((n) => n.tagName === "STRONG" && n.textContent === "v2"));
     assert.ok(collectFakeText(choiceSpans[2]).includes("release-worker"));
 
-    // renderFormMediaList ignores empty / all-unsafe lists
-    assert.equal(renderFormMediaList([{ kind: "image", url: "file:///etc/passwd", alt: "nope" }]), null);
+    assert.equal(renderFormMediaList([]), null);
+    assert.match(collectFakeText(renderFormMediaList([{ kind: "image", url: "file:///etc/passwd", alt: "nope" }])), /Image unavailable/);
   } finally {
     globalThis.document = prevDoc;
   }

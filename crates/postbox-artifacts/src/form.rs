@@ -7,6 +7,8 @@ use postbox_core::Principal;
 use serde::{Deserialize, Serialize};
 
 use crate::ArtifactError;
+use crate::media::is_safe_image_src;
+pub use crate::media::is_safe_media_url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -261,33 +263,13 @@ pub fn is_unanswered(answer: Option<&serde_json::Value>) -> bool {
     }
 }
 
-/// Validate that a media URL uses only `http://`, `https://`, or a safe relative `/...` path.
-/// Rejects empty strings, control chars, protocol-relative `//` or `/\`, `javascript:`, `data:`, `file:`, etc.
-pub fn is_safe_media_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("//") || lower.starts_with("/\\") {
-        return false;
-    }
-    if lower.starts_with("https://") {
-        return trimmed.len() > "https://".len();
-    }
-    if lower.starts_with("http://") {
-        return trimmed.len() > "http://".len();
-    }
-    trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\")
-}
-
 fn validate_media_list(media: &[FormMedia], owner: &str) -> Result<(), ArtifactError> {
     for item in media {
         match item {
             FormMedia::Image { url, .. } => {
-                if !is_safe_media_url(url) {
+                if !is_safe_image_src(url) {
                     return Err(ArtifactError::Validation(format!(
-                        "form media image on `{owner}` has unsafe or empty url `{url}`"
+                        "form media image on `{owner}` has unsafe or empty url"
                     )));
                 }
             }
@@ -298,10 +280,10 @@ fn validate_media_list(media: &[FormMedia], owner: &str) -> Result<(), ArtifactE
                     )));
                 }
                 if let Some(poster_url) = poster
-                    && !is_safe_media_url(poster_url)
+                    && !is_safe_image_src(poster_url)
                 {
                     return Err(ArtifactError::Validation(format!(
-                        "form media video poster on `{owner}` has unsafe or empty url `{poster_url}`"
+                        "form media video poster on `{owner}` has unsafe or empty url"
                     )));
                 }
             }

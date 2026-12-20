@@ -18,6 +18,14 @@ const article = '#forum-stream .linked-post[data-message-id="post-0"]';
 const report = '.standalone-artifact-detail[data-artifact-id="solo"] .artifact-markdown';
 const row = '.thread-row[data-thread-id="review-0"]';
 const selected = id => `.forum-composer[data-thread-id="${id}"]`;
+const olderPayloads = {
+  form: { fields: [{ id: 'notes', type: 'text', label: 'Notes' }] },
+  markdown: {}, html: {}, diff: { files: [{ new_path: 'report.txt', hunks: [] }] },
+  gallery: { items: [{ id: 'picture', title: 'Picture', src: '/favicon-32.png' }] },
+  dashboard: { kpis: [{ label: 'Pictures', value: 6 }] },
+  motion: { fps: 24, tracks: [] }, card: { description: 'Earlier card' },
+};
+const older = kind => `.standalone-artifact-detail[data-artifact-id="old-${kind}"] .artifact-${kind}`;
 const hash = page => new URL(page.url()).hash;
 const paint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const visit = (page, target) => page.evaluate(value => new Promise(resolve => {
@@ -42,6 +50,13 @@ function fixture() {
     artifact: { id: 'form', title: 'Review', thread_id: null, kind: 'form', current_rev: 1, server_rev: 1 },
     revision: { rev: 1, payload: { fields: [{ id: 'notes', kind: 'text', label: 'Notes' }] } },
   };
+  for (const [kind, payload] of Object.entries(olderPayloads)) {
+    const id = `old-${kind}`;
+    data.artifacts[id] = {
+      artifact: { id, title: `Older ${kind}`, thread_id: first.id, kind, current_rev: 1, server_rev: 1 },
+      revision: { rev: 1, body_text: 'Older content', payload },
+    };
+  }
   return data;
 }
 
@@ -83,10 +98,10 @@ for (const [name, options] of [
   ['compact Mail', devices['iPhone 15']],
   ['split Mail', { ...devices['iPad Pro 11'], viewport: { width: 1024, height: 1366 } }],
 ]) {
-  function scenario(label, run) {
+  function scenario(label, run, serviceWorkers = 'block') {
     test(`${name}: ${label}`, async () => {
       const mock = await startUxMockServer(root, fixture());
-      const page = await browser.newPage({ ...options, serviceWorkers: 'block' });
+      const page = await browser.newPage({ ...options, serviceWorkers });
       page.setDefaultTimeout(4000);
       const errors = [], reads = [];
       page.on('pageerror', error => errors.push(error.message));
@@ -129,6 +144,91 @@ for (const [name, options] of [
     await page.locator('.standalone-back-btn').tap();
     await page.locator(row).waitFor();
     assert.equal(hash(page), '');
+  });
+
+  scenario('all older attachments open by ID without reading the parent thread', async ({ page, url, reads }) => {
+    const shell = await page.goto(url + post);
+    assert.match(await shell.headerValue('content-security-policy'), /frame-ancestors 'none'/);
+    await checkPost(page);
+    for (const kind of Object.keys(olderPayloads)) {
+      await visit(page, `#/artifact/old-${kind}`);
+      await page.locator(older(kind)).waitFor();
+      assert.equal(await page.getByRole('link', { name: 'Open thread' }).getAttribute('href'), '#/thread/review-0');
+      assert.equal(await page.locator('#forum-stream').count(), 0);
+    }
+    assert.deepEqual(reads, []);
+  }, 'allow'); // Playwright's worker-blocking shim cannot run inside the HTML reader's opaque sandbox.
+
+  scenario('a cold attachment can render before the list and survive reauthentication', async ({ page, url, reads }) => {
+    const gate = Promise.withResolvers();
+    await page.route('**/api/threads', async route => { await gate.promise; await route.continue(); });
+    const list = page.waitForRequest('**/api/threads');
+    try {
+      await page.goto(url + '?artifact=old-form');
+      await list;
+      await page.locator(older('form')).waitFor();
+    } finally {
+      gate.resolve();
+    }
+    const response = await (await list).response();
+    await response.finished();
+    await page.route('**/api/artifacts/old-card', route => route.fulfill({ status: 401, json: {} }), { times: 1 });
+    await visit(page, '#/artifact/old-card');
+    await page.locator('#auth-password-input').fill('test');
+    await page.locator('.auth-submit-btn').tap();
+    await page.locator(older('card')).waitFor();
+    assert.deepEqual(reads, []);
+    await page.goBack();
+    await page.locator(older('form')).waitFor();
+  });
+
+  scenario('a refreshed summary cannot swap an attachment before it opens', async ({ page, mock, url, reads }) => {
+    await page.goto(url + post);
+    await checkPost(page);
+    const delayed = await hold(page, '**/api/artifacts/review-1');
+    await visit(page, '#/artifact/review-1');
+    await delayed.request;
+    try {
+      await page.route('**/api/threads', route => {
+        const data = fixture();
+        data.threads[1].artifact_id = 'form';
+        data.threads[1].artifact_kind = 'form';
+        return route.fulfill({ json: data.threads });
+      });
+      const refreshed = page.waitForResponse('**/api/trash');
+      mock.emitSse('thread_updated', { thread_id: 'review-1', phase: 'inbox' });
+      await (await refreshed).finished();
+    } finally {
+      await delayed.release();
+    }
+    await page.locator('[data-artifact-id="review-1"] .artifact-markdown').waitFor();
+    assert.deepEqual(reads, []);
+  });
+
+  scenario('an unrelated ID cannot stand in for the requested attachment', async ({ page, url }) => {
+    await page.route('**/api/artifacts/old-card', route => route.fulfill({ json: {
+      id: 'old-card', artifact: { kind: 'card', thread_id: 'review-0' }, revision: { rev: 1 },
+    } }));
+    await page.goto(url + '#/artifact/old-card');
+    await page.locator('.notice-bar.is-error, .standalone-artifact-error').first().waitFor();
+    assert.equal(await page.locator('.artifact-card').count(), 0);
+  });
+
+  scenario('Back restores a pending artifact redirect and ignores its stale sign-in response', async ({ page, url }) => {
+    const pending = await hold(page, '**/api/artifacts/old-markdown', 401);
+    await page.goto(url + '?artifact=old-markdown');
+    await pending.request;
+    await page.locator('html[data-startup="ready"]').waitFor();
+    await visit(page, thread);
+    await page.locator(selected('review-1')).waitFor();
+    await page.goBack();
+    try {
+      await page.locator(older('markdown')).waitFor();
+    } finally {
+      await pending.release();
+    }
+    assert.equal(await page.locator('#auth-password-input').count(), 0);
+    assert.ok(await page.locator(older('markdown')).isVisible());
   });
 
   scenario('Back to a bare Mail address leaves the standalone report', async ({ page, url }) => {

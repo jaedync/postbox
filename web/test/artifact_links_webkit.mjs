@@ -1,0 +1,155 @@
+// cargo build -p postbox-cli && node --test web/test/artifact_links_webkit.mjs
+// The hub serves the embedded app. Rebuild the binary after editing web/.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import { join, resolve } from 'node:path';
+import { after, test } from 'node:test';
+import { loadPlaywright } from './ux_stability_gate.mjs';
+
+const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
+const binary = resolve(process.env.POSTBOX_BIN || join(target, 'debug/postbox'));
+assert.ok(existsSync(binary), 'Build postbox or set POSTBOX_BIN before running this test');
+mkdirSync(target, { recursive: true });
+const { webkit, devices } = await loadPlaywright();
+const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
+after(() => browser.close());
+
+// Two synthetic blue 3 by 2 pixel images. No external resources.
+const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAMAAACqqpYoAAAAA1BMVEUAAP+KeNJXAAAAC0lEQVQI12NggAAAAAgAAS8g3TEAAAAASUVORK5CYII=';
+const webp = 'data:image/webp;base64,UklGRjgAAABXRUJQVlA4ICwAAACQAQCdASoDAAIAAgA0JaACdLoAA5gA/vmTb/+QH/+QH/+QH/8gP+IXeyAwAA==';
+const sources = [webp, png, webp, png, webp, png];
+
+async function fixture(t) {
+  const dir = mkdtempSync(join(target, 'artifact-links-'));
+  const password = randomBytes(24).toString('hex');
+  const env = { HOME: dir, POSTBOX_ADMIN_PASSWORD: password };
+  let child;
+  t.after(async () => {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const boot = spawnSync(binary, ['--data-dir', dir, 'token', 'bootstrap', '--principal', 'owner', '--label', 'live-test'], { env, encoding: 'utf8' });
+  assert.equal(boot.status, 0, 'Failed to bootstrap the isolated hub');
+  const human = JSON.parse(boot.stdout).token;
+  const local = Object.values(networkInterfaces()).flat().find(net => net.internal && net.family === 'IPv4');
+  const socket = createServer().listen(0, local.address);
+  await once(socket, 'listening');
+  const addr = `${local.address}:${socket.address().port}`;
+  await new Promise((done, fail) => socket.close(err => err ? fail(err) : done()));
+  const origin = `http://${addr}`;
+  child = spawn(binary, ['serve', '--mode', 'hub', '--addr', addr, '--data-dir', dir], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const [banner] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
+  assert.ok(banner.toString().includes('listening (mode=hub) on ' + origin));
+  async function api(path, body, token = agent) {
+    const res = await fetch(origin + path, {
+      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000),
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.ok(res.ok, `${path} returned ${res.status}`);
+    return res.json();
+  }
+  const { token: agent } = await api('/api/tokens', { scope: 'agent', label: 'editor' }, human);
+  const { id } = await api('/api/threads', { slug: 'review', title: 'Review pictures' });
+  const command = `/api/threads/${id}/command`;
+  await api(command, { action: 'claim' });
+  const { artifact: gallery } = await api('/api/artifacts', {
+    title: 'Pictures', kind: 'gallery', thread_id: id,
+    payload: { items: sources.map((src, i) => ({ id: `item-${i}`, title: `Picture ${i}`, src })) },
+  });
+  const { artifact: form } = await api('/api/artifacts', {
+    title: 'Decision', kind: 'form', thread_id: id,
+    payload: { fields: [{ id: 'go', type: 'choice', label: 'Ready?', options: ['Yes', 'No'] }] },
+  });
+  await api(command, { action: 'ask_human' });
+  assert.equal((await api('/api/threads')).find(row => row.id === id).artifact_id, form.id);
+  return { origin, password, gallery, id };
+}
+
+async function checkGallery(page, gallery) {
+  const view = page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`);
+  await view.waitFor();
+  assert.equal(await page.locator('.postbox-form').count(), 0, 'the newer form is not the linked gallery');
+  assert.equal(await view.locator('svg, .image-unavailable').count(), 0, 'no placeholders');
+  const images = view.locator('img');
+  assert.equal(await images.count(), sources.length);
+  for (const image of await images.all()) await image.scrollIntoViewIfNeeded();
+  assert.deepEqual(await images.evaluateAll(async nodes => {
+    await Promise.all(nodes.map(img => img.decode()));
+    return nodes.map(img => [img.getAttribute('src'), img.naturalWidth, img.naturalHeight]);
+  }), sources.map(src => [src, 3, 2]));
+}
+
+for (const profile of ['iPhone 15', 'iPad Pro 11']) {
+  test(`${profile}: a gallery link survives sign-in, cold load, Back and a late list`, async t => {
+    const page = await browser.newPage({ ...devices[profile], serviceWorkers: 'block' });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    const { origin, password, gallery, id } = await fixture(t);
+    const errors = [], reads = [];
+    page.on('pageerror', err => errors.push(err.message));
+    await page.exposeFunction('recordCspViolation', directive => errors.push(`Blocked by ${directive}`));
+    await page.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', event => window.recordCspViolation(event.effectiveDirective));
+    });
+    page.on('request', req => {
+      if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(req.url());
+    });
+    await page.route(url => url.origin !== origin, route => route.abort());
+    const link = `${origin}/a/${gallery.id}`;
+    await page.goto(link);
+    try {
+      await page.locator('#password-input').fill(password);
+    } catch {
+      throw new Error('Could not fill the isolated sign-in form');
+    }
+    await page.getByRole('button', { name: 'Sign in' }).tap();
+    await checkGallery(page, gallery);
+    const response = await page.goto(link);
+    await checkGallery(page, gallery);
+    assert.deepEqual(reads, [], 'opening an attachment must not read a different request');
+    const csp = await response.headerValue('content-security-policy');
+    assert.deepEqual(csp.split(';').map(s => s.trim()).filter(s => s.includes('data:')), [
+      "img-src 'self' data: blob:", "font-src 'self' data:",
+    ]);
+
+    const visitGallery = () => page.evaluate(value => { location.hash = value; }, `#/artifact/${gallery.id}`);
+    const openThread = page.getByRole('link', { name: 'Open thread' });
+    assert.equal(await openThread.getAttribute('href'), `#/thread/${id}`);
+    await openThread.tap();
+    await page.locator('.postbox-form').waitFor();
+    await page.goBack();
+    await checkGallery(page, gallery);
+    await openThread.tap();
+    await page.locator('.postbox-form').waitFor();
+    await visitGallery();
+    await checkGallery(page, gallery);
+
+    // A Linux WebKit online event can request a second list. Hold every list until the hash visit finishes.
+    const gate = Promise.withResolvers();
+    await page.route('**/api/threads', async route => { await gate.promise; await route.continue(); });
+    const list = page.waitForRequest('**/api/threads');
+    let refreshed;
+    try {
+      await page.goto(origin);
+      await list;
+      await visitGallery();
+      await checkGallery(page, gallery);
+      refreshed = page.waitForResponse('**/api/trash');
+    } finally {
+      gate.resolve();
+    }
+    await refreshed;
+    await checkGallery(page, gallery);
+    assert.deepEqual(errors, []);
+  });
+}

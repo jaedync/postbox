@@ -345,18 +345,15 @@ function rememberMailFilter(filter) {
   }
 }
 
-function clearQueryDeepLinkFromUrl() {
+function clearQueryDeepLinkFromUrl(replacementHash) {
   try {
     const url = new URL(window.location.href);
     if (!url.searchParams.has("artifact")) return;
     url.searchParams.delete("artifact");
-    if (window.history && typeof window.history.replaceState === "function") {
-      const nextSearch = url.searchParams.toString();
-      const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
-      window.history.replaceState(null, "", nextUrl);
-    }
-  } catch {
-    // Ignore history restrictions in sandboxed or non-standard environments.
+    if (replacementHash) url.hash = replacementHash;
+    window.history.replaceState(window.history.state, "", url);
+  } catch (error) {
+    console.warn('Could not update the artifact URL.', error.name);
   }
 }
 
@@ -492,17 +489,8 @@ async function applyPendingDeepLink() {
     }
 
     if (target.kind === "artifact") {
-      const loadedThread =
-        state.threads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
-        state.trashedThreads.find((t) => t.artifact_id === target.id || t.artifact?.id === target.id) ||
-        null;
-      if (loadedThread) {
-        pendingDeepLink = null;
-        clearConsumedDeepLinkFromUrl();
-        openLinkedThread(loadedThread);
-        return;
-      }
-
+      // Back must fire hashchange for /a/ redirects even while this fetch is pending.
+      if (!window.location.hash) clearQueryDeepLinkFromUrl(`#/artifact/${target.id}`);
       let raw;
       try {
         raw = await api.getArtifact(target.id);
@@ -518,32 +506,11 @@ async function applyPendingDeepLink() {
         return;
       }
       if (pendingDeepLink !== target) return;
-      if (!raw) {
+      if ((raw?.artifact ?? raw)?.id !== target.id) {
         pendingDeepLink = null;
         clearConsumedDeepLinkFromUrl();
         dispatch({ type: "NOTICE_ERROR", text: "Artifact not found. It may have been deleted." });
         return;
-      }
-
-      const tid = raw?.artifact?.thread_id ?? raw?.thread_id ?? null;
-      if (tid) {
-        let thread = null;
-        try {
-          thread = await resolveThreadById(tid);
-        } catch (err) {
-          if (pendingDeepLink !== target) return;
-          if (err?.status === 401) {
-            dispatch({ type: "SYNC_AUTH_REQUIRED" });
-            return;
-          }
-        }
-        if (pendingDeepLink !== target) return;
-        if (thread) {
-          pendingDeepLink = null;
-          clearConsumedDeepLinkFromUrl();
-          openLinkedThread(thread);
-          return;
-        }
       }
 
       const requestId = ++artifactLoadSeq;
@@ -554,7 +521,7 @@ async function applyPendingDeepLink() {
       try {
         const normalized = await hydrateNormalizedArtifact(raw);
         if (!currentVisit()) return;
-        if (!normalized) {
+        if (normalized?.id !== target.id) {
           dispatch({
             type: "ARTIFACT_FAILED",
             id: target.id,
@@ -563,6 +530,19 @@ async function applyPendingDeepLink() {
             status: 404,
           });
           clearConsumedDeepLinkFromUrl();
+          return;
+        }
+        // A summary can change during hydration. Use the thread reader only if it can show
+        // this exact attachment now. Never replace a newer attachment in the shared cache.
+        const matches = thread => thread.id === normalized.thread_id && thread.artifact_id === target.id &&
+          (thread.artifact_rev == null || thread.artifact_rev === normalized.artifact_rev) &&
+          (thread.artifact_server_rev == null || thread.artifact_server_rev === normalized.server_rev);
+        const parent = state.threads.find(matches) || state.trashedThreads.find(matches);
+        if (parent) {
+          if (parent.artifact?.id !== target.id) {
+            dispatch({ type: "THREAD_UPSERT", thread: { ...parent, artifact: normalized } });
+          }
+          openLinkedThread(parent);
           return;
         }
         dispatch({ type: "ARTIFACT_LOADED", id: target.id, requestId, artifact: normalized });
@@ -2932,6 +2912,11 @@ function renderStandaloneArtifactView() {
   }
 
   const art = view.artifact;
+  if (validLinkId(art.thread_id)) {
+    const threadLink = el("a", "btn btn-quiet", "Open thread");
+    threadLink.href = `#/thread/${art.thread_id}`;
+    nav.append(threadLink);
+  }
   wrap.classList.toggle("has-decision", art.kind === "form");
 
   const header = el("header", "forum-header");
@@ -5105,5 +5090,7 @@ for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavB
 applyThemeAttribute();
 applyListWidthStyle();
 render();
+// A direct attachment link does not depend on the first page of thread summaries.
+if (pendingDeepLink?.kind === "artifact") void applyPendingDeepLink();
 void refreshThreads().finally(revealWorkspace);
 reconnectEvents();

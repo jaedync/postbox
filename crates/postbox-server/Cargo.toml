@@ -15,6 +15,7 @@ postbox-store = { path = "../postbox-store" }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
