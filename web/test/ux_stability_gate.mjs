@@ -105,7 +105,7 @@ function makeRichMockData() {
     },
   ];
 
-  // Add 14 more inbox threads so mobile and desktop lists scroll cleanly.
+  // Add 14 reports so the Artifacts list scrolls on mobile and desktop.
   for (let i = 3; i <= 16; i += 1) {
     threads.push({
       id: `t-ux-${i}`,
@@ -1193,8 +1193,9 @@ async function runProfile(browser, mock, profile) {
       navTapsToAgents,
     };
 
-    // --- Scenario 8 (mobile): Scroll Continuity across List -> Thread -> Back ---
+    // --- Scenario 8 (mobile): Scroll Continuity across Artifacts -> Thread -> Back ---
     if (profile.isMobile) {
+      await press(page.locator('[data-mail-filter="artifacts"]'));
       const targetScroll = 260;
       const beforeListScroll = await page.evaluate((y) => {
         const listEl = document.getElementById("list-content");
@@ -1206,11 +1207,12 @@ async function runProfile(browser, mock, profile) {
         return { container: "window", pos: window.scrollY };
       }, targetScroll);
       await page.waitForTimeout(180);
-      await press(page.locator('[data-thread-id="t-ux-5"] .thread-row-main'));
+      // The previous row straddles the scroll boundary. A tap must not scroll it into view.
+      await press(page.locator('[data-thread-id="t-ux-6"] .thread-row-main'));
       await page.waitForSelector(".thread-detail-title");
       await page.waitForTimeout(100);
       await press(page.locator("#mobile-back-btn"));
-      await page.waitForSelector('[data-thread-id="t-ux-5"]');
+      await page.waitForSelector('[data-thread-id="t-ux-6"]');
       await page.waitForTimeout(120);
       const afterBackScroll = await page.evaluate((container) => {
         if (container === "list-content") {
@@ -1223,12 +1225,7 @@ async function runProfile(browser, mock, profile) {
         afterPx: roundPx(afterBackScroll),
         deltaPx: roundPx(Math.abs(afterBackScroll - beforeListScroll.pos)),
       };
-      // Reset back to top so t-ux-1 is cleanly tapped
-      await page.evaluate(() => {
-        const listEl = document.getElementById("list-content");
-        if (listEl) listEl.scrollTop = 0;
-        window.scrollTo(0, 0);
-      });
+      await press(page.locator('[data-mail-filter="inbox"]'));
       await page.waitForTimeout(180);
     }
 

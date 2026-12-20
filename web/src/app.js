@@ -22,7 +22,7 @@ import { createProfilePhotos } from './profile-photos.js';
 import { createForumDelivery, destination } from './forum-delivery.js';
 import { createReceiptTracker } from './forum-receipts.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
-import { isPostAddress, leavesPost, nextPostLink, parsePostHash, permitsRead, postHref, revealPost } from './post-links.js';
+import { isPostAddress, leavesPost, nextPostLink, parsePostHash, permitsRead, postHref, revealPost, validLinkId } from './post-links.js';
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
 import { createPaletteController } from "./palette.js";
@@ -59,6 +59,8 @@ import {
   mapKeyToAction,
   parseDeepLinkLocation,
   parseHashDeepLink,
+  parseMailHash,
+  pendingArtifactRead,
   reduce,
   syncDisplayOf,
   viewportForWidth,
@@ -89,6 +91,7 @@ const RESIZE_KEY_STEP = 24;
 
 const MAIL_FILTER_LABELS = {
   inbox: "Inbox",
+  artifacts: "Artifacts",
   snoozed: "Snoozed",
   all: "All",
   trash: "Trash",
@@ -96,6 +99,7 @@ const MAIL_FILTER_LABELS = {
 
 const EMPTY_FILTER_MESSAGES = {
   inbox: "Inbox is clear.",
+  artifacts: "No artifacts yet.",
   snoozed: "No snoozed threads.",
   all: "No threads yet.",
   trash: "Trash is empty.",
@@ -281,6 +285,7 @@ const profilePhotos = demoMode ? null : createProfilePhotos(api);
 const keyGuard = createKeyGuard();
 
 let state = createInitialState({
+  mailFilter: parseMailHash(window.location.hash),
   viewportWidth: window.innerWidth,
   theme: readStoredTheme(),
   themePreset: readStoredThemePreset(),
@@ -318,6 +323,23 @@ function parseDeepLink() {
     return null;
   }
   return parseDeepLinkLocation(window.location.search, window.location.hash);
+}
+
+function unresolvedLink() {
+  return pendingDeepLink != null || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag);
+}
+
+function rememberMailFilter(filter) {
+  // Replace the current list address, never a post or a pending deep link.
+  const url = new URL(window.location.href);
+  if (url.hash && !parseMailHash(url.hash)) return;
+  url.hash = filter === 'inbox' ? '' : `#/mail/${filter}`;
+  if (url.href === window.location.href) return;
+  try {
+    window.history.replaceState(window.history.state, '', url);
+  } catch (error) {
+    console.warn('Could not save the Mail filter.', error.name);
+  }
 }
 
 function clearQueryDeepLinkFromUrl() {
@@ -610,6 +632,7 @@ const dom = {
   mobileTabAgentsBadge: document.getElementById("mobile-tab-agents-badge"),
   mobileTabSettingsDot: document.getElementById("mobile-tab-settings-dot"),
 
+  markArtifactsRead: document.getElementById('mark-artifacts-read'),
   headerPaletteBtn: document.getElementById("header-palette-btn"),
   headerSearchBtn: document.getElementById("header-search-btn"),
   syncBadge: document.getElementById("sync-status"),
@@ -791,9 +814,9 @@ function buildPaletteCommands() {
 
   // A checked set owns the action even when the keyboard cursor is elsewhere.
   const bulk = isBulkSelecting(state);
-  const active = postLink.tag === 'Missing' ? null : activeThreadOf(state);
+  const active = activeThreadOf(state);
   const ids = bulk ? [...state.selectedIds] : active && active.trashed_at == null ? [active.id] : [];
-  if (ids.length) {
+  if (!unresolvedLink() && ids.length) {
     const key = JSON.stringify([bulk, ...ids]);
     const subtitle = ids.length > 1 ? ids.length + ' selected threads' : state.threads.find(t => t.id === ids[0])?.title;
     cmds.push(
@@ -1076,6 +1099,11 @@ function dispatch(action) {
     clearConsumedDeepLinkFromUrl();
   }
 
+  const choseFilter = state.view.tag === 'Mail' && (action.type === 'NAVIGATE_MAIL' || action.type === 'NAVIGATE_BUCKET');
+  const changedList = prev.lastMailFilter !== state.lastMailFilter &&
+    (prev.view.tag === 'Search' || parseMailHash(window.location.hash));
+  if (choseFilter || changedList) rememberMailFilter(state.lastMailFilter);
+
   if (state.palette.tag === "Open") {
     if (!palette.isOpen()) {
       palette.open();
@@ -1223,7 +1251,7 @@ function markSelectedConversationRead() {
 }
 
 async function markActiveThreadRead(thread, conversation = null) {
-  if (startupPending() || pendingDeepLink || !thread || thread.trashed_at != null) return;
+  if (startupPending() || pendingDeepLink || !thread || thread.trashed_at != null || pendingArtifactRead(thread, state.artifactReads)) return;
   const msgs = Array.isArray(thread.messages) ? thread.messages : [];
   if (msgs.length < (thread.message_count || 0)) return;
   const lastId = msgs.at(-1)?.id;
@@ -1258,6 +1286,57 @@ async function markActiveThreadRead(thread, conversation = null) {
     readMarkedFor.delete(key);
     console.warn('Could not mark the visible post as read.', err?.status);
   }
+}
+
+const ARTIFACT_READ_ERROR = 'Could not mark all artifacts as read.';
+
+async function markAllArtifactsRead() {
+  if (startupPending() || unresolvedLink() || state.artifactReads.tag !== 'Idle') return;
+  if (state.notice.text === ARTIFACT_READ_ERROR) dispatch({ type: 'NOTICE_CLEAR' });
+  dispatch({ type: 'ARTIFACTS_READ_START' });
+  const batch = state.artifactReads;
+  if (batch.tag !== 'Saving') return;
+  const queue = batch.targets.values();
+  const saved = new Set();
+  let failed = false;
+  const stillPending = id => {
+    const latest = state.threads.find(t => t.id === id);
+    return state.artifactReads === batch && latest?.unread_for_human && pendingArtifactRead(latest, batch);
+  };
+  async function worker() {
+    for (const thread of queue) {
+      const { id } = thread;
+      if (!stillPending(id)) continue;
+      try {
+        // An empty POST reads through the server's latest post, which may have
+        // arrived after the tap. Bind each write to the original post count.
+        const count = thread.message_count ?? thread.messages?.length;
+        if (!validLinkId(id) || !Number.isSafeInteger(count) || count < 1) throw new Error('Invalid read target');
+        const messages = thread.messages?.length === count ? thread.messages : await api.listMessages(id);
+        if (!stillPending(id)) continue;
+        const last = messages[count - 1];
+        if (!validLinkId(last?.id) || (last.thread_id != null && last.thread_id !== id)) throw new Error('Invalid post');
+        const result = await api.markThreadRead(id, last.id);
+        if (state.artifactReads !== batch) return;
+        if (!Array.isArray(result?.reads) || (result.thread_id != null && result.thread_id !== id)) {
+          throw new Error('Invalid read receipt');
+        }
+        readMarkedFor.add(`${id}:${last.id}`);
+        saved.add(id);
+      } catch (error) {
+        if (state.artifactReads !== batch) return;
+        if (error?.status === 401) {
+          dispatch({ type: 'SYNC_AUTH_REQUIRED' });
+          return;
+        }
+        failed = true;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, batch.targets.size) }, worker));
+  if (state.artifactReads !== batch) return;
+  dispatch({ type: 'ARTIFACTS_READ_DONE', batch, saved });
+  if (failed) dispatch({ type: 'NOTICE_ERROR', text: ARTIFACT_READ_ERROR });
 }
 
 async function ensureThreadArtifact(threadId) {
@@ -1583,9 +1662,9 @@ async function refreshThreads({ withFleet = true } = {}) {
       return;
     }
     // The live update can beat both the snooze response and the row animation.
-    // Leave the visited inbox post before selection advances, not on a cold link.
+    // Leave the visited post before selection advances, not on a cold link.
     if (target && postLink.target === target && postLink.tag !== 'Waiting' &&
-        state.view.tag === 'Mail' && state.view.filter === 'inbox' &&
+        state.view.tag === 'Mail' && ['inbox', 'artifacts'].includes(state.view.filter) &&
         threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed')) leavePost();
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
@@ -1783,8 +1862,7 @@ function showCount(badge, count, context) {
   badge.title = count ? count + ' ' + context : '';
 }
 
-function renderSidebar() {
-  const requests = state.threads.filter(isRequest).length;
+function renderSidebar(counts) {
   const onlinePeers = state.peers.filter(peer => peer.status === 'online').length;
   const mailActive = state.view.tag === 'Mail' || state.view.tag === 'Thread';
   const agentsActive = state.view.tag === 'Agents';
@@ -1793,7 +1871,7 @@ function renderSidebar() {
     button.setAttribute('aria-current', active ? 'page' : 'false');
   }
   for (const badge of [dom.mailNavBadge, dom.mobileTabMailBadge]) {
-    showCount(badge, requests, requests === 1 ? 'request' : 'requests');
+    showCount(badge, counts.inbox, counts.inbox === 1 ? 'Inbox item' : 'Inbox items');
   }
   for (const badge of [dom.agentsNavBadge, dom.mobileTabAgentsBadge]) {
     showCount(badge, onlinePeers, 'online');
@@ -1883,6 +1961,10 @@ function ensureMailFilterBarNodes() {
     btn.dataset.mailFilter = filter;
     btn.setAttribute("role", "tab");
     const labelSpan = el("span", "mail-filter-label", MAIL_FILTER_LABELS[filter]);
+    if (filter === 'snoozed') {
+      btn.title = MAIL_FILTER_LABELS[filter];
+      btn.append(lineIcon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2'));
+    }
     const countSpan = el("span", "mail-filter-count");
     countSpan.hidden = true;
     btn.append(labelSpan, countSpan);
@@ -1904,7 +1986,7 @@ function ensureMailFilterBarNodes() {
   return filterBarNodes;
 }
 
-function renderMailFilterBar() {
+function renderMailFilterBar(counts) {
   if (!dom.mailFilterBar) return;
   const nodes = ensureMailFilterBarNodes();
   const isMailContext = state.sync.tag !== "AuthRequired" && state.view.tag === "Mail";
@@ -1915,26 +1997,20 @@ function renderMailFilterBar() {
     dom.listHeader.hidden = !isMailContext;
   }
   dom.mailFilterBar.hidden = !isMailContext || isSelecting;
+  dom.markArtifactsRead.hidden = !isMailContext || isSelecting || current !== 'artifacts' || !counts.artifacts;
+  dom.markArtifactsRead.disabled = unresolvedLink() || state.artifactReads.tag === 'Saving';
   if (!isMailContext) return;
 
-  const counts = mailFilterCounts(state.threads, state.trashedThreads);
   const list = visibleThreads(state);
 
   for (const filter of MAIL_FILTERS) {
     const entry = nodes.pills.get(filter);
     if (!entry) continue;
     const active = current === filter;
-    const count = filter === "snoozed" ? counts.snoozed : 0;
+    const count = filter === 'all' || filter === 'trash' ? 0 : counts[filter];
     entry.btn.classList.toggle("is-active", active);
     entry.btn.setAttribute("aria-selected", active ? "true" : "false");
-    if (count > 0) {
-      entry.countSpan.hidden = false;
-      const countStr = String(count);
-      if (entry.countSpan.textContent !== countStr) entry.countSpan.textContent = countStr;
-    } else {
-      entry.countSpan.hidden = true;
-      if (entry.countSpan.textContent !== "") entry.countSpan.textContent = "";
-    }
+    showCount(entry.countSpan, count, filter === 'artifacts' ? 'unread' : MAIL_FILTER_LABELS[filter]);
   }
 
   const showSelect = current !== "trash" && list.length > 0;
@@ -1959,6 +2035,7 @@ function renderHeader() {
     if (dom.mobileBackLabel) {
       const lbl = MAIL_FILTER_LABELS[filter] || "Mail";
       if (dom.mobileBackLabel.textContent !== lbl) dom.mobileBackLabel.textContent = lbl;
+      dom.mobileBackBtn.setAttribute('aria-label', `Back to ${lbl}`);
     }
   }
   if (dom.menuBtn) {
@@ -2210,7 +2287,7 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   const nextTitle = thread.title || "";
   setText(entry.titleEl, nextTitle);
 
-  const showUnread = Boolean(thread.unread_for_human && filter !== "trash");
+  const showUnread = Boolean(thread.unread_for_human && filter !== 'trash' && !pendingArtifactRead(thread, state.artifactReads));
   if (entry.unreadDot.hidden === showUnread) entry.unreadDot.hidden = !showUnread;
 
   const nextAge = formatAge(filter === "trash" ? thread.trashed_at : thread.updated_at);
@@ -2392,7 +2469,7 @@ function renderThreadList(filter) {
       threadRowMap.set(thread.id, entry);
     }
     const group = filter !== "inbox" ? null : idx === 0 && requests
-      ? ["Needs you", requests] : idx === requests ? ["Updates", list.length - requests] : null;
+      ? ["Needs you", requests] : idx === requests ? ["Messages", list.length - requests] : null;
     if (group && entry.heading.dataset.section !== group.join(":")) {
       entry.heading.dataset.section = group.join(":");
       entry.heading.replaceChildren(el("span", null, group[0]), el("span", "section-count", String(group[1])));
@@ -2901,7 +2978,7 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
   } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
     tagCls = "phase-tag phase-tag-human";
     tagText = "Waiting on you";
-  } else if (phase === "inbox" && deliveryInfo?.stage !== "waiting_human") {
+  } else if (phase === "inbox" && mailFilterOfThread(thread) === 'inbox' && deliveryInfo?.stage !== "waiting_human") {
     tagCls = "phase-tag phase-tag-human";
     tagText = "Inbox";
   } else if (phase === "working") {
@@ -4638,9 +4715,10 @@ function renderSettingsView() {
 }
 
 function render() {
-  renderSidebar();
+  const counts = mailFilterCounts(state.threads, state.trashedThreads, state.artifactReads);
+  renderSidebar(counts);
   renderHeader();
-  renderMailFilterBar();
+  renderMailFilterBar(counts);
 
   const wideStage = state.view.tag === "Agents" && state.sync.tag !== "AuthRequired";
   dom.mainContent.classList.toggle("is-wide-stage", wideStage);
@@ -4727,7 +4805,8 @@ dom.sidebar.addEventListener("keydown", event => {
 });
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
-dom.mailNavBtn?.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
+dom.markArtifactsRead.addEventListener('click', () => void markAllArtifactsRead());
+dom.mailNavBtn?.addEventListener('click', () => dispatch({ type: 'NAVIGATE_MAIL', filter: state.lastMailFilter }));
 dom.agentsNavBtn?.addEventListener("click", () => dispatch({ type: "OPEN_AGENTS" }));
 dom.mobileTabBar?.addEventListener("click", (e) => {
   const btn = e.target instanceof Element ? e.target.closest("[data-mobile-tab]") : null;
@@ -4836,8 +4915,7 @@ window.addEventListener("keydown", (e) => {
   });
 
   // A provisional selection is not the destination of the current link.
-  const unresolved = pendingDeepLink || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag);
-  if (unresolved && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
+  if (unresolvedLink() && ['TRASH_REQUEST', 'COMMAND_THREAD'].includes(action?.type)) return;
   if (action?.type === "TRASH_REQUEST") {
     const check = keyGuard.canRunDestructive({ repeat: e.repeat });
     if (!check.allowed) {
@@ -4885,6 +4963,12 @@ window.addEventListener("hashchange", () => {
   if (postLink.tag === 'Missing' && state.notice.text === POST_UNAVAILABLE) dispatch({ type: 'NOTICE_CLEAR' });
   leavePost(false);
   const hash = window.location.hash;
+  const filter = parseMailHash(hash);
+  if (filter) {
+    clearQueryDeepLinkFromUrl();
+    dispatch({ type: 'NAVIGATE_MAIL', filter });
+    return;
+  }
   if (isPostAddress(hash)) {
     clearQueryDeepLinkFromUrl();
     pendingDeepLink = parseDeepLink();

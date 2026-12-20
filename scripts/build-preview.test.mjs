@@ -26,7 +26,9 @@ test("fixture data: 8 requests and 32 reports, plus one answer in All", () => {
     assert.equal(threads.length, 41);
     assert.equal(requests.length, 8);
     assert.equal(reports.length, 32);
+    assert.equal(reports.filter(t => t.unread_for_human).length, 22);
     assert.ok(reports.every(t => t.artifact.kind === "markdown" && !t.delivery));
+    assert.ok(reports.every(t => t.message_count > 0 && !t.artifact.markdown.includes(t.messages.at(-1).body)));
     assert.ok(requests.every(t => t.artifact.kind === "form" && t.delivery.stage === "waiting_human"));
     for (const key of ["id", "slug", "title", "summary", "artifact_id", "updated_at"]) {
       assert.equal(new Set(threads.map(t => t[key])).size, threads.length, key);
@@ -232,6 +234,9 @@ test('keyboard selection moves focus and keeps the selected row on screen', asyn
   const page = await openPreview(t);
   await page.setViewportSize({width:1280, height:720});
   const rows = page.locator('.thread-row-main');
+  assert.equal(await rows.count(), 8);
+  await page.locator('[data-mail-filter=artifacts]').click();
+  assert.equal(await rows.count(), 32);
   await rows.first().focus();
   for (let i=1; i<=15; i++) {
     await page.keyboard.press('j');

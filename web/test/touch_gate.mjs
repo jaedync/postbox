@@ -47,14 +47,17 @@ export function makeTouchData() {
       id: `post-${j}`, author_handle: i === 0 && (j === 1 || j === 2) ? peers[j].handle : owner, via: "agent", body: `Run ${j}: ${summary} ${summary} ${summary}`, created_at: now - 800 + j, reactions: [],
     }));
     timelines[id] = { messages, participants, events: [], reads: [] };
-    artifacts[id] = {
+    // Keep a long mixed Inbox for the anchor checks: two review requests,
+    // followed by plain messages. Snoozed and trashed reports stay linked.
+    const linked = i < 2 || i >= nPeers;
+    if (linked) artifacts[id] = {
       artifact: { id, title, thread_id: id, kind: "markdown", current_rev: 1, server_rev: 1 },
       revision: { rev: 1, body_text: i === 0 ? reportBody() : summary },
     };
     return {
       id, title, summary, owner_handle: owner, participants, updated_at: now - 100 - i * 60,
-      artifact_id: id, artifact_kind: "markdown", message_count: messages.length,
-      record: { state: { phase: i < nPeers ? "inbox" : "snoozed" } },
+      ...(linked && { artifact_id: id, artifact_kind: 'markdown' }), message_count: messages.length,
+      record: { state: { phase: i < nPeers ? "inbox" : "snoozed" }, approval: { pending: i < 2 } },
     };
   });
   const trashedThreads = threads.splice(-2).map((t) => ({ ...t, trashed_at: now, purge_at: now + 86400 }));
@@ -162,6 +165,8 @@ async function run(browser, profile, out) {
       el.addEventListener("scroll", () => { window.lastScrollAt = performance.now(); });
     });
     metric.list = await page.evaluate(listMetrics);
+    assert.deepEqual(await page.locator('.queue-heading:visible > span:first-child').allTextContents(), ['Needs you', 'Messages']);
+    assert.equal(await page.locator('#nav-mail-badge').textContent(), String(nPeers));
     metric.list.titleContrast = await page.evaluate(contrast, narrow
       ? [".thread-row .thread-title", "#list-pane"]
       : [".thread-row.is-selected .thread-title", ".thread-row.is-selected > .thread-row-top-wrap"]);
@@ -454,7 +459,7 @@ async function run(browser, profile, out) {
         await page.waitForSelector(`.thread-detail[data-thread-id="review-${key}"]`);
       }
       if (promote) {
-        // A visible neighbor also moves to the head of Updates in this batch.
+        // A visible neighbor also moves to the head of Messages in this batch.
         check(await page.locator(`.thread-row[data-thread-id="${promote}"]`).evaluate(visibleAtCenter), "Neighbor not visible before burst");
         data.threads.find((t) => t.id === promote).updated_at = stamp + nPeers;
       }
@@ -467,7 +472,7 @@ async function run(browser, profile, out) {
         mock.emitSse("thread_updated", { thread_id: id, phase: "inbox" });
       }
       const expected = (batch + 2) * nPeers;
-      await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, expected - nPeers);
+      await page.waitForFunction((n) => Number(document.querySelector("#nav-mail-badge").textContent) === n, expected);
       if (narrow) await press("#mobile-back-btn");
       await page.waitForFunction((n) => document.querySelectorAll(".thread-row").length === n, expected);
       const shift = (await row.evaluate((el) => el.getBoundingClientRect().top)) - beforeY;
@@ -475,7 +480,7 @@ async function run(browser, profile, out) {
       check(Math.abs(shift) <= 1, `Thread burst displaced Mail row ${key} (${measurement})`);
       if (promote) {
         const newest = page.locator(".thread-row:not(.request-row)").first();
-        check(await newest.getAttribute("data-thread-id") === promote, "Neighbor did not move to the top of Updates");
+        check(await newest.getAttribute("data-thread-id") === promote, "Neighbor did not move to the top of Messages");
       }
     }
     await shot("rows");

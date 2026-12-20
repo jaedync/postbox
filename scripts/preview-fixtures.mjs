@@ -77,18 +77,21 @@ const reports = [
 
 function thread([agent, title, summary, detail, context, note], index, updated) {
   const form = Array.isArray(detail);
+  // Put the finding in a post so the report has a real read cursor.
+  if (!form) note = detail;
   const id = `sample-${index}`;
+  const unread = Boolean(note) && Number(index.split('-').at(-1)) % 3 !== 2;
   const artifact = {
     id: `item-${index}`, thread_id: id, title, author: agent, via: "agent", artifact_rev: 1, server_rev: 1,
     ...(form ? { kind: "form", description: summary, fields: detail, answers: {}, ...context }
-      : { kind: "markdown", markdown: `# ${title}\n\n${summary}\n\n${detail}`, comments: [] }),
+      : { kind: "markdown", markdown: `# ${title}\n\n${summary}`, comments: [] }),
   };
   return {
     id, title, summary, slug: title.toLowerCase().replace(/\W+/g, "-").replace(/-$/, ""),
     artifact, artifact_id: artifact.id, artifact_kind: artifact.kind, owner_handle: agent,
     record: { state: { phase: "inbox" }, approval: { pending: form, approved_by: null } },
     ...(form && { delivery: { stage: "waiting_human", artifact_id: artifact.id, updated_at: updated } }),
-    created_at: updated - 120, updated_at: updated, unread_for_human: index % 3 !== 2,
+    created_at: updated - 120, updated_at: updated, unread_for_human: unread,
     participants: [{ via: "agent", handle: agent }, { via: "human", handle: "owner" }],
     message_count: note ? 1 : 0, last_message_preview: note ?? null,
     messages: note ? [{ id: `note-${index}`, thread_id: id, via: "agent", author: agent, author_handle: agent,

@@ -65,7 +65,7 @@ export async function checkSelectionBar(view) {
 export async function checkFilterPositions(view) {
   const pills = view.locator('.mail-filter-pill');
   const frames = [];
-  for (const tab of ['inbox', 'all', 'snoozed', 'trash', 'inbox']) {
+  for (const tab of ['inbox', 'artifacts', 'all', 'snoozed', 'trash', 'inbox']) {
     await view.locator('[data-mail-filter="' + tab + '"]').click();
     frames.push(await pills.evaluateAll(items => items.map(item => {
       const box = item.getBoundingClientRect();
