@@ -1191,13 +1191,15 @@ async function hydrateNormalizedArtifact(raw) {
   let answersEnvelope = null;
   let revisions = Array.isArray(raw.revisions) ? raw.revisions : null;
 
-  if (!demoMode && artifactId) {
+  // The HTML reader displays only this rendering. Fetching its unused history
+  // would also make the hub parse and sanitize every historical document again.
+  if (!demoMode && artifactId && kind !== 'html') {
     const revPromise =
-      kind === "markdown" || kind === "html" || kind === "diff" || (raw.artifact?.current_rev || 1) > 1
+      kind === "markdown" || kind === "diff" || (raw.artifact?.current_rev || 1) > 1
         ? api.getArtifactRevisions(artifactId).catch(() => null)
         : Promise.resolve(null);
 
-    if (kind === "markdown" || kind === "html") {
+    if (kind === "markdown") {
       const [cRes, rRes] = await Promise.all([api.getArtifactComments(artifactId).catch(() => null), revPromise]);
       comments = Array.isArray(cRes?.comments) ? cRes.comments : [];
       if (Array.isArray(rRes?.revisions) && rRes.revisions.length > 0) revisions = rRes.revisions;
@@ -2644,7 +2646,7 @@ const ARTIFACT_KIND_LABELS = Object.freeze({
   motion: "Motion",
 });
 
-function renderArtifactNode(art, { artifactId, onUpdateArtifact, renderForm }) {
+function renderArtifactNode(art, { artifactId, onUpdateArtifact, onHtmlTitle, renderForm }) {
   if (!art) return null;
   const id = artifactId || art.id;
   const artifactRev = art.artifact_rev ?? art.rev;
@@ -2674,7 +2676,7 @@ function renderArtifactNode(art, { artifactId, onUpdateArtifact, renderForm }) {
   }
 
   if (art.kind === "html") {
-    return renderHtmlArtifact(art);
+    return renderHtmlArtifact(art, { onTitle: onHtmlTitle });
   }
 
   if (art.kind === "form") {
@@ -2942,7 +2944,8 @@ function renderStandaloneArtifactView() {
   byline.append(metaStrip);
 
   const toolbar = el("div", "thread-toolbar");
-  toolbar.append(el("h2", "thread-detail-title", art.title || art.slug || art.id));
+  const title = el("h2", "thread-detail-title", art.title || art.slug || art.id);
+  toolbar.append(title);
   header.append(byline, toolbar);
 
   const surface = el("div", "request-surface");
@@ -2951,6 +2954,7 @@ function renderStandaloneArtifactView() {
   const artifactSlot = el("div", "thread-artifact-slot");
   const artNode = renderArtifactNode(art, {
     artifactId: art.id,
+    onHtmlTitle: (text) => { title.textContent = text; },
     onUpdateArtifact: (updater) => {
       if (state.view.tag !== "Artifact" || state.view.id !== art.id || state.view.phase !== "Ready") return;
       dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: updater(state.view.artifact) });

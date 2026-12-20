@@ -1,7 +1,8 @@
 use postbox_artifacts::diff::parse_unified_diff;
 use postbox_artifacts::form::FormSchema;
 use postbox_artifacts::gallery::GalleryPayload;
-use postbox_artifacts::markdown::{render_markdown_safe, sanitize_html};
+use postbox_artifacts::html::sanitize_document;
+use postbox_artifacts::markdown::render_markdown_safe;
 use postbox_artifacts::scanner::{FindingTier, PublishScanner, ScanDecision, ScanFinding};
 use postbox_artifacts::structured::{
     render_card_html, CardMetadata, DashboardPayload, MotionPayload,
@@ -68,7 +69,7 @@ fn prepare_html(
             ArtifactError::Validation("html artifact requires non-empty body".into()).into(),
         );
     }
-    let clean = sanitize_html(&raw_body);
+    let clean = sanitize_document(&raw_body);
     Ok(PreparedContent {
         fts_body: clean.clone(),
         body_text: raw_body,

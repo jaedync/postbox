@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ammonia = "4.2.6"
 base64 = "0.22.1"
+cssparser = "0.38.0"
 postbox-core = { path = "../postbox-core" }
 regex = "1.13.2"
+scraper = { version = "0.29.0", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

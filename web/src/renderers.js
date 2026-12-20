@@ -1808,65 +1808,159 @@ export function renderDashboardArtifact(artifact) {
   return root;
 }
 
-const HTML_IFRAME_CSP =
-  "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src https: http: data:;";
+const HTML_IFRAME_CSP = "default-src 'none'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
+const HTML_VIEW = Object.freeze({ READER: 'reader', FULL: 'full' });
+const MAX_READER_HEIGHT = 12000;
 
-function stripUnsafeHtmlWrappers(source) {
-  let cleaned = String(source || "");
-  let prev;
-  // Strip comments and document/meta/base tags iteratively so untrusted HTML
-  // cannot precede or neutralize the injected CSP <meta> inside <head>.
-  do {
-    prev = cleaned;
-    cleaned = cleaned
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<!doctype\b[^>]*>/gi, "")
-      .replace(/<\/?(?:html|head|body)\b[^>]*>/gi, "")
-      .replace(/<(?:meta|base)\b[^>]*>/gi, "");
-  } while (cleaned !== prev);
-  return cleaned;
+export function buildSandboxedHtmlSrcdoc(rendered, theme = globalThis.document?.documentElement?.dataset?.theme) {
+  const source = String(rendered ?? '');
+  const policy = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${HTML_IFRAME_CSP}">`;
+  // Only the server's canonical prefix can precede the CSP. Never search arbitrary
+  // HTML for a <head> token: it could be inside a comment, attribute or stylesheet.
+  const prefix = source.match(/^[\t\n\f\r ]*<!doctype html>[\t\n\f\r ]*<html(?: (?:id|class|style|lang|dir|role|title|hidden|tabindex|width|height|(?:aria|data)-[\w.:-]*)="[^"<>]*")*>[\t\n\f\r ]*<head>/i)?.[0];
+  if (prefix) return prefix + policy + source.slice(prefix.length);
+
+  // Legacy or malformed wrappers are not fragments. Fail closed instead of trying
+  // to sanitize HTML again with string replacements in the browser.
+  const fragment = /<(?:!|\/?(?:html|head|body|meta|base|link)\b)/i.test(source) ? '' : source;
+  const scheme = theme === 'dark' || theme === 'light' ? theme : 'light dark';
+  const base = `<style>:root{color-scheme:${scheme};font-family:system-ui,sans-serif;overflow-wrap:anywhere}img,svg{max-width:100%}</style>`;
+  return `<!DOCTYPE html><html lang="en"><head>${policy}${base}</head><body>${fragment}</body></html>`;
 }
 
-function buildSandboxedHtmlSrcdoc(htmlBody, themeMode) {
-  const safeBody = stripUnsafeHtmlWrappers(htmlBody);
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${HTML_IFRAME_CSP}">`;
-  const resolvedTheme =
-    themeMode === "dark" || themeMode === "light"
-      ? themeMode
-      : document?.documentElement?.dataset?.theme || "";
-  const themeCss =
-    resolvedTheme === "dark"
-      ? ":root{color-scheme:dark;}html,body{color:#ece9e2;background:#1c1e1d;}"
-      : resolvedTheme === "light"
-        ? ":root{color-scheme:light;}html,body{color:#1c1e1d;background:#fffefa;}"
-        : ":root{color-scheme:light dark;}html,body{color:#1c1e1d;background:#fffefa;}@media(prefers-color-scheme:dark){html,body{color:#ece9e2;background:#1c1e1d;}}";
-  const baseStyle = [
-    "<style>",
-    themeCss,
-    "html,body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.6;overflow-wrap:anywhere;}",
-    "img,svg,video,table,pre{max-width:100%;}",
-    "pre{overflow-x:auto;padding:12px;border-radius:8px;background:rgba(128,128,128,0.12);}",
-    "table{border-collapse:collapse;width:100%;}",
-    "th,td{padding:6px 10px;border:1px solid rgba(128,128,128,0.3);text-align:left;}",
-    "</style>",
-  ].join("");
-
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">${cspMeta}${baseStyle}</head><body>${safeBody}</body></html>`;
-}
-
-// 6. Sandboxed HTML artifact (zero scripts, opaque origin, restrictive CSP)
-export function renderHtmlArtifact(artifact, { theme } = {}) {
-  const root = makeEl("section", "artifact artifact-html");
-  const frame = document.createElement("iframe");
-  frame.className = "html-artifact-frame";
-  frame.setAttribute("sandbox", "");
-  frame.setAttribute("referrerpolicy", "no-referrer");
-  frame.setAttribute("title", String(artifact?.title || "HTML artifact"));
-  frame.setAttribute(
-    "srcdoc",
-    buildSandboxedHtmlSrcdoc(artifact?.html ?? artifact?.markdown ?? "", theme),
-  );
-  root.append(frame);
+// 6. The same iframe stays mounted in the reader and in the modal top layer.
+export function renderHtmlArtifact(artifact, { theme, onTitle } = {}) {
+  const root = makeEl('dialog', 'artifact artifact-html');
+  root.setAttribute('open', '');
+  const toolbar = makeEl('div', 'html-artifact-toolbar');
+  const title = makeEl('strong', 'html-artifact-title', artifact.title || 'HTML artifact');
+  const toggle = makeEl('button', 'btn btn-quiet', 'Open full view');
+  toggle.type = 'button';
+  toolbar.append(title, toggle);
+  const frame = makeEl('iframe', 'html-artifact-frame');
+  // Same origin lets the parent measure layout. Never grant scripts: the sandbox
+  // also denies forms, popups and top navigation. CSP independently denies scripts.
+  frame.setAttribute('sandbox', 'allow-same-origin');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.setAttribute('title', title.textContent);
+  root.setAttribute('aria-label', title.textContent);
+  let view = { tag: HTML_VIEW.READER };
+  let observer;
+  let pending = 0;
+  function measure() {
+    if (pending || view.tag !== HTML_VIEW.READER) return;
+    pending = requestAnimationFrame(() => {
+      pending = 0;
+      if (!frame.isConnected || view.tag !== HTML_VIEW.READER || !frame.contentDocument?.body) return;
+      // Measure from a stable viewport each time, so 100vh layouts cannot grow on
+      // every observation and a collapsed disclosure can shrink the frame again.
+      // Keep the parent's scroll range intact during the temporary shrink.
+      root.style.minHeight = `${root.offsetHeight}px`;
+      frame.style.removeProperty('height');
+      const { documentElement: page, body } = frame.contentDocument;
+      // scrollHeight includes the viewport even if a short document does not fill it.
+      const height = page.scrollHeight > page.clientHeight || !page.offsetHeight
+        ? page.scrollHeight : Math.max(page.offsetHeight, body.offsetTop + body.scrollHeight);
+      frame.style.height = `${Math.min(height, MAX_READER_HEIGHT)}px`;
+      root.style.removeProperty('min-height');
+    });
+  }
+  // WebKit also blocks parent-installed key handlers in the scriptless document.
+  // Return focus after a background tap, but never steal it from a native control.
+  function restoreFocus() {
+    requestAnimationFrame(() => {
+      const doc = frame.contentDocument;
+      if (view.tag === HTML_VIEW.FULL && document.activeElement === frame && doc?.activeElement === doc?.body) {
+        toggle.focus({ preventScroll: true });
+      }
+    });
+  }
+  const back = () => transition('back');
+  /** @param {'open' | 'close' | 'back' | 'detach'} event */
+  function transition(event) {
+    if (view.tag === HTML_VIEW.READER && event === 'open') {
+      root.close();
+      root.showModal();
+      toggle.textContent = 'Close full view';
+      window.addEventListener('blur', restoreFocus);
+      let entry = null;
+      try {
+        const key = window.navigation?.currentEntry?.key;
+        history.pushState({ ...history.state, htmlFullView: true }, '');
+        entry = { key };
+        window.addEventListener('popstate', back, { once: true });
+      } catch (error) {
+        console.warn('Browser history is unavailable for full view.', error.name);
+      }
+      view = { tag: HTML_VIEW.FULL, entry };
+    } else if (view.tag === HTML_VIEW.FULL && event !== 'open') {
+      window.removeEventListener('popstate', back);
+      window.removeEventListener('blur', restoreFocus);
+      // Local links can add iframe history. Use the exact parent entry, never
+      // history.length (which includes forward entries and can overshoot the app).
+      if (event !== 'back' && view.entry && history.state?.htmlFullView) {
+        if (view.entry.key) {
+          window.navigation.traverseTo(view.entry.key).finished.catch(error => {
+            console.warn('Could not return to the reader history entry.', error.name);
+          });
+        } else history.back();
+      }
+      view = { tag: HTML_VIEW.READER };
+      if (event === 'detach') return;
+      root.close();
+      root.show();
+      toggle.textContent = 'Open full view';
+      measure();
+    } else return;
+    toggle.focus({ preventScroll: true });
+  }
+  function keydown(event) {
+    if (view.tag !== HTML_VIEW.FULL) return;
+    event.stopPropagation(); // No Mail shortcuts behind the modal.
+    if (event.key === 'Escape' || event.key === 'BrowserBack') {
+      event.preventDefault();
+      transition('close');
+    }
+  }
+  toggle.addEventListener('click', () => transition(view.tag === HTML_VIEW.FULL ? 'close' : 'open'));
+  root.addEventListener('cancel', event => { event.preventDefault(); transition('close'); });
+  root.addEventListener('keydown', keydown);
+  frame.addEventListener('load', () => {
+    observer?.disconnect();
+    const doc = frame.contentDocument;
+    if (!doc?.body) return;
+    if (doc.title) {
+      title.textContent = doc.title;
+      frame.setAttribute('title', doc.title);
+      root.setAttribute('aria-label', doc.title);
+      onTitle?.(doc.title);
+    }
+    // Bare fragments on links resolve against the embedding URL in WebKit. Pin
+    // them to this document before enabling interaction. No frame scripts needed.
+    for (const link of doc.querySelectorAll('a')) {
+      const href = link.getAttribute('href') || link.getAttribute('xlink:href');
+      link.removeAttribute('xlink:href');
+      link.removeAttribute('target');
+      if (href?.startsWith('#')) link.setAttribute('href', `about:srcdoc${href}`);
+      else link.removeAttribute('href');
+    }
+    frame.inert = false;
+    observer = new ResizeObserver(() => {
+      if (!frame.isConnected) {
+        observer.disconnect();
+        transition('detach');
+      } else measure();
+    });
+    observer.observe(document.documentElement); // Host height can change without a width change.
+    observer.observe(frame);
+    observer.observe(doc.body);
+    observer.observe(doc.documentElement);
+    doc.fonts.ready.then(measure);
+    measure();
+  });
+  frame.inert = true;
+  frame.setAttribute('srcdoc', buildSandboxedHtmlSrcdoc(artifact.html, theme));
+  root.append(toolbar, frame);
   return root;
 }
 

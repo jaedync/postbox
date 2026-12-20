@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 
 import {
   applyDiffDecision,
+  buildSandboxedHtmlSrcdoc,
   formatConfirmStatement,
   formatMessageBody,
   paginateGallery,
@@ -744,6 +745,27 @@ test("a saved answer is read-only with one live delivery status and an explicit 
   }
 });
 
+test("HTML documents keep their own head, body, title, styles and SVG behind the frame CSP", () => {
+  const head = '<title>Board &amp; map</title><style>body{margin:0}nav > a{color:green}</style>';
+  const body = '<body class="layout"><svg viewBox="0 0 20 20"><title>Map</title></svg><table><tr><td>1</td></tr></table></body>';
+  const doc = buildSandboxedHtmlSrcdoc(`<!DOCTYPE html><html lang="fr" data-state="a"><head>${head}</head>${body}</html>`, 'dark');
+  assert.match(doc, /^<!DOCTYPE html><html lang="fr" data-state="a"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"/);
+  for (const directive of ["default-src 'none'", "script-src 'none'", "base-uri 'none'", "form-action 'none'", "style-src 'unsafe-inline'", "img-src data:;", "font-src data:;"]) {
+    assert.ok(doc.includes(directive), directive);
+  }
+  assert.ok(doc.endsWith(`${head}</head>${body}</html>`), doc);
+  assert.doesNotMatch(doc, /padding:|color-scheme|th,td|https?:/);
+  assert.equal((doc.match(/<style>/g) || []).length, 1);
+  assert.equal((doc.match(/<title>Board/g) || []).length, 1);
+  const compact = buildSandboxedHtmlSrcdoc(`<!doctype html>\n<html>\n<head>${head}</head>${body}</html>`);
+  assert.ok(compact.endsWith(`${head}</head>${body}</html>`));
+  assert.doesNotMatch(compact, /color-scheme|padding:|th,td/);
+  const fragment = buildSandboxedHtmlSrcdoc('<p>Hello</p>', 'light');
+  assert.match(fragment, /<style>.*color-scheme:light/);
+  assert.match(fragment, /<body><p>Hello<\/p><\/body>/);
+  assert.doesNotMatch(fragment, /th,td|padding:16px/);
+});
+
 test("renderHtmlArtifact, renderCardArtifact, renderMotionArtifact, and renderDashboardArtifact render safely without innerHTML", async () => {
   const mod = await import("../src/renderers.js");
   assert.equal(typeof mod.renderHtmlArtifact, "function");
@@ -763,7 +785,8 @@ test("renderHtmlArtifact, renderCardArtifact, renderMotionArtifact, and renderDa
     const htmlTree = walkFake(htmlNode);
     const iframe = htmlTree.find((n) => n.tagName === "IFRAME");
     assert.ok(iframe, "HTML artifact must render inside a sandboxed iframe");
-    assert.equal(iframe.attributes.get("sandbox"), "", "iframe sandbox must disallow scripts and same-origin");
+    assert.equal(iframe.attributes.get("sandbox"), "allow-same-origin", "measurement only; never allow scripts, forms, popups or top navigation");
+    assert.ok(htmlTree.some(node => node.tagName === 'BUTTON' && node.textContent === 'Open full view'));
     assert.equal(iframe.attributes.get("referrerpolicy"), "no-referrer");
     const srcdoc = iframe.attributes.get("srcdoc") || "";
     assert.ok(srcdoc.includes("default-src 'none'"), "srcdoc must include restrictive CSP");

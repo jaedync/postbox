@@ -813,6 +813,14 @@ test("demo mode supports password login/change lifecycle, delivery stage update,
   assert.equal(submitted.delivery.stage, "sent");
 });
 
+test("HTML never falls back to the raw source when the server rendering is absent", () => {
+  const artifact = normalizeArtifact({
+    artifact: { id: 'missing', title: 'No rendering', kind: 'html' },
+    revision: { rev: 1, body_text: '<meta http-equiv="refresh"><script>marker()</script>' },
+  });
+  assert.equal(artifact.html, '');
+});
+
 test("normalizeArtifact preserves html, card, motion, dashboard tables/series, and timestamps; getThread fetches single threads", async () => {
   const htmlArt = normalizeArtifact({
     artifact: {

@@ -13,6 +13,7 @@ pub mod diff;
 pub mod exif;
 pub mod form;
 pub mod gallery;
+pub mod html;
 pub mod markdown;
 mod media;
 pub mod scanner;
