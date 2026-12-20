@@ -18,6 +18,7 @@ pub const UI_VERSION_HEADER: HeaderName = HeaderName::from_static("x-postbox-ui-
 const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const WORKSPACE_CSP: &str = include_str!("../../../web/workspace.csp");
 const LANDING_HTML: &str = include_str!("../../../web/landing.html");
 const FIRST_PAINT_JS: &str = include_str!("../../../web/first-paint.js");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
@@ -66,6 +67,7 @@ pub fn ui_version() -> &'static str {
         let mut combined = Vec::with_capacity(256 * 1024);
         for chunk in [
             INDEX_HTML,
+            WORKSPACE_CSP,
             LANDING_HTML,
             FIRST_PAINT_JS,
             STYLES_CSS,
@@ -105,11 +107,17 @@ pub fn ui_version() -> &'static str {
     })
 }
 
+// The browser normalizes CRLF before it checks the script hash.
+fn first_paint_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| FIRST_PAINT_JS.replace("\r\n", "\n"))
+}
+
 // Resolve the saved appearance before the first network-dependent style or module.
 fn with_first_paint(html: &str) -> String {
     html.replace(
         r#"<script src="./first-paint.js"></script>"#,
-        &format!("<script>{FIRST_PAINT_JS}</script>"),
+        &format!("<script>{}</script>", first_paint_script()),
     )
 }
 
@@ -254,13 +262,9 @@ fn workspace_csp() -> &'static HeaderValue {
     static CSP: OnceLock<HeaderValue> = OnceLock::new();
     CSP.get_or_init(|| {
         // Allow only the embedded first-paint script inline. Profile photos use blob URLs.
-        let script = FIRST_PAINT_JS.replace("\r\n", "\n");
-        let hash = Base64::encode_string(&Sha256::digest(script.as_bytes()));
-        HeaderValue::from_str(&format!(
-            "default-src 'self'; script-src 'self' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; \
-             img-src 'self' http: https: blob: data:; media-src 'self' http: https:; object-src 'none'; base-uri 'none'"
-        ))
-        .expect("static policy and a base64 digest are valid header characters")
+        let hash = Base64::encode_string(&Sha256::digest(first_paint_script().as_bytes()));
+        HeaderValue::from_str(&WORKSPACE_CSP.trim().replace("__FIRST_PAINT_HASH__", &hash))
+            .expect("static policy and a base64 digest are valid header characters")
     })
 }
 
@@ -662,6 +666,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_csp_matches_the_served_first_paint_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let response = crate::router(AppState::new(store))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        let (_, script) = html.split_once("<script>").unwrap();
+        let (script, _) = script.split_once("</script>").unwrap();
+        let hash = Base64::encode_string(&Sha256::digest(script.as_bytes()));
+        assert_eq!(
+            parts.headers[header::CONTENT_SECURITY_POLICY],
+            format!(
+                "default-src 'self'; script-src 'self' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; \
+                 img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self'; \
+                 manifest-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; \
+                 form-action 'self'; frame-ancestors 'none'"
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn embedded_fonts_and_shell_cache_headers_are_served() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
@@ -673,17 +702,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx.status(), StatusCode::OK);
-        let csp = idx.headers()[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap();
-        assert!(csp.contains("default-src 'self'"));
-        assert_eq!(
-            csp.split(';')
-                .map(str::trim)
-                .filter(|rule| rule.contains("data:"))
-                .collect::<Vec<_>>(),
-            ["img-src 'self' http: https: blob: data:"]
-        );
         assert_eq!(
             idx.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-cache"

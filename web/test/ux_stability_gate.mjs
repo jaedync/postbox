@@ -20,6 +20,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { applyWorkspaceCsp } from './workspace_csp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -772,6 +773,7 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
           return;
         }
         const ext = path.extname(filePath).toLowerCase();
+        applyWorkspaceCsp(res, relPath);
         res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
         res.end(content);
       });

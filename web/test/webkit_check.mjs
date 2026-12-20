@@ -17,6 +17,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { applyWorkspaceCsp } from './workspace_csp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -65,6 +66,7 @@ function startStaticServer(rootDir) {
       }
       if (relPath === "/") relPath = "/index.html";
       const filePath = path.resolve(rootDir, `.${relPath}`);
+      applyWorkspaceCsp(res, relPath);
       if (!filePath.startsWith(rootDir)) {
         res.writeHead(403);
         res.end("Forbidden");
@@ -388,6 +390,7 @@ function startLiveMockServer(rootDir) {
       }
       if (relPath === "/") relPath = "/index.html";
       const filePath = path.resolve(rootDir, `.${relPath}`);
+      applyWorkspaceCsp(res, relPath);
       fs.readFile(filePath, (err, data) => {
         if (err) {
           res.writeHead(404);
@@ -1460,6 +1463,7 @@ function startFormPauseMockServer(rootDir) {
       }
       if (relPath === "/") relPath = "/index.html";
       const filePath = path.resolve(rootDir, `.${relPath}`);
+      applyWorkspaceCsp(res, relPath);
       fs.readFile(filePath, (err, content) => {
         if (err) {
           res.writeHead(404);
