@@ -2054,6 +2054,7 @@ export function createApiClient({
         onOffline?.("EventSource unavailable");
         const noop = () => {};
         noop.retryNow = () => {};
+        noop.isStable = () => false;
         return noop;
       }
 
@@ -2130,24 +2131,26 @@ export function createApiClient({
             if (prev.tag !== 'Connecting') return;
             lastFrameAt = Date.now();
             cursor++;
-            const open = { tag: 'Open', source: prev.source };
+            const open = { tag: 'Open', source: prev.source, phase: safeStableMs ? 'Probing' : 'Due' };
             connection = open;
-            if (safeStableMs === 0) failures = 0;
-            // Stable needs a frame after the dwell (the hub beats at connect, so an
-            // early beat proves nothing) or an application event.
-            else open.timer = setTimeout(() => {
-              if (connection === open) open.stableDue = true;
-            }, safeStableMs);
+            // Zero dwell skips the timer, not the need for a second heartbeat.
+            if (safeStableMs) open.timer = setTimeout(() => transition('Due', open), safeStableMs);
             // After repeated flaps, wait for a stable stream or a domain event.
             if (failures < 2) onLive?.(cursor, { opened: true, reconnected: attempts > 1 });
             return;
           }
-          case 'Stable':
-            if (prev.tag !== 'Open') return;
-            if (failures >= 2) onLive?.(cursor, { opened: true, reconnected: true });
+          case 'Due':
+            if (prev === data && prev.phase === 'Probing') prev.phase = 'Due';
+            return;
+          case 'Stable': {
+            if (prev.tag !== 'Open' || prev.phase === 'Stable') return;
+            const recovering = failures >= 2;
+            prev.phase = 'Stable';
             failures = 0;
             clearTimeout(prev.timer);
+            if (recovering) onLive?.(cursor, { opened: true, reconnected: true });
             return;
+          }
           default: throw new Error('Unknown connection transition');
         }
         release(prev);
@@ -2188,7 +2191,7 @@ export function createApiClient({
             // The hub beats once at connect, even on a stream that then dies. Only a
             // later beat after the dwell proves the stream.
             connection.beats = (connection.beats || 0) + 1;
-            if (connection.stableDue && connection.beats >= 2) transition('Stable');
+            if (connection.phase === 'Due' && connection.beats >= 2) transition('Stable');
             return;
           }
           let payload;
@@ -2227,6 +2230,7 @@ export function createApiClient({
       unsubscribe.retry = () => transition('Retry');
       unsubscribe.offline = () => transition('Failed', 'Browser offline');
       unsubscribe.isOpen = () => connection.tag === 'Open';
+      unsubscribe.isStable = () => connection.tag === 'Open' && connection.phase === 'Stable';
       return unsubscribe;
     },
   };

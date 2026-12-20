@@ -273,6 +273,34 @@ test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in
   assert.equal(lists, 1);
 });
 
+test('a successful list refresh cannot make a flapping stream Live', async t => {
+  const h = await hub(t);
+  const page = await controlledPage(t, h, true);
+  await page.goto(h.origin);
+  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+  for (let i = 0; i < 3; i++) {
+    await page.evaluate(i => {
+      const source = window.sources[i];
+      if (i) source.onopen();
+      source.dispatchEvent(new MessageEvent('heartbeat'));
+      source.onerror();
+    }, i);
+    await page.waitForFunction(n => window.sources.length === n, i + 2);
+  }
+  await page.evaluate(() => {
+    window.sources[3].onopen();
+    window.sources[3].dispatchEvent(new MessageEvent('heartbeat'));
+  });
+  const status = () => page.locator('#sync-status').getAttribute('data-sync');
+  assert.equal(await status(), 'offline');
+  const refreshed = page.waitForResponse('**/api/trash');
+  await page.evaluate(() => window.restorePage());
+  await (await refreshed).finished();
+  assert.equal(await status(), 'offline', 'HTTP success does not prove the stream');
+  await page.evaluate(() => window.sources[3].update());
+  assert.equal(await status(), 'live');
+});
+
 test('a restored offline page keeps its connecting stream when HTTP finishes first', async t => {
   const h = await hub(t);
   const page = await controlledPage(t, h, true);

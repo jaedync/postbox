@@ -446,7 +446,10 @@ test("subscribeEvents replaces a stream that goes silent and reports it as a rec
   sources[1].onopen();
   assert.deepEqual(live, [false, true], "the replacement counts as a reconnect, so the app refreshes");
 
-  // A stream that never opens is replaced too, and its successor still reports a reconnect.
+  // The replacement proves that it recovered before the next isolated failure.
+  sources[1].emit("heartbeat");
+  sources[1].emit("heartbeat");
+  assert.ok(unsub.isStable());
   for (let waited = 0; sources.length < 3 && waited < 400; waited += 5) {
     await new Promise((r) => setTimeout(r, 5));
   }

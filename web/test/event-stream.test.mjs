@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createApiClient } from '../src/api.js';
 
 // Observe resource ownership, including abandoned timers, without waiting for real deadlines.
-function setup(t) {
+function setup(t, stableAfterMs = 300) {
   let now = 0, id = 0;
   const timers = new Map();
   t.mock.method(Date, 'now', () => now);
@@ -26,7 +26,7 @@ function setup(t) {
     }
     now = until;
   }
-  const tickets = [], sources = [], live = [], events = [], auth = [];
+  const tickets = [], sources = [], live = [], events = [], auth = [], offline = [];
   const api = createApiClient({
     fetchImpl: (_, { signal }) => new Promise(resolve => {
       // Allow late completions even when the signal has fired.
@@ -44,12 +44,12 @@ function setup(t) {
     },
   });
   const stop = api.subscribeEvents({
-    retryBaseMs: 100, stableAfterMs: 300,
+    retryBaseMs: 100, stableAfterMs, onOffline: reason => offline.push(reason),
     onAuthRequired: reason => auth.push(reason), onLive: cursor => live.push(cursor),
     onEvent: (_, type) => events.push(type),
   });
   t.after(stop);
-  return { advance, timers, tickets, sources, stop, auth, live, events };
+  return { advance, timers, tickets, sources, stop, auth, live, events, offline };
 }
 const drain = () => new Promise(resolve => setImmediate(resolve));
 
@@ -95,6 +95,52 @@ test('resume does not replace an active attempt, and old callbacks cannot revive
   assert.deepEqual(events, []);
   assert.deepEqual(live, [1]);
   assert.equal(stop.isOpen(), false);
+});
+
+test('only a second beat after the dwell or an application event proves the open stream', async t => {
+  const { tickets, sources, stop, advance, timers } = setup(t);
+  tickets[0].finish();
+  await drain();
+  sources[0].onopen();
+  assert.equal(stop.isOpen(), true);
+  assert.equal(stop.isStable(), false);
+  sources[0].emit('heartbeat');
+  advance(300);
+  assert.equal(stop.isStable(), false, 'the dwell alone is not enough');
+  sources[0].emit('heartbeat');
+  assert.equal(stop.isStable(), true);
+  sources[0].onerror();
+  assert.equal(stop.isStable(), false);
+  stop.retry();
+  tickets[1].finish();
+  await drain();
+  sources[1].onopen();
+  sources[0].emit('thread_updated');
+  assert.equal(stop.isStable(), false, 'an old source cannot prove the new stream');
+  sources[1].emit('thread_updated');
+  assert.equal(stop.isStable(), true);
+  stop();
+  assert.equal(stop.isStable(), false);
+  assert.equal(timers.size, 0);
+});
+
+test('zero dwell still counts consecutive drops after the connect beat', async t => {
+  const { tickets, sources, stop, offline, live } = setup(t, 0);
+  for (let i = 0; i < 4; i++) {
+    tickets[i].finish();
+    await drain();
+    sources[i].onopen();
+    sources[i].emit('heartbeat');
+    if (i < 3) {
+      sources[i].onerror();
+      stop.retry();
+    }
+  }
+  assert.equal(offline.length, 1);
+  assert.deepEqual(live, [1, 2]);
+  sources[3].emit('heartbeat');
+  assert.equal(stop.isStable(), true);
+  assert.deepEqual(live, [1, 2, 4]);
 });
 
 test('ticket denial cancels all timers and prevents retry', async t => {

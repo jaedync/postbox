@@ -1781,13 +1781,13 @@ async function refreshThreads({ withFleet = true } = {}) {
       const completed = new Set(threads.filter(t => !isRequest(t)).map(t => t.id));
       void initPush({ api }).reconcile(completed);
     }
-    // If HTTP succeeded while the sync indicator was Offline/Error/Reconnecting, heal it immediately.
+    // A successful list request cannot prove that a newly opened stream works.
     if (
       state.sync.tag === "Offline" ||
       state.sync.tag === "Error" ||
       state.sync.tag === "Reconnecting"
     ) {
-      if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
+      if (unsubscribeEvents?.isStable?.()) {
         dispatch({ type: "SYNC_LIVE", cursor: state.sync.cursor || 1 });
       } else if (typeof unsubscribeEvents?.retry === "function") {
         unsubscribeEvents.retry();
