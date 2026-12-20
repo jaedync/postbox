@@ -105,14 +105,18 @@ test('a missing artifact link never reads the default row (desktop split)', asyn
   await signedIn;
   // Hold the 404 until the viewer and list are known, as in the reported order.
   const reads = [];
-  page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(new URL(req.url()).pathname); });
+  page.on('request', req => { if (req.method() === 'POST' && /\/(read|trash)$/.test(req.url())) reads.push(new URL(req.url()).pathname); });
   const me = Promise.withResolvers();
   page.on('response', res => { if (new URL(res.url()).pathname === '/api/me') me.resolve(); });
   await page.route('**/api/artifacts/01a20000-0000-7000-8000-000000000000*', async route => { await me.promise; await route.continue(); });
   await page.goto(origin + '/a/01a20000-0000-7000-8000-000000000000');
   await page.getByText(/not found/i).first().waitFor();
   await page.waitForTimeout(1500);
-  assert.deepEqual(reads, [], 'a failed link must not mark any thread read');
+  // The default row was never shown as opened, so shortcuts must not act on it either.
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(reads, [], 'a failed link must not read or trash any thread');
   assert.equal(await unread(), true, 'the hub keeps the reply unread');
 });
 

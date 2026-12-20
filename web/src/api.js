@@ -18,6 +18,8 @@ const SSE_EVENT_NAMES = [
   "peer_message",
   "peer_updated",
   "ask_replied",
+  // The hub lost events for this stream. Lists must be reloaded.
+  "resync",
 ];
 
 export function loadStoredToken() {
@@ -2091,7 +2093,10 @@ export function createApiClient({
               return;
             }
             if (!prev.source || Date.now() - lastFrameAt <= safeStaleMs) return;
-            break; // Replace a silent source even if it never opened.
+            // A silent source counts as a failure, so repeated silence reaches
+            // Reconnecting and Offline like any other drop.
+            transition('Failed', 'Event stream went silent');
+            return;
           case 'Failed': {
             if (prev.tag === 'Waiting') return;
             failures++;

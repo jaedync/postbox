@@ -329,7 +329,7 @@ function parseDeepLink() {
 }
 
 function unresolvedLink() {
-  return pendingDeepLink != null || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag);
+  return pendingDeepLink != null || failedDeepLink || ['Waiting', 'Opening', 'Missing'].includes(postLink.tag);
 }
 
 function rememberMailFilter(filter) {
@@ -971,7 +971,7 @@ function failDeepLink() {
   failedDeepLink = true;
   clearConsumedDeepLinkFromUrl();
 }
-const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "NAVIGATE_MAIL", "OPEN_ARTIFACT"]);
+const READER_CHOICES = new Set(["OPEN_THREAD", "SELECT_THREAD", "MOVE_SELECTION", "NAVIGATE_MAIL", "OPEN_ARTIFACT"]);
 
 function startupPending() {
   const phase = document.documentElement.dataset.startup;

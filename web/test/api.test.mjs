@@ -244,6 +244,7 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
   assert.equal(openedUrls[0], "/api/events?ticket=tkt-123&heartbeat=true");
   assert.equal(liveCursor, 1);
   assert.ok(registeredEvents.includes("peer_updated"), "SSE client must subscribe to peer_updated");
+  assert.ok(registeredEvents.includes("resync"), "lost events must reload the lists");
   unsub1();
 
   // Case 2: ticket endpoint missing (404) -> fallback to /api/events
@@ -404,11 +405,16 @@ test("subscribeEvents replaces a stream that goes silent and reports it as a rec
   });
   const live = [];
   const events = [];
+  const status = [];
   const unsub = api.subscribeEvents({
     staleAfterMs: 80,
     stableAfterMs: 0,
+    retryBaseMs: 10,
+    retryMaxMs: 20,
     onLive: (cursor, meta) => live.push(Boolean(meta?.reconnected)),
     onEvent: (_payload, name) => events.push(name),
+    onReconnecting: () => status.push("reconnecting"),
+    onOffline: () => status.push("offline"),
   });
   await new Promise((r) => setTimeout(r, 10));
   sources[0].onopen();
@@ -437,14 +443,15 @@ test("subscribeEvents replaces a stream that goes silent and reports it as a rec
   assert.equal(sources.length, 3);
   sources[2].onopen();
   assert.deepEqual(live, [false, true, true]);
-  live.length = 0;
-  sources.length = 0;
-  const newest = () => sources.at(-1);
-  // On resume the app asks at once instead of waiting for a throttled timer.
-  const current = newest() ?? { emit() {} };
-  current.emit("heartbeat");
-  assert.equal(unsub.checkLiveness(), true);
+  assert.deepEqual(status, [], "a single silent stream that recovers is not reported");
+
+  // Streams that open and then stay silent again and again reach Reconnecting and Offline.
+  for (let waited = 0; !status.includes("offline") && waited < 2000; waited += 5) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.deepEqual(status.slice(0, 2), ["reconnecting", "offline"], "repeated silence is reported");
   unsub();
+  assert.ok(sources.every(source => source.closed), "no stream stays open after unsubscribe");
 });
 
 test("normalizeArtifact converts server ArtifactWithRevision payloads for form, diff, gallery, and markdown", () => {
