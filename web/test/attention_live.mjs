@@ -127,7 +127,7 @@ async function open(t, h, profile, silent) {
   // Start as a returning reader: sign-in itself reads the list several times.
   await page.reload();
   await page.locator('html[data-startup="ready"]').waitFor();
-  // Linux WebKit fires one "online" event about 1.5 s after load. The app reloads its lists then.
+  // Include Linux WebKit's unsolicited online event, about 1.5 s after load.
   await page.waitForTimeout(2500);
   return page;
 }
@@ -171,6 +171,88 @@ for (const profile of ["iPhone 15", "iPad Pro 11"]) {
   });
 }
 
+async function controlledPage(t, h, fakeSource = false) {
+  const page = await browser.newPage({ ...pw.devices['iPhone 15'], serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const login = await page.request.post(h.origin + '/api/auth/login', { data: { password: h.password } });
+  assert.equal(login.status(), 200);
+  await page.addInitScript(fake => {
+    // Suppress WebKit's unsolicited online event. Only the tested stimulus can refresh the page.
+    window.addEventListener('online', e => e.stopImmediatePropagation(), true);
+    window.restorePage = () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    if (!fake) return;
+    window.sources = [];
+    window.EventSource = class extends EventTarget {
+      constructor() {
+        super();
+        window.sources.push(this);
+        if (window.sources.length === 1) queueMicrotask(() => this.onopen());
+      }
+      close() { this.closed = true; }
+      update() { this.dispatchEvent(new MessageEvent('thread_updated', { data: '{}' })); }
+    };
+  }, fakeSource);
+  return page;
+}
+
+test('the first stream reconciles requests made after the initial list read', async t => {
+  const h = await hub(t);
+  const page = await controlledPage(t, h);
+  const held = Promise.withResolvers();
+  await page.route('**/api/events?**', route => held.resolve(route), { times: 1 });
+  let lists = 0;
+  page.on('request', req => { if (new URL(req.url()).pathname === '/api/threads') lists++; });
+  await page.goto(h.origin);
+  await page.locator('html[data-startup="ready"]').waitFor();
+  const stream = await held.promise;
+  await h.request();
+  assert.equal(await page.title(), 'Postbox');
+  await stream.continue();
+  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+  await waitForTitle(page, '(1) Postbox', 3000);
+  assert.equal(lists, 2);
+});
+
+test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in', async t => {
+  const h = await hub(t);
+  await h.request();
+  const page = await controlledPage(t, h, true);
+  await page.goto(h.origin);
+  await waitForTitle(page, '(1) Postbox', 3000);
+  await page.waitForFunction(() => window.sources.length === 1);
+  let lists = 0;
+  await page.route('**/api/threads', route => {
+    if (++lists === 1) return route.fulfill({ status: 401, json: {} });
+    // A second read would mask the effects of the stale frame.
+  });
+  await page.evaluate(() => { window.sources[0].update(); window.restorePage(); });
+  await page.locator('#auth-password-input').waitFor();
+  await page.evaluate(() => window.sources[0].update());
+  // Advance beyond the 120 ms coalescing window.
+  await page.waitForTimeout(250);
+  assert.equal(await page.title(), 'Postbox');
+  assert.ok(await page.locator('#auth-password-input').isVisible());
+  assert.ok(await page.evaluate(() => window.sources[0].closed));
+  assert.equal(lists, 1);
+});
+
+test('a restored offline page keeps its connecting stream when HTTP finishes first', async t => {
+  const h = await hub(t);
+  const page = await controlledPage(t, h, true);
+  await page.goto(h.origin);
+  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+  await page.locator('html[data-startup="ready"]').waitFor();
+  const refreshed = page.waitForResponse('**/api/trash');
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'));
+    window.restorePage();
+  });
+  await (await refreshed).finished();
+  await page.waitForFunction(() => window.sources.length >= 2);
+  assert.deepEqual(await page.evaluate(() => window.sources.map(s => !!s.closed)), [true, false]);
+});
+
 test("cold load reads the thread list at most twice", async t => {
   const h = await hub(t);
   const page = await open(t, h, "iPhone 15", false);
@@ -192,7 +274,7 @@ test("cold load reads the thread list at most twice", async t => {
   await page.locator('html[data-startup="ready"]').waitFor();
   await page.waitForTimeout(2500);
   console.log("cold load list reads at ms:", lists.map(at => at - started).join(", "));
-  // The second read, if any, is the "online" event of Linux WebKit (see open()).
+  // Read once for startup and once to close the gap before the stream opened.
   assert.ok(lists.length <= 2, "each extra read sends the whole list again");
 });
 
@@ -209,7 +291,7 @@ test("iPhone 15: a stream that never answers is replaced without any reader acti
   await signIn(page, h.origin, h.password);
   await page.reload();
   await page.locator('html[data-startup="ready"]').waitFor();
-  // Linux WebKit fires one "online" event about 1.5 s after load. The app reloads its lists then.
+  // Include Linux WebKit's unsolicited online event, about 1.5 s after load.
   await page.waitForTimeout(2500);
   const started = Date.now();
   await h.request();

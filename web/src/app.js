@@ -1049,9 +1049,12 @@ function dispatch(action) {
 
   if (prev.view.tag === 'Settings' && state.view.tag !== 'Settings') profilePhotos?.leaveSettings();
   if (action.type === 'SYNC_AUTH_REQUIRED') {
-    // A list from the previous sign-in must not reopen a view or consume its URL.
+    // A list or event from the previous sign-in must not reopen a view or consume its URL.
+    stopEvents();
+    threadsLoadedOnce = false;
     threadReadSequence++;
     viewerReadSequence++;
+    activityReadSequence++;
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
   }
   if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer &&
@@ -1575,8 +1578,10 @@ async function runPurgeThread(id) {
 }
 
 async function refreshTrash() {
+  const sequence = threadReadSequence;
   try {
     const res = await api.listTrash();
+    if (sequence !== threadReadSequence || state.sync.tag === 'AuthRequired') return;
     dispatch({ type: "TRASH_LOADED", threads: res?.threads || [] });
   } catch (err) {
     if (err?.status !== 401 && err?.status !== 403 && err?.status !== 404) {
@@ -1614,8 +1619,10 @@ async function refreshViewer() {
 }
 
 async function refreshPasswordStatus() {
+  const sequence = threadReadSequence;
   try {
     const status = await api.getPasswordStatus();
+    if (sequence !== threadReadSequence || state.sync.tag === 'AuthRequired') return;
     if (status && typeof status.is_default_password === "boolean") {
       dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: status.is_default_password });
     }
@@ -1642,6 +1649,14 @@ async function refreshActivity() {
 }
 
 async function refreshThreads({ withFleet = true } = {}) {
+  if (state.sync.tag === 'AuthRequired') return;
+  // This request already covers events received before it started.
+  if (sseRefreshTimer !== null) {
+    window.clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = null;
+    withFleet ||= sseRefreshNeedsActivity;
+    sseRefreshNeedsActivity = false;
+  }
   const sequence = ++threadReadSequence;
   try {
     const threads = await api.listThreads();
@@ -1766,6 +1781,7 @@ let sseRefreshTimer = null;
 let sseRefreshNeedsActivity = false;
 
 function scheduleSseRefresh(needsActivity) {
+  if (state.sync.tag === 'AuthRequired') return;
   if (needsActivity) sseRefreshNeedsActivity = true;
   if (formSubmitsInFlight.size > 0) {
     pendingSseRefresh = true;
@@ -1794,11 +1810,18 @@ function scheduleSseRefresh(needsActivity) {
 
 let offlineVersionCheckTimer = null;
 
+function stopEvents() {
+  unsubscribeEvents?.();
+  unsubscribeEvents = null;
+  window.clearTimeout(sseRefreshTimer);
+  window.clearTimeout(offlineVersionCheckTimer);
+  window.clearTimeout(highlightAgentTimer);
+  sseRefreshTimer = offlineVersionCheckTimer = highlightAgentTimer = null;
+  pendingSseRefresh = pendingSseNeedsActivity = sseRefreshNeedsActivity = false;
+}
+
 function reconnectEvents() {
-  if (typeof unsubscribeEvents === "function") {
-    unsubscribeEvents();
-    unsubscribeEvents = null;
-  }
+  stopEvents();
   unsubscribeEvents = api.subscribeEvents({
     onConnecting: () => dispatch({ type: "SYNC_CONNECTING" }),
     onReconnecting: () => dispatch({ type: "SYNC_RECONNECTING" }),
@@ -1808,10 +1831,11 @@ function reconnectEvents() {
         offlineVersionCheckTimer = null;
       }
       dispatch({ type: "SYNC_LIVE", cursor });
+      // A new subscription starts at the hub's current head. Even the first open
+      // can miss changes since the initial HTTP read. Fold the gap into the first burst.
+      if (meta?.opened && !demoMode) scheduleSseRefresh(meta.reconnected);
       if (meta?.reconnected && !demoMode) {
         void forumReceipts?.refresh();
-        void refreshThreads();
-        void refreshPeers();
         void uiVersion.checkServerVersionNow();
       }
     },
@@ -4858,6 +4882,8 @@ if (!demoMode) {
   });
   window.addEventListener("online", () => {
     if (state.sync.tag === "AuthRequired") return;
+    // Some browsers announce the initial network without an offline transition.
+    if (state.sync.tag === 'Connecting' || (state.sync.tag === 'Live' && unsubscribeEvents?.checkLiveness?.())) return;
     dispatch({ type: "SYNC_RECONNECTING" });
     if (typeof unsubscribeEvents?.retryNow === "function") {
       unsubscribeEvents.retryNow();
