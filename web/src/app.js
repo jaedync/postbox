@@ -1457,20 +1457,24 @@ async function ensureThreadArtifact(threadId) {
 
 // A bound link stays bound while a command runs; only a command that the hub
 // accepts releases it (READER_ACTED ok), so a rejected command cannot open a fallback.
-function readerActing(id) { dispatch({ type: 'READER_ACTING', id }); }
-function readerActed(id, ok) { dispatch({ type: 'READER_ACTED', id, ok }); }
+// The visit token ties a result to the link visit that started the command.
+function readerActing(id) {
+  dispatch({ type: 'READER_ACTING', id });
+  return state.linkHold.visit;
+}
+function readerActed(id, ok, visit) { dispatch({ type: 'READER_ACTED', id, ok, visit }); }
 
 async function runThreadCommand(threadId, action) {
-  readerActing(threadId);
+  const visit = readerActing(threadId);
   try {
     let res;
     try {
       res = await api.sendCommand(threadId, action);
     } catch (err) {
-      readerActed(threadId, false);
+      readerActed(threadId, false, visit);
       throw err;
     }
-    readerActed(threadId, true);
+    readerActed(threadId, true, visit);
     if (action === "snooze") {
       const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(threadId)}"]`);
       if (rowEl) {
@@ -1508,11 +1512,11 @@ async function runBulkCommand(ids, action) {
   }
   let okCount = 0;
   let lastError = null;
-  for (const id of targets) readerActing(id);
+  const visits = new Map(targets.map(id => [id, readerActing(id)]));
   for (const id of targets) {
     try {
       const res = await api.sendCommand(id, action);
-      readerActed(id, true);
+      readerActed(id, true, visits.get(id));
       const nextState =
         res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
       dispatch({
@@ -1523,7 +1527,7 @@ async function runBulkCommand(ids, action) {
       });
       okCount += 1;
     } catch (err) {
-      readerActed(id, false);
+      readerActed(id, false, visits.get(id));
       lastError = err;
     }
   }
@@ -1539,7 +1543,7 @@ async function runBulkCommand(ids, action) {
 async function runTrashThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
-  for (const id of targets) readerActing(id);
+  const visits = new Map(targets.map(id => [id, readerActing(id)]));
   const trashedIds = [];
   let lastError = null;
 
@@ -1549,10 +1553,10 @@ async function runTrashThreads(ids) {
       try {
         res = await api.trashThread(id);
       } catch (err) {
-        readerActed(id, false);
+        readerActed(id, false, visits.get(id));
         throw err;
       }
-      readerActed(id, true);
+      readerActed(id, true, visits.get(id));
       if (targets.length === 1) {
         const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(id)}"]`);
         if (rowEl) {
@@ -1590,15 +1594,15 @@ async function runRestoreThreads(ids) {
   if (targets.length === 0) return;
   let okCount = 0;
   let lastError = null;
-  for (const id of targets) readerActing(id);
+  const visits = new Map(targets.map(id => [id, readerActing(id)]));
   for (const id of targets) {
     try {
       await api.restoreThread(id);
-      readerActed(id, true);
+      readerActed(id, true, visits.get(id));
       dispatch({ type: "THREAD_RESTORED", id });
       okCount += 1;
     } catch (err) {
-      readerActed(id, false);
+      readerActed(id, false, visits.get(id));
       lastError = err;
     }
   }
@@ -1613,15 +1617,15 @@ async function runRestoreThreads(ids) {
 }
 
 async function runPurgeThread(id) {
-  readerActing(id);
+  const visit = readerActing(id);
   try {
     try {
       await api.purgeThread(id);
     } catch (err) {
-      readerActed(id, false);
+      readerActed(id, false, visit);
       throw err;
     }
-    readerActed(id, true);
+    readerActed(id, true, visit);
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id });
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });

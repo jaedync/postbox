@@ -543,7 +543,7 @@ test('a link can show only its own thread until it opens or fails', () => {
       assert.deepEqual(target.linkHold, { tag: 'Target', threadId: 't-2' });
       assert.equal(activeThreadOf(target)?.id, 't-2');
       const opened = reduce(target, { type: 'LINK_OPENED' });
-      assert.deepEqual(opened.linkHold, { tag: 'Bound', threadId: 't-2' });
+      assert.equal(opened.linkHold.tag, 'Bound'); assert.equal(opened.linkHold.threadId, 't-2');
       assert.equal(activeThreadOf(opened)?.id, 't-2');
       // Another client can trash or remove the opened target. No fallback row may take its place.
       for (const change of [
@@ -556,20 +556,23 @@ test('a link can show only its own thread until it opens or fails', () => {
         assert.ok(active == null || active.id === 't-2', change.type + ' must not select ' + active?.id);
         assert.equal(reduce(gone, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) }).activeThreadId !== 't-1', true);
       }
-      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-1', ok: true }).linkHold.tag, 'Bound', 'only the bound thread counts');
-      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-2', ok: true }).linkHold.tag, 'None');
-      assert.equal(reduce(target, { type: 'READER_ACTED', id: 't-2', ok: true }).linkHold.tag, 'Target', 'a pending link is not released');
+      const token = opened.linkHold.visit;
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-1', ok: true, visit: token }).linkHold.tag, 'Bound', 'only the bound thread counts');
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-2', ok: true, visit: token }).linkHold.tag, 'None');
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-2', ok: true }).linkHold.tag, 'Bound', 'a result without the visit releases nothing');
+      assert.equal(reduce(target, { type: 'READER_ACTED', id: 't-2', ok: true, visit: token }).linkHold.tag, 'Target', 'a pending link is not released');
       // A command stays bound until the hub accepts it, even when a list update removes the thread first.
       const acting = reduce(opened, { type: 'READER_ACTING', id: 't-2' });
       const removed = reduce(acting, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) });
       assert.ok(activeThreadOf(removed) == null || activeThreadOf(removed).id === 't-2', 'no fallback while the command runs');
       assert.equal(removed.linkHold.tag, 'Bound');
-      const rejected = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: false });
+      const rejected = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: false, visit: token });
       assert.equal(rejected.linkHold.tag, 'Held', 'a rejected command on a thread that left the list holds');
       assert.equal(activeThreadOf(rejected), null);
-      const keptOnScreen = reduce(acting, { type: 'READER_ACTED', id: 't-2', ok: false });
-      assert.deepEqual(keptOnScreen.linkHold, { tag: 'Bound', threadId: 't-2' }, 'a rejected command on a visible thread stays bound');
-      const accepted = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: true });
+      const keptOnScreen = reduce(acting, { type: 'READER_ACTED', id: 't-2', ok: false, visit: token });
+      assert.equal(keptOnScreen.linkHold.tag, 'Bound'); assert.equal(keptOnScreen.linkHold.threadId, 't-2');
+      assert.ok(!keptOnScreen.linkHold.acting, 'a rejected command on a visible thread stays bound');
+      const accepted = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: true, visit: token });
       assert.equal(accepted.linkHold.tag, 'None');
       // In the split view the queue advances; a narrow Thread view goes back to the list after the command.
       if (width === 1280) assert.equal(activeThreadOf(accepted)?.id, 't-1', 'an accepted command advances the queue');
@@ -619,7 +622,8 @@ test('a queue change cannot transfer a pending post visit to the next row', () =
   assert.equal(selected.view.filter, 'all');
   const opened = reduce(selected, { type: 'LINK_OPENED' });
   assert.equal(activeThreadOf(opened)?.id, 't-2');
-  assert.deepEqual(reduce(opened, open).linkHold, { tag: 'Bound', threadId: 't-2' });
+  const reselected = reduce(opened, open).linkHold;
+  assert.equal(reselected.tag, 'Bound'); assert.equal(reselected.threadId, 't-2');
 });
 
 test('x checks only the thread on screen', () => {
@@ -1589,10 +1593,46 @@ test("standalone Artifact view uses a closed tagged union with requestId guards,
 
 test('malformed thread and artifact routes do not fall through to Mail or a query link', () => {
   for (const hash of ['#/thread/', '#/thread/t-1/', '#/artifact/', '#/artifact/a%20b', '#/artifact/' + 'a'.repeat(129),
-    '#/thread?id=missing', '#/artifact?id=missing', '#/thread%2Fmissing', '#/artifact%2Fmissing', '#thread/t-1/', '#/THREAD/t-1']) {
+    '#/thread?id=missing', '#/artifact?id=missing', '#/thread%2Fmissing', '#/artifact%2Fmissing', '#thread/t-1/', '#/THREAD/t-1',
+    '#%2Fthread%2Ft-1', '#%2Fartifact%2Fa-1', '#//thread/t-1/post/p-1', '#//artifact/a-1', '#///thread/t-1']) {
     assert.deepEqual(parseHashDeepLink(hash), { kind: 'malformed' });
     assert.deepEqual(parseDeepLinkLocation('?artifact=valid', hash), { kind: 'malformed' });
   }
+});
+
+test('page anchors that only start with a route name stay plain anchors', () => {
+  for (const hash of ['#thread-intro', '#artifacts', '#forum-stream', '#reply-text']) assert.equal(parseHashDeepLink(hash), null, hash);
+});
+
+test('a command result releases only the visit that started it', () => {
+  const opened = reduce(reduce(linkedMail(), { type: 'OPEN_THREAD', id: 't-2', linkVisit: true }), { type: 'LINK_OPENED' });
+  const acting = reduce(opened, { type: 'READER_ACTING', id: 't-2' });
+  const oldVisit = acting.linkHold.visit;
+  assert.ok(oldVisit, 'a bound link has a visit token');
+  // Back and Forward start a new visit to the same thread while the old command runs.
+  const again = reduce(reduce(reduce(acting, { type: 'LINK_STARTED' }), { type: 'OPEN_THREAD', id: 't-2', linkVisit: true }), { type: 'LINK_OPENED' });
+  assert.equal(again.linkHold.tag, 'Bound');
+  assert.notEqual(again.linkHold.visit, oldVisit);
+  const late = reduce(again, { type: 'READER_ACTED', id: 't-2', ok: true, visit: oldVisit });
+  assert.equal(late.linkHold, again.linkHold, 'an old result cannot release the new visit');
+  const lateRejected = reduce(reduce(again, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) }), { type: 'READER_ACTED', id: 't-2', ok: false, visit: oldVisit });
+  assert.equal(activeThreadOf(lateRejected), null, 'no fallback after an old rejection');
+  const own = reduce(again, { type: 'READER_ACTED', id: 't-2', ok: true, visit: again.linkHold.visit });
+  assert.equal(own.linkHold.tag, 'None');
+});
+
+test('the queue keeps its place while a command on a bound thread runs', () => {
+  const threads = sampleThreads();
+  const loaded = reduce(createInitialState({ viewportWidth: 1280 }), { type: 'THREADS_LOADED', threads });
+  const mail = reduce(loaded, { type: 'NAVIGATE_MAIL', filter: 'all' });
+  const list = visibleThreads(mail).map(t => t.id);
+  assert.ok(list.length >= 3, 'precondition: three rows');
+  const middle = list[1];
+  const opened = reduce(reduce(reduce(mail, { type: 'LINK_STARTED' }), { type: 'OPEN_THREAD', id: middle, linkVisit: true }), { type: 'LINK_OPENED' });
+  const acting = reduce(opened, { type: 'READER_ACTING', id: middle });
+  const removed = reduce(acting, { type: 'THREADS_LOADED', threads: threads.filter(t => t.id !== middle) });
+  const done = reduce(removed, { type: 'READER_ACTED', id: middle, ok: true, visit: acting.linkHold.visit });
+  assert.equal(activeThreadOf(done)?.id, list[2], 'the next row, not the first');
 });
 
 test("parseDeepLinkLocation gives hash routes precedence over ?artifact= and ignores plain fragment anchors", () => {

@@ -524,7 +524,9 @@ function transitionLinkHold(state, action, next) {
     case 'LINK_FAILED':
       return { tag: 'Held' };
     case 'LINK_OPENED':
-      return hold.tag === 'Target' ? { tag: 'Bound', threadId: hold.threadId } : { tag: 'None' };
+      // Each opened link gets its own visit token, so a late command result from an
+      // earlier visit to the same thread cannot release this one.
+      return hold.tag === 'Target' ? { tag: 'Bound', threadId: hold.threadId, visit: {} } : { tag: 'None' };
     case 'MOVE_SELECTION':
       return { tag: 'None' };
     case 'READER_ACTING':
@@ -533,9 +535,10 @@ function transitionLinkHold(state, action, next) {
       if (action.ok) return { tag: 'None' };
       // A rejected command keeps the binding only while its thread is still on screen.
       const shown = next.view.tag === 'Thread'
-        ? next.view.id === hold.threadId && next.threads.some(t => t.id === hold.threadId)
+        ? next.view.id === hold.threadId &&
+          (next.threads.some(t => t.id === hold.threadId) || next.trashedThreads.some(t => t.id === hold.threadId))
         : visibleThreads(next).some(t => t.id === hold.threadId);
-      return shown ? { tag: 'Bound', threadId: hold.threadId } : { tag: 'Held' };
+      return shown ? { tag: 'Bound', threadId: hold.threadId, visit: hold.visit } : { tag: 'Held' };
     }
     case 'OPEN_THREAD':
     case 'SELECT_THREAD':
@@ -607,8 +610,9 @@ export function reduce(state, action) {
   }
   // While a command on the bound thread runs, no fallback row may take its place.
   if (linkHold.tag === 'Bound' && linkHold.acting && next.activeThreadId !== linkHold.threadId) {
-    const selectedIndex = visibleThreads(next).findIndex(t => t.id === linkHold.threadId);
-    return { ...next, linkHold, activeThreadId: linkHold.threadId, selectedIndex };
+    // Keep the queue position, so an accepted command advances to the next row.
+    const index = visibleThreads(next).findIndex(t => t.id === linkHold.threadId);
+    return { ...next, linkHold, activeThreadId: linkHold.threadId, selectedIndex: index >= 0 ? index : state.selectedIndex };
   }
   return linkHold === state.linkHold ? next : { ...next, linkHold };
 }
@@ -633,7 +637,8 @@ function reduceWorkspace(state, action) {
     case 'READER_ACTED':
       // A command that the hub accepted on the bound thread is a reader choice; the
       // queue then advances as usual. A rejected one returns to the binding or a hold.
-      if (state.linkHold.tag !== 'Bound' || state.linkHold.threadId !== action.id) return state;
+      if (state.linkHold.tag !== 'Bound' || state.linkHold.threadId !== action.id ||
+          action.visit !== state.linkHold.visit) return state;
       return action.ok ? syncQueueSelection({ ...state }, true) : { ...state };
     case 'LINK_OPENED':
       if (state.linkHold.tag === 'Target' && activeThreadOf(state)) return { ...state };
@@ -1466,15 +1471,26 @@ export function mapKeyToAction(state, keyEvent) {
 
 const DEEP_LINK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+function decodeHash(hash) {
+  try {
+    return decodeURIComponent(hash);
+  } catch (error) {
+    // A broken escape cannot hide a route behind an encoded slash; check the raw text.
+    if (error instanceof URIError) return hash;
+    throw error;
+  }
+}
+
 export function parseHashDeepLink(hash) {
   const trimmed = String(hash || "").trim();
   const mThread = trimmed.match(/^#\/?thread\/([A-Za-z0-9_-]{1,128})$/);
   if (mThread) return { kind: "thread", id: mThread[1] };
   const mArt = trimmed.match(/^#\/?artifact\/([A-Za-z0-9_-]{1,128})$/);
   if (mArt) return { kind: "artifact", id: mArt[1] };
-  // Any other thread or artifact address (a query, an encoded slash, a trailing
-  // slash, another case) is a broken link, never plain Mail.
-  if (/^#\/?(?:thread|artifact)/i.test(trimmed)) return { kind: 'malformed' };
+  // Any other thread or artifact address (a query, an encoded or doubled slash, a
+  // trailing slash, another case) is a broken link, never plain Mail. A page anchor
+  // such as #thread-intro or #artifacts stays an anchor.
+  if (/^#\/*(?:thread|artifact)(?=[/?#]|$)/i.test(decodeHash(trimmed))) return { kind: 'malformed' };
   return null;
 }
 
