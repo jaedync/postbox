@@ -515,7 +515,8 @@ function cachedArtifact(incoming, previous) {
 // Only accepted actions reach this transition. A new Held object also retires
 // the previous visit, even on Back to the same address. Target permits the
 // named thread while a post loads, never a fallback or a read receipt.
-function transitionLinkHold(hold, action, changedView) {
+function transitionLinkHold(state, action, next) {
+  const hold = state.linkHold;
   switch (action.type) {
     case 'LINK_STARTED':
     case 'LINK_FAILED':
@@ -525,8 +526,9 @@ function transitionLinkHold(hold, action, changedView) {
       return { tag: 'None' };
     case 'OPEN_THREAD':
     case 'SELECT_THREAD':
-      return action.linkVisit || action.postVisit
-        ? { tag: 'Target', threadId: action.id } : { tag: 'None' };
+      if (!action.linkVisit && !action.postVisit) return { tag: 'None' };
+      // A live refresh can reselect a post that was already verified.
+      return hold.tag === 'None' ? hold : { tag: 'Target', threadId: action.id };
     case 'SELECT_AGENT_CONVERSATION':
       return action.key ? { tag: 'None' } : hold;
     case 'NAVIGATE_MAIL':
@@ -538,8 +540,14 @@ function transitionLinkHold(hold, action, changedView) {
     case 'OPEN_SEARCH':
     case 'OPEN_SETTINGS':
     case 'NAVIGATE_BUCKET':
-      return changedView && hold.tag === 'Target' ? { tag: 'Held' } : hold;
+      return next.view !== state.view && hold.tag === 'Target' ? { tag: 'Held' } : hold;
     default:
+      // A refresh can move the target out of this filter before its post loads.
+      // Require a fresh selection of the target before a reveal can release it.
+      if (hold.tag === 'Target' && (next.activeThreadId !== hold.threadId ||
+          (action.type === 'THREAD_PHASE_CHANGED' && action.id === hold.threadId && action.state?.phase === 'snoozed'))) {
+        return { tag: 'Held' };
+      }
       return hold;
   }
 }
@@ -569,15 +577,11 @@ export function reduce(state, action) {
   if (!action || typeof action.type !== 'string') return state;
   const next = reduceWorkspace(state, action);
   if (next === state) return state;
-  const linkHold = transitionLinkHold(state.linkHold, action, next.view !== state.view);
+  const linkHold = transitionLinkHold(state, action, next);
   // Apply the constraint after queue synchronization, including live updates,
   // viewport changes and late completions of an earlier form submission.
   if (linkHold.tag === 'Held') {
     return { ...next, linkHold, activeThreadId: null, selectedIndex: -1, agentsSelectedConversation: null };
-  }
-  if (linkHold.tag === 'Target' && next.activeThreadId !== linkHold.threadId) {
-    const selectedIndex = visibleThreads(next).findIndex(t => t.id === linkHold.threadId);
-    return { ...next, linkHold, activeThreadId: linkHold.threadId, selectedIndex };
   }
   return linkHold === state.linkHold ? next : { ...next, linkHold };
 }
@@ -907,7 +911,7 @@ function reduceWorkspace(state, action) {
 
 
     case "SELECT_THREAD": {
-      if (!action.id) return state;
+      if (state.view.tag !== 'Mail' || !action.id) return state;
       const list = visibleThreads(state);
       const idx = list.findIndex((t) => t.id === action.id);
       if (idx < 0) return state;
@@ -920,7 +924,7 @@ function reduceWorkspace(state, action) {
         afterSend,
         selectedIndex: idx,
         activeThreadId: action.id,
-        view: state.viewport === "split" && state.view.tag === "Mail"
+        view: state.viewport === 'split'
           ? { tag: 'Mail', filter: state.view.filter, readingId: action.id, ...reportAtOpen(list[idx]) } : state.view,
         drawerOpen: false,
       };

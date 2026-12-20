@@ -73,7 +73,8 @@ async function fixture(t) {
   await api(command, { action: 'ask_human' });
   assert.equal((await api('/api/threads')).find(row => row.id === id).artifact_id, form.id);
   const unread = async () => (await api('/api/threads', undefined, human)).find(row => row.id === id).unread_for_human;
-  return { origin, password, gallery, form, id, api, unread };
+  const settle = tid => api(`/api/threads/${tid}/command`, { action: 'settle' }, human);
+  return { origin, password, gallery, form, id, api, unread, settle };
 }
 
 async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }) {
@@ -162,6 +163,26 @@ test('link hold hides Mail while a post needs a thread outside the list', async 
     () => checkHeld(page, writes));
   await page.getByText('Post unavailable.').waitFor();
   await checkHeld(page, writes);
+});
+
+test('a linked post that moves out of Inbox during hydration cannot open the next row', async t => {
+  const page = await newPage(t);
+  const { origin, password, api, settle } = await fixture(t);
+  const { id } = await api('/api/threads', { slug: 'moving', title: 'Moving topic', initial_phase: 'inbox' });
+  const message = await api(`/api/threads/${id}/messages`, { kind: 'comment', body: 'Moving post' });
+  await signIn(page, origin, password);
+  const writes = recordWrites(page);
+  await whilePending(page, `#/thread/${id}/post/${message.id}`, `**/api/threads/${id}/timeline*`, async () => {
+    await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+    await page.locator('[data-mail-filter="inbox"].is-active').waitFor();
+    const refreshed = page.waitForResponse('**/api/threads');
+    await settle(id);
+    await (await refreshed).finished();
+    await page.locator('[data-mail-filter="all"].is-active').waitFor();
+    assert.deepEqual(writes, [], 'the target post is not verified yet');
+  });
+  await page.locator(`.thread-detail[data-thread-id="${id}"] .linked-post`).waitFor();
+  assert.ok(writes.every(write => write.endsWith(`/threads/${id}/read`)));
 });
 
 test('link hold survives a rejected Search hit and Escape before a live list update', async t => {

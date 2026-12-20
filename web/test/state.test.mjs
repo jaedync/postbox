@@ -558,6 +558,30 @@ test('a link can show only its own thread until it opens or fails', () => {
   }
 });
 
+test('a queue change cannot transfer a pending post visit to the next row', () => {
+  const open = { type: 'OPEN_THREAD', id: 't-2', postVisit: true };
+  const target = reduce(linkedMail(), open);
+  const moved = sampleThreads();
+  moved[1].record.state.phase = 'working';
+  for (const change of [
+    { type: 'THREADS_LOADED', threads: moved },
+    { type: 'THREAD_TRASHED', id: 't-2' },
+    { type: 'THREAD_PHASE_CHANGED', id: 't-2', state: { phase: 'snoozed' } },
+  ]) {
+    const displaced = reduce(target, change);
+    const lateReveal = reduce(displaced, { type: 'LINK_OPENED' });
+    assert.equal(activeThreadOf(lateReveal), null, change.type);
+    assert.equal(lateReveal.linkHold.tag, 'Held');
+  }
+  // The same visit can select its new filter. A later refresh of an already
+  // verified post must not start another hold.
+  const selected = reduce(reduce(target, { type: 'THREADS_LOADED', threads: moved }), open);
+  assert.equal(selected.view.filter, 'all');
+  const opened = reduce(selected, { type: 'LINK_OPENED' });
+  assert.equal(activeThreadOf(opened)?.id, 't-2');
+  assert.equal(reduce(opened, open).linkHold.tag, 'None');
+});
+
 test('j and k start at opposite ends of a held list and do nothing on an empty list', () => {
   const s = linkedMail();
   for (const [key, id] of [['j', 't-1'], ['k', 't-2']]) {
@@ -617,6 +641,9 @@ test('random link and reader actions never expose a fallback during a hold', () 
     if (before !== s && !action.fromHistory && !action.postVisit && !action.linkVisit &&
         ['MOVE_SELECTION', 'OPEN_THREAD', 'SELECT_THREAD', 'NAVIGATE_MAIL', 'SELECT_AGENT_CONVERSATION'].includes(action.type)) {
       assert.equal(s.linkHold.tag, 'None', action.type);
+      if (action.type === 'OPEN_THREAD' || action.type === 'SELECT_THREAD') {
+        assert.equal(activeThreadOf(s)?.id, action.id, `accepted ${action.type} from ${before.view.tag}`);
+      }
     }
   }
 });
