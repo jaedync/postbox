@@ -74,7 +74,7 @@ async function fixture(t) {
   assert.equal((await api('/api/threads')).find(row => row.id === id).artifact_id, form.id);
   const unread = async () => (await api('/api/threads', undefined, human)).find(row => row.id === id).unread_for_human;
   const settle = tid => api(`/api/threads/${tid}/command`, { action: 'settle' }, human);
-  return { origin, password, gallery, form, id, api, unread, settle };
+  return { origin, password, gallery, form, id, api, unread, settle, human };
 }
 
 async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }) {
@@ -305,6 +305,54 @@ test('a failed link shows no thread or its controls until the reader chooses one
   assert.deepEqual(writes, []);
   await page.locator('.thread-row').first().click();
   await page.locator('.thread-detail').waitFor();
+});
+
+test('an opened thread link that another client trashes never falls back to another row', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, human } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  const shown = await page.locator('.thread-detail').first().getAttribute('data-thread-id');
+  const [target, fallback] = shown === id ? [other, id] : [id, other];
+  await page.evaluate(value => { location.hash = value; }, `#/thread/${target}`);
+  await page.locator(`.thread-detail[data-thread-id="${target}"]`).waitFor();
+  await page.waitForTimeout(800);
+  const writes = recordWrites(page);
+  await api('/api/threads/' + fallback + '/messages', { kind: 'message', body: 'News on the other request.' });
+  await page.waitForTimeout(800);
+  await api('/api/threads/' + target + '/trash', {}, human);
+  await page.waitForTimeout(2000);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes(fallback)), [], 'the fallback row is not read or trashed');
+});
+
+test('an old timeline failure does not cancel a newer post visit in the same thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const first = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'First post.' });
+  const second = await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'Second post.' });
+  const firstId = first.id ?? first.message?.id, secondId = second.id ?? second.message?.id;
+  assert.ok(firstId && secondId, 'precondition: message ids ' + JSON.stringify(first).slice(0, 200));
+  await signIn(page, origin, password, { width: 390, height: 844 });
+  let calls = 0;
+  const holdOld = Promise.withResolvers(), oldHeld = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/timeline*`, async route => {
+    if (++calls === 1) {
+      oldHeld.resolve();
+      await holdOld.promise;
+      return route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"busy"}' });
+    }
+    return route.continue();
+  });
+  await page.evaluate(value => { location.hash = value; }, `#/thread/${id}/post/${firstId}`);
+  await oldHeld.promise;
+  await page.evaluate(value => { location.hash = value; }, `#/thread/${id}/post/${secondId}`);
+  await page.waitForTimeout(300);
+  holdOld.resolve();
+  await page.locator(`.linked-post[data-message-id="${secondId}"]`).waitFor({ timeout: 8000 });
+  assert.equal(await page.getByText('Post unavailable.').count(), 0);
 });
 
 test('a missing post stays held after a resize and Back', async t => {

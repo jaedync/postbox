@@ -543,8 +543,25 @@ test('a link can show only its own thread until it opens or fails', () => {
       assert.deepEqual(target.linkHold, { tag: 'Target', threadId: 't-2' });
       assert.equal(activeThreadOf(target)?.id, 't-2');
       const opened = reduce(target, { type: 'LINK_OPENED' });
-      assert.equal(opened.linkHold.tag, 'None');
+      assert.deepEqual(opened.linkHold, { tag: 'Bound', threadId: 't-2' });
       assert.equal(activeThreadOf(opened)?.id, 't-2');
+      // Another client can trash or remove the opened target. No fallback row may take its place.
+      for (const change of [
+        { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) },
+        { type: 'THREAD_TRASHED', id: 't-2' },
+        { type: 'THREAD_PHASE_CHANGED', id: 't-2', state: { phase: 'snoozed' } },
+      ]) {
+        const gone = reduce(opened, change);
+        const active = activeThreadOf(gone);
+        assert.ok(active == null || active.id === 't-2', change.type + ' must not select ' + active?.id);
+        assert.equal(reduce(gone, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) }).activeThreadId !== 't-1', true);
+      }
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-1' }).linkHold.tag, 'Bound', 'only the bound thread counts');
+      assert.equal(reduce(opened, { type: 'READER_ACTED', id: 't-2' }).linkHold.tag, 'None');
+      assert.equal(reduce(target, { type: 'READER_ACTED', id: 't-2' }).linkHold.tag, 'Target', 'a pending link is not released');
+      const chosen = reduce(opened, { type: 'OPEN_THREAD', id: 't-1' });
+      assert.equal(chosen.linkHold.tag, 'None');
+      assert.equal(activeThreadOf(chosen)?.id, 't-1');
       const missing = reduce(target, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) });
       assert.equal(activeThreadOf(missing), null, 'never fall back when a list drops the target');
       const failed = reduce(target, { type: 'LINK_FAILED' });
@@ -579,7 +596,7 @@ test('a queue change cannot transfer a pending post visit to the next row', () =
   assert.equal(selected.view.filter, 'all');
   const opened = reduce(selected, { type: 'LINK_OPENED' });
   assert.equal(activeThreadOf(opened)?.id, 't-2');
-  assert.equal(reduce(opened, open).linkHold.tag, 'None');
+  assert.deepEqual(reduce(opened, open).linkHold, { tag: 'Bound', threadId: 't-2' });
 });
 
 test('j and k start at opposite ends of a held list and do nothing on an empty list', () => {
@@ -634,7 +651,7 @@ test('random link and reader actions never expose a fallback during a hold', () 
     if (s.linkHold.tag === 'Held') {
       assert.equal(activeThreadOf(s), null, action.type);
       assert.equal(s.agentsSelectedConversation, null);
-    } else if (s.linkHold.tag === 'Target') {
+    } else if (s.linkHold.tag === 'Target' || s.linkHold.tag === 'Bound') {
       const active = activeThreadOf(s);
       if (active) assert.equal(active.id, s.linkHold.threadId);
     } else assert.equal(s.linkHold.tag, 'None');
@@ -1536,7 +1553,8 @@ test("standalone Artifact view uses a closed tagged union with requestId guards,
 });
 
 test('malformed thread and artifact routes do not fall through to Mail or a query link', () => {
-  for (const hash of ['#/thread/', '#/thread/t-1/', '#/artifact/', '#/artifact/a%20b', '#/artifact/' + 'a'.repeat(129)]) {
+  for (const hash of ['#/thread/', '#/thread/t-1/', '#/artifact/', '#/artifact/a%20b', '#/artifact/' + 'a'.repeat(129),
+    '#/thread?id=missing', '#/artifact?id=missing', '#/thread%2Fmissing', '#/artifact%2Fmissing', '#thread/t-1/', '#/THREAD/t-1']) {
     assert.deepEqual(parseHashDeepLink(hash), { kind: 'malformed' });
     assert.deepEqual(parseDeepLinkLocation('?artifact=valid', hash), { kind: 'malformed' });
   }

@@ -422,7 +422,7 @@ export function visibleThreads(state) {
 
 export function activeThreadOf(state) {
   if (state.linkHold.tag === 'Held') return null;
-  if (state.linkHold.tag === 'Target') {
+  if (state.linkHold.tag === 'Target' || state.linkHold.tag === 'Bound') {
     if (state.view.tag !== 'Mail' && state.view.tag !== 'Thread') return null;
     const id = state.linkHold.threadId;
     return state.threads.find(t => t.id === id) ?? state.trashedThreads.find(t => t.id === id) ?? null;
@@ -514,7 +514,9 @@ function cachedArtifact(incoming, previous) {
 
 // Only accepted actions reach this transition. A new Held object also retires
 // the previous visit, even on Back to the same address. Target permits the
-// named thread while a post loads, never a fallback or a read receipt.
+// named thread while a post loads, never a fallback or a read receipt. Bound
+// keeps an opened link on its thread until the reader chooses: if the thread
+// leaves the list (another client trashed it), the hold returns, never a fallback.
 function transitionLinkHold(state, action, next) {
   const hold = state.linkHold;
   switch (action.type) {
@@ -522,13 +524,16 @@ function transitionLinkHold(state, action, next) {
     case 'LINK_FAILED':
       return { tag: 'Held' };
     case 'LINK_OPENED':
+      return hold.tag === 'Target' ? { tag: 'Bound', threadId: hold.threadId } : { tag: 'None' };
     case 'MOVE_SELECTION':
+    case 'READER_ACTED':
       return { tag: 'None' };
     case 'OPEN_THREAD':
     case 'SELECT_THREAD':
       if (!action.linkVisit && !action.postVisit) return { tag: 'None' };
       // A live refresh can reselect a post that was already verified.
-      return hold.tag === 'None' ? hold : { tag: 'Target', threadId: action.id };
+      if (hold.tag === 'None' || (hold.tag === 'Bound' && hold.threadId === action.id)) return hold;
+      return { tag: 'Target', threadId: action.id };
     case 'SELECT_AGENT_CONVERSATION':
       return action.key ? { tag: 'None' } : hold;
     case 'NAVIGATE_MAIL':
@@ -540,10 +545,13 @@ function transitionLinkHold(state, action, next) {
     case 'OPEN_SEARCH':
     case 'OPEN_SETTINGS':
     case 'NAVIGATE_BUCKET':
-      return next.view !== state.view && hold.tag === 'Target' ? { tag: 'Held' } : hold;
+      if (next.view === state.view) return hold;
+      if (hold.tag === 'Target') return { tag: 'Held' };
+      return hold.tag === 'Bound' ? { tag: 'None' } : hold;
     default:
       // A refresh can move the target out of this filter before its post loads.
       // Require a fresh selection of the target before a reveal can release it.
+      if (hold.tag === 'Bound' && next.activeThreadId !== hold.threadId) return { tag: 'Held' };
       if (hold.tag === 'Target' && (next.activeThreadId !== hold.threadId ||
           (action.type === 'THREAD_PHASE_CHANGED' && action.id === hold.threadId && action.state?.phase === 'snoozed'))) {
         return { tag: 'Held' };
@@ -600,6 +608,9 @@ function reduceWorkspace(state, action) {
         afterSend: transitionAfterSend(state.afterSend, { type: 'AFTER_SEND_CLEAR' }),
       };
     }
+    case 'READER_ACTED':
+      // A command on the bound thread is a reader choice; the queue then advances as usual.
+      return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id ? { ...state } : state;
     case 'LINK_OPENED':
       if (state.linkHold.tag === 'Target' && activeThreadOf(state)) return { ...state };
       if (state.linkHold.tag === 'Held' && state.view.tag === 'Artifact' && state.view.phase === 'Ready') return { ...state };
@@ -612,7 +623,7 @@ function reduceWorkspace(state, action) {
     }
 
     case 'ARTIFACTS_READ_START': {
-      if (state.linkHold.tag !== 'None' || !isHumanViewer(state.viewer) || state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
+      if (state.linkHold.tag === 'Held' || state.linkHold.tag === 'Target' || !isHumanViewer(state.viewer) || state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
           state.view.tag !== 'Mail' || state.view.filter !== 'artifacts' || isBulkSelecting(state)) return state;
       const targets = new Map(visibleThreads(state).filter(hasUnreadMail).map(t => [t.id, t]));
       return targets.size ? { ...state, artifactReads: { tag: 'Saving', targets } } : state;
@@ -1415,7 +1426,7 @@ export function mapKeyToAction(state, keyEvent) {
     return null;
   }
 
-  if (state.view.tag === "Thread" && state.linkHold.tag === 'None') {
+  if (state.view.tag === "Thread" && (state.linkHold.tag === 'None' || state.linkHold.tag === 'Bound')) {
     const isTrashed = state.trashedThreads?.some((t) => t.id === state.view.id);
     if (!isTrashed) {
       if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
@@ -1436,7 +1447,9 @@ export function parseHashDeepLink(hash) {
   if (mThread) return { kind: "thread", id: mThread[1] };
   const mArt = trimmed.match(/^#\/?artifact\/([A-Za-z0-9_-]{1,128})$/);
   if (mArt) return { kind: "artifact", id: mArt[1] };
-  if (/^#\/?(?:thread|artifact)(?:\/|$)/.test(trimmed)) return { kind: 'malformed' };
+  // Any other thread or artifact address (a query, an encoded slash, a trailing
+  // slash, another case) is a broken link, never plain Mail.
+  if (/^#\/?(?:thread|artifact)/i.test(trimmed)) return { kind: 'malformed' };
   return null;
 }
 

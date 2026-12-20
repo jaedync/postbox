@@ -332,8 +332,9 @@ function parseDeepLink() {
   return link;
 }
 
+// Bound is an opened link: reads and commands may act on its own thread.
 function unresolvedLink() {
-  return state.linkHold.tag !== 'None';
+  return state.linkHold.tag === 'Held' || state.linkHold.tag === 'Target';
 }
 
 function rememberMailFilter(filter) {
@@ -1379,6 +1380,8 @@ async function ensureThreadArtifact(threadId) {
 
   artifactLoadsInFlight.add(threadId);
   let retryCurrent = false;
+  // A failure belongs to the visit that started this request, not to a newer one.
+  const visitAtStart = postLink.target;
   try {
     const timelinePromise = needsMessages ? api.getThreadTimeline(threadId).catch(error => {
       if (error?.status === 401 || error?.status === 403) {
@@ -1446,12 +1449,14 @@ async function ensureThreadArtifact(threadId) {
     else if (postLink.tag === 'Opening' && postLink.target.threadId === threadId) {
       // A cached timeline can be identical, so no THREAD_UPSERT was necessary.
       if (messagesLoadedFor.has(threadId)) syncLinkedPost(activeThreadOf(state));
+      else if (postLink.target !== visitAtStart) void ensureThreadArtifact(threadId);
       else missingPost(postLink.target);
     }
   }
 }
 
 async function runThreadCommand(threadId, action) {
+  dispatch({ type: 'READER_ACTED', id: threadId });
   try {
     const res = await api.sendCommand(threadId, action);
     if (action === "snooze") {
@@ -1519,6 +1524,7 @@ async function runBulkCommand(ids, action) {
 async function runTrashThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
+  for (const id of targets) dispatch({ type: 'READER_ACTED', id });
   const trashedIds = [];
   let lastError = null;
 
@@ -1582,6 +1588,7 @@ async function runRestoreThreads(ids) {
 }
 
 async function runPurgeThread(id) {
+  dispatch({ type: 'READER_ACTED', id });
   try {
     await api.purgeThread(id);
     pendingPurgeId = null;
