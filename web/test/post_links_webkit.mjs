@@ -10,6 +10,17 @@ const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHE
 
 // Hold identity and timeline reads separately. A receipt can arrive before either
 // comment, and a live session can later take over the original wire address.
+// Playwright's WebKit backend reports each JavaScript console error as a page error
+// (playwright-core WKPage _onConsoleMessage). WebKit logs a same-origin fetch that a
+// navigation cancels as "Fetch API cannot load <url> due to access control checks."
+// The app makes only same-origin requests, so this text means a cancelled request.
+// Playwright splits the text at its first colon (splitErrorMessage): the name is
+// "Fetch API cannot load http" and the message is the rest of the address.
+function cancelledFetch(error) {
+  return /^Fetch API cannot load https?$/.test(String(error?.name || '')) &&
+    /^\/[^\s]+ due to access control checks\.$/.test(String(error?.message || ''));
+}
+
 async function readerChecks() {
   const data = makeTouchData();
   const [topic, next] = data.threads;
@@ -30,7 +41,7 @@ async function readerChecks() {
   const viewer = Promise.withResolvers();
   let history = Promise.withResolvers();
   const errors = [];
-  page.on('pageerror', err => errors.push(err.message));
+  page.on('pageerror', err => { if (!cancelledFetch(err)) errors.push(err.message); });
   try {
     await page.route('**/api/me', async route => {
       await viewer.promise;
@@ -138,7 +149,7 @@ async function run(name, options, signIn) {
   const url = id => `${mock.url}/#/thread/${topic.id}/post/${id}`;
   const openSearch = () => page.locator(phone ? '[data-mobile-tab="search"]' : '#header-search-btn').tap();
   const linked = id => page.locator(`#forum-stream [data-message-id="${id}"].linked-post`);
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('pageerror', error => { if (!cancelledFetch(error)) errors.push(error.message); });
   page.on('request', req => {
     if (req.url().endsWith('/read') && req.method() === 'POST') reads.push([new URL(req.url()).pathname, req.postDataJSON().last_read_message_id]);
   });
