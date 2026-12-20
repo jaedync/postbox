@@ -140,7 +140,7 @@ function startTarget(saved, { hash = '', origin = 'https://hub.test', navigation
 test('only a load that replaces the app page takes its saved state: a reload, or a notification newer than the load', () => {
   const held = { href: 'https://hub.test/#/thread/', held: true };
   // An error page between the app and this reload: the app page left before it began.
-  for (const saved of [left(held, { hidden: STARTED - 1000 }), held, left(held, { hidden: 0 })]) {
+  for (const saved of [left(held, { hidden: STARTED - 1000 }), left(held, { hidden: 0 })]) {
     const between = startTarget(saved);
     assert.deepEqual(between.replaced, [], JSON.stringify(saved));
     assert.equal(between.window.postboxStartHeld, undefined);
@@ -153,6 +153,19 @@ test('only a load that replaces the app page takes its saved state: a reload, or
     assert.equal(newer.window.postboxStartHeld, true);
     const older = startTarget(left(held, { notice: STARTED - 300 }), { navigation });
     assert.deepEqual(older.replaced, [], navigation);
+  }
+});
+
+test('a saved state from the previous release keeps its rule during the update: a reload only', () => {
+  // Releases before 'hidden' saved { href, held }; an older one also saved 'at'.
+  for (const saved of [{ href: 'https://hub.test/#thread/t_9', held: true }, { href: 'https://hub.test/#thread/t_9', held: true, at: 1 }]) {
+    const reload = startTarget(saved);
+    assert.deepEqual(reload.replaced, [[{ k: 1 }, 'https://hub.test/#thread/t_9']]);
+    assert.equal(reload.window.postboxStartHeld, true);
+    assert.equal(reload.store.size, 0);
+    const other = startTarget(saved, { navigation: 'navigate' });
+    assert.deepEqual(other.replaced, []);
+    assert.equal(other.store.size, 0);
   }
 });
 

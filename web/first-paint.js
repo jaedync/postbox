@@ -176,7 +176,11 @@
       const type = typeof performance !== 'undefined' ? performance.getEntriesByType?.('navigation')?.[0]?.type : null;
       const fromApp = Number(saved?.hidden) >= started;
       const newer = type === 'reload' || Number(saved?.notice) >= Math.floor(started);
-      const url = fromApp && newer && typeof saved?.href === 'string' ? new URL(saved.href, location.href) : null;
+      // A page of an earlier release saved no 'hidden' time. Its state reaches the
+      // first load of this release once, in the reload of an update: keep its rule.
+      const earlier = saved !== null && typeof saved === 'object' && !('hidden' in saved);
+      const take = earlier ? type === 'reload' : fromApp && newer;
+      const url = take && typeof saved?.href === 'string' ? new URL(saved.href, location.href) : null;
       if (url && url.origin === location.origin) {
         if (url.href !== location.href) history.replaceState(history.state, '', url.href);
         if (saved.held === true) window.postboxStartHeld = true;

@@ -24,7 +24,10 @@ const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAMAAACqqpYoA
 const webp = 'data:image/webp;base64,UklGRjgAAABXRUJQVlA4ICwAAACQAQCdASoDAAIAAgA0JaACdLoAA5gA/vmTb/+QH/+QH/+QH/8gP+IXeyAwAA==';
 const sources = [webp, png, webp, png, webp, png];
 
-async function fixture(t) {
+// POSTBOX_PREVIOUS_BIN: the binary of the release in production, for the upgrade test.
+const previousBinary = process.env.POSTBOX_PREVIOUS_BIN ? resolve(process.env.POSTBOX_PREVIOUS_BIN) : null;
+
+async function fixture(t, { bin = binary } = {}) {
   const dir = mkdtempSync(join(target, 'artifact-links-'));
   const password = randomBytes(24).toString('hex');
   const env = { HOME: dir, POSTBOX_ADMIN_PASSWORD: password };
@@ -46,9 +49,19 @@ async function fixture(t) {
   const addr = `${local.address}:${socket.address().port}`;
   await new Promise((done, fail) => socket.close(err => err ? fail(err) : done()));
   const origin = `http://${addr}`;
-  child = spawn(binary, ['serve', '--mode', 'hub', '--addr', addr, '--data-dir', dir], { env, stdio: ['ignore', 'pipe', 'ignore'] });
-  const [banner] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
-  assert.ok(banner.toString().includes('listening (mode=hub) on ' + origin));
+  async function serve(path) {
+    child = spawn(path, ['serve', '--mode', 'hub', '--addr', addr, '--data-dir', dir], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    const [banner] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
+    assert.ok(banner.toString().includes('listening (mode=hub) on ' + origin));
+  }
+  await serve(bin);
+  // Replace the running hub with this build on the same address and data.
+  async function upgrade() {
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+    await serve(binary);
+  }
   async function api(path, body, token = agent) {
     const res = await fetch(origin + path, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000),
@@ -74,7 +87,7 @@ async function fixture(t) {
   assert.equal((await api('/api/threads')).find(row => row.id === id).artifact_id, form.id);
   const unread = async () => (await api('/api/threads', undefined, human)).find(row => row.id === id).unread_for_human;
   const settle = tid => api(`/api/threads/${tid}/command`, { action: 'settle' }, human);
-  return { origin, password, gallery, form, id, api, unread, settle, human };
+  return { origin, password, gallery, form, id, api, unread, settle, human, upgrade };
 }
 
 async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }) {
@@ -982,6 +995,31 @@ test('a reload that runs past its stall time still stops when a newer link canno
   update.release();
   await page.waitForTimeout(3000);
   await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
+  await checkNoWrites(page, origin, api, id, writes);
+});
+
+test('an automatic update from the previous release keeps a notification that arrives during its reload',
+  { skip: !previousBinary && 'set POSTBOX_PREVIOUS_BIN to the production binary' }, async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, upgrade } = await fixture(t, { bin: previousBinary });
+  await signIn(page, origin, password);
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route(url => url.pathname === '/', async route => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    held.resolve();
+    await gate.promise;
+    await route.continue().catch(() => {});
+  }, { times: 1 });
+  await upgrade();
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await Promise.race([held.promise, new Promise((_, fail) => setTimeout(() => fail(new Error('no automatic update')), 30_000))]);
+  await notify(page, missingId);
+  await page.waitForTimeout(500);
+  const writes = recordWrites(page);
+  gate.resolve();
+  await page.waitForFunction(() => performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
+    document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
+  await page.waitForTimeout(2500);
   await checkNoWrites(page, origin, api, id, writes);
 });
 
