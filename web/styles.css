@@ -5342,19 +5342,69 @@ mark.find-mark.is-current {
   text-align: left;
 }
 
-.artifact-html {
+.main-content:has(.artifact-html), .standalone-artifact-detail:has(.artifact-html) {
+  max-width: none;
+}
+
+.artifact.artifact-html {
+  position: static;
   width: 100%;
   min-width: 0;
+  margin: 0;
+  padding: 0;
+  color: var(--fg);
+  background: var(--bg);
+  border: 0;
 }
+
+.html-artifact-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-height: 48px;
+}
+
+.html-artifact-title {
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.standalone-artifact-detail .request-surface:has(.artifact-html) { gap: 0; }
+.standalone-artifact-detail:has(.artifact-html) .forum-header { padding-bottom: 0; border: 0; }
+.standalone-artifact-detail .artifact-html:not(:modal) .html-artifact-title { display: none; }
+.html-artifact-toolbar .btn { flex: none; min-height: 44px; color: var(--accent-ink); }
 
 .html-artifact-frame {
   display: block;
   width: 100%;
-  min-height: 520px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--bg);
+  height: min(70dvh, 720px);
+  border: 0;
+  background: white;
 }
+
+.artifact.artifact-html:modal {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.artifact-html:modal .html-artifact-toolbar {
+  flex: none;
+  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--line);
+}
+
+.artifact-html:modal .html-artifact-frame { flex: 1 1 0; min-height: 0; }
 
 .card-artifact-surface {
   display: flex;

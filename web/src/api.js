@@ -148,7 +148,8 @@ export function normalizeArtifact(raw, extras = {}) {
     return {
       ...base,
       kind: "html",
-      html: revision.rendered_html ?? revision.body_text ?? "",
+      // Only the server rendering has passed the document and stylesheet allowlists.
+      html: typeof revision.rendered_html === 'string' ? revision.rendered_html : '',
       markdown: revision.body_text ?? "",
       comments: rawComments.map((c) => ({
         ...c,
