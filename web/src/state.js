@@ -1518,19 +1518,24 @@ export function parseHashDeepLink(hash) {
   // decode to, and in what is left when each escape (valid or broken, with up to two
   // letters or digits) is dropped. A route name at the start, also one that an escape
   // took the first letter of (%2a before "rtifact"), is a broken route.
-  if (trimmed.includes('%') && [decoded, dropEscapes(trimmed), dropEscapes(decoded)].some(namesRoute)) {
-    return { kind: 'malformed' };
-  }
+  if (trimmed.includes('%') && escapeForms(trimmed).some(namesRoute)) return { kind: 'malformed' };
   // A route name right after the leading slash, joined to an ID (#/thread01a2) or
-  // before a post address (#thread01a2/post/p-1), is a broken route too.
-  if (/^#\/+(?:thread|artifact)/i.test(trimmed) || /^#[^A-Za-z0-9]*thread[^/]*\/post\//i.test(trimmed)) {
+  // before a post address (#thread01a2/post/p-1), is a broken route too. So is a name
+  // joined to an ID without any slash (#thread01a2f3c4-...); #artifact2 stays an anchor.
+  if (/^#\/+(?:thread|artifact)/i.test(trimmed) || /^#[^A-Za-z0-9]*thread[^/]*\/post\//i.test(trimmed) ||
+    /^#[^A-Za-z0-9]*(?:thread|artifact)[0-9][A-Za-z0-9_-]{3,}/i.test(trimmed)) {
     return { kind: 'malformed' };
   }
   return null;
 }
 
-function dropEscapes(text) {
-  return text.replace(/%[0-9A-Za-z]{0,2}/g, '');
+// The forms an escaped text can take: decoded, and with each escape dropped, either
+// with up to two letters or digits after it (%ZZ, %2a) or only with hex digits after
+// it, so that a broken escape inside a name (t%Fhread) keeps the letter after it.
+function escapeForms(text) {
+  const decoded = decodeHash(text);
+  const drop = value => [value.replace(/%[0-9A-Za-z]{0,2}/g, ''), value.replace(/%[0-9A-Fa-f]{0,2}/g, '')];
+  return [text, decoded, ...drop(text), ...drop(decoded)];
 }
 
 function namesRoute(text) {
@@ -1538,10 +1543,12 @@ function namesRoute(text) {
 }
 
 // A query key that names the artifact link in another form (another case, an escaped
-// "=", a space, a broken escape) is a broken artifact link, never plain Mail.
+// "=", a space, a broken escape, an escape encoded again) is a broken artifact link,
+// never plain Mail.
 export function isArtifactQueryKey(key) {
   const text = String(key);
-  return /^artifact/i.test(text.replace(/[^A-Za-z]/g, '')) || /^a?rtifact/i.test(dropEscapes(text).replace(/[^A-Za-z]/g, ''));
+  return /^artifact/i.test(text.replace(/[^A-Za-z]/g, '')) ||
+    escapeForms(text).some(form => /^a?rtifact/i.test(form.replace(/[^A-Za-z]/g, '')));
 }
 
 export function hasArtifactQuery(search) {

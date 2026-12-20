@@ -156,16 +156,16 @@ test('only a load that replaces the app page takes its saved state: a reload, or
   }
 });
 
-test('a saved state from the previous release keeps its rule during the update: a reload only', () => {
-  // Releases before 'hidden' saved { href, held }; an older one also saved 'at'.
+test('a saved state without the time the page left is not applied', () => {
+  // Releases before 8f1ac0c saved { href, held } (and earlier also 'at'). Production
+  // runs 8f1ac0c, which records 'hidden'; such a state cannot show which page saved it.
   for (const saved of [{ href: 'https://hub.test/#thread/t_9', held: true }, { href: 'https://hub.test/#thread/t_9', held: true, at: 1 }]) {
-    const reload = startTarget(saved);
-    assert.deepEqual(reload.replaced, [[{ k: 1 }, 'https://hub.test/#thread/t_9']]);
-    assert.equal(reload.window.postboxStartHeld, true);
-    assert.equal(reload.store.size, 0);
-    const other = startTarget(saved, { navigation: 'navigate' });
-    assert.deepEqual(other.replaced, []);
-    assert.equal(other.store.size, 0);
+    for (const navigation of ['reload', 'navigate']) {
+      const page = startTarget(saved, { navigation });
+      assert.deepEqual(page.replaced, [], navigation);
+      assert.equal(page.window.postboxStartHeld, undefined);
+      assert.equal(page.store.size, 0);
+    }
   }
 });
 
