@@ -120,6 +120,114 @@ test('a missing artifact link never reads the default row (desktop split)', asyn
   assert.equal(await unread(), true, 'the hub keeps the reply unread');
 });
 
+test('a timeline that arrives after a failed link does not read the default row', async t => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const { origin, password, form, id, api, unread } = await fixture(t);
+  // Long enough that the preview scrolls to its newest post when the timeline arrives.
+  const longReply = Array.from({ length: 80 }, (_, i) => `Line ${i + 1} of a long reply for the reader.`).join('\n\n');
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: longReply });
+  assert.equal(await unread(), true, 'precondition: the request has an unread reply');
+  await page.route(url => url.origin !== origin, route => route.abort());
+  const holdTimeline = Promise.withResolvers(), timelineHeld = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/timeline*`, async route => {
+    timelineHeld.resolve();
+    await holdTimeline.promise;
+    await route.continue();
+  });
+  const writes = [];
+  page.on('request', req => { if (req.method() === 'POST' && /\/api\/threads\/.*\/(read|trash)$/.test(req.url())) writes.push(new URL(req.url()).pathname); });
+  await page.goto(origin);
+  await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await Promise.race([timelineHeld.promise, page.waitForTimeout(8000).then(() => { throw new Error('the default timeline was never requested'); })]);
+  const holdA = Promise.withResolvers(), aHeld = Promise.withResolvers();
+  await page.route(`**/api/artifacts/${form.id}/answers*`, async route => { aHeld.resolve(); await holdA.promise; await route.continue(); });
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${form.id}`);
+  await aHeld.promise;
+  await page.evaluate(value => { location.hash = value; }, '#/artifact/01a20000-0000-7000-8000-000000000004');
+  await page.getByText(/not found/i).first().waitFor();
+  holdTimeline.resolve();
+  holdA.resolve();
+  await page.waitForTimeout(2000);
+  assert.ok(await page.getByText('Line 80 of a long reply').count() > 0, 'precondition: the preview shows the newest post');
+  assert.deepEqual(writes, [], 'the default preview is not read');
+  assert.equal(await unread(), true);
+});
+
+test('Back after a failed link and a cancelled link keeps the default row unread', async t => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const { origin, password, gallery, form, id, api } = await fixture(t);
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.goto(origin);
+  await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
+  const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await signedIn;
+  await page.waitForTimeout(2500); // Linux WebKit "online" event, see attention_live.mjs.
+  const writes = [];
+  page.on('request', req => { if (req.method() === 'POST' && /\/api\/threads\/.*\/(read|trash)$/.test(req.url())) writes.push(new URL(req.url()).pathname); });
+  const holdA = Promise.withResolvers(), aHeld = Promise.withResolvers();
+  await page.route(`**/api/artifacts/${form.id}/answers*`, async route => { aHeld.resolve(); await holdA.promise; await route.continue(); });
+  const missing = '01a20000-0000-7000-8000-000000000002';
+  // Link C stays pending until the reader goes Back, which cancels it.
+  const holdC = Promise.withResolvers(), cHeld = Promise.withResolvers();
+  await page.route(`**/api/artifacts/${gallery.id}`, async route => { cHeld.resolve(); await holdC.promise; await route.continue(); });
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${form.id}`);
+  await aHeld.promise;
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${missing}`);
+  await page.getByText(/not found/i).first().waitFor();
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${gallery.id}`);
+  await cHeld.promise;
+  await page.goBack();
+  holdA.resolve();
+  await page.waitForTimeout(500);
+  holdC.resolve();
+  // A live update refreshes the list and the default preview.
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'A live update.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes, [], 'no thread is read or trashed before the reader chooses one');
+  // A real choice still works: open the row and it is read.
+  await page.locator('.thread-row').first().click();
+  await page.waitForTimeout(1500);
+  assert.ok(writes.some(path => path.endsWith('/read')), 'a chosen thread is read: ' + writes.join(','));
+});
+
+test('a failed link with the palette open returns to the list', async t => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const { origin, password, form } = await fixture(t);
+  await page.route(url => url.origin !== origin, route => route.abort());
+  await page.goto(origin);
+  await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
+  const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await signedIn;
+  await page.waitForTimeout(2500);
+  const holdA = Promise.withResolvers(), aHeld = Promise.withResolvers(), holdB = Promise.withResolvers();
+  await page.route(`**/api/artifacts/${form.id}/answers*`, async route => { aHeld.resolve(); await holdA.promise; await route.continue(); });
+  const missing = '01a20000-0000-7000-8000-000000000003';
+  await page.route(`**/api/artifacts/${missing}*`, async route => { await holdB.promise; await route.continue(); });
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${form.id}`);
+  await aHeld.promise;
+  await page.evaluate(value => { location.hash = value; }, `#/artifact/${missing}`);
+  await page.keyboard.press('Control+k');
+  await page.waitForTimeout(300);
+  holdB.resolve();
+  await page.getByText(/not found/i).first().waitFor();
+  holdA.resolve();
+  await page.waitForTimeout(800);
+  assert.equal(await page.getByText('Loading artifact').count(), 0, 'no loading view is left behind');
+  assert.ok(await page.locator('.thread-row').first().isVisible(), 'the reader is back on the list');
+});
+
 for (const order of ['older visit finishes last', 'older visit finishes first']) {
   test(`a failed link retires an older artifact visit (${order})`, async t => {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1400 }, serviceWorkers: 'block' });

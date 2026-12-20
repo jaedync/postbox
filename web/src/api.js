@@ -2185,7 +2185,10 @@ export function createApiClient({
           if (connection.source !== source || connection.tag !== 'Open') return;
           lastFrameAt = Date.now();
           if (ev.type === 'heartbeat') {
-            if (connection.stableDue) transition('Stable');
+            // The hub beats once at connect, even on a stream that then dies. Only a
+            // later beat after the dwell proves the stream.
+            connection.beats = (connection.beats || 0) + 1;
+            if (connection.stableDue && connection.beats >= 2) transition('Stable');
             return;
           }
           let payload;

@@ -334,7 +334,8 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   assert.equal(sources[0].url, "/api/events?ticket=tkt-1&heartbeat=true");
   sources[0].onopen();
   assert.deepEqual(events.at(-1), ["live", 1, false]);
-  // Let stability dwell finish, then a beat proves the stream.
+  // The connect beat, then a later beat after the dwell, prove the stream.
+  sources[0].beat();
   await new Promise((r) => setTimeout(r, 40));
   sources[0].beat();
 
@@ -348,6 +349,7 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   assert.equal(sources[1].url, "/api/events?ticket=tkt-2&heartbeat=true", "must mint fresh ticket instead of reusing expired tkt-1");
   sources[1].onopen();
   assert.deepEqual(events.at(-1), ["live", 2, true]);
+  sources[1].beat();
   await new Promise((r) => setTimeout(r, 40));
   sources[1].beat();
 
@@ -490,6 +492,36 @@ test("streams that open but never send a frame still reach Offline", async () =>
   unsub();
   assert.ok(status.includes("offline"), "silent open streams must not reset the failure count: " + status.join(","));
   assert.ok(sources.every((s) => s.closed));
+});
+
+test("a connect heartbeat that arrives late does not prove a stream", async () => {
+  const sources = [];
+  class LateBeatSource {
+    constructor(url) {
+      this.url = url; this.closed = false; this.listeners = {}; sources.push(this);
+      queueMicrotask(() => this.onopen?.());
+      // The first beat comes after the stable dwell, then the stream goes silent.
+      setTimeout(() => { if (!this.closed) this.listeners.heartbeat?.({ type: "heartbeat", data: "{}" }); }, 30);
+    }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    close() { this.closed = true; }
+  }
+  const api = createApiClient({
+    demoMode: false, getToken: () => "tok",
+    fetchImpl: async () => makeJsonResponse(200, { ticket: "t" }),
+    EventSourceImpl: LateBeatSource,
+  });
+  const status = [];
+  const unsub = api.subscribeEvents({
+    staleAfterMs: 80, stableAfterMs: 20, retryBaseMs: 5, retryMaxMs: 10,
+    onReconnecting: () => status.push("reconnecting"),
+    onOffline: () => status.push("offline"),
+  });
+  for (let waited = 0; !status.includes("offline") && waited < 3000; waited += 5) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  unsub();
+  assert.ok(status.includes("offline"), "one late beat must not reset the failure count: " + status.join(","));
 });
 
 test("normalizeArtifact converts server ArtifactWithRevision payloads for form, diff, gallery, and markdown", () => {
