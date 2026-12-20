@@ -195,7 +195,8 @@ for (const [name, options] of [
         data.threads[1].artifact_kind = 'form';
         return route.fulfill({ json: data.threads });
       });
-      const refreshed = page.waitForResponse('**/api/trash');
+      // Wait for the changed list itself: a startup /api/trash response can arrive first.
+      const refreshed = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads');
       mock.emitSse('thread_updated', { thread_id: 'review-1', phase: 'inbox' });
       await (await refreshed).finished();
     } finally {

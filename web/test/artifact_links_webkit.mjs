@@ -369,6 +369,55 @@ for (const step of ['Back', 'a rejected command']) {
   });
 }
 
+test('Back to an artifact query address starts a link visit', async t => {
+  const page = await newPage(t);
+  const { origin, password, gallery, id, api, human } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  await page.goto(origin + '/a/' + gallery.id + '#forum-stream');
+  await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
+  await page.evaluate(value => { location.hash = value; }, `#/thread/${other}`);
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+  await api('/api/threads/' + other + '/trash', {}, human);
+  await page.waitForTimeout(1000);
+  const writes = recordWrites(page);
+  await page.goBack();
+  await page.waitForTimeout(1500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the gallery request is not read or trashed');
+  assert.ok(await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).count() > 0, 'Back shows the gallery again');
+});
+
+test('a notification click for the open address starts a new visit', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
+  await signIn(page, origin, password);
+  await page.evaluate(value => { location.hash = value; }, `#thread/${other}`);
+  await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
+  await page.waitForTimeout(800);
+  // The reader trashes the linked thread; the queue advances to the next row.
+  await page.keyboard.press('Delete');
+  await page.getByText('Moved to Trash.').first().waitFor();
+  await page.waitForTimeout(800);
+  const writes = recordWrites(page);
+  // The service worker relays a notification click for the thread that the address still names.
+  await page.evaluate(threadId => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+    origin: location.origin, data: { type: 'postbox:open-thread', threadId },
+  })), other);
+  await page.waitForTimeout(1500);
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the other request.' });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('#');
+  await page.waitForTimeout(500);
+  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the next row is not read or trashed after the click');
+});
+
 test('an old timeline failure does not cancel a newer post visit in the same thread', async t => {
   const page = await newPage(t);
   const { origin, password, id, api } = await fixture(t);

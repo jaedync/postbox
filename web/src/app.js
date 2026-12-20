@@ -302,6 +302,14 @@ const messagesLoadedFor = new Set();
 let highlightAgentTimer = null;
 const POST_UNAVAILABLE = 'Post unavailable.';
 let postLink = { tag: 'Idle' };
+// The router's last address (see routeLocation). Replacing the address in place
+// updates it too, so a same-address popstate (the HTML full view) routes nothing.
+let routedHref = window.location.href;
+let routeSeq = 0;
+function replaceAddress(stateObject, url) {
+  window.history.replaceState(stateObject, '', url);
+  routedHref = window.location.href;
+}
 let pendingDeepLink = parseDeepLink();
 let deepLinkInFlight = null;
 let artifactLoadSeq = 0;
@@ -344,7 +352,7 @@ function rememberMailFilter(filter) {
   url.hash = filter === 'inbox' ? '' : `#/mail/${filter}`;
   if (url.href === window.location.href) return;
   try {
-    window.history.replaceState(window.history.state, '', url);
+    replaceAddress(window.history.state, url);
   } catch (error) {
     console.warn('Could not save the Mail filter.', error.name);
   }
@@ -356,7 +364,7 @@ function clearQueryDeepLinkFromUrl(replacementHash) {
     if (!url.searchParams.has("artifact")) return;
     url.searchParams.delete("artifact");
     if (replacementHash) url.hash = replacementHash;
-    window.history.replaceState(window.history.state, "", url);
+    replaceAddress(window.history.state, url);
   } catch (error) {
     console.warn('Could not update the artifact URL.', error.name);
   }
@@ -377,7 +385,7 @@ function clearConsumedDeepLinkFromUrl() {
     if (changed && window.history && typeof window.history.replaceState === "function") {
       const nextSearch = url.searchParams.toString();
       const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
-      window.history.replaceState(null, "", nextUrl);
+      replaceAddress(null, nextUrl);
     }
   } catch (error) {
     console.warn('Could not clear the navigation URL.', error.name);
@@ -1466,6 +1474,7 @@ function readerActed(id, ok, visit) { dispatch({ type: 'READER_ACTED', id, ok, v
 
 async function runThreadCommand(threadId, action) {
   const visit = readerActing(threadId);
+  const route = routeSeq;
   try {
     let res;
     try {
@@ -1489,7 +1498,8 @@ async function runThreadCommand(threadId, action) {
       state: nextState,
       approval: res?.next?.approval,
     });
-    if (state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
+    // A newer visit (Back, Forward, a link) owns the view now; do not leave it.
+    if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
     const counts = mailFilterCounts(state.threads, state.trashedThreads);
@@ -5064,7 +5074,13 @@ darkMedia.addEventListener("change", () => {
   if (state.calm.tag !== "Hidden" || state.view.tag === 'Settings') render();
 });
 
-window.addEventListener("hashchange", () => {
+// Every history move goes through one router: hashchange, popstate (a query address
+// such as ?artifact= changes no hash) and a notification click for the open address.
+// Browsers fire popstate and hashchange for one hash move; the address check runs it once.
+function routeLocation({ force = false } = {}) {
+  if (!force && window.location.href === routedHref) return;
+  routedHref = window.location.href;
+  routeSeq++;
   if (postLink.tag === 'Missing' && state.notice.text === POST_UNAVAILABLE) dispatch({ type: 'NOTICE_CLEAR' });
   leavePost(false);
   const hash = window.location.hash;
@@ -5074,9 +5090,11 @@ window.addEventListener("hashchange", () => {
     dispatch({ type: 'NAVIGATE_MAIL', filter, fromHistory: true });
     return;
   }
-  if (isPostAddress(hash) || parseHashDeepLink(hash)) {
-    clearQueryDeepLinkFromUrl();
-    pendingDeepLink = parseDeepLink();
+  const hashLink = isPostAddress(hash) || parseHashDeepLink(hash);
+  const link = hashLink ? null : parseDeepLink();
+  if (hashLink || link) {
+    if (hashLink) clearQueryDeepLinkFromUrl();
+    pendingDeepLink = hashLink ? parseDeepLink() : link;
     dispatch({ type: 'LINK_STARTED' });
     if (postLink.tag === 'Waiting') void refreshThreads();
     else void applyPendingDeepLink();
@@ -5084,7 +5102,10 @@ window.addEventListener("hashchange", () => {
   }
   if (unresolvedLink()) failDeepLink();
   else if (!hash && (state.view.tag === 'Artifact' || state.view.tag === 'Thread')) dispatch({ type: 'CLOSE_OR_BACK' });
-});
+}
+window.addEventListener("hashchange", () => routeLocation());
+window.addEventListener("popstate", () => routeLocation());
+window.addEventListener("postbox-route", () => routeLocation({ force: true }));
 
 function followLatest(stream) {
   if (stream === mountedDetail?.stream && postLink.tag === 'Linked') leavePost();

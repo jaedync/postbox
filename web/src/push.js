@@ -229,7 +229,11 @@ function createController(api, env) {
       if (origin !== env.location.origin) return;
       if (data?.type === "postbox:refresh-push") run("Refresh");
       if (data?.type === "postbox:open-thread" && typeof data.threadId === "string" && VALID_ID.test(data.threadId)) {
-        env.location.hash = `#thread/${data.threadId}`;
+        const hash = `#thread/${data.threadId}`;
+        // A click for the address that is already open fires no navigation event, but
+        // it is still a new visit (the thread can have changed since the address was set).
+        if (env.location.hash === hash) env.dispatchEvent?.(new env.Event('postbox-route'));
+        else env.location.hash = hash;
       }
     });
     env.document.addEventListener("visibilitychange", () => {

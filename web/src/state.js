@@ -1471,14 +1471,10 @@ export function mapKeyToAction(state, keyEvent) {
 
 const DEEP_LINK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+// Decode only valid ASCII escapes, one by one, so a broken escape elsewhere in the
+// address cannot keep an encoded slash or route name hidden.
 function decodeHash(hash) {
-  try {
-    return decodeURIComponent(hash);
-  } catch (error) {
-    // A broken escape cannot hide a route behind an encoded slash; check the raw text.
-    if (error instanceof URIError) return hash;
-    throw error;
-  }
+  return hash.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 export function parseHashDeepLink(hash) {
