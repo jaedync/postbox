@@ -2221,7 +2221,10 @@ export function createApiClient({
       const unsubscribe = () => transition('Stop');
       unsubscribe.checkLiveness = checkLiveness;
       unsubscribe.lastFrameAgeMs = () => Date.now() - lastFrameAt;
+      // retryNow is for a reader's request and starts the backoff again. Automatic
+      // callers (a list refresh, online, resume) use retry, which keeps the failure count.
       unsubscribe.retryNow = () => transition('Retry', 'manual');
+      unsubscribe.retry = () => transition('Retry');
       unsubscribe.offline = () => transition('Failed', 'Browser offline');
       unsubscribe.isOpen = () => connection.tag === 'Open';
       return unsubscribe;

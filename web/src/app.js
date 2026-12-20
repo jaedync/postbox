@@ -1758,8 +1758,8 @@ async function refreshThreads({ withFleet = true } = {}) {
     ) {
       if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
         dispatch({ type: "SYNC_LIVE", cursor: state.sync.cursor || 1 });
-      } else if (typeof unsubscribeEvents?.retryNow === "function") {
-        unsubscribeEvents.retryNow();
+      } else if (typeof unsubscribeEvents?.retry === "function") {
+        unsubscribeEvents.retry();
       } else {
         reconnectEvents();
       }
@@ -4950,8 +4950,8 @@ if (!demoMode) {
     // Some browsers announce the initial network without an offline transition.
     if (state.sync.tag === 'Connecting' || (state.sync.tag === 'Live' && unsubscribeEvents?.checkLiveness?.())) return;
     dispatch({ type: "SYNC_RECONNECTING" });
-    if (typeof unsubscribeEvents?.retryNow === "function") {
-      unsubscribeEvents.retryNow();
+    if (typeof unsubscribeEvents?.retry === "function") {
+      unsubscribeEvents.retry();
     } else {
       reconnectEvents();
     }
@@ -4972,7 +4972,7 @@ if (!demoMode) {
     if (Date.now() - lastResumeMs < RESUME_DEBOUNCE_MS) return;
     lastResumeMs = Date.now();
     if (state.sync.tag === "Offline" || state.sync.tag === "Error" || state.sync.tag === "Reconnecting") {
-      if (typeof unsubscribeEvents?.retryNow === "function") unsubscribeEvents.retryNow();
+      if (typeof unsubscribeEvents?.retry === "function") unsubscribeEvents.retry();
       else reconnectEvents();
       void refreshThreads();
       return;

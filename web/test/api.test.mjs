@@ -494,6 +494,37 @@ test("streams that open but never send a frame still reach Offline", async () =>
   assert.ok(sources.every((s) => s.closed));
 });
 
+test("automatic retries keep the failure count, so flapping streams still reach Offline", async () => {
+  const sources = [];
+  class FlapSource {
+    constructor(url) {
+      this.url = url; this.closed = false; this.listeners = {}; sources.push(this);
+      queueMicrotask(() => { this.onopen?.(); this.listeners.heartbeat?.({ type: "heartbeat", data: "{}" }); });
+      setTimeout(() => { if (!this.closed) this.onerror?.(); }, 5);
+    }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    close() { this.closed = true; }
+  }
+  const api = createApiClient({
+    demoMode: false, getToken: () => "tok",
+    fetchImpl: async () => makeJsonResponse(200, { ticket: "t" }),
+    EventSourceImpl: FlapSource,
+  });
+  const status = [];
+  let unsub;
+  unsub = api.subscribeEvents({
+    staleAfterMs: 5000, stableAfterMs: 4000, retryBaseMs: 50, retryMaxMs: 100,
+    // Like the app: a list refresh that succeeds asks the stream to try again at once.
+    onReconnecting: () => { status.push("reconnecting"); queueMicrotask(() => unsub.retry()); },
+    onOffline: () => status.push("offline"),
+  });
+  for (let waited = 0; !status.includes("offline") && waited < 3000; waited += 5) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  unsub();
+  assert.ok(status.includes("offline"), "automatic retries must not reset failures: " + status.join(","));
+});
+
 test("a connect heartbeat that arrives late does not prove a stream", async () => {
   const sources = [];
   class LateBeatSource {
