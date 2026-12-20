@@ -139,6 +139,7 @@ export function createInitialState(overrides = {}) {
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
     afterSend: { tag: "Idle" },
+    linkHold: { tag: 'None' },
     notice: { tag: "None" },
     palette: { tag: "Closed" },
     drawerOpen: false,
@@ -420,6 +421,12 @@ export function visibleThreads(state) {
 }
 
 export function activeThreadOf(state) {
+  if (state.linkHold.tag === 'Held') return null;
+  if (state.linkHold.tag === 'Target') {
+    if (state.view.tag !== 'Mail' && state.view.tag !== 'Thread') return null;
+    const id = state.linkHold.threadId;
+    return state.threads.find(t => t.id === id) ?? state.trashedThreads.find(t => t.id === id) ?? null;
+  }
   if (state.view.tag === "Thread") {
     return (
       state.threads.find((t) => t.id === state.view.id) ||
@@ -505,10 +512,95 @@ function cachedArtifact(incoming, previous) {
   return cached;
 }
 
-export function reduce(state, action) {
-  if (!action || typeof action.type !== "string") return state;
-
+// Only accepted actions reach this transition. A new Held object also retires
+// the previous visit, even on Back to the same address. Target permits the
+// named thread while a post loads, never a fallback or a read receipt.
+function transitionLinkHold(hold, action, changedView) {
   switch (action.type) {
+    case 'LINK_STARTED':
+    case 'LINK_FAILED':
+      return { tag: 'Held' };
+    case 'LINK_OPENED':
+    case 'MOVE_SELECTION':
+      return { tag: 'None' };
+    case 'OPEN_THREAD':
+    case 'SELECT_THREAD':
+      return action.linkVisit || action.postVisit
+        ? { tag: 'Target', threadId: action.id } : { tag: 'None' };
+    case 'SELECT_AGENT_CONVERSATION':
+      return action.key ? { tag: 'None' } : hold;
+    case 'NAVIGATE_MAIL':
+      if (!action.fromHistory) return { tag: 'None' };
+      return hold.tag === 'None' ? hold : { tag: 'Held' };
+    case 'CLOSE_OR_BACK':
+    case 'OPEN_AGENTS':
+    case 'OPEN_PEERS':
+    case 'OPEN_SEARCH':
+    case 'OPEN_SETTINGS':
+    case 'NAVIGATE_BUCKET':
+      return changedView && hold.tag === 'Target' ? { tag: 'Held' } : hold;
+    default:
+      return hold;
+  }
+}
+
+export function pairKeyOf(a, b) {
+  return [String(a || ""), String(b || "")].sort().join("::");
+}
+
+// Keep the same peer-pair keys in the Agents rail and the reducer.
+export function peerConversationKey(item) {
+  if (!item?.from_handle || !item.to_handle || item.thread_id ||
+      (item.kind === 'send' && !String(item.body || '').trim()) ||
+      item.from_via === 'human' || item.to_via === 'human' ||
+      (item.reply && (item.reply.from_via === 'human' || item.reply.from_handle !== item.to_handle)) ||
+      !['ask', 'ask_failed', 'send', 'reply', 'handoff'].includes(item.kind)) return null;
+  return pairKeyOf(item.from_handle, item.to_handle);
+}
+
+function validConversation(state, key) {
+  if (state.view.tag !== 'Agents' || state.agentsMode !== 'conversations' || typeof key !== 'string') return false;
+  if (key.startsWith('thread:')) return state.threads.some(t => t.trashed_at == null && `thread:${t.id}` === key);
+  if (!key.startsWith('pair:')) return false;
+  return state.activity.some(item => peerConversationKey(item) === key.slice(5));
+}
+
+export function reduce(state, action) {
+  if (!action || typeof action.type !== 'string') return state;
+  const next = reduceWorkspace(state, action);
+  if (next === state) return state;
+  const linkHold = transitionLinkHold(state.linkHold, action, next.view !== state.view);
+  // Apply the constraint after queue synchronization, including live updates,
+  // viewport changes and late completions of an earlier form submission.
+  if (linkHold.tag === 'Held') {
+    return { ...next, linkHold, activeThreadId: null, selectedIndex: -1, agentsSelectedConversation: null };
+  }
+  if (linkHold.tag === 'Target' && next.activeThreadId !== linkHold.threadId) {
+    const selectedIndex = visibleThreads(next).findIndex(t => t.id === linkHold.threadId);
+    return { ...next, linkHold, activeThreadId: linkHold.threadId, selectedIndex };
+  }
+  return linkHold === state.linkHold ? next : { ...next, linkHold };
+}
+
+function reduceWorkspace(state, action) {
+  switch (action.type) {
+    case 'LINK_STARTED':
+    case 'LINK_FAILED': {
+      // Retain the narrow Back button until the visit finishes. A failed visit
+      // returns to the list even when a palette or drawer covered the reader.
+      const list = state.view.tag === 'Mail' || state.view.tag === 'Artifact' ||
+        (action.type === 'LINK_FAILED' && state.view.tag === 'Thread');
+      return {
+        ...state, view: list ? { tag: 'Mail', filter: state.lastMailFilter } : state.view,
+        palette: { tag: 'Closed' }, drawerOpen: false,
+        afterSend: transitionAfterSend(state.afterSend, { type: 'AFTER_SEND_CLEAR' }),
+      };
+    }
+    case 'LINK_OPENED':
+      if (state.linkHold.tag === 'Target' && activeThreadOf(state)) return { ...state };
+      if (state.linkHold.tag === 'Held' && state.view.tag === 'Artifact' && state.view.phase === 'Ready') return { ...state };
+      return state;
+
     case "VIEWER_LOADED": {
       const viewer = action.viewer || null;
       const changed = viewerChanged(state.viewer, viewer);
@@ -516,7 +608,7 @@ export function reduce(state, action) {
     }
 
     case 'ARTIFACTS_READ_START': {
-      if (!isHumanViewer(state.viewer) || state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
+      if (state.linkHold.tag !== 'None' || !isHumanViewer(state.viewer) || state.artifactReads.tag !== 'Idle' || state.sync.tag === 'AuthRequired' ||
           state.view.tag !== 'Mail' || state.view.filter !== 'artifacts' || isBulkSelecting(state)) return state;
       const targets = new Map(visibleThreads(state).filter(hasUnreadMail).map(t => [t.id, t]));
       return targets.size ? { ...state, artifactReads: { tag: 'Saving', targets } } : state;
@@ -806,6 +898,7 @@ export function reduce(state, action) {
     }
 
     case "SELECT_AGENT_CONVERSATION": {
+      if (state.linkHold.tag !== 'None' && !validConversation(state, action.key)) return state;
       return {
         ...state,
         agentsSelectedConversation: action.key ? String(action.key) : null,
@@ -840,9 +933,9 @@ export function reduce(state, action) {
         state.trashedThreads.find((t) => t.id === action.id) ||
         null;
       // A stale search hit must not open the fallback row in the split reader.
-      if (!found && state.viewport === "split") return state;
-      const keepFilter = heldThreadId(state) === action.id || (state.lastMailFilter === "all" && found?.trashed_at == null);
-      const nextFilter = !found || keepFilter ? state.lastMailFilter : mailFilterOfThread(found);
+      if (!found) return state;
+      const keepFilter = heldThreadId(state) === action.id || (state.lastMailFilter === "all" && found.trashed_at == null);
+      const nextFilter = keepFilter ? state.lastMailFilter : mailFilterOfThread(found);
       const afterSend =
         heldThreadId(state) !== action.id
           ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
@@ -1020,7 +1113,10 @@ export function reduce(state, action) {
     case "MOVE_SELECTION": {
       if (state.view.tag !== "Mail") return state;
       const list = visibleThreads(state);
-      const nextIdx = clampIndex(state.selectedIndex + (action.delta || 0), list.length);
+      if (!list.length || !Number.isInteger(action.delta) || !action.delta) return state;
+      const nextIdx = state.linkHold.tag === 'Held'
+        ? (action.delta < 0 ? list.length - 1 : 0)
+        : clampIndex(state.selectedIndex + action.delta, list.length);
       return {
         ...state,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
@@ -1315,7 +1411,7 @@ export function mapKeyToAction(state, keyEvent) {
     return null;
   }
 
-  if (state.view.tag === "Thread") {
+  if (state.view.tag === "Thread" && state.linkHold.tag === 'None') {
     const isTrashed = state.trashedThreads?.some((t) => t.id === state.view.id);
     if (!isTrashed) {
       if (key === "s") return { type: "COMMAND_THREAD", id: state.view.id, action: "snooze" };
@@ -1336,6 +1432,7 @@ export function parseHashDeepLink(hash) {
   if (mThread) return { kind: "thread", id: mThread[1] };
   const mArt = trimmed.match(/^#\/?artifact\/([A-Za-z0-9_-]{1,128})$/);
   if (mArt) return { kind: "artifact", id: mArt[1] };
+  if (/^#\/?(?:thread|artifact)(?:\/|$)/.test(trimmed)) return { kind: 'malformed' };
   return null;
 }
 

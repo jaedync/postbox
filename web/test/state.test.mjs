@@ -500,6 +500,127 @@ test("split-pane activeThreadId tracks selection on load, j/k navigation, and in
   assert.equal(s.activeThreadId, "t-4");
 });
 
+function linkedMail(width = 1280) {
+  const mail = reduce(createInitialState({ viewportWidth: width }), { type: 'THREADS_LOADED', threads: sampleThreads() });
+  assert.equal(activeThreadOf(mail)?.id, 't-1');
+  return reduce(mail, { type: 'LINK_STARTED' });
+}
+
+test('a link holds Mail through late lists, resize, rejected picks, history and Escape', () => {
+  for (const width of [390, 1280]) {
+    let s = linkedMail(width);
+    for (const action of [
+      { type: 'LINK_FAILED' }, { type: 'NOTICE_CLEAR' }, { type: 'OPEN_SEARCH' },
+      { type: 'OPEN_THREAD', id: 'missing' }, { type: 'CLOSE_OR_BACK' },
+      { type: 'SELECT_THREAD', id: 't-4' }, { type: 'PALETTE_OPEN' },
+      { type: 'OPEN_THREAD', id: 'missing' }, { type: 'PALETTE_CLOSE' },
+      { type: 'NAVIGATE_MAIL', filter: 'all', fromHistory: true },
+      { type: 'THREADS_LOADED', threads: sampleThreads() }, { type: 'TRASH_LOADED', threads: sampleTrash() },
+      { type: 'THREAD_UPSERT', thread: sampleThreads()[0] }, { type: 'VIEWPORT_CHANGED', width: 1080 },
+    ]) {
+      s = reduce(s, action);
+      assert.equal(s.linkHold.tag, 'Held', action.type);
+      assert.equal(activeThreadOf(s), null);
+      assert.equal(s.activeThreadId, null);
+    }
+    assert.equal(s.view.filter, 'all');
+    for (const key of ['Enter', 'x', 's', 'Delete', '#']) assert.equal(mapKeyToAction(s, { key }), null);
+    const filter = reduce(s, { type: 'NAVIGATE_MAIL', filter: 'all' });
+    assert.equal(filter.linkHold.tag, 'None');
+    assert.equal(activeThreadOf(filter)?.id, 't-1');
+    for (const type of ['PALETTE_OPEN', 'OPEN_SEARCH']) {
+      const picked = reduce(reduce(s, { type }), { type: 'OPEN_THREAD', id: 't-4' });
+      assert.equal(picked.linkHold.tag, 'None');
+      assert.equal(activeThreadOf(picked)?.id, 't-4');
+    }
+  }
+});
+
+test('a link can show only its own thread until it opens or fails', () => {
+  for (const width of [390, 1280]) {
+    for (const visit of ['postVisit', 'linkVisit']) {
+      const target = reduce(linkedMail(width), { type: 'OPEN_THREAD', id: 't-2', [visit]: true });
+      assert.deepEqual(target.linkHold, { tag: 'Target', threadId: 't-2' });
+      assert.equal(activeThreadOf(target)?.id, 't-2');
+      const opened = reduce(target, { type: 'LINK_OPENED' });
+      assert.equal(opened.linkHold.tag, 'None');
+      assert.equal(activeThreadOf(opened)?.id, 't-2');
+      const missing = reduce(target, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) });
+      assert.equal(activeThreadOf(missing), null, 'never fall back when a list drops the target');
+      const failed = reduce(target, { type: 'LINK_FAILED' });
+      assert.equal(failed.linkHold.tag, 'Held');
+      assert.equal(failed.view.tag, 'Mail');
+      assert.equal(activeThreadOf(failed), null);
+      const history = reduce(target, { type: 'NAVIGATE_MAIL', filter: 'inbox', fromHistory: true });
+      assert.equal(history.linkHold.tag, 'Held');
+      assert.equal(activeThreadOf(history), null);
+    }
+  }
+});
+
+test('j and k start at opposite ends of a held list and do nothing on an empty list', () => {
+  const s = linkedMail();
+  for (const [key, id] of [['j', 't-1'], ['k', 't-2']]) {
+    const move = mapKeyToAction(s, { key });
+    const next = reduce(s, move);
+    assert.equal(activeThreadOf(next)?.id, id);
+    assert.equal(next.linkHold.tag, 'None');
+    const empty = reduce(s, { type: 'THREADS_LOADED', threads: [] });
+    assert.equal(reduce(empty, move).linkHold.tag, 'Held');
+  }
+});
+
+test('only a valid conversation releases the hold in Agents', () => {
+  let agents = reduce(linkedMail(), { type: 'OPEN_AGENTS' });
+  agents = reduce(agents, { type: 'ACTIVITY_LOADED', activity: [
+    { kind: 'send', from_handle: 'writer', to_handle: 'editor', body: 'Ready' },
+  ] });
+  for (const key of [null, '', 'thread:missing', 'pair:a::b', 'bogus']) {
+    const rejected = reduce(agents, { type: 'SELECT_AGENT_CONVERSATION', key });
+    assert.equal(rejected.linkHold.tag, 'Held');
+    assert.equal(rejected.agentsSelectedConversation, null);
+  }
+  for (const key of ['thread:t-3', 'pair:editor::writer']) {
+    const accepted = reduce(agents, { type: 'SELECT_AGENT_CONVERSATION', key });
+    assert.equal(accepted.linkHold.tag, 'None');
+    assert.equal(accepted.agentsSelectedConversation, key);
+    assert.equal(reduce(accepted, { type: 'LINK_STARTED' }).agentsSelectedConversation, null);
+  }
+});
+
+test('random link and reader actions never expose a fallback during a hold', () => {
+  const actions = [
+    { type: 'LINK_STARTED' }, { type: 'LINK_FAILED' }, { type: 'LINK_OPENED' },
+    { type: 'THREADS_LOADED', threads: sampleThreads() }, { type: 'TRASH_LOADED', threads: sampleTrash() },
+    { type: 'VIEWPORT_CHANGED', width: 390 }, { type: 'VIEWPORT_CHANGED', width: 1300 },
+    { type: 'PALETTE_OPEN' }, { type: 'CLOSE_OR_BACK' }, { type: 'OPEN_SEARCH' }, { type: 'OPEN_AGENTS' },
+    { type: 'OPEN_THREAD', id: 't-2', postVisit: true }, { type: 'OPEN_THREAD', id: 't-3', linkVisit: true },
+    { type: 'NAVIGATE_MAIL', filter: 'inbox', fromHistory: true }, { type: 'NAVIGATE_MAIL', filter: 'bad' },
+    { type: 'NAVIGATE_MAIL', filter: 'all' }, { type: 'OPEN_THREAD', id: 'missing' },
+    { type: 'SELECT_THREAD', id: 't-1' }, { type: 'SELECT_THREAD', id: 'missing' },
+    { type: 'MOVE_SELECTION', delta: -1 }, { type: 'MOVE_SELECTION', delta: 1 },
+    { type: 'SELECT_AGENT_CONVERSATION', key: 'thread:t-3' }, { type: 'OPEN_THREAD', id: 't-4' },
+  ];
+  let s = linkedMail(), seed = 98143;
+  for (let i = 0; i < 4096; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const action = actions[seed % actions.length];
+    const before = s;
+    s = reduce(s, action);
+    if (s.linkHold.tag === 'Held') {
+      assert.equal(activeThreadOf(s), null, action.type);
+      assert.equal(s.agentsSelectedConversation, null);
+    } else if (s.linkHold.tag === 'Target') {
+      const active = activeThreadOf(s);
+      if (active) assert.equal(active.id, s.linkHold.threadId);
+    } else assert.equal(s.linkHold.tag, 'None');
+    if (before !== s && !action.fromHistory && !action.postVisit && !action.linkVisit &&
+        ['MOVE_SELECTION', 'OPEN_THREAD', 'SELECT_THREAD', 'NAVIGATE_MAIL', 'SELECT_AGENT_CONVERSATION'].includes(action.type)) {
+      assert.equal(s.linkHold.tag, 'None', action.type);
+    }
+  }
+});
+
 test('topic filters reset selection, reject invalid values and clear on sign-out', () => {
   let state = reduce(createInitialState(), {type:'OPEN_AGENTS'});
   assert.equal(state.topicFilter,'all');
@@ -1385,6 +1506,13 @@ test("standalone Artifact view uses a closed tagged union with requestId guards,
   const authedOut = reduce(ready, { type: "SYNC_AUTH_REQUIRED" });
   assert.equal(authedOut.sync.tag, "AuthRequired");
   assert.deepEqual(authedOut.view, { tag: "Mail", filter: "inbox" });
+});
+
+test('malformed thread and artifact routes do not fall through to Mail or a query link', () => {
+  for (const hash of ['#/thread/', '#/thread/t-1/', '#/artifact/', '#/artifact/a%20b', '#/artifact/' + 'a'.repeat(129)]) {
+    assert.deepEqual(parseHashDeepLink(hash), { kind: 'malformed' });
+    assert.deepEqual(parseDeepLinkLocation('?artifact=valid', hash), { kind: 'malformed' });
+  }
 });
 
 test("parseDeepLinkLocation gives hash routes precedence over ?artifact= and ignores plain fragment anchors", () => {

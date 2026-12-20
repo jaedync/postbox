@@ -2,7 +2,8 @@
 // Warm Paper / Quiet Console styling, zero emoji chrome, >= 44px touch targets, zero "0" badges, zero middle dots.
 
 import { createAvatarNode } from "./avatars.js";
-import { TOPIC_FILTERS } from './state.js';
+import { TOPIC_FILTERS, peerConversationKey } from './state.js';
+export { pairKeyOf } from './state.js';
 import { byTime, newestFirst } from "./forum-reading.js";
 import { copyPostAction, postHref, showPostMenu } from './post-links.js';
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
@@ -759,10 +760,6 @@ export function normalizeActivityPayload(raw, fallbackPeers = []) {
   return { peers, items: paired };
 }
 
-export function pairKeyOf(a, b) {
-  return [String(a || ""), String(b || "")].sort().join("::");
-}
-
 export function filterActivityByAgent(items, agentHandle) {
   if (!agentHandle) return [...(items || [])];
   return (items || []).filter(
@@ -781,20 +778,8 @@ export function groupPeerConversations(items, agentHandle = null) {
   const groups = new Map();
 
   for (const item of filtered) {
-    if (!item.from_handle || !item.to_handle || item.thread_id || isBlankSend(item)) continue;
-    if (item.from_via === "human" || item.to_via === "human") continue;
-    if (item.reply && (item.reply.from_via === "human" || item.reply.from_handle !== item.to_handle)) continue;
-    if (
-      item.kind !== "ask" &&
-      item.kind !== "ask_failed" &&
-      item.kind !== "send" &&
-      item.kind !== "reply" &&
-      item.kind !== "handoff"
-    ) {
-      continue;
-    }
-
-    const key = pairKeyOf(item.from_handle, item.to_handle);
+    const key = peerConversationKey(item);
+    if (!key) continue;
     const handles = key.split("::");
     let convo = groups.get(key);
     if (!convo) {
@@ -2511,6 +2496,7 @@ export function renderAgentsWorkspace(
     onFollowTopic,
     selectedAgent = null,
     selectedConversation = null,
+    linkHold = { tag: 'None' },
     highlightedAgent = null,
     threadMessagesById = null,
     wide = true,
@@ -2741,8 +2727,8 @@ export function renderAgentsWorkspace(
   // Keep the default desktop conversation open when another thread moves to the top.
   const previous = wide && st.forumState?.selectedAgent === selectedAgent && st.forumState?.filter === topicFilter
     ? st.forumState.stageCtrl?.topicKey : null;
-  const activeTopic = findSelectedTopic(allTopics, selectedConversation, false)
-    || findSelectedTopic(topics, previous, wide);
+  const activeTopic = linkHold.tag !== 'None' ? null :
+    findSelectedTopic(allTopics, selectedConversation, false) || findSelectedTopic(topics, previous, wide);
   const showRail = wide || !activeTopic;
   const showStage = Boolean(activeTopic);
 

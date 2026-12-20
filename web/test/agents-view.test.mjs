@@ -1757,6 +1757,23 @@ test('a reaction during a pending fetch starts one replacement fetch for the new
   });
 });
 
+test('a link hold removes both cached and default conversations without hiding the rail', () => {
+  withForumDOM(({ container, walk }) => {
+    const threads = [{ id: 't', messages: [{ id: 'm', author_handle: 'qa', body: 'Update' }] }];
+    const find = cls => walk(container).find(node => node.classList.contains(cls));
+    renderAgentsWorkspace(container, { threads });
+    assert.ok(find('agents-stage'));
+    for (const wide of [true, false, true]) {
+      renderAgentsWorkspace(container, { threads, wide, linkHold: { tag: 'Held' } });
+      assert.ok(find('forum-topic-row'));
+      assert.ok(!find('forum-topic-row').classList.contains('is-selected'));
+      assert.ok(!find('agents-stage'));
+    }
+    renderAgentsWorkspace(container, { threads, selectedConversation: 'thread:t' });
+    assert.ok(find('agents-stage'));
+  });
+});
+
 test("the selected agent's default conversation survives a newer topic and breakpoint changes", () => {
   withForumDOM(({ container, walk }) => {
     const thread = (id, updated_at) => ({ id, title: id, updated_at,
