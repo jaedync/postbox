@@ -3457,6 +3457,13 @@ mark.find-mark.is-current {
   cursor: zoom-in;
 }
 
+.image-unavailable {
+  display: block;
+  padding: 12px;
+  color: var(--fg-2);
+  text-align: center;
+}
+
 .md-figure-img:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;

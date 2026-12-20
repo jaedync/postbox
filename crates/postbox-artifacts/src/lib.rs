@@ -14,6 +14,7 @@ pub mod exif;
 pub mod form;
 pub mod gallery;
 pub mod markdown;
+mod media;
 pub mod scanner;
 pub mod structured;
 

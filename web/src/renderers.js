@@ -56,6 +56,21 @@ export function safeHref(raw) {
   return SAFE_URL_RE.test(trimmed) ? trimmed : null;
 }
 
+// Bound the whole data URL by Axum's JSON body limit, as in postbox-artifacts/src/media.rs.
+const MAX_DATA_IMAGE_BYTES = 2 * 1024 * 1024;
+const DATA_IMAGE = /^data:image\/(?:png|jpeg|webp|gif);base64,([a-z0-9+/]+={0,2})$/i;
+
+export function safeImageSrc(raw) {
+  if (typeof raw !== "string") return null;
+  if (!/^data:/i.test(raw)) return safeHref(raw);
+  if (raw.length > MAX_DATA_IMAGE_BYTES) return null;
+  const payload = DATA_IMAGE.exec(raw)?.[1];
+  if (!payload || payload.length % 4 !== 0) return null;
+  // Only the last quartet can have padding. Reject nonzero discarded bits like Rust's STANDARD decoder.
+  const tail = payload.slice(-4);
+  return btoa(atob(tail)) === tail ? raw : null;
+}
+
 function isTableSeparatorLine(line) {
   return /^\s*\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/.test(line);
 }
@@ -259,12 +274,7 @@ export function parseInlineTokens(text) {
     } else if (raw.startsWith("![")) {
       const imgMatch = raw.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
       if (imgMatch) {
-        const src = safeHref(imgMatch[2]);
-        if (src) {
-          tokens.push({ type: "image", alt: imgMatch[1], src });
-        } else {
-          tokens.push({ type: "text", text: imgMatch[1] });
-        }
+        tokens.push({ type: "image", alt: imgMatch[1], src: safeImageSrc(imgMatch[2]) });
       }
     } else if (raw.startsWith("**")) {
       tokens.push({ type: "strong", text: raw.slice(2, -2) });
@@ -309,10 +319,31 @@ export function formatMessageBody(raw) {
   return text;
 }
 
+const reportedImageErrors = new Set();
+function imageUnavailable(reason = "Invalid or unsupported image source.") {
+  // Never log a private URL or its payload. A redraw must not repeat a warning.
+  if (!reportedImageErrors.has(reason)) {
+    reportedImageErrors.add(reason);
+    console.warn("Image unavailable:", reason);
+  }
+  return makeEl("span", "image-unavailable", "Image unavailable");
+}
+
+function buildImage(src, alt, cls = "", loading = "lazy") {
+  const url = safeImageSrc(src);
+  if (!url) return imageUnavailable();
+  const img = makeEl("img", cls);
+  img.alt = alt || "";
+  img.loading = loading;
+  img.addEventListener("error", () => {
+    img.replaceWith(imageUnavailable("Could not load or decode the image."));
+  }, { once: true });
+  img.src = url;
+  return img;
+}
+
 function openMediaLightbox(src, alt, caption) {
   if (typeof document === "undefined" || !document.body) return;
-  const safeUrl = safeHref(src);
-  if (!safeUrl) return;
 
   if (typeof activeLightboxCleanup === "function") {
     activeLightboxCleanup();
@@ -331,11 +362,7 @@ function openMediaLightbox(src, alt, caption) {
   closeBtn.setAttribute("aria-label", "Close image preview");
 
   const figure = makeEl("figure", "media-lightbox-figure");
-  const img = document.createElement("img");
-  img.src = safeUrl;
-  img.alt = alt || "";
-  img.className = "media-lightbox-img";
-  figure.append(img);
+  figure.append(buildImage(src, alt, "media-lightbox-img", "eager"));
   if (caption || alt) {
     figure.append(makeEl("figcaption", "media-lightbox-caption", caption || alt));
   }
@@ -362,19 +389,14 @@ function openMediaLightbox(src, alt, caption) {
 }
 
 function buildZoomableImageFigure(src, alt, caption, extraCls = "") {
-  const safeUrl = safeHref(src);
-  if (!safeUrl) return null;
+  const img = buildImage(src, alt, "md-figure-img");
+  if (img.tagName !== "IMG") return img;
   const fig = makeEl("figure", `md-figure ${extraCls}`.trim());
   const frame = makeEl("div", "md-figure-frame");
-  const img = document.createElement("img");
-  img.src = safeUrl;
-  img.alt = alt || "";
-  img.loading = "lazy";
-  img.className = "md-figure-img";
   img.tabIndex = 0;
   img.setAttribute("role", "button");
   img.setAttribute("aria-label", alt ? `Zoom image: ${alt}` : "Zoom image");
-  const triggerZoom = () => openMediaLightbox(safeUrl, alt || "", caption || "");
+  const triggerZoom = () => openMediaLightbox(img.src, alt || "", caption || "");
   img.addEventListener("click", triggerZoom);
   img.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" || ev.key === " ") {
@@ -450,9 +472,7 @@ function renderMarkdownBlockContent(blk, depth = 0) {
     return aside;
   }
   if (blk.type === "image") {
-    const fig = buildZoomableImageFigure(blk.url, blk.alt, blk.alt);
-    if (fig) return fig;
-    return makeEl("p", "md-p", blk.alt || "");
+    return buildZoomableImageFigure(blk.url, blk.alt, blk.alt);
   }
   if (blk.type === "ordered_list") {
     const ol = makeEl("ol", "md-list md-list-ordered");
@@ -530,11 +550,8 @@ export function renderFormMediaList(mediaItems) {
     const kind = String(item.kind || "").toLowerCase();
 
     if (kind === "image") {
-      const fig = buildZoomableImageFigure(item.url, item.alt || "", item.caption || "", "form-media-item form-media-image");
-      if (fig) {
-        list.append(fig);
-        count += 1;
-      }
+      list.append(buildZoomableImageFigure(item.url, item.alt || "", item.caption || "", "form-media-item form-media-image"));
+      count += 1;
     } else if (kind === "video") {
       const safeUrl = safeHref(item.url);
       if (!safeUrl) continue;
@@ -547,8 +564,9 @@ export function renderFormMediaList(mediaItems) {
       video.preload = "metadata";
       video.className = "form-media-video-el";
       if (item.poster) {
-        const safePoster = safeHref(item.poster);
+        const safePoster = safeImageSrc(item.poster);
         if (safePoster) video.poster = safePoster;
+        else fig.append(imageUnavailable());
       }
       if (item.autoplay_muted) {
         video.autoplay = true;
@@ -642,8 +660,7 @@ function appendInline(parent, text, { allowImages = true } = {}) {
       parent.append(em);
     } else if (tok.type === "image") {
       if (allowImages) {
-        const fig = buildZoomableImageFigure(tok.src, tok.alt, tok.alt, "md-figure-inline");
-        if (fig) parent.append(fig);
+        parent.append(buildZoomableImageFigure(tok.src, tok.alt, tok.alt, "md-figure-inline"));
       } else if (tok.alt) {
         parent.append(typeof document.createTextNode === "function" ? document.createTextNode(tok.alt) : tok.alt);
       }
@@ -1587,15 +1604,10 @@ export function renderGalleryArtifact(artifact, { onGalleryUpdate, onGalleryDeci
     for (const item of sliceState.slice) {
       const card = makeEl("article", `gallery-card ${item.picked ? "is-picked" : ""}`);
       const frame = makeEl("div", "gallery-frame");
-      if (item.src && safeHref(item.src)) {
-        const img = document.createElement("img");
-        img.src = item.src;
-        img.alt = item.title;
-        img.loading = "lazy";
-        frame.append(img);
-      } else {
-        frame.append(buildGalleryTileSvg(item));
-      }
+      // The built-in icon study draws swatches. Never substitute a swatch for a supplied source.
+      frame.append(item.src === undefined && item.swatch
+        ? buildGalleryTileSvg(item)
+        : buildImage(item.src, item.title));
       const meta = makeEl("div", "gallery-meta");
       meta.append(makeEl("h4", null, item.title), makeEl("span", "mono-meta", item.caption || ""));
 

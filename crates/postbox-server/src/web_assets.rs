@@ -8,6 +8,8 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use base64ct::{Base64, Encoding};
+use sha2::{Digest, Sha256};
 
 use crate::federation::{sha256_hex, AuthContext};
 use crate::{AppState, ServerMode};
@@ -248,17 +250,31 @@ fn landing_html_response() -> Response {
     resp
 }
 
+fn workspace_csp() -> &'static HeaderValue {
+    static CSP: OnceLock<HeaderValue> = OnceLock::new();
+    CSP.get_or_init(|| {
+        // Allow only the embedded first-paint script inline. Profile photos use blob URLs.
+        let script = FIRST_PAINT_JS.replace("\r\n", "\n");
+        let hash = Base64::encode_string(&Sha256::digest(script.as_bytes()));
+        HeaderValue::from_str(&format!(
+            "default-src 'self'; script-src 'self' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' http: https: blob: data:; media-src 'self' http: https:; object-src 'none'; base-uri 'none'"
+        ))
+        .expect("static policy and a base64 digest are valid header characters")
+    })
+}
+
 async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if is_web_auth_enforced(&state) {
-        if !is_web_authenticated(&state, &headers) {
-            return landing_html_response();
-        }
-        let mut resp = static_response(rendered_index_html(), "text/html; charset=utf-8");
-        apply_private_auth_cache_headers(&mut resp, "no-store");
-        attach_ui_version_header(&mut resp);
-        return resp;
+    let private = is_web_auth_enforced(&state);
+    if private && !is_web_authenticated(&state, &headers) {
+        return landing_html_response();
     }
     let mut resp = static_response(rendered_index_html(), "text/html; charset=utf-8");
+    if private {
+        apply_private_auth_cache_headers(&mut resp, "no-store");
+    }
+    resp.headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, workspace_csp().clone());
     attach_ui_version_header(&mut resp);
     resp
 }
@@ -657,6 +673,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx.status(), StatusCode::OK);
+        let csp = idx.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert_eq!(
+            csp.split(';')
+                .map(str::trim)
+                .filter(|rule| rule.contains("data:"))
+                .collect::<Vec<_>>(),
+            ["img-src 'self' http: https: blob: data:"]
+        );
         assert_eq!(
             idx.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-cache"

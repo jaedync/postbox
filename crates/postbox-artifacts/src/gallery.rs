@@ -6,6 +6,7 @@ use postbox_core::Principal;
 use serde::{Deserialize, Serialize};
 
 use crate::form::require_human_principal;
+use crate::media::is_safe_image_src;
 use crate::ArtifactError;
 
 pub const DEFAULT_AUTO_PAGINATE_THRESHOLD: usize = 450;
@@ -101,8 +102,7 @@ impl GalleryPayload {
                     "gallery item id and src must be non-empty".into(),
                 ));
             }
-            let lower = item.src.trim().to_ascii_lowercase();
-            if lower.starts_with("javascript:") || lower.starts_with("vbscript:") {
+            if !is_safe_image_src(&item.src) {
                 return Err(ArtifactError::Validation(format!(
                     "unsafe gallery item src for `{}`",
                     item.id
