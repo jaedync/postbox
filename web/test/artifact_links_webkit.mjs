@@ -1079,7 +1079,7 @@ test('when another client trashes the chosen thread, the next row waits for a ne
   }
 });
 
-test('Delete on an opened post link advances through the queue', async t => {
+for (const hold of [0, 800]) test(`Delete on an opened post link advances through the queue (Trash response after ${hold} ms)`, async t => {
   const page = await newPage(t);
   const { origin, password, id, api, human } = await fixture(t);
   const ids = [id];
@@ -1096,6 +1096,12 @@ test('Delete on an opened post link advances through the queue', async t => {
   await signIn(page, origin, password);
   await visit(page, `#/thread/${id}/post/${messageId}`);
   await page.locator(`#forum-stream .linked-post[data-message-id="${messageId}"]`).waitFor();
+  // A late response lets the live refresh report the trashed post as missing first.
+  if (hold) await page.route(`**/api/threads/${id}/trash`, async route => {
+    const response = await route.fetch();
+    await new Promise(resolve => setTimeout(resolve, hold));
+    await route.fulfill({ response });
+  }, { times: 1 });
   for (let i = 0; i < 3; i++) {
     await page.keyboard.press('Delete');
     await page.waitForTimeout(1200);
@@ -1103,6 +1109,98 @@ test('Delete on an opened post link advances through the queue', async t => {
   const trash = await api('/api/trash', undefined, human);
   const trashed = (Array.isArray(trash) ? trash : trash.threads ?? []).map(t => t.id);
   assert.deepEqual([...ids].sort(), trashed.filter(t => ids.includes(t)).sort(), 'three Delete presses trash the three requests');
+});
+
+async function threePosts(api, id) {
+  const ids = [];
+  for (const body of ['Post one.', 'Post two.', 'Post three.']) {
+    const posted = await api('/api/threads/' + id + '/messages', { kind: 'message', body });
+    ids.push(posted.id ?? posted.message?.id);
+  }
+  return ids;
+}
+
+function recordReads(page) {
+  const reads = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(req.postDataJSON()?.last_read_message_id);
+  });
+  return reads;
+}
+
+for (const key of ['Delete', 's']) test(`${key} on an opened post link does not read a newer post of that thread`, async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const [first, second] = await threePosts(api, id);
+  await signIn(page, origin, password);
+  const reads = recordReads(page);
+  await visit(page, `#/thread/${id}/post/${first}`);
+  await page.locator(`.linked-post[data-message-id="${first}"]`).waitFor();
+  await page.waitForTimeout(500);
+  await page.keyboard.press(key);
+  await page.waitForTimeout(2500);
+  assert.ok(!reads.includes(second), 'no read of the newer post: ' + JSON.stringify(reads));
+});
+
+test('an old Snooze result does not end a newer post visit that has its own pending Delete', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const [first, second, third] = await threePosts(api, id);
+  await signIn(page, origin, password);
+  const reads = recordReads(page);
+  await visit(page, `#/thread/${id}/post/${first}`);
+  await page.locator(`.linked-post[data-message-id="${first}"]`).waitFor();
+  await page.waitForTimeout(500);
+  const snoozeGate = Promise.withResolvers(), snoozed = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/command`, async route => {
+    const response = await route.fetch();
+    snoozed.resolve();
+    await snoozeGate.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.keyboard.press('s');
+  await snoozed.promise;
+  await visit(page, `#/thread/${id}/post/${second}`);
+  await page.locator(`.linked-post[data-message-id="${second}"]`).waitFor();
+  const trashGate = Promise.withResolvers(), trashing = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/trash`, async route => {
+    trashing.resolve();
+    await trashGate.promise;
+    await route.abort();
+  }, { times: 1 });
+  await page.keyboard.press('Delete');
+  await trashing.promise;
+  snoozeGate.resolve();
+  await page.waitForTimeout(1500);
+  trashGate.resolve();
+  await page.waitForTimeout(1500);
+  assert.ok(!reads.includes(third), 'the newest post is not read: ' + JSON.stringify(reads));
+  assert.equal(await page.locator(`.linked-post[data-message-id="${second}"]`).count(), 1, 'the newer visit stays');
+});
+
+test('a Snooze held before the hub does not end a newer post visit to the same thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api } = await fixture(t);
+  const [first, second] = await threePosts(api, id);
+  await signIn(page, origin, password);
+  await visit(page, `#/thread/${id}/post/${first}`);
+  await page.locator(`.linked-post[data-message-id="${first}"]`).waitFor();
+  await page.waitForTimeout(500);
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/command`, async route => {
+    held.resolve();
+    await gate.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.keyboard.press('s');
+  await held.promise;
+  await visit(page, `#/thread/${id}/post/${second}`);
+  await page.locator(`.linked-post[data-message-id="${second}"]`).waitFor();
+  gate.resolve();
+  await page.waitForTimeout(2500);
+  const seen = await page.evaluate(() => ({ hash: location.hash, shown: document.querySelector('.thread-detail')?.dataset.threadId,
+    linked: [...document.querySelectorAll('.linked-post')].map(n => n.dataset.messageId), view: document.body.dataset.view }));
+  assert.equal(await page.locator(`.linked-post[data-message-id="${second}"]`).count(), 1, 'the newer visit stays: ' + JSON.stringify({ seen, id, second }));
 });
 
 test('an earlier notification click does not replace a newer link', async t => {

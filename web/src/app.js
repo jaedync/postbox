@@ -496,6 +496,9 @@ function leavePost(clearUrl = true) {
 
 function missingPost(target) {
   if (postLink.target !== target || postLink.tag === 'Missing') return;
+  // The reader's own Trash from this visit explains the loss: end the visit quietly,
+  // so the choice stays and triage keeps advancing.
+  if (ownCommandExplains(target, 'trash')) return leavePost();
   postLink = nextPostLink(postLink, { type: 'MISSING', target });
   failDeepLink(POST_UNAVAILABLE);
 }
@@ -1569,20 +1572,40 @@ async function ensureThreadArtifact(threadId) {
 // A bound link stays bound while a command runs; only a command that the hub
 // accepts releases it (READER_ACTED ok), so a rejected command cannot open a fallback.
 // The visit token ties a result to the link visit that started the command.
-// The post visit that was open on each thread when the reader's command started.
-const postAtCommand = new Map();
-function readerActing(id) {
-  postAtCommand.set(id, postLink.tag !== 'Idle' && postLink.target?.threadId === id ? postLink.target : null);
-  dispatch({ type: 'READER_ACTING', id });
-  return state.linkHold.visit;
+// Each command keeps the post visit it started from and its effect ('trash',
+// 'snooze' or null). While the command is pending, or after the hub accepted it, a
+// live refresh that shows that effect ends that visit quietly instead of failing the
+// link or reopening it. A newer visit to the same thread is a different target.
+const pendingPostEffects = new Map(); // target -> list of effects in flight
+const acceptedPostEffects = new WeakMap(); // target -> set of accepted effects
+function ownCommandExplains(target, effect) {
+  return Boolean(target) && (pendingPostEffects.get(target)?.includes(effect) ||
+    acceptedPostEffects.get(target)?.has(effect) || false);
 }
-function readerActed(id, ok, visit) {
-  // The reader's own accepted command ends the post visit it started from, so a live
-  // refresh during the exit animation cannot fail it (and reset the choice). A newer
-  // visit to the same thread stays.
-  const started = postAtCommand.get(id);
-  postAtCommand.delete(id);
-  if (ok && started && postLink.tag !== 'Idle' && postLink.target === started) leavePost();
+function readerActing(id, effect = null) {
+  const post = postLink.tag !== 'Idle' && postLink.target?.threadId === id ? postLink.target : null;
+  if (post) pendingPostEffects.set(post, [...(pendingPostEffects.get(post) ?? []), effect]);
+  dispatch({ type: 'READER_ACTING', id });
+  return { visit: state.linkHold.visit, post, effect };
+}
+// A post visit that the reader opened after the command started keeps its thread
+// in view when the command result moves the selection (as the live refresh does).
+function keepNewerPostVisit(id) {
+  const target = postLink.target;
+  if (!target || target.threadId !== id || !['Opening', 'Linked'].includes(postLink.tag)) return;
+  if (ownCommandExplains(target, 'snooze') || activeThreadOf(state)?.id === id) return;
+  postLink = nextPostLink(postLink, { type: 'OPEN', target });
+  dispatch({ type: 'OPEN_THREAD', id, postVisit: true });
+}
+function readerActed(id, ok, command) {
+  const { visit, post, effect } = command;
+  if (post) {
+    const rest = [...(pendingPostEffects.get(post) ?? [])];
+    rest.splice(rest.indexOf(effect), 1);
+    if (rest.length) pendingPostEffects.set(post, rest);
+    else pendingPostEffects.delete(post);
+    if (ok) acceptedPostEffects.set(post, new Set([...(acceptedPostEffects.get(post) ?? []), effect]));
+  }
   dispatch({ type: 'READER_ACTED', id, ok, visit });
 }
 // After the local update of the reader's own accepted command on the chosen thread,
@@ -1598,7 +1621,7 @@ async function runThreadCommand(threadId, action) {
   const token = action === 'snooze'
     ? advanceToken(state, threadId, [{ type: 'THREAD_PHASE_CHANGED', id: threadId, state: { phase: 'snoozed' } },
       ...(closes ? [{ type: 'CLOSE_OR_BACK' }] : [])]) : null;
-  const visit = readerActing(threadId);
+  const visit = readerActing(threadId, action === 'snooze' ? 'snooze' : null);
   const route = routeSeq;
   try {
     let res;
@@ -1625,6 +1648,7 @@ async function runThreadCommand(threadId, action) {
       // A newer visit (Back, Forward, a link) owns the view now; do not leave it.
       keepVisit: route !== routeSeq,
     });
+    keepNewerPostVisit(threadId);
     if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
@@ -1652,7 +1676,7 @@ async function runBulkCommand(ids, action) {
   let lastError = null;
   const tokens = new Map(action === 'snooze' ? targets.map(id =>
     [id, advanceToken(state, id, { type: 'THREAD_PHASE_CHANGED', id, state: { phase: 'snoozed' } })]) : []);
-  const visits = new Map(targets.map(id => [id, readerActing(id)]));
+  const visits = new Map(targets.map(id => [id, readerActing(id, action === 'snooze' ? 'snooze' : null)]));
   for (const id of targets) {
     try {
       const res = await api.sendCommand(id, action);
@@ -1666,6 +1690,7 @@ async function runBulkCommand(ids, action) {
         approval: res?.next?.approval,
         keepVisit: route !== routeSeq,
       });
+      keepNewerPostVisit(id);
       readerAdvanced(tokens.get(id), route);
       okCount += 1;
     } catch (err) {
@@ -1686,7 +1711,7 @@ async function runTrashThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
   const tokens = new Map(targets.map(id => [id, advanceToken(state, id, { type: 'THREAD_TRASHED', id })]));
-  const visits = new Map(targets.map(id => [id, readerActing(id)]));
+  const visits = new Map(targets.map(id => [id, readerActing(id, 'trash')]));
   const route = routeSeq;
   const trashedIds = [];
   let lastError = null;
@@ -1765,7 +1790,7 @@ async function runRestoreThreads(ids) {
 
 async function runPurgeThread(id) {
   const token = advanceToken(state, id, { type: 'THREAD_PURGED', id });
-  const visit = readerActing(id);
+  const visit = readerActing(id, 'trash');
   const route = routeSeq;
   try {
     try {
@@ -1885,7 +1910,8 @@ async function refreshThreads({ withFleet = true } = {}) {
     }
     // The live update can beat both the snooze response and the row animation.
     // Leave the visited post before selection advances, not on a cold link.
-    if (target && postLink.target === target && postLink.tag !== 'Waiting' &&
+    // Only the reader's own Snooze from this visit ends it; a newer visit stays.
+    if (target && postLink.target === target && postLink.tag !== 'Waiting' && ownCommandExplains(target, 'snooze') &&
         state.view.tag === 'Mail' && ['inbox', 'artifacts'].includes(state.view.filter) &&
         threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed')) leavePost();
     messagesLoadedFor.clear();
