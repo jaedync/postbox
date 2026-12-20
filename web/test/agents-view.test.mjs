@@ -1498,6 +1498,8 @@ test("renderAgentsWorkspace reconciles in place and preserves forum composer DOM
     // every width and every time: app.js handles it for the whole document.
     assert.equal(composer.listeners.get("focusin"), undefined, "focus alone does not select the default topic");
     assert.equal(composer.dataset.threadId, "t-sse", "the composer names its thread for that handler");
+    const head = beforeNodes.find((n) => (n.className || "").includes("agent-forum-head"));
+    assert.equal(head?.dataset?.threadId, "t-sse", "the conversation header (title, roster) names its thread too");
     inputBefore.value = "Draft surviving live SSE";
 
     // Simulate a new top topic, a peer timestamp update, and a new message in the selected thread.

@@ -5271,7 +5271,8 @@ for (const type of ['pointerdown', 'input']) {
   document.addEventListener(type, event => {
     if (!event.isTrusted || state.sync.tag === 'AuthRequired') return;
     const shown = event.target instanceof Element && event.target.closest(
-      '.thread-detail[data-thread-id], .agent-forum-stream[data-thread-id], .agent-forum-composer[data-thread-id]');
+      '.thread-detail[data-thread-id], .agent-forum-head[data-thread-id], .agent-forum-stream[data-thread-id], ' +
+      '.agent-forum-composer[data-thread-id]');
     const id = shown?.dataset.threadId;
     if (!id) return;
     // An Agents conversation on screen without a selection (the default desktop

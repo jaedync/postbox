@@ -2251,6 +2251,8 @@ function renderForumTopicStage(
   },
 ) {
   const stageHead = el("header", "agents-stage-head agent-forum-head");
+  // A press on the title or roster chooses this conversation too (app.js).
+  if (topic.threadId) stageHead.dataset.threadId = topic.threadId;
   const headMain = el("div", "agent-forum-head-main");
   updateForumHeading(headMain, topic, peerIndex);
 
