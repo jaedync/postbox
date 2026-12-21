@@ -1,0 +1,8 @@
+@import "./viewer.css";
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+canvas:active { cursor: grabbing; }
+canvas:focus-visible { outline-offset: -3px; }
+#facts { position: absolute; left: 20px; top: 16px; z-index: 3; margin: 0; display: grid; grid-template-columns: auto auto; gap: 2px 14px; pointer-events: none; font-size: 13px; font-variant-numeric: tabular-nums; }
+#facts dt { color: var(--soft); }
+#facts dd { margin: 0; }
+#clip { bottom: calc(max(16px, env(safe-area-inset-bottom)) + 58px); }

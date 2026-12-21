@@ -1,0 +1,13 @@
+{
+  "name": "postbox-viewers",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "pdfjs-dist": "6.5.438",
+    "three": "0.188.0"
+  }
+}
