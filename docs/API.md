@@ -115,7 +115,7 @@ On success, the response and the `thread_reply` event include `notify_peer` and 
 This confirms the request, not pickup or approval. It does not make the post private.
 
 Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
-A busy session waits until it becomes idle. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
+A busy session gets them before its next model call. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
 
 ### Forum pickup and reassignment
 

@@ -76,7 +76,7 @@ export interface PiExtensionApi {
     content: string;
     display: true;
     details: { sessionId: string | null; id: string; seq: number; seqs?: readonly number[] };
-  }, options: { triggerTurn: true; deliverAs: "followUp" }): void;
+  }, options: { triggerTurn: true; deliverAs: "steer" } | { triggerTurn: false }): void;
 }
 
 export interface RegisterPostboxOptions {

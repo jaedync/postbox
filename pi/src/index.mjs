@@ -753,13 +753,46 @@ export default function registerPostboxExtension(pi, options = {}) {
     };
   };
 
+  // Messages given to Pi that no run has taken yet, by wake ID.
+  const queued = new Map();
+  // The queued messages that were still waiting when the last run ended.
+  let leftBehind = [];
+
   const enqueue = (wake) => {
+    const message = replyMessage(wake);
+    queued.set(message.details.id, message);
     try {
+      // "steer" reaches a busy session before its next model call. A "followUp" waits for the
+      // whole run, and a run can last a day. An idle session starts a turn either way.
       // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
-      pi.sendMessage(replyMessage(wake), { triggerTurn: true, deliverAs: "followUp" });
+      pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
     } catch (err) {
+      queued.delete(message.details.id);
       reportError(err); // Keep the durable wake for the next runtime.
     }
+  };
+
+  pi.on("message_start", ({ message }) => {
+    if (message?.role === "custom" && message.customType === REPLY_TYPE) queued.delete(message.details?.id);
+  });
+  pi.on("agent_end", () => {
+    leftBehind = [...queued.keys()];
+  });
+
+  // Esc empties Pi's queue. Write what was in it to the session, so the next request has it,
+  // but start no run: the owner has just stopped one.
+  const keepCleared = () => {
+    for (const id of leftBehind) {
+      const message = queued.get(id);
+      queued.delete(id);
+      if (!message || ledger.cancelled.has(id) || !ledger.pending.has(message.details.seq)) continue;
+      try {
+        pi.sendMessage(message, { triggerTurn: false });
+      } catch (err) {
+        reportError(err);
+      }
+    }
+    leftBehind = [];
   };
 
   const pickup = async (owner, batch, event) => {
@@ -788,7 +821,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   const flushForum = () => {
     clearTimeout(forumTimer);
     forumTimer = null;
-    if (!sessionStarted || lastCtx?.isIdle?.() === false) return;
+    if (!sessionStarted) return;
     const now = nowMs();
     let next = Infinity;
     const ready = [];
@@ -833,6 +866,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   // Pi reports idle after continuations and auto-retries, not at agent_end.
   pi.on("agent_settled", (_event, ctx) => {
     if (sessionStarted && ctx) lastCtx = ctx;
+    if (sessionStarted) keepCleared();
     flushForum();
     if (sessionStarted && lastRegisterInfo && !lastRegisterInfo.forum_listening && canRecoverForum()) {
       lastRegisterInfo = {...lastRegisterInfo,forum_listening:true};

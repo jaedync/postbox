@@ -830,7 +830,7 @@ export function createPostboxTools(client, options = {}) {
         name: "postbox_subscribe_reply",
         label: "Subscribe to Postbox reply",
         description:
-          "Subscribe reactively to a form answer, thread reply, peer ask reply, or peer message so Pi delivers a follow-up turn when it arrives.",
+          "Subscribe reactively to a form answer, thread reply, peer ask reply, or peer message so Pi delivers it when it arrives: before your next model call if you are working, or as a new turn if you are idle.",
         parameters: {
           type: "object",
           properties: {

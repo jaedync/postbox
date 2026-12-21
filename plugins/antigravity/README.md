@@ -30,4 +30,4 @@ For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq`
 
 1. If `POSTBOX_SERVER` or `~/.local/share/postbox/credentials.json` points to a central private tailnet hub, the MCP server connects directly to that hub.
 2. Otherwise, it automatically starts `postbox serve --local` on `127.0.0.1:7740` and bootstraps `0600` credentials on first tool use.
-3. When Antigravity CLI runs wrapped inside Pi via ACP (`pi-antigravity-thin-client`), installing the Postbox Pi package (`pi install git:github.com/jaedync/postbox`) also bridges all native Pi Postbox tools and reactive `followUp` wakeups directly into the session.
+3. When Antigravity CLI runs wrapped inside Pi via ACP (`pi-antigravity-thin-client`), installing the Postbox Pi package (`pi install git:github.com/jaedync/postbox`) also bridges all native Pi Postbox tools and message delivery directly into the session.

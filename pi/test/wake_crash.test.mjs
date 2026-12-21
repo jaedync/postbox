@@ -155,6 +155,46 @@ test("ordinary thread replies wake the session but cannot confirm pickup of a fo
   await session.quit();
 });
 
+test("a queued message that Esc clears is written to the session without a new run", async t => {
+  const { open, hub, ledger, errors } = await lab(t);
+  const session = await open();
+  await session.emit("agent_start");
+  const ev = hub.emit({ kind: "peer_message", from: "lead@desk", to: "dev-2", text: "stop the deploy" });
+  await waitUntil(() => session.queue.length === 1);
+  assert.deepEqual(session.queue[0].options, { triggerTurn: true, deliverAs: "steer" });
+  // Esc empties Pi's queue and ends the run before the message reaches a request.
+  await session.end("aborted");
+  await session.emit("agent_end");
+  await session.emit("agent_settled");
+  assert.equal(session.queue.length, 2);
+  const again = session.queue[1];
+  assert.deepEqual(again.message, session.queue[0].message);
+  assert.deepEqual(again.options, { triggerTurn: false }, "the owner stopped the run: do not start one");
+  await session.emit("agent_end");
+  await session.emit("agent_settled");
+  assert.equal(session.queue.length, 2, "once");
+  session.request(again.message);
+  await session.end();
+  assert.equal(ledger().delivered.has(ev.seq), true);
+  assert.deepEqual(errors, []);
+  await session.quit();
+});
+
+test("a message that Pi took from its queue, or queued after the run ended, is not written twice", async t => {
+  const { open, hub } = await lab(t);
+  const session = await open();
+  hub.emit({ kind: "peer_message", from: "lead@desk", to: "dev-2", text: "one" });
+  await waitUntil(() => session.queue.length === 1);
+  await session.emit("message_start", { message: { role: "custom", ...session.queue[0].message } });
+  await session.end("error");
+  await session.emit("agent_end");
+  hub.emit({ kind: "peer_message", from: "lead@desk", to: "dev-2", text: "two" });
+  await waitUntil(() => session.queue.length === 2);
+  await session.emit("agent_settled");
+  assert.equal(session.queue.length, 2);
+  await session.quit();
+});
+
 test("crash before Pi persists the answer: recover the pending event without a journal or a false pickup", async (t) => {
   const { open, hub, ledger, errors } = await lab(t);
   const a = await open();
@@ -164,7 +204,7 @@ test("crash before Pi persists the answer: recover the pending event without a j
   const { message, options } = a.queue[0];
   assert.equal(message.customType, "postbox-reply");
   assert.equal(message.display, true);
-  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
   a.emit("agent_start");
   assert.equal(a.client.acks.length, 0);
   assert.equal(ledger().pending.has(ev.seq), true);

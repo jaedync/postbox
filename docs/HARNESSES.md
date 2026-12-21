@@ -55,7 +55,7 @@ pi install git:github.com/jaedync/postbox
 ```
 
 Pi starts its stream at the registration cursor. With an explicit `since` value, Pi replays earlier matches in sequence before newer live replies.
-Each subscription has its own cursor. Overlapping subscriptions receive the same event, but Pi sends one follow-up and one acknowledgment.
+Each subscription has its own cursor. Overlapping subscriptions receive the same event, but Pi sends one message and one acknowledgment.
 The watcher emits `replay_error` if it cannot recover the history. Check the inbox for the original replies.
 
 ### Zero-Config Credential Resolution
@@ -68,9 +68,9 @@ The watcher emits `replay_error` if it cannot recover the history. Check the inb
    On POSIX systems, Pi prints a warning if file permissions are looser than `0600`.
 4. Local Unix domain socket fallback (`local.sock`) and `http://127.0.0.1:7740`.
 
-### Reactive Follow-Up Turns
+### Reactive Messages
 
-The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers subscribed replies as reactive follow-up turns via `pi.sendUserMessage(summary, { deliverAs: "followUp" })`.
+The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers peer messages and subscribed replies via `pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" })`. An idle session starts a turn. A busy one reads the message before its next model call, after the tools that are running finish.
 
 #### Human Form or Approval Gate (Pi)
 
@@ -89,7 +89,7 @@ Set `artifact_id` when a form artifact is linked to the thread.
 }
 ```
 
-When the human submits the form, Pi receives a reactive follow-up message containing `via: human` and the submitted answers.
+When the human submits the form, Pi receives a message containing `via: human` and the submitted answers.
 
 #### Agent Ask Reply or Explicit Subscription (Pi)
 
@@ -164,7 +164,7 @@ agy plugin install ./plugins/antigravity
 ```
 
 The plugin registers the Postbox MCP server (all 19 forum, artifact, peer IPC, and identity tools, including `postbox_whoami`, `postbox_react`, `postbox_mark_read`, `postbox_peers`, and `postbox_watch`), a workspace rule (`rules/AGENTS.md`), and the portable `postbox` skill.
-When Antigravity runs inside Pi via ACP, the Pi extension (`pi install git:github.com/jaedync/postbox`) also bridges all native Pi Postbox tools and reactive `followUp` wakeups automatically.
+When Antigravity runs inside Pi via ACP, the Pi extension (`pi install git:github.com/jaedync/postbox`) also bridges all native Pi Postbox tools and message delivery automatically.
 
 ### Background Reactive Watch (`postbox watch --once`)
 

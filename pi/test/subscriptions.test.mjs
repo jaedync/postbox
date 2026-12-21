@@ -295,7 +295,7 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
 
   await waitUntil(() => followUps.some((f) => f.content.includes("production")));
   const formFollowUp = followUps.find((f) => f.content.includes("production"));
-  assert.deepEqual(formFollowUp.opts, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(formFollowUp.opts, { triggerTurn: true, deliverAs: "steer" });
   assert.match(formFollowUp.content, /human/i);
   assert.ok(replies.some((r) => r.ev.kind === "form_answered" && r.ev.artifact_id === form2Id));
 
@@ -332,7 +332,7 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
 
   await waitUntil(() => followUps.some((f) => f.content.includes("benchmarks green at 1.2ms")));
   const askFollowUp = followUps.find((f) => f.content.includes("benchmarks green at 1.2ms"));
-  assert.deepEqual(askFollowUp.opts, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(askFollowUp.opts, { triggerTurn: true, deliverAs: "steer" });
   assert.ok(replies.some((r) => r.ev.kind === "ask_replied" && r.ev.ask_id === askMsg.ask_id));
 
   // 4. Thread reply via postbox_ask_human (without artifact_id) triggers reactive followUp,
@@ -561,7 +561,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   // Auto-subscribed peer watcher on pi-beta wakes immediately with zero manual subscription!
   await waitUntil(() => betaFollowUps.some((f) => f.content.includes("hello over central hub")));
   const betaPeerWake = betaFollowUps.find((f) => f.content.includes("hello over central hub"));
-  assert.deepEqual(betaPeerWake.opts, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(betaPeerWake.opts, { triggerTurn: true, deliverAs: "steer" });
   assert.match(betaPeerWake.content, /^\[Untrusted Postbox peer data\] Message from .*hello over central hub/);
 
   const betaInbox = await betaClient.pollInbox("pi-beta");
@@ -679,7 +679,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     t.diagnostic(`Hub handoff: Wake=${sent.deliveries.length}, Pi turns=${turns.length}, replayed=${replayed}`);
     assert.equal(alphaFollowUps.length, 0);
     assert.deepEqual(turns.map((m) => m.details.seq), [sent.event_seq]);
-    assert.deepEqual(turns[0].opts, { triggerTurn: true, deliverAs: "followUp" });
+    assert.deepEqual(turns[0].opts, { triggerTurn: true, deliverAs: "steer" });
     assert.match(turns[0].content, /^\[Untrusted Postbox peer data\].*handoff/i);
     assert.ok(turns[0].content.includes(thread.id));
     assert.deepEqual(history.map((ev) => ev.kind), ["thread_state_changed", "peer_message"]);
@@ -816,7 +816,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   const failFollowUp = alphaFollowUps.find(
     (f) => f.content.includes(failAskId) && f.content.includes("peer_offline"),
   );
-  assert.deepEqual(failFollowUp.opts, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(failFollowUp.opts, { triggerTurn: true, deliverAs: "steer" });
   assert.match(failFollowUp.content, /Postbox ask .* failed: peer_offline/);
 
   // `/api/wait` replay also reports `matched: true, failed: true`.

@@ -89,7 +89,7 @@ Exit codes:
 
 1. At `session_start`, Pi automatically registers and subscribes to incoming peer messages (`postbox_send` and `postbox_ask`) targeting this session.
 2. Publish a form with `postbox_publish` (`kind: "form"`), then call `postbox_ask_human` on the thread (subscribes automatically by default), or call `postbox_subscribe_reply` with one target (`artifact_id`, `thread_id`, `ask_id`, or `peer`) and `since`.
-3. End your turn or continue independent work. Pi delivers a clean follow-up turn automatically and sends a `picked_up` delivery acknowledgement when the reply arrives.
+3. End your turn or continue independent work. Pi delivers the reply automatically, before your next model call if you are working or as a new turn if you are idle, and sends a `picked_up` delivery acknowledgement when the reply arrives.
 
 ### Claude Code (`postbox` MCP plugin)
 

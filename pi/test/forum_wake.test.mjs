@@ -52,7 +52,7 @@ async function open(t, store = [], address = peer, head = 0, pickup = null) {
       store.push({ type: "custom", customType, data: structuredClone(data) });
     },
     sendMessage(message, options) {
-      assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
       queue.push({ role: "custom", ...message });
     },
   }, { client, onError: (err) => errors.push(err) });
@@ -236,15 +236,15 @@ test("a failed batch write reports the error and retries without dropping or dup
   assert.deepEqual(a.queue.map(m => m.details.seqs), [[1]]);
 });
 
-test("a due window stays due while busy; a second window waits for the first matching completed turn", async t => {
+test("a due window joins a busy run; a second window waits for the first matching completed turn", async t => {
   const tick = clock(t);
   const a = await open(t);
   a.ctx.isIdle = () => false;
   a.receive(reply(1));
-  tick(6_000);
+  tick(4_000);
   a.receive(reply(2));
-  assert.equal(a.queue.length, 0);
-  a.settled({ ...a.ctx, isIdle: () => true });
+  assert.equal(a.queue.length, 0, "the quiet window still groups them");
+  tick(5_000);
   assert.deepEqual(a.queue.map(m => m.content), [[reply(1), reply(2)].map(formatReplySummary).join("\n")]);
   a.request(a.queue[0]);
   a.receive(reply(3));
@@ -390,8 +390,6 @@ test("freeze a batch before pickup, omit stale members, and do not block direct 
   a.ctx.isIdle = () => false;
   finish({ accepted: [id(4), id(2)] });
   await drain();
-  assert.equal(a.queue.length, 1);
-  a.settled({ ...a.ctx, isIdle: () => true });
   const batch = a.queue[1];
   assert.equal(batch.details.id, frozen.id);
   assert.deepEqual(batch.details.seqs, [2, 3, 4]);

@@ -251,7 +251,7 @@ test('one nominated Pi session receives the whole browser burst in one follow-up
     assert.equal(first.turns.length,0);
     assert.equal(other.turns.length,1);
     const [{message,options}]=other.turns;
-    assert.ok(options.triggerTurn && options.deliverAs==='followUp');
+    assert.ok(options.triggerTurn && options.deliverAs==='steer');
     assert.deepEqual(message.details.seqs,seqs);
     assert.match(message.content,/Check the legend[\s\S]*Check the scale[\s\S]*Report both/);
     assert.deepEqual([...first.errors,...other.errors],[]);
