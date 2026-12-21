@@ -1,6 +1,7 @@
 //! Typed Artifact Engine and Publish Security Scanner for Postbox.
 //!
 //! Provides:
+//! - File bundles: path rules, media types, viewers and the entry file (`bundle`)
 //! - Two-tier secret and private-infrastructure scanning (`scanner`)
 //! - Pure-Rust JPEG APP1/EXIF/GPS segment stripping (`exif`)
 //! - Safe Markdown-to-HTML rendering, image bundling, and offline HTML export (`markdown`)
@@ -9,6 +10,7 @@
 //! - Image galleries with closed human-only decisions and automatic pagination (`gallery`)
 //! - Validated Dashboard, Motion, and Link-Preview Card models (`structured`)
 
+pub mod bundle;
 pub mod diff;
 pub mod exif;
 pub mod form;
@@ -42,9 +44,21 @@ pub enum ArtifactKind {
     Dashboard,
     Motion,
     Card,
+    Files,
 }
 
 impl ArtifactKind {
+    /// True when a new revision can replace this kind with `next`. Documents can
+    /// change form (Markdown, HTML, files); a kind with recorded decisions cannot.
+    pub fn can_become(self, next: Self) -> bool {
+        self == next || (self.is_document() && next.is_document())
+    }
+
+    /// Kinds that can carry files.
+    pub fn is_document(self) -> bool {
+        matches!(self, Self::Markdown | Self::Html | Self::Files)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Markdown => "markdown",
@@ -55,6 +69,7 @@ impl ArtifactKind {
             Self::Dashboard => "dashboard",
             Self::Motion => "motion",
             Self::Card => "card",
+            Self::Files => "files",
         }
     }
 
@@ -68,6 +83,7 @@ impl ArtifactKind {
             "dashboard" => Ok(Self::Dashboard),
             "motion" => Ok(Self::Motion),
             "card" => Ok(Self::Card),
+            "files" => Ok(Self::Files),
             other => Err(ArtifactError::InvalidKind(other.to_string())),
         }
     }

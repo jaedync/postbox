@@ -1,11 +1,13 @@
 //! Safe Markdown-to-HTML renderer, HTML sanitizer, relative image bundler, and offline HTML export.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use base64::Engine;
 use regex::Regex;
 
+use crate::bundle::{encode_path, resolve_link, viewer_for, BundleFile, Viewer};
 use crate::exif::strip_jpeg_exif;
 use crate::media::is_safe_data_image;
 use crate::{ArtifactError, ArtifactKind};
@@ -50,7 +52,45 @@ fn is_safe_image_url(url: &str) -> bool {
     is_safe_data_image(url) || is_safe_link_url(url)
 }
 
-fn render_inline_safe(raw: &str) -> String {
+/// Files that relative targets of a Markdown document can name.
+pub struct MarkdownFiles<'a> {
+    base_url: &'a str,
+    by_path: HashMap<&'a str, &'a BundleFile>,
+}
+
+impl<'a> MarkdownFiles<'a> {
+    pub fn new(base_url: &'a str, files: &'a [BundleFile]) -> Self {
+        let by_path = files.iter().map(|f| (f.path.as_str(), f)).collect();
+        Self { base_url, by_path }
+    }
+
+    /// URL (escaped for an attribute) and viewer of a target in escaped source text.
+    fn resolve(&self, escaped_target: &str) -> Option<(String, Viewer)> {
+        let target = decode_html_entities(escaped_target);
+        let (path, suffix) = resolve_link(&target, &self.by_path)?;
+        let url = format!("{}{}{}", self.base_url, encode_path(&path), suffix);
+        Some((escape_html(&url), viewer_for(&path)))
+    }
+
+    fn image(&self, alt: &str, target: &str) -> Option<String> {
+        let (url, viewer) = self.resolve(target)?;
+        Some(match viewer {
+            Viewer::Video => {
+                format!(r#"<video src="{url}" title="{alt}" controls playsinline preload="metadata"></video>"#)
+            }
+            Viewer::Audio => {
+                format!(r#"<audio src="{url}" title="{alt}" controls preload="metadata"></audio>"#)
+            }
+            Viewer::Image => format!(r#"<img src="{url}" alt="{alt}" loading="lazy">"#),
+            _ => {
+                let label = if alt.is_empty() { target } else { alt };
+                format!(r#"<a href="{url}" rel="noopener noreferrer">{label}</a>"#)
+            }
+        })
+    }
+}
+
+fn render_inline_safe(raw: &str, files: Option<&MarkdownFiles<'_>>) -> String {
     // First escape every raw HTML character so raw `<script>` / `on*` cannot execute.
     let mut text = escape_html(raw);
 
@@ -74,7 +114,9 @@ fn render_inline_safe(raw: &str) -> String {
         .replace_all(&text, |caps: &regex::Captures| {
             let alt = &caps[1];
             let url = &caps[2];
-            if is_safe_image_url(url) {
+            if let Some(html) = files.and_then(|f| f.image(alt, url)) {
+                html
+            } else if is_safe_image_url(url) {
                 format!(r#"<img src="{url}" alt="{alt}" loading="lazy">"#)
             } else {
                 alt.to_string()
@@ -90,7 +132,9 @@ fn render_inline_safe(raw: &str) -> String {
         .replace_all(&text, |caps: &regex::Captures| {
             let label = &caps[1];
             let url = &caps[2];
-            if is_safe_link_url(url) {
+            if let Some((own, _)) = files.and_then(|f| f.resolve(url)) {
+                format!(r#"<a href="{own}" rel="noopener noreferrer">{label}</a>"#)
+            } else if is_safe_link_url(url) {
                 format!(r#"<a href="{url}" rel="noopener noreferrer">{label}</a>"#)
             } else {
                 label.to_string()
@@ -118,6 +162,15 @@ fn render_inline_safe(raw: &str) -> String {
 
 /// Render Markdown into safe HTML, escaping all raw HTML and blocking unsafe URL schemes.
 pub fn render_markdown_safe(markdown: &str) -> String {
+    render_markdown(markdown, None)
+}
+
+/// Render like [`render_markdown_safe`], and link relative targets to the files of the artifact.
+pub fn render_markdown_with_files(markdown: &str, files: &MarkdownFiles<'_>) -> String {
+    render_markdown(markdown, Some(files))
+}
+
+fn render_markdown(markdown: &str, files: Option<&MarkdownFiles<'_>>) -> String {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut out = String::new();
     let mut i = 0usize;
@@ -155,7 +208,7 @@ pub fn render_markdown_safe(markdown: &str) -> String {
         // Headings.
         if let Some(level) = heading_level(trimmed) {
             let content = trimmed[level..].trim_start();
-            out.push_str(&format!("<h{level}>{}</h{level}>\n", render_inline_safe(content)));
+            out.push_str(&format!("<h{level}>{}</h{level}>\n", render_inline_safe(content, files)));
             i += 1;
             continue;
         }
@@ -174,7 +227,7 @@ pub fn render_markdown_safe(markdown: &str) -> String {
             }
             out.push_str(&format!(
                 "<blockquote><p>{}</p></blockquote>\n",
-                render_inline_safe(&quote_lines.join(" "))
+                render_inline_safe(&quote_lines.join(" "), files)
             ));
             continue;
         }
@@ -183,7 +236,7 @@ pub fn render_markdown_safe(markdown: &str) -> String {
             out.push_str("<ul>\n");
             while i < lines.len() && is_ul_item(lines[i].trim()) {
                 let item = lines[i].trim()[2..].trim();
-                out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item)));
+                out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item, files)));
                 i += 1;
             }
             out.push_str("</ul>\n");
@@ -192,11 +245,11 @@ pub fn render_markdown_safe(markdown: &str) -> String {
         // Ordered list.
         if let Some(first) = strip_ol_prefix(trimmed) {
             out.push_str("<ol>\n");
-            out.push_str(&format!("<li>{}</li>\n", render_inline_safe(first)));
+            out.push_str(&format!("<li>{}</li>\n", render_inline_safe(first, files)));
             i += 1;
             while i < lines.len() {
                 if let Some(item) = strip_ol_prefix(lines[i].trim()) {
-                    out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item)));
+                    out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item, files)));
                     i += 1;
                 } else {
                     break;
@@ -214,7 +267,7 @@ pub fn render_markdown_safe(markdown: &str) -> String {
             i += 2;
             out.push_str("<table>\n<thead>\n<tr>");
             for cell in &headers {
-                out.push_str(&format!("<th>{}</th>", render_inline_safe(cell)));
+                out.push_str(&format!("<th>{}</th>", render_inline_safe(cell, files)));
             }
             out.push_str("</tr>\n</thead>\n<tbody>\n");
             while i < lines.len() {
@@ -225,7 +278,7 @@ pub fn render_markdown_safe(markdown: &str) -> String {
                 let cells = split_table_row(row_trimmed);
                 out.push_str("<tr>");
                 for cell in &cells {
-                    out.push_str(&format!("<td>{}</td>", render_inline_safe(cell)));
+                    out.push_str(&format!("<td>{}</td>", render_inline_safe(cell, files)));
                 }
                 out.push_str("</tr>\n");
                 i += 1;
@@ -255,7 +308,7 @@ pub fn render_markdown_safe(markdown: &str) -> String {
             para.push(t);
             i += 1;
         }
-        out.push_str(&format!("<p>{}</p>\n", render_inline_safe(&para.join(" "))));
+        out.push_str(&format!("<p>{}</p>\n", render_inline_safe(&para.join(" "), files)));
     }
 
     out
@@ -943,6 +996,26 @@ Hello **world** and `code`.
         assert!(!html.contains("<img src=x"));
         assert!(!html.contains("javascript:"));
         assert!(html.contains("https://example.org/docs"));
+    }
+
+    #[test]
+    fn relative_targets_link_to_files_and_everything_else_stays_strict() {
+        let file = |path: &str| BundleFile {
+            path: path.into(), sha256: "0".repeat(64), size: 1, mime: String::new(),
+        };
+        let stored = [file("img/a.png"), file("a&b.mp4"), file("s.mp3"), file("d/x y.csv")];
+        let files = MarkdownFiles::new("/a/CAP/", &stored);
+        let md = "![A **b**](./img/a.png) ![clip](a&b.mp4) ![s](s.mp3)\n\n[data](d/x%20y.csv#r1)\n\n\
+                  ![no](img/none.png) ![x](javascript:alert(1)) `![A](img/a.png)` <script>x</script>";
+        let html = render_markdown_with_files(md, &files);
+        assert!(html.contains(r#"<img src="/a/CAP/img/a.png" alt="A "#), "{html}");
+        assert!(html.contains(r#"<video src="/a/CAP/a%26b.mp4" title="clip" controls"#), "{html}");
+        assert!(html.contains(r#"<audio src="/a/CAP/s.mp3""#), "{html}");
+        assert!(html.contains(r#"<a href="/a/CAP/d/x%20y.csv#r1" rel="noopener noreferrer">data</a>"#), "{html}");
+        assert!(html.contains(r#"<img src="img/none.png""#), "{html}");
+        assert!(html.contains("<code>![A](img/a.png)</code>"), "{html}");
+        assert!(!html.contains("javascript:") && !html.contains("<script"), "{html}");
+        assert!(render_markdown_safe(md).contains(r#"<img src="./img/a.png""#));
     }
 
     #[test]

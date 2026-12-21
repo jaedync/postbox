@@ -22,6 +22,9 @@ pub struct ScanFinding {
     pub rule: String,
     pub snippet: String,
     pub line: usize,
+    /// Path of the bundle file with the finding. Absent for the title, body and payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,23 +186,31 @@ impl PublishScanner {
     /// Evaluate text against `PublishPolicy`.
     /// `Secret` findings are non-overridable; `PrivateInfra` findings allow `private` or `allow_infra`.
     pub fn evaluate(&self, text: &str, policy: PublishPolicy) -> ScanDecision {
-        let findings = self.scan(text);
-        if findings.is_empty() {
-            return ScanDecision::Allow {
-                warnings: Vec::new(),
-            };
-        }
-        let has_secret = findings.iter().any(|f| f.tier == FindingTier::Secret);
-        if has_secret {
-            return ScanDecision::Refuse { findings };
-        }
-        if policy.private || policy.allow_infra {
-            ScanDecision::Allow { warnings: findings }
-        } else {
-            ScanDecision::Refuse { findings }
-        }
+        decide(self.scan(text), policy)
     }
 
+    /// Scan one file of a bundle. Each finding names the file.
+    pub fn scan_file(&self, path: &str, text: &str) -> Vec<ScanFinding> {
+        let mut findings = self.scan(text);
+        for finding in &mut findings {
+            finding.file = Some(path.to_string());
+        }
+        findings
+    }
+}
+
+/// Apply `PublishPolicy` to findings from any number of texts.
+pub fn decide(findings: Vec<ScanFinding>, policy: PublishPolicy) -> ScanDecision {
+    let has_secret = findings.iter().any(|f| f.tier == FindingTier::Secret);
+    let allowed = findings.is_empty() || (!has_secret && (policy.private || policy.allow_infra));
+    if allowed {
+        ScanDecision::Allow { warnings: findings }
+    } else {
+        ScanDecision::Refuse { findings }
+    }
+}
+
+impl PublishScanner {
     fn scan_secrets_line(
         &self,
         patterns: &BuiltinPatterns,
@@ -214,6 +225,7 @@ impl PublishScanner {
                     rule: (*rule).to_string(),
                     snippet: redact_secret(m.as_str()),
                     line,
+                    file: None,
                 });
             }
         }
@@ -226,6 +238,7 @@ impl PublishScanner {
                     rule: "secret-assignment".to_string(),
                     snippet: redact_secret(val.as_str()),
                     line,
+                    file: None,
                 });
             }
         }
@@ -253,6 +266,7 @@ impl PublishScanner {
                     rule: "outside-reference".to_string(),
                     snippet: caps[0].to_string(),
                     line,
+                    file: None,
                 });
             }
         }
@@ -263,6 +277,7 @@ impl PublishScanner {
                     rule: "outside-reference".to_string(),
                     snippet: m.as_str().to_string(),
                     line,
+                    file: None,
                 });
             }
         }
@@ -273,6 +288,7 @@ impl PublishScanner {
                     rule: "outside-reference".to_string(),
                     snippet: m.as_str().to_string(),
                     line,
+                    file: None,
                 });
             }
         }
