@@ -55,8 +55,8 @@ pub fn request_origin(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<St
 /// and then nothing matches. Each source names the folder of this one artifact.
 pub fn content_security_policy(origin: &str, cap: &str, mime: &str) -> String {
     let own = format!("{origin}/a/{cap}/");
-    // Browsers refuse to start their PDF reader in a sandboxed document. The scripts of a
-    // PDF run in that reader, without the origin of the hub.
+    // Browsers refuse to start their PDF reader in a sandboxed document. This policy is for
+    // frames and fetches: `serve` sends a PDF that opens in a tab to the sandboxed viewer.
     let sandbox = if mime == "application/pdf" { String::new() } else { format!("{SANDBOX}; ") };
     format!(
         "{sandbox}default-src {own} data: blob:; \

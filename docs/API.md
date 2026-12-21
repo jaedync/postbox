@@ -138,6 +138,7 @@ Do not put it in a log or a message: get a new one from `view.base_url`.
 - One `Range` is supported, with `ETag` and `If-Range`.
 - Add `?download=1` to save a file. `/a/{link}/~download` gives all files as a zip archive, or the file itself when there is only one.
   A Markdown body is `index.md` in the archive, or `document.md`, `document-2.md` and so on when a file has that name.
+- A PDF that opens in a tab (`Sec-Fetch-Dest: document`) gets `303` to the PDF viewer, which runs in a sandbox. `?download=1`, a `Range`, a frame and a fetch get the file.
 - A page runs its scripts in a sandbox with an opaque origin. It can read its own files and the script, style and font hosts jsdelivr, unpkg, esm.sh, cdnjs and Google Fonts. It cannot read the hub.
 
 ## Threads and Search

@@ -30,6 +30,8 @@ const HTML_MIME: &str = "text/html; charset=utf-8";
 /// A link is valid for at least 12 hours, and its bytes never change.
 const CACHE_CONTROL: &str = "private, max-age=43200, immutable";
 const READ_CHUNK_BYTES: usize = 128 * 1024;
+const PDF_MIME: &str = "application/pdf";
+const FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
 
 /// Closed set of failures below `/a/{cap}/`.
 #[derive(Debug)]
@@ -54,6 +56,7 @@ enum Content {
 struct Found {
     content: Content,
     mime: String,
+    path: String,
     /// Name for `?download=1`.
     name: String,
 }
@@ -125,6 +128,7 @@ impl Lookup<'_> {
                 size: file.size,
             },
             name: base_name(&file.path),
+            path: file.path,
             mime: file.mime,
         })
     }
@@ -143,6 +147,7 @@ impl Lookup<'_> {
                 bytes: Bytes::from(body),
             },
             mime: HTML_MIME.into(),
+            path: INDEX_HTML.into(),
             name: format!("{}.html", safe_slug(live)),
         })
     }
@@ -314,6 +319,29 @@ async fn file_response(
     Ok(response)
 }
 
+/// A browser that opens a PDF in a tab runs its own reader on the origin of the hub.
+fn opens_as_document(found: &Found, request: &HeaderMap) -> bool {
+    found.mime == PDF_MIME
+        && request.get(FETCH_DEST).is_some_and(|dest| dest.as_bytes() == b"document")
+        && !request.contains_key(header::RANGE)
+}
+
+/// Send the reader to the PDF viewer, which has a sandbox.
+fn pdf_viewer_redirect(raw_cap: &str, found: &Found) -> Response {
+    let src = query_value(&format!("/a/{raw_cap}/{}", encode_path(&found.path)));
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    let headers = response.headers_mut();
+    let target = format!("/viewer/pdf.html?src={src}&name={}", query_value(&found.name));
+    set(headers, header::LOCATION, &target);
+    set(headers, header::CACHE_CONTROL, "no-store");
+    response
+}
+
+/// Percent-encode a value for a query. A slash gets a code too.
+fn query_value(raw: &str) -> String {
+    encode_path(raw).replace('/', "%2F")
+}
+
 fn archive_stream(segments: Vec<Segment>) -> impl Stream<Item = io::Result<Bytes>> + Send {
     futures::stream::iter(segments)
         .then(|segment| async move {
@@ -368,7 +396,18 @@ async fn respond(
     };
     match (Lookup { state, cap: &cap }).target(path)? {
         Target::File(found) => {
-            file_response(found, request, is_get, download || path == DOWNLOAD_PATH).await
+            let download = download || path == DOWNLOAD_PATH;
+            let is_pdf = found.mime == PDF_MIME;
+            let mut response = if !download && opens_as_document(&found, request) {
+                pdf_viewer_redirect(raw_cap, &found)
+            } else {
+                file_response(found, request, is_get, download).await?
+            };
+            if is_pdf {
+                // The cache of the browser must not give the file of a fetch to a new tab.
+                set(response.headers_mut(), header::VARY, "Sec-Fetch-Dest");
+            }
+            Ok(response)
         }
         Target::Archive { entries, name } => Ok(archive_response(entries, &name, is_get)),
         Target::AddSlash(suffix) => {

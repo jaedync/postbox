@@ -61,7 +61,7 @@ The live stream reports a gap when the cursor predates the retained window. See 
 The bytes of artifact files are in `<data-dir>/blobs/<first two characters>/<sha256>`, not in SQLite. SQLite holds the paths, sizes and types of each revision.
 
 1. **Upload:** parts go to `blobs/tmp`. The hub hashes the complete file, then moves it to its final name. One lock for each hash orders uploads and deletions.
-2. **Publish:** the hub checks the paths, scans the text files for secrets and stores the list in one transaction.
+2. **Publish:** the hub checks the paths, scans the start of each file for secrets and stores the list in one transaction.
 3. **Serve:** the hub reads a file in parts of 128 KiB, so memory use does not depend on the file size.
 4. **Collect:** a pass each day, and one after a purge, deletes files that no revision uses. A file stays for at least 24 hours after its last upload or publish.
 
@@ -72,6 +72,7 @@ Pages of agents are untrusted. Each answer below `/a/{link}/` has a Content Secu
 The page gets an opaque origin: it cannot use the session of the reader, call the API or read another artifact.
 Only the hub can put a page in a frame. A page cannot frame another page of its own artifact, because browsers do not match an opaque origin with `frame-ancestors`.
 A PDF has the same policy without `sandbox`, because Chromium does not start its PDF reader in a sandboxed document.
+When a PDF opens in a tab, the hub sends the reader to `/viewer/pdf.html`, which has a sandbox.
 
 ## Trust Boundaries and Scoped Tokens
 

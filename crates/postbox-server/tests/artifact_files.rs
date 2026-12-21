@@ -473,6 +473,44 @@ async fn a_markdown_body_gets_a_free_name_in_the_download() {
 }
 
 #[tokio::test]
+async fn a_pdf_opened_as_a_document_goes_to_the_sandboxed_viewer() {
+    let hub = Hub::new();
+    let created = hub.publish(&[("a b/r&d \u{fc}.pdf", b"%PDF-1.7")], json!({})).await;
+    let link = base(&created);
+    let url = format!("{link}a%20b/r%26d%20%C3%BC.pdf");
+    let document = ("sec-fetch-dest", "document");
+    let target = format!(
+        "/viewer/pdf.html?src={}&name=r%26d%20%C3%BC.pdf",
+        url.replace('%', "%25").replace('/', "%2F")
+    );
+    for uri in [url.as_str(), link.as_str()] {
+        let reply = hub.open(uri, &[document]).await;
+        assert_eq!((reply.status, reply.header("location")), (StatusCode::SEE_OTHER, target.as_str()), "{uri}");
+        assert_eq!((reply.header("cache-control"), reply.bytes.len()), ("no-store", 0));
+        assert_eq!(reply.header("vary"), "Sec-Fetch-Dest");
+    }
+    let viewer = hub.open(&target, &[document]).await;
+    assert_eq!(viewer.status, StatusCode::OK);
+    assert!(viewer.header("content-security-policy").starts_with("sandbox "));
+
+    for headers in [
+        vec![], vec![("sec-fetch-dest", "empty")], vec![("sec-fetch-dest", "iframe")],
+        vec![("sec-fetch-dest", "embed")], vec![("sec-fetch-dest", "image")],
+        vec![document, ("range", "bytes=0-3")],
+    ] {
+        let reply = hub.open(&url, &headers).await;
+        assert!(reply.status.is_success(), "{headers:?}");
+        assert_eq!((reply.header("content-type"), reply.header("vary")), ("application/pdf", "Sec-Fetch-Dest"));
+    }
+    let saved = hub.open(&format!("{url}?download=1"), &[document]).await;
+    assert_eq!((saved.status, saved.bytes.as_slice()), (StatusCode::OK, b"%PDF-1.7".as_slice()));
+    let saved = hub.open(&format!("{link}~download"), &[document]).await;
+    assert!(saved.header("content-disposition").starts_with("attachment"));
+    let page = hub.publish(&[("index.html", PAGE)], json!({})).await;
+    assert_eq!(hub.open(&base(&page), &[document]).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_real_unzip_restores_every_file_of_the_download() {
     let hub = Hub::new();
     let large: Vec<u8> = (0..500_000u32).map(|i| (i * 7 % 256) as u8).collect();
