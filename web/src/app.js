@@ -1610,12 +1610,8 @@ function settleDeferredPost(id, post) {
   if (!deferred || pendingExplains(post, deferred.effect)) return;
   deferredPostEffects.delete(post);
   const accepted = acceptedExplains(post, deferred.effect);
-  if (postLink.target !== post || postLink.tag === 'Idle' || postLink.tag === 'Missing') {
-    // The reader left the visit first: a lost post still ends the choice that its
-    // link made, unless the reader chose again since.
-    if (!accepted && deferred.effect === 'trash') dispatch({ type: 'CHOICE_LOST', id, serial: deferred.serial });
-    return;
-  }
+  // The reader left the visit first: readerActed decides about the choice.
+  if (postLink.target !== post || postLink.tag === 'Idle' || postLink.tag === 'Missing') return;
   if (accepted) leavePost(true, true);
   else if (deferred.effect === 'trash') missingPost(post);
   else keepNewerPostVisit(id);
@@ -1623,8 +1619,9 @@ function settleDeferredPost(id, post) {
 function readerActing(id, effect = null) {
   const post = postLink.tag !== 'Idle' && postLink.target?.threadId === id ? postLink.target : null;
   if (post) pendingPostEffects.set(post, [...(pendingPostEffects.get(post) ?? []), effect]);
+  const serial = state.chosenSerial ?? 0;
   dispatch({ type: 'READER_ACTING', id });
-  return { visit: state.linkHold.visit, post, effect };
+  return { visit: state.linkHold.visit, post, effect, serial };
 }
 // A post visit that the reader opened after the command started keeps its thread
 // in view when the command result moves the selection (as the live refresh does).
@@ -1640,7 +1637,7 @@ function keepNewerPostVisit(id) {
   dispatch({ type: 'OPEN_THREAD', id, postVisit: true });
 }
 function readerActed(id, ok, command) {
-  const { visit, post, effect } = command;
+  const { visit, post, effect, serial } = command;
   if (post) {
     const rest = [...(pendingPostEffects.get(post) ?? [])];
     rest.splice(rest.indexOf(effect), 1);
@@ -1649,8 +1646,16 @@ function readerActed(id, ok, command) {
     if (ok) acceptedPostEffects.set(post, new Set([...(acceptedPostEffects.get(post) ?? []), effect]));
   }
   dispatch({ type: 'READER_ACTED', id, ok, visit });
+  // A rejected Trash of a post visit that the reader already left, while the thread
+  // is gone: the link was lost, so the choice that it made ends (unless chosen again).
+  const gone = !state.threads.some(t => t.id === id) || state.trashedThreads.some(t => t.id === id);
+  if (!ok && post && effect === 'trash' && postLink.target !== post && gone) dispatch({ type: 'CHOICE_LOST', id, serial });
   // After the command's own notices, so "Post unavailable" is the one that stays.
-  if (post) queueMicrotask(() => settleDeferredPost(id, post));
+  if (post) queueMicrotask(() => {
+    settleDeferredPost(id, post);
+    // A rejected command holds a thread that left the list; its post visit opens again.
+    if (!ok) keepNewerPostVisit(id);
+  });
 }
 // After the local update of the reader's own accepted command on the chosen thread,
 // the row that the command named at its start becomes chosen (state.js advanceToken).

@@ -1315,6 +1315,109 @@ test('a pending Delete rejected after the reader moved to Search clears the choi
   assert.ok(!reads.includes(third), 'the restored thread is not read: ' + JSON.stringify(reads));
 });
 
+test('a pending Delete rejected after the reader left, with a slow refresh, still clears the choice', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, human } = await fixture(t);
+  const [first] = await threePosts(api, id);
+  await signIn(page, origin, password);
+  await visit(page, `#/thread/${id}/post/${first}`);
+  await page.locator(`.linked-post[data-message-id="${first}"]`).waitFor();
+  await page.waitForTimeout(500);
+  const trashGate = Promise.withResolvers(), trashHeld = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/trash`, async route => {
+    trashHeld.resolve();
+    await trashGate.promise;
+    await route.continue();
+  }, { times: 1 });
+  const lookupGate = Promise.withResolvers(), lookupHeld = Promise.withResolvers();
+  await page.route(url => url.pathname === '/api/threads/' + id, async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    lookupHeld.resolve();
+    await lookupGate.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.keyboard.press('Delete');
+  await trashHeld.promise;
+  await api('/api/threads/' + id + '/trash', {}, human);
+  await lookupHeld.promise;
+  await page.locator('#header-search-btn').click();
+  await page.waitForTimeout(300);
+  lookupGate.resolve();
+  await page.waitForTimeout(800);
+  trashGate.resolve();
+  await page.waitForTimeout(1500);
+  await page.locator('#nav-mail-btn').click();
+  await api('/api/threads/' + id + '/restore', {}, human);
+  await page.waitForTimeout(2000);
+  await page.keyboard.press('#');
+  await page.waitForTimeout(1500);
+  assert.ok(!trashedIds(await api('/api/trash', undefined, human)).includes(id), '# needs a new choice after the rejected Delete');
+});
+
+for (const kind of ['thread', 'post']) test(`a rejected Delete on a ${kind} link to a thread snoozed elsewhere does not leave a hidden thread chosen`, async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, human } = await fixture(t);
+  const [first] = await threePosts(api, id);
+  await signIn(page, origin, password);
+  await visit(page, kind === 'post' ? `#/thread/${id}/post/${first}` : `#/thread/${id}`);
+  await page.locator(kind === 'post' ? `.linked-post[data-message-id="${first}"]` : `.thread-detail[data-thread-id="${id}"]`).waitFor();
+  await page.waitForTimeout(500);
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/trash`, async route => {
+    held.resolve();
+    await gate.promise;
+    await route.fulfill({ status: 503, json: { error: 'busy' } });
+  }, { times: 1 });
+  await page.keyboard.press('Delete');
+  await held.promise;
+  await api('/api/threads/' + id + '/command', { action: 'snooze', wake_at: Math.floor(Date.now() / 1000) + 3600 }, human);
+  await page.waitForTimeout(1500);
+  gate.resolve();
+  await page.waitForTimeout(1500);
+  const shown = await page.locator(`.thread-detail[data-thread-id="${id}"]`).count();
+  await page.keyboard.press('#');
+  await page.waitForTimeout(1500);
+  const trashed = trashedIds(await api('/api/trash', undefined, human)).includes(id);
+  assert.ok(!trashed || shown > 0, '# acts only on a thread on screen: ' + JSON.stringify({ shown, trashed }));
+});
+
+test('a late rejection does not clear a new choice of the restored thread', async t => {
+  const page = await newPage(t);
+  const { origin, password, id, api, human } = await fixture(t);
+  const [first] = await threePosts(api, id);
+  await signIn(page, origin, password);
+  await visit(page, `#/thread/${id}/post/${first}`);
+  await page.locator(`.linked-post[data-message-id="${first}"]`).waitFor();
+  await page.waitForTimeout(500);
+  const sendGate = Promise.withResolvers(), sent = Promise.withResolvers();
+  const replyGate = Promise.withResolvers(), replied = Promise.withResolvers();
+  await page.route(`**/api/threads/${id}/trash`, async route => {
+    sent.resolve();
+    await sendGate.promise;
+    const response = await route.fetch();
+    replied.resolve();
+    await replyGate.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.keyboard.press('Delete');
+  await sent.promise;
+  await api('/api/threads/' + id + '/trash', {}, human);
+  await page.waitForTimeout(1500);
+  await page.locator('#header-search-btn').click();
+  sendGate.resolve();
+  await replied.promise;
+  await api('/api/threads/' + id + '/restore', {}, human);
+  await page.locator('#nav-mail-btn').click();
+  await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor();
+  await page.locator(`.thread-row[data-thread-id="${id}"]`).click();
+  await page.waitForTimeout(500);
+  replyGate.resolve();
+  await page.waitForTimeout(2500);
+  await page.keyboard.press('#');
+  await page.waitForTimeout(1500);
+  assert.ok(trashedIds(await api('/api/trash', undefined, human)).includes(id), '# acts on the thread chosen again');
+});
+
 test('a newer post visit stays after its own Delete is rejected while an older Snooze succeeds', async t => {
   const page = await newPage(t);
   const { origin, password, id, api } = await fixture(t);

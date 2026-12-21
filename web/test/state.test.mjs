@@ -552,7 +552,7 @@ test('a lost link clears the choice only while the same choice holds', () => {
   assert.equal(reduce(chosen, { type: 'CHOICE_LOST', id: 't-1', serial }), chosen, 'another thread');
 });
 
-test('a rejected command keeps a post visit to a thread outside the list while it is on screen', () => {
+test('a rejected command holds a link whose thread left the list (the app reopens a post visit itself)', () => {
   const opened = reduce(reduce(linkedMail(1280), { type: 'OPEN_THREAD', id: 't-2', postVisit: true }), { type: 'LINK_OPENED' });
   const token = opened.linkHold.visit;
   const acting = reduce(opened, { type: 'READER_ACTING', id: 't-2' });
@@ -560,8 +560,8 @@ test('a rejected command keeps a post visit to a thread outside the list while i
   const snoozed = reduce(acting, { type: 'THREAD_PHASE_CHANGED', id: 't-2', state: { phase: 'snoozed' }, keepVisit: true });
   assert.equal(activeThreadOf(snoozed)?.id, 't-2');
   const rejected = reduce(snoozed, { type: 'READER_ACTED', id: 't-2', ok: false, visit: token });
-  assert.equal(rejected.linkHold.tag, 'Bound', 'the visit stays bound');
-  assert.equal(chosenThreadId(rejected), 't-2');
+  assert.equal(rejected.linkHold.tag, 'Held', 'a hidden thread cannot stay the target of keys');
+  assert.equal(activeThreadOf(rejected), null);
 });
 
 test('a rejected second command keeps the binding while the first command on the thread still runs', () => {

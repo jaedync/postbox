@@ -547,12 +547,12 @@ function transitionLinkHold(state, action, next) {
       if (action.ok) return { tag: 'None' };
       // Another command on the bound thread still runs: its result decides.
       if (hold.tag === 'Bound' && hold.threadId === action.id && hold.acting > 1) return { ...hold, acting: hold.acting - 1 };
-      // A rejected command keeps the binding only while its thread is still on screen:
-      // in the list, or as the active thread of a post visit outside the list filter.
+      // A rejected command keeps the binding only while its thread is still on screen.
+      // A post visit whose thread left the list opens again (app.js keepNewerPostVisit).
       const known = next.threads.some(t => t.id === hold.threadId) || next.trashedThreads.some(t => t.id === hold.threadId);
       const shown = next.view.tag === 'Thread'
         ? next.view.id === hold.threadId && known
-        : visibleThreads(next).some(t => t.id === hold.threadId) || (state.activeThreadId === hold.threadId && known);
+        : visibleThreads(next).some(t => t.id === hold.threadId);
       return shown ? { tag: 'Bound', threadId: hold.threadId, visit: hold.visit } : { tag: 'Held' };
     }
     case 'OPEN_THREAD':
