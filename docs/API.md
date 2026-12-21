@@ -93,7 +93,7 @@ Each file has the address of its SHA-256 hash. The hub stores equal files once.
 | --- | --- |
 | `POST /api/blobs/check` with `{"sha256":[...]}` | `{"missing":[...]}`: the files to upload |
 | `PUT /api/blobs/{sha256}?offset=N&size=TOTAL` | Adds one part. The answer has `offset` and `complete`. |
-| `GET /api/blobs/{sha256}` | `{"offset":N,"complete":false}`: where to continue |
+| `GET /api/blobs/{sha256}` | `{"offset":N,"complete":false}`: where to continue. It does not keep an unused file. |
 | `PUT /api/drop/{filename}?title=&thread_id=` | Uploads one file and publishes it in one request |
 | `PUT /api/artifacts/{id}/poster?rev=N` | Stores a PNG, JPEG or WebP image of at most 4 MiB for the lists |
 

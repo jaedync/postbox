@@ -50,7 +50,7 @@ pub(super) enum UploadError {
 
 impl From<std::io::Error> for UploadError {
     fn from(e: std::io::Error) -> Self {
-        Self::Blob(BlobError::Io(e))
+        Self::Blob(e.into())
     }
 }
 
@@ -78,6 +78,24 @@ pub(super) async fn blob_state(
     sha256: &str,
 ) -> Result<BlobState, UploadError> {
     let record = state.index_blob(|store| store.touch_blob(sha256, now_secs()))?;
+    state_on_disk(record, blobs, sha256).await
+}
+
+/// State of a hash for a reader. It does not keep an unused blob alive.
+pub(super) async fn peek_blob_state(
+    state: &AppState,
+    blobs: &Arc<BlobStore>,
+    sha256: &str,
+) -> Result<BlobState, UploadError> {
+    let record = state.index_blob(|store| store.blob(sha256))?;
+    state_on_disk(record, blobs, sha256).await
+}
+
+async fn state_on_disk(
+    record: Option<BlobRecord>,
+    blobs: &Arc<BlobStore>,
+    sha256: &str,
+) -> Result<BlobState, UploadError> {
     let blobs = Arc::clone(blobs);
     let sha256 = sha256.to_string();
     let found = tokio::task::spawn_blocking(move || -> std::io::Result<BlobState> {

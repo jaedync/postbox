@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use postbox_artifacts::bundle::{is_sha256_hex, validate_path, MAX_BUNDLE_FILES};
 use serde::Deserialize;
 
-use super::upload::{blob_state, ingest, put_part, Part, UploadError};
+use super::upload::{blob_state, peek_blob_state, ingest, put_part, Part, UploadError};
 use super::{BlobError, BlobState, BlobStore};
 use crate::artifacts_api::{err_json, map_artifact_err, publish, ApiError, PublishArtifactBody};
 use crate::AppState;
@@ -111,7 +111,7 @@ async fn blob_status(
     AxumPath(sha256): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_sha256(&sha256)?;
-    let found = blob_state(&state, blob_store(&state)?, &sha256).await.map_err(map_upload_err)?;
+    let found = peek_blob_state(&state, blob_store(&state)?, &sha256).await.map_err(map_upload_err)?;
     Ok(state_json(&sha256, found))
 }
 

@@ -11,6 +11,7 @@ use postbox_artifacts::content_hash_hex;
 use postbox_server::blobs::gc::{collect_blobs, BLOB_GRACE_SECS};
 use postbox_server::blobs::{BlobConfig, DiskSpace};
 use postbox_server::now_secs;
+use postbox_store::artifacts::BlobRecord;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 
@@ -160,6 +161,21 @@ async fn the_first_upload_of_a_hub_uses_the_real_disk() {
 }
 
 #[tokio::test]
+async fn a_disk_that_fills_up_is_not_a_hub_error() {
+    for (kind, status) in [
+        (std::io::ErrorKind::StorageFull, StatusCode::INSUFFICIENT_STORAGE),
+        (std::io::ErrorKind::QuotaExceeded, StatusCode::INSUFFICIENT_STORAGE),
+        (std::io::ErrorKind::PermissionDenied, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let config = BlobConfig { disk: Arc::new(move |_| Err(kind.into())), ..roomy_disk() };
+        let hub = Hub::with_config(config);
+        let reply = hub.api("PUT", &part_uri(&content_hash_hex(b"ab"), 0, 2), &hub.agent, "ab").await;
+        assert_eq!(reply.status, status, "{kind}");
+        assert_eq!(reply.json()["code"] == "disk_full", status == StatusCode::INSUFFICIENT_STORAGE);
+    }
+}
+
+#[tokio::test]
 async fn small_disks_keep_a_tenth_free() {
     let hub = Hub::with_config(BlobConfig {
         disk: Arc::new(|_| Ok(DiskSpace { free: GIB, total: 10 * GIB })),
@@ -268,6 +284,29 @@ async fn property_collection_keeps_every_blob_in_use() {
         .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_request_does_not_renew_the_grace_period_but_a_check_does() {
+    let hub = Hub::new();
+    let bytes = b"old file";
+    let sha = content_hash_hex(bytes);
+    let path = hub.state.blobs.as_ref().unwrap().path(&sha);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let record = BlobRecord { size: bytes.len() as u64, crc32: crc32fast::hash(bytes) };
+    hub.state.store.lock().unwrap().record_blob(&sha, record, 1000).unwrap();
+    let unused = || {
+        let state = Arc::clone(&hub.state);
+        let old = state.store.lock().unwrap().unused_blobs(1001).unwrap();
+        old.len()
+    };
+    let status = hub.api("GET", &format!("/api/blobs/{sha}"), &hub.agent, "").await.json();
+    assert_eq!((&status["complete"], &status["offset"]), (&json!(true), &json!(bytes.len())));
+    assert_eq!(unused(), 1);
+    let check = hub.api_json("POST", "/api/blobs/check", &hub.agent, json!({ "sha256": [sha] })).await;
+    assert_eq!(check.json()["missing"], json!([]));
+    assert_eq!(unused(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

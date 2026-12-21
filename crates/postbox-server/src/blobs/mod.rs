@@ -65,13 +65,26 @@ fn statvfs_space(path: &Path) -> io::Result<DiskSpace> {
 #[derive(Debug, thiserror::Error)]
 pub enum BlobError {
     #[error("blob storage failed: {0}")]
-    Io(#[from] io::Error),
+    Io(#[source] io::Error),
     #[error("the file has {size} bytes; this hub accepts at most {max} bytes per file")]
     TooLarge { size: u64, max: u64 },
     #[error("the hub has not enough free disk space for this file")]
     DiskFull,
     #[error("the received bytes do not have the hash {expected}; send the file again")]
     HashMismatch { expected: String },
+}
+
+impl From<io::Error> for BlobError {
+    /// The disk can also fill up after the space check.
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                tracing::warn!(error = %e, "refused a blob: the disk is full");
+                Self::DiskFull
+            }
+            _ => Self::Io(e),
+        }
+    }
 }
 
 /// State of one hash on disk.
