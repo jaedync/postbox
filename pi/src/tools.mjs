@@ -12,6 +12,7 @@ const VALID_ARTIFACT_KINDS = new Set([
   "dashboard",
   "motion",
   "card",
+  "files",
 ]);
 const MAX_ASK_TIMEOUT_MS = 600_000;
 const MAX_SEARCH_LIMIT = 100;
@@ -149,6 +150,16 @@ function validateSubscribers(toolName, raw) {
  * @param {string} [defaultPrincipal]
  */
 const OPTIONAL_EMPTY_TOOLS = new Set(["postbox_peers", "postbox_status", "postbox_whoami"]);
+
+/** One path or a list of paths. */
+function optionalPaths(toolName, p) {
+  if (p.path === undefined || p.path === null) return undefined;
+  const paths = Array.isArray(p.path) ? p.path : [p.path];
+  if (paths.length === 0 || !paths.every((item) => typeof item === "string" && item.trim().length > 0)) {
+    throw new ToolValidationError(toolName, 'field "path" must be a non-empty string or an array of them');
+  }
+  return paths;
+}
 
 export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-agent") {
   const p = rawParams === undefined && OPTIONAL_EMPTY_TOOLS.has(toolName) ? {} : assertObject(toolName, rawParams);
@@ -347,11 +358,16 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         }
         payload = p.payload;
       }
-      if (!body && !payload) {
-        throw new ToolValidationError(toolName, 'provide "content" (or "body") or "payload"');
+      const paths = optionalPaths(toolName, p);
+      if (paths && (body || payload)) {
+        throw new ToolValidationError(toolName, 'provide "path", or "content" or "payload", not both');
       }
-      const kind = optionalNonEmptyString(toolName, p, "kind") ?? "markdown";
-      if (!VALID_ARTIFACT_KINDS.has(kind)) {
+      if (!paths && !body && !payload) {
+        throw new ToolValidationError(toolName, 'provide "path", "content" (or "body") or "payload"');
+      }
+      // Without a kind, a path selects its own kind.
+      const kind = optionalNonEmptyString(toolName, p, "kind") ?? (paths ? undefined : "markdown");
+      if (kind !== undefined && !VALID_ARTIFACT_KINDS.has(kind)) {
         throw new ToolValidationError(
           toolName,
           `field "kind" must be one of: ${[...VALID_ARTIFACT_KINDS].join(", ")}`,
@@ -360,7 +376,9 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
       const threadId = optionalNonEmptyString(toolName, p, "thread_id");
       const slug = optionalNonEmptyString(toolName, p, "slug");
       const artifactId = optionalNonEmptyString(toolName, p, "artifact_id");
-      const title = threadId
+      const title = paths
+        ? optionalNonEmptyString(toolName, p, "title")
+        : threadId
         ? optionalNonEmptyString(toolName, p, "title") ?? slug ?? `Artifact for ${threadId}`
         : requireNonEmptyString(toolName, p, "title");
       let isPrivate = true;
@@ -389,6 +407,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         kind,
         body,
         payload,
+        ...(paths ? { paths } : {}),
         thread_id: threadId,
         slug,
         artifact_id: artifactId,
@@ -492,10 +511,10 @@ function errorResult(err) {
 function wrapTool(def, client, handler) {
   return {
     ...def,
-    async execute(_id, rawParams) {
+    async execute(_id, rawParams, _signal, _onUpdate, ctx) {
       try {
         const validated = validateToolParams(def.name, rawParams, client.principal);
-        return await handler(validated);
+        return await handler(validated, ctx);
       } catch (err) {
         return errorResult(err);
       }
@@ -882,18 +901,22 @@ export function createPostboxTools(client, options = {}) {
         name: "postbox_publish",
         label: "Publish Postbox artifact",
         description:
-          "Publish a typed artifact through /api/artifacts so the Postbox security scanner validates secrets and private infrastructure.",
+          "Publish anything to Postbox and get a link: set path to any file or folder (page, image, video, 3D model, PDF, data, zip), or content or payload for text and forms. HTML runs with its scripts, and every file keeps its original bytes.",
         parameters: {
           type: "object",
           properties: {
-            title: { type: "string", description: "Artifact title (required unless thread_id is set)." },
+            path: {
+              anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description: "File, folder or list of files, relative to the session folder. An HTML or Markdown file also takes the local files that it refers to.",
+            },
+            title: { type: "string", description: "Artifact title (optional with path or thread_id)." },
             slug: { type: "string", description: "Optional URL slug for the artifact." },
-            artifact_id: { type: "string", description: "Optional existing artifact ID to publish a new revision." },
+            artifact_id: { type: "string", description: "Existing artifact ID to publish a new revision; the link stays the same." },
             thread_id: { type: "string", description: "Optional existing thread ID to link this artifact to." },
             kind: {
               type: "string",
-              enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card"],
-              description: "Artifact kind (default: markdown).",
+              enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card", "files"],
+              description: "Artifact kind (default: from the path, else markdown).",
             },
             body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
             content: { type: "string", description: "Alias for body." },
@@ -908,8 +931,29 @@ export function createPostboxTools(client, options = {}) {
         },
       },
       client,
-      async (p) => {
+      async (p, ctx) => {
         const shouldCreateThread = !p.thread_id && !p.artifact_id && p.create_thread;
+        if (p.paths) {
+          const { result, warnings } = await client.publishPaths({
+            paths: p.paths,
+            cwd: typeof ctx?.cwd === "string" ? ctx.cwd : undefined,
+            kind: p.kind,
+            title: p.title,
+            fields: {
+              private: p.private,
+              allow_infra: p.allow_infra,
+              ...(p.slug ? { slug: p.slug } : {}),
+              ...(p.thread_id ? { thread_id: p.thread_id } : {}),
+              ...(p.artifact_id ? { artifact_id: p.artifact_id } : {}),
+              ...(shouldCreateThread ? { create_thread: true, initial_phase: "inbox" } : {}),
+            },
+          });
+          directory?.seedArtifact?.(result);
+          const { id, kind, current_rev: rev } = result.artifact;
+          const link = `${client.baseUrl}/a/${encodeURIComponent(id)}`;
+          const lines = [`Published ${kind} artifact ${id} (rev ${rev}): ${link}`, ...warnings.map((text) => `warning: ${text}`)];
+          return okResult(lines.join("\n"), { ...result, publish_warnings: warnings });
+        }
         const res = await client.publishArtifact({
           title: p.title,
           kind: p.kind,

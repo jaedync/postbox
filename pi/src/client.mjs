@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { isDeliveryId, validDeliveryIds, validPickup } from "./forum.mjs";
+import { publishPaths } from "./publish_files.mjs";
 import { initialReplay, readReplayPage, transitionReplay } from "./replay.mjs";
 
 import {
@@ -1977,6 +1978,15 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
+   * Publish files or folders from disk with their original bytes.
+   *
+   * @param {{ paths: string[], cwd?: string, kind?: string, title?: string, fields?: Record<string, unknown>, check?: boolean }} input
+   */
+  publishPaths(input) {
+    return publishPaths({ ...input, baseUrl: this.baseUrl, token: this.token, headers: this.identityHeaders() });
+  }
+
+  /**
    * @param {string} query
    * @param {{ limit?: number }} [opts]
    */
@@ -2082,25 +2092,10 @@ export class PostboxClient extends EventEmitter {
     });
   }
 
-  /**
-   * Perform an HTTP JSON request using Node built-in `http`/`https`.
-   * @param {string} method
-   * @param {string} routePath
-   * @param {unknown} [body]
-   * @param {{ timeoutMs?: number, expectedStatus?: number }} [opts]
-   */
-  httpJson(method, routePath, body, opts = {}) {
-    const timeoutMs =
-      typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
-        ? opts.timeoutMs
-        : this.requestTimeoutMs;
-    const url = new URL(routePath, `${this.baseUrl}/`);
-    const mod = url.protocol === "https:" ? https : http;
-    const payload = body === undefined ? null : JSON.stringify(body);
+  /** Token and session identity for each HTTP request. */
+  identityHeaders() {
     /** @type {Record<string, string>} */
-    const headers = {
-      Accept: "application/json",
-    };
+    const headers = {};
     if (this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
@@ -2119,6 +2114,26 @@ export class PostboxClient extends EventEmitter {
     if (cleanHarness) {
       headers["X-Postbox-Harness"] = cleanHarness;
     }
+    return headers;
+  }
+
+  /**
+   * Perform an HTTP JSON request using Node built-in `http`/`https`.
+   * @param {string} method
+   * @param {string} routePath
+   * @param {unknown} [body]
+   * @param {{ timeoutMs?: number, expectedStatus?: number }} [opts]
+   */
+  httpJson(method, routePath, body, opts = {}) {
+    const timeoutMs =
+      typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : this.requestTimeoutMs;
+    const url = new URL(routePath, `${this.baseUrl}/`);
+    const mod = url.protocol === "https:" ? https : http;
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const headers = this.identityHeaders();
+    headers.Accept = "application/json";
     if (payload !== null) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));

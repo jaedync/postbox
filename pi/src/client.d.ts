@@ -413,6 +413,15 @@ export declare class PostboxClient extends EventEmitter {
   ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
   postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string }): Promise<StoredMessage>;
   publishArtifact(input: PublishArtifactOptions): Promise<PublishArtifactResult>;
+  /** Publish files or folders from disk with their original bytes. */
+  publishPaths(input: {
+    readonly paths: readonly string[];
+    readonly cwd?: string;
+    readonly kind?: string;
+    readonly title?: string;
+    readonly fields?: Record<string, unknown>;
+    readonly check?: boolean;
+  }): Promise<{ readonly result: PublishArtifactResult; readonly warnings: readonly string[] }>;
   search(query: string, opts?: { limit?: number }): Promise<SearchHit[]>;
   waitForReply(opts?: WaitForReplyOptions): Promise<WaitForReplyResult>;
   createWatcher(opts?: {

@@ -11,7 +11,7 @@ Run the idempotent user-scope installer:
 ```
 
 The installer:
-1. Copies `mcp/server.mjs`, `mcp/daemon.mjs`, and `AGENTS.md` into `${CODEX_HOME:-~/.codex}/postbox-mcp/`.
+1. Copies `mcp/server.mjs`, `mcp/daemon.mjs`, `mcp/publish_files.mjs`, and `AGENTS.md` into `${CODEX_HOME:-~/.codex}/postbox-mcp/`.
 2. Adds or updates only the `[mcp_servers.postbox]` section in `${CODEX_HOME:-~/.codex}/config.toml`.
 3. Preserves all other sections and never reads or modifies `auth.json` or token files.
 

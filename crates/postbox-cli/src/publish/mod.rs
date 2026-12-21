@@ -110,7 +110,7 @@ fn artifact_id(raw: &str) -> Result<String, String> {
     if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Ok(id.to_string());
     }
-    Err(format!("--update needs an artifact ID or its link, not {raw:?}"))
+    Err(format!("{raw:?} is not an artifact ID or its link"))
 }
 
 fn non_empty(value: Option<&String>) -> Option<&str> {
@@ -182,21 +182,24 @@ async fn finish(hub: &Hub, args: &PublishArgs, draft: &Draft, out: &Value) -> Ve
     let (Some(id), Some(rev)) = (out["artifact"]["id"].as_str(), out["artifact"]["current_rev"].as_u64()) else {
         return Vec::new();
     };
-    let mut warnings = Vec::new();
-    let mut poster = None;
+    let mut result = check::CheckResult::default();
     if args.check && out["view"].is_object() {
         let entry = out["view"]["entry"].as_str().and_then(|entry| draft.files.get(entry));
-        let result = check::check(hub, &out["view"], entry.map(PathBuf::as_path)).await;
-        warnings = result.warnings;
-        poster = result.poster;
+        result = check::check(hub, &out["view"], entry.map(PathBuf::as_path)).await;
     }
     if let Some(path) = &args.poster {
-        match read_poster(path) {
-            Ok(image) => poster = Some(image),
-            Err(e) => warnings.push(e),
+        match std::fs::read(path) {
+            Ok(image) => result.poster = Some(image),
+            Err(e) => result.warnings.push(format!("cannot read the poster {}: {e}", path.display())),
         }
     }
-    if let Some(image) = poster {
+    save_poster(hub, id, rev, result).await
+}
+
+/// Store the poster of a check. Returns the warnings of the check.
+async fn save_poster(hub: &Hub, id: &str, rev: u64, result: check::CheckResult) -> Vec<String> {
+    let mut warnings = result.warnings;
+    if let Some(image) = result.poster {
         let path = format!("/api/artifacts/{}/poster?rev={rev}", url_encode(id));
         if let Err(e) = hub.put_bytes(&path, image).await {
             warnings.push(format!("the poster was not saved: {e}"));
@@ -205,8 +208,21 @@ async fn finish(hub: &Hub, args: &PublishArgs, draft: &Draft, out: &Value) -> Ve
     warnings
 }
 
-fn read_poster(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("cannot read the poster {}: {e}", path.display()))
+/// `postbox check`: open a published artifact, print its problems and save its poster.
+/// `file` is the local copy of a video, which gives the poster.
+pub async fn run_check(server: &str, bearer: Option<&str>, id: &str, file: Option<&Path>) -> Result<(), Failure> {
+    let id = artifact_id(id)?;
+    let hub = Hub::new(server, bearer).map_err(|e| e.to_string())?;
+    let path = format!("/api/artifacts/{}", url_encode(&id));
+    let found = hub.json(Method::GET, &path, None).await.map_err(|e| e.to_string())?;
+    let rev = found["revision"]["rev"].as_u64().ok_or("the hub gave no revision of this artifact")?;
+    if found["view"].is_object() {
+        let result = check::check(&hub, &found["view"], file).await;
+        for warning in save_poster(&hub, &id, rev, result).await {
+            println!("{warning}");
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_publish(server: &str, bearer: Option<&str>, mut args: PublishArgs) -> Result<(), Failure> {

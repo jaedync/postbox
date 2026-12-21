@@ -12,11 +12,13 @@ import {
   detectModel,
   ensurePostboxConnection,
   httpJsonRequest,
+  identityHeaders,
   isPluginInstallDir,
   sanitizeDisplayName,
   sanitizeHarnessName,
   sanitizeModelName,
 } from "./daemon.mjs";
+import { publishPaths } from "./publish_files.mjs";
 
 const SERVER_INFO = Object.freeze({
   name: "postbox",
@@ -35,6 +37,7 @@ const VALID_ARTIFACT_KINDS = new Set([
   "dashboard",
   "motion",
   "card",
+  "files",
 ]);
 const MAX_WAIT_TIMEOUT_MS = 300_000;
 const MAX_SLICE_TIMEOUT_MS = 25_000;
@@ -70,6 +73,16 @@ class ValidationError extends Error {
     this.name = "ValidationError";
     this.code = "validation_error";
   }
+}
+
+/** One path or a list of paths. */
+function optionalPaths(args) {
+  if (args.path === undefined || args.path === null) return undefined;
+  const paths = Array.isArray(args.path) ? args.path : [args.path];
+  if (paths.length === 0 || !paths.every((item) => typeof item === "string" && item.trim().length > 0)) {
+    throw new ValidationError('field "path" must be a non-empty string or an array of them');
+  }
+  return paths;
 }
 
 function assertObject(val, label = "arguments") {
@@ -266,15 +279,19 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "postbox_publish",
     description:
-      "Publish an artifact through the Postbox security scanner. Set summary to true to omit the content from the response.",
+      "Publish anything to Postbox and get a link: set path to any file or folder (page, image, video, 3D model, PDF, data, zip), or body or payload for text and forms. HTML runs with its scripts, and every file keeps its original bytes. Set summary to true to omit the content from the response.",
     inputSchema: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Artifact title." },
+        path: {
+          anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          description: "File, folder or list of files, relative to the session folder. An HTML or Markdown file also takes the local files that it refers to. The answer is always a summary with warnings.",
+        },
+        title: { type: "string", description: "Artifact title (optional with path)." },
         kind: {
           type: "string",
-          enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card"],
-          description: "Artifact kind (default: markdown).",
+          enum: ["markdown", "html", "form", "diff", "gallery", "dashboard", "motion", "card", "files"],
+          description: "Artifact kind (default: from the path, else markdown).",
         },
         body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
         content: { type: "string", description: "Alias for body." },
@@ -284,7 +301,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         },
         thread_id: { type: "string", description: "Optional durable thread ID to link." },
         slug: { type: "string", description: "Optional URL slug." },
-        artifact_id: { type: "string", description: "Optional existing artifact ID for a new revision." },
+        artifact_id: { type: "string", description: "Existing artifact ID for a new revision; the link stays the same." },
         private: { type: "boolean", description: "Mark artifact private (default: true; kept for backward compatibility)." },
         allow_infra: { type: "boolean", description: "Allow private infra warnings (default: false)." },
         create_thread: {
@@ -296,7 +313,6 @@ export const TOOL_DEFINITIONS = Object.freeze([
           description: "Return only artifact metadata, event_seq, warning_count and web_ui_url (default: false).",
         },
       },
-      required: ["title"],
       additionalProperties: false,
     },
   },
@@ -585,9 +601,10 @@ export function validateToolArgs(name, rawArgs) {
     }
 
     case "postbox_publish": {
-      const title = requireString(args, "title");
-      const kind = optionalString(args, "kind") ?? "markdown";
-      if (!VALID_ARTIFACT_KINDS.has(kind)) {
+      const paths = optionalPaths(args);
+      const title = paths ? optionalString(args, "title") : requireString(args, "title");
+      const kind = optionalString(args, "kind") ?? (paths ? undefined : "markdown");
+      if (kind !== undefined && !VALID_ARTIFACT_KINDS.has(kind)) {
         throw new ValidationError(
           `field "kind" must be one of: ${[...VALID_ARTIFACT_KINDS].join(", ")}`,
         );
@@ -597,14 +614,18 @@ export function validateToolArgs(name, rawArgs) {
       if (args.payload !== undefined && args.payload !== null) {
         payload = assertObject(args.payload, "payload");
       }
-      if (!body && !payload) {
-        throw new ValidationError('provide "body" (or "content") or "payload"');
+      if (paths && (body || payload)) {
+        throw new ValidationError('provide "path", or "body" or "payload", not both');
+      }
+      if (!paths && !body && !payload) {
+        throw new ValidationError('provide "path", "body" (or "content") or "payload"');
       }
       return {
         title,
         kind,
         body,
         payload,
+        ...(paths ? { paths } : {}),
         thread_id: optionalString(args, "thread_id"),
         slug: optionalString(args, "slug"),
         artifact_id: optionalString(args, "artifact_id"),
@@ -1234,7 +1255,7 @@ function toolError(err) {
   };
 }
 
-async function executeTool(name, validated, conn, session = null) {
+async function executeTool(name, validated, conn, session = null, cwd = process.cwd()) {
   const peer = session?.peer ?? null;
   const displayName = session?.displayName ?? null;
   const model = session?.model ?? null;
@@ -1331,8 +1352,7 @@ async function executeTool(name, validated, conn, session = null) {
 
     case "postbox_publish": {
       const reqBody = {
-        title: validated.title,
-        kind: validated.kind,
+        ...(validated.paths ? {} : { title: validated.title, kind: validated.kind }),
         private: validated.private,
         allow_infra: validated.allow_infra,
       };
@@ -1348,6 +1368,25 @@ async function executeTool(name, validated, conn, session = null) {
       ) {
         reqBody.create_thread = true;
         reqBody.initial_phase = "inbox";
+      }
+
+      if (validated.paths) {
+        const { result, warnings } = await publishPaths({
+          paths: validated.paths,
+          cwd,
+          kind: validated.kind,
+          title: validated.title,
+          fields: reqBody,
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          headers: identityHeaders({ token: conn.token, peer, displayName, model, harness }),
+        });
+        const receipt = publishSummary(result);
+        return toolJson({
+          ...receipt,
+          web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: receipt.artifact.id }),
+          warnings,
+        });
       }
 
       const resp = await req({
@@ -2111,7 +2150,7 @@ export function createMcpRequestHandler(options = {}) {
             }).catch(() => {});
           }
           try {
-            const result = await executeTool(toolName, validated, conn, session);
+            const result = await executeTool(toolName, validated, conn, session, effectiveCwd());
             return ok(result);
           } catch (err) {
             // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
@@ -2119,7 +2158,7 @@ export function createMcpRequestHandler(options = {}) {
             if (err?.status === 403 && autoRegister && !session.deduplicated && !session.closed && peerOps.has(toolName)) {
               session.registered = false;
               await ensureRegistered(conn);
-              const retryResult = await executeTool(toolName, validated, conn, session);
+              const retryResult = await executeTool(toolName, validated, conn, session, effectiveCwd());
               return ok(retryResult);
             }
             throw err;

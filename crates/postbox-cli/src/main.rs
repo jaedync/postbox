@@ -22,7 +22,7 @@ use crate::client::{
     api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
-use crate::publish::{PublishArgs, PublishKind, PublishOutput, run_publish};
+use crate::publish::{PublishArgs, PublishKind, PublishOutput, run_check, run_publish};
 
 #[derive(Parser)]
 #[command(name = "postbox", version, about = "State-machine-first human and agent inbox")]
@@ -218,6 +218,14 @@ enum Cmd {
         /// With --json, print only artifact metadata, event_seq, warning_count and web_ui_url.
         #[arg(long, requires = "json")]
         summary: bool,
+    },
+    /// Open a published artifact in a headless browser, print its errors, and save its poster.
+    Check {
+        /// Artifact ID or link.
+        id: String,
+        /// Local copy of a video, which gives the poster.
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Inspect, restore, or permanently purge trashed threads and artifacts (human-only).
     Trash {
@@ -547,6 +555,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )
             .await?;
+        }
+        Cmd::Check { id, file } => {
+            run_check(&server_url, bearer.as_deref(), &id, file.as_deref()).await?;
         }
         Cmd::Trash { action } => {
             run_trash_cmd(action, &server_url, bearer.as_deref()).await?;

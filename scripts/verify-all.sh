@@ -94,23 +94,19 @@ step "6/8 Pi package tests"
 node --test pi/test/*.test.mjs
 
 step "7/8 Claude Code, Antigravity, and Codex plugin tests"
-cmp -s plugins/claude-code/mcp/server.mjs plugins/antigravity/mcp/server.mjs || {
-  echo "verify-all error: plugins/antigravity/mcp/server.mjs differs from plugins/claude-code/mcp/server.mjs" >&2
+for plugin in antigravity codex; do
+  for file in server.mjs daemon.mjs publish_files.mjs; do
+    cmp -s "plugins/claude-code/mcp/${file}" "plugins/${plugin}/mcp/${file}" || {
+      echo "verify-all error: plugins/${plugin}/mcp/${file} differs from plugins/claude-code/mcp/${file}" >&2
+      exit 1
+    }
+  done
+done
+cmp -s pi/src/publish_files.mjs plugins/claude-code/mcp/publish_files.mjs || {
+  echo "verify-all error: plugins/claude-code/mcp/publish_files.mjs differs from pi/src/publish_files.mjs" >&2
   exit 1
 }
-cmp -s plugins/claude-code/mcp/daemon.mjs plugins/antigravity/mcp/daemon.mjs || {
-  echo "verify-all error: plugins/antigravity/mcp/daemon.mjs differs from plugins/claude-code/mcp/daemon.mjs" >&2
-  exit 1
-}
-cmp -s plugins/claude-code/mcp/server.mjs plugins/codex/mcp/server.mjs || {
-  echo "verify-all error: plugins/codex/mcp/server.mjs differs from plugins/claude-code/mcp/server.mjs" >&2
-  exit 1
-}
-cmp -s plugins/claude-code/mcp/daemon.mjs plugins/codex/mcp/daemon.mjs || {
-  echo "verify-all error: plugins/codex/mcp/daemon.mjs differs from plugins/claude-code/mcp/daemon.mjs" >&2
-  exit 1
-}
-echo "MCP server/daemon byte-identity across claude-code, antigravity, and codex: ok"
+echo "MCP server, daemon and publish_files byte-identity across claude-code, antigravity, codex and pi: ok"
 shopt -s nullglob
 plugin_tests=(plugins/claude-code/test/*.test.mjs)
 codex_tests=(plugins/codex/test/*.test.mjs)

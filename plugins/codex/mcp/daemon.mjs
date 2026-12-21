@@ -679,6 +679,31 @@ export function deriveSessionPeerAddress({
   return `${peerBase.slice(0, 56)}@${hostSlug}`;
 }
 
+/** Token and session identity for each HTTP request. */
+export function identityHeaders({ token = null, peer = null, displayName = null, model = null, harness = null }) {
+  /** @type {Record<string, string>} */
+  const headers = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (typeof peer === "string" && peer.trim().length > 0) {
+    headers["X-Postbox-Peer"] = peer.trim();
+  }
+  const cleanDisplayName = sanitizeDisplayName(displayName);
+  if (cleanDisplayName) {
+    headers["X-Postbox-Name"] = cleanDisplayName;
+  }
+  const cleanModel = sanitizeModelName(model);
+  if (cleanModel) {
+    headers["X-Postbox-Model"] = cleanModel;
+  }
+  const cleanHarness = sanitizeHarnessName(harness);
+  if (cleanHarness) {
+    headers["X-Postbox-Harness"] = cleanHarness;
+  }
+  return headers;
+}
+
 /**
  * Perform an HTTP or HTTPS JSON request using Node built-in modules.
  * Never logs bearer tokens.
@@ -699,26 +724,7 @@ export function httpJsonRequest({
   const url = new URL(routePath, `${baseUrl.replace(/\/+$/, "")}/`);
   const mod = url.protocol === "https:" ? https : http;
   const payload = body === undefined ? null : JSON.stringify(body);
-  /** @type {Record<string, string>} */
-  const headers = { Accept: "application/json" };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  if (typeof peer === "string" && peer.trim().length > 0) {
-    headers["X-Postbox-Peer"] = peer.trim();
-  }
-  const cleanDisplayName = sanitizeDisplayName(displayName);
-  if (cleanDisplayName) {
-    headers["X-Postbox-Name"] = cleanDisplayName;
-  }
-  const cleanModel = sanitizeModelName(model);
-  if (cleanModel) {
-    headers["X-Postbox-Model"] = cleanModel;
-  }
-  const cleanHarness = sanitizeHarnessName(harness);
-  if (cleanHarness) {
-    headers["X-Postbox-Harness"] = cleanHarness;
-  }
+  const headers = { ...identityHeaders({ token, peer, displayName, model, harness }), Accept: "application/json" };
   if (payload !== null) {
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));

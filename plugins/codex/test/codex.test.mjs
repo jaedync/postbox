@@ -120,7 +120,7 @@ class StdioMcpClient {
 }
 
 test("Codex plugin MCP files stay byte-identical to Claude Code and Antigravity plugins", () => {
-  const files = ["mcp/server.mjs", "mcp/daemon.mjs"];
+  const files = ["mcp/server.mjs", "mcp/daemon.mjs", "mcp/publish_files.mjs"];
   for (const rel of files) {
     const claude = fs.readFileSync(path.join(REPO_ROOT, "plugins/claude-code", rel));
     const agy = fs.readFileSync(path.join(REPO_ROOT, "plugins/antigravity", rel));
@@ -279,6 +279,7 @@ test("Codex install.sh is idempotent, preserves existing config.toml sections, a
   const installedDaemon = path.join(codexHome, "postbox-mcp", "mcp", "daemon.mjs");
   assert.ok(fs.existsSync(installedServer), "installed server.mjs missing");
   assert.ok(fs.existsSync(installedDaemon), "installed daemon.mjs missing");
+  assert.ok(fs.existsSync(path.join(codexHome, "postbox-mcp", "mcp", "publish_files.mjs")), "installed publish_files.mjs missing");
   assert.equal(fs.readFileSync(sentinelAuth, "utf8"), '{"untouched":true}\n');
 
   const updatedToml = fs.readFileSync(configPath, "utf8");

@@ -344,6 +344,15 @@ test("postbox_publish sends 150 KB of HTML but can return just a receipt over MC
   });
   const { threads } = JSON.parse(await call("postbox_threads", { phase: "waiting_agent" }));
   assert.ok(threads.some((item) => item.id === thread.id && item.artifact_id === full.artifact.id));
+
+  const site = path.join(root, "site");
+  fs.mkdirSync(site);
+  fs.writeFileSync(path.join(site, "p.html"), "<title>From disk</title><script src=a.js></script><img src=no.png>");
+  fs.writeFileSync(path.join(site, "a.js"), "1");
+  const disk = JSON.parse(await call("postbox_publish", { path: path.join(site, "p.html"), artifact_id: full.artifact.id }));
+  assert.deepEqual([disk.artifact.title, disk.artifact.kind, disk.artifact.current_rev], ["From disk", "html", 3]);
+  assert.equal(disk.web_ui_url, receipt.web_ui_url);
+  assert.equal(disk.warnings[0], "p.html:1: no.png does not exist");
 });
 
 test("postbox_publish keeps summary local, omits warning snippets, and flags incomplete receipts", async (t) => {

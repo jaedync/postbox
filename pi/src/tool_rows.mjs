@@ -42,6 +42,13 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const revText = (rev) => (Number.isSafeInteger(rev) && rev >= 0 ? String(rev) : "?");
 const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 
+/** File name of a publish path, or null. */
+function pathText(value) {
+  const [first, ...rest] = [value].flat();
+  const name = flatText(first).replace(/\/+$/, "").split("/").pop();
+  return name ? `${name}${rest.length > 0 ? ` and ${rest.length} more` : ""}` : null;
+}
+
 function threadRef(id, dir) {
   if (typeof id !== "string" || !id) return [];
   const title = flatText(dir?.thread?.(id)?.title);
@@ -194,7 +201,7 @@ const SPECS = {
     },
   },
   postbox_publish: {
-    call: (a, dir) => [s(`${flatText(a.kind) || "markdown"} `, "dim"), quote(a.title ?? a.slug ?? "untitled"),
+    call: (a, dir) => [s(`${flatText(a.kind) || (a.path ? "files" : "markdown")} `, "dim"), quote(a.title ?? a.slug ?? pathText(a.path) ?? "untitled"),
       ...(a.private === false ? [s("  public", "warning")] : []),
       ...(a.thread_id ? [s("  on ", "dim"), ...threadRef(a.thread_id, dir)] : []),
       ...(a.artifact_id ? [s("  new revision", "dim")] : [])],
@@ -206,6 +213,8 @@ const SPECS = {
       const facts = [s(`rev ${revText(rev.rev ?? art.current_rev ?? 1)}`, "muted"), s(art.private === false ? "  public" : "  private", "dim")];
       if (art.thread_id) facts.push(s("  on ", "dim"), ...threadRef(art.thread_id, dir));
       if (warnings) facts.push(s(`  ${plural(warnings, "scanner warning")}`, "warning"));
+      const problems = Array.isArray(d.publish_warnings) ? d.publish_warnings.length : 0;
+      if (problems) facts.push(s(`  ${plural(problems, "page warning")}`, "warning"));
       return [...linkLine(url), facts];
     },
   },
