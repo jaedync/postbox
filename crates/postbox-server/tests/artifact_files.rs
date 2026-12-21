@@ -432,6 +432,22 @@ async fn posters_belong_to_the_author_or_a_human() {
 }
 
 #[tokio::test]
+async fn an_html_body_of_spaces_does_not_hide_the_page_file() {
+    let hub = Hub::new();
+    for body in ["", " \n\t"] {
+        let created = hub
+            .publish(&[("page.html", PAGE), ("a.css", b"p{}")], json!({ "kind": "html", "body": body }))
+            .await;
+        let view = &created["view"];
+        assert_eq!((&view["entry"], &view["file_count"]), (&json!("page.html"), &json!(2)), "{body:?}");
+        assert_eq!(view["total_bytes"], PAGE.len() + 3);
+        assert_eq!(hub.open(&base(&created), &[]).await.bytes, PAGE);
+        let page = hub.open(&format!("{}index.html", base(&created)), &[]).await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
 async fn a_real_unzip_restores_every_file_of_the_download() {
     let hub = Hub::new();
     let large: Vec<u8> = (0..500_000u32).map(|i| (i * 7 % 256) as u8).collect();

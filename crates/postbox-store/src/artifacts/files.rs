@@ -96,7 +96,8 @@ pub struct RevisionView {
 }
 
 impl RevisionFilesSummary {
-    /// An HTML revision with a body serves that body as its index.html.
+    /// An HTML revision with a body serves that body as its index.html. The publish stores
+    /// a body of only spaces as empty.
     pub fn has_inline_page(&self) -> bool {
         self.kind == ArtifactKind::Html && self.body_bytes > 0
     }

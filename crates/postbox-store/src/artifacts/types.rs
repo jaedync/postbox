@@ -79,6 +79,13 @@ pub struct PublishArtifactInput {
     pub custom_infra_patterns: Vec<String>,
 }
 
+impl PublishArtifactInput {
+    /// The body, when it has more than spaces. Only such a body can be a page.
+    pub(super) fn visible_body(&self) -> Option<&str> {
+        self.body.as_deref().filter(|body| !body.trim().is_empty())
+    }
+}
+
 /// Files that come with a publish. The server has scanned them and holds their bytes.
 #[derive(Debug, Clone, Default)]
 pub struct BundleInput {

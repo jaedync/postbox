@@ -56,10 +56,9 @@ fn resolve_revision_entry(
     bundle: &BundleInput,
 ) -> Result<Option<String>, ArtifactError> {
     let paths: Vec<&str> = bundle.files.iter().map(|f| f.path.as_str()).collect();
-    let has_body = input.body.as_deref().is_some_and(|b| !b.trim().is_empty());
     let entry = bundle.entry.as_deref();
     match input.kind {
-        ArtifactKind::Html if has_body => {
+        ArtifactKind::Html if input.visible_body().is_some() => {
             if paths.contains(&INDEX_HTML) {
                 return Err(ArtifactError::Validation(
                     "body and the file index.html are both the page; send only one".into(),
@@ -108,8 +107,9 @@ fn prepare_kind(
 
     match input.kind {
         ArtifactKind::Markdown => prepare_markdown(raw_body, raw_payload),
-        ArtifactKind::Html if raw_body.trim().is_empty() && !bundle.files.is_empty() => {
-            Ok(prepare_files(raw_body, raw_payload, bundle))
+        // Store no body here: `has_inline_page` reads its size.
+        ArtifactKind::Html if input.visible_body().is_none() && !bundle.files.is_empty() => {
+            Ok(prepare_files(String::new(), raw_payload, bundle))
         }
         ArtifactKind::Html => prepare_html(raw_body, raw_payload),
         ArtifactKind::Files => {
