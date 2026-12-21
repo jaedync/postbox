@@ -373,6 +373,20 @@ async fn posters_belong_to_the_author_or_a_human() {
     assert_ne!(second["poster_url"], json!(poster));
     let got = hub.api("GET", &format!("/api/artifacts/{}", id(&created)), &hub.human, "").await.json();
     assert_eq!((&got["view"]["poster_url"], &got["view"]["file_count"]), (&second["poster_url"], &json!(1)));
+
+    let source = json!({ "kind": "markdown", "body": "# Plain", "create_thread": true });
+    let plain = hub.publish(&[], source).await;
+    let model = json!({ "thread_id": plain["artifact"]["thread_id"], "title": "Later" });
+    let threads = hub.api("GET", "/api/threads", &hub.human, "").await.json();
+    assert_eq!(threads[0].get("artifact_view"), Some(&Value::Null));
+    let created = hub.publish(&[("m.glb", b"glTF")], model).await;
+    let uri = format!("/api/artifacts/{}/poster", id(&created));
+    let poster = hub.api("PUT", &uri, &hub.agent, png.to_vec()).await.json()["poster_url"].clone();
+    let expected = json!({ "viewer": "model", "poster_url": poster, "file_count": 1, "total_bytes": 4 });
+    let threads = hub.api("GET", "/api/threads", &hub.human, "").await.json();
+    assert_eq!(threads[0]["artifact_view"], expected);
+    let thread = format!("/api/threads/{}", plain["artifact"]["thread_id"].as_str().unwrap());
+    assert_eq!(hub.api("GET", &thread, &hub.human, "").await.json()["artifact_view"], expected);
 }
 
 #[tokio::test]

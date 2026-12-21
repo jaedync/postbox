@@ -1,12 +1,13 @@
 //! The `view` object: which viewer to open, and the links to the files.
 
-use postbox_artifacts::bundle::{encode_path, viewer_for, Viewer, INDEX_HTML, POSTER_PATH};
+use postbox_artifacts::bundle::{viewer_for, Viewer, INDEX_HTML, POSTER_PATH};
 use postbox_artifacts::markdown::{render_markdown_with_files, MarkdownFiles};
 use postbox_artifacts::ArtifactKind;
 use postbox_store::artifacts::{ArtifactRecord, ArtifactWithRevision, RevisionFilesSummary};
 use postbox_store::Store;
 use serde::Serialize;
 
+use super::capability::LinkSigner;
 use crate::{now_secs, AppState};
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,58 +39,56 @@ pub enum ViewError {
     Key(#[from] std::io::Error),
 }
 
-/// An HTML revision with a body serves that body as its index.html.
-pub(super) fn has_inline_page(summary: &RevisionFilesSummary) -> bool {
-    summary.kind == ArtifactKind::Html && summary.body_bytes > 0
+/// Link to the poster. The version changes with the image, because browsers keep it for hours.
+fn poster_url(base_url: &str, sha256: &str) -> String {
+    format!("{base_url}{POSTER_PATH}?v={}", &sha256[..8])
 }
 
-fn has_view(summary: &RevisionFilesSummary) -> bool {
-    match summary.kind {
-        ArtifactKind::Html => has_inline_page(summary) || summary.file_count > 0,
-        ArtifactKind::Files | ArtifactKind::Markdown => summary.file_count > 0,
-        _ => false,
+/// Poster links for the thread lists that the store builds.
+pub fn poster_link(links: &LinkSigner, artifact_id: &str, rev: u64, sha256: &str) -> Option<String> {
+    match links.sign(artifact_id, rev, now_secs()) {
+        Ok((cap, _)) => Some(poster_url(&format!("/a/{cap}/"), sha256)),
+        Err(error) => {
+            tracing::error!(%error, "cannot sign a poster link");
+            None
+        }
     }
 }
 
-fn pick_viewer(kind: ArtifactKind, entry: Option<&str>) -> Viewer {
-    match kind {
-        ArtifactKind::Html => Viewer::Page,
-        ArtifactKind::Markdown => Viewer::Markdown,
-        _ => entry.map_or(Viewer::Folder, viewer_for),
-    }
+fn build_view(
+    state: &AppState,
+    artifact_id: &str,
+    rev: u64,
+    summary: &RevisionFilesSummary,
+) -> Result<Option<ArtifactView>, ViewError> {
+    let Some(view) = summary.view() else {
+        return Ok(None);
+    };
+    let (cap, expires_at) = state.links.sign(artifact_id, rev, now_secs())?;
+    let base_url = format!("/a/{cap}/");
+    Ok(Some(ArtifactView {
+        viewer: view.viewer,
+        entry: view.entry,
+        poster_url: summary.poster_sha256.as_deref().map(|sha256| poster_url(&base_url, sha256)),
+        base_url,
+        expires_at,
+        file_count: view.file_count,
+        total_bytes: view.total_bytes,
+        files: None,
+    }))
 }
 
-/// View without the file list, for one item of a list.
+/// View without the file list.
 pub fn summary_view(
     state: &AppState,
     store: &Store,
     artifact_id: &str,
     rev: u64,
 ) -> Result<Option<ArtifactView>, ViewError> {
-    let Some(summary) = store.live_revision(artifact_id, rev)?.map(|live| live.summary) else {
-        return Ok(None);
-    };
-    if !has_view(&summary) {
-        return Ok(None);
+    match store.live_revision(artifact_id, rev)? {
+        Some(live) => build_view(state, artifact_id, rev, &live.summary),
+        None => Ok(None),
     }
-    let (cap, expires_at) = state.links.sign(artifact_id, rev, now_secs())?;
-    let base_url = format!("/a/{cap}/");
-    let inline = has_inline_page(&summary);
-    let entry = if inline { Some(INDEX_HTML.to_string()) } else { summary.entry };
-    // The version changes with the poster, because browsers keep these links for hours.
-    let poster_url = summary
-        .poster_sha256
-        .map(|sha256| format!("{base_url}{POSTER_PATH}?v={}", &sha256[..8]));
-    Ok(Some(ArtifactView {
-        viewer: pick_viewer(summary.kind, entry.as_deref()),
-        entry,
-        base_url,
-        expires_at,
-        file_count: summary.file_count + u64::from(inline),
-        total_bytes: summary.file_bytes + if inline { summary.body_bytes } else { 0 },
-        poster_url,
-        files: None,
-    }))
 }
 
 /// Full view of one revision. It also gives Markdown its links to the files.
@@ -133,13 +132,14 @@ pub fn records_with_views(
     store: &Store,
     records: Vec<ArtifactRecord>,
 ) -> Result<Vec<serde_json::Value>, ViewError> {
+    let wanted: Vec<(&str, u64)> = records.iter().map(|r| (r.id.as_str(), r.current_rev)).collect();
+    let mut summaries = store.revision_summaries(&wanted)?;
     records
         .into_iter()
         .map(|record| {
-            let view = if record.kind.is_document() {
-                summary_view(state, store, &record.id, record.current_rev)?
-            } else {
-                None
+            let view = match summaries.remove(&(record.id.clone(), record.current_rev)) {
+                Some(summary) => build_view(state, &record.id, record.current_rev, &summary)?,
+                None => None,
             };
             let mut item = serde_json::to_value(record)
                 .map_err(postbox_store::artifacts::ArtifactStoreError::from)?;
@@ -150,9 +150,4 @@ pub fn records_with_views(
             Ok(item)
         })
         .collect()
-}
-
-/// Link to one file, for the `file_url` field of a publish answer.
-pub fn file_url(view: &ArtifactView, path: &str) -> String {
-    format!("{}{}", view.base_url, encode_path(path))
 }

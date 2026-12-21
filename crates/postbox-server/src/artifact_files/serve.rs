@@ -20,7 +20,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::capability::{Capability, LinkCheck};
 use super::range::{select, Selection};
-use super::view::has_inline_page;
 use super::zip::{plan, Entry, Segment, Source};
 use super::{policy, zip};
 use crate::{now_secs, AppState};
@@ -135,7 +134,7 @@ impl Lookup<'_> {
     }
 
     fn exact(&self, live: &LiveRevision, path: &str) -> Result<Option<Found>, ServeError> {
-        if path == INDEX_HTML && has_inline_page(&live.summary) {
+        if path == INDEX_HTML && live.summary.has_inline_page() {
             return self.inline_page(live).map(Some);
         }
         let file = self.store()?.revision_file(&self.cap.artifact_id, self.cap.rev, path)?;
@@ -171,7 +170,7 @@ impl Lookup<'_> {
     fn download(&self, live: &LiveRevision) -> Result<Target, ServeError> {
         let files = self.store()?.revision_files(&self.cap.artifact_id, self.cap.rev)?;
         let inline_name = match live.summary.kind {
-            ArtifactKind::Html if has_inline_page(&live.summary) => Some(INDEX_HTML),
+            ArtifactKind::Html if live.summary.has_inline_page() => Some(INDEX_HTML),
             ArtifactKind::Markdown if !files.iter().any(|f| f.path == "index.md") => Some("index.md"),
             _ => None,
         };

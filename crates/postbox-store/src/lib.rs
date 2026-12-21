@@ -222,6 +222,9 @@ pub struct ThreadSummary {
     /// Current server revision of the linked artifact; form answers must send this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_server_rev: Option<u64>,
+    /// Viewer, poster and size of the current revision; null for an artifact without files.
+    #[serde(default)]
+    pub artifact_view: Option<artifacts::ThreadArtifactView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_handle: Option<String>,
     /// One entry per handle, same rules as the timeline, plus live artifact authors.
@@ -339,6 +342,7 @@ pub struct Store {
     conn: Connection,
     cfg: Config,
     on_purge: Option<ReplayPurgeHandler>,
+    poster_link: Option<artifacts::PosterLink>,
 }
 
 /// Stable phase name shared by the SQLite index and the response journal.
@@ -514,7 +518,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
-        Ok(Self { conn, cfg, on_purge: None })
+        Ok(Self { conn, cfg, on_purge: None, poster_link: None })
     }
 
     pub fn open_in_memory(cfg: Config) -> Result<Self, StoreError> {
@@ -532,7 +536,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
-        Ok(Self { conn, cfg, on_purge: None })
+        Ok(Self { conn, cfg, on_purge: None, poster_link: None })
     }
 
     pub fn on_replay_purge(&mut self, handler: impl Fn(ReplayPurge<'_>) + Send + 'static) {
@@ -994,6 +998,7 @@ impl Store {
             artifact_kind: None,
             artifact_rev: None,
             artifact_server_rev: None,
+            artifact_view: None,
             owner_handle: None,
             participants: Vec::new(),
             contributors: Vec::new(),
@@ -1310,6 +1315,7 @@ impl Store {
                 artifact_kind: row.artifact_kind,
                 artifact_rev: row.artifact_rev,
                 artifact_server_rev: row.artifact_server_rev,
+                artifact_view: None,
                 owner_handle,
                 message_count: row.message_count,
                 unread_for_human: row.unread_for_human,
@@ -1321,6 +1327,7 @@ impl Store {
                 updated_at: row.updated_at,
             });
         }
+        self.load_artifact_views(&mut out)?;
         Ok(out)
     }
 

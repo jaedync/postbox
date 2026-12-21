@@ -134,7 +134,7 @@ pub struct AppState {
     pub(crate) push: Option<push::Service>,
     /// Files of artifacts. `None` for a store without a data folder.
     pub blobs: Option<Arc<blobs::BlobStore>>,
-    pub links: artifact_files::capability::LinkSigner,
+    pub links: Arc<artifact_files::capability::LinkSigner>,
 }
 
 impl AppState {
@@ -204,6 +204,11 @@ impl AppState {
                 0
             }
         };
+        let links = Arc::new(artifact_files::capability::LinkSigner::new(data_dir.clone()));
+        let signer = Arc::clone(&links);
+        store.on_poster_link(move |id, rev, sha256| {
+            artifact_files::view::poster_link(&signer, id, rev, sha256)
+        });
         let store = Arc::new(Mutex::new(store));
         let event_journal = events::EventJournal::from_store(Arc::clone(&store), initial_head_seq);
         let (events, _) = broadcast::channel(512);
@@ -224,7 +229,7 @@ impl AppState {
             blobs: data_dir
                 .as_ref()
                 .map(|dir| Arc::new(blobs::BlobStore::new(dir.join("blobs"), blob_config))),
-            links: artifact_files::capability::LinkSigner::new(data_dir),
+            links,
         })
     }
 

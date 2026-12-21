@@ -1,12 +1,15 @@
 //! Files of artifact revisions, and the index of the content-addressed blob store.
 //! The bytes live outside SQLite; only the server touches them.
 
-use postbox_artifacts::bundle::{BundleFile, POSTER_PATH};
+use std::collections::HashMap;
+
+use postbox_artifacts::bundle::{viewer_for, BundleFile, Viewer, INDEX_HTML, POSTER_PATH};
 use postbox_artifacts::ArtifactKind;
 use postbox_core::Principal;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, ThreadSummary};
 
 use super::types::{principal_identity, ArtifactStoreError};
 
@@ -83,10 +86,77 @@ pub struct RevisionFilesSummary {
     pub poster_sha256: Option<String>,
 }
 
+/// What a reader opens first, and the size of everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionView {
+    pub viewer: Viewer,
+    pub entry: Option<String>,
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+impl RevisionFilesSummary {
+    /// An HTML revision with a body serves that body as its index.html.
+    pub fn has_inline_page(&self) -> bool {
+        self.kind == ArtifactKind::Html && self.body_bytes > 0
+    }
+
+    /// None for a revision without files: a form, a diff or plain Markdown.
+    pub fn view(&self) -> Option<RevisionView> {
+        let inline = self.has_inline_page();
+        if !self.kind.is_document() || (self.file_count == 0 && !inline) {
+            return None;
+        }
+        let entry = if inline { Some(INDEX_HTML.to_string()) } else { self.entry.clone() };
+        let viewer = match self.kind {
+            ArtifactKind::Html => Viewer::Page,
+            ArtifactKind::Markdown => Viewer::Markdown,
+            _ => entry.as_deref().map_or(Viewer::Folder, viewer_for),
+        };
+        Some(RevisionView {
+            viewer,
+            entry,
+            file_count: self.file_count + u64::from(inline),
+            total_bytes: self.file_bytes + if inline { self.body_bytes } else { 0 },
+        })
+    }
+}
+
+/// Short view for one row of a thread list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadArtifactView {
+    pub viewer: Viewer,
+    pub poster_url: Option<String>,
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+pub(crate) type PosterLink = Box<dyn Fn(&str, u64, &str) -> Option<String> + Send>;
+
+/// Columns of [`row_to_summary`], for `artifact_revisions r` and `artifacts a`. "~poster" is `POSTER_PATH`.
+const SUMMARY_COLUMNS: &str = "COALESCE(r.kind, a.kind), r.entry, octet_length(r.body_text),
+    (SELECT COUNT(*) FROM artifact_files f
+      WHERE f.artifact_id = r.artifact_id AND f.rev = r.rev AND f.path != '~poster'),
+    (SELECT COALESCE(SUM(f.size), 0) FROM artifact_files f
+      WHERE f.artifact_id = r.artifact_id AND f.rev = r.rev AND f.path != '~poster'),
+    (SELECT f.sha256 FROM artifact_files f
+      WHERE f.artifact_id = r.artifact_id AND f.rev = r.rev AND f.path = '~poster')";
+
+fn row_to_summary(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<RevisionFilesSummary> {
+    let raw: String = r.get(at)?;
+    Ok(RevisionFilesSummary {
+        kind: ArtifactKind::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        entry: r.get(at + 1)?,
+        body_bytes: r.get(at + 2)?,
+        file_count: r.get(at + 3)?,
+        file_bytes: r.get(at + 4)?,
+        poster_sha256: r.get(at + 5)?,
+    })
+}
+
 /// Target of a capability link. A trashed or purged artifact has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRevision {
-    pub title: String,
     pub slug: String,
     pub summary: RevisionFilesSummary,
 }
@@ -231,6 +301,29 @@ impl Store {
             .optional()?)
     }
 
+    /// Summaries of many live revisions in one query, by artifact and revision.
+    pub fn revision_summaries(
+        &self, wanted: &[(&str, u64)],
+    ) -> Result<HashMap<(String, u64), RevisionFilesSummary>, ArtifactStoreError> {
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT r.artifact_id, r.rev, {SUMMARY_COLUMNS}
+             FROM json_each(?1) w
+             JOIN artifact_revisions r ON r.artifact_id = json_extract(w.value, '$[0]')
+                                      AND r.rev = json_extract(w.value, '$[1]')
+             JOIN artifacts a ON a.id = r.artifact_id
+             WHERE a.trashed_at IS NULL"
+        ))?;
+        let rows = stmt
+            .query_map([serde_json::to_string(wanted)?], |r| {
+                Ok(((r.get(0)?, r.get(1)?), row_to_summary(r, 2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
     /// The live revision behind a capability link.
     pub fn live_revision(
         &self, artifact_id: &str, rev: u64,
@@ -238,33 +331,49 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT r.title, a.slug, COALESCE(r.kind, a.kind), r.entry, octet_length(r.body_text),
-                        (SELECT COUNT(*) FROM artifact_files f
-                          WHERE f.artifact_id = r.artifact_id AND f.rev = r.rev AND f.path != ?3),
-                        (SELECT COALESCE(SUM(f.size), 0) FROM artifact_files f
-                          WHERE f.artifact_id = r.artifact_id AND f.rev = r.rev AND f.path != ?3),
-                        (SELECT f.sha256 FROM artifact_files f
-                          WHERE f.artifact_id = r.artifact_id AND f.rev = r.rev AND f.path = ?3)
-                 FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id
-                 WHERE r.artifact_id = ?1 AND r.rev = ?2 AND a.trashed_at IS NULL",
-                params![artifact_id, rev, POSTER_PATH],
-                |r| {
-                    let raw: String = r.get(2)?;
-                    Ok(LiveRevision {
-                        title: r.get(0)?,
-                        slug: r.get(1)?,
-                        summary: RevisionFilesSummary {
-                            kind: ArtifactKind::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                            entry: r.get(3)?,
-                            body_bytes: r.get(4)?,
-                            file_count: r.get(5)?,
-                            file_bytes: r.get(6)?,
-                            poster_sha256: r.get(7)?,
-                        },
-                    })
-                },
+                &format!(
+                    "SELECT a.slug, {SUMMARY_COLUMNS}
+                     FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id
+                     WHERE r.artifact_id = ?1 AND r.rev = ?2 AND a.trashed_at IS NULL"
+                ),
+                params![artifact_id, rev],
+                |r| Ok(LiveRevision { slug: r.get(0)?, summary: row_to_summary(r, 1)? }),
             )
             .optional()?)
+    }
+
+    /// Set the function that signs poster links. The store has no signing key.
+    pub fn on_poster_link(&mut self, link: impl Fn(&str, u64, &str) -> Option<String> + Send + 'static) {
+        self.poster_link = Some(Box::new(link));
+    }
+
+    /// Add `artifact_view` to all rows of a thread list with one query.
+    pub(crate) fn load_artifact_views(&self, rows: &mut [ThreadSummary]) -> Result<(), StoreError> {
+        let wanted: Vec<(&str, u64)> = rows
+            .iter()
+            .filter_map(|row| Some((row.artifact_id.as_deref()?, row.artifact_rev?)))
+            .collect();
+        let mut summaries = self.revision_summaries(&wanted).map_err(|e| match e {
+            ArtifactStoreError::Sql(e) => StoreError::Sql(e),
+            ArtifactStoreError::Json(e) => StoreError::Json(e),
+            other => StoreError::InvalidInput(other.to_string()),
+        })?;
+        for row in rows {
+            let (Some(id), Some(rev)) = (row.artifact_id.clone(), row.artifact_rev) else {
+                continue;
+            };
+            row.artifact_view = summaries.remove(&(id.clone(), rev)).and_then(|summary| {
+                let view = summary.view()?;
+                let poster = summary.poster_sha256.as_deref();
+                Some(ThreadArtifactView {
+                    viewer: view.viewer,
+                    poster_url: poster.and_then(|sha| self.poster_link.as_ref()?(&id, rev, sha)),
+                    file_count: view.file_count,
+                    total_bytes: view.total_bytes,
+                })
+            });
+        }
+        Ok(())
     }
 
     /// Set the poster of one live revision. Only its author or a human can do this.
@@ -315,5 +424,67 @@ impl Store {
         let path = self.conn.path().filter(|p| !p.is_empty())?;
         let parent = std::path::Path::new(path).parent()?;
         Some(if parent.as_os_str().is_empty() { ".".into() } else { parent.to_path_buf() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::artifacts::{BundleInput, PublishArtifactInput};
+    use postbox_core::Config;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static STATEMENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            STATEMENTS.with_borrow_mut(|all| all.push(sql.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_thread_list_reads_all_artifact_views_in_one_query() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let agent = Principal::Agent { id: "worker".into() };
+        let sha256 = "ab".repeat(32);
+        store.record_blob(&sha256, BlobRecord { size: 4, crc32: 1 }, 1).unwrap();
+        store.on_poster_link(|id, rev, sha| Some(format!("/{id}/{rev}/{}", &sha[..2])));
+        let file = |path: &str| BundleFile {
+            path: path.into(), sha256: sha256.clone(), size: 4, mime: String::new(),
+        };
+        for i in 0..200 {
+            let kind = if i % 2 == 0 { ArtifactKind::Files } else { ArtifactKind::Markdown };
+            let input: PublishArtifactInput = serde_json::from_value(serde_json::json!({
+                "slug": "s", "title": format!("T{i}"), "kind": kind, "body": "text", "create_thread": true,
+                "policy": {}, "custom_infra_patterns": [],
+            })).unwrap();
+            let files = if i % 2 == 0 { vec![file("m.glb"), file("b.txt")] } else { vec![] };
+            let bundle = BundleInput { files, entry: (i % 2 == 0).then(|| "m.glb".into()), ..Default::default() };
+            let artifact = store.publish_bundle(input, bundle, &agent, i).unwrap().artifact;
+            if i % 4 == 0 {
+                store.set_poster(&artifact.id, None, &file(POSTER_PATH), &agent, i).unwrap();
+            }
+        }
+        store.conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record));
+        let rows = store.list_threads(None).unwrap();
+        store.conn.trace_v2(TraceEventCodes::empty(), None);
+        let queries = STATEMENTS.with_borrow(|all| all.iter().filter(|sql| sql.contains("artifact_files")).count());
+        assert_eq!((rows.len(), queries), (200, 1));
+        for row in rows {
+            let i: u64 = row.title[1..].parse().unwrap();
+            let id = row.artifact_id.unwrap();
+            let expected = i.is_multiple_of(2).then(|| ThreadArtifactView {
+                viewer: Viewer::Model,
+                poster_url: i.is_multiple_of(4).then(|| format!("/{id}/1/ab")),
+                file_count: 2,
+                total_bytes: 8,
+            });
+            assert_eq!(row.artifact_view, expected, "{i}");
+        }
+        assert_eq!(POSTER_PATH, "~poster", "SUMMARY_COLUMNS holds this name");
     }
 }
