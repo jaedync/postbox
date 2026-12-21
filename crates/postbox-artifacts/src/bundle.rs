@@ -14,8 +14,6 @@ pub const MAX_BUNDLE_PATH_BYTES: usize = 512;
 pub const POSTER_PATH: &str = "~poster";
 /// Path of an inline HTML body.
 pub const INDEX_HTML: &str = "index.html";
-/// Bytes that decide whether a file without a known type is text.
-
 /// Closed set of viewers for a file or an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::encoding::{ascii_part, decode_utf16, detect, Encoding};
 use crate::ArtifactError;
+use crate::encoding::{Encoding, ascii_part, decode_utf16, detect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,7 +163,8 @@ fn is_placeholder_value(val: &str) -> bool {
 /// Minified code has `password:userPassword,limit:9` in one long line. A word without quotes
 /// before a code sign is a name there, unless it has a digit.
 fn is_code_name(line: &str, word: regex::Match<'_>) -> bool {
-    let ends_at_code = line[word.end()..].starts_with(|c: char| !c.is_whitespace() && c != '"' && c != '\'');
+    let ends_at_code =
+        line[word.end()..].starts_with(|c: char| !c.is_whitespace() && c != '"' && c != '\'');
     ends_at_code && !word.as_str().contains(|c: char| c.is_ascii_digit())
 }
 
@@ -220,13 +221,22 @@ impl PublishScanner {
         let unit = match detect(head) {
             Encoding::Utf8 => {
                 let text = String::from_utf8_lossy(head).into_owned();
-                return FileScan { findings: self.scan(&text), text: Some(text) };
+                return FileScan {
+                    findings: self.scan(&text),
+                    text: Some(text),
+                };
             }
             Encoding::SingleByte => {
-                return FileScan { findings: self.scan(&String::from_utf8_lossy(head)), text: None };
+                return FileScan {
+                    findings: self.scan(&String::from_utf8_lossy(head)),
+                    text: None,
+                };
             }
             Encoding::Binary => {
-                return FileScan { findings: scan_tokens(&ascii_part(head)), text: None };
+                return FileScan {
+                    findings: scan_tokens(&ascii_part(head)),
+                    text: None,
+                };
             }
             Encoding::Utf16Le => u16::from_le_bytes,
             Encoding::Utf16Be => u16::from_be_bytes,
@@ -234,8 +244,15 @@ impl PublishScanner {
         // Two bytes can look like the mark of UTF-16 by chance, so read the bytes as they are too.
         let mut findings = scan_tokens(&ascii_part(head));
         let (text, clean) = decode_utf16(head, unit);
-        findings.extend(if clean { self.scan(&text) } else { scan_tokens(&text) });
-        FileScan { findings, text: clean.then_some(text) }
+        findings.extend(if clean {
+            self.scan(&text)
+        } else {
+            scan_tokens(&text)
+        });
+        FileScan {
+            findings,
+            text: clean.then_some(text),
+        }
     }
 }
 
@@ -257,14 +274,22 @@ fn scan_tokens(data: &str) -> Vec<ScanFinding> {
     let mut findings = Vec::new();
     let patterns = builtin_patterns();
     for (rule, re) in &patterns.secrets {
-        let re = if *rule == PRIVATE_KEY_RULE { &patterns.private_key_data } else { re };
-        findings.extend(re.find_iter(data).filter(|m| is_token(m.as_str())).map(|m| ScanFinding {
-            tier: FindingTier::Secret,
-            rule: (*rule).to_string(),
-            snippet: redact_secret(m.as_str()),
-            line: data[..m.start()].matches('\n').count() + 1,
-            file: None,
-        }));
+        let re = if *rule == PRIVATE_KEY_RULE {
+            &patterns.private_key_data
+        } else {
+            re
+        };
+        findings.extend(
+            re.find_iter(data)
+                .filter(|m| is_token(m.as_str()))
+                .map(|m| ScanFinding {
+                    tier: FindingTier::Secret,
+                    rule: (*rule).to_string(),
+                    snippet: redact_secret(m.as_str()),
+                    line: data[..m.start()].matches('\n').count() + 1,
+                    file: None,
+                }),
+        );
     }
     findings
 }
@@ -441,7 +466,9 @@ mod tests {
             match dec {
                 ScanDecision::Refuse { findings } => {
                     assert!(
-                        findings.iter().any(|f| f.tier == FindingTier::Secret && f.line == 2),
+                        findings
+                            .iter()
+                            .any(|f| f.tier == FindingTier::Secret && f.line == 2),
                         "{label} must trigger Secret tier on line 2, got {findings:?}"
                     );
                     // Ensure raw token is redacted in snippets.
@@ -522,12 +549,24 @@ mod tests {
         let marker = synthetic_pem().lines().next().unwrap().to_string();
         let names = "ssk-ed25519 sk-ssh-ed25519-cert-v01@openssh.com sk-ecdsa-sha2-nistp256-cert-v01@openssh.com";
         let program = format!("\u{7f}ELF\0{marker}\0{marker}\n\0{names}\0");
-        assert_eq!(rules(&scanner.scan_file("lib.so", program.as_bytes())), Vec::<&str>::new());
+        assert_eq!(
+            rules(&scanner.scan_file("lib.so", program.as_bytes())),
+            Vec::<&str>::new()
+        );
 
         let body = "MIIEpAIBAAKCAQEAtest0123456789abcdefghijklmnop";
-        for gap in ["\n", "\r\n", "\\n", "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n"] {
+        for gap in [
+            "\n",
+            "\r\n",
+            "\\n",
+            "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n",
+        ] {
             let key = format!("\0\u{1}{marker}{gap}{body}");
-            assert_eq!(rules(&scanner.scan_file("a.bin", key.as_bytes())), ["private-key-block"], "{gap:?}");
+            assert_eq!(
+                rules(&scanner.scan_file("a.bin", key.as_bytes())),
+                ["private-key-block"],
+                "{gap:?}"
+            );
         }
     }
 
@@ -537,12 +576,23 @@ mod tests {
         let filler = "function a(b){return b}".repeat(60);
         let code = "x={NEED_PASSWORD:1,INCORRECT_PASSWORD:2},{password:a.password??null,limit:9}),onPassword=null;f({password:s,disableFetch:v1})";
         let line = |tail: &str| format!("{filler};{code};{tail}").into_bytes();
-        assert_eq!(rules(&scanner.scan_file("app.js", &line(""))), Vec::<&str>::new());
-        for literal in ["Sup3rS3cretValue99", "\"correct-horse-battery\"", "'Sup3r,S3cret'", "hunter2xyz, more"] {
+        assert_eq!(
+            rules(&scanner.scan_file("app.js", &line(""))),
+            Vec::<&str>::new()
+        );
+        for literal in [
+            "Sup3rS3cretValue99",
+            "\"correct-horse-battery\"",
+            "'Sup3r,S3cret'",
+            "hunter2xyz, more",
+        ] {
             let found = scanner.scan_file("app.js", &line(&format!("{}{literal}", "password: ")));
             assert_eq!(rules(&found), ["secret-assignment"], "{literal}");
         }
-        assert_eq!(rules(&scanner.scan_file(".env", b"DB_PASSWORD=ab,cd(ef,gh")), ["secret-assignment"]);
+        assert_eq!(
+            rules(&scanner.scan_file(".env", b"DB_PASSWORD=ab,cd(ef,gh")),
+            ["secret-assignment"]
+        );
     }
 
     #[test]

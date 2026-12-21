@@ -38,7 +38,14 @@ pub fn detect(head: &[u8]) -> Encoding {
 /// because other letters and signs have none.
 fn utf16_without_mark(probe: &[u8]) -> Option<Encoding> {
     let pairs = probe.len() / 2;
-    let nuls = |offset: usize| probe.iter().skip(offset).step_by(2).filter(|b| **b == 0).count();
+    let nuls = |offset: usize| {
+        probe
+            .iter()
+            .skip(offset)
+            .step_by(2)
+            .filter(|b| **b == 0)
+            .count()
+    };
     let (first, second) = (nuls(0), nuls(1));
     if second * 4 >= pairs && second > first * 4 {
         Some(Encoding::Utf16Le)
@@ -52,7 +59,7 @@ fn utf16_without_mark(probe: &[u8]) -> Option<Encoding> {
 /// Text of UTF-16 data. The second value is false when the data is not text after all,
 /// for example a table of small 16-bit numbers.
 pub(crate) fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> (String, bool) {
-    let units = bytes.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+    let units = bytes.as_chunks().0.iter().copied().map(unit);
     let text: String = char::decode_utf16(units)
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
         .skip_while(|c| *c == '\u{feff}')
@@ -69,7 +76,10 @@ fn is_control(c: char) -> bool {
 /// The ASCII part of any data, with a space in place of each other byte. The token
 /// rules match ASCII only, and pure ASCII keeps the regex engine on its fast path.
 pub(crate) fn ascii_part(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| if b.is_ascii() { char::from(*b) } else { ' ' }).collect()
+    bytes
+        .iter()
+        .map(|b| if b.is_ascii() { char::from(*b) } else { ' ' })
+        .collect()
 }
 
 #[cfg(test)]
@@ -78,8 +88,14 @@ mod tests {
 
     #[test]
     fn detects_text_encodings_and_binary_data() {
-        let le: Vec<u8> = "caf\u{e9} \u{2014} ok".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let be: Vec<u8> = "caf\u{e9} \u{2014} ok".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let le: Vec<u8> = "caf\u{e9} \u{2014} ok"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let be: Vec<u8> = "caf\u{e9} \u{2014} ok"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
         for (bytes, expected) in [
             (b"-----BEGIN".as_slice(), Encoding::Utf8),
             (b"", Encoding::Utf8),
@@ -101,6 +117,9 @@ mod tests {
         let table: Vec<u8> = (0..64u16).flat_map(u16::to_le_bytes).collect();
         assert_eq!(detect(&table), Encoding::Utf16Le);
         assert!(!decode_utf16(&table, u16::from_le_bytes).1);
-        assert_eq!(decode_utf16(b"\xff\xfeh\0i\0!", u16::from_le_bytes), ("hi".to_string(), true));
+        assert_eq!(
+            decode_utf16(b"\xff\xfeh\0i\0!", u16::from_le_bytes),
+            ("hi".to_string(), true)
+        );
     }
 }
