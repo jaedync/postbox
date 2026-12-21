@@ -182,5 +182,12 @@ pub fn run_backup(data_dir: &Path, dest_path: &Path) -> Result<(), Box<dyn std::
             "bytes": bytes,
         }))?
     );
+    let blobs = data_dir.join("blobs");
+    if blobs.is_dir() {
+        eprintln!(
+            "This copy has the database only. Copy the artifact files too: {}",
+            blobs.display()
+        );
+    }
     Ok(())
 }

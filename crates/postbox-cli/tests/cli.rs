@@ -843,6 +843,26 @@ async fn cli_end_to_end_publish_trash_and_backup() {
         "backup must contain the 2 remaining active artifacts (stdin html + form)"
     );
 
+    // A hub with artifact files gets one note on stderr, and a hub without them gets none.
+    let restored_dir = dir.path().join("restored");
+    std::fs::create_dir_all(&restored_dir).unwrap();
+    std::fs::copy(&backup_dest, restored_dir.join("postbox.db")).unwrap();
+    let blobs = restored_dir.join("blobs");
+    for note_lines in [0, 1] {
+        let copy = restored_dir.join("copy.db");
+        let run = Command::new(bin)
+            .args(["backup", copy.to_str().unwrap(), "--data-dir", restored_dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+        let note = String::from_utf8(run.stderr).unwrap();
+        assert_eq!(note.lines().count(), note_lines, "{note}");
+        assert_eq!(note.contains(blobs.to_str().unwrap()), note_lines == 1, "{note}");
+        let answer: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(answer["ok"], true);
+        std::fs::create_dir_all(&blobs).unwrap();
+    }
+
     // Backing up onto the live source DB itself must fail safely.
     let self_backup = Command::new(bin)
         .args([
