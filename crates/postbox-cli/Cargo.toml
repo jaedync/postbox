@@ -10,11 +10,20 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { workspace = true }
+base64 = "0.22.1"
 clap = { workspace = true }
+command-fds = { version = "0.3.4", features = ["tokio"] }
+futures = { workspace = true }
+postbox-artifacts = { path = "../postbox-artifacts" }
 postbox-core = { path = "../postbox-core" }
 postbox-server = { path = "../postbox-server" }
 postbox-store = { path = "../postbox-store" }
+regex = "1.13.2"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

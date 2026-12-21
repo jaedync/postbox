@@ -162,7 +162,7 @@ async fn cli_publish_json_summary_omits_content_but_stores_the_full_artifact() {
     let id = summary["artifact"]["id"].as_str().unwrap();
     let expected = serde_json::json!({
         "artifact": {
-            "id": id, "kind": "html", "title": "report.html", "private": true,
+            "id": id, "kind": "html", "title": "report", "private": true,
             "current_rev": 1, "server_rev": 0, "thread_id": thread_id,
         },
         "event_seq": cli.state.event_journal.head_seq(), "warning_count": 0,
@@ -196,7 +196,8 @@ async fn cli_publish_explains_summary_and_file_errors() {
 
     let form = dir.path().join("invalid.json");
     std::fs::write(&form, "{}").unwrap();
-    let rejected = cli.run(&["publish", "--json", "--summary", form.to_str().unwrap()]);
+    let rejected =
+        cli.run(&["publish", "--json", "--summary", "--kind", "form", form.to_str().unwrap()]);
     assert!(!rejected.status.success());
     assert!(rejected.stdout.is_empty());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 400"));
@@ -645,7 +646,7 @@ async fn cli_end_to_end_publish_trash_and_backup() {
     assert_eq!(stdin_json["artifact"]["kind"], "html");
     assert_eq!(stdin_json["artifact"]["title"], "Stdin HTML");
 
-    // 3. `postbox publish` without --json emits concise human summary for form kind.
+    // 3. `postbox publish` without --json prints only the link.
     let form_path = dir.path().join("approve.json");
     std::fs::write(
         &form_path,
@@ -674,8 +675,8 @@ async fn cli_end_to_end_publish_trash_and_backup() {
         String::from_utf8_lossy(&pub_human.stderr)
     );
     let human_stdout = String::from_utf8_lossy(&pub_human.stdout);
-    assert!(human_stdout.contains("Published form artifact"));
-    assert!(human_stdout.contains("Ship Gate"));
+    assert!(human_stdout.starts_with(&format!("{server}/a/")), "{human_stdout}");
+    assert_eq!(human_stdout.lines().count(), 1);
 
     // 4. Trash thread & artifact via Store/API, then exercise `postbox trash list|restore|purge`.
     {

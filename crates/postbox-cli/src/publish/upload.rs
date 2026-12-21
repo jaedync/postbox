@@ -1,0 +1,298 @@
+//! HTTP for a publish: JSON calls and resumable uploads in parts.
+
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::{StreamExt, TryStreamExt};
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::client::{resolve_cli_display_name, resolve_cli_peer};
+
+/// Part size. A proxy in front of a hub can limit the size of one request body.
+pub const PART_BYTES: u64 = 16 * 1024 * 1024;
+const PARALLEL_FILES: usize = 4;
+const HASH_BUFFER_BYTES: usize = 256 * 1024;
+const PART_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// The hub scans all text files before it answers.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Tries without progress before the upload stops.
+const MAX_STALLED_TRIES: u32 = 8;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HubError {
+    /// The hub is older than the file store, or it has no data folder.
+    #[error("this hub cannot store files; update it, or publish one Markdown or HTML file")]
+    NoFileStore,
+    #[error("{method} {path} returned HTTP {}: {body}", .status.as_u16())]
+    Status { method: Method, path: String, status: StatusCode, body: String },
+    #[error("{method} {path} failed: {source}")]
+    Transport { method: Method, path: String, source: reqwest::Error },
+    #[error("cannot read {}: {source}", .path.display())]
+    File { path: PathBuf, source: std::io::Error },
+    #[error("{0} changed during the upload; publish again")]
+    Changed(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl HubError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport { .. } => true,
+            Self::Status { status, .. } => status.is_server_error() && *status != StatusCode::INSUFFICIENT_STORAGE,
+            _ => false,
+        }
+    }
+}
+
+/// One file, hashed and ready to send.
+#[derive(Debug, Clone)]
+pub struct LocalBlob {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+}
+
+pub struct Hub {
+    http: reqwest::Client,
+    base: String,
+    token: Option<String>,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl Hub {
+    pub fn new(server: &str, token: Option<&str>) -> Result<Self, HubError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| HubError::Other(format!("cannot start the HTTP client: {e}")))?;
+        let headers = [
+            ("X-Postbox-Peer", resolve_cli_peer(None)),
+            ("X-Postbox-Name", resolve_cli_display_name(None)),
+        ];
+        Ok(Self {
+            http,
+            base: server.trim_end_matches('/').to_string(),
+            token: token.map(str::to_string),
+            headers: headers.into_iter().filter_map(|(k, v)| Some((k, v?))).collect(),
+        })
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<reqwest::Body>,
+        content_type: &str,
+        timeout: Duration,
+    ) -> Result<Value, HubError> {
+        let fail = |source: reqwest::Error| HubError::Transport {
+            method: method.clone(),
+            path: path.to_string(),
+            source: source.without_url(),
+        };
+        let mut request = self.http.request(method.clone(), self.url(path)).timeout(timeout);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        for (name, value) in &self.headers {
+            request = request.header(*name, value);
+        }
+        if let Some(body) = body {
+            request = request.header("content-type", content_type).body(body);
+        }
+        let response = request.send().await.map_err(fail)?;
+        let status = response.status();
+        let text = response.text().await.map_err(fail)?;
+        if !status.is_success() {
+            return Err(HubError::Status { method, path: path.to_string(), status, body: text });
+        }
+        serde_json::from_str(&text).map_err(|e| HubError::Other(format!("invalid JSON from {path}: {e}")))
+    }
+
+    pub async fn json(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, HubError> {
+        let body = body.map(|b| reqwest::Body::from(b.to_string()));
+        self.send(method, path, body, "application/json", PUBLISH_TIMEOUT).await
+    }
+
+    /// PUT a small body, for example a poster.
+    pub async fn put_bytes(&self, path: &str, bytes: Vec<u8>) -> Result<Value, HubError> {
+        self.send(Method::PUT, path, Some(bytes.into()), "application/octet-stream", PART_TIMEOUT).await
+    }
+
+    /// Status of a page below the hub, without a token.
+    pub async fn page_status(&self, path: &str) -> Result<StatusCode, reqwest::Error> {
+        let request = self.http.get(self.url(path)).timeout(Duration::from_secs(5));
+        Ok(request.send().await?.status())
+    }
+
+    /// Upload every file that the hub does not have.
+    pub async fn upload_all(&self, blobs: &[LocalBlob]) -> Result<(), HubError> {
+        let unique: BTreeMap<&str, &LocalBlob> = blobs.iter().map(|b| (b.sha256.as_str(), b)).collect();
+        let hashes: Vec<&str> = unique.keys().copied().collect();
+        let answer = match self.json(Method::POST, "/api/blobs/check", Some(json!({ "sha256": hashes }))).await {
+            Err(HubError::Status { status, .. })
+                if matches!(status.as_u16(), 404 | 405 | 503) =>
+            {
+                return Err(HubError::NoFileStore);
+            }
+            other => other?,
+        };
+        let missing: Vec<&LocalBlob> = answer["missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|sha| unique.get(sha.as_str()?).copied())
+            .collect();
+        let progress = Arc::new(Progress::new(missing.iter().map(|b| b.size).sum()));
+        futures::stream::iter(missing)
+            .map(|blob| self.upload(blob, &progress))
+            .buffer_unordered(PARALLEL_FILES)
+            .try_collect::<()>()
+            .await?;
+        progress.finish();
+        Ok(())
+    }
+
+    /// Send one file in parts. After an error, ask the hub for its offset and continue there.
+    async fn upload(&self, blob: &LocalBlob, progress: &Progress) -> Result<(), HubError> {
+        let mut offset = 0u64;
+        let mut stalled = 0u32;
+        loop {
+            let part = read_part(blob, offset).await?;
+            let end = offset + part.len() as u64;
+            if part.is_empty() && blob.size > 0 {
+                return Err(HubError::Changed(blob.path.display().to_string()));
+            }
+            let path = format!("/api/blobs/{}?offset={offset}&size={}", blob.sha256, blob.size);
+            let sent = self.send(Method::PUT, &path, Some(part.into()), "application/octet-stream", PART_TIMEOUT).await;
+            let next = match sent {
+                Ok(answer) if answer["complete"] == true => {
+                    progress.move_to(offset, blob.size);
+                    return Ok(());
+                }
+                Ok(answer) => answer["offset"].as_u64().unwrap_or(end),
+                Err(HubError::Status { status: StatusCode::CONFLICT, body, .. }) => {
+                    let answer: Value = serde_json::from_str(&body).unwrap_or_default();
+                    answer["offset"].as_u64().unwrap_or(offset)
+                }
+                Err(HubError::Status { status: StatusCode::UNPROCESSABLE_ENTITY, .. }) => {
+                    return Err(HubError::Changed(blob.path.display().to_string()));
+                }
+                // The answer can be lost after the hub stored the part.
+                Err(e) if e.is_transient() && stalled < MAX_STALLED_TRIES => {
+                    self.blob_offset(blob).await.unwrap_or(offset)
+                }
+                Err(e) => return Err(e),
+            };
+            if next > offset {
+                stalled = 0;
+            } else if stalled >= MAX_STALLED_TRIES {
+                return Err(HubError::Other(format!("the upload of {} makes no progress", blob.path.display())));
+            } else {
+                // The network is down, or another client sends the same file.
+                tokio::time::sleep(retry_delay(stalled)).await;
+                stalled += 1;
+            }
+            progress.move_to(offset, next);
+            offset = next.min(blob.size);
+        }
+    }
+
+    async fn blob_offset(&self, blob: &LocalBlob) -> Option<u64> {
+        let path = format!("/api/blobs/{}", blob.sha256);
+        let answer = self.send(Method::GET, &path, None, "", Duration::from_secs(15)).await.ok()?;
+        // A complete blob needs one more PUT, which the hub answers at once.
+        if answer["complete"] == true { None } else { answer["offset"].as_u64() }
+    }
+}
+
+fn retry_delay(tries: u32) -> Duration {
+    Duration::from_millis(250 << tries.min(5))
+}
+
+async fn read_part(blob: &LocalBlob, offset: u64) -> Result<Vec<u8>, HubError> {
+    let path = blob.path.clone();
+    let want = PART_BYTES.min(blob.size.saturating_sub(offset));
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut part = Vec::with_capacity(want as usize);
+        file.take(want).read_to_end(&mut part)?;
+        Ok(part)
+    });
+    match read.await {
+        Ok(Ok(part)) => Ok(part),
+        Ok(Err(source)) => Err(HubError::File { path: blob.path.clone(), source }),
+        Err(e) => Err(HubError::Other(format!("cannot read a file part: {e}"))),
+    }
+}
+
+/// Hash a file without loading it into memory.
+pub fn hash_file(path: &Path) -> Result<LocalBlob, HubError> {
+    let fail = |source| HubError::File { path: path.to_path_buf(), source };
+    let mut file = std::fs::File::open(path).map_err(fail)?;
+    let mut sha = Sha256::new();
+    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(fail)?;
+        if read == 0 {
+            break;
+        }
+        sha.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok(LocalBlob { path: path.to_path_buf(), sha256: format!("{:x}", sha.finalize()), size })
+}
+
+/// Progress on stderr, only on a terminal and only for an upload that a person can notice.
+struct Progress {
+    total: u64,
+    done: AtomicU64,
+    shown_ms: AtomicU64,
+    start: Instant,
+    visible: bool,
+}
+
+impl Progress {
+    fn new(total: u64) -> Self {
+        Self {
+            total,
+            done: AtomicU64::new(0),
+            shown_ms: AtomicU64::new(0),
+            start: Instant::now(),
+            visible: total > PART_BYTES && std::io::stderr().is_terminal(),
+        }
+    }
+
+    fn move_to(&self, from: u64, to: u64) {
+        let change = to.wrapping_sub(from);
+        let done = self.done.fetch_add(change, Ordering::Relaxed).wrapping_add(change);
+        let now = self.start.elapsed().as_millis() as u64;
+        if self.visible && now.saturating_sub(self.shown_ms.load(Ordering::Relaxed)) >= 200 {
+            self.shown_ms.store(now, Ordering::Relaxed);
+            let mb = |bytes: u64| bytes / 1_000_000;
+            let percent = done.saturating_mul(100) / self.total.max(1);
+            eprint!("\rUploading {percent}% ({} of {} MB)", mb(done), mb(self.total));
+            let _ = std::io::stderr().flush();
+        }
+    }
+
+    fn finish(&self) {
+        if self.visible {
+            eprint!("\r\x1b[K");
+        }
+    }
+}

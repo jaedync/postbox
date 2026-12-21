@@ -3,6 +3,7 @@
 mod client;
 mod commands;
 mod doctor;
+mod publish;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -20,9 +21,8 @@ use postbox_store::Store;
 use crate::client::{
     api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
 };
-use crate::commands::{
-    PublishArgs, PublishKind, PublishOutput, TrashCmd, run_backup, run_publish, run_trash_cmd,
-};
+use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
+use crate::publish::{PublishArgs, PublishKind, PublishOutput, run_publish};
 
 #[derive(Parser)]
 #[command(name = "postbox", version, about = "State-machine-first human and agent inbox")]
@@ -168,19 +168,35 @@ enum Cmd {
         #[arg(long)]
         body: Option<String>,
     },
-    /// Publish a file or stdin as an artifact. Use --json --summary for a short receipt.
+    /// Publish any file, folder or list of files, and print the link.
+    ///
+    /// HTML runs with its scripts. Images, video, audio, 3D models and PDF files keep
+    /// their original quality. An HTML or Markdown file also takes the local files that it
+    /// refers to. Use --json --summary for a short receipt.
     Publish {
-        /// Optional positional path to the file to publish (alternative to --file or stdin).
-        path: Option<PathBuf>,
-        /// Path to the file to publish (omit or pass '-' to read from stdin).
+        /// Files or folders to publish (omit or pass '-' to read from stdin).
+        paths: Vec<PathBuf>,
+        /// Path to one file to publish (same as the positional path).
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Artifact kind (inferred from the file extension; stdin defaults to markdown).
+        /// Artifact kind (inferred from the file; stdin defaults to markdown).
         #[arg(long, value_enum)]
         kind: Option<PublishKind>,
-        /// Optional artifact title.
+        /// Artifact title (default: page title, first Markdown heading, or file name).
         #[arg(long)]
         title: Option<String>,
+        /// File that opens first (default: index.html, or the only page or file).
+        #[arg(long)]
+        entry: Option<String>,
+        /// Publish a new revision of this artifact ID or link. The link stays the same.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["thread", "no_thread"])]
+        update: Option<String>,
+        /// PNG, JPEG or WebP image that shows the artifact in lists.
+        #[arg(long, value_name = "IMAGE")]
+        poster: Option<PathBuf>,
+        /// Skip the page check in a headless browser and the automatic poster.
+        #[arg(long)]
+        no_check: bool,
         /// Optional thread ID to link the published artifact to.
         #[arg(long)]
         thread: Option<String>,
@@ -488,10 +504,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_ask_human(&server_url, bearer.as_deref(), &title, &form, slug, body).await?;
         }
         Cmd::Publish {
-            path,
+            paths,
             file,
             kind,
             title,
+            entry,
+            update,
+            poster,
+            no_check,
             thread,
             no_thread,
             private: _,
@@ -505,10 +525,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &server_url,
                 bearer.as_deref(),
                 PublishArgs {
-                    path,
+                    paths,
                     file,
                     kind,
                     title,
+                    entry,
+                    update,
+                    poster,
+                    check: !no_check,
                     thread,
                     create_thread,
                     private: !public,
