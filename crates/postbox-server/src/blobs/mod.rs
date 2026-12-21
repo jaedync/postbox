@@ -137,6 +137,8 @@ impl BlobStore {
     }
 
     fn ensure_space(&self, additional: u64) -> Result<(), BlobError> {
+        // The probe needs the folder, and the first upload of a hub comes before it exists.
+        create_private_dir(&self.root)?;
         let space = (self.config.disk)(&self.root)?;
         let reserved = RESERVED_BYTES.min(space.total / RESERVED_DIVISOR);
         if space.free.saturating_sub(additional) < reserved {

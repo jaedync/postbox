@@ -152,6 +152,14 @@ async fn limits_refuse_large_files_and_a_full_disk() {
 }
 
 #[tokio::test]
+async fn the_first_upload_of_a_hub_uses_the_real_disk() {
+    // The machine must have more free space than the reserve, as every build machine does.
+    let hub = Hub::with_config(BlobConfig::from_env());
+    assert!(!hub.dir.path().join("blobs").exists());
+    hub.upload(b"first").await;
+}
+
+#[tokio::test]
 async fn small_disks_keep_a_tenth_free() {
     let hub = Hub::with_config(BlobConfig {
         disk: Arc::new(|_| Ok(DiskSpace { free: GIB, total: 10 * GIB })),
