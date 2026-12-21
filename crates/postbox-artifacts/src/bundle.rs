@@ -15,7 +15,6 @@ pub const POSTER_PATH: &str = "~poster";
 /// Path of an inline HTML body.
 pub const INDEX_HTML: &str = "index.html";
 /// Bytes that decide whether a file without a known type is text.
-const TEXT_PROBE_BYTES: usize = 8 * 1024;
 
 /// Closed set of viewers for a file or an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -170,20 +169,6 @@ pub fn mime_for(path: &str) -> &'static str {
 
 pub fn viewer_for(path: &str) -> Viewer {
     file_type(path).1
-}
-
-/// True when the first bytes are UTF-8 without a NUL. A key file without an
-/// extension must reach the secret scanner, so the name alone cannot decide.
-pub fn looks_like_text(head: &[u8]) -> bool {
-    let probe = &head[..head.len().min(TEXT_PROBE_BYTES)];
-    if probe.contains(&0) {
-        return false;
-    }
-    match std::str::from_utf8(probe) {
-        Ok(_) => true,
-        // The probe can end inside a character.
-        Err(e) => e.error_len().is_none(),
-    }
 }
 
 /// Media type of an accepted poster, from its first bytes.
@@ -425,14 +410,6 @@ mod tests {
         ] {
             assert_eq!(file_type(path), (mime, viewer), "{path}");
         }
-    }
-
-    #[test]
-    fn text_probe_accepts_a_cut_character_and_refuses_binary() {
-        assert!(looks_like_text(b"-----BEGIN"));
-        assert!(looks_like_text(&"é".as_bytes()[..1]));
-        assert!(!looks_like_text(b"glTF\0\0"));
-        assert!(!looks_like_text(&[0xFF, 0xD8, 0xFF, 0xE0]));
     }
 
     #[test]

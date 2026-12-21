@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use postbox_artifacts::bundle::{
-    is_sha256_hex, looks_like_text, mime_for, validate_paths, viewer_for, BundleFile, Viewer,
+    is_sha256_hex, mime_for, validate_paths, viewer_for, BundleFile, Viewer,
 };
-use postbox_artifacts::scanner::{decide, FindingTier, PublishPolicy, PublishScanner, ScanDecision, ScanFinding};
+use postbox_artifacts::scanner::{
+    decide, FileScan, FindingTier, PublishPolicy, PublishScanner, ScanDecision, ScanFinding,
+};
 use postbox_store::artifacts::{ArtifactStoreError, BundleInput};
 use serde::Deserialize;
 
@@ -17,9 +19,8 @@ use crate::blobs::api::blob_store;
 use crate::blobs::BlobStore;
 use crate::{now_secs, AppState};
 
-/// The scanner reads this much of each text file.
-const SCAN_BYTES: usize = 2 * 1024 * 1024;
-const PROBE_BYTES: usize = 8 * 1024;
+/// The scanner reads this much of each file, also of binary data.
+const SCAN_BYTES: u64 = 2 * 1024 * 1024;
 /// Search text of all files of one revision.
 const SEARCH_BYTES: usize = 1024 * 1024;
 /// More findings do not help the reader of a refusal.
@@ -101,16 +102,10 @@ fn index_files(state: &AppState, files: Vec<FileRef>) -> Result<Vec<BundleFile>,
     }
 }
 
-/// Text at the start of a file, or None for binary data.
-fn read_text(path: &Path) -> std::io::Result<Option<String>> {
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(PROBE_BYTES);
-    file.by_ref().take(PROBE_BYTES as u64).read_to_end(&mut bytes)?;
-    if !looks_like_text(&bytes) {
-        return Ok(None);
-    }
-    file.take((SCAN_BYTES - bytes.len()) as u64).read_to_end(&mut bytes)?;
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+fn read_head(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(size.min(SCAN_BYTES) as usize);
+    std::fs::File::open(path)?.take(SCAN_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn scan_files(
@@ -121,20 +116,21 @@ fn scan_files(
     let mut scan = Scan { findings: Vec::new(), search_text: String::new() };
     let mut seen = std::collections::HashSet::new();
     for file in files.iter().filter(|f| seen.insert(f.sha256.as_str())) {
-        let text = match read_text(&blobs.path(&file.sha256)) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
+        let head = match read_head(&blobs.path(&file.sha256), file.size) {
+            Ok(head) => head,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ArtifactStoreError::MissingBlobs(vec![file.sha256.clone()]));
             }
             Err(e) => return Err(postbox_artifacts::ArtifactError::Io(e).into()),
         };
-        let mut found = scanner.scan_file(&file.path, &text);
+        let FileScan { findings: mut found, text } = scanner.scan_file(&file.path, &head);
         // A secret must stay in the list, also after many weaker findings.
         found.sort_by_key(|f| f.tier != FindingTier::Secret);
         found.truncate(MAX_FINDINGS.saturating_sub(scan.findings.len()).max(1));
         scan.findings.extend(found);
-        add_search_text(&mut scan.search_text, viewer_for(&file.path), &text);
+        if let Some(text) = text {
+            add_search_text(&mut scan.search_text, viewer_for(&file.path), &text);
+        }
     }
     Ok(scan)
 }

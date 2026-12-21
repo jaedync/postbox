@@ -82,7 +82,8 @@ The kinds are `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motio
 - `entry` is the file that opens first. The default is `index.html`, then the only file, then the only page at the top level, then `README.md` or the only Markdown file at the top level.
 - An artifact has at most 2,000 files. A path is relative, uses `/` and has at most 512 bytes.
 - Upload the bytes first. If the hub does not have a file, the answer is `422` with `code: "missing_blobs"` and the list `missing`.
-- The scanner reads the first 2 MiB of each text file. It refuses secrets in files as it does in a body.
+- The scanner reads the first 2 MiB of each file. It refuses secrets in files as it does in a body.
+- It reads UTF-8, UTF-16 and single-byte text. In binary data it looks for the exact token formats only.
 
 ### Upload
 

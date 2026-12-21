@@ -2,6 +2,7 @@
 //!
 //! Provides:
 //! - File bundles: path rules, media types, viewers and the entry file (`bundle`)
+//! - Encoding of file bytes for the scanner and the search (`encoding`)
 //! - Two-tier secret and private-infrastructure scanning (`scanner`)
 //! - Pure-Rust JPEG APP1/EXIF/GPS segment stripping (`exif`)
 //! - Safe Markdown-to-HTML rendering, image bundling, and offline HTML export (`markdown`)
@@ -12,6 +13,7 @@
 
 pub mod bundle;
 pub mod diff;
+pub mod encoding;
 pub mod exif;
 pub mod form;
 pub mod gallery;

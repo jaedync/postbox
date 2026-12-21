@@ -284,7 +284,7 @@ async fn documents_change_their_kind_and_other_kinds_do_not() {
 }
 
 #[tokio::test]
-async fn scanner_names_the_file_and_line_and_binary_data_passes() {
+async fn scanner_names_the_file_and_line() {
     let hub = Hub::new();
     let token = format!("line one\nkey {}{}\n", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
     for path in ["src/config.yaml", "noextension", "fake.png"] {
@@ -294,10 +294,6 @@ async fn scanner_names_the_file_and_line_and_binary_data_passes() {
         assert_eq!((&finding["file"], &finding["line"], &finding["rule"]), (&json!(path), &json!(2), &json!("github-token")));
         assert!(!finding["snippet"].as_str().unwrap().contains("567890"));
     }
-    let mut binary = vec![0u8, 1, 2];
-    binary.extend_from_slice(token.as_bytes());
-    hub.publish(&[("model.glb", &binary)], json!({})).await;
-
     let address = b"see 192.168.7.7";
     let private = hub.publish(&[("notes.txt", address)], json!({})).await;
     assert_eq!(private["warnings"][0]["file"], "notes.txt");
@@ -305,6 +301,48 @@ async fn scanner_names_the_file_and_line_and_binary_data_passes() {
     assert_eq!((public.status, &public.json()["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected")));
     let secret_path = format!("{}{}.txt", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
     assert_eq!(hub.try_publish(&[(&secret_path, b"x")], json!({})).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+fn utf16(text: &str, unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    text.encode_utf16().flat_map(unit).collect()
+}
+
+#[tokio::test]
+async fn scanner_reads_other_encodings_and_binary_data() {
+    let hub = Hub::new();
+    let token = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+    let text = format!("notes \u{2014} caf\u{e9}\nkey {token}\n");
+    let latin1 = [b"caf\xe9 notes\nkey ".as_slice(), token.as_bytes()].concat();
+    let binary = [b"glTF\0\x01\x02\xff\n".as_slice(), token.as_bytes(), b"\0\xfe"].concat();
+    let late = [vec![0u8; 1_500_000], token.clone().into_bytes(), vec![0u8; 9]].concat();
+    let samples: [(&str, Vec<u8>, usize); 7] = [
+        ("latin1.txt", latin1, 2),
+        ("little.txt", utf16(&text, u16::to_le_bytes), 2),
+        ("big.txt", utf16(&text, u16::to_be_bytes), 2),
+        ("little-mark.txt", utf16(&format!("\u{feff}{text}"), u16::to_le_bytes), 2),
+        ("big-mark.txt", utf16(&format!("\u{feff}{text}"), u16::to_be_bytes), 2),
+        ("model.glb", binary, 2),
+        ("late.bin", late, 1),
+    ];
+    for (path, bytes, line) in samples {
+        let reply = hub.try_publish(&[(path, &bytes)], json!({})).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        let finding = &reply.json()["findings"][0];
+        assert_eq!((&finding["file"], &finding["line"], &finding["rule"]), (&json!(path), &json!(line), &json!("github-token")));
+    }
+}
+
+#[tokio::test]
+async fn binary_data_has_no_infra_warnings_and_utf16_text_is_searchable() {
+    let hub = Hub::new();
+    let binary = b"\0\x01\xff /home/builder/src 192.168.7.7 password=abcdefghij \0";
+    let public = hub.publish(&[("tool.bin", binary)], json!({ "private": false })).await;
+    assert_eq!(public["warnings"], json!([]));
+    let words = utf16("quoll at 192.168.7.7", u16::to_le_bytes);
+    let created = hub.publish(&[("words.txt", &words)], json!({})).await;
+    assert_eq!(created["warnings"][0]["file"], "words.txt");
+    let found = hub.api("GET", "/api/artifacts?q=quoll", &hub.human, "").await.json();
+    assert_eq!(found["hits"][0]["artifact_id"], json!(id(&created)));
 }
 
 #[tokio::test]

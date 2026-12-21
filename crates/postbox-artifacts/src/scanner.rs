@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::encoding::{ascii_part, decode_utf16, detect, Encoding};
 use crate::ArtifactError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,12 +56,29 @@ pub enum ScanDecision {
     Refuse { findings: Vec<ScanFinding> },
 }
 
+const PRIVATE_KEY_RULE: &str = "private-key-block";
+/// A line of this length is minified code or data, not a line that a person wrote.
+const LONG_LINE_BYTES: usize = 1000;
+const ASSIGNMENT: &str = r"(?i)\b[a-z0-9_]*(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\b\s*[:=]\s*";
+/// OpenSSH names of security keys. They start like a token of another service.
+const SSH_KEY_TYPES: [&str; 2] = ["sk-ssh-ed25519", "sk-ecdsa-sha2-nistp256"];
+
 struct BuiltinPatterns {
     secrets: Vec<(&'static str, Regex)>,
+    /// The marker of a private key with a key behind it, not only its name in a program.
+    private_key_data: Regex,
     secret_assignment: Regex,
+    /// The same rule for a long line, where a value without quotes ends at a code sign.
+    long_line_assignment: Regex,
     ipv4: Regex,
     private_host: Regex,
     user_path: Regex,
+}
+
+/// Only an ASCII letter continues a word here: a token after an accented letter counts, and
+/// the regex engine leaves its fast path when a Unicode word boundary meets other bytes.
+fn rule(pattern: &str) -> Regex {
+    Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("valid regex")
 }
 
 fn builtin_patterns() -> &'static BuiltinPatterns {
@@ -68,62 +86,55 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
     PATTERNS.get_or_init(|| {
         let secrets = vec![
             (
-                "private-key-block",
-                Regex::new(r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----").expect("valid regex"),
+                PRIVATE_KEY_RULE,
+                rule(r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----"),
             ),
             (
                 "aws-access-key",
-                Regex::new(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b")
-                    .expect("valid regex"),
+                rule(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"),
             ),
             (
                 "github-token",
-                Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b")
-                    .expect("valid regex"),
+                rule(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
             ),
             (
                 "anthropic-key",
-                Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b").expect("valid regex"),
+                rule(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
             ),
             (
                 "openai-key",
-                Regex::new(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b").expect("valid regex"),
+                rule(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b"),
             ),
             (
                 "stripe-key",
-                Regex::new(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b").expect("valid regex"),
+                rule(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),
             ),
             (
                 "slack-token",
-                Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b").expect("valid regex"),
+                rule(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
             ),
             (
                 "jwt-token",
-                Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-                    .expect("valid regex"),
+                rule(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
             ),
             (
                 "postbox-token",
-                Regex::new(r"\bpbx_[A-Za-z0-9_-]{16,}\b").expect("valid regex"),
+                rule(r"\bpbx_[A-Za-z0-9_-]{16,}\b"),
             ),
         ];
 
         BuiltinPatterns {
             secrets,
-            secret_assignment: Regex::new(
-                r#"(?i)\b[a-z0-9_]*(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\b\s*[:=]\s*["']?([^\s"']{8,})["']?"#,
-            )
-            .expect("valid regex"),
-            ipv4: Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
-                .expect("valid regex"),
-            private_host: Regex::new(
-                r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|internal|ts\.net)\b",
-            )
-            .expect("valid regex"),
-            user_path: Regex::new(
-                r#"(?:/home/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?|/Users/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?)"#,
-            )
-            .expect("valid regex"),
+            private_key_data: rule(
+                r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----(?:\s|\\[rn])*(?:Proc-Type:[^\n]*\s+DEK-Info:[^\n]*\s+)?[A-Za-z0-9+/=]{16}",
+            ),
+            secret_assignment: rule(&format!(r#"{ASSIGNMENT}["']?([^\s"']{{8,}})["']?"#)),
+            long_line_assignment: rule(&format!(
+                r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']?|([^\s"',;:(){{}}\[\]<>=&|?!+*]{{8,}}))"#
+            )),
+            ipv4: rule(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"),
+            private_host: rule(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|internal|ts\.net)\b"),
+            user_path: rule(r#"(?:/home/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?|/Users/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?)"#),
         }
     })
 }
@@ -147,6 +158,13 @@ fn is_placeholder_value(val: &str) -> bool {
         || lower.contains("changeme")
         || lower.contains("redacted")
         || lower.chars().all(|c| c == 'x' || c == '*')
+}
+
+/// Minified code has `password:userPassword,limit:9` in one long line. A word without quotes
+/// before a code sign is a name there, unless it has a digit.
+fn is_code_name(line: &str, word: regex::Match<'_>) -> bool {
+    let ends_at_code = line[word.end()..].starts_with(|c: char| !c.is_whitespace() && c != '"' && c != '\'');
+    ends_at_code && !word.as_str().contains(|c: char| c.is_ascii_digit())
 }
 
 fn is_private_ipv4(a: u8, b: u8) -> bool {
@@ -189,14 +207,66 @@ impl PublishScanner {
         decide(self.scan(text), policy)
     }
 
-    /// Scan one file of a bundle. Each finding names the file.
-    pub fn scan_file(&self, path: &str, text: &str) -> Vec<ScanFinding> {
-        let mut findings = self.scan(text);
-        for finding in &mut findings {
+    /// Scan the start of one file of a bundle. Each finding names the file.
+    pub fn scan_file(&self, path: &str, head: &[u8]) -> FileScan {
+        let mut scan = self.scan_bytes(head);
+        for finding in &mut scan.findings {
             finding.file = Some(path.to_string());
         }
-        findings
+        scan
     }
+
+    fn scan_bytes(&self, head: &[u8]) -> FileScan {
+        let unit = match detect(head) {
+            Encoding::Utf8 => {
+                let text = String::from_utf8_lossy(head).into_owned();
+                return FileScan { findings: self.scan(&text), text: Some(text) };
+            }
+            Encoding::SingleByte => {
+                return FileScan { findings: self.scan(&String::from_utf8_lossy(head)), text: None };
+            }
+            Encoding::Binary => {
+                return FileScan { findings: scan_tokens(&ascii_part(head)), text: None };
+            }
+            Encoding::Utf16Le => u16::from_le_bytes,
+            Encoding::Utf16Be => u16::from_be_bytes,
+        };
+        // Two bytes can look like the mark of UTF-16 by chance, so read the bytes as they are too.
+        let mut findings = scan_tokens(&ascii_part(head));
+        let (text, clean) = decode_utf16(head, unit);
+        findings.extend(if clean { self.scan(&text) } else { scan_tokens(&text) });
+        FileScan { findings, text: clean.then_some(text) }
+    }
+}
+
+/// Result of the scan of one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileScan {
+    pub findings: Vec<ScanFinding>,
+    /// Text for the search. Absent for binary data and for legacy encodings.
+    pub text: Option<String>,
+}
+
+fn is_token(raw: &str) -> bool {
+    !SSH_KEY_TYPES.iter().any(|name| raw.starts_with(name))
+}
+
+/// Scan data that is not text for the exact token formats only. The rules for assignments,
+/// addresses and paths need words around them, and match by chance in compiled data.
+fn scan_tokens(data: &str) -> Vec<ScanFinding> {
+    let mut findings = Vec::new();
+    let patterns = builtin_patterns();
+    for (rule, re) in &patterns.secrets {
+        let re = if *rule == PRIVATE_KEY_RULE { &patterns.private_key_data } else { re };
+        findings.extend(re.find_iter(data).filter(|m| is_token(m.as_str())).map(|m| ScanFinding {
+            tier: FindingTier::Secret,
+            rule: (*rule).to_string(),
+            snippet: redact_secret(m.as_str()),
+            line: data[..m.start()].matches('\n').count() + 1,
+            file: None,
+        }));
+    }
+    findings
 }
 
 /// Apply `PublishPolicy` to findings from any number of texts.
@@ -219,7 +289,7 @@ impl PublishScanner {
         out: &mut Vec<ScanFinding>,
     ) {
         for (rule, re) in &patterns.secrets {
-            for m in re.find_iter(line_str) {
+            for m in re.find_iter(line_str).filter(|m| is_token(m.as_str())) {
                 out.push(ScanFinding {
                     tier: FindingTier::Secret,
                     rule: (*rule).to_string(),
@@ -229,8 +299,14 @@ impl PublishScanner {
                 });
             }
         }
-        for caps in patterns.secret_assignment.captures_iter(line_str) {
-            if let Some(val) = caps.get(1)
+        let assignment = if line_str.len() < LONG_LINE_BYTES {
+            &patterns.secret_assignment
+        } else {
+            &patterns.long_line_assignment
+        };
+        for caps in assignment.captures_iter(line_str) {
+            let word = caps.get(2).filter(|word| !is_code_name(line_str, *word));
+            if let Some(val) = caps.get(1).or(word)
                 && !is_placeholder_value(val.as_str())
             {
                 out.push(ScanFinding {
@@ -434,6 +510,46 @@ mod tests {
                 "allow_infra publish must allow with warning for `{sample}`"
             );
         }
+    }
+
+    fn rules(scan: &FileScan) -> Vec<&str> {
+        scan.findings.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn programs_that_name_key_formats_are_not_keys() {
+        let scanner = PublishScanner::new(&[]).unwrap();
+        let marker = synthetic_pem().lines().next().unwrap().to_string();
+        let names = "ssk-ed25519 sk-ssh-ed25519-cert-v01@openssh.com sk-ecdsa-sha2-nistp256-cert-v01@openssh.com";
+        let program = format!("\u{7f}ELF\0{marker}\0{marker}\n\0{names}\0");
+        assert_eq!(rules(&scanner.scan_file("lib.so", program.as_bytes())), Vec::<&str>::new());
+
+        let body = "MIIEpAIBAAKCAQEAtest0123456789abcdefghijklmnop";
+        for gap in ["\n", "\r\n", "\\n", "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n"] {
+            let key = format!("\0\u{1}{marker}{gap}{body}");
+            assert_eq!(rules(&scanner.scan_file("a.bin", key.as_bytes())), ["private-key-block"], "{gap:?}");
+        }
+    }
+
+    #[test]
+    fn minified_code_is_not_a_password_but_its_literals_are() {
+        let scanner = PublishScanner::new(&[]).unwrap();
+        let filler = "function a(b){return b}".repeat(60);
+        let code = "x={NEED_PASSWORD:1,INCORRECT_PASSWORD:2},{password:a.password??null,limit:9}),onPassword=null;f({password:s,disableFetch:v1})";
+        let line = |tail: &str| format!("{filler};{code};{tail}").into_bytes();
+        assert_eq!(rules(&scanner.scan_file("app.js", &line(""))), Vec::<&str>::new());
+        for literal in ["Sup3rS3cretValue99", "\"correct-horse-battery\"", "'Sup3r,S3cret'", "hunter2xyz, more"] {
+            let found = scanner.scan_file("app.js", &line(&format!("{}{literal}", "password: ")));
+            assert_eq!(rules(&found), ["secret-assignment"], "{literal}");
+        }
+        assert_eq!(rules(&scanner.scan_file(".env", b"DB_PASSWORD=ab,cd(ef,gh")), ["secret-assignment"]);
+    }
+
+    #[test]
+    fn a_token_after_a_letter_outside_ascii_is_found() {
+        let scanner = PublishScanner::new(&[]).unwrap();
+        let token = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(scanner.scan(&format!("cl\u{e9}{token}\u{e9}")).len(), 1);
     }
 
     #[test]
