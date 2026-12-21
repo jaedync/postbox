@@ -18,7 +18,7 @@ use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetad
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
 use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
-    AddCommentInput, ArtifactReadReceipt, ArtifactStoreError, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
+    AddCommentInput, ArtifactReadReceipt, ArtifactStoreError, ArtifactWithRevision, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
     StoredFormAnswer, SubmitAnswerInput,
 };
 use postbox_store::{
@@ -27,12 +27,14 @@ use postbox_store::{
 };
 use serde::Deserialize;
 
+use crate::artifact_files::intake::{self, FileRef};
+use crate::artifact_files::view::{full_view, records_with_views, ViewError};
 use crate::events::{GateDecision, ResponseEventKind};
 use crate::{now_secs, AppState, HubEvent};
 
-type ApiError = (StatusCode, Json<serde_json::Value>);
+pub(crate) type ApiError = (StatusCode, Json<serde_json::Value>);
 
-fn err_json(status: StatusCode, msg: impl Into<String>) -> ApiError {
+pub(crate) fn err_json(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": msg.into() })))
 }
 
@@ -66,6 +68,14 @@ pub(crate) fn map_artifact_err(err: ArtifactStoreError) -> ApiError {
                 "expected_artifact_rev": expected,
                 "current_artifact_rev": actual,
                 "artifact_rev": actual,
+            })),
+        ),
+        ArtifactStoreError::MissingBlobs(ref missing) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": format!("{err}; upload them with PUT /api/blobs/{{sha256}}, then publish again"),
+                "code": "missing_blobs",
+                "missing": missing,
             })),
         ),
         ArtifactStoreError::Trash(err) => err_json(StatusCode::CONFLICT, err.to_string()),
@@ -102,7 +112,17 @@ pub(crate) fn map_artifact_err(err: ArtifactStoreError) -> ApiError {
     }
 }
 
-fn auth_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+pub(crate) fn map_view_err(err: ViewError) -> ApiError {
+    match err {
+        ViewError::Store(err) => map_artifact_err(err),
+        ViewError::Key(err) => {
+            tracing::error!(error = %err, "cannot sign artifact links");
+            err_json(StatusCode::INTERNAL_SERVER_ERROR, "the hub cannot sign artifact links; see its log")
+        }
+    }
+}
+
+pub(crate) fn auth_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
     let auth = state
         .federation
         .resolve_auth(&state.store, headers)
@@ -119,7 +139,7 @@ fn auth_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, Ap
     }
 }
 
-fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, postbox_store::Store>, ApiError> {
+pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, postbox_store::Store>, ApiError> {
     state
         .store
         .lock()
@@ -161,7 +181,7 @@ fn default_private_true() -> bool {
 }
 
 #[derive(Deserialize)]
-struct PublishArtifactBody {
+pub(crate) struct PublishArtifactBody {
     artifact_id: Option<String>,
     slug: Option<String>,
     title: String,
@@ -183,6 +203,10 @@ struct PublishArtifactBody {
     #[serde(default)]
     #[allow(dead_code)]
     expires_secs: Option<u64>,
+    /// Files in the blob store, for the kinds files, html and markdown.
+    #[serde(default)]
+    files: Vec<FileRef>,
+    entry: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -241,8 +265,22 @@ async fn publish_artifact(
     headers: HeaderMap,
     Json(body): Json<PublishArtifactBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let effective = crate::forum_api::effective_message_principal(&principal, &headers);
+    publish(&state, &headers, body).await
+}
+
+pub(crate) async fn publish(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    body: PublishArtifactBody,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let principal = auth_principal(state, headers)?;
+    let effective = crate::forum_api::effective_message_principal(&principal, headers);
+    let policy = PublishPolicy {
+        private: body.private,
+        allow_infra: body.allow_infra,
+    };
+    let bundle =
+        intake::prepare(state, body.files, body.entry, policy, &body.custom_infra_patterns).await?;
     let slug = body.slug.unwrap_or_else(|| slugify(&body.title));
     let create_thread = body.create_thread;
     let initial_phase = body.initial_phase;
@@ -259,23 +297,31 @@ async fn publish_artifact(
         create_thread,
         thread_slug: body.thread_slug,
         initial_phase,
-        policy: PublishPolicy {
-            private: body.private,
-            allow_infra: body.allow_infra,
-        },
+        policy,
         custom_infra_patterns: body.custom_infra_patterns,
     };
     let at = now_secs();
-    let (res, activity_handle, event_seq) = {
-        let mut store = lock_store(&state)?;
-        let res = store
-            .publish_artifact(input, &principal, at)
+    let (res, view, activity_handle, event_seq) = {
+        let mut store = lock_store(state)?;
+        let mut res = store
+            .publish_bundle(input, bundle, &principal, at)
             .map_err(map_artifact_err)?;
+        let view = if res.artifact.kind.is_document() {
+            let mut fetched = ArtifactWithRevision {
+                artifact: res.artifact,
+                revision: res.revision,
+            };
+            let view = full_view(state, &store, &mut fetched).map_err(map_view_err)?;
+            (res.artifact, res.revision) = (fetched.artifact, fetched.revision);
+            view
+        } else {
+            None
+        };
         if res.artifact.kind == ArtifactKind::Form
             && res.artifact.thread_id.is_some()
             && let Some(push) = state.push.as_ref()
         {
-            push.notify(&state, &mut store, crate::push::Trigger::Form(&res.artifact));
+            push.notify(state, &mut store, crate::push::Trigger::Form(&res.artifact));
         }
         let activity_handle = if let Principal::Agent { ref id } = effective {
             let _ = store.record_principal_activity(id, at);
@@ -285,7 +331,7 @@ async fn publish_artifact(
         };
         // A reader can answer as soon as we release the store. Sampling the
         // head after notification could exclude that answer from replay.
-        (res, activity_handle, state.event_journal.head_seq())
+        (res, view, activity_handle, state.event_journal.head_seq())
     };
     if create_thread
         && !had_thread_id
@@ -304,11 +350,14 @@ async fn publish_artifact(
     if matches!(effective, Principal::Agent { .. }) {
         state.broadcast_peer_activity_for(res.artifact.thread_id.clone(), activity_handle, at);
     } else if (had_artifact_id || had_thread_id) && let Some(tid) = &res.artifact.thread_id {
-        notify_thread_changed(&state, tid.clone(), at);
+        notify_thread_changed(state, tid.clone(), at);
     }
     let mut out = serde_json::to_value(res).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
         obj.insert("event_seq".into(), serde_json::json!(event_seq));
+        if let Some(view) = view {
+            obj.insert("view".into(), serde_json::json!(view));
+        }
     }
     Ok((StatusCode::CREATED, Json(out)))
 }
@@ -336,7 +385,7 @@ async fn mark_artifact_read(
 }
 
 // Other devices reload their own summaries. Never broadcast a personal marker.
-fn notify_thread_changed(state: &AppState, thread_id: String, at: u64) {
+pub(crate) fn notify_thread_changed(state: &AppState, thread_id: String, at: u64) {
     let event = HubEvent {
         kind: "thread_updated".into(),
         thread_id: Some(thread_id),
@@ -384,11 +433,13 @@ async fn list_artifacts(
         let items = store
             .list_thread_artifacts(thread_id, kind, include_private, limit)
             .map_err(map_artifact_err)?;
+        let items = records_with_views(&state, &store, items).map_err(map_view_err)?;
         return Ok(Json(serde_json::json!({ "artifacts": items })));
     }
     let items = store
         .list_artifacts(kind, include_private, limit)
         .map_err(map_artifact_err)?;
+    let items = records_with_views(&state, &store, items).map_err(map_view_err)?;
     Ok(Json(serde_json::json!({ "artifacts": items })))
 }
 
@@ -404,6 +455,9 @@ async fn get_artifact(
     check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
 
     let mut extra = serde_json::Map::new();
+    if let Some(view) = full_view(&state, &store, &mut fetched).map_err(map_view_err)? {
+        extra.insert("view".into(), serde_json::json!(view));
+    }
     if let Principal::Human { id: viewer } = &principal
         && fetched.artifact.kind != ArtifactKind::Form
         && fetched.revision.rev == fetched.artifact.current_rev
@@ -499,6 +553,12 @@ async fn export_artifact(
 
     let body_html = match fetched.revision.rendered_html {
         Some(ref html) => html.clone(),
+        None if fetched.revision.kind.is_document() => {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "this artifact has files; download them from the path ~download below view.base_url",
+            ));
+        }
         None => {
             let pretty = serde_json::to_string_pretty(&fetched.revision.payload).unwrap_or_default();
             format!("<pre><code>{}</code></pre>", escape_html(&pretty))

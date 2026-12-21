@@ -25,7 +25,9 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 pub mod activity_api;
+pub mod artifact_files;
 pub mod artifacts_api;
+pub mod blobs;
 pub mod calm_api;
 pub mod events;
 pub mod federation;
@@ -130,6 +132,9 @@ pub struct AppState {
     pub(crate) last_handle_sweep_at: AtomicU64,
     /// Private Web Push. `None` unless the full push configuration is valid.
     pub(crate) push: Option<push::Service>,
+    /// Files of artifacts. `None` for a store without a data folder.
+    pub blobs: Option<Arc<blobs::BlobStore>>,
+    pub links: artifact_files::capability::LinkSigner,
 }
 
 impl AppState {
@@ -152,11 +157,26 @@ impl AppState {
         Self::build(store, mode, paintings_dir)
     }
 
+    /// Set the limits and the disk probe of the blob store.
+    pub fn new_with_blob_config(store: Store, blob_config: blobs::BlobConfig) -> Arc<Self> {
+        Self::build_with(store, ServerMode::Local, None, blob_config)
+    }
+
     fn build(
-        mut store: Store,
+        store: Store,
         mode: ServerMode,
         paintings_dir: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
+        Self::build_with(store, mode, paintings_dir, blobs::BlobConfig::from_env())
+    }
+
+    fn build_with(
+        mut store: Store,
+        mode: ServerMode,
+        paintings_dir: Option<std::path::PathBuf>,
+        blob_config: blobs::BlobConfig,
+    ) -> Arc<Self> {
+        let data_dir = store.data_dir();
         let now = now_secs();
         if let Err(error) = federation::history::restart(&mut store, now) {
             tracing::warn!(%error, "failed to close session histories at startup");
@@ -201,6 +221,10 @@ impl AppState {
             started_at: now,
             last_handle_sweep_at: AtomicU64::new(now),
             push: push::Service::from_env(),
+            blobs: data_dir
+                .as_ref()
+                .map(|dir| Arc::new(blobs::BlobStore::new(dir.join("blobs"), blob_config))),
+            links: artifact_files::capability::LinkSigner::new(data_dir),
         })
     }
 
@@ -1413,6 +1437,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(profile_photos::router())
         .merge(trash_api::router())
         .merge(artifacts_api::router())
+        .merge(artifact_files::poster::router())
+        .merge(artifact_files::serve::router())
+        .merge(blobs::api::router())
         .merge(web_assets::router())
         .with_state(state)
         .merge(fed_router)

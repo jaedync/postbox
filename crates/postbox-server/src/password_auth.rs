@@ -320,6 +320,11 @@ fn should_set_secure_cookie(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> boo
     if std::env::var(SECURE_COOKIES_ENV).ok().as_deref() == Some("1") {
         return true;
     }
+    forwarded_https(headers, peer_ip)
+}
+
+/// True when a trusted proxy received this request over HTTPS.
+pub(crate) fn forwarded_https(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> bool {
     if !should_trust_proxy_headers(peer_ip) {
         return false;
     }

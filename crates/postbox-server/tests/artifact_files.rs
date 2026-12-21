@@ -1,0 +1,409 @@
+//! Publish and serve files: views, capability links, ranges, policy headers and archives.
+
+mod file_support;
+
+use axum::http::StatusCode;
+use file_support::{base, id, Hub};
+use postbox_artifacts::content_hash_hex;
+use serde_json::{json, Value};
+
+const PAGE: &[u8] = b"<!doctype html><title>T</title><script src=\"js/app.mjs\"></script>";
+
+async fn site(hub: &Hub) -> Value {
+    hub.publish(
+        &[("index.html", PAGE), ("js/app.mjs", b"export {}"), ("docs/index.html", b"docs"), ("a b/\u{fc}.txt", b"text")],
+        json!({}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn publish_answers_with_a_view_that_every_read_repeats() {
+    let hub = Hub::new();
+    let created = site(&hub).await;
+    let view = &created["view"];
+    assert_eq!(
+        (&view["viewer"], &view["entry"], &view["file_count"], &view["poster_url"]),
+        (&json!("page"), &json!("index.html"), &json!(4), &Value::Null)
+    );
+    assert_eq!(view["total_bytes"], PAGE.len() + 9 + 4 + 4);
+    assert_eq!(view["files"][3], json!({
+        "path": "js/app.mjs", "size": 9, "mime": "text/javascript; charset=utf-8", "viewer": "text"
+    }));
+    assert_eq!(created["artifact"]["kind"], "files");
+    let expires = view["expires_at"].as_u64().unwrap();
+    assert_eq!(expires % 3600, 0);
+
+    let got = hub.api("GET", &format!("/api/artifacts/{}", id(&created)), &hub.reader, "").await.json();
+    assert_eq!(&got["view"], view);
+    let list = hub.api("GET", "/api/artifacts?kind=files", &hub.reader, "").await.json();
+    let mut item = view.clone();
+    item.as_object_mut().unwrap().remove("files");
+    assert_eq!(list["artifacts"][0]["view"], item);
+    assert_eq!(list["artifacts"][0]["kind"], "files");
+    let none = hub.api("GET", "/api/artifacts?kind=markdown", &hub.reader, "").await.json();
+    assert_eq!(none["artifacts"], json!([]));
+
+    for (path, bytes) in [("index.html", PAGE), ("", PAGE), ("docs/", b"docs"), ("a%20b/%C3%BC.txt", b"text")] {
+        let reply = hub.open(&format!("{}{path}", base(&created)), &[]).await;
+        assert_eq!((reply.status, reply.bytes.as_slice()), (StatusCode::OK, bytes), "{path}");
+    }
+    let redirect = hub.open(&format!("{}docs", base(&created)), &[]).await;
+    assert_eq!(redirect.status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(redirect.header("location"), format!("{}docs/", base(&created)));
+}
+
+#[tokio::test]
+async fn viewers_follow_the_entry() {
+    let hub = Hub::new();
+    for (files, extra, viewer, entry) in [
+        (vec!["m.glb"], json!({}), "model", json!("m.glb")),
+        (vec!["a.png", "b.png"], json!({}), "folder", Value::Null),
+        (vec!["a.png", "b.png"], json!({ "entry": "b.png" }), "image", json!("b.png")),
+        (vec!["report.html", "x.css"], json!({}), "page", json!("report.html")),
+        (vec!["report.html", "x.css"], json!({ "kind": "html" }), "page", json!("report.html")),
+        (vec!["v.mov"], json!({}), "video", json!("v.mov")),
+        (vec!["x.bin"], json!({}), "download", json!("x.bin")),
+    ] {
+        let list: Vec<(&str, &[u8])> = files.iter().map(|f| (*f, b"x".as_slice())).collect();
+        let created = hub.publish(&list, extra).await;
+        assert_eq!((&created["view"]["viewer"], &created["view"]["entry"]), (&json!(viewer), &entry), "{files:?}");
+    }
+}
+
+#[tokio::test]
+async fn ranges_and_conditions_follow_the_rfc() {
+    let hub = Hub::new();
+    let data: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+    let created = hub.publish(&[("clip.mp4", &data)], json!({})).await;
+    let url = format!("{}clip.mp4", base(&created));
+    let etag = format!("\"{}\"", content_hash_hex(&data));
+
+    let full = hub.open(&url, &[]).await;
+    assert_eq!((full.status, full.bytes == data), (StatusCode::OK, true));
+    for (name, value) in [
+        ("content-type", "video/mp4"),
+        ("accept-ranges", "bytes"),
+        ("content-length", "300000"),
+        ("etag", etag.as_str()),
+        ("cache-control", "private, max-age=43200, immutable"),
+        ("x-content-type-options", "nosniff"),
+        ("access-control-allow-origin", "*"),
+        ("access-control-expose-headers", "Accept-Ranges, Content-Length, Content-Range, ETag"),
+        ("cross-origin-resource-policy", "cross-origin"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        assert_eq!(full.header(name), value, "{name}");
+    }
+    // Safari asks for two bytes first, and plays only after this exact answer.
+    for (range, start, end) in [
+        ("bytes=0-1", 0, 2), ("bytes=0-", 0, 300_000), ("bytes=299999-", 299_999, 300_000),
+        ("bytes=-5", 299_995, 300_000), ("bytes=131071-131073", 131_071, 131_074),
+        ("bytes=200000-999999", 200_000, 300_000),
+    ] {
+        let reply = hub.open(&url, &[("range", range)]).await;
+        assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT, "{range}");
+        assert_eq!(reply.header("content-range"), format!("bytes {start}-{}/300000", end - 1));
+        assert_eq!(reply.header("content-length"), (end - start).to_string());
+        assert!(reply.bytes == data[start..end], "{range}");
+    }
+    let over = hub.open(&url, &[("range", "bytes=300000-")]).await;
+    assert_eq!((over.status, over.header("content-range")), (StatusCode::RANGE_NOT_SATISFIABLE, "bytes */300000"));
+    let stale = hub.open(&url, &[("range", "bytes=0-1"), ("if-range", "\"old\"")]).await;
+    assert_eq!((stale.status, stale.bytes.len()), (StatusCode::OK, 300_000));
+    let fresh = hub.open(&url, &[("range", "bytes=0-1"), ("if-range", &etag)]).await;
+    assert_eq!(fresh.status, StatusCode::PARTIAL_CONTENT);
+    let cached = hub.open(&url, &[("if-none-match", &etag)]).await;
+    assert_eq!((cached.status, cached.bytes.len()), (StatusCode::NOT_MODIFIED, 0));
+    let head = hub.request("HEAD", &url, &[]).await;
+    assert_eq!((head.status, head.header("content-length"), head.bytes.len()), (StatusCode::OK, "300000", 0));
+    let options = hub.request("OPTIONS", &url, &[("origin", "null")]).await;
+    assert_eq!(options.status, StatusCode::NO_CONTENT);
+    assert!(options.header("access-control-allow-headers").contains("Range"));
+
+    let empty = hub.publish(&[("empty.txt", b"")], json!({})).await;
+    let reply = hub.open(&format!("{}empty.txt", base(&empty)), &[]).await;
+    assert_eq!((reply.status, reply.header("content-length")), (StatusCode::OK, "0"));
+}
+
+#[tokio::test]
+async fn a_changed_expired_or_foreign_link_opens_nothing() {
+    let hub = Hub::new();
+    let created = site(&hub).await;
+    let other = hub.publish(&[("index.html", b"other")], json!({})).await;
+    let artifact = id(&created);
+    let cap = base(&created).trim_matches('/').strip_prefix("a/").unwrap().to_string();
+    let parts: Vec<&str> = cap.split('.').collect();
+    let foreign_mac = base(&other).trim_end_matches('/').rsplit('.').next().unwrap().to_string();
+    for bad in [
+        format!("{}.2.{}.{}", parts[0], parts[2], parts[3]),
+        format!("{}.{}.{}.{}", id(&other), parts[1], parts[2], parts[3]),
+        format!("{}.{}.{}.{foreign_mac}", parts[0], parts[1], parts[2]),
+        format!("{}.{}.99999999999.{}", parts[0], parts[1], parts[3]),
+        format!("{}.{}.{}.", parts[0], parts[1], parts[2]),
+        artifact.clone(),
+        "x".into(),
+    ] {
+        let reply = hub.open(&format!("/a/{bad}/index.html"), &[]).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{bad}");
+        assert_eq!(reply.header("cache-control"), "no-store");
+        assert!(reply.header("content-security-policy").starts_with("sandbox "));
+    }
+    let (expired, _) = hub.state.links.sign(&artifact, 1, 0).unwrap();
+    assert_eq!(hub.open(&format!("/a/{expired}/index.html"), &[]).await.status, StatusCode::GONE);
+    // A correct signature for a revision that does not exist.
+    let (future, _) = hub.state.links.sign(&artifact, 9, postbox_server::now_secs()).unwrap();
+    assert_eq!(hub.open(&format!("/a/{future}/index.html"), &[]).await.status, StatusCode::NOT_FOUND);
+
+    let page = format!("{}index.html", base(&created));
+    hub.api("POST", &format!("/api/artifacts/{artifact}/trash"), &hub.human, "").await;
+    assert_eq!(hub.open(&page, &[]).await.status, StatusCode::NOT_FOUND);
+    hub.api("POST", &format!("/api/artifacts/{artifact}/restore"), &hub.human, "").await;
+    assert_eq!(hub.open(&page, &[]).await.status, StatusCode::OK);
+    hub.api("DELETE", &format!("/api/artifacts/{artifact}?now=1"), &hub.human, "").await;
+    assert_eq!(hub.open(&page, &[]).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn no_path_leaves_the_file_list() {
+    let hub = Hub::new();
+    let created = site(&hub).await;
+    std::fs::write(hub.dir.path().join("secret.txt"), "secret").unwrap();
+    for path in [
+        "../secret.txt", "%2e%2e/secret.txt", "..%2fsecret.txt", "%2e%2e%2f%2e%2e%2fsecret.txt",
+        "docs/../index.html", "docs/%2e%2e/index.html", "..%5csecret.txt", "%252e%252e/secret.txt",
+        "/etc/passwd", "%2fetc%2fpasswd", "index.html%00", "index.html/", "./index.html", "js",
+        "~nothing", "artifact-link.key", "INDEX.HTML",
+    ] {
+        let reply = hub.open(&format!("{}{path}", base(&created)), &[]).await;
+        assert!(reply.status.is_client_error(), "{path}: {}", reply.status);
+    }
+    for path in ["../a", "/a", "a/../b", "~poster", "a//b", "a\\b", ""] {
+        let reply = hub.try_publish(&[(path, b"x")], json!({})).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let reply = hub.api("PUT", "/api/drop/..%2Fx.txt", &hub.agent, "x").await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn policy_uses_the_validated_host_of_the_request() {
+    let hub = Hub::new();
+    let created = site(&hub).await;
+    let url = format!("{}index.html", base(&created));
+    let folder = |origin: &str| format!("{origin}{}", base(&created));
+    let reply = hub.open(&url, &[("host", "Hub.Example:8443"), ("x-forwarded-proto", "https")]).await;
+    let csp = reply.header("content-security-policy");
+    assert!(csp.starts_with("sandbox allow-scripts "));
+    assert!(!csp.contains("allow-same-origin") && !csp.contains("'self'"));
+    assert!(csp.contains(&format!("script-src {} ", folder("https://hub.example:8443"))));
+    assert!(csp.ends_with("frame-ancestors https://hub.example:8443"));
+    let plain = hub.open(&url, &[]).await;
+    assert!(plain.header("content-security-policy").ends_with("frame-ancestors http://hub.example"));
+    for bad in ["evil.example; script-src *", "a b", "*", "a,b", "a/b", "'self'"] {
+        let reply = hub.open(&url, &[("host", bad)]).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(reply.header("content-security-policy"), "");
+    }
+    let reply = hub.open("/a/x%3B%20script-src%20*/y", &[]).await;
+    assert!(!reply.header("content-security-policy").contains("script-src *"));
+    let pdf = hub.publish(&[("d.pdf", b"%PDF-1.7")], json!({})).await;
+    let reply = hub.open(&format!("{}d.pdf", base(&pdf)), &[]).await;
+    assert!(reply.header("content-security-policy").starts_with("default-src "));
+    assert_eq!(reply.header("content-type"), "application/pdf");
+}
+
+#[tokio::test]
+async fn inline_html_and_markdown_get_views_and_links() {
+    let hub = Hub::new();
+    let raw = "<h1>Raw \u{e9}</h1><script>alert(1)</script>";
+    let html = hub.publish(&[], json!({ "kind": "html", "body": raw })).await;
+    assert_eq!(html["view"]["entry"], "index.html");
+    assert_eq!((&html["view"]["file_count"], &html["view"]["total_bytes"]), (&json!(1), &json!(raw.len())));
+    let page = hub.open(&format!("{}index.html", base(&html)), &[("range", "bytes=0-3")]).await;
+    assert_eq!((page.status, page.bytes.as_slice()), (StatusCode::PARTIAL_CONTENT, b"<h1>".as_slice()));
+    let page = hub.open(&base(&html), &[]).await;
+    assert_eq!(page.bytes, raw.as_bytes());
+    let download = hub.open(&format!("{}~download", base(&html)), &[]).await;
+    assert!(download.header("content-disposition").contains("bundle.html"));
+    let clash = hub.try_publish(&[("index.html", b"x")], json!({ "kind": "html", "body": raw })).await;
+    assert_eq!(clash.status, StatusCode::BAD_REQUEST);
+
+    let plain = hub.publish(&[], json!({ "kind": "markdown", "body": "# Plain" })).await;
+    assert_eq!(plain["view"], Value::Null);
+    let source = "![shot](img/a.png)\n\n[data](data.csv) [out](other.csv)";
+    let md = hub
+        .publish(&[("img/a.png", b"png"), ("data.csv", b"a,b")], json!({ "kind": "markdown", "body": source }))
+        .await;
+    let artifact = id(&md);
+    assert_eq!((&md["view"]["viewer"], &md["view"]["entry"]), (&json!("markdown"), &Value::Null));
+    let got = hub.api("GET", &format!("/api/artifacts/{artifact}"), &hub.human, "").await.json();
+    let rendered = got["revision"]["rendered_html"].as_str().unwrap();
+    assert!(rendered.contains(&format!("src=\"{}img/a.png\"", base(&md))), "{rendered}");
+    assert!(rendered.contains(&format!("href=\"{}data.csv\"", base(&md))));
+    assert!(rendered.contains("href=\"other.csv\""));
+    let stored: String = rusqlite_value(&hub, "SELECT rendered_html FROM artifact_revisions WHERE artifact_id = ?1", &artifact);
+    assert!(!stored.contains("/a/"), "a link must never enter the database: {stored}");
+}
+
+fn rusqlite_value(hub: &Hub, sql: &str, id: &str) -> String {
+    let db = postbox_store::rusqlite::Connection::open(hub.dir.path().join("postbox.db")).unwrap();
+    db.query_row(sql, [id], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn documents_change_their_kind_and_other_kinds_do_not() {
+    let hub = Hub::new();
+    let first = hub.publish(&[], json!({ "kind": "markdown", "body": "# One" })).await;
+    let artifact = id(&first);
+    let update = |extra: Value| {
+        let mut body = extra;
+        body["artifact_id"] = json!(artifact);
+        body
+    };
+    let second = hub.publish(&[("m.glb", b"glTF\0")], update(json!({}))).await;
+    assert_eq!((&second["artifact"]["kind"], &second["artifact"]["current_rev"]), (&json!("files"), &json!(2)));
+    hub.publish(&[], update(json!({ "kind": "html", "body": "<p>3" }))).await;
+    let revisions = hub.api("GET", &format!("/api/artifacts/{artifact}/revisions"), &hub.human, "").await.json();
+    let kinds: Vec<_> = revisions["revisions"].as_array().unwrap().iter().map(|r| r["kind"].clone()).collect();
+    assert_eq!(kinds, [json!("markdown"), json!("files"), json!("html")]);
+    let old = hub.api("GET", &format!("/api/artifacts/{artifact}?rev=2"), &hub.human, "").await.json();
+    assert_eq!((&old["view"]["viewer"], &old["artifact"]["kind"]), (&json!("model"), &json!("html")));
+    assert_eq!(hub.open(&format!("{}m.glb", base(&old)), &[]).await.bytes, b"glTF\0");
+
+    let form = json!({ "kind": "form", "payload": { "fields": [{ "id": "go", "type": "confirm", "label": "Go?" }] } });
+    let reply = hub.try_publish(&[], update(form.clone())).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let form = hub.publish(&[], form).await;
+    let reply = hub.try_publish(&[("a.txt", b"x")], json!({ "artifact_id": id(&form) })).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn scanner_names_the_file_and_line_and_binary_data_passes() {
+    let hub = Hub::new();
+    let token = format!("line one\nkey {}{}\n", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+    for path in ["src/config.yaml", "noextension", "fake.png"] {
+        let reply = hub.try_publish(&[("ok.txt", b"fine"), (path, token.as_bytes())], json!({})).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        let finding = &reply.json()["findings"][0];
+        assert_eq!((&finding["file"], &finding["line"], &finding["rule"]), (&json!(path), &json!(2), &json!("github-token")));
+        assert!(!finding["snippet"].as_str().unwrap().contains("567890"));
+    }
+    let mut binary = vec![0u8, 1, 2];
+    binary.extend_from_slice(token.as_bytes());
+    hub.publish(&[("model.glb", &binary)], json!({})).await;
+
+    let address = b"see 192.168.7.7";
+    let private = hub.publish(&[("notes.txt", address)], json!({})).await;
+    assert_eq!(private["warnings"][0]["file"], "notes.txt");
+    let public = hub.try_publish(&[("notes.txt", address)], json!({ "private": false })).await;
+    assert_eq!((public.status, &public.json()["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected")));
+    let secret_path = format!("{}{}.txt", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+    assert_eq!(hub.try_publish(&[(&secret_path, b"x")], json!({})).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn search_finds_paths_and_text_but_not_scripts() {
+    let hub = Hub::new();
+    let page = b"<p>quokka</p><script>const wombat = 1</script>";
+    let created = hub.publish(&[("index.html", page), ("notes/numbat.txt", b"bilby")], json!({})).await;
+    for (word, hits) in [("quokka", 1), ("numbat", 1), ("bilby", 1), ("wombat", 0)] {
+        let found = hub.api("GET", &format!("/api/artifacts?q={word}"), &hub.human, "").await.json();
+        assert_eq!(found["hits"].as_array().unwrap().len(), hits, "{word}");
+        if hits > 0 {
+            assert_eq!((&found["hits"][0]["artifact_id"], &found["hits"][0]["kind"]), (&json!(id(&created)), &json!("files")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn publish_refuses_missing_blobs_and_wrong_lists() {
+    let hub = Hub::new();
+    let sha = content_hash_hex(b"never sent");
+    let body = json!({ "kind": "files", "title": "T", "files": [{ "path": "a", "sha256": sha }] });
+    let reply = hub.api_json("POST", "/api/artifacts", &hub.agent, body).await;
+    assert_eq!((reply.status, &reply.json()["missing"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!([sha])));
+    for extra in [
+        json!({ "entry": "nope" }), json!({ "kind": "diff", "body": "x" }),
+        json!({ "kind": "markdown", "body": "x", "entry": "a.txt" }), json!({ "kind": "html" }),
+    ] {
+        let reply = hub.try_publish(&[("a.txt", b"x")], extra.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{extra}");
+    }
+    assert_eq!(hub.try_publish(&[], json!({})).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hub.try_publish(&[("a", b"x"), ("a", b"y")], json!({})).await.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn drop_publishes_one_file_in_one_request() {
+    let hub = Hub::new();
+    let reply = hub.api("PUT", "/api/drop/my%20model.glb?title=Rocket", &hub.agent, "glTF").await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let created = reply.json();
+    assert_eq!((&created["artifact"]["title"], &created["view"]["viewer"]), (&json!("Rocket"), &json!("model")));
+    let thread = created["artifact"]["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(hub.open(&format!("{}my%20model.glb", base(&created)), &[]).await.bytes, b"glTF");
+    let reply = hub.api("PUT", &format!("/api/drop/report.html?thread_id={thread}"), &hub.agent, "<p>x").await;
+    let second = reply.json();
+    assert_eq!((&second["artifact"]["title"], &second["artifact"]["thread_id"]), (&json!("report"), &json!(thread)));
+    let list = hub.api("GET", "/api/threads", &hub.human, "").await.json();
+    assert_eq!(list[0]["artifact_kind"], "files");
+}
+
+#[tokio::test]
+async fn posters_belong_to_the_author_or_a_human() {
+    let hub = Hub::new();
+    let created = hub.publish(&[("m.glb", b"glTF")], json!({})).await;
+    let uri = format!("/api/artifacts/{}/poster?rev=1", id(&created));
+    let png = b"\x89PNG\r\n\x1a\nrest";
+    assert_eq!(hub.api("PUT", &uri, &hub.other_agent, png.to_vec()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(hub.api("PUT", &uri, &hub.agent, "<svg/>").await.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(hub.api("PUT", &uri, &hub.agent, vec![0; 4 * 1024 * 1024 + 1]).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let missing = format!("/api/artifacts/{}/poster?rev=7", id(&created));
+    assert_eq!(hub.api("PUT", &missing, &hub.agent, png.to_vec()).await.status, StatusCode::NOT_FOUND);
+    let first = hub.api("PUT", &uri, &hub.agent, png.to_vec()).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.json());
+    let poster = first.json()["poster_url"].as_str().unwrap().to_string();
+    assert!(poster.starts_with(&format!("{}~poster", base(&created))));
+    let reply = hub.open(&poster, &[]).await;
+    assert_eq!((reply.header("content-type"), reply.bytes.as_slice()), ("image/png", png.as_slice()));
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+    let second = hub.api("PUT", &uri, &hub.human, jpeg.to_vec()).await.json();
+    assert_ne!(second["poster_url"], json!(poster));
+    let got = hub.api("GET", &format!("/api/artifacts/{}", id(&created)), &hub.human, "").await.json();
+    assert_eq!((&got["view"]["poster_url"], &got["view"]["file_count"]), (&second["poster_url"], &json!(1)));
+}
+
+#[tokio::test]
+async fn a_real_unzip_restores_every_file_of_the_download() {
+    let hub = Hub::new();
+    let large: Vec<u8> = (0..500_000u32).map(|i| (i * 7 % 256) as u8).collect();
+    let created = hub
+        .publish(&[("index.html", PAGE), ("data/large.bin", &large), ("a b/\u{fc}.txt", b"text"), ("empty", b"")], json!({}))
+        .await;
+    let url = format!("{}~download", base(&created));
+    let head = hub.request("HEAD", &url, &[]).await;
+    let reply = hub.open(&url, &[]).await;
+    assert_eq!(reply.header("content-length"), reply.bytes.len().to_string());
+    assert_eq!(head.header("content-length"), reply.header("content-length"));
+    assert_eq!(reply.header("content-type"), "application/zip");
+    assert_eq!(reply.header("content-disposition"), "attachment; filename=\"bundle.zip\"; filename*=UTF-8''bundle.zip");
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("x.zip");
+    std::fs::write(&archive, &reply.bytes).unwrap();
+    let out = dir.path().join("out");
+    let run = std::process::Command::new("unzip").arg("-q").arg(&archive).arg("-d").arg(&out).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(std::fs::read(out.join("data/large.bin")).unwrap(), large);
+    assert_eq!(std::fs::read(out.join("index.html")).unwrap(), PAGE);
+    assert_eq!(std::fs::read(out.join("a b/\u{fc}.txt")).unwrap(), b"text");
+    assert_eq!(std::fs::read(out.join("empty")).unwrap(), b"");
+
+    let one = hub.publish(&[("m\u{fc}.glb", b"glTF")], json!({})).await;
+    let reply = hub.open(&format!("{}~download", base(&one)), &[]).await;
+    assert_eq!((reply.header("content-type"), reply.bytes.as_slice()), ("model/gltf-binary", b"glTF".as_slice()));
+    assert_eq!(reply.header("content-disposition"), "attachment; filename=\"m_.glb\"; filename*=UTF-8''m%C3%BC.glb");
+    let query = hub.open(&format!("{}m%C3%BC.glb?download=1", base(&one)), &[]).await;
+    assert_eq!(query.header("content-disposition"), reply.header("content-disposition"));
+}

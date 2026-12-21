@@ -616,6 +616,7 @@ async fn run_serve(
     };
     let state = AppState::new_with_config(store, server_mode, Some(paintings_dir));
 
+    postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -635,6 +636,9 @@ async fn run_serve(
                                     artifacts = trash_report.purged_artifacts.len(),
                                     "expired trash sweep purged items"
                                 );
+                                if let Some(blobs) = &sweep_state.blobs {
+                                    blobs.request_gc();
+                                }
                             }
                         }
                         Err(e) => {

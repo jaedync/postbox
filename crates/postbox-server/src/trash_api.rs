@@ -222,6 +222,9 @@ pub(crate) async fn purge_artifact(
             .purge_artifact(&id, force, &actor, at)
             .map_err(map_artifact_err)?;
     }
+    if let Some(blobs) = &state.blobs {
+        blobs.request_gc();
+    }
     Ok(Json(serde_json::json!({
         "ok": true,
         "id": id,

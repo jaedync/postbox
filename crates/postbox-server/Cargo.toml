@@ -7,12 +7,15 @@ license.workspace = true
 [dependencies]
 axum = { workspace = true }
 base64ct = { version = "1.8.3", features = ["alloc"] }
+crc32fast = { workspace = true }
 futures = { workspace = true }
 png = "0.18.1"
 postbox-artifacts = { path = "../postbox-artifacts" }
 postbox-core = { path = "../postbox-core" }
 postbox-store = { path = "../postbox-store" }
+rand = { workspace = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

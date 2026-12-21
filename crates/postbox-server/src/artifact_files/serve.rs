@@ -1,0 +1,440 @@
+//! `GET|HEAD /a/{cap}/{path}`: original bytes of artifact files.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Router};
+use futures::{Stream, StreamExt, TryStreamExt};
+use postbox_artifacts::bundle::{encode_path, BundleFile, INDEX_HTML, POSTER_PATH};
+use postbox_artifacts::{content_hash_hex, ArtifactKind};
+use postbox_store::artifacts::LiveRevision;
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+use super::capability::{Capability, LinkCheck};
+use super::range::{select, Selection};
+use super::view::has_inline_page;
+use super::zip::{plan, Entry, Segment, Source};
+use super::{policy, zip};
+use crate::{now_secs, AppState};
+
+const DOWNLOAD_PATH: &str = "~download";
+const HTML_MIME: &str = "text/html; charset=utf-8";
+/// A link is valid for at least 12 hours, and its bytes never change.
+const CACHE_CONTROL: &str = "private, max-age=43200, immutable";
+const READ_CHUNK_BYTES: usize = 128 * 1024;
+
+/// Closed set of failures below `/a/{cap}/`.
+#[derive(Debug)]
+enum ServeError {
+    NotFound,
+    Expired,
+    Internal(String),
+}
+
+impl<E: std::error::Error> From<E> for ServeError {
+    fn from(e: E) -> Self {
+        Self::Internal(e.to_string())
+    }
+}
+
+/// Bytes of one file, before the range is known.
+enum Content {
+    Blob { path: PathBuf, sha256: String, size: u64 },
+    Inline { bytes: Bytes, sha256: String },
+}
+
+struct Found {
+    content: Content,
+    mime: String,
+    /// Name for `?download=1`.
+    name: String,
+}
+
+enum Target {
+    File(Found),
+    Archive { entries: Vec<Entry>, name: String },
+    /// Relative links of a page need the slash after its folder.
+    AddSlash(String),
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    download: Option<String>,
+}
+
+fn base_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+fn safe_slug(live: &LiveRevision) -> String {
+    let slug: String = live
+        .slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if slug.is_empty() { "artifact".into() } else { slug }
+}
+
+struct Lookup<'a> {
+    state: &'a AppState,
+    cap: &'a Capability,
+}
+
+impl Lookup<'_> {
+    fn store(&self) -> Result<std::sync::MutexGuard<'_, postbox_store::Store>, ServeError> {
+        self.state.store.lock().map_err(|_| ServeError::Internal("store lock poisoned".into()))
+    }
+
+    fn live(&self) -> Result<LiveRevision, ServeError> {
+        self.store()?
+            .live_revision(&self.cap.artifact_id, self.cap.rev)?
+            .ok_or(ServeError::NotFound)
+    }
+
+    fn blob_path(&self, sha256: &str) -> Result<PathBuf, ServeError> {
+        let blobs = self.state.blobs.as_ref().ok_or(ServeError::NotFound)?;
+        Ok(blobs.path(sha256))
+    }
+
+    fn found(&self, file: BundleFile) -> Result<Found, ServeError> {
+        Ok(Found {
+            content: Content::Blob {
+                path: self.blob_path(&file.sha256)?,
+                sha256: file.sha256,
+                size: file.size,
+            },
+            name: base_name(&file.path),
+            mime: file.mime,
+        })
+    }
+
+    fn body(&self) -> Result<String, ServeError> {
+        self.store()?
+            .revision_body(&self.cap.artifact_id, self.cap.rev)?
+            .ok_or(ServeError::NotFound)
+    }
+
+    fn inline_page(&self, live: &LiveRevision) -> Result<Found, ServeError> {
+        let body = self.body()?;
+        Ok(Found {
+            content: Content::Inline {
+                sha256: content_hash_hex(body.as_bytes()),
+                bytes: Bytes::from(body),
+            },
+            mime: HTML_MIME.into(),
+            name: format!("{}.html", safe_slug(live)),
+        })
+    }
+
+    fn exact(&self, live: &LiveRevision, path: &str) -> Result<Option<Found>, ServeError> {
+        if path == INDEX_HTML && has_inline_page(&live.summary) {
+            return self.inline_page(live).map(Some);
+        }
+        let file = self.store()?.revision_file(&self.cap.artifact_id, self.cap.rev, path)?;
+        file.map(|file| self.found(file)).transpose()
+    }
+
+    fn target(&self, path: &str) -> Result<Target, ServeError> {
+        let live = self.live()?;
+        if path == DOWNLOAD_PATH {
+            return self.download(&live);
+        }
+        if let Some(folder) = path.strip_suffix('/').or(path.is_empty().then_some("")) {
+            let index = if folder.is_empty() { INDEX_HTML.into() } else { format!("{folder}/{INDEX_HTML}") };
+            if let Some(found) = self.exact(&live, &index)? {
+                return Ok(Target::File(found));
+            }
+            let entry = live.summary.entry.as_deref().filter(|_| folder.is_empty());
+            return match entry {
+                Some(entry) => self.exact(&live, entry)?.map(Target::File).ok_or(ServeError::NotFound),
+                None => Err(ServeError::NotFound),
+            };
+        }
+        if let Some(found) = self.exact(&live, path)? {
+            return Ok(Target::File(found));
+        }
+        if path != POSTER_PATH && self.exact(&live, &format!("{path}/{INDEX_HTML}"))?.is_some() {
+            return Ok(Target::AddSlash(format!("/{}/", encode_path(path))));
+        }
+        Err(ServeError::NotFound)
+    }
+
+    /// The only file as it is, or an archive of all files.
+    fn download(&self, live: &LiveRevision) -> Result<Target, ServeError> {
+        let files = self.store()?.revision_files(&self.cap.artifact_id, self.cap.rev)?;
+        let inline_name = match live.summary.kind {
+            ArtifactKind::Html if has_inline_page(&live.summary) => Some(INDEX_HTML),
+            ArtifactKind::Markdown if !files.iter().any(|f| f.path == "index.md") => Some("index.md"),
+            _ => None,
+        };
+        match (inline_name, files.len()) {
+            (Some(_), 0) if live.summary.kind == ArtifactKind::Html => {
+                return self.inline_page(live).map(Target::File);
+            }
+            (None, 1) => return files.into_iter().next().map_or(
+                Err(ServeError::NotFound),
+                |file| self.found(file).map(Target::File),
+            ),
+            (_, 0) => return Err(ServeError::NotFound),
+            _ => {}
+        }
+        let mut entries = Vec::with_capacity(files.len() + 1);
+        if let Some(name) = inline_name {
+            let bytes = self.body()?.into_bytes();
+            entries.push(Entry {
+                name: name.into(),
+                size: bytes.len() as u64,
+                crc32: crc32fast::hash(&bytes),
+                source: Source::Bytes(bytes),
+            });
+        }
+        let store = self.store()?;
+        for file in files {
+            let blob = store.blob(&file.sha256)?.ok_or(ServeError::NotFound)?;
+            entries.push(Entry {
+                source: Source::File(self.blob_path(&file.sha256)?),
+                name: file.path,
+                size: file.size,
+                crc32: blob.crc32,
+            });
+        }
+        Ok(Target::Archive { entries, name: format!("{}.zip", safe_slug(live)) })
+    }
+}
+
+/// Stream a part of a file in small chunks. A short file is an error, not a short answer.
+fn file_stream(
+    file: tokio::fs::File,
+    length: u64,
+) -> impl Stream<Item = io::Result<Bytes>> + Send {
+    futures::stream::try_unfold((file, length), |(mut file, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let want = left.min(READ_CHUNK_BYTES as u64) as usize;
+        let mut chunk = Vec::with_capacity(want);
+        let read = (&mut file).take(want as u64).read_buf(&mut chunk).await?;
+        if read == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        Ok(Some((Bytes::from(chunk), (file, left - read as u64))))
+    })
+}
+
+async fn open_blob(path: &std::path::Path, start: u64) -> Result<tokio::fs::File, ServeError> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            tracing::error!("a blob file of a live artifact is missing; restore the blobs folder");
+            return Err(ServeError::NotFound);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    file.set_max_buf_size(READ_CHUNK_BYTES);
+    if start > 0 {
+        file.seek(io::SeekFrom::Start(start)).await?;
+    }
+    Ok(file)
+}
+
+fn set(headers: &mut HeaderMap, name: HeaderName, value: &str) {
+    match HeaderValue::from_str(value) {
+        Ok(value) => {
+            headers.insert(name, value);
+        }
+        Err(_) => tracing::error!(%name, "refused an invalid header value"),
+    }
+}
+
+async fn file_response(
+    found: Found,
+    request: &HeaderMap,
+    is_get: bool,
+    download: bool,
+) -> Result<Response, ServeError> {
+    let (sha256, size) = match &found.content {
+        Content::Blob { sha256, size, .. } => (sha256, *size),
+        Content::Inline { sha256, bytes } => (sha256, bytes.len() as u64),
+    };
+    let etag = format!("\"{sha256}\"");
+    let selection = select(request, is_get, &etag, size);
+    let (status, start, end) = match selection {
+        Selection::Full => (StatusCode::OK, 0, size),
+        Selection::Partial { start, end } => (StatusCode::PARTIAL_CONTENT, start, end),
+        Selection::Unsatisfiable => (StatusCode::RANGE_NOT_SATISFIABLE, 0, 0),
+        Selection::NotModified => (StatusCode::NOT_MODIFIED, 0, 0),
+    };
+    let body = match found.content {
+        _ if !is_get || start == end => Body::empty(),
+        Content::Inline { bytes, .. } => Body::from(bytes.slice(start as usize..end as usize)),
+        Content::Blob { path, .. } => {
+            Body::from_stream(file_stream(open_blob(&path, start).await?, end - start))
+        }
+    };
+    let mut response = (status, body).into_response();
+    let headers = response.headers_mut();
+    set(headers, header::ETAG, &etag);
+    set(headers, header::ACCEPT_RANGES, "bytes");
+    set(headers, header::CACHE_CONTROL, CACHE_CONTROL);
+    match selection {
+        Selection::NotModified => return Ok(response),
+        Selection::Unsatisfiable => set(headers, header::CONTENT_RANGE, &format!("bytes */{size}")),
+        Selection::Partial { .. } => {
+            set(headers, header::CONTENT_RANGE, &format!("bytes {start}-{}/{size}", end - 1));
+        }
+        Selection::Full => {}
+    }
+    set(headers, header::CONTENT_TYPE, &found.mime);
+    set(headers, header::CONTENT_LENGTH, &(end - start).to_string());
+    if download {
+        set(headers, header::CONTENT_DISPOSITION, &policy::attachment(&found.name));
+    }
+    Ok(response)
+}
+
+fn archive_stream(segments: Vec<Segment>) -> impl Stream<Item = io::Result<Bytes>> + Send {
+    futures::stream::iter(segments)
+        .then(|segment| async move {
+            Ok::<_, io::Error>(match segment {
+                Segment::Bytes(bytes) => futures::stream::iter([Ok(Bytes::from(bytes))]).left_stream(),
+                Segment::File { path, size } => {
+                    file_stream(tokio::fs::File::open(path).await?, size).right_stream()
+                }
+            })
+        })
+        .try_flatten()
+}
+
+fn archive_response(entries: Vec<zip::Entry>, name: &str, is_get: bool) -> Response {
+    let (segments, total) = plan(entries);
+    let body = if is_get { Body::from_stream(archive_stream(segments)) } else { Body::empty() };
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    set(headers, header::CONTENT_TYPE, "application/zip");
+    set(headers, header::CONTENT_LENGTH, &total.to_string());
+    set(headers, header::CACHE_CONTROL, CACHE_CONTROL);
+    set(headers, header::CONTENT_DISPOSITION, &policy::attachment(name));
+    response
+}
+
+fn error_response(error: ServeError) -> Response {
+    let (status, text) = match error {
+        ServeError::NotFound => (StatusCode::NOT_FOUND, "not found"),
+        ServeError::Expired => (StatusCode::GONE, "this link expired; open the artifact again"),
+        ServeError::Internal(detail) => {
+            tracing::error!(%detail, "cannot serve an artifact file");
+            (StatusCode::INTERNAL_SERVER_ERROR, "the hub cannot read this file")
+        }
+    };
+    let mut response = (status, text).into_response();
+    set(response.headers_mut(), header::CACHE_CONTROL, "no-store");
+    response
+}
+
+async fn respond(
+    state: &AppState,
+    raw_cap: &str,
+    path: &str,
+    request: &HeaderMap,
+    is_get: bool,
+    download: bool,
+) -> Result<Response, ServeError> {
+    let cap = match state.links.check(raw_cap, now_secs())? {
+        LinkCheck::Valid(cap) => cap,
+        LinkCheck::Expired => return Err(ServeError::Expired),
+        LinkCheck::Invalid => return Err(ServeError::NotFound),
+    };
+    match (Lookup { state, cap: &cap }).target(path)? {
+        Target::File(found) => {
+            file_response(found, request, is_get, download || path == DOWNLOAD_PATH).await
+        }
+        Target::Archive { entries, name } => Ok(archive_response(entries, &name, is_get)),
+        Target::AddSlash(suffix) => {
+            let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
+            set(response.headers_mut(), header::LOCATION, &format!("/a/{raw_cap}{suffix}"));
+            Ok(response)
+        }
+    }
+}
+
+async fn serve(
+    state: Arc<AppState>,
+    peer: Option<IpAddr>,
+    method: Method,
+    raw_cap: String,
+    path: String,
+    query: FileQuery,
+    request: HeaderMap,
+) -> Response {
+    let Some(origin) = policy::request_origin(&request, peer) else {
+        return (StatusCode::BAD_REQUEST, "the Host header is missing or invalid").into_response();
+    };
+    let download = query.download.as_deref().is_some_and(|v| !matches!(v, "" | "0" | "false"));
+    let mut response = respond(&state, &raw_cap, &path, &request, method == Method::GET, download)
+        .await
+        .unwrap_or_else(error_response);
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    // A bad link can hold any text. Only a verified link may enter the policy.
+    let verified = !matches!(state.links.check(&raw_cap, 0), Ok(LinkCheck::Invalid) | Err(_));
+    let policy_cap = if verified { raw_cap.as_str() } else { "invalid" };
+    policy::apply(response.headers_mut(), &origin, policy_cap, &mime);
+    response
+}
+
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+fn peer_ip(peer: Peer) -> Option<IpAddr> {
+    peer.map(|Extension(ConnectInfo(address))| address.ip())
+}
+
+async fn serve_file(
+    State(state): State<Arc<AppState>>,
+    peer: Peer,
+    method: Method,
+    AxumPath((cap, path)): AxumPath<(String, String)>,
+    Query(query): Query<FileQuery>,
+    request: HeaderMap,
+) -> Response {
+    serve(state, peer_ip(peer), method, cap, path, query, request).await
+}
+
+async fn serve_root(
+    State(state): State<Arc<AppState>>,
+    peer: Peer,
+    method: Method,
+    AxumPath(cap): AxumPath<String>,
+    Query(query): Query<FileQuery>,
+    request: HeaderMap,
+) -> Response {
+    serve(state, peer_ip(peer), method, cap, String::new(), query, request).await
+}
+
+/// A page has an opaque origin, so a browser can ask before a request with a Range header.
+async fn preflight() -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    set(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    set(headers, header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD");
+    set(headers, header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, If-Range, If-None-Match");
+    set(headers, header::ACCESS_CONTROL_MAX_AGE, "86400");
+    response
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/a/{id}/", get(serve_root).options(preflight))
+        .route("/a/{id}/{*path}", get(serve_file).options(preflight))
+}
