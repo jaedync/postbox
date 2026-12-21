@@ -505,7 +505,7 @@ function missingPost(target) {
   // quietly, so the choice stays and triage keeps advancing. A pending Trash decides
   // when it finishes (readerActed).
   if (acceptedExplains(target, 'trash')) return leavePost(true, true);
-  if (pendingExplains(target, 'trash')) return void deferredPostEffects.set(target, 'trash');
+  if (pendingExplains(target, 'trash')) return void deferredPostEffects.set(target, { effect: 'trash', serial: state.chosenSerial ?? 0 });
   postLink = nextPostLink(postLink, { type: 'MISSING', target });
   failDeepLink(POST_UNAVAILABLE);
 }
@@ -1590,7 +1590,8 @@ async function ensureThreadArtifact(threadId) {
 // link or reopening it. A newer visit to the same thread is a different target.
 const pendingPostEffects = new Map(); // target -> list of effects in flight
 const acceptedPostEffects = new WeakMap(); // target -> set of accepted effects
-// target -> effect that a refresh showed while only a pending command explained it
+// target -> { effect, serial }: what a refresh showed while only a pending command
+// explained it, and the choice serial at that time.
 const deferredPostEffects = new Map();
 function pendingExplains(target, effect) {
   return Boolean(target) && (pendingPostEffects.get(target)?.includes(effect) ?? false);
@@ -1605,12 +1606,18 @@ function ownCommandExplains(target, effect) {
 // accepted one ends the visit quietly; otherwise a lost post fails the link and a
 // snoozed thread keeps the visit in view.
 function settleDeferredPost(id, post) {
-  const effect = deferredPostEffects.get(post);
-  if (!effect || pendingExplains(post, effect)) return;
+  const deferred = deferredPostEffects.get(post);
+  if (!deferred || pendingExplains(post, deferred.effect)) return;
   deferredPostEffects.delete(post);
-  if (postLink.target !== post || postLink.tag === 'Idle' || postLink.tag === 'Missing') return;
-  if (acceptedExplains(post, effect)) leavePost(true, true);
-  else if (effect === 'trash') missingPost(post);
+  const accepted = acceptedExplains(post, deferred.effect);
+  if (postLink.target !== post || postLink.tag === 'Idle' || postLink.tag === 'Missing') {
+    // The reader left the visit first: a lost post still ends the choice that its
+    // link made, unless the reader chose again since.
+    if (!accepted && deferred.effect === 'trash') dispatch({ type: 'CHOICE_LOST', id, serial: deferred.serial });
+    return;
+  }
+  if (accepted) leavePost(true, true);
+  else if (deferred.effect === 'trash') missingPost(post);
   else keepNewerPostVisit(id);
 }
 function readerActing(id, effect = null) {
@@ -1624,7 +1631,11 @@ function readerActing(id, effect = null) {
 function keepNewerPostVisit(id) {
   const target = postLink.target;
   if (!target || target.threadId !== id || !['Opening', 'Linked'].includes(postLink.tag)) return;
-  if (ownCommandExplains(target, 'snooze') || activeThreadOf(state)?.id === id) return;
+  // On screen: the Thread view of it, or a row of the Mail list. A bound thread that
+  // left the list filter is active but has no detail pane until it opens again.
+  const onScreen = activeThreadOf(state)?.id === id &&
+    (state.view.tag === 'Thread' || visibleThreads(state).some(t => t.id === id));
+  if (ownCommandExplains(target, 'snooze') || onScreen) return;
   postLink = nextPostLink(postLink, { type: 'REOPEN', target });
   dispatch({ type: 'OPEN_THREAD', id, postVisit: true });
 }
@@ -1951,7 +1962,7 @@ async function refreshThreads({ withFleet = true } = {}) {
       threads.some(t => t.id === target.threadId && t.record?.state?.phase === 'snoozed');
     const snoozeWaits = snoozedHere && !acceptedExplains(target, 'snooze') && pendingExplains(target, 'snooze');
     if (snoozedHere && acceptedExplains(target, 'snooze')) leavePost(true, true);
-    if (snoozeWaits) deferredPostEffects.set(target, 'snooze');
+    if (snoozeWaits) deferredPostEffects.set(target, { effect: 'snooze', serial: state.chosenSerial ?? 0 });
     messagesLoadedFor.clear();
     dispatch({ type: "THREADS_LOADED", threads });
     if (postLink.tag === 'Waiting' && !target) missingPost(null);

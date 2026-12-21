@@ -534,7 +534,10 @@ function transitionLinkHold(state, action, next) {
     case 'MOVE_SELECTION':
       return { tag: 'None' };
     case 'READER_ACTING':
-      return { ...hold, acting: true };
+      // A count: each command's own result decides only for itself.
+      return { ...hold, acting: (Number(hold.acting) || 0) + 1 };
+    case 'CHOICE_LOST':
+      return hold.tag === 'Bound' && hold.threadId === action.id ? { tag: 'None' } : hold;
     case 'SYNC_AUTH_REQUIRED':
       // A new sign-in retires an opened link and its visit token.
       return hold.tag === 'Bound' ? { tag: 'None' } : hold;
@@ -542,11 +545,14 @@ function transitionLinkHold(state, action, next) {
       return hold.tag === 'Bound' && viewerSwitched(state, action) ? { tag: 'None' } : hold;
     case 'READER_ACTED': {
       if (action.ok) return { tag: 'None' };
-      // A rejected command keeps the binding only while its thread is still on screen.
+      // Another command on the bound thread still runs: its result decides.
+      if (hold.tag === 'Bound' && hold.threadId === action.id && hold.acting > 1) return { ...hold, acting: hold.acting - 1 };
+      // A rejected command keeps the binding only while its thread is still on screen:
+      // in the list, or as the active thread of a post visit outside the list filter.
+      const known = next.threads.some(t => t.id === hold.threadId) || next.trashedThreads.some(t => t.id === hold.threadId);
       const shown = next.view.tag === 'Thread'
-        ? next.view.id === hold.threadId &&
-          (next.threads.some(t => t.id === hold.threadId) || next.trashedThreads.some(t => t.id === hold.threadId))
-        : visibleThreads(next).some(t => t.id === hold.threadId);
+        ? next.view.id === hold.threadId && known
+        : visibleThreads(next).some(t => t.id === hold.threadId) || (state.activeThreadId === hold.threadId && known);
       return shown ? { tag: 'Bound', threadId: hold.threadId, visit: hold.visit } : { tag: 'Held' };
     }
     case 'OPEN_THREAD':
@@ -635,6 +641,7 @@ function transitionChosen(state, action, next) {
     case 'LINK_STARTED':
     case 'LINK_FAILED':
     case 'SYNC_AUTH_REQUIRED':
+    case 'CHOICE_LOST':
       return null;
     case 'OPEN_THREAD':
     case 'SELECT_THREAD':
@@ -658,7 +665,7 @@ function transitionChosen(state, action, next) {
   }
 }
 
-const CHOICE_RESETS = new Set(['LINK_STARTED', 'LINK_FAILED', 'SYNC_AUTH_REQUIRED']);
+const CHOICE_RESETS = new Set(['LINK_STARTED', 'LINK_FAILED', 'SYNC_AUTH_REQUIRED', 'CHOICE_LOST']);
 
 export function reduce(state, action) {
   if (!action || typeof action.type !== 'string') return state;
@@ -716,8 +723,11 @@ function reduceWorkspace(state, action) {
       };
     }
     case 'READER_ACTING':
-      return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id && !state.linkHold.acting
-        ? { ...state } : state;
+      return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id ? { ...state } : state;
+    case 'CHOICE_LOST':
+      // A link whose loss became known only after the reader left it: the choice that
+      // it made ends, if that choice still holds. The view stays.
+      return action.serial === (state.chosenSerial ?? 0) && chosenThreadId(state) === action.id ? { ...state } : state;
     case 'READER_ADVANCED': {
       // The reader's own command on the chosen thread succeeded: the row that it named
       // at its start follows, if the choice did not change and that row is on screen.

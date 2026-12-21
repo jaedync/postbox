@@ -540,6 +540,47 @@ test('a link holds Mail through late lists, resize, rejected picks, history and 
   }
 });
 
+test('a lost link clears the choice only while the same choice holds', () => {
+  const chosen = reduce(linkedMail(1280), { type: 'OPEN_THREAD', id: 't-2' });
+  assert.equal(chosenThreadId(chosen), 't-2');
+  const serial = chosen.chosenSerial;
+  const lost = reduce(chosen, { type: 'CHOICE_LOST', id: 't-2', serial });
+  assert.equal(chosenThreadId(lost), null);
+  assert.equal(lost.chosenSerial, serial + 1);
+  assert.equal(lost.view, chosen.view, 'the view stays');
+  assert.equal(reduce(chosen, { type: 'CHOICE_LOST', id: 't-2', serial: serial - 1 }), chosen, 'an older choice');
+  assert.equal(reduce(chosen, { type: 'CHOICE_LOST', id: 't-1', serial }), chosen, 'another thread');
+});
+
+test('a rejected command keeps a post visit to a thread outside the list while it is on screen', () => {
+  const opened = reduce(reduce(linkedMail(1280), { type: 'OPEN_THREAD', id: 't-2', postVisit: true }), { type: 'LINK_OPENED' });
+  const token = opened.linkHold.visit;
+  const acting = reduce(opened, { type: 'READER_ACTING', id: 't-2' });
+  // Another command snoozed the thread, so it left the Inbox list but stays known.
+  const snoozed = reduce(acting, { type: 'THREAD_PHASE_CHANGED', id: 't-2', state: { phase: 'snoozed' }, keepVisit: true });
+  assert.equal(activeThreadOf(snoozed)?.id, 't-2');
+  const rejected = reduce(snoozed, { type: 'READER_ACTED', id: 't-2', ok: false, visit: token });
+  assert.equal(rejected.linkHold.tag, 'Bound', 'the visit stays bound');
+  assert.equal(chosenThreadId(rejected), 't-2');
+});
+
+test('a rejected second command keeps the binding while the first command on the thread still runs', () => {
+  for (const width of [390, 1280]) {
+    const opened = reduce(reduce(linkedMail(width), { type: 'OPEN_THREAD', id: 't-2', postVisit: true }), { type: 'LINK_OPENED' });
+    const token = opened.linkHold.visit;
+    const twice = reduce(reduce(opened, { type: 'READER_ACTING', id: 't-2' }), { type: 'READER_ACTING', id: 't-2' });
+    const rejected = reduce(twice, { type: 'READER_ACTED', id: 't-2', ok: false, visit: token });
+    assert.equal(rejected.linkHold.tag, 'Bound');
+    assert.ok(rejected.linkHold.acting, 'the first command still runs');
+    const removed = reduce(rejected, { type: 'THREADS_LOADED', threads: sampleThreads().slice(0, 1) });
+    assert.equal(removed.linkHold.tag, 'Bound', 'a refresh during the first command keeps the binding');
+    const accepted = reduce(removed, { type: 'READER_ACTED', id: 't-2', ok: true, visit: token });
+    assert.equal(accepted.linkHold.tag, 'None');
+    const once = reduce(reduce(opened, { type: 'READER_ACTING', id: 't-2' }), { type: 'READER_ACTED', id: 't-2', ok: false, visit: token });
+    assert.ok(!once.linkHold.acting, 'the last rejected command ends the acting state');
+  }
+});
+
 test('a link can show only its own thread until it opens or fails', () => {
   for (const width of [390, 1280]) {
     for (const visit of ['postVisit', 'linkVisit']) {
