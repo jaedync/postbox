@@ -23,7 +23,8 @@ postbox publish robot.glb --update <artifact-id>  # a new revision; the link sta
 - With the tool, set `path` in `postbox_publish` to a file, a folder or a list. Set `artifact_id` to update.
 - Read the warnings. They name missing local files, script errors and blocked requests. Fix them, then publish again with `--update`.
 - A page can load scripts, styles and fonts from jsdelivr, unpkg, esm.sh, cdnjs and Google Fonts. Put all other files next to the page.
-- A page has no access to the hub, to cookies or to a persistent `localStorage`.
+- A page has no access to the hub or to cookies. `localStorage` throws an error, so use it only inside `try`.
+- A page cannot show another local page in an `iframe`. Use a link, or `srcdoc`.
 
 ## Kinds with Their Own View
 

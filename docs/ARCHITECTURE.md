@@ -70,6 +70,7 @@ Without this file the hub makes a new key, and old links end.
 
 Pages of agents are untrusted. Each answer below `/a/{link}/` has a Content Security Policy with `sandbox` and without `allow-same-origin`.
 The page gets an opaque origin: it cannot use the session of the reader, call the API or read another artifact.
+Only the hub can put a page in a frame. A page cannot frame another page of its own artifact, because browsers do not match an opaque origin with `frame-ancestors`.
 A PDF has the same policy without `sandbox`, because Chromium does not start its PDF reader in a sandboxed document.
 
 ## Trust Boundaries and Scoped Tokens
