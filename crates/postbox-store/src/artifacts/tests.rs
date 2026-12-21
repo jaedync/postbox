@@ -1,3 +1,4 @@
+use postbox_artifacts::bundle::BundleFile;
 use postbox_artifacts::scanner::PublishPolicy;
 use postbox_artifacts::{AnchorKind, ArtifactKind};
 use postbox_core::{Config, Principal};
@@ -27,6 +28,105 @@ fn report_read_migration_backfills_only_the_revisions_present_at_upgrade() {
     let markers = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))
         .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(markers, vec![("a".into(), 3), ("b".into(), 1)]);
+}
+
+/// Tables of the release before artifact files, as that release created them.
+const PREVIOUS_ARTIFACT_TABLES: &str = "
+CREATE TABLE artifacts (
+    id TEXT PRIMARY KEY, slug TEXT NOT NULL, title TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('markdown','html','form','diff','gallery','dashboard','motion','card')),
+    private INTEGER NOT NULL DEFAULT 0, current_rev INTEGER NOT NULL DEFAULT 1,
+    server_rev INTEGER NOT NULL DEFAULT 0, thread_id TEXT, author TEXT NOT NULL,
+    via TEXT NOT NULL CHECK (via IN ('human','agent','public')),
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE artifact_revisions (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL, title TEXT NOT NULL, body_text TEXT NOT NULL, payload_json TEXT NOT NULL,
+    rendered_html TEXT, content_hash TEXT NOT NULL, author TEXT NOT NULL,
+    via TEXT NOT NULL CHECK (via IN ('human','agent','public')),
+    created_at INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (artifact_id, rev)
+);";
+
+/// Write of the previous release: it names its columns, and it knows no file tables.
+const PREVIOUS_REVISION_INSERT: &str =
+    "INSERT INTO artifact_revisions(artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private)
+     VALUES(?1, ?2, 'Old', 'body', '{}', '<p>body</p>', 'h', 'worker', 'agent', 1, 1)";
+
+#[test]
+fn files_migration_keeps_old_rows_and_lets_the_previous_release_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("postbox.db");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(PREVIOUS_ARTIFACT_TABLES).unwrap();
+    old.execute_batch(
+        "INSERT INTO artifacts(id, slug, title, kind, author, via, created_at, updated_at)
+         VALUES ('a', 'a', 'A', 'html', 'worker', 'agent', 1, 1);",
+    ).unwrap();
+    old.execute(PREVIOUS_REVISION_INSERT, rusqlite::params!["a", 1]).unwrap();
+    drop(old);
+
+    let agent = Principal::Agent { id: "worker".into() };
+    let publish = |store: &mut Store, artifact_id: Option<&str>, kind, body: Option<&str>, files: &[BundleFile]| {
+        let input = PublishArtifactInput {
+            artifact_id: artifact_id.map(String::from),
+            slug: "s".into(),
+            title: "T".into(),
+            kind,
+            body: body.map(String::from),
+            payload: None,
+            thread_id: None,
+            create_thread: false,
+            thread_slug: None,
+            initial_phase: Default::default(),
+            policy: PublishPolicy::default(),
+            custom_infra_patterns: vec![],
+        };
+        let bundle = BundleInput { files: files.to_vec(), ..Default::default() };
+        store.publish_bundle(input, bundle, &agent, 5)
+    };
+    let mut store = Store::open(&path, Config::default()).unwrap();
+    drop(Store::open(&path, Config::default()).unwrap());
+    let kept = store.get_artifact("a", None).unwrap();
+    assert_eq!((kept.revision.kind, kept.revision.body_text.as_str()), (ArtifactKind::Html, "body"));
+
+    let sha256 = "ab".repeat(32);
+    let file = BundleFile { path: "m.glb".into(), sha256: sha256.clone(), size: 4, mime: "model/gltf-binary".into() };
+    let files = std::slice::from_ref(&file);
+    let refused = publish(&mut store, None, ArtifactKind::Files, None, files);
+    assert!(matches!(refused, Err(ArtifactStoreError::MissingBlobs(m)) if m == [sha256.clone()]));
+    assert_eq!(store.list_artifacts(None, true, 10).unwrap().len(), 1, "a refusal leaves no row");
+    store.record_blob(&sha256, BlobRecord { size: 4, crc32: 1 }, 5).unwrap();
+    let fresh = publish(&mut store, None, ArtifactKind::Files, None, files).unwrap().artifact;
+    publish(&mut store, Some("a"), ArtifactKind::Files, None, files).unwrap();
+    let first = store.get_artifact("a", Some(1)).unwrap().revision;
+    assert_eq!((first.kind, first.rendered_html.is_some()), (ArtifactKind::Html, true));
+    drop(store);
+
+    // The previous release reads only kinds that it knows, and its constraints still hold.
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.pragma_update(None, "foreign_keys", true).unwrap();
+    let kinds: Vec<String> = old
+        .prepare("SELECT kind FROM artifacts ORDER BY id").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(kinds, ["markdown", "markdown"]);
+    let shown: String = old
+        .query_row("SELECT rendered_html FROM artifact_revisions WHERE artifact_id = ?1", [&fresh.id], |r| r.get(0))
+        .unwrap();
+    assert!(shown.contains("m.glb"));
+    old.execute(PREVIOUS_REVISION_INSERT, rusqlite::params![fresh.id, 2]).unwrap();
+    old.execute("UPDATE artifacts SET current_rev = 2 WHERE id = ?1", [&fresh.id]).unwrap();
+    assert!(old.execute("DELETE FROM blobs", []).is_err(), "a blob in use cannot go away");
+    old.execute("DELETE FROM artifacts WHERE id = 'a'", []).unwrap();
+    assert!(old.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).is_err(), "no broken reference");
+    drop(old);
+
+    let store = Store::open(&path, Config::default()).unwrap();
+    let back = store.get_artifact(&fresh.id, None).unwrap();
+    assert_eq!((back.artifact.kind, back.revision.kind), (ArtifactKind::Markdown, ArtifactKind::Markdown));
+    assert_eq!(store.get_artifact(&fresh.id, Some(1)).unwrap().revision.kind, ArtifactKind::Files);
+    assert_eq!(store.revision_files(&fresh.id, 1).unwrap(), files);
+    assert!(store.revision_files("a", 2).unwrap().is_empty());
 }
 
 #[test]

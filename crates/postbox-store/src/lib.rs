@@ -1225,10 +1225,11 @@ impl Store {
             SummaryScope::Thread(id) => ("t.trashed_at IS NULL AND t.id = ?1", Some(id)),
         };
         let current_artifact = current_artifact_id_sql();
+        let artifact_kind = artifacts::effective_kind_sql("a");
         // The inbox is shared. A human cursor covers the newest post exactly when the IDs match.
         let sql = format!(
             "SELECT t.id, t.slug, t.title, t.state_json,
-                    a.id, a.kind, a.current_rev, a.server_rev,
+                    a.id, {artifact_kind}, a.current_rev, a.server_rev,
                     (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id),
                     lm.body,
                     lm.id IS NOT NULL AND lm.via != 'human' AND NOT EXISTS (

@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS fts_artifact_revs (
 );
 "#;
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+pub(super) fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
     let pragma = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&pragma)?;
     let cols = stmt
@@ -260,5 +260,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     migrate_revisions_private_column(conn)?;
     migrate_hunk_reviews_rev_pk(conn)?;
     migrate_gallery_decisions_rev_pk(conn)?;
+    super::files::migrate(conn)?;
     Ok(())
 }

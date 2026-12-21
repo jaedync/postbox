@@ -9,13 +9,17 @@ use postbox_artifacts::structured::{
 };
 use postbox_artifacts::{ArtifactError, ArtifactKind};
 
-use super::types::{ArtifactStoreError, PublishArtifactInput};
+use postbox_artifacts::bundle::{viewer_for, Viewer, INDEX_HTML};
+
+use super::types::{ArtifactStoreError, BundleInput, PublishArtifactInput};
 
 pub(super) struct PreparedContent {
     pub(super) body_text: String,
     pub(super) payload: serde_json::Value,
     pub(super) rendered_html: Option<String>,
     pub(super) fts_body: String,
+    /// File that opens first.
+    pub(super) entry: Option<String>,
 }
 
 pub(super) fn prepare_artifact_content(
@@ -23,6 +27,78 @@ pub(super) fn prepare_artifact_content(
     rev: u64,
     author: &str,
     input: &PublishArtifactInput,
+    bundle: &BundleInput,
+) -> Result<PreparedContent, ArtifactStoreError> {
+    if !bundle.files.is_empty() && !input.kind.is_document() {
+        return Err(ArtifactError::Validation(format!(
+            "kind `{}` cannot have files; use markdown, html or files",
+            input.kind.as_str()
+        ))
+        .into());
+    }
+    if bundle.files.is_empty() && bundle.entry.is_some() {
+        return Err(ArtifactError::Validation("entry needs a list of files".into()).into());
+    }
+    let mut prepared = prepare_kind(artifact_id, rev, author, input, bundle)?;
+    if !bundle.files.is_empty() {
+        prepared.entry = resolve_revision_entry(input, bundle)?;
+        for text in bundle.files.iter().map(|f| f.path.as_str()).chain([bundle.search_text.as_str()]) {
+            prepared.fts_body.push('\n');
+            prepared.fts_body.push_str(text);
+        }
+    }
+    Ok(prepared)
+}
+
+/// The inline body is the entry when an HTML or Markdown revision has one.
+fn resolve_revision_entry(
+    input: &PublishArtifactInput,
+    bundle: &BundleInput,
+) -> Result<Option<String>, ArtifactError> {
+    let paths: Vec<&str> = bundle.files.iter().map(|f| f.path.as_str()).collect();
+    let has_body = input.body.as_deref().is_some_and(|b| !b.trim().is_empty());
+    let entry = bundle.entry.as_deref();
+    match input.kind {
+        ArtifactKind::Html if has_body => {
+            if paths.contains(&INDEX_HTML) {
+                return Err(ArtifactError::Validation(
+                    "body and the file index.html are both the page; send only one".into(),
+                ));
+            }
+            if entry.is_some_and(|e| e != INDEX_HTML) {
+                return Err(ArtifactError::Validation(
+                    "an html body is served as index.html; remove entry or body".into(),
+                ));
+            }
+            Ok(Some(INDEX_HTML.into()))
+        }
+        ArtifactKind::Html => {
+            let resolved = postbox_artifacts::bundle::resolve_entry(entry, &paths)?;
+            match resolved {
+                Some(e) if viewer_for(&e) == Viewer::Page => Ok(Some(e)),
+                _ => Err(ArtifactError::Validation(
+                    "html artifact requires a body or an HTML entry file".into(),
+                )),
+            }
+        }
+        ArtifactKind::Markdown => {
+            if entry.is_some() {
+                return Err(ArtifactError::Validation(
+                    "a markdown artifact opens its body; remove entry or use kind files".into(),
+                ));
+            }
+            Ok(None)
+        }
+        _ => postbox_artifacts::bundle::resolve_entry(entry, &paths),
+    }
+}
+
+fn prepare_kind(
+    artifact_id: &str,
+    rev: u64,
+    author: &str,
+    input: &PublishArtifactInput,
+    bundle: &BundleInput,
 ) -> Result<PreparedContent, ArtifactStoreError> {
     let raw_body = input.body.clone().unwrap_or_default();
     let raw_payload = input
@@ -32,13 +108,50 @@ pub(super) fn prepare_artifact_content(
 
     match input.kind {
         ArtifactKind::Markdown => prepare_markdown(raw_body, raw_payload),
+        ArtifactKind::Html if raw_body.trim().is_empty() && !bundle.files.is_empty() => {
+            Ok(prepare_files(raw_body, raw_payload, bundle))
+        }
         ArtifactKind::Html => prepare_html(raw_body, raw_payload),
+        ArtifactKind::Files => {
+            if bundle.files.is_empty() {
+                return Err(ArtifactError::Validation(
+                    "files artifact requires at least one file".into(),
+                )
+                .into());
+            }
+            Ok(prepare_files(raw_body, raw_payload, bundle))
+        }
         ArtifactKind::Form => prepare_form(raw_body, raw_payload),
         ArtifactKind::Diff => prepare_diff(raw_body, raw_payload),
         ArtifactKind::Gallery => prepare_gallery(raw_body, raw_payload),
         ArtifactKind::Dashboard => prepare_dashboard(raw_body, raw_payload),
         ArtifactKind::Motion => prepare_motion(raw_body, raw_payload),
         ArtifactKind::Card => prepare_card(artifact_id, rev, author, input, raw_body, raw_payload),
+    }
+}
+
+/// The bytes are in the blob store. The rendered list is the view of an older
+/// release after a rollback; this release builds its view from the files.
+fn prepare_files(
+    raw_body: String,
+    raw_payload: serde_json::Value,
+    bundle: &BundleInput,
+) -> PreparedContent {
+    let mut rendered = String::from("<ul>\n");
+    for file in &bundle.files {
+        rendered.push_str(&format!(
+            "<li><code>{}</code> ({} bytes)</li>\n",
+            postbox_artifacts::markdown::escape_html(&file.path),
+            file.size
+        ));
+    }
+    rendered.push_str("</ul>\n");
+    PreparedContent {
+        fts_body: raw_body.clone(),
+        body_text: raw_body,
+        payload: raw_payload,
+        rendered_html: Some(rendered),
+        entry: None,
     }
 }
 
@@ -57,6 +170,7 @@ fn prepare_markdown(
         body_text: raw_body,
         payload: raw_payload,
         rendered_html: Some(rendered),
+        entry: None,
     })
 }
 
@@ -75,6 +189,7 @@ fn prepare_html(
         body_text: raw_body,
         payload: raw_payload,
         rendered_html: Some(clean),
+        entry: None,
     })
 }
 
@@ -109,6 +224,7 @@ fn prepare_form(
         payload: serde_json::to_value(&schema)?,
         rendered_html: None,
         fts_body: terms.join(" "),
+        entry: None,
     })
 }
 
@@ -132,6 +248,7 @@ fn prepare_diff(
         body_text: diff_text,
         payload: serde_json::to_value(&doc)?,
         rendered_html: Some(rendered),
+        entry: None,
     })
 }
 
@@ -151,6 +268,7 @@ fn prepare_gallery(
         payload: serde_json::to_value(&gallery)?,
         rendered_html: None,
         fts_body: terms.join(" "),
+        entry: None,
     })
 }
 
@@ -169,6 +287,7 @@ fn prepare_dashboard(
         payload: serde_json::to_value(&dash)?,
         rendered_html: None,
         fts_body: terms.join(" "),
+        entry: None,
     })
 }
 
@@ -185,6 +304,7 @@ fn prepare_motion(
         payload: serde_json::to_value(&motion)?,
         rendered_html: None,
         fts_body: terms.join(" "),
+        entry: None,
     })
 }
 
@@ -227,11 +347,13 @@ fn prepare_card(
         payload: serde_json::to_value(&meta)?,
         rendered_html: Some(rendered),
         fts_body: description,
+        entry: None,
     })
 }
 
 pub(super) fn scan_publish_input(
     input: &PublishArtifactInput,
+    bundle: &BundleInput,
 ) -> Result<Vec<ScanFinding>, ArtifactStoreError> {
     let scanner = PublishScanner::new(&input.custom_infra_patterns)?;
     let mut combined = String::new();
@@ -244,9 +366,16 @@ pub(super) fn scan_publish_input(
     if let Some(ref p) = input.payload {
         combined.push_str(&serde_json::to_string(p)?);
     }
+    for file in &bundle.files {
+        combined.push('\n');
+        combined.push_str(&file.path);
+    }
 
     match scanner.evaluate(&combined, input.policy) {
-        ScanDecision::Allow { warnings } => Ok(warnings),
+        ScanDecision::Allow { mut warnings } => {
+            warnings.extend(bundle.warnings.iter().cloned());
+            Ok(warnings)
+        }
         ScanDecision::Refuse { findings } => {
             let secret_blocked = findings.iter().any(|f| f.tier == FindingTier::Secret);
             Err(ArtifactStoreError::ScanRefused {

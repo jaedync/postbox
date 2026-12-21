@@ -5,11 +5,24 @@ use uuid::Uuid;
 
 use crate::Store;
 
+use super::files::{effective_kind_sql, insert_files, legacy_kind};
 use super::content::{prepare_artifact_content, scan_publish_input, PreparedContent};
 use super::types::{
     principal_identity, ArtifactRecord, ArtifactRevision, ArtifactSearchHit, ArtifactStoreError,
-    ArtifactWithRevision, InitialThreadPhase, PublishArtifactInput, PublishArtifactResult,
+    ArtifactWithRevision, BundleInput, InitialThreadPhase, PublishArtifactInput, PublishArtifactResult,
 };
+
+/// Columns of [`row_to_artifact`], from the table `artifacts` without an alias.
+fn artifact_columns() -> String {
+    format!(
+        "id, slug, title, {}, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at",
+        effective_kind_sql("artifacts")
+    )
+}
+
+/// Columns of [`row_to_revision`].
+const REVISION_COLUMNS: &str = "artifact_id, rev, title, body_text, payload_json, rendered_html, \
+     content_hash, author, via, created_at, private, kind, entry";
 
 fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
     let kind_raw: String = r.get(3)?;
@@ -32,12 +45,19 @@ fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Er
 
 fn row_to_revision(
     r: &rusqlite::Row<'_>,
-    kind: ArtifactKind,
+    artifact_kind: ArtifactKind,
 ) -> Result<ArtifactRevision, rusqlite::Error> {
+    // Revisions from an older release have no kind of their own.
+    let kind = match r.get::<_, Option<String>>(11)? {
+        Some(raw) => ArtifactKind::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        None => artifact_kind,
+    };
     let body_text: String = r.get(3)?;
     // Legacy HTML caches lost all styles and SVG. Apply today's policy to the immutable
     // source, including historical revisions. Do not rewrite the source or its hash.
     let rendered_html = match kind {
+        ArtifactKind::Files => None,
+        ArtifactKind::Html if body_text.is_empty() => None,
         ArtifactKind::Html => Some(postbox_artifacts::html::sanitize_document(&body_text)),
         _ => r.get(5)?,
     };
@@ -56,6 +76,8 @@ fn row_to_revision(
         via: r.get(8)?,
         created_at: r.get::<_, i64>(9)? as u64,
         private: r.get::<_, i64>(10)? != 0,
+        kind,
+        entry: r.get(12)?,
     })
 }
 
@@ -104,8 +126,11 @@ fn resolve_target_revision(
     );
     let row: Option<ExistingRow> = tx
         .query_row(
-            "SELECT kind, slug, thread_id, private, current_rev, created_at, server_rev, author, via
-             FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
+            &format!(
+                "SELECT {}, slug, thread_id, private, current_rev, created_at, server_rev, author, via
+                 FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
+                effective_kind_sql("artifacts")
+            ),
             params![existing_id],
             |r| {
                 Ok((
@@ -146,13 +171,19 @@ fn resolve_target_revision(
             "only a human may change a private artifact to public".into(),
         ));
     }
-    if existing_kind != input.kind.as_str() {
+    let existing = ArtifactKind::parse(&existing_kind)?;
+    if !existing.can_become(input.kind) {
         return Err(ArtifactStoreError::WrongKind(
             existing_id.clone(),
             input.kind.as_str(),
             existing_kind,
         ));
     }
+    // Revisions without a kind use the kind of the artifact, which can change now.
+    tx.execute(
+        "UPDATE artifact_revisions SET kind = ?2 WHERE artifact_id = ?1 AND kind IS NULL",
+        params![existing_id, existing.as_str()],
+    )?;
 
     // Forms advance server_rev on every republish so answers from earlier revisions conflict.
     let next_server_rev = if input.kind == ArtifactKind::Form {
@@ -194,7 +225,7 @@ fn write_artifact_rows(
                 target.artifact_id,
                 input.slug,
                 input.title,
-                input.kind.as_str(),
+                legacy_kind(input.kind).as_str(),
                 private_int,
                 target.thread_id,
                 author,
@@ -216,20 +247,21 @@ fn write_artifact_rows(
         )?;
     } else {
         tx.execute(
-            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, updated_at = ?4 WHERE id = ?5",
+            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, updated_at = ?4, kind = ?6 WHERE id = ?5",
             params![
                 input.title,
                 private_int,
                 target.next_rev as i64,
                 now as i64,
-                target.artifact_id
+                target.artifact_id,
+                legacy_kind(input.kind).as_str()
             ],
         )?;
     }
 
     tx.execute(
-        "INSERT INTO artifact_revisions(artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO artifact_revisions(artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private, kind, entry)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![
             target.artifact_id,
             target.next_rev as i64,
@@ -241,7 +273,9 @@ fn write_artifact_rows(
             author,
             via,
             now as i64,
-            private_int
+            private_int,
+            input.kind.as_str(),
+            prepared.entry
         ],
     )?;
 
@@ -270,6 +304,17 @@ impl Store {
         principal: &Principal,
         now: u64,
     ) -> Result<PublishArtifactResult, ArtifactStoreError> {
+        self.publish_bundle(input, BundleInput::default(), principal, now)
+    }
+
+    /// Publish a revision with files. Every blob must be complete in the blob index.
+    pub fn publish_bundle(
+        &mut self,
+        input: PublishArtifactInput,
+        bundle: BundleInput,
+        principal: &Principal,
+        now: u64,
+    ) -> Result<PublishArtifactResult, ArtifactStoreError> {
         let (author, via) = principal_identity(principal)?;
         if input.title.trim().is_empty() || input.slug.trim().is_empty() {
             return Err(
@@ -281,12 +326,15 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut target = resolve_target_revision(&tx, &input, principal, author, via, now)?;
-        let warnings = scan_publish_input(&input)?;
+        let warnings = scan_publish_input(&input, &bundle)?;
 
         let prepared =
-            prepare_artifact_content(&target.artifact_id, target.next_rev, author, &input)?;
+            prepare_artifact_content(&target.artifact_id, target.next_rev, author, &input, &bundle)?;
         let payload_json = serde_json::to_string(&prepared.payload)?;
-        let hash_material = format!("{}|{}|{}", input.title, prepared.body_text, payload_json);
+        let mut hash_material = format!("{}|{}|{}", input.title, prepared.body_text, payload_json);
+        for file in &bundle.files {
+            hash_material.push_str(&format!("|{}\0{}", file.path, file.sha256));
+        }
         let content_hash = content_hash_hex(hash_material.as_bytes());
 
         // Create the linked thread only after scanner + schema validation succeed so rejected
@@ -331,6 +379,7 @@ impl Store {
             via,
             now,
         )?;
+        insert_files(&tx, &target.artifact_id, target.next_rev, &bundle.files, now)?;
         tx.commit()?;
 
         let artifact = ArtifactRecord {
@@ -353,12 +402,14 @@ impl Store {
             title: input.title,
             body_text: prepared.body_text,
             payload: prepared.payload,
-            rendered_html: prepared.rendered_html,
+            rendered_html: prepared.rendered_html.filter(|_| input.kind != ArtifactKind::Files),
             content_hash,
             author: author.to_string(),
             via: via.to_string(),
             created_at: now,
             private: input.policy.private,
+            kind: input.kind,
+            entry: prepared.entry,
         };
         Ok(PublishArtifactResult {
             artifact,
@@ -374,28 +425,18 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
         let lim = limit.clamp(1, 200) as i64;
-        let sql = match (kind, include_private) {
-            (Some(_), true) => {
-                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE trashed_at IS NULL AND kind = ?1 ORDER BY updated_at DESC LIMIT ?2"
-            }
-            (Some(_), false) => {
-                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE trashed_at IS NULL AND kind = ?1 AND private = 0 ORDER BY updated_at DESC LIMIT ?2"
-            }
-            (None, true) => {
-                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE trashed_at IS NULL ORDER BY updated_at DESC LIMIT ?1"
-            }
-            (None, false) => {
-                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE trashed_at IS NULL AND private = 0 ORDER BY updated_at DESC LIMIT ?1"
-            }
-        };
-        let mut stmt = self.conn.prepare(sql)?;
+        let kind_sql = effective_kind_sql("artifacts");
+        let kind_filter = if kind.is_some() { format!("AND {kind_sql} = ?2") } else { String::new() };
+        let private_filter = if include_private { "" } else { "AND private = 0" };
+        let sql = format!(
+            "SELECT {} FROM artifacts WHERE trashed_at IS NULL {kind_filter} {private_filter}
+             ORDER BY updated_at DESC LIMIT ?1",
+            artifact_columns()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = match kind {
             Some(k) => stmt
-                .query_map(params![k.as_str(), lim], row_to_artifact)?
+                .query_map(params![lim, k.as_str()], row_to_artifact)?
                 .collect::<Result<Vec<_>, _>>()?,
             None => stmt
                 .query_map(params![lim], row_to_artifact)?
@@ -414,12 +455,13 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
         let lim = limit.clamp(1, 200) as i64;
-        let mut stmt = self.conn.prepare(
-            "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-             FROM artifacts WHERE trashed_at IS NULL AND thread_id = ?1 AND (?2 OR private = 0)
-               AND (?3 IS NULL OR kind = ?3)
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM artifacts WHERE trashed_at IS NULL AND thread_id = ?1 AND (?2 OR private = 0)
+               AND (?3 IS NULL OR {} = ?3)
              ORDER BY updated_at DESC, id DESC LIMIT ?4",
-        )?;
+            artifact_columns(),
+            effective_kind_sql("artifacts")
+        ))?;
         let rows = stmt
             .query_map(
                 params![thread_id, include_private, kind.map(|k| k.as_str()), lim],
@@ -436,15 +478,16 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ArtifactSearchHit>, ArtifactStoreError> {
         let lim = limit.clamp(1, 100) as i64;
+        let kind_sql = effective_kind_sql("a");
         let sql = if include_private {
-            "SELECT f.artifact_id, a.title, a.kind, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
+            format!("SELECT f.artifact_id, a.title, {kind_sql}, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
              FROM fts_artifacts f
              JOIN artifacts a ON a.id = f.artifact_id
              WHERE a.trashed_at IS NULL
                AND fts_artifacts MATCH ?1
-             LIMIT ?2"
+             LIMIT ?2")
         } else {
-            "SELECT f.artifact_id, a.title, a.kind, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
+            format!("SELECT f.artifact_id, a.title, {kind_sql}, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
              FROM fts_artifacts f
              JOIN artifacts a ON a.id = f.artifact_id
              WHERE a.trashed_at IS NULL
@@ -456,9 +499,9 @@ impl Store {
                    WHERE fr.fts_rowid = f.rowid AND r.private = 1
                )
                AND fts_artifacts MATCH ?1
-             LIMIT ?2"
+             LIMIT ?2")
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let hits = stmt
             .query_map(params![query, lim], |r| {
                 let kind_raw: String = r.get(2)?;
@@ -484,8 +527,10 @@ impl Store {
         let artifact = self
             .conn
             .query_row(
-                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at
-                 FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
+                &format!(
+                    "SELECT {} FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
+                    artifact_columns()
+                ),
                 params![artifact_id],
                 row_to_artifact,
             )
@@ -496,8 +541,9 @@ impl Store {
         let revision = self
             .conn
             .query_row(
-                "SELECT artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private
-                 FROM artifact_revisions WHERE artifact_id = ?1 AND rev = ?2",
+                &format!(
+                    "SELECT {REVISION_COLUMNS} FROM artifact_revisions WHERE artifact_id = ?1 AND rev = ?2"
+                ),
                 params![artifact_id, target_rev as i64],
                 |r| row_to_revision(r, artifact.kind),
             )
@@ -514,10 +560,9 @@ impl Store {
         artifact_id: &str,
     ) -> Result<Vec<ArtifactRevision>, ArtifactStoreError> {
         let kind = self.get_artifact(artifact_id, None)?.artifact.kind;
-        let mut stmt = self.conn.prepare(
-            "SELECT artifact_id, rev, title, body_text, payload_json, rendered_html, content_hash, author, via, created_at, private
-             FROM artifact_revisions WHERE artifact_id = ?1 ORDER BY rev ASC",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REVISION_COLUMNS} FROM artifact_revisions WHERE artifact_id = ?1 ORDER BY rev ASC"
+        ))?;
         let revs = stmt
             .query_map(params![artifact_id], |r| row_to_revision(r, kind))?
             .collect::<Result<Vec<_>, _>>()?;

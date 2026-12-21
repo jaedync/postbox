@@ -5,6 +5,7 @@
 mod answer_events;
 mod comments;
 mod content;
+mod files;
 mod forms;
 mod publish;
 mod push;
@@ -16,8 +17,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use files::effective_kind_sql;
 pub(crate) use schema::migrate;
 pub use answer_events::{AnswerEvent, AnswerTarget, GateDecision};
+pub use files::{BlobRecord, LiveRevision, RevisionFilesSummary};
 pub use push::{PushJob, PushTarget};
 pub use reads::ArtifactReadReceipt;
 pub use types::*;

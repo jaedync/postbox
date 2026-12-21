@@ -550,13 +550,14 @@ impl Store {
 
         let mut artifacts = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, slug, title, kind, private, current_rev, server_rev, thread_id,
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT id, slug, title, {}, private, current_rev, server_rev, thread_id,
                         author, via, created_at, updated_at, trashed_at, purge_at, trashed_by
                  FROM artifacts
                  WHERE trashed_at IS NOT NULL
                  ORDER BY trashed_at DESC, id DESC",
-            )?;
+                crate::artifacts::effective_kind_sql("artifacts")
+            ))?;
             let rows = stmt
                 .query_map([], |r| {
                     let kind_raw: String = r.get(3)?;

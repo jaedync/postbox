@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use postbox_artifacts::bundle::BundleFile;
 use postbox_artifacts::diff::HunkReviewState;
 use postbox_artifacts::gallery::GalleryDecision;
 use postbox_artifacts::scanner::{PublishPolicy, ScanFinding};
@@ -35,6 +36,8 @@ pub enum ArtifactStoreError {
     Forbidden(String),
     #[error("artifact revision conflict: expected {expected}, current {actual}")]
     ArtifactRevConflict { expected: u64, actual: u64 },
+    #[error("{} file(s) are not in the blob store", .0.len())]
+    MissingBlobs(Vec<String>),
     #[error("trash error: {0}")]
     Trash(#[from] crate::TrashTransitionError),
 }
@@ -76,6 +79,18 @@ pub struct PublishArtifactInput {
     pub custom_infra_patterns: Vec<String>,
 }
 
+/// Files that come with a publish. The server has scanned them and holds their bytes.
+#[derive(Debug, Clone, Default)]
+pub struct BundleInput {
+    pub files: Vec<BundleFile>,
+    /// Requested entry; the store applies the default when it is absent.
+    pub entry: Option<String>,
+    /// Text of the files for the search index.
+    pub search_text: String,
+    /// Findings that the publish policy allows.
+    pub warnings: Vec<ScanFinding>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactRecord {
     pub id: String,
@@ -105,6 +120,11 @@ pub struct ArtifactRevision {
     pub via: String,
     pub created_at: u64,
     pub private: bool,
+    /// Kind of this revision. A document can change its kind between revisions.
+    pub kind: ArtifactKind,
+    /// File that opens first, when the revision has files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
