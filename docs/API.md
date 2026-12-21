@@ -137,6 +137,7 @@ Do not put it in a log or a message: get a new one from `view.base_url`.
 - A link works for 12 to 13 hours. After that the answer is `410`. A wrong link, or an artifact in Trash, gives `404`.
 - One `Range` is supported, with `ETag` and `If-Range`.
 - Add `?download=1` to save a file. `/a/{link}/~download` gives all files as a zip archive, or the file itself when there is only one.
+  A Markdown body is `index.md` in the archive, or `document.md`, `document-2.md` and so on when a file has that name.
 - A page runs its scripts in a sandbox with an opaque origin. It can read its own files and the script, style and font hosts jsdelivr, unpkg, esm.sh, cdnjs and Google Fonts. It cannot read the hub.
 
 ## Threads and Search

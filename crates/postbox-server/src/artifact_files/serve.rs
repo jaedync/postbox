@@ -83,6 +83,19 @@ fn safe_slug(live: &LiveRevision) -> String {
     if slug.is_empty() { "artifact".into() } else { slug }
 }
 
+/// Name of the Markdown body in the archive. A file or folder of the bundle keeps its name,
+/// also on a disk that does not see the case of letters.
+fn free_body_name(files: &[BundleFile]) -> String {
+    let taken = |name: &str| {
+        files.iter().any(|f| f.path.split('/').next().is_some_and(|top| top.eq_ignore_ascii_case(name)))
+    };
+    ["index.md".to_string(), "document.md".to_string()]
+        .into_iter()
+        .chain((2u32..).map(|n| format!("document-{n}.md")))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
 struct Lookup<'a> {
     state: &'a AppState,
     cap: &'a Capability,
@@ -171,11 +184,11 @@ impl Lookup<'_> {
     fn download(&self, live: &LiveRevision) -> Result<Target, ServeError> {
         let files = self.store()?.revision_files(&self.cap.artifact_id, self.cap.rev)?;
         let inline_name = match live.summary.kind {
-            ArtifactKind::Html if live.summary.has_inline_page() => Some(INDEX_HTML),
-            ArtifactKind::Markdown if !files.iter().any(|f| f.path == "index.md") => Some("index.md"),
+            ArtifactKind::Html if live.summary.has_inline_page() => Some(INDEX_HTML.to_string()),
+            ArtifactKind::Markdown => Some(free_body_name(&files)),
             _ => None,
         };
-        match (inline_name, files.len()) {
+        match (&inline_name, files.len()) {
             (Some(_), 0) if live.summary.kind == ArtifactKind::Html => {
                 return self.inline_page(live).map(Target::File);
             }
@@ -191,7 +204,7 @@ impl Lookup<'_> {
             let body = self.body()?;
             let bytes = if live.summary.kind == ArtifactKind::Html { page_of(body) } else { body }.into_bytes();
             entries.push(Entry {
-                name: name.into(),
+                name,
                 size: bytes.len() as u64,
                 crc32: crc32fast::hash(&bytes),
                 source: Source::Bytes(bytes),

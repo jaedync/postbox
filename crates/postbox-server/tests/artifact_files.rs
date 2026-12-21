@@ -448,6 +448,31 @@ async fn an_html_body_of_spaces_does_not_hide_the_page_file() {
 }
 
 #[tokio::test]
+async fn a_markdown_body_gets_a_free_name_in_the_download() {
+    let hub = Hub::new();
+    for (taken, name) in [
+        (vec!["a.png"], "index.md"),
+        (vec!["index.md"], "document.md"),
+        (vec!["INDEX.md", "document.md", "document-2.md"], "document-3.md"),
+        (vec!["index.md/a.png"], "document.md"),
+    ] {
+        let files: Vec<(&str, &[u8])> = taken.iter().map(|path| (*path, b"# file".as_slice())).collect();
+        let created = hub.publish(&files, json!({ "kind": "markdown", "body": "# THE BODY" })).await;
+        let reply = hub.open(&format!("{}~download", base(&created)), &[]).await;
+        assert_eq!(reply.header("content-type"), "application/zip", "{taken:?}");
+        let archive = hub.dir.path().join("x.zip");
+        std::fs::write(&archive, &reply.bytes).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("unzip").arg(args[0]).arg(&archive).args(&args[1..]).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(&["-Z1"]).lines().count(), taken.len() + 1);
+        assert_eq!(run(&["-p", name]), "# THE BODY", "{taken:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_real_unzip_restores_every_file_of_the_download() {
     let hub = Hub::new();
     let large: Vec<u8> = (0..500_000u32).map(|i| (i * 7 % 256) as u8).collect();
