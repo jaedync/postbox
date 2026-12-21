@@ -1103,9 +1103,15 @@ for (const hold of [0, 800]) test(`Delete on an opened post link advances throug
     await new Promise(resolve => setTimeout(resolve, hold));
     await route.fulfill({ response });
   }, { times: 1 });
+  // Each press waits for the previous result and its row exit: a key during a
+  // pending command is ignored on purpose, so fixed waits fail on a busy host.
   for (let i = 0; i < 3; i++) {
+    const done = page.waitForResponse(res => res.request().method() === 'POST' && /\/api\/threads\/[^/]+\/trash$/.test(res.url()));
     await page.keyboard.press('Delete');
-    await page.waitForTimeout(1200);
+    const res = await done;
+    const trashedId = decodeURIComponent(new URL(res.url()).pathname.split('/')[3]);
+    await page.locator(`.thread-row[data-thread-id="${trashedId}"]`).waitFor({ state: 'detached' });
+    await page.waitForTimeout(300);
   }
   const trash = await api('/api/trash', undefined, human);
   const trashed = (Array.isArray(trash) ? trash : trash.threads ?? []).map(t => t.id);
