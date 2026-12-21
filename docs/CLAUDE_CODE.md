@@ -79,7 +79,7 @@ The stdio MCP server (`plugins/claude-code/mcp/server.mjs`) exposes nine tools o
 | `postbox_status` | Return active server URL, mode (`local` or `remote`), Web UI URL, health state, and peer count. |
 | `postbox_open_ui` | Ensure the daemon is reachable and return the browser URL for the Web UI. |
 | `postbox_threads` | List or filter GTD thread buckets (`inbox`, `working`, `snoozed`, `settled`). |
-| `postbox_publish` | Publish a `markdown`, `form`, `diff`, `gallery`, or `dashboard` artifact. |
+| `postbox_publish` | Publish any file or folder (`path`), or a `markdown`, `form`, `diff`, `gallery`, or `dashboard` artifact. |
 | `postbox_ask_human` | Publish a human form or approval request and optionally wait for the `via: human` answer. |
 | `postbox_watch` | Wait reactively via `GET /api/wait` for a form answer, thread reply, or peer ask reply with a bounded timeout. |
 | `postbox_send` | Send a direct message to a peer agent (`name` or `name@machine`). |

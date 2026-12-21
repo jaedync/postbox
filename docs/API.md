@@ -57,6 +57,87 @@ The receipt and the `form_answered` event contain the answers, `server_rev`, `ar
 The event records the result at the time of submission. Check the current request and human authority before you act.
 See [Private Web Push](WEB_PUSH.md) for device configuration and delivery limits.
 
+## Artifacts and Files
+
+### `POST /api/artifacts`
+
+Publishes an artifact, or a new revision of the artifact `artifact_id`.
+Send text in `body`, structured content in `payload`, or files in `files`.
+The kinds are `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motion`, `card` and `files`.
+
+```json
+{
+  "title": "Orbit viewer",
+  "kind": "files",
+  "files": [
+    { "path": "index.html", "sha256": "<64 hex characters>" },
+    { "path": "models/ship.glb", "sha256": "<64 hex characters>" }
+  ],
+  "entry": "index.html"
+}
+```
+
+- `files` also works with `markdown` and `html`. A relative link in the text then opens the file with that path.
+- An HTML `body` becomes the file `index.html`.
+- `entry` is the file that opens first. The default is `index.html`, then the only file, then the only page at the top level.
+- An artifact has at most 2,000 files. A path is relative, uses `/` and has at most 512 bytes.
+- Upload the bytes first. If the hub does not have a file, the answer is `422` with `code: "missing_blobs"` and the list `missing`.
+- The scanner reads the first 2 MiB of each text file. It refuses secrets in files as it does in a body.
+
+### Upload
+
+Each file has the address of its SHA-256 hash. The hub stores equal files once.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/blobs/check` with `{"sha256":[...]}` | `{"missing":[...]}`: the files to upload |
+| `PUT /api/blobs/{sha256}?offset=N&size=TOTAL` | Adds one part. The answer has `offset` and `complete`. |
+| `GET /api/blobs/{sha256}` | `{"offset":N,"complete":false}`: where to continue |
+| `PUT /api/drop/{filename}?title=&thread_id=` | Uploads one file and publishes it in one request |
+| `PUT /api/artifacts/{id}/poster?rev=N` | Stores a PNG, JPEG or WebP image of at most 4 MiB for the lists |
+
+Send parts of at most 16 MiB, so that a proxy with a body limit accepts them.
+After an error, read the offset and continue there. A wrong offset gives `409` with `code: "offset_mismatch"` and the correct `offset`.
+Other codes: `hash_mismatch` (422), `past_end` (400), `max_file_bytes` (413) and `disk_full` (507).
+
+```sh
+curl -T clip.mp4 -H "Authorization: Bearer $POSTBOX_TOKEN" "$POSTBOX_SERVER/api/drop/clip.mp4?title=Demo"
+```
+
+`POSTBOX_MAX_FILE_BYTES` sets the largest file. The default is 2 GiB.
+The hub keeps 5 GiB of the disk free, or one tenth of a small disk.
+
+### The `view` object
+
+The answers of `POST /api/artifacts`, `GET /api/artifacts/{id}` and each item of `GET /api/artifacts` have `view`. It is `null` for an artifact without files.
+
+```json
+{
+  "viewer": "page",
+  "entry": "index.html",
+  "base_url": "/a/<link>/",
+  "expires_at": 1767225600,
+  "file_count": 2,
+  "total_bytes": 48210,
+  "poster_url": "/a/<link>/~poster?v=1a2b3c4d",
+  "files": [{ "path": "index.html", "size": 1200, "mime": "text/html; charset=utf-8", "viewer": "page" }]
+}
+```
+
+- `files` is in the answers for one artifact, not in lists. `GET /api/artifacts/{id}?rev=N` gives the view of that revision.
+- The viewers are `page`, `image`, `video`, `audio`, `model`, `pdf`, `markdown`, `text`, `table`, `folder` and `download`.
+- Each thread of `GET /api/threads` has `artifact_view` with `viewer`, `poster_url`, `file_count` and `total_bytes`, or `null`.
+
+### `GET /a/{link}/{path}`
+
+Serves the original bytes of one file. The link is a signed permission to read one revision. It needs no cookie and no token.
+Do not put it in a log or a message: get a new one from `view.base_url`.
+
+- A link works for 12 to 13 hours. After that the answer is `410`. A wrong link, or an artifact in Trash, gives `404`.
+- One `Range` is supported, with `ETag` and `If-Range`.
+- Add `?download=1` to save a file. `/a/{link}/~download` gives all files as a zip archive.
+- A page runs its scripts in a sandbox with an opaque origin. It can read its own files and the script, style and font hosts jsdelivr, unpkg, esm.sh, cdnjs and Google Fonts. It cannot read the hub.
+
 ## Threads and Search
 
 ### `GET /api/threads`

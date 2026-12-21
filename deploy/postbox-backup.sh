@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # WAL-safe SQLite snapshot and optional restic backup helper for Postbox.
+# The restic backup also holds the files of artifacts. The key of file links stays out:
+# a hub without the key makes a new one, and then old links end.
 # Never prints secrets, tokens, or restic passwords.
 
 set -euo pipefail
@@ -18,6 +20,8 @@ usage() {
 Usage: deploy/postbox-backup.sh [options]
 
 Create a WAL-safe SQLite snapshot of Postbox and optionally upload it to restic.
+The restic upload also includes the artifact files in <data-dir>/blobs.
+A snapshot in --backup-dir holds the database only.
 
 Options:
   --data-dir <path>      Postbox data directory (default: POSTBOX_DATA_DIR or /var/lib/postbox)
@@ -29,7 +33,7 @@ Environment variables:
   POSTBOX_DATA_DIR       Source data directory containing postbox.db
   POSTBOX_BACKUP_DIR     Local directory for timestamped snapshot copies
   POSTBOX_BIN            Path to postbox executable
-  RESTIC_REPOSITORY      When set, uploads the verified snapshot with restic
+  RESTIC_REPOSITORY      When set, uploads the verified snapshot and the artifact files with restic
   RESTIC_PASSWORD_FILE   Path to restic password file (handled by restic; never printed)
   POSTBOX_RESTIC_PRUNE   Set to 1 to run restic forget --prune after backup
 EOF
@@ -132,6 +136,17 @@ if [[ -n "${RESTIC_REPOSITORY:-}" ]]; then
     --stdin-filename postbox.db \
     < "$SNAPSHOT_PATH"
   printf 'Uploaded Postbox snapshot (%s) to restic repository.\n' "$TIMESTAMP"
+
+  # The files go after the database: a file that the snapshot names is then in the backup.
+  # A stored file never changes. "tmp" holds uploads that are not complete.
+  BLOBS_DIR="${DATA_DIR%/}/blobs"
+  if [[ -d "$BLOBS_DIR" ]]; then
+    restic backup \
+      --tag postbox \
+      --exclude "${BLOBS_DIR}/tmp" \
+      "$BLOBS_DIR"
+    printf 'Uploaded Postbox artifact files (%s) to restic repository.\n' "$TIMESTAMP"
+  fi
 
   if [[ "$RESTIC_PRUNE" == "1" ]]; then
     restic forget \

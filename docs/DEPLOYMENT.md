@@ -261,6 +261,9 @@ Use `postbox backup` or the helper script at [deploy/postbox-backup.sh](../deplo
    ```
 
 The script creates a verified WAL-safe snapshot with mode `0600`, uploads it when `RESTIC_REPOSITORY` is set, and removes temporary files on exit via `trap`.
+The restic upload also has the artifact files in `<data-dir>/blobs`, as a second snapshot with the same tag. The local copy in step 1 has the database only.
+
+To restore, put `postbox.db` and the `blobs` folder in the data directory, then start the hub. The backup does not have `artifact-link.key`: the hub makes a new key.
 
 ## Connecting Agent Harnesses to a Central Hub
 

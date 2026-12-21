@@ -128,7 +128,13 @@ postbox thread settle <thread-id>
 Publish Markdown, forms, diffs, galleries, dashboards, or HTML directly from a file or stdin:
 
 ```sh
-postbox publish --kind markdown --title "Release Notes" --file ./notes.md --private --json
+# Any file or folder. The command prints the link.
+postbox publish ./notes.md
+postbox publish ./dist --title "Orbit viewer"
+postbox publish before.png after.png
+
+# A new revision with the same link.
+postbox publish ./dist --update <artifact-id>
 ```
 
 ### Manage 30-Day Trash (Human Token)

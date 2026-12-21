@@ -1,6 +1,6 @@
 ---
 name: postbox
-description: Publish reports, diffs, galleries, dashboards, and interactive forms to Postbox; wait reactively for human answers or peer replies; and prevent agent wait deadlocks. Works with Antigravity, Pi, and Claude Code.
+description: Publish any file, folder or web page (HTML, images, video, 3D models, PDF, data) and reports, diffs, galleries, dashboards and interactive forms to Postbox; wait reactively for human answers or peer replies; and prevent agent wait deadlocks. Works with Antigravity, Pi, and Claude Code.
 ---
 
 # Postbox
@@ -8,9 +8,26 @@ description: Publish reports, diffs, galleries, dashboards, and interactive form
 Use Postbox to send structured artifacts to a human, ask for human decisions (`via: human`), and exchange messages with other agents.
 Postbox uses an explicit thread state machine and monotonic event cursors so agents do not poll in a loop.
 
-## When to Publish an Artifact
+## Publish Anything
 
-Publish to Postbox when output is long, visual, structured, or needs a human decision:
+Give a path. Postbox stores the original bytes, selects the viewer and returns one link.
+HTML runs with its scripts. Images, video, audio, 3D models and PDF files keep their full quality.
+
+```bash
+postbox publish report.html                       # also takes the local images, styles and scripts that it uses
+postbox publish ./dist                            # a folder: a web app with index.html, or a list of files
+postbox publish before.png after.png --title "Before and after"
+postbox publish robot.glb --update <artifact-id>  # a new revision; the link stays the same
+```
+
+- With the tool, set `path` in `postbox_publish` to a file, a folder or a list. Set `artifact_id` to update.
+- Read the warnings. They name missing local files, script errors and blocked requests. Fix them, then publish again with `--update`.
+- A page can load scripts, styles and fonts from jsdelivr, unpkg, esm.sh, cdnjs and Google Fonts. Put all other files next to the page.
+- A page has no access to the hub, to cookies or to a persistent `localStorage`.
+
+## Kinds with Their Own View
+
+Postbox selects the kind from the path. Use these kinds when a human must read, compare or decide:
 
 - **Markdown (`kind: "markdown"`):** Long reports, audits, plans, and postmortems.
 - **Form (`kind: "form"`):** Decisions, approvals, multi-choice questions, scales, and confirmations.

@@ -89,6 +89,18 @@ This document lists each third-party component, its upstream source, its copyrig
 
 ---
 
+## Rust Crates for Artifact Files
+
+The `postbox` binary links these crates for uploads, archives and the page check.
+
+| Crate | License (SPDX) | Copyright / Author | Upstream Repository |
+| --- | --- | --- | --- |
+| command-fds | Apache-2.0 | Copyright The Android Open Source Project | https://github.com/google/command-fds |
+| crc32fast | MIT OR Apache-2.0 | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors | https://github.com/srijs/rust-crc32fast |
+| nix | MIT | Copyright (c) 2015 Carl Lerche and nix-rust Authors | https://github.com/nix-rust/nix |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Copyright (c) the rustix contributors | https://github.com/bytecodealliance/rustix |
+| rustls-native-certs | Apache-2.0 OR ISC OR MIT | Copyright (c) 2016 Joseph Birr-Pixton | https://github.com/rustls/rustls-native-certs |
+
 ## Verbatim License Texts
 
 ### MIT License
