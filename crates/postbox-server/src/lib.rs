@@ -206,6 +206,9 @@ impl AppState {
             }
         };
         let links = Arc::new(artifact_files::capability::LinkSigner::new(data_dir.clone()));
+        if let Err(e) = links.load() {
+            tracing::error!(error = %e, "cannot load the key of the artifact links");
+        }
         let signer = Arc::clone(&links);
         store.on_poster_link(move |id, rev, sha256| {
             artifact_files::view::poster_link(&signer, id, rev, sha256)

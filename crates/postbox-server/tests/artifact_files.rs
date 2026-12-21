@@ -511,6 +511,12 @@ async fn a_pdf_opened_as_a_document_goes_to_the_sandboxed_viewer() {
 }
 
 #[tokio::test]
+async fn the_link_key_exists_before_the_first_request() {
+    let hub = Hub::new();
+    assert_eq!(std::fs::metadata(hub.dir.path().join("artifact-link.key")).unwrap().len(), 32);
+}
+
+#[tokio::test]
 async fn a_real_unzip_restores_every_file_of_the_download() {
     let hub = Hub::new();
     let large: Vec<u8> = (0..500_000u32).map(|i| (i * 7 % 256) as u8).collect();

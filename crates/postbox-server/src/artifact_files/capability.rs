@@ -42,7 +42,7 @@ enum KeySource {
     Memory,
 }
 
-/// Signs and checks links with a secret that is made on first use.
+/// Signs and checks links with a secret from the data folder.
 pub struct LinkSigner {
     source: KeySource,
     key: Mutex<Option<[u8; KEY_BYTES]>>,
@@ -93,6 +93,12 @@ impl LinkSigner {
             None => KeySource::Memory,
         };
         Self { source, key: Mutex::new(None) }
+    }
+
+    /// Read or make the key now. Later calls use the copy in memory, also under the store lock.
+    /// After an error, the next link tries again.
+    pub fn load(&self) -> io::Result<()> {
+        self.key().map(|_| ())
     }
 
     fn key(&self) -> io::Result<[u8; KEY_BYTES]> {
