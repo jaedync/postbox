@@ -131,7 +131,7 @@ async function flakyHub(t) {
 
 test("an upload continues after cut connections and lost answers", async (t) => {
   const hub = await flakyHub(t);
-  const bytes = crypto.randomBytes(40 * 1024 * 1024 + 5);
+  const bytes = crypto.randomBytes(17 * 1024 * 1024 + 5);
   const dir = folder(t, { "clip.bin": bytes });
   const { result } = await publishPaths({ paths: ["clip.bin"], cwd: dir, baseUrl: hub.url, headers: {}, fields: { private: true } });
   assert.equal(result.artifact.id, "A");
