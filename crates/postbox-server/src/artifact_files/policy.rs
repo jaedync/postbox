@@ -11,7 +11,7 @@ const CDN_HOSTS: &str = "https://cdn.jsdelivr.net https://unpkg.com https://esm.
 
 /// Never add allow-same-origin: it would give the page the origin of the hub.
 const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-popups \
-     allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock allow-presentation";
+     allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock";
 
 const MAX_HOST_BYTES: usize = 255;
 
@@ -128,7 +128,7 @@ mod tests {
         let csp = content_security_policy("https://hub.example", "CAP", "text/html");
         assert!(csp.starts_with(
             "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox \
-             allow-modals allow-downloads allow-pointer-lock allow-presentation; \
+             allow-modals allow-downloads allow-pointer-lock; \
              default-src https://hub.example/a/CAP/ data: blob:; script-src https://hub.example/a/CAP/ "
         ));
         assert!(csp.ends_with("form-action 'none'; frame-ancestors https://hub.example"));
