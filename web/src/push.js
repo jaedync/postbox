@@ -112,6 +112,11 @@ function createController(api, env) {
     // granted permission. Do not start enrollment until Settings is open.
     if (!manager) {
       registration = await workers.register("./sw.js");
+      // register() returns the registration that exists and does not ask the hub for a newer worker. WebKit also does
+      // not ask at a page load when the worker timed out before. So ask here, and do not wait for the answer.
+      if (registration.active) {
+        registration.update().catch((error) => console.warn("The service worker was not checked.", error?.name));
+      }
       if (!env.PushManager || !env.Notification?.requestPermission || !registration.pushManager) return "Unsupported";
       manager = (registration.active ? registration : await workers.ready).pushManager;
     }

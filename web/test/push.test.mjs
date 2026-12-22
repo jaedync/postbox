@@ -171,7 +171,7 @@ function browser() {
   const calls = [];
   const events = {};
   const f = {
-    current: null, decision: "granted", config: { enabled: true, public_key: publicKey },
+    current: null, updates: 0, decision: "granted", config: { enabled: true, public_key: publicKey },
     api: { isDemo: false }, container: element(), stored, calls, events,
     sub: {
       options: { applicationServerKey: point },
@@ -188,7 +188,14 @@ function browser() {
       return (f.current = f.sub);
     },
   };
-  const registration = { active: {}, pushManager: manager };
+  const registration = f.registration = {
+    active: {}, pushManager: manager,
+    async update() {
+      f.updates++;
+      if (f.offline) throw new TypeError("Load failed");
+      await new Promise(() => {});
+    },
+  };
   f.env = {
     isSecureContext: true, PushManager: class {}, location: { origin, hash: "" },
     document: { visibilityState: "visible", addEventListener(type, fn) { events[type] = fn; } },
@@ -255,6 +262,23 @@ test("unsupported, insecure, demo, blocked and unconfigured browsers never promp
     if (state !== "Unconfigured") assert.ok(f.calls.every((call) => call === "register"));
     assert.ok(!f.calls.includes("permission") && !f.calls.includes("subscribe"));
   }
+});
+
+test("a page asks for a newer worker once and waits for no answer", async (t) => {
+  // Safari kept an old worker after a release, because register() alone does not ask the hub.
+  const warn = t.mock.method(console, "warn", () => {});
+  for (const offline of [false, true]) {
+    const f = Object.assign(browser(), { offline });
+    const { controller, click } = await mount(f);
+    await click();
+    assert.equal(controller.state, "On");
+    assert.equal(f.updates, 1);
+    assert.equal(warn.mock.callCount(), Number(offline));
+  }
+  const first = browser();
+  first.registration.active = null;
+  await mount(first);
+  assert.equal(first.updates, 0, "a first registration gets the current worker");
 });
 
 test("denied and dismissed permission prompts never reach PushManager", async () => {
