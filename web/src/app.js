@@ -94,7 +94,7 @@ import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js"
 import { inLayer } from './layers.js';
 import { closeLightbox } from './lightbox.js';
 import { closeOverlay, openMenu } from './overlay.js';
-import { STAGE_ICONS, createStage, isStageArtifact } from './stage.js';
+import { STAGE_ICONS, createStage, isFullKey, isStageArtifact } from './stage.js';
 import { ICONS, icon } from './viewers.js';
 
 const THEME_STORAGE_KEY = "postbox_theme";
@@ -5347,6 +5347,7 @@ function renderSettingsView() {
     ["j / k", "Move selection"],
     ["x", "Toggle bulk select"],
     ["Enter", "Open thread"],
+    ["f", "Full screen"],
     ["s", "Snooze thread"],
     ["Delete", "Move to Trash"],
     ["Esc", "Back or close"],
@@ -5604,6 +5605,12 @@ window.addEventListener("keydown", (e) => {
 
   keyGuard.recordKey(e.key, { inEditable });
 
+  const covered = state.palette.tag === "Open" || state.drawerOpen || state.sync.tag === "AuthRequired";
+  if (!action && !covered && isFullKey(e) && activeStage?.stage.node.checkVisibility()) {
+    e.preventDefault();
+    activeStage.stage.enter();
+    return;
+  }
   if (!action) return;
   // Enter belongs to the focused control, not the Mail selection behind it.
   if (action.type === "OPEN_THREAD" && e.target instanceof Element && e.target.closest("button, a[href], summary")) return;

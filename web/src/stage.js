@@ -22,6 +22,12 @@ export function isStageArtifact(artifact) {
   return artifact?.kind === 'files' || artifact?.kind === 'html';
 }
 
+/** F opens and closes full screen. In a text field it is a letter. */
+export function isFullKey(event) {
+  return event.key.toLowerCase() === 'f' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat
+    && !event.target?.closest?.('input, textarea, select, [contenteditable]');
+}
+
 const token = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 function frameTheme() {
   return { scheme: document.documentElement.style.colorScheme === 'dark' ? 'dark' : 'light', sheet: token('--stock'), raised: token('--raised'), ink: token('--fg'), soft: token('--fg-2'), line: token('--line-strong'), accent: token('--accent-ink'), 'on-accent': token('--bg') };
@@ -172,6 +178,7 @@ export function createStage(artifact, { fresh, onKey } = {}) {
     if (!full) return;
     if (event.key === 'Escape' || event.key === 'BrowserBack') { event.preventDefault(); leave(); }
     else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); command(event.key); }
+    else if (isFullKey(event)) { event.preventDefault(); leave(); }
     // Mail shortcuts must not act on the list behind the file.
     event.stopPropagation();
   });

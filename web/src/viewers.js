@@ -389,7 +389,8 @@ function tableViewer(href, file, context) {
   })().catch((error) => failure(node, error, href, context));
   scroller.addEventListener('scroll', draw, { passive: true });
   filter.addEventListener('input', () => { scroller.scrollTop = 0; arrange(); });
-  filter.addEventListener('keydown', (event) => event.stopPropagation());
+  // A letter stays in the field. A command such as the search goes on to the app.
+  filter.addEventListener('keydown', (event) => { if (!event.metaKey && !event.ctrlKey) event.stopPropagation(); });
   const observer = new ResizeObserver(() => { if (head.length) { fitColumns(); drawn = ''; draw(); } });
   observer.observe(scroller);
   return { node, tools: [filter, count], dispose: () => { stop.abort(); observer.disconnect(); } };

@@ -59,6 +59,31 @@ test('posts that do not load say so, and load after a press', async (t) => {
   assert.equal(await stream.getByText('The posts did not load.').isVisible(), false);
 });
 
+test('F opens and closes full screen, and stays a letter in a text field', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const made = publish('runs', { 'runs.csv': 'name,score\nfirst,1\nsecond,2\n' });
+  await open(page, made.id);
+  await page.locator('.stage td').first().waitFor();
+  await page.keyboard.press('f');
+  await page.locator('dialog.stage:modal').waitFor();
+  const filter = page.locator('.stage input').first();
+  await filter.focus();
+  await page.keyboard.press('f');
+  assert.equal(await filter.inputValue(), 'f');
+  assert.equal(await isFull(page), true);
+  await page.locator('dialog.stage').focus();
+  await page.keyboard.press('f');
+  await page.locator('dialog.stage:not(:modal)').waitFor();
+  assert.equal(await layers(page), 0);
+  await filter.focus();
+  await page.keyboard.press('f');
+  assert.equal(await isFull(page), false);
+  await page.keyboard.press('Meta+k');
+  await page.locator('#palette-input').waitFor();
+  await page.keyboard.press('f');
+  assert.equal(await isFull(page), false, 'the search is above the reader');
+});
+
 test('posts show when the artifact of their thread does not load', async (t) => {
   const { page } = await signedIn(t, 'iPhone');
   const made = publish('note', { 'report.md': '# Note' });
