@@ -1078,7 +1078,8 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 .library-type { display: inline-flex; flex: none; align-items: baseline; gap: 6px; min-height: 36px; padding: 7px 12px; border: 0; border-radius: 10px; background: none; color: var(--fg-2); font: inherit; font-size: 15px; font-weight: 500; line-height: 22px; cursor: pointer; }
 .library-type:hover { background: var(--hover); color: var(--fg); }
 .library-type[aria-pressed="true"] { background: color-mix(in srgb, var(--fg) 11%, transparent); color: var(--fg); font-weight: 600; }
-.library-count { font-size: 13px; font-weight: 500; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.library-results:focus { outline: none; }
+.library-count { font-size: 13px; font-weight: 500; color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .library-find { flex: 0 0 240px; min-width: 0; min-height: 40px; padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--field); color: var(--fg); font: inherit; font-size: 15px; }
 .library-find::placeholder { color: var(--fg-3); }
 .library-day { margin: 28px 0 12px; font-size: 15px; font-weight: 650; line-height: 20px; }
@@ -1131,5 +1132,5 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
   .mini { padding: 13px 13px 0; font-size: 8px; line-height: 12px; } .mini-h { font-size: 10px; line-height: 13px; } .mini-q { font-size: 9.5px; line-height: 12.5px; }
   .card-title { font-size: 14px; line-height: 19px; }
 }
-@media (pointer: coarse) { .library-type { min-height: 44px; } }
+@media (pointer: coarse) { .library-type { min-height: 44px; } .library-find { min-height: 44px; font-size: 16px; } } /* Safari zooms the page for a smaller text in a field. */
 @media (prefers-reduced-motion: reduce) { .card-view { transition: none; } }

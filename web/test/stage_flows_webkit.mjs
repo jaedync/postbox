@@ -197,7 +197,8 @@ for (const profile of Object.keys(devicesUnderTest)) {
     await post(made.thread, 'Wake up');
     const field = page.locator('#auth-password-input, #password-input').first();
     await field.waitFor({ timeout: 20_000 });
-    assert.equal(await layers(page), 0);
+    // The step back to the entry below the full screen ends after the field shows.
+    await page.waitForFunction(() => !history.state?.postboxLayers?.length);
     await field.fill(password);
     await shot('auth');
     await page.getByRole('button', { name: 'Sign in' }).tap();

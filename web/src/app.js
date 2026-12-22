@@ -2547,8 +2547,8 @@ function ensureMailFilterBarNodes() {
 /** Artifacts have two layouts: the list with its reader, and the grid. The last choice stays. */
 function openArtifacts(layout) {
   try {
-    if (layout) localStorage.setItem(ARTIFACTS_LAYOUT_STORAGE_KEY, layout);
-    layout ??= localStorage.getItem(ARTIFACTS_LAYOUT_STORAGE_KEY);
+    if (layout) window.localStorage.setItem(ARTIFACTS_LAYOUT_STORAGE_KEY, layout);
+    layout ??= window.localStorage.getItem(ARTIFACTS_LAYOUT_STORAGE_KEY);
   } catch (error) {
     console.warn("Could not use the saved layout.", error.name);
   }
@@ -5560,7 +5560,7 @@ function renderLibraryView() {
   dom.mainContent.hidden = false;
   mountedDetail = null;
   lastDetailSig = "library";
-  library ??= createLibrary({ load: (query) => api.listLibrary(query), age: formatAge, onType: (only) => dispatch({ type: "OPEN_LIBRARY", only }) });
+  library ??= createLibrary({ load: (query) => api.listLibrary(query), age: formatAge, pane: dom.detailPane, onType: (only) => dispatch({ type: "OPEN_LIBRARY", only }) });
   const opened = library.node.parentNode !== dom.mainContent;
   if (opened) dom.mainContent.replaceChildren(library.node);
   library.show(state.view.type, new Set(state.threads.filter(hasUnreadMail).map(({ id }) => id)), opened);

@@ -91,19 +91,31 @@ function createCard(item, { age }) {
   const top = el('span', 'card-top');
   top.append(title, dot);
   node.append(view, top, meta);
-  let shown = '', page = null;
+  // `shownUntil`: the link to the file in the view works until then, in seconds.
+  let shown = '', shownUntil = Infinity, isNear = false;
 
+  const isPage = () => item.type === 'page' && !item.view?.poster_url && Boolean(item.view?.base_url);
   const showIcon = () => { view.dataset.shows = 'icon'; view.replaceChildren(icon(...(TYPE_ICONS[item.type] || ICONS.download))); };
+  /** A page is live only near the screen. It runs no scripts here. */
+  function showPage() {
+    const frame = el('iframe', 'card-page');
+    frame.setAttribute('sandbox', '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.tabIndex = -1;
+    frame.src = item.view.base_url;
+    shownUntil = item.view.expires_at ?? Infinity;
+    view.dataset.shows = 'page';
+    view.replaceChildren(frame);
+  }
   function paint() {
-    page = null;
+    shownUntil = item.view?.expires_at ?? Infinity;
     const poster = item.view?.poster_url;
     const plain = item.type === 'image' && item.view?.entry && item.view.total_bytes < PICTURE_LIMIT;
     if (poster || plain) {
       view.dataset.shows = 'picture';
       view.replaceChildren(picture(poster || item.view.base_url + item.view.entry.split('/').map(encodeURIComponent).join('/'), showIcon));
-    } else if (item.type === 'page' && item.view?.base_url) {
-      page = item.view.base_url;
-      showIcon();
+    } else if (isPage()) {
+      if (isNear) showPage(); else showIcon();
     } else if (item.preview?.length) {
       view.dataset.shows = 'text';
       view.replaceChildren(miniature(item.preview));
@@ -113,33 +125,36 @@ function createCard(item, { age }) {
     node,
     patch(next, unread) {
       item = next;
-      // The links to the files change with each answer. The content changes only with the revision.
+      // The links to the files change each hour and work for half a day. The content changes only with the revision.
       const sign = [item.id, item.current_rev, item.view?.poster_url?.split('?v=')[1]].join(':');
-      if (sign !== shown) { shown = sign; paint(); }
+      if (sign !== shown || shownUntil * 1000 < Date.now()) { shown = sign; paint(); }
       node.href = itemHref(item);
       title.textContent = item.title;
       dot.hidden = !unread;
       meta.textContent = [item.author_handle || item.author, age(item.updated_at)].filter(Boolean).join(' · ');
     },
-    /** A page is live only near the screen. It runs no scripts here. */
-    near(isNear) {
-      if (!page) return;
-      if (!isNear) return showIcon();
-      if (view.firstElementChild?.tagName === 'IFRAME') return;
-      const frame = el('iframe', 'card-page');
-      frame.setAttribute('sandbox', '');
-      frame.setAttribute('referrerpolicy', 'no-referrer');
-      frame.tabIndex = -1;
-      frame.src = page;
-      view.dataset.shows = 'page';
-      view.replaceChildren(frame);
+    near(value) {
+      isNear = value;
+      if (!isPage()) return;
+      if (!isNear) showIcon();
+      else if (view.dataset.shows !== 'page') showPage();
     }
   };
 }
 
 // ---- the whole view
-/** `load({type, q, before})` asks the hub. `onType` is a choice of the reader. `age` gives a short time. */
-export function createLibrary({ load, onType, age }) {
+/** Gives `parent` these children and moves as few as possible: a page in a frame loads again when it moves. */
+function arrange(parent, nodes) {
+  const wanted = new Set(nodes);
+  for (const child of [...parent.children]) if (!wanted.has(child)) child.remove();
+  nodes.forEach((node, at) => { if (parent.children[at] !== node) parent.insertBefore(node, parent.children[at] || null); });
+}
+
+/**
+ * `load({type, q, before})` asks the hub. `onType` is a choice of the reader. `age` gives a short time.
+ * `pane` scrolls the view.
+ */
+export function createLibrary({ load, onType, age, pane }) {
   const node = el('div', 'library');
   const bar = el('div', 'library-bar'), chips = el('div', 'library-types'), results = el('div', 'library-results'), end = el('div', 'library-end');
   chips.setAttribute('role', 'group');
@@ -157,11 +172,12 @@ export function createLibrary({ load, onType, age }) {
   node.append(bar, results, status, end);
 
   let type = null, items = [], counts = {}, next = null, phase = 'idle', asked = 0, failed = null, unread = new Set(), typing = null;
+  results.tabIndex = -1;
   const cards = new Map(), chipNodes = new Map();
   const nearby = new IntersectionObserver((entries) => {
     for (const { target, isIntersecting } of entries) cards.get(target.dataset.artifact)?.near(isIntersecting);
-  }, { rootMargin: '300px' });
-  const last = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) void more(); }, { rootMargin: '800px' });
+  }, { root: pane, rootMargin: '300px' });
+  const last = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) void more(); }, { root: pane, rootMargin: '800px' });
   // A style that changes in the callback itself makes WebKit report a loop.
   const sizes = new ResizeObserver(() => requestAnimationFrame(() => {
     const width = results.querySelector('.card-view')?.clientWidth;
@@ -198,27 +214,27 @@ export function createLibrary({ load, onType, age }) {
 
   const words = () => find.value.trim();
   function render() {
-    chips.replaceChildren(...['all', ...LIBRARY_TYPES.filter((key) => counts[key] || key === type)].map(chip));
+    const focused = document.activeElement;
+    arrange(chips, ['all', ...LIBRARY_TYPES.filter((key) => counts[key] || key === type)].map(chip));
     const keep = new Set(items.map(({ id }) => id));
     for (const [id, card] of cards) if (!keep.has(id)) { nearby.unobserve(card.node); cards.delete(id); }
     const sections = groupItems(items).map(({ name, items: list }, index) => {
       const section = results.children[index] || el('section', 'library-group');
       if (!section.firstChild) section.append(el('h2', 'library-day'), el('div', 'library-grid'));
       section.firstChild.textContent = name;
-      const grid = section.lastChild, nodes = list.map(cardOf);
-      // Move only what changed: a page in a frame loads again when it moves.
-      nodes.forEach((card, at) => { if (grid.children[at] !== card) grid.insertBefore(card, grid.children[at] || null); });
-      while (grid.children.length > nodes.length) grid.lastChild.remove();
+      arrange(section.lastChild, list.map(cardOf));
       return section;
     });
-    sections.forEach((section, at) => { if (results.children[at] !== section) results.append(section); });
-    while (results.children.length > sections.length) results.lastChild.remove();
+    arrange(results, sections);
     node.setAttribute('aria-busy', String(phase === 'loading'));
     const empty = words() ? `Nothing matches “${words()}”.` : EMPTY_TEXT[type] || 'No artifacts yet.';
     const says = phase === 'failed' ? 'The artifacts did not load.' : phase === 'ready' && !items.length ? empty : '';
     if (statusText.textContent !== says) statusText.textContent = says;
     again.hidden = phase !== 'failed';
     status.hidden = !says;
+    // A node that moves or hides loses the focus.
+    if (focused === again && again.hidden) results.focus({ preventScroll: true });
+    else if (node.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll: true });
   }
 
   async function ask(before) {
@@ -255,6 +271,15 @@ export function createLibrary({ load, onType, age }) {
   find.addEventListener('input', () => {
     window.clearTimeout(typing);
     typing = window.setTimeout(restart, TYPING_MS);
+  });
+  // The first Escape empties the field. The next one goes back, as everywhere.
+  find.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing || !find.value) return;
+    event.preventDefault();
+    event.stopPropagation();
+    window.clearTimeout(typing);
+    find.value = '';
+    restart();
   });
 
   return {

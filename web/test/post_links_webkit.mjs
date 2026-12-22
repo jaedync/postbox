@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
 import { makeTouchData } from './touch_gate.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const { webkit, devices } = await loadPlaywright();
 const root = fileURLToPath(new URL('../', import.meta.url));

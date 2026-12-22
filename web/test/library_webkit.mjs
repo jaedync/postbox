@@ -215,8 +215,89 @@ test('a failed answer says so, and the button asks again', async (t) => {
   await page.getByText('The artifacts did not load.').waitFor();
   assert.equal(await card('Loose page').isVisible(), true);
   refuse = false;
-  await press(page.getByRole('button', { name: 'Try again' }));
+  await page.getByRole('button', { name: 'Try again' }).focus();
+  await page.keyboard.press('Enter');
   await page.getByText('The artifacts did not load.').waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => document.activeElement.className), 'library-results');
+});
+
+test('the keyboard keeps its place when the grid changes', async (t) => {
+  const { page, card, chip, reach } = await app(t, 'Mac');
+  const focus = () => page.evaluate(() => document.activeElement.textContent || document.activeElement.className);
+  await card('Loose page').waitFor();
+  await page.waitForTimeout(600);
+  await chip('Documents').focus();
+  await page.keyboard.press('Enter');
+  await reach('#/library/document');
+  await card('Harbour plan').waitFor();
+  assert.match(await focus(), /^Documents/);
+  // A new type changes the row of types, and an update moves the card that has the focus.
+  await chip('All').click();
+  await reach('#/library');
+  await card('Cargo table').focus();
+  const film = publish('Harbour sound', { 'horn.wav': Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(64)]) });
+  await chip('Audio').waitFor();
+  assert.match(await focus(), /Cargo table/);
+  publish('Harbour plan', { 'report.md': '# Harbour plan\n\nThe quay opens in June.\n' }, '--update', plan.id);
+  await card('Harbour plan').locator('.mini-p', { hasText: 'June' }).waitFor();
+  assert.match(await focus(), /Cargo table/);
+  await api(`/api/threads/${film.thread}/trash`, {});
+  await chip('Audio').waitFor({ state: 'detached' });
+  assert.match(await focus(), /Cargo table/);
+
+  const find = page.getByLabel('Filter by title or agent');
+  await find.fill('cargo');
+  await page.waitForFunction(() => document.querySelectorAll('.card').length === 1);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelectorAll('.card').length > 1);
+  assert.equal(await find.inputValue(), '');
+  assert.equal(await page.evaluate(() => location.hash), '#/library');
+});
+
+test('a page in a card follows its revision and its newest link', async (t) => {
+  const { page, card, press, reach } = await app(t, 'iPad', '#/mail/inbox');
+  let link = 'old';
+  await page.route((url) => url.pathname === '/api/library', async (route) => {
+    const answer = await route.fetch(), body = await answer.json();
+    for (const { id, view } of body.items) {
+      if (id !== alone.id) continue;
+      // The first link is over. The later ones go to the same files with another spelling.
+      if (link === 'old') Object.assign(view, { base_url: '/a/gone/', expires_at: 1 });
+      else view.base_url = view.base_url.replace('/a/', `/a/${link}/../`);
+    }
+    await route.fulfill({ response: answer, json: body });
+  });
+  await page.evaluate(() => { location.hash = '#/library'; });
+  const frame = card('Loose page').locator('iframe');
+  const heading = async (text) => {
+    await page.waitForFunction((source) => document.querySelector('.card iframe')?.getAttribute('src').includes(source), link);
+    await page.frameLocator('.card iframe').locator('h1', { hasText: text }).waitFor();
+  };
+  await frame.waitFor();
+  assert.equal(await frame.getAttribute('src'), '/a/gone/');
+  link = 'second';
+  const note = publish('Side note', { 'report.md': '# Side note\n' });
+  await heading('before');
+  link = 'third';
+  await press(card('Side note'));
+  await reach(`#/thread/${note.thread}`);
+  await page.waitForTimeout(400);
+  await page.goBack();
+  await card('Side note').waitFor();
+  await page.waitForTimeout(500);
+  assert.match(await frame.getAttribute('src'), /second|third/, 'a link that works stays');
+  publish('Loose page', { 'index.html': '<!doctype html><title>Loose page</title><h1>next</h1>' }, '--update', alone.id);
+  await heading('next');
+  await api(`/api/threads/${note.thread}/trash`, {});
+});
+
+test('the next cards load before the reader comes to the end', async (t) => {
+  const { page, card } = await app(t, 'Mac');
+  await card('Harbour plan').waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('.card').count(), 60);
+  await page.evaluate(() => { const pane = document.querySelector('#detail-pane'); pane.scrollTop = pane.scrollHeight - pane.clientHeight - 500; });
+  await page.waitForFunction(() => document.querySelectorAll('.card').length > 60);
 });
 
 test('the grid needs a sign-in and leaves nothing after a sign-out', async (t) => {
