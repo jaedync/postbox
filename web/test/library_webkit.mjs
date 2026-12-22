@@ -38,14 +38,13 @@ await api('/api/artifacts', { title: 'Which colour', kind: 'form', payload: { fi
 
 async function app(t, size, address = '#/library', { clock = false } = {}) {
   const page = await browser.newPage({ ...sizes[size], serviceWorkers: 'block' });
-  // The clock of Playwright needs scripts in each frame. This one jumps half a day at a call of later().
+  // The clock of Playwright needs scripts in each frame. Here later() runs the timers of half a day.
+  // The time of day stays, as after a correction of the clock.
   if (clock) {
     await page.addInitScript(() => {
-      const { setTimeout, Date: { now } } = window, long = [];
-      let ahead = 0;
-      Date.now = () => now() + ahead;
+      const { setTimeout } = window, long = [];
       window.setTimeout = (run, wait, ...rest) => (wait > 3_600_000 ? long.push(run) : setTimeout(run, wait, ...rest));
-      window.later = () => { ahead += 12 * 3_600_000 + 1000; long.splice(0).forEach((run) => run()); };
+      window.later = () => long.splice(0).forEach((run) => run());
     });
   }
   page.setDefaultTimeout(12_000);

@@ -272,7 +272,8 @@ export function createLibrary({ load, onType, age, pane }) {
   function startLinks() {
     linkedAt = Date.now();
     window.clearTimeout(renewal);
-    renewal = window.setTimeout(refresh, LINK_MS);
+    // The clock can go back, but the links still end. So the timer itself says that they are old.
+    renewal = window.setTimeout(() => { linkedAt = 0; void refresh(); }, LINK_MS);
   }
   function restart() {
     items = [];
