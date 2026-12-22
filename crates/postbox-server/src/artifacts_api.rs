@@ -18,7 +18,7 @@ use postbox_artifacts::structured::{render_card_html, render_card_svg, CardMetad
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
 use postbox_core::{Command, DeliveryEvent, Principal, Target, ThreadState, TransitionError};
 use postbox_store::artifacts::{
-    AddCommentInput, ArtifactReadReceipt, ArtifactStoreError, ArtifactWithRevision, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
+    AddCommentInput, ArtifactReadReceipt, ArtifactRecord, ArtifactStoreError, ArtifactWithRevision, InitialThreadPhase, PublishArtifactInput, ReviewHunkInput,
     StoredFormAnswer, SubmitAnswerInput,
 };
 use postbox_store::{
@@ -144,6 +144,13 @@ pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, p
         .store
         .lock()
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"))
+}
+
+/// A caller without a token sees the token of an artifact, as before, and not the name of the session.
+fn hide_session(principal: &Principal, artifact: &mut ArtifactRecord) {
+    if matches!(principal, Principal::Public) {
+        artifact.author_handle.clear();
+    }
 }
 
 fn check_private_access(private: bool, principal: &Principal) -> Result<(), ApiError> {
@@ -275,6 +282,7 @@ pub(crate) async fn publish(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let principal = auth_principal(state, headers)?;
     let effective = crate::forum_api::effective_message_principal(&principal, headers);
+    let preferred_name = crate::extract_preferred_name(headers, None);
     let policy = PublishPolicy {
         private: body.private,
         allow_infra: body.allow_infra,
@@ -303,9 +311,23 @@ pub(crate) async fn publish(
     let at = now_secs();
     let (res, view, activity_handle, event_seq) = {
         let mut store = lock_store(state)?;
+        let session = match (&principal, &effective) {
+            (Principal::Agent { id: token }, Principal::Agent { id }) if id != token => Some(id.as_str()),
+            _ => None,
+        };
         let mut res = store
-            .publish_bundle(input, bundle, &principal, at)
+            .publish_from(input, bundle, &principal, session, at)
             .map_err(map_artifact_err)?;
+        if let (Some(key), Some(name)) = (session, &preferred_name) {
+            // The artifact exists now. An error here would make the client publish it again.
+            match store.upsert_agent_handle(key, Some(name), at) {
+                Ok(_) => {
+                    res.artifact.author_handle =
+                        store.artifact_author_handle(&res.artifact.id).map_err(map_artifact_err)?;
+                }
+                Err(err) => tracing::warn!(error = %err, "could not store the name of a session"),
+            }
+        }
         let view = if res.artifact.kind.is_document() {
             let mut fetched = ArtifactWithRevision {
                 artifact: res.artifact,
@@ -440,15 +462,17 @@ async fn list_artifacts(
         None => None,
     };
     if let Some(thread_id) = thread_filter {
-        let items = store
+        let mut items = store
             .list_thread_artifacts(thread_id, kind, include_private, limit)
             .map_err(map_artifact_err)?;
+        items.iter_mut().for_each(|item| hide_session(&principal, item));
         let items = records_with_views(&state, &store, items).map_err(map_view_err)?;
         return Ok(Json(serde_json::json!({ "artifacts": items })));
     }
-    let items = store
+    let mut items = store
         .list_artifacts(kind, include_private, limit)
         .map_err(map_artifact_err)?;
+    items.iter_mut().for_each(|item| hide_session(&principal, item));
     let items = records_with_views(&state, &store, items).map_err(map_view_err)?;
     Ok(Json(serde_json::json!({ "artifacts": items })))
 }
@@ -463,6 +487,7 @@ async fn get_artifact(
     let store = lock_store(&state)?;
     let mut fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
     check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
+    hide_session(&principal, &mut fetched.artifact);
 
     let mut extra = serde_json::Map::new();
     if let Some(view) = full_view(&state, &store, &mut fetched).map_err(map_view_err)? {

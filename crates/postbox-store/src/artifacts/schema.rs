@@ -151,6 +151,17 @@ fn migrate_push_token_column(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Key of the session that published an artifact. It holds a host and a folder, so it never leaves
+/// the store. Older artifacts have none.
+fn migrate_session_column(conn: &Connection) -> Result<(), StoreError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !table_has_column(&tx, "artifacts", "session")? {
+        tx.execute("ALTER TABLE artifacts ADD COLUMN session TEXT", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_revisions_private_column(conn: &Connection) -> Result<(), StoreError> {
     if !table_has_column(conn, "artifact_revisions", "private")? {
         conn.execute_batch(
@@ -246,6 +257,7 @@ fn migrate_report_reads(conn: &Connection) -> Result<(), StoreError> {
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(ARTIFACT_SCHEMA)?;
+    migrate_session_column(conn)?;
     if !table_has_column(conn, "artifact_form_answers", "feedback")? {
         conn.execute("ALTER TABLE artifact_form_answers ADD COLUMN feedback TEXT", [])?;
     }

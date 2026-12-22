@@ -19,6 +19,7 @@ mod tests;
 
 pub(crate) use files::effective_kind_sql;
 pub(crate) use schema::migrate;
+pub(crate) use publish::author_name;
 pub use answer_events::{AnswerEvent, AnswerTarget, GateDecision};
 pub(crate) use files::PosterLink;
 pub use files::{BlobRecord, LiveRevision, RevisionFilesSummary, RevisionView, ThreadArtifactView};

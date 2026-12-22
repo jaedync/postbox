@@ -251,7 +251,7 @@ export async function readArtifact(client, artifactId, opts = {}) {
       images.push({ item: index, title: item.title || item.id, src: shortSrc(item.src), mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
     }
   }
-  return { summary, savedPath, text, answers, answersError, images, skipped, author: flatText(fetched.artifact.author), via: flatText(fetched.artifact.via) };
+  return { summary, savedPath, text, answers, answersError, images, skipped, author: flatText(fetched.artifact.author_handle || fetched.artifact.author), via: flatText(fetched.artifact.via) };
 }
 
 /**

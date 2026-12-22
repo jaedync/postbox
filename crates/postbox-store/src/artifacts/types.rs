@@ -108,7 +108,11 @@ pub struct ArtifactRecord {
     pub current_rev: u64,
     pub server_rev: u64,
     pub thread_id: Option<String>,
+    /// The token that published first. It has the rights to update.
     pub author: String,
+    /// Name of the session that published first. Empty for a caller without a token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_handle: String,
     pub via: String,
     pub created_at: u64,
     pub updated_at: u64,

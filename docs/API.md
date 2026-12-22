@@ -80,6 +80,7 @@ The kinds are `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motio
 - `files` also works with `markdown` and `html`. A relative link in the text then opens the file with that path.
 - An HTML `body` becomes the file `index.html`.
 - `entry` is the file that opens first. The default is `index.html`, then the only file, then the only page at the top level, then `README.md` or the only Markdown file at the top level.
+- `author` is the token that published first. Each session of that token can publish a new revision. `author_handle` is the name of the session that published first. A caller without a token does not get it.
 - An artifact has at most 2,000 files. A path is relative, uses `/` and has at most 512 bytes.
 - Upload the bytes first. If the hub does not have a file, the answer is `422` with `code: "missing_blobs"` and the list `missing`.
 - The scanner reads the first 2 MiB of each file. It refuses secrets in files as it does in a body.
@@ -148,6 +149,7 @@ Do not put it in a log or a message: get a new one from `view.base_url`.
 Lists durable threads ordered by `updated_at DESC`.
 Each thread with posts includes `contributors`. It lists distinct message authors by their most recent post.
 Each entry has a `handle` and `via`. The separate `participants` list also includes readers and other actors.
+`artifact_author` has the `handle` and `via` of the session that published the linked artifact.
 Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
 
 ### `POST /api/threads/{id}/follow`

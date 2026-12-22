@@ -225,6 +225,9 @@ pub struct ThreadSummary {
     /// Viewer, poster and size of the current revision; null for an artifact without files.
     #[serde(default)]
     pub artifact_view: Option<artifacts::ThreadArtifactView>,
+    /// Who published the linked artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_author: Option<ThreadParticipant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_handle: Option<String>,
     /// One entry per handle, same rules as the timeline, plus live artifact authors.
@@ -316,6 +319,7 @@ struct SummaryRow {
     artifact_kind: Option<String>,
     artifact_rev: Option<u64>,
     artifact_server_rev: Option<u64>,
+    artifact_author: Option<ThreadParticipant>,
     message_count: u64,
     last_message_preview: Option<String>,
     unread_for_human: bool,
@@ -999,6 +1003,7 @@ impl Store {
             artifact_rev: None,
             artifact_server_rev: None,
             artifact_view: None,
+            artifact_author: None,
             owner_handle: None,
             participants: Vec::new(),
             contributors: Vec::new(),
@@ -1241,7 +1246,8 @@ impl Store {
                         SELECT 1 FROM thread_reads r WHERE r.thread_id = t.id
                         AND r.via = 'human' AND r.last_read_message_id = lm.id
                     ) AS unread_for_human,
-                    t.created_at, t.updated_at
+                    t.created_at, t.updated_at, COALESCE(a.session, a.author), a.via,
+                    (SELECT h.handle FROM handles h WHERE h.principal_id = COALESCE(a.session, a.author))
              FROM threads t
              LEFT JOIN artifacts a ON a.id = {current_artifact}
              LEFT JOIN messages lm ON lm.rowid = (
@@ -1269,6 +1275,13 @@ impl Store {
                 unread_for_human: r.get(10)?,
                 created_at: r.get::<_, i64>(11)?.max(0) as u64,
                 updated_at: r.get::<_, i64>(12)?.max(0) as u64,
+                artifact_author: match (r.get::<_, Option<String>>(13)?, r.get::<_, Option<String>>(14)?) {
+                    (Some(key), Some(via)) => Some(ThreadParticipant {
+                        handle: artifacts::author_name(r.get(15)?, &key, &via),
+                        via,
+                    }),
+                    _ => None,
+                },
             })
         };
         let rows: Vec<SummaryRow> = match bind {
@@ -1316,6 +1329,7 @@ impl Store {
                 artifact_rev: row.artifact_rev,
                 artifact_server_rev: row.artifact_server_rev,
                 artifact_view: None,
+                artifact_author: row.artifact_author,
                 owner_handle,
                 message_count: row.message_count,
                 unread_for_human: row.unread_for_human,
@@ -1391,10 +1405,10 @@ impl Store {
                  FROM thread_reads r JOIN threads t ON t.id = r.thread_id
                  WHERE {filter}
                  UNION ALL
-                 SELECT ar.thread_id, ar.via, ar.author, h.handle, 3, MIN(ar.created_at), NULL
+                 SELECT ar.thread_id, ar.via, COALESCE(ar.session, ar.author) AS key, h.handle, 3, MIN(ar.created_at), NULL
                  FROM artifacts ar JOIN threads t ON t.id = ar.thread_id
-                 LEFT JOIN handles h ON h.principal_id = ar.author
-                 WHERE {filter} AND ar.trashed_at IS NULL GROUP BY ar.thread_id, ar.author, ar.via
+                 LEFT JOIN handles h ON h.principal_id = COALESCE(ar.session, ar.author)
+                 WHERE {filter} AND ar.trashed_at IS NULL GROUP BY ar.thread_id, key, ar.via
              ) ORDER BY thread_id, src, k"
         );
         let mut stmt = self.conn.prepare(&sql)?;

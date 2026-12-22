@@ -435,6 +435,7 @@ fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>,
         "SELECT DISTINCT to_handle FROM peer_traffic WHERE to_handle IS NOT NULL",
         "SELECT DISTINCT actor FROM audit",
         "SELECT DISTINCT author FROM artifacts",
+        "SELECT DISTINCT session FROM artifacts WHERE session IS NOT NULL",
         "SELECT DISTINCT author FROM artifact_revisions",
         "SELECT DISTINCT author FROM artifact_comments",
         "SELECT DISTINCT principal_id FROM answers",
@@ -500,7 +501,7 @@ pub fn is_handle_unreferenced_on_conn(
          OR EXISTS(SELECT 1 FROM form_deliveries WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
          OR EXISTS(SELECT 1 FROM peer_traffic WHERE from_peer = ?1 OR to_peer = ?1 OR from_peer = ?3 OR to_peer = ?3 OR from_handle = ?2 OR to_handle = ?2)
          OR EXISTS(SELECT 1 FROM audit WHERE actor = ?1)
-         OR EXISTS(SELECT 1 FROM artifacts WHERE author = ?1)
+         OR EXISTS(SELECT 1 FROM artifacts WHERE author = ?1 OR session = ?1)
          OR EXISTS(SELECT 1 FROM artifact_revisions WHERE author = ?1)
          OR EXISTS(SELECT 1 FROM artifact_comments WHERE author = ?1)
          OR EXISTS(SELECT 1 FROM answers WHERE principal_id = ?1)

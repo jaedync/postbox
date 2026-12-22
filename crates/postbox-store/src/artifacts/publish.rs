@@ -15,7 +15,9 @@ use super::types::{
 /// Columns of [`row_to_artifact`], from the table `artifacts` without an alias.
 fn artifact_columns() -> String {
     format!(
-        "id, slug, title, {}, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at",
+        "id, slug, title, {}, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at,
+         COALESCE(session, author),
+         (SELECT handle FROM handles WHERE principal_id = COALESCE(artifacts.session, artifacts.author))",
         effective_kind_sql("artifacts")
     )
 }
@@ -24,8 +26,17 @@ fn artifact_columns() -> String {
 const REVISION_COLUMNS: &str = "artifact_id, rev, title, body_text, payload_json, rendered_html, \
      content_hash, author, via, created_at, private, kind, entry";
 
+/// The name that the hub gave to `key`, or the name that it would give.
+pub(crate) fn author_name(handle: Option<String>, key: &str, via: &str) -> String {
+    handle.filter(|h| !h.is_empty()).unwrap_or_else(|| match via {
+        "agent" => crate::forum::candidate_agent_handle(key, 0),
+        _ => crate::forum::sanitize_human_handle(key),
+    })
+}
+
 fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
     let kind_raw: String = r.get(3)?;
+    let via: String = r.get(9)?;
     let kind = ArtifactKind::parse(&kind_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(ArtifactRecord {
         id: r.get(0)?,
@@ -37,7 +48,8 @@ fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Er
         server_rev: r.get::<_, i64>(6)? as u64,
         thread_id: r.get(7)?,
         author: r.get(8)?,
-        via: r.get(9)?,
+        author_handle: author_name(r.get(13)?, &r.get::<_, String>(12)?, &via),
+        via,
         created_at: r.get::<_, i64>(10)? as u64,
         updated_at: r.get::<_, i64>(11)? as u64,
     })
@@ -315,6 +327,19 @@ impl Store {
         principal: &Principal,
         now: u64,
     ) -> Result<PublishArtifactResult, ArtifactStoreError> {
+        self.publish_from(input, bundle, principal, None, now)
+    }
+
+    /// Publish from one session of a token. `principal` has the rights. `session` is the key of the
+    /// session, which only gives the artifact its name.
+    pub fn publish_from(
+        &mut self,
+        input: PublishArtifactInput,
+        bundle: BundleInput,
+        principal: &Principal,
+        session: Option<&str>,
+        now: u64,
+    ) -> Result<PublishArtifactResult, ArtifactStoreError> {
         let (author, via) = principal_identity(principal)?;
         if input.title.trim().is_empty() || input.slug.trim().is_empty() {
             return Err(
@@ -379,6 +404,9 @@ impl Store {
             via,
             now,
         )?;
+        if target.next_rev == 1 {
+            tx.execute("UPDATE artifacts SET session = ?2 WHERE id = ?1", params![target.artifact_id, session])?;
+        }
         insert_files(&tx, &target.artifact_id, target.next_rev, &bundle.files, now)?;
         tx.commit()?;
 
@@ -391,6 +419,7 @@ impl Store {
             current_rev: target.next_rev,
             server_rev: target.server_rev,
             thread_id: target.thread_id,
+            author_handle: self.artifact_author_handle(&target.artifact_id)?,
             author: target.owner_author,
             via: target.owner_via,
             created_at: target.created_at,
@@ -416,6 +445,17 @@ impl Store {
             revision,
             warnings,
         })
+    }
+
+    /// The name of the session that published an artifact first.
+    pub fn artifact_author_handle(&self, artifact_id: &str) -> Result<String, ArtifactStoreError> {
+        let name = self.conn.query_row(
+            "SELECT COALESCE(a.session, a.author), a.via, h.handle FROM artifacts a
+             LEFT JOIN handles h ON h.principal_id = COALESCE(a.session, a.author) WHERE a.id = ?1",
+            [artifact_id],
+            |r| Ok(author_name(r.get(2)?, &r.get::<_, String>(0)?, &r.get::<_, String>(1)?)),
+        )?;
+        Ok(name)
     }
 
     pub fn list_artifacts(
