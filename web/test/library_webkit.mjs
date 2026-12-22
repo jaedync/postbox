@@ -109,6 +109,8 @@ for (const size of ['iPhone', 'iPad', 'Mac']) {
     await press(card('Loose page'));
     await reach(`#/artifact/${alone.id}`);
     await page.locator('.standalone-artifact-detail iframe').waitFor();
+    // A phone has no tabs next to a page.
+    if (size !== 'iPhone') await page.locator('button[aria-current="page"]:visible', { hasText: 'Artifacts' }).first().waitFor();
     await page.goBack();
     await reach('#/library');
     await press(card('Harbour plan'));
@@ -120,7 +122,8 @@ for (const size of ['iPhone', 'iPad', 'Mac']) {
     // Below the first answer of the hub.
     await page.locator('.library-end').scrollIntoViewIfNeeded();
     await card('Note 05').waitFor();
-    await card('Note 08').scrollIntoViewIfNeeded();
+    await page.waitForTimeout(300); // The scroll of the driver can go on after its promise.
+    await card('Note 08').evaluate((node) => node.scrollIntoView({ block: 'center' }));
     await page.waitForTimeout(300);
     const top = () => card('Note 08').evaluate((node) => Math.round(node.getBoundingClientRect().top));
     const before = await top();

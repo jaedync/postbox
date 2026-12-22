@@ -2415,10 +2415,13 @@ function showCount(badge, count, context) {
   badge.title = count ? count + ' ' + context : '';
 }
 
+/** The library, or one artifact that has no thread. Both belong to Artifacts in the navigation. */
+const showsOnlyArtifacts = () => state.view.tag === 'Library' || state.view.tag === 'Artifact';
+
 function renderSidebar(counts) {
   const onlinePeers = state.peers.filter(peer => peer.status === 'online').length;
-  const libraryActive = state.view.tag === 'Library';
-  const mailActive = state.view.tag === 'Mail' || state.view.tag === 'Thread' || libraryActive;
+  const artifactsActive = showsOnlyArtifacts();
+  const mailActive = state.view.tag === 'Mail' || state.view.tag === 'Thread' || artifactsActive;
   const agentsActive = state.view.tag === 'Agents';
   for (const [button, active] of [[dom.mailNavBtn, mailActive], [dom.agentsNavBtn, agentsActive]]) {
     button.classList.toggle('is-active', active);
@@ -2445,7 +2448,7 @@ function renderSidebar(counts) {
     const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
     dom.mobileTabBar.hidden = authGate;
     const activeTab = mailActive
-      ? (libraryActive || activeMailFilter(state) === "artifacts" ? "artifacts" : "mail")
+      ? (artifactsActive || activeMailFilter(state) === "artifacts" ? "artifacts" : "mail")
       : agentsActive
         ? "agents"
         : searchActive
@@ -2610,7 +2613,7 @@ function renderMailFilterBar(counts) {
   for (const filter of MAIL_FILTERS) {
     const entry = nodes.pills.get(filter);
     if (!entry) continue;
-    const active = inLibrary ? filter === "artifacts" : inMail && current === filter;
+    const active = showsOnlyArtifacts() ? filter === "artifacts" : inMail && current === filter;
     const count = filter === 'all' || filter === 'trash' ? 0 : counts[filter];
     entry.btn.classList.toggle("is-active", active);
     if (isWideViewport()) entry.btn.setAttribute("aria-current", active ? "page" : "false");
