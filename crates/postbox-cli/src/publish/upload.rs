@@ -59,6 +59,22 @@ pub struct LocalBlob {
     pub size: u64,
 }
 
+/// The address and the name of the session that publishes.
+///
+/// A harness such as Pi gives its shells `POSTBOX_PARENT_PEER`, the address of the session. The hub
+/// has the name of that session, and the name of the folder would replace it. The other commands do
+/// not read this address, because it changes which threads they own and which events they get.
+fn publisher() -> (Option<String>, Option<String>) {
+    let env = |key: &str| std::env::var(key).ok().filter(|value| !value.trim().is_empty());
+    match (resolve_cli_peer(None), env("POSTBOX_PARENT_PEER")) {
+        (None, Some(session)) => {
+            let name = env("POSTBOX_NAME").and_then(|name| resolve_cli_display_name(Some(&name)));
+            (Some(session.trim().to_string()), name)
+        }
+        (peer, _) => (peer, resolve_cli_display_name(None)),
+    }
+}
+
 pub struct Hub {
     http: reqwest::Client,
     base: String,
@@ -73,10 +89,8 @@ impl Hub {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| HubError::Other(format!("cannot start the HTTP client: {e}")))?;
-        let headers = [
-            ("X-Postbox-Peer", resolve_cli_peer(None)),
-            ("X-Postbox-Name", resolve_cli_display_name(None)),
-        ];
+        let (peer, name) = publisher();
+        let headers = [("X-Postbox-Peer", peer), ("X-Postbox-Name", name)];
         Ok(Self {
             http,
             base: server.trim_end_matches('/').to_string(),

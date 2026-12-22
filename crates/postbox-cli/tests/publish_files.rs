@@ -160,6 +160,28 @@ async fn a_page_goes_up_with_its_files_and_an_update_keeps_the_link() {
     assert_eq!(hub.uploads.load(Ordering::SeqCst), uploads, "the hub had all files");
 }
 
+/// A harness gives its shells `POSTBOX_PARENT_PEER`. The hub has the name of that session, so the
+/// name of the folder must not replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_from_the_shell_of_a_session_has_the_name_of_the_session() {
+    let hub = Hub::start(false).await;
+    hub.write("bracket-parts/note.md", "# Bracket");
+    let publish = |env: &[(&str, &str)]| {
+        let mut command = hub.command(&["note.md", "--json"]);
+        command.current_dir(hub.files.path().join("bracket-parts")).envs(env.iter().copied());
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+        made["artifact"]["author_handle"].clone()
+    };
+    let session = "pi-bracket-1a2b@host";
+    assert_eq!(publish(&[("POSTBOX_PEER", session), ("POSTBOX_NAME", "bracket-work")]), "bracket-work");
+    assert_eq!(publish(&[("POSTBOX_PARENT_PEER", session)]), "bracket-work");
+    // An address of the command itself comes first, and a given name still counts.
+    assert_eq!(publish(&[("POSTBOX_PEER", "render@host"), ("POSTBOX_PARENT_PEER", session)]), "bracket-parts");
+    assert_eq!(publish(&[("POSTBOX_PARENT_PEER", session), ("POSTBOX_NAME", "bracket-2")]), "bracket-2");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_or_a_list_becomes_one_artifact() {
     let hub = Hub::start(false).await;
