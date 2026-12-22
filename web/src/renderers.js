@@ -1085,17 +1085,19 @@ function initialValues(fields, draft, previous) {
 }
 
 const FEEDBACK_LIMIT = 4000;
-const NOTES_WORDS = /(^|[^a-z])(notes?|other|else|feedback|comments?|instructions?|tweaks?|additional|extra)([^a-z]|$)/i;
+const NOTES_ID = /^(?:other_|extra_|additional_)?(?:notes?|comments?|feedback|tweaks|instructions)$/i;
+// "Notes", "5. Extra notes (optional)" and "Anything else?", but not "Release notes" or "Other hosts".
+const NOTES_LABEL = /^(?:\d+[.)]\s*)?(?:(?:optional|any|other|extra|additional|further|general)\s+)*(?:notes?|comments?|feedback|tweaks|instructions|anything else)\b/i;
 
 /** True when the agent already asks for free notes, so that the form does not show two boxes for them. */
 function asksForNotes(fields) {
   return (fields || []).some(field => (field.kind ?? field.type) === 'text' && !field.required &&
-    NOTES_WORDS.test(`${field.id} ${field.label}`));
+    (NOTES_ID.test(field.id) || NOTES_LABEL.test(String(field.label || '').trim())));
 }
 
-function addFeedback(form, value, fields) {
+function addFeedback(form, value, hidden) {
   const label = makeEl('label', 'form-feedback');
-  label.hidden = !value && asksForNotes(fields);
+  label.hidden = hidden;
   const title = makeEl('span', 'form-label', 'Additional feedback');
   title.append(makeEl('span', 'optional-label', 'Optional'));
   const area = makeEl('textarea', 'text-area');
@@ -1178,7 +1180,9 @@ function keepInputVisible(form, actions) {
 }
 
 function attachSendBar(form, artifact, values, draft, { onSubmit, onCancel }) {
-  const {area: feedback, validate} = addFeedback(form, draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : ''), artifact.fields);
+  const written = draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : '');
+  const boxOpen = draft.boxOpen || Boolean(written) || !asksForNotes(artifact.fields);
+  const {area: feedback, validate} = addFeedback(form, written, !boxOpen);
   const controls = addSendControls(form, artifact.editing && onCancel);
   keepInputVisible(form, controls.actions);
   const { submit, review, override } = controls;
@@ -1189,7 +1193,7 @@ function attachSendBar(form, artifact, values, draft, { onSubmit, onCancel }) {
   };
   const changed = () => {
     if (mode === 'review') changeMode('input');
-    saveDraft(artifact, values, feedback.value);
+    saveDraft(artifact, values, feedback.value, boxOpen);
   };
   form.addEventListener('input', changed);
   // Moving focus to Review commits a textarea change event. Only fresh input

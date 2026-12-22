@@ -178,7 +178,8 @@ test('free feedback stays separate from a named answer in drafts, edits and hist
   const answers = {feedback:'Not ready'};
   saveDraft(request, answers, 'Please retry.');
   assert.equal(draftFor(request).feedback,'Please retry.');
-  assert.equal(draftFor({...request,artifact_rev:4}).feedback,undefined);
+  // The reader sees the text in the box again, and can change it before it goes out.
+  assert.equal(draftFor({...request,artifact_rev:4}).feedback,'Please retry.','a new revision keeps what the reader wrote');
   assert.deepEqual(draftFor(request).values,answers);
   dropDrafts(request.id);
   const raw = {artifact:{id:'a',kind:'form',current_rev:3},revision:{rev:3,payload:request}};

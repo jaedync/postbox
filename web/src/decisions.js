@@ -15,21 +15,23 @@ export function hasDrafts() {
   return drafts.size > 0 || replies.size > 0;
 }
 
-export function saveDraft(form, values, feedback = '') {
+/** `boxOpen` says that the form shows its own box for feedback, also when the reader emptied it. */
+export function saveDraft(form, values, feedback = '', boxOpen = false) {
   if (!form.id) return;
   const fields = new Map(form.fields.map(field => [field.id, JSON.stringify(field)]));
-  drafts.set(form.id, { fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback });
+  drafts.set(form.id, { fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
 }
 
 export function draftFor(form) {
   const saved = drafts.get(form.id);
   if (!saved) return { changed: false, values: {} };
   const changed = saved.revision !== revisionOf(form) || saved.version !== form.server_rev;
-  if (!changed) return { changed, values: { ...saved.values }, feedback: saved.feedback };
+  const { feedback, boxOpen } = saved;
+  if (!changed) return { changed, values: { ...saved.values }, feedback, boxOpen };
   const retained = form.fields.filter(field =>
     kindOf(field) !== 'confirm' && Object.hasOwn(saved.values, field.id) &&
     saved.fields.get(field.id) === JSON.stringify(field));
-  return { changed, values: Object.fromEntries(retained.map(field => [field.id, saved.values[field.id]])) };
+  return { changed, values: Object.fromEntries(retained.map(field => [field.id, saved.values[field.id]])), feedback, boxOpen };
 }
 
 // An override is a separate action. Repeating Submit or typing in the form cannot authorize one.

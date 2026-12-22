@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { dropDrafts, saveDraft } from "../src/decisions.js";
 import { readFileSync } from "node:fs";
 
 import {
@@ -235,14 +236,23 @@ test("renderFormArtifact leaves the delivery state to the header, and shows one 
     assert.equal(notesBoxes([]), 1);
     for (const own of [
       field("notes", "Other instructions (optional)"), field("detail", "Comments or request for more detail"),
-      field("q5", "Anything else?"), field("q10_other", "10. What to keep out?"), field("direct_target", "SSH target or extra instructions"),
+      field("q5", "Anything else?"), field("q10_other", "10. Anything else to add or keep out?"), field("tweaks", "Optional copy or layout tweaks"),
+      field("q7", "Extra notes or requests"), field("q8", "5. Notes (optional)"),
     ]) assert.equal(notesBoxes([own]), 0, own.label);
     for (const specific of [
-      field("topic", "Topic of the blog post"), field("role", "Your role in the brother-in-law study"), field("notes", "Release notes", true),
+      field("topic", "Topic of the blog post"), field("hosts", "Other hosts to include"), field("more", "Extra packages"),
+      field("reviewers", "Additional reviewers"), field("q2", "Release notes"), field("target_other", "Another target"), field("role", "Your role in the brother-in-law study"), field("notes", "Release notes", true),
       { ...field("notes", "Notes?"), kind: "choice", options: ["Yes", "No"] },
     ]) assert.equal(notesBoxes([specific]), 1, specific.label);
     // Text that the reader already sent in the box stays there to edit.
     assert.equal(notesBoxes([field("notes", "Notes")], { editing: true, feedback: "Use 0.5" }), 1);
+    // A box that the reader empties stays while they work in it.
+    const working = { ...formArt, id: "art-form-working", fields: [...formArt.fields, field("notes", "Notes")] };
+    for (const [open, count] of [[true, 1], [false, 0]]) {
+      saveDraft(working, {}, "", open);
+      assert.equal(walk(renderFormArtifact(working)).filter((n) => n.className === "form-feedback" && !n.hidden).length, count);
+    }
+    dropDrafts(working.id);
     const tags = (label) => walk(renderFormArtifact({ ...formArt, fields: [field("notes", label)] })).filter((n) => n.className === "optional-label" ).length;
     assert.equal(tags("Notes") - tags("Optional notes or instructions"), 1, "the label already says optional");
   } finally {
