@@ -213,6 +213,19 @@ pub fn parse_unified_diff(input: &str) -> Result<DiffDocument, ArtifactError> {
     Ok(DiffDocument { files })
 }
 
+/// The first hunk of the first file, read from the start of a diff. A cut diff still gives it.
+pub fn first_hunk(input: &str) -> Option<DiffHunk> {
+    let lines: Vec<&str> = input.lines().collect();
+    let header = lines
+        .windows(2)
+        .position(|pair| pair[0].starts_with("--- ") && pair[1].starts_with("+++ "))?;
+    let mut i = header + 2;
+    if !lines.get(i)?.starts_with("@@ ") {
+        return None;
+    }
+    parse_single_hunk(&lines, &mut i, 0, 0).ok()
+}
+
 fn parse_single_hunk(
     lines: &[&str],
     idx: &mut usize,

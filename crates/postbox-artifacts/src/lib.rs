@@ -10,6 +10,7 @@
 //! - Unified and side-by-side diff parser with closed hunk review state (`diff`)
 //! - Image galleries with closed human-only decisions and automatic pagination (`gallery`)
 //! - Validated Dashboard, Motion, and Link-Preview Card models (`structured`)
+//! - Short plain-text previews for the library list (`preview`)
 
 pub mod bundle;
 pub mod diff;
@@ -20,6 +21,7 @@ pub mod gallery;
 pub mod html;
 pub mod markdown;
 mod media;
+pub mod preview;
 pub mod scanner;
 pub mod structured;
 
