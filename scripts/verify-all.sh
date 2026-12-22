@@ -91,7 +91,13 @@ step "5/8 Web PWA unit tests"
 node --test web/test/*.test.mjs
 
 step "6/8 Pi package tests"
-node --test pi/test/*.test.mjs
+# This file measures the time of a request, so it runs alone. The other files would be its load.
+pi_timed=pi/test/live_daemon.test.mjs
+[[ -f "$pi_timed" ]] || { echo "verify-all error: ${pi_timed} is missing" >&2; exit 1; }
+pi_tests=()
+for file in pi/test/*.test.mjs; do [[ "$file" == "$pi_timed" ]] || pi_tests+=("$file"); done
+node --test "${pi_tests[@]}"
+node --test "$pi_timed"
 
 step "7/8 Claude Code, Antigravity, and Codex plugin tests"
 for plugin in antigravity codex; do
