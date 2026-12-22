@@ -117,10 +117,8 @@ impl std::fmt::Display for LibraryCursor {
 /// One request for a page of the library.
 #[derive(Debug, Clone, Default)]
 pub struct LibraryQuery {
-    pub include_private: bool,
-    /// Lower-case words. Each must be in the title, or in the author name when `match_author` is set.
+    /// Lower-case words. Each must be in the title or in the author name.
     pub words: Vec<String>,
-    pub match_author: bool,
     pub library_type: Option<LibraryType>,
     pub before: Option<LibraryCursor>,
     pub limit: usize,
@@ -173,15 +171,14 @@ const SCAN_SQL: &str = "SELECT a.id, a.updated_at,
                 WHERE f.artifact_id = artifacts.id AND f.rev = artifacts.current_rev AND f.path != '~poster') AS bundle
            FROM artifacts) a
      LEFT JOIN handles h ON h.principal_id = COALESCE(a.session, a.author)
-     WHERE a.trashed_at IS NULL AND (?1 OR a.private = 0)
+     LEFT JOIN threads t ON t.id = a.thread_id
+     WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
      ORDER BY a.updated_at DESC, a.id DESC";
 
-fn matches(query: &LibraryQuery, title: &str, author: Option<&str>) -> bool {
+fn matches(query: &LibraryQuery, title: &str, author: &str) -> bool {
     let title = title.to_lowercase();
-    let author = author.map(str::to_lowercase);
-    query.words.iter().all(|word| {
-        title.contains(word.as_str()) || author.as_deref().is_some_and(|a| a.contains(word.as_str()))
-    })
+    let author = author.to_lowercase();
+    query.words.iter().all(|word| title.contains(word.as_str()) || author.contains(word.as_str()))
 }
 
 fn scan_row(query: &LibraryQuery, r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Entry>> {
@@ -189,12 +186,8 @@ fn scan_row(query: &LibraryQuery, r: &rusqlite::Row<'_>) -> rusqlite::Result<Opt
     let kind = ArtifactKind::parse(&kind).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let library_type = LibraryType::of(kind, r.get::<_, Option<String>>(3)?.as_deref());
     if !query.words.is_empty() {
-        let author = if query.match_author {
-            Some(author_name(r.get(7)?, &r.get::<_, String>(6)?, &r.get::<_, String>(5)?))
-        } else {
-            None
-        };
-        if !matches(query, &r.get::<_, String>(4)?, author.as_deref()) {
+        let author = author_name(r.get(7)?, &r.get::<_, String>(6)?, &r.get::<_, String>(5)?);
+        if !matches(query, &r.get::<_, String>(4)?, &author) {
             return Ok(None);
         }
     }
@@ -203,11 +196,11 @@ fn scan_row(query: &LibraryQuery, r: &rusqlite::Row<'_>) -> rusqlite::Result<Opt
 }
 
 impl Store {
-    /// One page of the library, and the count of each type. Private items count only
-    /// for a caller that may see them.
+    /// One page of the library, and the count of each type. It has the private items too,
+    /// and not the artifact of a thread in the trash.
     pub fn library(&self, query: &LibraryQuery) -> Result<LibraryPage, ArtifactStoreError> {
         let mut stmt = self.conn.prepare_cached(SCAN_SQL)?;
-        let mut rows = stmt.query([query.include_private])?;
+        let mut rows = stmt.query([])?;
         let (mut all, mut counts) = (0, BTreeMap::new());
         let (mut page, mut next) = (Vec::new(), None);
         while let Some(row) = rows.next()? {

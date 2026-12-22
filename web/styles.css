@@ -1088,8 +1088,8 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 .library-status[hidden] { display: none; }
 .library-end { height: 1px; }
 
-.card { display: flex; flex-direction: column; min-width: 0; color: var(--fg); text-decoration: none; content-visibility: auto; contain-intrinsic-size: auto 240px; padding: 8px; margin: -8px; } /* The space keeps the shadow: content-visibility clips at the edge. */
-.card-view { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-sheet); transition: box-shadow 160ms var(--ease); }
+.card { display: flex; flex-direction: column; min-width: 0; color: var(--fg); text-decoration: none; }
+.card-view { position: relative; aspect-ratio: 4 / 3; contain: strict; overflow: hidden; border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-sheet); transition: box-shadow 160ms var(--ease); }
 .card:hover .card-view { box-shadow: 0 0 0 1px var(--line-strong), 0 6px 18px rgb(20 31 48 / 0.12); }
 .card:focus-visible { outline: none; }
 .card:focus-visible .card-view { outline: 2px solid var(--accent); outline-offset: 2px; }

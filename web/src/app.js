@@ -1360,6 +1360,7 @@ function dispatch(action) {
     if (pendingDeepLink || postLink.tag === 'Waiting') state = reduce(state, { type: 'LINK_STARTED' });
   }
   if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer && viewerChanged(prev.viewer, state.viewer))) {
+    library = null;
     profilePhotos?.clear();
     dropDrafts();
     forumDelivery?.clear();
@@ -5559,8 +5560,7 @@ function renderLibraryView() {
   library ??= createLibrary({ load: (query) => api.listLibrary(query), age: formatAge, onType: (only) => dispatch({ type: "OPEN_LIBRARY", only }) });
   const opened = library.node.parentNode !== dom.mainContent;
   if (opened) dom.mainContent.replaceChildren(library.node);
-  library.show(state.view.type, new Set(state.threads.filter(hasUnreadMail).map(({ id }) => id)));
-  if (opened) void library.refresh();
+  library.show(state.view.type, new Set(state.threads.filter(hasUnreadMail).map(({ id }) => id)), opened);
 }
 
 function render() {

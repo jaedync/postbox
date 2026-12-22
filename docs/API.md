@@ -132,7 +132,7 @@ The answers of `POST /api/artifacts`, `GET /api/artifacts/{id}` and each item of
 
 ### `GET /api/library`
 
-One list of every artifact that the caller can see, also an artifact without a thread. The newest change comes first.
+One list of every artifact for a signed-in caller, also an artifact without a thread. The newest change comes first.
 
 | Parameter | Value |
 |---|---|
@@ -160,8 +160,8 @@ A bad value gives `400` with `error`.
   The roles are `h`, `p`, `li`, `code`, `q` and `tr` (cells joined with ` | `) for documents and tables,
   `q` and `o` for the fields and options of a form, `add`, `del` and `ctx` for the first hunk of a diff,
   and `m` (label, tab, value) for the metrics of a dashboard. Pages, images, video, audio, models and PDF files have none.
-- A caller without a token sees only public items, in the list, the counts and the matches of `q`. Its `q` does not search author names, because it does not see them.
-- Trashed artifacts are not in the list.
+- The list needs a token, because the previews show the content of private artifacts. Without one the answer is `401`.
+- An artifact in the trash, or of a thread in the trash, is not in the list.
 
 ### `GET /a/{link}/{path}`
 

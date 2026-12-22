@@ -23,8 +23,7 @@ const MAX_DEVICE_TTL_SECS: u64 = 900;
 const MAX_PENDING_DEVICE_SESSIONS: usize = 1024;
 
 fn is_public_artifact_get(path: &str) -> bool {
-    // The library has the rights of the artifact list: a caller without a token sees public items.
-    if path == "/api/artifacts" || path == "/api/library" {
+    if path == "/api/artifacts" {
         return true;
     }
     let Some(rest) = path.strip_prefix("/api/artifacts/") else {

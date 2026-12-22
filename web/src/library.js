@@ -4,6 +4,7 @@ import { LIBRARY_TYPES } from './state.js';
 import { ICONS, el, icon } from './viewers.js';
 
 const TYPE_LABELS = { document: 'Documents', page: 'Pages', form: 'Forms', image: 'Images', video: 'Videos', audio: 'Audio', model: '3D', data: 'Data', diff: 'Changes', other: 'Other' };
+const EMPTY_TEXT = { document: 'No documents yet.', page: 'No pages yet.', form: 'No forms yet.', image: 'No images yet.', video: 'No videos yet.', audio: 'No audio yet.', model: 'No 3D models yet.', data: 'No data files yet.', diff: 'No changes yet.', other: 'No other files yet.' };
 const TYPE_ICONS = {
   document: ICONS.markdown, page: ICONS.page, image: ICONS.image, video: ICONS.video, audio: ICONS.audio, model: ICONS.model, data: ICONS.table, other: ICONS.download,
   form: ['M3.5 3.5h13v13h-13z', 'M6.4 7.4l1 1 1.8-2', 'M11.4 7.4h2.6', 'M6.4 12.4l1 1 1.8-2', 'M11.4 12.4h2.6'],
@@ -43,7 +44,8 @@ const isBefore = (a, b) => a.updated_at < b.updated_at || a.updated_at === b.upd
 
 /** A fresh first page replaces the newest items. The older ones that the reader loaded stay. */
 export function mergeFirstPage(items, first, more) {
-  if (!more || !first.length) return first;
+  // When the page does not reach the items, others can lie between them.
+  if (!more || !first.length || !items.length || isBefore(items[0], first.at(-1))) return first;
   const known = new Set(first.map(({ id }) => id));
   return [...first, ...items.filter((item) => !known.has(item.id) && isBefore(item, first.at(-1)))];
 }
@@ -147,19 +149,24 @@ export function createLibrary({ load, onType, age }) {
   find.setAttribute('aria-label', 'Filter by title or agent');
   const status = el('p', 'library-status');
   status.setAttribute('role', 'status');
+  const statusText = el('span'), again = el('button', 'btn btn-secondary', 'Try again');
+  again.type = 'button';
+  again.addEventListener('click', () => void ask(failed));
+  status.append(statusText, again);
   bar.append(chips, find);
   node.append(bar, results, status, end);
 
-  let type = null, items = [], counts = {}, next = null, phase = 'idle', asked = 0, unread = new Set(), typing = null;
+  let type = null, items = [], counts = {}, next = null, phase = 'idle', asked = 0, failed = null, unread = new Set(), typing = null;
   const cards = new Map(), chipNodes = new Map();
   const nearby = new IntersectionObserver((entries) => {
     for (const { target, isIntersecting } of entries) cards.get(target.dataset.artifact)?.near(isIntersecting);
   }, { rootMargin: '300px' });
   const last = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) void more(); }, { rootMargin: '800px' });
-  const sizes = new ResizeObserver(() => {
+  // A style that changes in the callback itself makes WebKit report a loop.
+  const sizes = new ResizeObserver(() => requestAnimationFrame(() => {
     const width = results.querySelector('.card-view')?.clientWidth;
     if (width) node.style.setProperty('--page-scale', String(width / PAGE_WIDTH));
-  });
+  }));
   last.observe(end);
   sizes.observe(results);
 
@@ -207,14 +214,11 @@ export function createLibrary({ load, onType, age }) {
     sections.forEach((section, at) => { if (results.children[at] !== section) results.append(section); });
     while (results.children.length > sections.length) results.lastChild.remove();
     node.setAttribute('aria-busy', String(phase === 'loading'));
-    status.replaceChildren();
-    if (phase === 'failed') {
-      const again = el('button', 'btn btn-secondary', 'Try again');
-      again.type = 'button';
-      again.addEventListener('click', () => void (items.length ? more() : refresh()));
-      status.append('The artifacts did not load.', again);
-    } else if (!items.length && phase === 'ready') status.textContent = words() ? `Nothing matches “${words()}”.` : 'No artifacts yet.';
-    status.hidden = !status.childNodes.length;
+    const empty = words() ? `Nothing matches “${words()}”.` : EMPTY_TEXT[type] || 'No artifacts yet.';
+    const says = phase === 'failed' ? 'The artifacts did not load.' : phase === 'ready' && !items.length ? empty : '';
+    if (statusText.textContent !== says) statusText.textContent = says;
+    again.hidden = phase !== 'failed';
+    status.hidden = !says;
   }
 
   async function ask(before) {
@@ -234,6 +238,7 @@ export function createLibrary({ load, onType, age }) {
       if (order !== asked) return;
       console.warn('Could not load the library.', error?.name);
       phase = 'failed';
+      failed = before;
     }
     render();
     // The end can still be on screen after a short page.
@@ -255,9 +260,12 @@ export function createLibrary({ load, onType, age }) {
   return {
     node,
     refresh,
-    show(wanted, unreadThreads) {
+    /** `opened`: the view was not on the screen, so its items can be old. */
+    show(wanted, unreadThreads, opened) {
       unread = unreadThreads;
-      if (wanted !== type || phase === 'idle') { type = wanted; restart(); } else render();
+      if (wanted !== type || phase === 'idle') { type = wanted; restart(); return; }
+      render();
+      if (opened) void refresh();
     }
   };
 }

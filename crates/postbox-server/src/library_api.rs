@@ -1,4 +1,4 @@
-//! `GET /api/library`: one list of every artifact that the caller may see, with its type,
+//! `GET /api/library`: one list of every artifact for a signed-in caller, with its type,
 //! the count of each type, and a short preview of the content.
 
 use std::io::Read;
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::artifact_files::view::records_with_views;
 use crate::artifacts_api::{
-    auth_principal, err_json, hide_session, lock_store, map_artifact_err, map_view_err, ApiError,
+    auth_principal, err_json, lock_store, map_artifact_err, map_view_err, ApiError,
 };
 use crate::blobs::BlobStore;
 use crate::AppState;
@@ -46,7 +46,7 @@ fn bad(message: &str) -> ApiError {
     err_json(StatusCode::BAD_REQUEST, message)
 }
 
-fn parse_query(params: LibraryParams, principal: &Principal) -> Result<LibraryQuery, ApiError> {
+fn parse_query(params: LibraryParams) -> Result<LibraryQuery, ApiError> {
     let library_type = match params.library_type.as_deref() {
         Some(raw) => Some(LibraryType::parse(raw).ok_or_else(|| {
             bad("type must be one of: document, page, form, image, video, audio, model, data, diff, other")
@@ -72,9 +72,7 @@ fn parse_query(params: LibraryParams, principal: &Principal) -> Result<LibraryQu
             .ok_or_else(|| bad("limit must be a number from 1 to 100"))?,
         None => DEFAULT_LIMIT,
     };
-    let public = matches!(principal, Principal::Public);
-    // A caller without a token does not see author names, so its words cannot find them.
-    Ok(LibraryQuery { include_private: !public, words, match_author: !public, library_type, before, limit })
+    Ok(LibraryQuery { words, library_type, before, limit })
 }
 
 /// Counts of the types that have items, and of all items.
@@ -92,16 +90,18 @@ async fn library(
     headers: HeaderMap,
     params: Result<Query<LibraryParams>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    // The previews show the content of private artifacts, so the list is for signed-in callers.
+    if matches!(auth_principal(&state, &headers)?, Principal::Public) {
+        return Err(err_json(StatusCode::UNAUTHORIZED, "bearer token required"));
+    }
     let Query(params) = params.map_err(|rejection| bad(&rejection.body_text()))?;
-    let principal = auth_principal(&state, &headers)?;
-    let query = parse_query(params, &principal)?;
+    let query = parse_query(params)?;
     let (page, items, sources) = {
         let store = lock_store(&state)?;
         let mut page = store.library(&query).map_err(map_artifact_err)?;
         let mut records = Vec::with_capacity(page.items.len());
         let mut sources = Vec::with_capacity(page.items.len());
-        for mut item in std::mem::take(&mut page.items) {
-            hide_session(&principal, &mut item.record);
+        for item in std::mem::take(&mut page.items) {
             sources.push((item.library_type, item.record.title.clone(), item.source));
             records.push(item.record);
         }

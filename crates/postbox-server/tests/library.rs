@@ -145,18 +145,28 @@ async fn library_pages_walk_every_item_once_when_timestamps_are_equal() {
 }
 
 #[tokio::test]
-async fn library_hides_private_and_trashed_items() {
+async fn library_needs_a_token_and_hides_trashed_items() {
     let hub = Hub::new();
     markdown(&hub, "Open plan", false).await;
     markdown(&hub, "Secret plan", true).await;
     let gone = markdown(&hub, "Old plan", false).await;
     hub.api("POST", &format!("/api/artifacts/{gone}/trash"), &hub.human, "").await;
-    let public = library_json(&hub, "?q=plan", None).await;
-    assert_eq!((titles(&public), &public["counts"]), (vec!["Open plan".to_string()], &json!({ "all": 1, "document": 1 })));
-    assert!(public["items"][0].get("author_handle").is_none());
-    assert_eq!(library_json(&hub, "?q=secret", None).await["counts"], json!({ "all": 0 }));
+    let refused = library(&hub, "", None).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert!(!String::from_utf8_lossy(&refused.bytes).contains("plan"));
     let human = library_json(&hub, "", Some(&hub.human)).await;
     assert_eq!(titles(&human), vec!["Secret plan", "Open plan"]);
+    assert_eq!(human["counts"], json!({ "all": 2, "document": 2 }));
+
+    let reported = post(&hub, json!({ "kind": "markdown", "title": "Report", "body": "Text", "create_thread": true })).await;
+    let thread = reported["thread_id"].as_str().unwrap().to_string();
+    let all = library_json(&hub, "", Some(&hub.human)).await;
+    assert_eq!(all["counts"]["all"], 3);
+    hub.api("POST", &format!("/api/threads/{thread}/trash"), &hub.human, "").await;
+    let without = library_json(&hub, "", Some(&hub.human)).await;
+    assert_eq!(titles(&without), vec!["Secret plan", "Open plan"], "the trash holds the thread and its artifact");
+    hub.api("POST", &format!("/api/threads/{thread}/restore"), &hub.human, "").await;
+    assert_eq!(library_json(&hub, "", Some(&hub.human)).await["counts"]["all"], 3);
 }
 
 #[tokio::test]

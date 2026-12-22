@@ -26,10 +26,11 @@ test('a fresh first page keeps the older items and drops what is gone', () => {
   const item = (id, updated_at, title = id) => ({ id, updated_at, title });
   const old = [item('d', 40), item('c', 30), item('b', 20), item('a', 10)];
   // e is new, and c changed and moved up.
-  const first = [item('c', 60, 'c2'), item('e', 50)];
-  assert.deepEqual(mergeFirstPage(old, first, '50.e').map(({ title }) => title), ['c2', 'e', 'd', 'b', 'a']);
+  const first = [item('c', 60, 'c2'), item('e', 50), item('d', 40)];
+  assert.deepEqual(mergeFirstPage(old, first, '40.d').map(({ title }) => title), ['c2', 'e', 'd', 'b', 'a']);
   assert.deepEqual(mergeFirstPage(old, [item('d', 40), item('b', 20)], '20.b').map(({ id }) => id), ['d', 'b', 'a'], 'c is gone from the page that held it');
   assert.deepEqual(mergeFirstPage(old, first, null), first, 'a first page that is also the last one is all');
+  assert.deepEqual(mergeFirstPage([item('b', 20), item('a', 10)], [item('z', 90), item('y', 80)], '80.y').map(({ id }) => id), ['z', 'y'], 'items can be missing between the page and the older ones');
   assert.deepEqual(mergeFirstPage([item('b', 20), item('a', 20)], [item('c', 20), item('b', 20)], '20.b').map(({ id }) => id), ['c', 'b', 'a']);
 });
 
