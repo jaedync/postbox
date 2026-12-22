@@ -293,8 +293,13 @@ fn playwright_home() -> Option<PathBuf> {
 }
 
 fn checked(hub: &Hub, home: &Path, args: &[&str]) -> Output {
-    let out = hub.command(args).env("HOME", home).output().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let out = hub.command(args).env("HOME", home).env("TMPDIR", temp.path()).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+    // A browser process that outlives the command writes its profile again.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let left: Vec<_> = std::fs::read_dir(temp.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "the check of {args:?} left {left:?}");
     out
 }
 

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use command_fds::{CommandFdExt, FdMapping};
+use rustix::process::{kill_process_group, test_kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -19,6 +20,11 @@ const SETTLE: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(150);
 /// Time for the page itself. The rest of the limit is for the start and the screenshot.
 const READY_LIMIT: Duration = Duration::from_secs(10);
+/// Time for the browser to close itself.
+const CLOSE_LIMIT: Duration = Duration::from_secs(2);
+/// Time for its last helper process to end. In a container whose first process collects no ended
+/// processes, the group never empties, so keep this short.
+const GROUP_LIMIT: Duration = Duration::from_millis(500);
 const MAX_PROBLEMS: usize = 8;
 const MAX_PROBLEM_CHARS: usize = 300;
 
@@ -211,6 +217,39 @@ impl Pipe {
     }
 }
 
+/// True when the last process of the group ended in time.
+async fn group_ended(group: Pid) -> bool {
+    let end = tokio::time::Instant::now() + GROUP_LIMIT;
+    while test_kill_process_group(group).is_ok() {
+        if tokio::time::Instant::now() > end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+/// End the browser and all its processes. One that lives on would write the deleted profile again.
+async fn close(child: &mut tokio::process::Child, pipe: &mut Pipe) -> io::Result<()> {
+    let Some(group) = child.id().and_then(|id| Pid::from_raw(id.cast_signed())) else {
+        return Ok(());
+    };
+    pipe.session = None;
+    let by_itself = async {
+        // The answer can be missing, because the browser is on its way out.
+        let _ = pipe.call("Browser.close", json!({})).await;
+        child.wait().await
+    };
+    if tokio::time::timeout(CLOSE_LIMIT, by_itself).await.is_ok() && group_ended(group).await {
+        return Ok(());
+    }
+    // An error here means that the group ended just now.
+    let _ = kill_process_group(group, Signal::KILL);
+    child.wait().await?;
+    group_ended(group).await;
+    Ok(())
+}
+
 /// Open one page in a new browser with an empty profile. A page that does not answer in time
 /// still gives the problems that came before.
 pub async fn open_page(chromium: &Path, url: &str, ready: Ready, limit: Duration) -> io::Result<PageReport> {
@@ -230,6 +269,7 @@ pub async fn open_page(chromium: &Path, url: &str, ready: Ready, limit: Duration
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true);
     command
         .fd_mappings(vec![
@@ -258,8 +298,7 @@ pub async fn open_page(chromium: &Path, url: &str, ready: Ready, limit: Duration
             Ok(None)
         }
     };
-    // Wait for the end of the browser, so that it cannot write to a deleted profile.
-    child.kill().await?;
+    close(&mut child, &mut pipe).await?;
     Ok(PageReport { screenshot: screenshot?, problems: pipe.problems })
 }
 
