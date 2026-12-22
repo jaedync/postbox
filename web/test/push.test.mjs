@@ -12,7 +12,7 @@ const publicKey = point.toString("base64url");
 const keys = { p256dh: publicKey, auth: Buffer.alloc(16, 5).toString("base64url") };
 const endpoint = "https://push.example/sub";
 
-function worker(windows = []) {
+function worker(windows = [], globals = {}) {
   const listeners = {};
   // A notification with the same tag replaces the earlier notification in the browser.
   const visible = new Map();
@@ -28,7 +28,7 @@ function worker(windows = []) {
       showNotification: async (title, options) => visible.set(options.tag, { title, ...options }),
     },
   };
-  vm.runInNewContext(workerSource, { self, URL });
+  vm.runInNewContext(workerSource, { self, URL, ...globals });
   async function send(type, details = {}) {
     let completion;
     assert.equal(typeof listeners[type], "function", `missing worker listener: ${type}`);
@@ -139,11 +139,21 @@ test("notification click closes the alert and opens a validated thread in a new 
   }
 });
 
-test("worker does not cache authenticated requests, routes or sensitive query strings", () => {
-  const w = worker();
-  for (const path of ["/", "/api/push/subscriptions", "/src/push.js", "/icon.svg?private=1", "/fonts/arbitrary"]) {
-    w.listeners.fetch({ request: { method: "GET", url: origin + path }, respondWith: assert.fail });
-  }
+test("no request of a page goes through the worker", () => {
+  // WebKit waits up to 70 seconds for a worker with a fetch listener that does not answer.
+  assert.equal(worker().listeners.fetch, undefined);
+});
+
+test("a new worker takes over at once and removes the caches of earlier workers", async () => {
+  const names = new Set(["postbox-pwa-v10", "postbox-pwa-v11", "another-cache"]);
+  const calls = [];
+  const w = worker([], { caches: { keys: async () => [...names], delete: async (name) => names.delete(name) } });
+  w.self.skipWaiting = async () => calls.push("skipWaiting");
+  w.self.clients.claim = async () => calls.push("claim");
+  await w.send("install");
+  await w.send("activate");
+  assert.deepEqual(calls, ["skipWaiting", "claim"]);
+  assert.deepEqual([...names], ["another-cache"]);
 });
 
 function element() {
