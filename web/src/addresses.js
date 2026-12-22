@@ -1,6 +1,6 @@
 // Each view has an address, and the address gives the view back. The app writes the address from the
 // state, and Back, Forward, a reload and a link read it.
-import { activeThreadOf, normalizeMailFilter, parseMailHash } from './state.js';
+import { LIBRARY_TYPES, activeThreadOf, normalizeMailFilter, parseMailHash } from './state.js';
 
 const LIST = '';
 /** A colon needs no escape after #, and the address stays readable. Half of a character has no escape at all. */
@@ -22,6 +22,7 @@ export function addressOf(state) {
     case 'Thread': return `#/thread/${view.id}`;
     case 'Artifact': return `#/artifact/${view.id}`;
     case 'Settings': return '#/settings';
+    case 'Library': return view.type ? `#/library/${view.type}` : '#/library';
     case 'Agents': return state.agentsSelectedConversation
       ? `#/agents/${encoded(state.agentsSelectedConversation)}` : '#/agents';
     // Text that the reader still types is not a search yet.
@@ -47,9 +48,10 @@ export function viewOfAddress(hash) {
   if (hash === '' || hash === '#' || hash === '#/') return { tag: 'Mail', filter: 'inbox' };
   const filter = normalizeMailFilter(parseMailHash(hash));
   if (filter) return { tag: 'Mail', filter };
-  const [, name, rest] = /^#\/(agents|search|settings)(?:\/(.*))?$/.exec(hash) || [];
+  const [, name, rest] = /^#\/(agents|library|search|settings)(?:\/(.*))?$/.exec(hash) || [];
   if (!name) return null;
   if (name === 'settings') return rest ? null : { tag: 'Settings' };
+  if (name === 'library') return !rest || LIBRARY_TYPES.includes(rest) ? { tag: 'Library', type: rest || null } : null;
   const text = rest ? decoded(rest) : '';
   if (name === 'search') return text === null || text.length > QUERY_LIMIT ? null : { tag: 'Search', query: text };
   if (text === '') return { tag: 'Agents', conversation: null };

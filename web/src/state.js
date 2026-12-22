@@ -4,6 +4,8 @@
 
 import { validLinkId } from './post-links.js';
 
+/** What an artifact is, in the order of the library. The hub uses the same names. */
+export const LIBRARY_TYPES = Object.freeze(['document', 'page', 'form', 'image', 'video', 'audio', 'model', 'data', 'diff', 'other']);
 export const MAIL_FILTERS = Object.freeze(["inbox", "artifacts", "snoozed", "all", "trash"]);
 export const HUMAN_BUCKETS = MAIL_FILTERS;
 export const AGENT_BUCKETS = Object.freeze(["working", "waiting_agent"]);
@@ -580,6 +582,7 @@ function transitionLinkHold(state, action, next) {
     case 'OPEN_PEERS':
     case 'OPEN_SEARCH':
     case 'OPEN_SETTINGS':
+    case 'OPEN_LIBRARY':
     case 'NAVIGATE_BUCKET':
       if (next.view === state.view) return hold;
       // A pending link that loses its view chooses nothing. Back from an opened link
@@ -1177,10 +1180,13 @@ function reduceWorkspace(state, action) {
       return { ...state, view, lastSearch: view };
     }
 
+    case "OPEN_LIBRARY":
     case "OPEN_SETTINGS": {
+      const type = LIBRARY_TYPES.includes(action.only) ? action.only : null;
+      if (action.type === "OPEN_LIBRARY" && state.view.tag === "Library" && state.view.type === type) return state;
       return {
         ...state,
-        view: { tag: "Settings" },
+        view: action.type === "OPEN_LIBRARY" ? { tag: "Library", type } : { tag: "Settings" },
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         drawerOpen: false,
         palette: { tag: "Closed" },

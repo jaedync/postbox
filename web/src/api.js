@@ -1,6 +1,7 @@
 // Postbox HTTP + SSE API client with deterministic ?demo=1 fixture mode.
 
 import { missingAnswers } from './decisions.js';
+import { demoLibrary, previewOf, typeOf } from './demo-library.js';
 
 const TOKEN_STORAGE_KEY = "postbox_api_token";
 
@@ -1199,6 +1200,13 @@ export function createApiClient({
         }
         return { artifacts: structuredClone(items) };
       },
+      async listLibrary(query) {
+        const items = db.threads.filter((t) => t.artifact).map(({ id, slug, title, updated_at, artifact }) => ({
+          id: artifact.id, slug, title, thread_id: id, kind: artifact.kind, type: typeOf(artifact.kind), current_rev: artifact.artifact_rev ?? 1, updated_at,
+          author_handle: 'agent', preview: previewOf({ ...artifact, title, text: artifact.markdown, files: [artifact] }),
+        }));
+        return structuredClone(demoLibrary(items, query));
+      },
       async getArtifact(artifactId) {
         const t = findThreadByArtifact(artifactId);
         if (t?.artifact) return structuredClone({ ...t.artifact, thread_id: t.id });
@@ -1765,6 +1773,10 @@ export function createApiClient({
       if (params?.limit != null) qs.set("limit", String(params.limit));
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       return requestJson(`/api/artifacts${suffix}`);
+    },
+    async listLibrary({ type, q, before } = {}) {
+      const query = new URLSearchParams(Object.entries({ type, q, before }).filter(([, value]) => value));
+      return requestJson(`/api/library${query.size ? `?${query}` : ''}`);
     },
     async getArtifact(artifactId, rev) {
       return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}${rev ? `?rev=${Number(rev)}` : ''}`);

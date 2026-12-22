@@ -60,6 +60,8 @@ const SRC_PROFILE_POPOVER_JS: &str = include_str!("../../../web/src/profile-popo
 const SRC_UI_VERSION_JS: &str = include_str!("../../../web/src/ui-version.js");
 const SRC_OVERLAY_JS: &str = include_str!("../../../web/src/overlay.js");
 const SRC_ADDRESSES_JS: &str = include_str!("../../../web/src/addresses.js");
+const SRC_LIBRARY_JS: &str = include_str!("../../../web/src/library.js");
+const SRC_DEMO_LIBRARY_JS: &str = include_str!("../../../web/src/demo-library.js");
 const SRC_LAYERS_JS: &str = include_str!("../../../web/src/layers.js");
 const SRC_LIGHTBOX_JS: &str = include_str!("../../../web/src/lightbox.js");
 const SRC_FILE_TEXT_JS: &str = include_str!("../../../web/src/file-text.js");
@@ -394,6 +396,8 @@ async fn src_js(
         "ui-version.js" => SRC_UI_VERSION_JS,
         "overlay.js" => SRC_OVERLAY_JS,
         "addresses.js" => SRC_ADDRESSES_JS,
+        "library.js" => SRC_LIBRARY_JS,
+        "demo-library.js" => SRC_DEMO_LIBRARY_JS,
         "layers.js" => SRC_LAYERS_JS,
         "lightbox.js" => SRC_LIGHTBOX_JS,
         "file-text.js" => SRC_FILE_TEXT_JS,

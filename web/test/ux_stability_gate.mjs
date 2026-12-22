@@ -23,6 +23,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyWorkspaceCsp } from './workspace_csp.mjs';
 import { serveFiles } from './file_routes.mjs';
+import { demoLibrary, previewOf, typeOf } from '../src/demo-library.js';
 import { cancelledFetch } from './webkit-errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -461,6 +462,16 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
           res.writeHead(200, { "Content-Type": "image/webp", "Cache-Control": "no-store" });
           res.end(FIXTURE_WEBP);
         }, 350);
+        return;
+      }
+
+      if (pathname === "/api/library") {
+        const items = Object.values(data.artifacts).map(({ artifact, revision = {}, view }) => ({
+          ...artifact, view, type: typeOf(artifact.kind, view),
+          preview: previewOf({ kind: artifact.kind, title: artifact.title, text: revision.body_text, ...revision.payload }),
+        }));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(demoLibrary(items, Object.fromEntries(reqUrl.searchParams))));
         return;
       }
 

@@ -93,6 +93,7 @@ import {
 import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
 import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
+import { createLibrary } from './library.js';
 import { closeLightbox } from './lightbox.js';
 import { closeOverlay, openMenu } from './overlay.js';
 import { STAGE_ICONS, createStage, isFullKey, isStageArtifact } from './stage.js';
@@ -101,6 +102,7 @@ import { ICONS, icon } from './viewers.js';
 const THEME_STORAGE_KEY = "postbox_theme";
 const THEME_PRESET_STORAGE_KEY = "postbox_theme_preset";
 const LIST_WIDTH_STORAGE_KEY = "postbox_list_width";
+const ARTIFACTS_LAYOUT_STORAGE_KEY = "postbox_artifacts_layout";
 const RESIZE_KEY_STEP = 24;
 
 const MAIL_FILTER_LABELS = {
@@ -452,6 +454,7 @@ const USER_NAV_ACTIONS = new Set([
   "OPEN_PEERS",
   "OPEN_SEARCH",
   "OPEN_SETTINGS",
+  "OPEN_LIBRARY",
   "OPEN_THREAD",
   "SELECT_THREAD",
   "MOVE_SELECTION",
@@ -520,7 +523,7 @@ function restoreScroll() {
 }
 for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.addEventListener(type, () => { wantedScroll = null; }, { capture: true, passive: true });
 
-const VIEW_NAMES = { Agents: 'Agents', Search: 'Search', Settings: 'Settings' };
+const VIEW_NAMES = { Agents: 'Agents', Library: 'Artifacts', Search: 'Search', Settings: 'Settings' };
 /** The browser shows this name in its tab, in its history, and on a long press of its Back button. */
 function titleOfView() {
   const { view } = state;
@@ -1254,7 +1257,7 @@ function saveScrollForState(s, next, resized) {
     if (dom.detailPane && !dom.detailPane.hidden) {
       scrollMemory.set(agentsScrollKey(s), dom.detailPane.scrollTop);
     }
-  } else if (s.view.tag === "Settings" || s.view.tag === "Search") {
+  } else if (["Settings", "Search", "Library"].includes(s.view.tag)) {
     if (dom.detailPane && !dom.detailPane.hidden) {
       scrollMemory.set(s.view.tag.toLowerCase(), dom.detailPane.scrollTop);
     }
@@ -1323,7 +1326,7 @@ function dispatch(action) {
       pendingScrollRestore = { target: "list", key: `mail-list:${next.view.filter}` };
     } else if (next.view.tag === "Agents") {
       pendingScrollRestore = { target: "detail", key: agentsScrollKey(next) };
-    } else if (next.view.tag === "Settings" || next.view.tag === "Search") {
+    } else if (["Settings", "Search", "Library"].includes(next.view.tag)) {
       pendingScrollRestore = { target: "detail", key: next.view.tag.toLowerCase() };
     } else {
       pendingScrollRestore = null;
@@ -2306,6 +2309,7 @@ function scheduleSseRefresh(needsActivity) {
     sseRefreshNeedsActivity = false;
     void refreshThreads({ withFleet: !includeActivity });
     void refreshOpenFile();
+    if (state.view.tag === "Library") void library?.refresh();
     if (includeActivity) {
       void refreshPeers();
       void refreshActivity();
@@ -2412,7 +2416,8 @@ function showCount(badge, count, context) {
 
 function renderSidebar(counts) {
   const onlinePeers = state.peers.filter(peer => peer.status === 'online').length;
-  const mailActive = state.view.tag === 'Mail' || state.view.tag === 'Thread';
+  const libraryActive = state.view.tag === 'Library';
+  const mailActive = state.view.tag === 'Mail' || state.view.tag === 'Thread' || libraryActive;
   const agentsActive = state.view.tag === 'Agents';
   for (const [button, active] of [[dom.mailNavBtn, mailActive], [dom.agentsNavBtn, agentsActive]]) {
     button.classList.toggle('is-active', active);
@@ -2439,7 +2444,7 @@ function renderSidebar(counts) {
     const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
     dom.mobileTabBar.hidden = authGate;
     const activeTab = mailActive
-      ? (activeMailFilter(state) === "artifacts" ? "artifacts" : "mail")
+      ? (libraryActive || activeMailFilter(state) === "artifacts" ? "artifacts" : "mail")
       : agentsActive
         ? "agents"
         : searchActive
@@ -2514,7 +2519,7 @@ function ensureMailFilterBarNodes() {
     const countSpan = el("span", "mail-filter-count");
     countSpan.hidden = true;
     btn.append(icon(...MAIL_FILTER_ICONS[filter]), labelSpan, countSpan);
-    btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter }));
+    btn.addEventListener("click", () => (filter === "artifacts" ? openArtifacts() : dispatch({ type: "NAVIGATE_MAIL", filter })));
     tabsWrap.append(btn);
     pills.set(filter, { btn, countSpan });
   }
@@ -2527,9 +2532,32 @@ function ensureMailFilterBarNodes() {
       dispatch({ type: "BULK_MODE_ENTER" });
     }
   });
-  dom.topbarRight.prepend(selectToggle);
-  filterBarNodes = { tabsWrap, pills, selectToggle };
+  const layoutToggle = el("button", "btn btn-quiet icon-btn artifacts-layout-btn");
+  layoutToggle.type = "button";
+  layoutToggle.addEventListener("click", () => openArtifacts(state.view.tag === "Library" ? "list" : "grid"));
+  dom.topbarRight.prepend(selectToggle, layoutToggle);
+  filterBarNodes = { tabsWrap, pills, selectToggle, layoutToggle };
   return filterBarNodes;
+}
+
+/** Artifacts have two layouts: the list with its reader, and the grid. The last choice stays. */
+function openArtifacts(layout) {
+  try {
+    if (layout) localStorage.setItem(ARTIFACTS_LAYOUT_STORAGE_KEY, layout);
+    layout ??= localStorage.getItem(ARTIFACTS_LAYOUT_STORAGE_KEY);
+  } catch (error) {
+    console.warn("Could not use the saved layout.", error.name);
+  }
+  dispatch(layout === "grid" ? { type: "OPEN_LIBRARY" } : { type: "NAVIGATE_MAIL", filter: "artifacts" });
+}
+
+function renderLayoutToggle({ layoutToggle }, inLibrary) {
+  layoutToggle.hidden = state.sync.tag === "AuthRequired" || !inLibrary && (state.view.tag !== "Mail" || state.view.filter !== "artifacts" || isBulkSelecting(state));
+  const label = inLibrary ? "Show as list" : "Show as grid";
+  if (layoutToggle.title === label) return;
+  layoutToggle.title = label;
+  layoutToggle.setAttribute("aria-label", label);
+  layoutToggle.replaceChildren(icon(...(inLibrary ? MAIL_FILTER_ICONS.all : KIND_ICONS.gallery)));
 }
 
 // The same nodes serve both layouts, so a filter keeps its focus and its count when the window
@@ -2573,13 +2601,15 @@ function renderMailFilterBar(counts) {
   dom.markArtifactsRead.hidden = !isHumanViewer(state.viewer) || !isMailContext || isSelecting || current !== 'artifacts' || !counts.artifacts;
   syncMarkAllRead();
   nodes.selectToggle.hidden = !isMailContext;
+  const inLibrary = state.view.tag === "Library";
+  renderLayoutToggle(nodes, inLibrary);
   const inMail = isMailContext || state.view.tag === "Thread";
   const list = visibleThreads(state);
 
   for (const filter of MAIL_FILTERS) {
     const entry = nodes.pills.get(filter);
     if (!entry) continue;
-    const active = inMail && current === filter;
+    const active = inLibrary ? filter === "artifacts" : inMail && current === filter;
     const count = filter === 'all' || filter === 'trash' ? 0 : counts[filter];
     entry.btn.classList.toggle("is-active", active);
     if (isWideViewport()) entry.btn.setAttribute("aria-current", active ? "page" : "false");
@@ -2638,6 +2668,8 @@ function renderHeader() {
     nextTitle = "Search";
   } else if (state.view.tag === "Settings") {
     nextTitle = "Settings";
+  } else if (state.view.tag === "Library") {
+    nextTitle = "Artifacts";
   }
   dom.pageTitle.hidden = nextTitle === "";
   dom.pageTitle.classList.toggle('show-mark', state.view.tag === 'Mail' && !authGate);
@@ -5514,13 +5546,30 @@ function renderSettingsView() {
   renderSettingsAdminSlots();
 }
 
+let library = null;
+function renderLibraryView() {
+  dom.workspacePane.classList.remove("is-split", "is-calm");
+  dom.listPane.hidden = true;
+  dom.detailPane.hidden = false;
+  dom.calmMount.hidden = true;
+  dom.calmMount.replaceChildren();
+  dom.mainContent.hidden = false;
+  mountedDetail = null;
+  lastDetailSig = "library";
+  library ??= createLibrary({ load: (query) => api.listLibrary(query), age: formatAge, onType: (only) => dispatch({ type: "OPEN_LIBRARY", only }) });
+  const opened = library.node.parentNode !== dom.mainContent;
+  if (opened) dom.mainContent.replaceChildren(library.node);
+  library.show(state.view.type, new Set(state.threads.filter(hasUnreadMail).map(({ id }) => id)));
+  if (opened) void library.refresh();
+}
+
 function render() {
   const counts = mailFilterCounts(state.threads, state.trashedThreads, state.artifactReads);
   renderSidebar(counts);
   renderHeader();
   renderMailFilterBar(counts);
 
-  const wideStage = state.view.tag === "Agents" && state.sync.tag !== "AuthRequired";
+  const wideStage = (state.view.tag === "Agents" || state.view.tag === "Library") && state.sync.tag !== "AuthRequired";
   dom.mainContent.classList.toggle("is-wide-stage", wideStage);
 
   if (state.sync.tag === "AuthRequired" && state.view.tag !== "Settings") {
@@ -5540,6 +5589,8 @@ function render() {
     renderSearchView();
   } else if (state.view.tag === "Settings") {
     renderSettingsView();
+  } else if (state.view.tag === "Library") {
+    renderLibraryView();
   }
   placeThreadCommands();
   dropHiddenStage();
@@ -5631,7 +5682,7 @@ dom.mobileTabBar?.addEventListener("click", (e) => {
   if (tab === "mail") {
     dispatch({ type: "NAVIGATE_MAIL", filter: state.lastMailFilter && state.lastMailFilter !== "artifacts" ? state.lastMailFilter : "inbox" });
   } else if (tab === "artifacts") {
-    dispatch({ type: "NAVIGATE_MAIL", filter: "artifacts" });
+    openArtifacts();
   } else if (tab === "agents") {
     dispatch({ type: "OPEN_AGENTS" });
   } else if (tab === "search") {
@@ -5845,6 +5896,7 @@ function routeAddress() {
   const to = viewOfAddress(hash);
   switch (to?.tag) {
     case 'Settings': return dispatch({ type: 'OPEN_SETTINGS', fromHistory: true });
+    case 'Library': return dispatch({ type: 'OPEN_LIBRARY', only: to.type, fromHistory: true });
     case 'Agents': return routeAgents(to.conversation);
     case 'Search': return routeSearch(to.query);
     case 'Mail': {
@@ -5951,6 +6003,6 @@ else render();
 // A direct attachment link does not depend on the first page of thread summaries.
 if (pendingDeepLink && pendingDeepLink.kind !== 'thread') void applyPendingDeepLink();
 // A reload of Settings, Agents or Search stays there.
-else if (!pendingDeepLink && postLink.tag === 'Idle' && ['Settings', 'Agents', 'Search'].includes(viewOfAddress(window.location.hash)?.tag)) routeAddress();
+else if (!pendingDeepLink && postLink.tag === 'Idle' && ['Settings', 'Agents', 'Search', 'Library'].includes(viewOfAddress(window.location.hash)?.tag)) routeAddress();
 void refreshThreads().finally(revealWorkspace);
 reconnectEvents();

@@ -1064,3 +1064,72 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
 }
+
+/* ---- the library */
+.main-column:has(.library), .main-column:has(.library) .detail-pane { background: var(--stock); }
+.main-content:has(> .library) { max-width: 1560px; }
+@media (min-width: 1024px) {
+  .main-column:has(.library) { margin: 0; height: 100dvh; border-radius: 0; box-shadow: none; }
+  .main-content:has(> .library) { padding: 0 32px 56px; }
+}
+.library { --card: 236px; padding-top: 4px; }
+.library-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; margin-bottom: 8px; }
+.library-types { display: flex; flex: 1; gap: 4px; min-width: 0; margin-left: -12px; overflow-x: auto; scrollbar-width: none; }
+.library-type { display: inline-flex; flex: none; align-items: baseline; gap: 6px; min-height: 36px; padding: 7px 12px; border: 0; border-radius: 10px; background: none; color: var(--fg-2); font: inherit; font-size: 15px; font-weight: 500; line-height: 22px; cursor: pointer; }
+.library-type:hover { background: var(--hover); color: var(--fg); }
+.library-type[aria-pressed="true"] { background: color-mix(in srgb, var(--fg) 11%, transparent); color: var(--fg); font-weight: 600; }
+.library-count { font-size: 13px; font-weight: 500; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.library-find { flex: 0 0 240px; min-width: 0; min-height: 40px; padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--field); color: var(--fg); font: inherit; font-size: 15px; }
+.library-find::placeholder { color: var(--fg-3); }
+.library-day { margin: 28px 0 12px; font-size: 15px; font-weight: 650; line-height: 20px; }
+.library-group:first-child .library-day { margin-top: 16px; }
+.library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--card), 1fr)); gap: 28px 20px; }
+.library-status { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin: 32px 0; color: var(--fg-2); }
+.library-status[hidden] { display: none; }
+.library-end { height: 1px; }
+
+.card { display: flex; flex-direction: column; min-width: 0; color: var(--fg); text-decoration: none; content-visibility: auto; contain-intrinsic-size: auto 240px; padding: 8px; margin: -8px; } /* The space keeps the shadow: content-visibility clips at the edge. */
+.card-view { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 12px; background: var(--raised); box-shadow: var(--shadow-sheet); transition: box-shadow 160ms var(--ease); }
+.card:hover .card-view { box-shadow: 0 0 0 1px var(--line-strong), 0 6px 18px rgb(20 31 48 / 0.12); }
+.card:focus-visible { outline: none; }
+.card:focus-visible .card-view { outline: 2px solid var(--accent); outline-offset: 2px; }
+.card-view[data-shows="icon"] { display: grid; place-items: center; background: var(--rail); color: var(--fg-3); }
+.card-view[data-shows="icon"] .icon { width: 36px; height: 36px; stroke-width: 1.2; }
+.card-picture { display: block; width: 100%; height: 100%; object-fit: cover; }
+.card-page { position: absolute; top: 0; left: 0; width: 1280px; height: 960px; border: 0; background: #fff; transform: scale(var(--page-scale, 0.2)); transform-origin: 0 0; pointer-events: none; }
+.card-top { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; }
+.card-title { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; line-height: 20px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.card-top .unread-dot { flex: none; margin-top: 6px; }
+.card-meta { margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The first lines of the content, set small, as on a page that lies on the table. */
+.mini { height: 100%; padding: 18px 20px 0; font-size: 9px; line-height: 13.5px; color: var(--fg-2); overflow: hidden; overflow-wrap: anywhere; }
+.mini > * { margin: 0 0 5px; }
+.mini-h { margin-top: 9px; font-size: 11.5px; font-weight: 650; line-height: 15px; color: var(--fg); }
+.mini > .mini-h:first-child { margin-top: 0; }
+.mini-li { position: relative; padding-left: 10px; margin-bottom: 3px; }
+.mini-li::before { content: ""; position: absolute; left: 2px; top: 5.5px; width: 3px; height: 3px; border-radius: 50%; background: var(--fg-3); }
+.mini-q { font-weight: 600; color: var(--fg); font-size: 10.5px; line-height: 14px; margin-top: 8px; }
+.mini > .mini-q:first-child { margin-top: 0; }
+.mini-o { position: relative; padding: 4px 8px 4px 20px; border-radius: 5px; background: var(--bg-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 3px; }
+.mini-o::before { content: ""; position: absolute; left: 7px; top: 7px; width: 7px; height: 7px; border: 1px solid var(--keyline); border-radius: 50%; box-sizing: border-box; }
+:is(.mini-code, .mini-add, .mini-del, .mini-ctx) { font-family: var(--font-mono); font-size: 8.5px; line-height: 13px; white-space: pre; overflow: hidden; margin: 0 -20px; padding: 0 20px; }
+.mini-code { color: var(--code-fg); }
+.mini-add { background: var(--add-bg); } .mini-del { background: var(--del-bg); }
+.mini-tr { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; margin: 0; padding: 4px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.mini-tr:first-child { font-weight: 600; color: var(--fg); }
+.mini-tr > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-m { display: inline-block; min-width: 45%; margin: 0 8px 10px 0; } .mini-m b { display: block; font-size: 17px; font-weight: 600; line-height: 22px; color: var(--fg); letter-spacing: -0.01em; }
+
+@media (max-width: 767px) {
+  .library { --card: 150px; }
+  .library-bar { flex-direction: column-reverse; align-items: stretch; }
+  .library-find { flex: none; min-height: 44px; font-size: 16px; }
+  .library-types { flex: none; margin-inline: -16px; padding-inline: 4px; }
+  .library-type { min-height: 44px; align-items: center; }
+  .library-grid { gap: 24px 14px; }
+  .mini { padding: 13px 13px 0; font-size: 8px; line-height: 12px; } .mini-h { font-size: 10px; line-height: 13px; } .mini-q { font-size: 9.5px; line-height: 12.5px; }
+  .card-title { font-size: 14px; line-height: 19px; }
+}
+@media (pointer: coarse) { .library-type { min-height: 44px; } }
+@media (prefers-reduced-motion: reduce) { .card-view { transition: none; } }
