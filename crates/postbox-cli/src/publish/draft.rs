@@ -194,7 +194,7 @@ mod tests {
         let note = make("n.md").unwrap();
         assert_eq!((note.kind, note.title.as_str(), names(&note)), (PublishKind::Markdown, "The plan", vec!["a.png"]));
         for (name, kind, title) in [
-            ("p.diff", PublishKind::Diff, "p"), ("d.json", PublishKind::Files, "d"), ("f.json", PublishKind::Form, "f"),
+            ("p.diff", PublishKind::Diff, "p"), ("d.json", PublishKind::Files, "d.json"), ("f.json", PublishKind::Form, "f"),
             ("a.png", PublishKind::Files, "a"), ("two.html", PublishKind::Html, "2"), ("big.html", PublishKind::Html, "Big"),
         ] {
             let made = make(name).unwrap();

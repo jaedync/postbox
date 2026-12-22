@@ -269,7 +269,8 @@ pub fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()
 }
 
 /// The file that opens first: index.html at the root, else the only file, else
-/// the only HTML file at the root, else none (the folder view).
+/// the only HTML file at the root, else a read-me or the only Markdown file at
+/// the root, else none (the folder view).
 pub fn default_entry<'a>(paths: &[&'a str]) -> Option<&'a str> {
     if let Some(index) = paths.iter().find(|p| **p == INDEX_HTML) {
         return Some(index);
@@ -277,12 +278,17 @@ pub fn default_entry<'a>(paths: &[&'a str]) -> Option<&'a str> {
     if let [only] = paths {
         return Some(only);
     }
-    let mut pages = paths
-        .iter()
-        .filter(|p| !p.contains('/') && viewer_for(p) == Viewer::Page);
-    match (pages.next(), pages.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
+    let at_root = |viewer: Viewer| -> Vec<&'a str> {
+        paths.iter().copied().filter(|p| !p.contains('/') && viewer_for(p) == viewer).collect()
+    };
+    if let [only] = at_root(Viewer::Page)[..] {
+        return Some(only);
+    }
+    let documents = at_root(Viewer::Markdown);
+    let read_me = documents.iter().copied().find(|p| p.eq_ignore_ascii_case("readme.md"));
+    match documents[..] {
+        [only] => Some(only),
+        _ => read_me,
     }
 }
 
@@ -392,6 +398,11 @@ mod tests {
         assert_eq!(default_entry(&["a.html", "b.html"]), None);
         assert_eq!(default_entry(&["a.png", "b.png"]), None);
         assert_eq!(default_entry(&["docs/index.html", "a.png"]), None);
+        assert_eq!(default_entry(&["notes.md", "a.png", "x/other.md"]), Some("notes.md"));
+        assert_eq!(default_entry(&["notes.md", "ReadMe.md", "a.png"]), Some("ReadMe.md"));
+        assert_eq!(default_entry(&["a.md", "b.md"]), None);
+        assert_eq!(default_entry(&["README.md", "demo.html"]), Some("demo.html"));
+        assert_eq!(default_entry(&["README.md", "a.html", "b.html"]), Some("README.md"));
         assert!(resolve_entry(Some("nope"), &["a"]).is_err());
         assert_eq!(resolve_entry(Some("b"), &["a", "b"]).unwrap().as_deref(), Some("b"));
     }

@@ -43,6 +43,7 @@ struct Pipe {
     session: Option<String>,
     next_id: u64,
     problems: Vec<String>,
+    keeps_problems: bool,
     loaded: bool,
 }
 
@@ -91,7 +92,8 @@ fn problem(event: &Value) -> Option<String> {
 impl Pipe {
     fn handle_event(&mut self, event: &Value) {
         self.loaded |= event["method"] == "Page.loadEventFired";
-        if let Some(problem) = problem(event)
+        if self.keeps_problems
+            && let Some(problem) = problem(event)
             && self.problems.len() < MAX_PROBLEMS
             && !self.problems.contains(&problem)
         {
@@ -209,8 +211,9 @@ impl Pipe {
     }
 }
 
-/// Open one page in a new browser with an empty profile.
-pub async fn open_page(chromium: &Path, url: &str, ready: Ready) -> io::Result<PageReport> {
+/// Open one page in a new browser with an empty profile. A page that does not answer in time
+/// still gives the problems that came before.
+pub async fn open_page(chromium: &Path, url: &str, ready: Ready, limit: Duration) -> io::Result<PageReport> {
     let profile = tempfile::Builder::new().prefix("postbox-check-").tempdir()?;
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     ours.set_nonblocking(true)?;
@@ -244,9 +247,17 @@ pub async fn open_page(chromium: &Path, url: &str, ready: Ready) -> io::Result<P
         session: None,
         next_id: 0,
         problems: Vec::new(),
+        // A viewer is a page of the hub. It tells in its state if a file is bad.
+        keeps_problems: ready == Ready::Loaded,
         loaded: false,
     };
-    let screenshot = pipe.inspect(url, ready).await;
+    let screenshot = match tokio::time::timeout(limit, pipe.inspect(url, ready)).await {
+        Ok(result) => result,
+        Err(_) => {
+            pipe.problems.push(format!("the page check stopped after {} seconds", limit.as_secs()));
+            Ok(None)
+        }
+    };
     // Wait for the end of the browser, so that it cannot write to a deleted profile.
     child.kill().await?;
     Ok(PageReport { screenshot: screenshot?, problems: pipe.problems })

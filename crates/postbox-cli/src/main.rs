@@ -185,7 +185,7 @@ enum Cmd {
         /// Artifact title (default: page title, first Markdown heading, or file name).
         #[arg(long)]
         title: Option<String>,
-        /// File that opens first (default: index.html, or the only page or file).
+        /// File that opens first (default: index.html, the only page or file, or README.md).
         #[arg(long)]
         entry: Option<String>,
         /// Publish a new revision of this artifact ID or link. The link stays the same.
@@ -223,7 +223,7 @@ enum Cmd {
     Check {
         /// Artifact ID or link.
         id: String,
-        /// Local copy of a video, which gives the poster.
+        /// Local copy of a video or a picture, which gives the poster.
         #[arg(long)]
         file: Option<PathBuf>,
     },

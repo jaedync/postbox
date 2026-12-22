@@ -233,11 +233,12 @@ pub fn stem(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("artifact").to_string()
 }
 
-/// Title of a file: from its content, else from its name.
+/// Title of a file: from its content, else from its name. The type of a source file is a part of its name.
 pub fn file_title(path: &Path) -> Result<String, String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let title = match viewer_for(name) {
         Viewer::Page | Viewer::Markdown => read_document(path)?.and_then(|text| document_title(name, &text)),
+        Viewer::Text | Viewer::Download => squeeze(name),
         _ => None,
     };
     Ok(title.unwrap_or_else(|| stem(path)))
@@ -317,5 +318,12 @@ mod tests {
         assert_eq!(document_title("a.rs", "# x"), None);
         assert_eq!(join("a/b", "../c.png").as_deref(), Some("a/c.png"));
         assert_eq!(join("a", "../../c.png"), None);
+    }
+
+    #[test]
+    fn a_source_file_keeps_its_extension_in_the_title() {
+        for (name, title) in [("scan.py", "scan.py"), ("run.tar.gz", "run.tar.gz"), ("knot.glb", "knot"), ("rows.csv", "rows")] {
+            assert_eq!(file_title(Path::new(name)).as_deref(), Ok(title));
+        }
     }
 }

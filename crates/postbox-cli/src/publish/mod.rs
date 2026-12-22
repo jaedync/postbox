@@ -209,7 +209,7 @@ async fn save_poster(hub: &Hub, id: &str, rev: u64, result: check::CheckResult) 
 }
 
 /// `postbox check`: open a published artifact, print its problems and save its poster.
-/// `file` is the local copy of a video, which gives the poster.
+/// `file` is the local copy of a video or a picture, which gives the poster.
 pub async fn run_check(server: &str, bearer: Option<&str>, id: &str, file: Option<&Path>) -> Result<(), Failure> {
     let id = artifact_id(id)?;
     let hub = Hub::new(server, bearer).map_err(|e| e.to_string())?;

@@ -5,14 +5,19 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use postbox_artifacts::bundle::poster_mime;
 use serde_json::Value;
 
 use super::browser::{open_page, PageReport, Ready};
 use super::upload::Hub;
 
-/// Hard limit of the whole check.
-const CHECK_LIMIT: Duration = Duration::from_secs(15);
+/// Time for the page, and a hard limit for the whole check.
+const PAGE_LIMIT: Duration = Duration::from_secs(15);
+const CHECK_LIMIT: Duration = Duration::from_secs(20);
 const POSTER_WIDTH: u32 = 1280;
+const PICTURE_WIDTH: u32 = 800;
+/// A picture of at most this size is its own poster.
+const SMALL_PICTURE: u64 = 200_000;
 const CHROMIUM_NAMES: &[&str] = &[
     "chrome-headless-shell", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
 ];
@@ -75,18 +80,32 @@ async fn page_for(hub: &Hub, viewer: &str, file_url: &str) -> Option<(String, Re
     available.then(|| (hub.url(&path), Ready::ViewerState))
 }
 
-/// Frame of a video near its start, as JPEG.
-async fn video_frame(video: &Path) -> Option<Vec<u8>> {
+/// A picture for the lists: a small file as it is, a large one at a smaller size.
+async fn picture(file: &Path) -> Option<Vec<u8>> {
+    let small = std::fs::metadata(file).ok()?.len() <= SMALL_PICTURE;
+    if small && let Some(bytes) = std::fs::read(file).ok().filter(|bytes| poster_mime(bytes).is_some()) {
+        return Some(bytes);
+    }
+    let jpeg = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    // PNG keeps a transparent background.
+    frame(file, &[&[]], PICTURE_WIDTH, if jpeg { "mjpeg" } else { "png" }).await
+}
+
+/// One frame of a local file at the first of these seconds that has one.
+/// A still image has no seconds, and a seek in it gives nothing.
+async fn frame(file: &Path, seeks: &[&[&str]], width: u32, codec: &str) -> Option<Vec<u8>> {
     let ffmpeg = find_in_path("ffmpeg")?;
-    for second in ["1", "0"] {
+    for seek in seeks {
         let mut input = std::ffi::OsString::from("file:");
-        input.push(video);
+        input.push(file);
         let run = tokio::process::Command::new(&ffmpeg)
-            .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-ss", second, "-i"])
+            .args(["-nostdin", "-v", "error", "-protocol_whitelist", "file"])
+            .args(*seek)
+            .arg("-i")
             .arg(input)
             .args(["-frames:v", "1", "-vf"])
-            .arg(format!("scale='min({POSTER_WIDTH},iw)':-2"))
-            .args(["-q:v", "3", "-f", "mjpeg", "pipe:1"])
+            .arg(format!("scale='min({width},iw)':-2"))
+            .args(["-q:v", "3", "-c:v", codec, "-f", "image2pipe", "pipe:1"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -100,12 +119,12 @@ async fn video_frame(video: &Path) -> Option<Vec<u8>> {
     None
 }
 
-async fn run(hub: &Hub, view: &Value, video: Option<&Path>) -> CheckResult {
+async fn run(hub: &Hub, view: &Value, file: Option<&Path>) -> CheckResult {
     let viewer = view["viewer"].as_str().unwrap_or_default();
-    if viewer == "video" {
-        let poster = match video {
-            Some(path) => video_frame(path).await,
-            None => None,
+    if let ("video" | "image", Some(file)) = (viewer, file) {
+        let poster = match viewer {
+            "video" => frame(file, &[&["-ss", "1"], &["-ss", "0"]], POSTER_WIDTH, "mjpeg").await,
+            _ => picture(file).await,
         };
         return CheckResult { poster, warnings: Vec::new() };
     }
@@ -119,19 +138,19 @@ async fn run(hub: &Hub, view: &Value, video: Option<&Path>) -> CheckResult {
     let Some((url, ready)) = page_for(hub, viewer, &file_url).await else {
         return CheckResult::default();
     };
-    match open_page(&chromium, &url, ready).await {
+    match open_page(&chromium, &url, ready, PAGE_LIMIT).await {
         Ok(PageReport { problems, screenshot }) => CheckResult {
             // A link is a secret: show only the path below it.
-            warnings: problems.into_iter().map(|p| p.replace(&hub.url(base), "")).collect(),
+            warnings: problems.into_iter().map(|p| p.replace(&hub.url(base), "").replace(base, "")).collect(),
             poster: screenshot,
         },
         Err(e) => CheckResult { warnings: vec![format!("the page check did not run: {e}")], poster: None },
     }
 }
 
-/// Open the published artifact. `video` is the local file of a video artifact.
-pub async fn check(hub: &Hub, view: &Value, video: Option<&Path>) -> CheckResult {
-    match tokio::time::timeout(CHECK_LIMIT, run(hub, view, video)).await {
+/// Open the published artifact. `file` is the local copy of its entry, for a video or a picture.
+pub async fn check(hub: &Hub, view: &Value, file: Option<&Path>) -> CheckResult {
+    match tokio::time::timeout(CHECK_LIMIT, run(hub, view, file)).await {
         Ok(result) => result,
         Err(_) => CheckResult {
             warnings: vec![format!("the page check stopped after {} seconds", CHECK_LIMIT.as_secs())],

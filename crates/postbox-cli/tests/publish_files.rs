@@ -207,6 +207,37 @@ async fn a_poster_file_is_stored_and_a_wrong_one_is_a_warning() {
     assert!(!missing.status.success() && missing.stdout.is_empty());
 }
 
+/// The list shows a picture without a browser on the machine of the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_small_picture_is_its_own_poster() {
+    let hub = Hub::start(false).await;
+    let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0; 32]].concat();
+    hub.write("dot.png", &png);
+    let made = hub.publish_json(&["dot.png"]);
+    let view = hub.artifact(made["artifact"]["id"].as_str().unwrap()).await["view"].take();
+    assert_eq!(hub.get(view["poster_url"].as_str().unwrap()).await.1, png);
+}
+
+/// Runs only on a machine with ffmpeg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_picture_gets_a_smaller_poster() {
+    let hub = Hub::start(false).await;
+    let file = hub.files.path().join("noise.png");
+    let made = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=1600x900,geq=random(1)*255:128:128", "-frames:v", "1"])
+        .arg(&file)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("no ffmpeg: this test did not run");
+        return;
+    }
+    let out = hub.command(&["noise.png"]).env("PATH", std::env::var_os("PATH").unwrap()).output().unwrap();
+    let id = String::from_utf8(out.stdout).unwrap().trim().rsplit('/').next().unwrap().to_string();
+    let view = hub.artifact(&id).await["view"].take();
+    let poster = hub.get(view["poster_url"].as_str().unwrap()).await.1;
+    assert!(poster.starts_with(b"\x89PNG") && poster.len() < std::fs::metadata(&file).unwrap().len() as usize / 2);
+}
+
 fn playwright_home() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let has = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("chromium_headless_shell-");
@@ -243,6 +274,11 @@ async fn the_page_check_reports_errors_and_saves_a_poster() {
     }
     assert!(!text.contains("/a/"), "a warning must not contain a link: {text}");
     assert_eq!(stderr(&checked(&hub, &home, &["bad.html", "--no-check"])), "");
+
+    // A page that never leaves its script still gives the problems that came before it.
+    hub.write("stuck.html", "<body><script>console.error('before'); for (;;) {}</script>");
+    let text = stderr(&checked(&hub, &home, &["stuck.html"]));
+    assert!(text.contains("console error: before") && text.contains("the page check stopped after"), "{text}");
 
     hub.write("m.glb", "glTF");
     let text = stderr(&checked(&hub, &home, &["m.glb"]));
