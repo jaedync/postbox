@@ -980,6 +980,16 @@ function reduceWorkspace(state, action) {
     case "NAVIGATE_MAIL": {
       const nextFilter = normalizeMailFilter(action.filter);
       if (!nextFilter) return state;
+      // Back from a thread to its list on a phone: the row of that thread stays the current row.
+      if (action.fromHistory && state.viewport !== 'split' && state.view.tag !== 'Mail' && nextFilter === state.lastMailFilter) {
+        return syncQueueSelection({
+          ...state,
+          view: { tag: "Mail", filter: nextFilter },
+          afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
+          drawerOpen: false,
+          palette: { tag: "Closed" },
+        }, true);
+      }
       const next = {
         ...state,
         view: { tag: "Mail", filter: nextFilter },
@@ -1094,7 +1104,10 @@ function reduceWorkspace(state, action) {
       // A stale search hit must not open the fallback row in the split reader.
       if (!found) return state;
       const keepFilter = heldThreadId(state) === action.id || (state.lastMailFilter === "all" && found.trashed_at == null);
-      const nextFilter = keepFilter ? state.lastMailFilter : mailFilterOfThread(found);
+      // Back and Forward name the list that the reader came from.
+      const named = normalizeMailFilter(action.filter);
+      const inNamed = named && visibleThreads({ ...state, lastMailFilter: named, view: { tag: 'Mail', filter: named } }).some((t) => t.id === found.id);
+      const nextFilter = inNamed ? named : keepFilter ? state.lastMailFilter : mailFilterOfThread(found);
       const afterSend =
         heldThreadId(state) !== action.id
           ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
@@ -1276,11 +1289,13 @@ function reduceWorkspace(state, action) {
       const nextIdx = state.linkHold.tag === 'Held'
         ? (action.delta < 0 ? list.length - 1 : 0)
         : clampIndex(state.selectedIndex + action.delta, list.length);
+      const activeThreadId = list[nextIdx]?.id || null;
       return {
         ...state,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
         selectedIndex: nextIdx,
-        activeThreadId: list[nextIdx]?.id || null,
+        activeThreadId,
+        view: state.viewport === 'split' ? { tag: 'Mail', filter: state.view.filter, readingId: activeThreadId } : state.view,
       };
     }
 

@@ -374,7 +374,7 @@ test('demo: the Artifacts filter and the command palette open the same reports',
   await page.locator('.search-form input').press('Enter');
   await page.locator('.search-hit').click();
   await page.locator(active('inbox')).waitFor();
-  assert.equal(new URL(page.url()).hash, '', 'Search must not leave a stale Artifacts address');
+  assert.equal(new URL(page.url()).hash, '#/thread/t-form', 'the address names the thread that the search opened');
   await page.evaluate(() => { location.hash = '#/mail/artifacts'; });
   await page.locator(active('artifacts')).waitFor();
 });

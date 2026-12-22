@@ -310,7 +310,11 @@ async function run(browser, profile, out) {
     await shot("search");
     await press('.search-hit:has-text("Run 24:")');
     await page.waitForSelector('.thread-detail[data-thread-id="review-24"]');
-    if (narrow) await press("#mobile-back-btn");
+    if (narrow) {
+      await press("#mobile-back-btn");
+      await page.waitForSelector(".search-hit");
+      await nav("mail");
+    }
     const hitRow = narrow ? '.thread-row[data-thread-id="review-24"]' : '.thread-row.is-selected[data-thread-id="review-24"]';
     metric.search.selectionVisible = await page.locator(hitRow).evaluate(visibleAtCenter);
     check(metric.search.selectionVisible, "Search opened a thread with its Mail selection off screen");

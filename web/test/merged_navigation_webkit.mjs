@@ -146,9 +146,15 @@ for (const [name, options] of [
     await page.locator(selected('review-1')).waitFor();
     await page.goBack();
     await checkReport(page);
-    await page.locator('#mobile-back-btn, .standalone-back-btn').filter({ visible: true }).tap();
-    await page.locator(row).waitFor();
-    assert.equal(hash(page), '');
+    // The reader came to the report from the post, so Back goes there first.
+    const back = page.locator('#mobile-back-btn, .standalone-back-btn').filter({ visible: true });
+    await back.tap();
+    await checkPost(page);
+    if (options.viewport.width < 1024) {
+      await back.tap();
+      await page.locator(row).waitFor();
+      assert.equal(hash(page), '');
+    }
   });
 
   scenario('a report link opens in its thread, also when the list is slower than the report', async ({ page, url }) => {
@@ -321,11 +327,17 @@ for (const [name, options] of [
     await delayed.request;
     const compact = options.viewport.width < 1024;
     const destination = page.locator(compact ? row : selected('review-1'));
+    if (compact) {
+      // The first Back takes the report that still loads with it, as in a browser.
+      await page.locator('#mobile-back-btn').tap();
+      await page.waitForFunction(to => location.hash === to, post);
+      await checkPost(page);
+    }
     await page.locator(compact ? '#mobile-back-btn' : '.thread-row[data-thread-id="review-1"] .thread-row-main').tap();
     await destination.waitFor();
     await delayed.release();
     assert.ok(await destination.isVisible(), 'a late report must not take over Mail');
-    assert.equal(hash(page), '');
+    assert.equal(hash(page), compact ? '' : '#/thread/review-1');
   });
 
   scenario('a second visit to the same pending report wins over the old request', async ({ page, url }) => {

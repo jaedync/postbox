@@ -205,11 +205,11 @@
   navigator.serviceWorker?.addEventListener('message', ({ origin, data }) => {
     if (origin !== location.origin || data?.type !== 'postbox:open-thread') return;
     if (typeof data.threadId !== 'string' || !VALID_ID.test(data.threadId)) return;
-    const hash = '#thread/' + data.threadId;
+    const hash = '#/thread/' + data.threadId;
     // The app saves this time: a load that began earlier then takes this visit.
     window.postboxNoticeAt = Date.now();
     // A click for the open address fires no navigation event, but it is a new visit.
-    if (location.hash === hash) window.dispatchEvent(new Event('postbox-reopen'));
+    if (location.hash.replace(/^#thread/, '#/thread') === hash) window.dispatchEvent(new Event('postbox-reopen'));
     else location.hash = hash; // hashchange restarts a pending reload
     window.dispatchEvent(new Event('postbox-notice'));
   });

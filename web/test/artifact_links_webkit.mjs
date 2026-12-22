@@ -491,7 +491,7 @@ test('a notification click on the sign-in page opens its thread after sign-in', 
   await page.getByRole('button', { name: 'Sign in' }).click();
   await signedIn;
   await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
-  assert.equal(new URL(page.url()).hash, `#thread/${other}`);
+  assert.equal(new URL(page.url()).hash, `#/thread/${other}`);
 });
 
 test('Back to an artifact query with a Mail filter address opens the artifact, as at startup', async t => {
@@ -1043,13 +1043,20 @@ test('after a page load the desktop shows its default row unread until the reade
   await page.waitForTimeout(1500);
   assert.ok(onRow().some(w => w.endsWith('/read')), 'a click reads the thread: ' + onRow());
   assert.equal(await unread(), false);
-  // A new page load starts over.
+  // The address names the chosen thread, so a reload keeps the choice.
+  assert.equal(new URL(page.url()).hash, '#/thread/' + id);
   await page.reload();
+  await page.locator('html[data-startup="ready"]').waitFor();
+  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'One more picture is ready.' });
+  await page.waitForTimeout(2500);
+  assert.equal(await unread(), false, 'after a reload the open thread is still the choice of the reader');
+  // A load of the list starts over.
+  await page.goto(origin + '/');
   await page.locator('html[data-startup="ready"]').waitFor();
   const before = onRow().length;
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'More news on the gallery request.' });
   await page.waitForTimeout(2500);
-  assert.equal(onRow().length, before, 'after a reload the new post stays unread');
+  assert.equal(onRow().length, before, 'after a load of the list the new post stays unread');
   assert.equal(await unread(), true);
   // A click in the thread on screen also chooses it.
   await page.locator(`.thread-detail[data-thread-id="${id}"] .forum-post-body`).last().click();
@@ -1581,7 +1588,8 @@ test('a history move during an automatic UI reload opens the newer address', asy
   }, { times: 1 });
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
   await held.promise;
-  await page.evaluate(() => history.back());
+  // One step back is the list All, two steps back is the broken link.
+  await page.evaluate(() => history.go(-2));
   await page.waitForTimeout(800);
   await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.route(url => url.origin !== origin, route => route.abort());

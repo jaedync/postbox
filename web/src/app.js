@@ -91,7 +91,8 @@ import {
   saveCustomTheme,
 } from "./themes.js";
 import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
-import { inLayer } from './layers.js';
+import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
+import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
 import { closeLightbox } from './lightbox.js';
 import { closeOverlay, openMenu } from './overlay.js';
 import { STAGE_ICONS, createStage, isFullKey, isStageArtifact } from './stage.js';
@@ -358,7 +359,8 @@ let postLink = { tag: 'Idle' };
 // the address in place keeps the key and the record current.
 const ENTRY_KEY = 'postboxEntry';
 let entryCount = 0;
-let routed = { href: '', key: null };
+let routed = { href: '', key: null, index: null };
+const entryIndex = () => window.navigation?.currentEntry?.index ?? null;
 let routeSeq = 0;
 let linkNotice = null;
 function stateObjectOf(value) {
@@ -367,18 +369,25 @@ function stateObjectOf(value) {
 function currentEntryKey() {
   return window.history.state?.[ENTRY_KEY] ?? null;
 }
+const newEntryKey = () => [Date.now(), ++entryCount, Math.random().toString(36).slice(2, 8)].join('.');
+/** The address of the entry that the app was on, for a new entry that a link in the page put above it. */
+function entryBelow() {
+  if (!routed.href || routed.href === window.location.href) return {};
+  const url = new URL(routed.href);
+  return hasArtifactQuery(url.search) ? {} : { postboxFrom: url.hash };
+}
 function markRouted() {
   let key = currentEntryKey();
   if (key == null) {
-    key = [Date.now(), ++entryCount, Math.random().toString(36).slice(2, 8)].join('.');
+    key = newEntryKey();
     try {
-      window.history.replaceState({ ...stateObjectOf(window.history.state), [ENTRY_KEY]: key }, '');
+      window.history.replaceState({ ...entryBelow(), ...stateObjectOf(window.history.state), [ENTRY_KEY]: key }, '');
     } catch (error) {
       console.warn('Could not mark the history entry.', error.name);
       key = null;
     }
   }
-  routed = { href: window.location.href, key: currentEntryKey() ?? key };
+  routed = { href: window.location.href, key: currentEntryKey() ?? key, index: entryIndex() };
 }
 function isRoutedEntry() {
   return window.location.href === routed.href && currentEntryKey() === routed.key;
@@ -386,7 +395,7 @@ function isRoutedEntry() {
 function replaceAddress(stateObject, url) {
   const key = currentEntryKey();
   window.history.replaceState(key == null ? stateObject : { ...stateObjectOf(stateObject), [ENTRY_KEY]: key }, '', url);
-  routed = { href: window.location.href, key: currentEntryKey() };
+  routed = { href: window.location.href, key: currentEntryKey(), index: entryIndex() };
   saveNavigationState();
 }
 
@@ -457,7 +466,8 @@ function parseDeepLink() {
   }
   const link = parseDeepLinkLocation(window.location.search, window.location.hash);
   if (!link && hasArtifactQuery(window.location.search)) return { kind: 'malformed' };
-  return link;
+  // Back, Forward and a reload open the thread in the list that was open.
+  return link?.kind === 'thread' ? { ...link, filter: stateObjectOf(window.history.state).postboxFilter } : link;
 }
 
 // Bound is an opened link: reads and commands may act on its own thread.
@@ -465,17 +475,151 @@ function unresolvedLink() {
   return state.linkHold.tag === 'Held' || state.linkHold.tag === 'Target';
 }
 
-function rememberMailFilter(filter) {
-  // Replace the current list address, never a post or a pending deep link.
+// ---- the address follows from the view (addresses.js)
+// A move by the reader adds a history entry. A change that the app makes by itself, such as the next
+// row after a thread left the list, replaces the entry. Each entry holds the list that was open
+// (postboxFilter) and the address of the entry below it (postboxFrom), when this app made it.
+const SAME_ENTRY_ACTIONS = new Set(['SEARCH_SUBMITTED', 'SEARCH_QUERY_CHANGED']);
+const RETURN_TICK_MS = 250;
+const RETURN_TICKS = 8;
+const LATE_ADDRESS_MS = 2000;
+const STEP_OVER_MS = 500;
+const detailScroll = new Map(); // entry key: scroll position of the reader
+let returning = null; // The app goes one entry back by itself, so that step routes nothing.
+let delayedMove = null; // A move that waits until the browser is on the entry of the app again.
+let pressedBack = 0; // The reader pressed Back in the app, and the browser is on its way.
+let lateAddress = null; // The browser refused a change of the address.
+let steppingOver = null; // The app leaves the entry of a full screen that closed before.
+
+const addressNow = () => (hasArtifactQuery(window.location.search) ? null : window.location.hash);
+function urlOf(address) {
   const url = new URL(window.location.href);
-  if (url.hash && !parseMailHash(url.hash)) return;
-  url.hash = filter === 'inbox' ? '' : `#/mail/${filter}`;
-  if (url.href === window.location.href) return;
-  try {
-    replaceAddress(window.history.state, url);
-  } catch (error) {
-    console.warn('Could not save the Mail filter.', error.name);
+  deleteArtifactQuery(url);
+  url.hash = address;
+  return url;
+}
+
+/** The place of the reader in an entry, so that Back shows the same lines again. */
+let wantedScroll = null;
+const SCROLL_WAIT_MS = 3000;
+function keepScroll() {
+  if (routed.key && dom.detailPane && !dom.detailPane.hidden) detailScroll.set(routed.key, dom.detailPane.scrollTop);
+}
+function wantScroll() {
+  const top = detailScroll.get(routed.key) || 0;
+  wantedScroll = top > 0 ? { key: routed.key, top, until: performance.now() + SCROLL_WAIT_MS } : null;
+}
+function restoreScroll() {
+  if (!wantedScroll) return;
+  if (wantedScroll.key !== routed.key || performance.now() > wantedScroll.until) return void (wantedScroll = null);
+  const pane = dom.detailPane;
+  // The posts of a thread can arrive after its frame.
+  if (state.view.tag === 'Artifact' && state.view.phase !== 'Ready' || pane.scrollHeight - pane.clientHeight < wantedScroll.top - 1) return;
+  pane.scrollTop = wantedScroll.top;
+  wantedScroll = null;
+}
+for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.addEventListener(type, () => { wantedScroll = null; }, { capture: true, passive: true });
+
+const VIEW_NAMES = { Agents: 'Agents', Search: 'Search', Settings: 'Settings' };
+/** The browser shows this name in its tab, in its history, and on a long press of its Back button. */
+function titleOfView() {
+  const { view } = state;
+  if (state.sync.tag === 'AuthRequired') return 'Postbox';
+  const thread = view.tag === 'Thread' || isThreadAddress(addressOf(state)) ? activeThreadOf(state) : null;
+  const name = thread?.title || (view.tag === 'Artifact' ? view.artifact?.title : null) || VIEW_NAMES[view.tag] || MAIL_FILTER_LABELS[activeMailFilter(state)];
+  return name ? `${name} · Postbox` : 'Postbox';
+}
+
+function syncAddress(action, moved) {
+  if (action.fromHistory || action.linkVisit || action.postVisit || state.sync.tag === 'AuthRequired') return;
+  if (returning || onLayerEntry()) {
+    delayedMove = { action, moved: moved || Boolean(delayedMove?.moved) };
+    return;
   }
+  const address = addressOf(state);
+  const now = addressNow();
+  // Text after # that is no address of this app is not ours to change.
+  if (!moved && now && !viewOfAddress(now) && !isPostAddress(now) && !parseHashDeepLink(now)) return;
+  const { postboxFrom: from, postboxFilter: filter, postboxLayers: layers } = stateObjectOf(window.history.state);
+  try {
+    if (address === now) {
+      if (filter !== state.lastMailFilter) replaceAddress({ ...stateObjectOf(window.history.state), postboxFilter: state.lastMailFilter }, window.location.href);
+      return;
+    }
+    const goesUp = !moved || action.type === 'CLOSE_OR_BACK';
+    if (goesUp && from === address && !layers?.length) {
+      // A busy page learns late that the step is done, so count turns of the page, not only time.
+      let ticks = 0;
+      returning = window.setInterval(() => { if ((ticks += 1) >= RETURN_TICKS) giveUpReturn(); }, RETURN_TICK_MS);
+      window.history.back();
+      return;
+    }
+    const sameEntry = !moved || SAME_ENTRY_ACTIONS.has(action.type) && isSearchAddress(now) ||
+      // Rows that the reader passes with j and k share one entry.
+      action.type === 'MOVE_SELECTION' && isThreadAddress(now) || action.sameEntry;
+    if (sameEntry) return replaceAddress({ ...stateObjectOf(window.history.state), postboxFilter: state.lastMailFilter }, urlOf(address));
+    const key = newEntryKey();
+    keepScroll();
+    window.history.pushState({ [ENTRY_KEY]: key, postboxFilter: state.lastMailFilter, postboxFrom: now }, '', urlOf(address));
+    routed = { href: window.location.href, key, index: entryIndex() };
+    saveNavigationState();
+  } catch (error) {
+    // Safari refuses more than 100 changes in 10 seconds. The view is right, only its address is late.
+    console.warn('Could not save the address of this view.', error.name);
+    // The next address that the reader opens (routeLocation) ends this wait.
+    lateAddress ??= window.setTimeout(() => {
+      lateAddress = null;
+      if (!linkIsOnItsWay()) syncAddress({ type: 'ADDRESS_LATE' }, false);
+    }, LATE_ADDRESS_MS);
+  }
+}
+
+const linkIsOnItsWay = () => Boolean(pendingDeepLink) || postLink.tag !== 'Idle';
+/** A link that waits or failed keeps its address until the reader goes somewhere else. */
+const linkIsGone = () => !linkIsOnItsWay() && state.linkHold.tag === 'None';
+
+// The browser is on the entry of the app again: write the move that waited.
+function endReturn() {
+  window.clearInterval(returning);
+  returning = null;
+  markRouted();
+  settleAddress();
+}
+// The step back never came. The entry of the old view then gets the address of the view on screen: a
+// new entry above it would lead back to a view that is gone.
+function giveUpReturn() {
+  window.clearInterval(returning);
+  returning = delayedMove = null;
+  try {
+    replaceAddress({ ...stateObjectOf(window.history.state), postboxFilter: state.lastMailFilter }, urlOf(addressOf(state)));
+  } catch (error) {
+    console.warn('Could not save the address of this view.', error.name);
+  }
+}
+function settleAddress() {
+  const move = delayedMove;
+  delayedMove = null;
+  if (move) syncAddress(move.action, move.moved);
+}
+
+/** The name of the place under an open thread or file, or null if a link opened it first. */
+function placeBelow() {
+  if (state.view.tag !== 'Thread' && state.view.tag !== 'Artifact' || onLayerEntry()) return null;
+  const { postboxFrom: from } = stateObjectOf(window.history.state);
+  if (from == null) return null;
+  const below = viewOfAddress(from);
+  if (below) return VIEW_NAMES[below.tag] || MAIL_FILTER_LABELS[below.filter];
+  return isPostAddress(from) || parseHashDeepLink(from) ? 'Back' : null;
+}
+const nameOfBack = () => placeBelow() || MAIL_FILTER_LABELS[state.lastMailFilter] || 'Mail';
+/** The Back button of the app and Escape are the same step as Back in the browser. */
+function goBack() {
+  const covered = state.palette.tag === 'Open' || state.drawerOpen;
+  if (!covered && performance.now() < pressedBack) return;
+  if (!covered && !returning && placeBelow()) {
+    pressedBack = performance.now() + RETURN_TICK_MS * RETURN_TICKS;
+    window.history.back();
+  } else dispatch({ type: 'CLOSE_OR_BACK' });
 }
 
 function clearQueryDeepLinkFromUrl(replacementHash) {
@@ -501,13 +645,13 @@ function clearConsumedDeepLinkFromUrl() {
     const url = new URL(window.location.href);
     let changed = deleteArtifactQuery(url);
     if (isPostAddress(url.hash) || parseHashDeepLink(url.hash)) {
-      url.hash = "";
+      url.hash = addressOf(state);
       changed = true;
     }
     if (changed && window.history && typeof window.history.replaceState === "function") {
       const nextSearch = url.searchParams.toString();
       const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
-      replaceAddress(null, nextUrl);
+      replaceAddress(window.history.state, nextUrl);
     }
   } catch (error) {
     console.warn('Could not clear the navigation URL.', error.name);
@@ -556,8 +700,8 @@ function syncLinkedPost(thread, resizing = false) {
   queueMicrotask(markVisibleDiscussionRead);
 }
 
-function openLinkedThread(thread) {
-  dispatch({ type: 'OPEN_THREAD', id: thread.id, linkVisit: true });
+function openLinkedThread(thread, filter) {
+  dispatch({ type: 'OPEN_THREAD', id: thread.id, linkVisit: true, filter });
   if (activeThreadOf(state)?.id !== thread.id) return failDeepLink('Thread not found. It may have been deleted.');
   dispatch({ type: 'LINK_OPENED' });
 }
@@ -630,7 +774,7 @@ async function applyPendingDeepLink() {
         return;
       }
       pendingDeepLink = null;
-      openLinkedThread(thread);
+      openLinkedThread(thread, target.filter);
       return;
     }
 
@@ -1019,7 +1163,6 @@ const palette = createPaletteController({
   }),
   onSelectThread: (thread) => {
     dispatch({ type: "OPEN_THREAD", id: thread.id });
-    if (state.view.tag === 'Mail') rememberMailFilter(state.view.filter);
   },
   onClose: () => {
     if (state.palette.tag === "Open") {
@@ -1146,6 +1289,7 @@ function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
 
+  let leftPost = false;
   if (postLink.tag !== 'Idle') {
     if (action.type === 'SYNC_AUTH_REQUIRED') {
       postLink = nextPostLink(postLink, { type: 'AUTH' });
@@ -1153,7 +1297,8 @@ function dispatch(action) {
       routeSeq++;
     } else if (next !== prev && leavesPost(postLink, action, next.view !== prev.view)) {
       if (postLink.tag === 'Missing' && next.notice.text === POST_UNAVAILABLE) next = reduce(next, { type: 'NOTICE_CLEAR' });
-      leavePost(true, ['THREAD_TRASHED', 'THREAD_PURGED', 'THREAD_PHASE_CHANGED'].includes(action.type));
+      leavePost(false, ['THREAD_TRASHED', 'THREAD_PURGED', 'THREAD_PHASE_CHANGED'].includes(action.type));
+      leftPost = true;
     }
   }
 
@@ -1188,10 +1333,8 @@ function dispatch(action) {
   // Keep the address of an opened link for Back and Forward. Only accepted
   // navigation away from the link may retire its request and replace its URL.
   const backToList = action.type === 'CLOSE_OR_BACK' && next.view !== prev.view;
-  if (next !== prev && !action.linkVisit && !action.postVisit && (backToList || USER_NAV_ACTIONS.has(action.type))) {
-    pendingDeepLink = null;
-    if (!action.fromHistory) clearConsumedDeepLinkFromUrl();
-  }
+  const moved = next !== prev && !action.linkVisit && !action.postVisit && (backToList || USER_NAV_ACTIONS.has(action.type));
+  if (moved) pendingDeepLink = null;
 
   state = next;
   if (readLimit && (activeThreadOf(state)?.id !== readLimit || action.type === 'READER_CHOSE' ||
@@ -1256,10 +1399,9 @@ function dispatch(action) {
     profilePopover.close();
   }
 
-  const choseFilter = state.view.tag === 'Mail' && (action.type === 'NAVIGATE_MAIL' || action.type === 'NAVIGATE_BUCKET');
-  const changedList = prev.lastMailFilter !== state.lastMailFilter &&
-    (prev.view.tag === 'Search' || parseMailHash(window.location.hash));
-  if (choseFilter || changedList) rememberMailFilter(state.lastMailFilter);
+  // A link that waits or failed keeps its address until the reader goes somewhere else.
+  const searches = SAME_ENTRY_ACTIONS.has(action.type) && !linkIsOnItsWay();
+  if (next !== prev && (moved || leftPost || searches || linkIsGone())) syncAddress(action, moved);
 
   if (state.palette.tag === "Open") {
     if (!palette.isOpen()) {
@@ -1283,6 +1425,8 @@ function dispatch(action) {
     revealWorkspace();
   }
   finishReading(dom.detailPane, reading, followLatest);
+  const title = titleOfView();
+  if (document.title !== title) document.title = title;
   if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
     syncNavigationFocus(prev, focused);
   }
@@ -1310,7 +1454,8 @@ function dispatch(action) {
   }
 
 
-  if (action.type === 'OPEN_SEARCH' && state.view.tag === 'Search' && mountedSearch) {
+  restoreScroll();
+  if (action.type === 'OPEN_SEARCH' && !action.fromHistory && state.view.tag === 'Search' && mountedSearch) {
     dom.detailPane.scrollTop = 0;
     mountedSearch.input.focus({ preventScroll: true });
   }
@@ -2463,9 +2608,9 @@ function renderHeader() {
   if (dom.mobileBackBtn) {
     dom.mobileBackBtn.hidden = authGate || (!mobileThread && !isStandaloneArtifact);
     if (dom.mobileBackLabel) {
-      const lbl = MAIL_FILTER_LABELS[filter] || "Mail";
+      const lbl = nameOfBack();
       if (dom.mobileBackLabel.textContent !== lbl) dom.mobileBackLabel.textContent = lbl;
-      dom.mobileBackBtn.setAttribute('aria-label', `Back to ${lbl}`);
+      dom.mobileBackBtn.setAttribute('aria-label', lbl === 'Back' ? lbl : `Back to ${lbl}`);
     }
   }
   if (dom.menuBtn) {
@@ -3376,9 +3521,9 @@ function renderStandaloneForm(art) {
 function makeStandaloneBackButton() {
   const btn = el("button", "btn btn-quiet standalone-back-btn");
   btn.type = "button";
-  btn.title = "Back to inbox";
-  btn.append(lineIcon("M15 6l-6 6 6 6"), el("span", null, "Back to inbox"));
-  btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
+  const place = nameOfBack();
+  btn.append(lineIcon("M15 6l-6 6 6 6"), el("span", null, place === 'Back' ? place : `Back to ${place.toLowerCase()}`));
+  btn.addEventListener("click", goBack);
   return btn;
 }
 
@@ -4064,7 +4209,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       const missing = el("div", "empty-state");
       const back = el("button", "btn btn-secondary", "Back to Mail");
       back.type = "button";
-      back.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
+      back.addEventListener("click", goBack);
       missing.append(back);
       dom.mainContent.replaceChildren(missing);
     } else {
@@ -4627,18 +4772,6 @@ function renderSearchView() {
   submit.type = "submit";
   form.append(input, submit);
 
-  const runSearch = async (query) => {
-    const requestId = ++searchSeq;
-    dispatch({ type: "SEARCH_SUBMITTED", query, requestId });
-    if (!query.trim()) return;
-    try {
-      const results = await api.search(query);
-      dispatch({ type: "SEARCH_RESULTS_LOADED", requestId, results });
-    } catch (err) {
-      dispatch({ type: "SEARCH_FAILED", requestId, error: err?.message });
-    }
-  };
-
   input.addEventListener("input", () => dispatch({ type: "SEARCH_QUERY_CHANGED", query: input.value }));
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -4652,7 +4785,20 @@ function renderSearchView() {
   wrap.append(form, resultsBox);
   mountedSearch = { wrap, input, resultsBox, view: state.view };
   dom.mainContent.replaceChildren(wrap);
-  input.focus();
+  // After Back, the results are the place to go on, and a phone must not open its keyboard.
+  if (state.view.phase === 'Idle') input.focus();
+}
+
+async function runSearch(query) {
+  const requestId = ++searchSeq;
+  dispatch({ type: "SEARCH_SUBMITTED", query, requestId });
+  if (!query.trim()) return;
+  try {
+    const results = await api.search(query);
+    dispatch({ type: "SEARCH_RESULTS_LOADED", requestId, results });
+  } catch (err) {
+    dispatch({ type: "SEARCH_FAILED", requestId, error: err?.message });
+  }
 }
 
 function renderDevicesSlot(slot) {
@@ -5462,7 +5608,7 @@ function attachPaneResizer() {
 }
 
 // Event bindings
-dom.mobileBackBtn?.addEventListener("click", () => dispatch({ type: "CLOSE_OR_BACK" }));
+dom.mobileBackBtn?.addEventListener("click", goBack);
 dom.menuBtn.addEventListener("click", () => dispatch({ type: "DRAWER_TOGGLE" }));
 dom.sidebar.addEventListener("keydown", event => {
   if (!state.drawerOpen || event.key !== "Tab") return;
@@ -5621,9 +5767,8 @@ window.addEventListener("keydown", (e) => {
   if (action.type === "COMMAND_THREAD") {
     if (isBulkSelecting(state)) void runBulkCommand(state.selectedIds, action.action);
     else void runThreadCommand(action.id, action.action);
-  } else {
-    dispatch(action);
-  }
+  } else if (action.type === "CLOSE_OR_BACK") goBack();
+  else dispatch(action);
 });
 
 window.addEventListener("resize", () => {
@@ -5647,8 +5792,20 @@ darkMedia.addEventListener("change", () => {
 // notification click. Browsers fire popstate and hashchange for one hash move; the
 // entry check (address and entry key) runs it once.
 function routeLocation({ force = false } = {}) {
-  if (!force && (inLayer() || isRoutedEntry())) return;
+  pressedBack = 0;
+  // An entry without a key is a new link, and not the end of the step back.
+  if (returning && currentEntryKey() != null) return endReturn();
+  window.clearInterval(returning);
+  returning = null;
+  if (!force && onDeadLayerEntry()) return stepOverEntry();
+  window.clearTimeout(steppingOver);
+  steppingOver = null;
+  if (!force && (inLayer() || isRoutedEntry())) return settleAddress();
+  window.clearTimeout(lateAddress);
+  delayedMove = lateAddress = null;
+  if (!force) keepScroll();
   markRouted();
+  wantScroll();
   routeSeq++;
   const oldNotice = linkNotice;
   linkNotice = null;
@@ -5658,6 +5815,17 @@ function routeLocation({ force = false } = {}) {
   // render that a notice change causes can read the selected row.
   if (oldNotice && !linkNotice && state.notice.text === oldNotice) dispatch({ type: 'NOTICE_CLEAR' });
   saveNavigationState();
+}
+
+// The entry of a closed full screen shows what the entry below it shows, so go on in the direction of
+// the reader. Without the Navigation API that direction is unknown, and the entry below is right.
+function stepOverEntry() {
+  if (steppingOver) return;
+  const index = entryIndex();
+  const forward = index != null && routed.index != null && index > routed.index && index < window.navigation.entries().length - 1;
+  // If the step does not come, the entry opens as a link.
+  steppingOver = window.setTimeout(() => routeLocation({ force: true }), STEP_OVER_MS);
+  window.history.go(forward ? 1 : -1);
 }
 
 function routeAddress() {
@@ -5672,17 +5840,35 @@ function routeAddress() {
     else void applyPendingDeepLink();
     return;
   }
-  const filter = parseMailHash(hash);
-  if (filter) {
-    dispatch({ type: 'NAVIGATE_MAIL', filter, fromHistory: true });
-    return;
+  // The reader left a link that still loads.
+  pendingDeepLink = null;
+  const to = viewOfAddress(hash);
+  switch (to?.tag) {
+    case 'Settings': return dispatch({ type: 'OPEN_SETTINGS', fromHistory: true });
+    case 'Agents': return routeAgents(to.conversation);
+    case 'Search': return routeSearch(to.query);
+    case 'Mail': {
+      // A held link stays held: NAVIGATE_MAIL from history keeps Held.
+      const otherList = state.view.tag === 'Mail' && state.view.filter !== to.filter;
+      if (unresolvedLink() && !otherList && !hash) return failDeepLink();
+      if (addressOf(state) !== mailAddress(to.filter)) dispatch({ type: 'NAVIGATE_MAIL', filter: to.filter, fromHistory: true });
+      return;
+    }
+    default: if (unresolvedLink()) failDeepLink();
   }
-  // The app saves Inbox as the bare address (rememberMailFilter). A held link stays
-  // held (NAVIGATE_MAIL from history keeps Held).
-  if (!hash && state.view.tag === 'Mail' && state.view.filter !== 'inbox') {
-    dispatch({ type: 'NAVIGATE_MAIL', filter: 'inbox', fromHistory: true });
-  } else if (unresolvedLink()) failDeepLink();
-  else if (!hash && (state.view.tag === 'Artifact' || state.view.tag === 'Thread')) dispatch({ type: 'CLOSE_OR_BACK' });
+}
+
+function routeAgents(conversation) {
+  dispatch({ type: 'OPEN_AGENTS', fromHistory: true });
+  if (conversation !== state.agentsSelectedConversation) dispatch({ type: 'SELECT_AGENT_CONVERSATION', key: conversation, fromHistory: true });
+}
+
+function routeSearch(query) {
+  const { lastSearch, view } = state;
+  if (view.tag === 'Search' && view.query === query && view.phase !== 'Idle') return;
+  const found = lastSearch?.query === query && lastSearch.phase === 'Ready';
+  dispatch({ type: 'OPEN_SEARCH', query: found ? '' : query, fromHistory: true });
+  if (query && !found) void runSearch(query);
 }
 window.addEventListener("hashchange", () => routeLocation());
 window.addEventListener("popstate", () => routeLocation());
@@ -5726,7 +5912,8 @@ for (const type of ['pointerdown', 'input']) {
     const conversation = state.view.tag === 'Agents' && !shown.matches('.thread-detail');
     if (conversation && state.agentsSelectedConversation !== 'thread:' + id &&
       (state.linkHold.tag === 'None' || state.linkHold.tag === 'Bound')) {
-      dispatch({ type: 'SELECT_AGENT_CONVERSATION', key: 'thread:' + id });
+      // The conversation is on screen already, so this is no move.
+      dispatch({ type: 'SELECT_AGENT_CONVERSATION', key: 'thread:' + id, sameEntry: true });
     } else if (!mayActOn(state, id)) {
       dispatch({ type: 'READER_CHOSE', id });
     }
@@ -5763,5 +5950,7 @@ if (pendingDeepLink || postLink.tag !== 'Idle') dispatch({ type: 'LINK_STARTED' 
 else render();
 // A direct attachment link does not depend on the first page of thread summaries.
 if (pendingDeepLink && pendingDeepLink.kind !== 'thread') void applyPendingDeepLink();
+// A reload of Settings, Agents or Search stays there.
+else if (!pendingDeepLink && postLink.tag === 'Idle' && ['Settings', 'Agents', 'Search'].includes(viewOfAddress(window.location.hash)?.tag)) routeAddress();
 void refreshThreads().finally(revealWorkspace);
 reconnectEvents();

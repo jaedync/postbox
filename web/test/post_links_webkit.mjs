@@ -242,8 +242,9 @@ async function run(name, options, signIn) {
     const response = page.waitForResponse(r => r.url().endsWith(`/api/threads/${topic.id}`));
     release.resolve();
     await response;
+    assert.equal(new URL(page.url()).hash, '#/search/Run', 'the address names the search on screen, not the link that the reader left');
     await page.locator('.search-form input').fill('Pending draft');
-    assert.equal(new URL(page.url()).hash, '');
+    assert.equal(new URL(page.url()).hash, '#/search', 'text that the reader still types is no search');
     assert.deepEqual(reads, []);
     // A miss must not fall through to the bottom, even on a short thread.
     await page.evaluate(() => { location.hash = '#/thread/review-1/post/missing'; });
@@ -267,7 +268,7 @@ async function run(name, options, signIn) {
     await page.locator(phone ? '[data-mobile-tab="agents"]' : '#nav-agents-btn').tap();
     if (options.viewport.width < 1024) await page.locator('.forum-topic-row[data-thread-id="review-0"]').tap();
     await copy(page.locator('.agent-forum-entry[data-message-id="tail"]'), 'tail');
-    assert.equal(new URL(page.url()).hash, '');
+    assert.equal(new URL(page.url()).hash, '#/agents/thread:review-0');
     reads.length = 0;
     // A visible, directly linked latest post can issue its own receipt.
     const receipt = page.waitForRequest(req => req.url().endsWith(`/api/threads/${topic.id}/read`));
@@ -295,7 +296,7 @@ async function run(name, options, signIn) {
     assert.deepEqual(reads, [], 'do not read the live tail before the explicit jump');
     await Promise.all([page.waitForRequest(`**/api/threads/${short.id}/read`), catchUp.tap()]);
     await catchUp.waitFor({ state: 'detached' });
-    assert.equal(new URL(page.url()).hash, '', 'explicit catch-up leaves the earlier post');
+    assert.equal(new URL(page.url()).hash, `#/thread/${short.id}`, 'explicit catch-up leaves the earlier post, not the thread');
     await page.locator('#forum-stream .linked-post').waitFor({ state: 'detached' });
     assert.deepEqual(reads, [[`/api/threads/${short.id}/read`, 'fresh']]);
     await page.goto(mock.url + '/?plain=1');

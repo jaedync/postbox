@@ -78,17 +78,22 @@ function startClicks({ hash = '', reloading = false, router = false } = {}) {
 test('a notification click sets the thread address or starts a new visit for the open one', () => {
   const page = startClicks({ hash: '#/mail/all' });
   page.send({ type: 'postbox:open-thread', threadId: 't_3' });
-  assert.equal(page.location.hash, '#thread/t_3');
+  assert.equal(page.location.hash, '#/thread/t_3');
   page.send({ type: 'postbox:open-thread', threadId: 't_3' });
+  // The service worker opens a new window with the older form of the address.
+  page.location.hash = '#thread/t_3';
+  page.send({ type: 'postbox:open-thread', threadId: 't_3' });
+  assert.equal(page.location.hash, '#thread/t_3', 'the same thread');
+  page.location.hash = '#/thread/t_3';
   // Each click also records its time for the app to save (postbox-notice).
-  const clicks = ['postbox-notice', 'postbox-reopen', 'postbox-notice'];
+  const clicks = ['postbox-notice', 'postbox-reopen', 'postbox-notice', 'postbox-reopen', 'postbox-notice'];
   assert.deepEqual(page.fired, clicks, 'a click for the open address starts a new visit');
   assert.equal(typeof page.window.postboxNoticeAt, 'number');
   const noticeAt = page.window.postboxNoticeAt;
   page.send({ type: 'postbox:open-thread', threadId: 't_4' }, 'https://other.test');
   page.send({ type: 'postbox:open-thread', threadId: '../t_4' });
   page.send({ type: 'postbox:refresh-push' });
-  assert.equal(page.location.hash, '#thread/t_3');
+  assert.equal(page.location.hash, '#/thread/t_3');
   assert.deepEqual(page.fired, clicks);
   assert.equal(page.window.postboxNoticeAt, noticeAt, 'a refused message records no time');
   assert.equal(page.location.reloads, 0, 'no reload without one in flight');
@@ -100,7 +105,7 @@ test('a history move during a reload that a page without the app router started 
     page.window.postboxStartReload();
     assert.equal(page.location.reloads, 1);
     page.send({ type: 'postbox:open-thread', threadId: 't_3' });
-    assert.equal(page.location.hash, '#thread/t_3');
+    assert.equal(page.location.hash, '#/thread/t_3');
     page.move(type);
     assert.equal(page.location.reloads, 2, type);
   }
