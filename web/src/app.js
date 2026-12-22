@@ -1360,6 +1360,7 @@ function dispatch(action) {
     if (pendingDeepLink || postLink.tag === 'Waiting') state = reduce(state, { type: 'LINK_STARTED' });
   }
   if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer && viewerChanged(prev.viewer, state.viewer))) {
+    library?.destroy();
     library = null;
     profilePhotos?.clear();
     dropDrafts();

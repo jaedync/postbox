@@ -15,6 +15,8 @@ const PAGE_WIDTH = 1280;
 /** A picture without a poster is loaded in full, so only a small one. */
 const PICTURE_LIMIT = 3 * 1024 * 1024;
 const TYPING_MS = 200;
+/** A link to a file works for 12 hours or more. */
+const LINK_MS = 12 * 3_600_000;
 const ROLES = new Set(['h', 'p', 'li', 'code', 'q', 'o', 'tr', 'add', 'del', 'ctx', 'm']);
 
 const midnight = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
@@ -91,8 +93,7 @@ function createCard(item, { age }) {
   const top = el('span', 'card-top');
   top.append(title, dot);
   node.append(view, top, meta);
-  // `shownUntil`: the link to the file in the view works until then, in seconds.
-  let shown = '', shownUntil = Infinity, isNear = false;
+  let shown = '', isNear = false;
 
   const isPage = () => item.type === 'page' && !item.view?.poster_url && Boolean(item.view?.base_url);
   const showIcon = () => { view.dataset.shows = 'icon'; view.replaceChildren(icon(...(TYPE_ICONS[item.type] || ICONS.download))); };
@@ -103,12 +104,10 @@ function createCard(item, { age }) {
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.tabIndex = -1;
     frame.src = item.view.base_url;
-    shownUntil = item.view.expires_at ?? Infinity;
     view.dataset.shows = 'page';
     view.replaceChildren(frame);
   }
   function paint() {
-    shownUntil = item.view?.expires_at ?? Infinity;
     const poster = item.view?.poster_url;
     const plain = item.type === 'image' && item.view?.entry && item.view.total_bytes < PICTURE_LIMIT;
     if (poster || plain) {
@@ -123,11 +122,12 @@ function createCard(item, { age }) {
   }
   return {
     node,
-    patch(next, unread) {
+    /** `renewed`: the links that the card uses are at their end. */
+    patch(next, unread, renewed) {
       item = next;
-      // The links to the files change each hour and work for half a day. The content changes only with the revision.
+      // The hub gives new links each hour. The content changes only with the revision.
       const sign = [item.id, item.current_rev, item.view?.poster_url?.split('?v=')[1]].join(':');
-      if (sign !== shown || shownUntil * 1000 < Date.now()) { shown = sign; paint(); }
+      if (sign !== shown || renewed) { shown = sign; paint(); }
       node.href = itemHref(item);
       title.textContent = item.title;
       dot.hidden = !unread;
@@ -172,6 +172,8 @@ export function createLibrary({ load, onType, age, pane }) {
   node.append(bar, results, status, end);
 
   let type = null, items = [], counts = {}, next = null, phase = 'idle', asked = 0, failed = null, unread = new Set(), typing = null;
+  // `linkedAt` is the time of the oldest links in the items.
+  let linkedAt = 0, renewed = false, renewal = null;
   results.tabIndex = -1;
   const cards = new Map(), chipNodes = new Map();
   const nearby = new IntersectionObserver((entries) => {
@@ -208,13 +210,13 @@ export function createLibrary({ load, onType, age, pane }) {
       card.node.dataset.artifact = item.id;
       nearby.observe(card.node);
     }
-    card.patch(item, unread.has(item.thread_id));
+    card.patch(item, unread.has(item.thread_id), renewed);
     return card.node;
   }
 
   const words = () => find.value.trim();
   function render() {
-    const focused = document.activeElement;
+    const focused = document.activeElement, hadFocus = node.contains(focused);
     arrange(chips, ['all', ...LIBRARY_TYPES.filter((key) => counts[key] || key === type)].map(chip));
     const keep = new Set(items.map(({ id }) => id));
     for (const [id, card] of cards) if (!keep.has(id)) { nearby.unobserve(card.node); cards.delete(id); }
@@ -232,9 +234,9 @@ export function createLibrary({ load, onType, age, pane }) {
     if (statusText.textContent !== says) statusText.textContent = says;
     again.hidden = phase !== 'failed';
     status.hidden = !says;
-    // A node that moves or hides loses the focus.
-    if (focused === again && again.hidden) results.focus({ preventScroll: true });
-    else if (node.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll: true });
+    // A node that moves, hides or goes away loses the focus.
+    const lost = !node.contains(focused) || focused === again && again.hidden;
+    if (hadFocus && (lost || document.activeElement !== focused)) (lost ? results : focused).focus({ preventScroll: true });
   }
 
   async function ask(before) {
@@ -244,7 +246,10 @@ export function createLibrary({ load, onType, age, pane }) {
     try {
       const answer = await load({ type, q: words(), before });
       if (order !== asked) return;
-      const kept = !before && items.length ? mergeFirstPage(items, answer.items, answer.next) : answer.items;
+      // When the links end, all items start again from the first page.
+      renewed = !before && Date.now() - linkedAt >= LINK_MS;
+      const kept = !before && !renewed ? mergeFirstPage(items, answer.items, answer.next) : answer.items;
+      if (!before && (renewed || !items.length)) startLinks();
       // Older items that stayed keep their own place to go on from.
       if (before || kept.length === answer.items.length) next = answer.next;
       items = before ? [...items, ...answer.items.filter((item) => !cards.has(item.id))] : kept;
@@ -257,12 +262,18 @@ export function createLibrary({ load, onType, age, pane }) {
       failed = before;
     }
     render();
+    renewed = false;
     // The end can still be on screen after a short page.
     last.unobserve(end);
     if (phase === 'ready' && next) last.observe(end);
   }
   const more = () => (next && phase !== 'loading' ? ask(next) : null);
   const refresh = () => ask(null);
+  function startLinks() {
+    linkedAt = Date.now();
+    window.clearTimeout(renewal);
+    renewal = window.setTimeout(refresh, LINK_MS);
+  }
   function restart() {
     items = [];
     next = null;
@@ -285,6 +296,12 @@ export function createLibrary({ load, onType, age, pane }) {
   return {
     node,
     refresh,
+    destroy() {
+      asked += 1;
+      window.clearTimeout(typing);
+      window.clearTimeout(renewal);
+      for (const observer of [nearby, last, sizes]) observer.disconnect();
+    },
     /** `opened`: the view was not on the screen, so its items can be old. */
     show(wanted, unreadThreads, opened) {
       unread = unreadThreads;

@@ -36,8 +36,18 @@ publish('Red square', { 'red.png': png(64, 48, [200, 20, 20]) });
 publish('Cargo table', { 'cargo.csv': 'ship,tons\nAda,120\nBea,90\n' });
 await api('/api/artifacts', { title: 'Which colour', kind: 'form', payload: { fields: [{ id: 'c', type: 'choice', label: 'Pick a colour', options: ['Teal', 'Ochre'] }] } });
 
-async function app(t, size, address = '#/library', { colorScheme = 'light' } = {}) {
-  const page = await browser.newPage({ ...sizes[size], colorScheme, serviceWorkers: 'block' });
+async function app(t, size, address = '#/library', { clock = false } = {}) {
+  const page = await browser.newPage({ ...sizes[size], serviceWorkers: 'block' });
+  // The clock of Playwright needs scripts in each frame. This one jumps half a day at a call of later().
+  if (clock) {
+    await page.addInitScript(() => {
+      const { setTimeout, Date: { now } } = window, long = [];
+      let ahead = 0;
+      Date.now = () => now() + ahead;
+      window.setTimeout = (run, wait, ...rest) => (wait > 3_600_000 ? long.push(run) : setTimeout(run, wait, ...rest));
+      window.later = () => { ahead += 12 * 3_600_000 + 1000; long.splice(0).forEach((run) => run()); };
+    });
+  }
   page.setDefaultTimeout(12_000);
   const errors = [];
   page.on('pageerror', (error) => { if (!/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
@@ -241,9 +251,11 @@ test('the keyboard keeps its place when the grid changes', async (t) => {
   publish('Harbour plan', { 'report.md': '# Harbour plan\n\nThe quay opens in June.\n' }, '--update', plan.id);
   await card('Harbour plan').locator('.mini-p', { hasText: 'June' }).waitFor();
   assert.match(await focus(), /Cargo table/);
+  // A chip that goes away leaves the focus in the grid.
+  await chip('Audio').focus();
   await api(`/api/threads/${film.thread}/trash`, {});
   await chip('Audio').waitFor({ state: 'detached' });
-  assert.match(await focus(), /Cargo table/);
+  assert.equal(await page.evaluate(() => document.activeElement.className), 'library-results');
 
   const find = page.getByLabel('Filter by title or agent');
   await find.fill('cargo');
@@ -254,40 +266,33 @@ test('the keyboard keeps its place when the grid changes', async (t) => {
   assert.equal(await page.evaluate(() => location.hash), '#/library');
 });
 
-test('a page in a card follows its revision and its newest link', async (t) => {
-  const { page, card, press, reach } = await app(t, 'iPad', '#/mail/inbox');
-  let link = 'old';
+test('a page in a card follows its revision, and gets a new link before the old one ends', async (t) => {
+  const { page, card } = await app(t, 'iPad', '#/mail/inbox', { clock: true });
+  let link = 'first';
   await page.route((url) => url.pathname === '/api/library', async (route) => {
     const answer = await route.fetch(), body = await answer.json();
-    for (const { id, view } of body.items) {
-      if (id !== alone.id) continue;
-      // The first link is over. The later ones go to the same files with another spelling.
-      if (link === 'old') Object.assign(view, { base_url: '/a/gone/', expires_at: 1 });
-      else view.base_url = view.base_url.replace('/a/', `/a/${link}/../`);
-    }
+    // Each link goes to the same files with another spelling.
+    for (const { id, view } of body.items) if (id === alone.id) view.base_url = view.base_url.replace('/a/', `/a/${link}/../`);
     await route.fulfill({ response: answer, json: body });
   });
   await page.evaluate(() => { location.hash = '#/library'; });
-  const frame = card('Loose page').locator('iframe');
-  const heading = async (text) => {
-    await page.waitForFunction((source) => document.querySelector('.card iframe')?.getAttribute('src').includes(source), link);
+  const heading = async (text, name) => {
+    await page.waitForFunction((source) => document.querySelector('.card iframe')?.getAttribute('src').includes(source), `/a/${name}/`);
     await page.frameLocator('.card iframe').locator('h1', { hasText: text }).waitFor();
   };
-  await frame.waitFor();
-  assert.equal(await frame.getAttribute('src'), '/a/gone/');
+  await heading('before', 'first');
+  const kept = await page.locator('.card iframe').elementHandle();
   link = 'second';
   const note = publish('Side note', { 'report.md': '# Side note\n' });
-  await heading('before');
-  link = 'third';
-  await press(card('Side note'));
-  await reach(`#/thread/${note.thread}`);
-  await page.waitForTimeout(400);
-  await page.goBack();
   await card('Side note').waitFor();
-  await page.waitForTimeout(500);
-  assert.match(await frame.getAttribute('src'), /second|third/, 'a link that works stays');
+  await page.waitForTimeout(300);
+  assert.equal(await kept.evaluate((node) => node.isConnected), true, 'a link that works stays');
   publish('Loose page', { 'index.html': '<!doctype html><title>Loose page</title><h1>next</h1>' }, '--update', alone.id);
-  await heading('next');
+  await heading('next', 'second');
+  // A link of the hub works for 12 to 13 hours. Nothing else happens on the hub in that time.
+  link = 'third';
+  await page.evaluate(() => window.later());
+  await heading('next', 'third');
   await api(`/api/threads/${note.thread}/trash`, {});
 });
 
