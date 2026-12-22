@@ -38,6 +38,7 @@ pub mod password_auth;
 mod profile_photos;
 mod push;
 pub mod trash_api;
+pub mod viewer_assets;
 pub mod web_assets;
 
 /// Closed server operating mode exposed in `AppState` and `/api/admin/status`.
@@ -1446,6 +1447,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(artifact_files::serve::router())
         .merge(blobs::api::router())
         .merge(web_assets::router())
+        .merge(viewer_assets::router())
         .with_state(state)
         .merge(fed_router)
         .layer(axum::middleware::from_fn_with_state(

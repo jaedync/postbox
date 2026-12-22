@@ -19,6 +19,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::capability::{Capability, LinkCheck};
+use super::fragment::page_of;
 use super::range::{select, Selection};
 use super::zip::{plan, Entry, Segment, Source};
 use super::{policy, zip};
@@ -122,7 +123,7 @@ impl Lookup<'_> {
     }
 
     fn inline_page(&self, live: &LiveRevision) -> Result<Found, ServeError> {
-        let body = self.body()?;
+        let body = page_of(self.body()?);
         Ok(Found {
             content: Content::Inline {
                 sha256: content_hash_hex(body.as_bytes()),
@@ -187,7 +188,8 @@ impl Lookup<'_> {
         }
         let mut entries = Vec::with_capacity(files.len() + 1);
         if let Some(name) = inline_name {
-            let bytes = self.body()?.into_bytes();
+            let body = self.body()?;
+            let bytes = if live.summary.kind == ArtifactKind::Html { page_of(body) } else { body }.into_bytes();
             entries.push(Entry {
                 name: name.into(),
                 size: bytes.len() as u64,

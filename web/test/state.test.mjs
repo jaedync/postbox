@@ -30,12 +30,30 @@ import {
   parseHashDeepLink,
   parseMailHash,
   reduce,
+  senderOf,
   syncDisplayOf,
   transitionAfterSend,
   visibleThreads,
 } from "../src/state.js";
 import { createKeyGuard } from "../src/tap-guard.js";
 import { filterPaletteEntries, fuzzyScore } from "../src/palette.js";
+
+test("the sender of a thread is an agent that wrote, not one that only read it", () => {
+  const agent = (handle) => ({ handle, via: "agent" });
+  const readers = [agent("a-reader"), agent("bracket-work")];
+  const owner = { handle: "owner", via: "human" };
+  // The newest agent post wins, because the row shows the text of the newest post.
+  assert.equal(senderOf({ participants: readers, contributors: [owner, agent("bracket-work"), agent("old")] }), "bracket-work");
+  // A file without a post: the agent that published it.
+  assert.equal(senderOf({ participants: readers, artifact_author: agent("render-farm") }), "render-farm");
+  assert.equal(senderOf({ participants: readers, artifact_author: agent("render-farm"), contributors: [owner] }), "render-farm");
+  // A question from a person: the agent that works on it.
+  assert.equal(senderOf({ participants: readers, contributors: [owner], owner_handle: "worker" }), "worker");
+  assert.equal(senderOf({ participants: [owner], artifact_author: owner }), null);
+  // An older hub sends only participants.
+  assert.equal(senderOf({ participants: [owner, agent("solo")] }), "solo");
+  assert.equal(senderOf(null), null);
+});
 
 test('a delayed Mail timeline must not roll back newer replies or reactions in Agents', async () => {
   const { acceptsTimeline } = await import('../src/state.js');

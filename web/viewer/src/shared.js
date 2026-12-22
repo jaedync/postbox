@@ -35,6 +35,15 @@ export function setState(state, message = '') {
   tell(state, message ? { message } : {});
 }
 
+const LINK_ENDED = 'The link to this file has ended. Open the artifact again.';
+/** The stage gets a new link for a file with an ended one. A viewer in a tab of its own shows the message. */
+export const linkError = (status) => Object.assign(new Error(status === 404 || status === 410 ? LINK_ENDED : `The server answered ${status}.`), { ended: status === 404 || status === 410 });
+export function fail(error, message) {
+  console.error(error);
+  if (error?.ended) tell('ended');
+  setState('error', message);
+}
+
 export function setProgress(done, total) {
   const bar = document.getElementById('bar');
   if (!bar) return;
@@ -77,7 +86,7 @@ export function passKeysToStage() {
 /** Download with progress. The size comes from the response, never from the link. */
 export async function fetchBytes(url) {
   const response = await fetch(url, { credentials: 'omit' });
-  if (!response.ok) throw new Error(response.status === 404 ? 'The file is not there. Open the artifact again to get a new link.' : `The server answered ${response.status}.`);
+  if (!response.ok) throw linkError(response.status);
   const total = Number(response.headers.get('Content-Length')) || 0;
   if (!response.body) return response.arrayBuffer();
   const reader = response.body.getReader();

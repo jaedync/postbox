@@ -23,7 +23,7 @@ await build({
   define: { 'import.meta.url': 'VIEWER_AT', 'process.env.NODE_ENV': '"production"' }
 });
 await build({ ...common, entryPoints: [join(here, 'src/model.css'), join(here, 'src/pdf.css')], loader: { '.svg': 'empty', '.gif': 'empty' }, external: ['instrument-sans.woff2'] });
-await build({ ...common, entryPoints: { 'pdf.worker': join(pdf, 'legacy/build/pdf.worker.mjs') }, format: 'esm', define: {} });
+await build({ ...common, entryPoints: { 'pdf.worker': join(pdf, 'legacy/build/pdf.worker.mjs') }, format: 'iife', define: {} });
 
 await copyFile(join(here, '../fonts/instrument-sans-latin.woff2'), join(out, 'instrument-sans.woff2'));
 
@@ -35,7 +35,8 @@ for (const file of ['draco/gltf/draco_wasm_wrapper.js', 'draco/gltf/draco_decode
 
 // One file with an index: [u32 index length][index JSON][bytes].
 const index = {}; const parts = []; let at = 0;
-const pick = [['cmaps', /\.bcmap$/], ['standard_fonts', /\.(pfb|ttf)$/], ['wasm', /^(openjpeg|jbig2|qcms_bg)\.wasm$/]];
+// Liberation Sans is GPL-2.0, so it stays out: a PDF that names Helvetica or Arial without the font uses the system's.
+const pick = [['cmaps', /\.bcmap$/], ['standard_fonts', /^Foxit.*\.pfb$/], ['wasm', /^(openjpeg|jbig2|qcms_bg)\.wasm$/]];
 for (const [folder, wanted] of pick) {
   for (const name of (await readdir(join(pdf, folder))).sort()) {
     if (!wanted.test(name)) continue;

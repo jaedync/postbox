@@ -4,6 +4,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
 import { cancelledFetch } from './webkit-errors.mjs';
+import { MAIL_NAV } from './layout_contract.mjs';
 
 const { webkit, devices } = await loadPlaywright();
 const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
@@ -30,9 +31,11 @@ function fixture() {
   return data;
 }
 
-const pill = name => `[data-mail-filter="${name}"]`;
+// A phone has Artifacts in its tab bar. Every other filter is a pill or a sidebar entry.
+const pill = name => `[data-mail-filter="${name}"]:visible, [data-mobile-tab="${name}"]:visible`;
+const active = name => `[data-mail-filter="${name}"].is-active:visible, [data-mobile-tab="${name}"].is-active:visible`;
 const row = id => `.thread-row[data-thread-id="${id}"] .thread-row-main`;
-const count = `${pill('artifacts')} .mail-filter-count`;
+const count = '[data-mail-filter="artifacts"]:visible .mail-filter-count, [data-mobile-tab="artifacts"]:visible .mobile-tab-badge';
 const rows = page => page.locator('.thread-row').evaluateAll(items => items.map(n => n.dataset.threadId));
 const markAll = page => page.getByRole('button', { name: 'Mark all read' });
 
@@ -56,7 +59,7 @@ test('opening a palette result after an Agents preview reads only the selected r
   await page.goto(url);
   await page.locator('#nav-agents-btn').click();
   await page.locator('.agent-forum-stream[data-thread-id="report-1"] [data-message-id]').first().waitFor();
-  await page.locator('#nav-mail-btn').click();
+  await page.locator(MAIL_NAV).click();
   await page.keyboard.press('Control+k');
   await page.locator('#palette-input').fill('Review report-2');
   const selected = page.waitForResponse('**/api/threads/report-2/read');
@@ -212,12 +215,13 @@ async function painting(page) {
       const r = node.getBoundingClientRect();
       return node.contains(document.elementFromPoint(r.left + r.width * x, r.top + r.height * y));
     };
-    const tab = document.querySelector('[data-mail-filter="artifacts"]');
-    const { width, height, top } = image.getBoundingClientRect();
+    const tab = [...document.querySelectorAll('[data-mail-filter="artifacts"], [data-mobile-tab="artifacts"]')].find(n => n.getClientRects().length);
+    const { width, height, top, bottom, left } = image.getBoundingClientRect();
+    const at = tab.getBoundingClientRect();
     return {
       width, height, loaded: image.complete && image.naturalWidth > 0, opacity: getComputedStyle(image).opacity,
       uncovered: [.2, .5, .8].every(x => [.2, .5, .8].every(y => hit(image, x, y))),
-      reachable: tab.getBoundingClientRect().bottom <= top && hit(tab, .5, .5) && hit(tab.querySelector('.mail-filter-count'), .5, .5),
+      reachable: (at.bottom <= top || at.top >= bottom || at.right <= left) && hit(tab, .5, .5) && hit(tab.querySelector('.mail-filter-count, .mobile-tab-badge'), .5, .5),
     };
   });
   assert.ok(result.loaded && result.width >= 300 && result.height >= 180 && result.opacity === '1' && result.uncovered && result.reachable,
@@ -266,8 +270,7 @@ for (const [name, profile] of [['iPhone 15', devices['iPhone 15']], ['iPad Pro 1
     assert.equal(await page.locator('#mobile-tab-mail-badge').textContent(), '1');
     assert.equal(await markAll(page).count(), 0);
     if (compact) await page.locator(row('request')).tap();
-    await page.locator('.thread-tools summary').tap();
-    await page.locator('.thread-commands').getByText('Snooze', { exact: true }).tap();
+    await page.locator('.thread-snooze-btn').tap();
     const art = await painting(page);
     t.diagnostic(`Uncovered painting: ${art.width} x ${art.height} CSS px`);
     assert.equal(await page.locator('#nav-mail-badge').textContent(), '');
@@ -303,7 +306,7 @@ for (const [name, profile] of [['iPhone 15', devices['iPhone 15']], ['iPad Pro 1
     await page.locator(count).waitFor({ state: 'hidden' });
     assert.ok((await retry).every(response => response.ok()));
     await page.reload();
-    await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+    await page.locator(active('artifacts')).waitFor();
     assert.equal(await markAll(page).count(), 0);
     assert.equal(await page.locator(count).textContent(), '');
     assert.deepEqual(await rows(page), reports);
@@ -323,8 +326,7 @@ for (const name of ['iPhone 15', 'iPad Pro 11']) {
     await page.locator(row('t-form')).waitFor();
     assert.deepEqual(await rows(page), ['t-form']);
     await page.locator(row('t-form')).tap();
-    await page.locator('.thread-tools summary').tap();
-    await page.locator('.thread-commands').getByText('Snooze', { exact: true }).tap();
+    await page.locator('.thread-snooze-btn').tap();
     const result = await painting(page);
     assert.equal(result.width, devices[name].viewport.width - (name === 'iPhone 15' ? 32 : 64));
     t.diagnostic(`Full-size fixture: ${result.width} x ${result.height} CSS px`);
@@ -344,7 +346,7 @@ for (const name of ['iPhone 15', 'iPad Pro 11']) {
     await page.locator(count).waitFor({ state: 'hidden' });
     assert.equal(await markAll(page).count(), 0);
     await page.reload();
-    await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+    await page.locator(active('artifacts')).waitFor();
     assert.equal((await rows(page)).length, 5);
   });
 }
@@ -365,14 +367,14 @@ test('demo: the Artifacts filter and the command palette open the same reports',
   assert.ok((await rows(page)).includes('t-diff'));
   assert.equal(new URL(page.url()).hash, '#/mail/artifacts');
   await page.locator('#nav-agents-btn').click();
-  await page.locator('#nav-mail-btn').click();
-  await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+  await page.locator(pill('artifacts')).click();
+  await page.locator(active('artifacts')).waitFor();
   await page.locator('#header-search-btn').click();
   await page.locator('.search-form input').fill('v0.4 deployment');
   await page.locator('.search-form input').press('Enter');
   await page.locator('.search-hit').click();
-  await page.locator(`${pill('inbox')}[aria-selected="true"]`).waitFor();
+  await page.locator(active('inbox')).waitFor();
   assert.equal(new URL(page.url()).hash, '', 'Search must not leave a stale Artifacts address');
   await page.evaluate(() => { location.hash = '#/mail/artifacts'; });
-  await page.locator(`${pill('artifacts')}[aria-selected="true"]`).waitFor();
+  await page.locator(active('artifacts')).waitFor();
 });

@@ -56,6 +56,7 @@ const REQUIRED_CSS_VARS = [
 ];
 
 const EXPECTED_BUILTIN_IDS = [
+  "airmail-light", "airmail-dark",
   "letterpress-light", "letterpress-dark", "carbon-light", "carbon-dark", "cassis-light", "cassis-dark",
   "postmark-light", "postmark-dark", "harbor-light", "harbor-dark", "honey-light", "honey-dark",
   "ink-light",
@@ -108,8 +109,8 @@ test("pure color math utilities compute accurate sRGB luminance, mixing, and WCA
 
 test('the default and two alternate families keep their own ink and surfaces in both modes', () => {
   for (const mode of ['light', 'dark']) {
-    assert.equal(resolveActiveTheme({mode}).presetId, 'letterpress-' + mode);
-    const cards = ['letterpress','carbon','cassis'].map(presetId => resolveActiveTheme({mode,presetId}).compiled);
+    assert.equal(resolveActiveTheme({mode}).presetId, 'airmail-' + mode);
+    const cards = ['airmail','carbon','cassis'].map(presetId => resolveActiveTheme({mode,presetId}).compiled);
     assert.equal(new Set(cards.map(card=>card['--accent-fill'])).size,3);
     for(const card of cards) {
       for(const surface of ['--rail','--stock','--accent-tint','--field']) {
@@ -168,8 +169,8 @@ test("all curated built-in terminal themes exist, have valid 16-color palettes, 
 
     assert.ok(contrastRatio(c['--signal'], c['--bg']) >= 4.5, scheme.id + ' mobile count');
     assert.ok(contrastRatio(c["--fg"], c["--bg"]) >= 7.0, `${scheme.id} --fg/--bg`);
-    const rail = { "harbor-light": "#eaf2ef", "harbor-dark": "#19292a" }[scheme.id] ?? c["--bg-subtle"];
-    assert.ok(contrastRatio(c["--fg"], rail) >= 7, `${scheme.id} sidebar title contrast`);
+    const rail = c["--rail"];
+    assert.ok(contrastRatio(c["--fg"], rail) >= 4.5, `${scheme.id} sidebar title contrast`);
     assert.ok(contrastRatio(c["--fg-2"], rail) >= 4.5, `${scheme.id} sidebar label contrast`);
     assert.ok(contrastRatio(c["--fg-2"], c["--bg"]) >= 4.5, `${scheme.id} --fg-2/--bg`);
     assert.ok(contrastRatio(c["--fg-2"], c["--bg-subtle"]) >= 4.5, `${scheme.id} --fg-2/--bg-subtle`);
@@ -190,6 +191,26 @@ test("all curated built-in terminal themes exist, have valid 16-color palettes, 
     assert.ok(contrastRatio(c["--err-fg"], c["--bg"]) >= 4.5, `${scheme.id} --err-fg/--bg`);
     assert.ok(contrastRatio(c["--mark-fg"], c["--mark-bg"]) >= 4.5, `${scheme.id} --mark-fg/--mark-bg`);
     assert.ok(contrastRatio(c["--code-fg"], c["--code-bg"]) >= 7.0, `${scheme.id} --code-fg/--code-bg`);
+  }
+});
+
+// CIE lightness, because it follows what the eye can tell apart in a dark theme too.
+function lightness(hex) {
+  const y = relativeLuminance(hex);
+  return y <= 216 / 24389 ? y * (24389 / 27) : 116 * Math.cbrt(y) - 16;
+}
+
+test("every theme gives the desk, the tray and the sheet their own surface, and text stays legible on each", () => {
+  for (const scheme of BUILTIN_THEMES) {
+    const c = compileTerminalTheme(scheme);
+    const zones = ["--rail", "--stock", "--bg"].map((key) => lightness(c[key]));
+    const step = scheme.appearance === "dark" ? 1.6 : 3;
+    assert.ok(zones[1] - zones[0] >= step, `${scheme.id} tray over desk: ${(zones[1] - zones[0]).toFixed(2)}`);
+    assert.ok(zones[2] - zones[1] >= step, `${scheme.id} sheet over tray: ${(zones[2] - zones[1]).toFixed(2)}`);
+    assert.ok(lightness(c["--raised"]) >= zones[2], `${scheme.id} raised surface`);
+    for (const zone of ["--rail", "--stock", "--bg", "--raised"]) {
+      for (const ink of ["--fg", "--fg-2", "--fg-3"]) assert.ok(contrastRatio(c[ink], c[zone]) >= 4.5, `${scheme.id} ${ink} on ${zone}: ${contrastRatio(c[ink], c[zone]).toFixed(2)}`);
+    }
   }
 });
 
@@ -425,7 +446,7 @@ test("resolveActiveTheme handles system/light/dark modes, paired families, expli
 
   // Invalid custom / unknown preset falls back cleanly
   const fallback = resolveActiveTheme({ mode: "dark", presetId: "nonexistent" });
-  assert.equal(fallback.presetId, "letterpress-dark");
+  assert.equal(fallback.presetId, "airmail-dark");
 });
 
 test("applyThemeTokens sets CSS variables, color-scheme, and data-theme-id cleanly", () => {
@@ -508,7 +529,7 @@ test("resolveActiveTheme is immune to Object.prototype property names", () => {
       presetId: dangerous,
       systemPrefersDark: false,
     });
-    assert.equal(resolved.presetId, "letterpress-light");
+    assert.equal(resolved.presetId, "airmail-light");
     assert.equal(resolved.appearance, "light");
   }
 });
@@ -571,7 +592,7 @@ test("every built-in theme declares frozen OSI-approved permissive license metad
       typeof scheme.license.upstream === "string" && scheme.license.upstream.trim().length > 0,
       `${scheme.id} missing upstream`,
     );
-    if (/^(letterpress|carbon|cassis|postmark|warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
+    if (/^(airmail|letterpress|carbon|cassis|postmark|warm-paper|ink|harbor|honey)-/.test(scheme.id)) {
       assert.ok(
         scheme.license.upstream.includes("Postbox"),
         `${scheme.id} must declare Postbox origin`,

@@ -4,11 +4,12 @@
 import { earlierRevision, lineDiff, revisionText } from "./diff.js";
 import { renderMermaidSvg } from "./mermaid.js";
 import { formatDeliveryStatus } from "./state.js";
+import { resolveInBundle } from "./file-text.js";
+import { openLightbox } from "./lightbox.js";
 import { answerRows, draftFor, saveDraft, missingAnswers, transitionSubmission } from "./decisions.js";
 
 const SAFE_URL_RE = /^(https?:\/\/\S+|\/(?![/\\])\S*)$/i;
 const MAX_CALLOUT_DEPTH = 3;
-let activeLightboxCleanup = null;
 
 const CALLOUT_LABELS = Object.freeze({
   note: "Note",
@@ -254,7 +255,8 @@ export function parseMarkdownBlocks(source) {
   return blocks;
 }
 
-export function parseInlineTokens(text) {
+/** With the view of an artifact, a relative link or picture is one of its files. */
+export function parseInlineTokens(text, view = null) {
   const input = String(text || "");
   const tokens = [];
   const pattern =
@@ -274,7 +276,8 @@ export function parseInlineTokens(text) {
     } else if (raw.startsWith("![")) {
       const imgMatch = raw.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
       if (imgMatch) {
-        tokens.push({ type: "image", alt: imgMatch[1], src: safeImageSrc(imgMatch[2]) });
+        const own = resolveInBundle(view, imgMatch[2]);
+        tokens.push({ type: "image", alt: imgMatch[1], src: own?.href ?? safeImageSrc(imgMatch[2]), ...(own ? { file: own.file } : {}) });
       }
     } else if (raw.startsWith("**")) {
       tokens.push({ type: "strong", text: raw.slice(2, -2) });
@@ -283,7 +286,7 @@ export function parseInlineTokens(text) {
     } else {
       const linkMatch = raw.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
       if (linkMatch) {
-        const href = safeHref(linkMatch[2]);
+        const href = resolveInBundle(view, linkMatch[2])?.href ?? safeHref(linkMatch[2]);
         if (href) {
           tokens.push({ type: "link", text: linkMatch[1], href });
         } else {
@@ -342,61 +345,25 @@ function buildImage(src, alt, cls = "", loading = "lazy") {
   return img;
 }
 
-function openMediaLightbox(src, alt, caption) {
-  if (typeof document === "undefined" || !document.body) return;
-
-  if (typeof activeLightboxCleanup === "function") {
-    activeLightboxCleanup();
-  } else {
-    const existing = document.querySelector?.(".media-lightbox");
-    if (existing && typeof existing.remove === "function") existing.remove();
-  }
-
-  const backdrop = makeEl("div", "media-lightbox");
-  backdrop.setAttribute("role", "dialog");
-  backdrop.setAttribute("aria-modal", "true");
-  backdrop.setAttribute("aria-label", alt || caption || "Image preview");
-
-  const closeBtn = makeEl("button", "btn btn-secondary media-lightbox-close", "Close");
-  closeBtn.type = "button";
-  closeBtn.setAttribute("aria-label", "Close image preview");
-
-  const figure = makeEl("figure", "media-lightbox-figure");
-  figure.append(buildImage(src, alt, "media-lightbox-img", "eager"));
-  if (caption || alt) {
-    figure.append(makeEl("figcaption", "media-lightbox-caption", caption || alt));
-  }
-
-  const cleanup = () => {
-    document.removeEventListener?.("keydown", onKeyDown);
-    if (typeof backdrop.remove === "function") backdrop.remove();
-    if (activeLightboxCleanup === cleanup) activeLightboxCleanup = null;
-  };
-  const onKeyDown = (ev) => {
-    if (ev.key === "Escape") cleanup();
-  };
-
-  activeLightboxCleanup = cleanup;
-  closeBtn.addEventListener("click", cleanup);
-  backdrop.addEventListener("click", (ev) => {
-    if (ev.target === backdrop) cleanup();
-  });
-  document.addEventListener?.("keydown", onKeyDown);
-
-  backdrop.append(closeBtn, figure);
-  document.body.append(backdrop);
-  if (typeof closeBtn.focus === "function") closeBtn.focus();
+// The whole document shares one row of pictures, so the reader can go from one to the next.
+function openPictures(img) {
+  const root = img.closest(".artifact, .markdown-body, .forum-post") || img.parentElement;
+  const all = [...root.querySelectorAll(".md-figure-img, .gallery-picture")];
+  openLightbox(all.map((node) => ({ src: node.src, title: node.dataset.caption || node.alt })), all.indexOf(img));
 }
 
 function buildZoomableImageFigure(src, alt, caption, extraCls = "") {
   const img = buildImage(src, alt, "md-figure-img");
   if (img.tagName !== "IMG") return img;
   const fig = makeEl("figure", `md-figure ${extraCls}`.trim());
-  const frame = makeEl("div", "md-figure-frame");
+  // The frame keeps a place for the picture until its size is known.
+  const frame = makeEl("div", "md-figure-frame is-pending");
+  for (const event of ["load", "error"]) img.addEventListener(event, () => frame.classList.remove("is-pending"), { once: true });
   img.tabIndex = 0;
   img.setAttribute("role", "button");
   img.setAttribute("aria-label", alt ? `Zoom image: ${alt}` : "Zoom image");
-  const triggerZoom = () => openMediaLightbox(img.src, alt || "", caption || "");
+  if (caption) img.dataset.caption = caption;
+  const triggerZoom = () => openPictures(img);
   img.addEventListener("click", triggerZoom);
   img.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" || ev.key === " ") {
@@ -411,6 +378,19 @@ function buildZoomableImageFigure(src, alt, caption, extraCls = "") {
     fig.append(makeEl("figcaption", "md-figcaption", capText));
   }
   return fig;
+}
+
+// The picture syntax also shows a video or a sound of the same artifact.
+function buildMedia(url, alt, file, extraCls = "") {
+  if (file?.viewer !== "video" && file?.viewer !== "audio") return buildZoomableImageFigure(url, alt, alt, extraCls);
+  const player = makeEl(file.viewer, `md-${file.viewer}`);
+  Object.assign(player, { controls: true, preload: "metadata", src: url });
+  if (file.viewer === "video") player.playsInline = true;
+  if (alt) player.setAttribute("aria-label", alt);
+  const figure = makeEl("figure", `md-figure ${extraCls}`.trim());
+  figure.append(player);
+  if (alt) figure.append(makeEl("figcaption", "md-figcaption", alt));
+  return figure;
 }
 
 function renderMermaidBlock(source) {
@@ -428,11 +408,11 @@ function renderMermaidBlock(source) {
   return wrap;
 }
 
-function renderMarkdownBlockContent(blk, depth = 0) {
+function renderMarkdownBlockContent(blk, depth = 0, view = null) {
   if (blk.type === "heading") {
     const h = document.createElement(`h${Math.min(4, Math.max(2, blk.level + 1))}`);
     h.className = "md-heading";
-    appendInline(h, blk.text);
+    appendInline(h, blk.text, { view });
     return h;
   }
   if (blk.type === "hr") {
@@ -450,7 +430,7 @@ function renderMarkdownBlockContent(blk, depth = 0) {
   if (blk.type === "blockquote") {
     const bq = makeEl("blockquote", "md-blockquote");
     const p = makeEl("p", "md-p");
-    appendInline(p, blk.text);
+    appendInline(p, blk.text, { view });
     bq.append(p);
     return bq;
   }
@@ -458,7 +438,7 @@ function renderMarkdownBlockContent(blk, depth = 0) {
     if (depth >= MAX_CALLOUT_DEPTH) {
       const bq = makeEl("blockquote", "md-blockquote");
       const p = makeEl("p", "md-p");
-      appendInline(p, blk.text || blk.title);
+      appendInline(p, blk.text || blk.title, { view });
       bq.append(p);
       return bq;
     }
@@ -466,20 +446,21 @@ function renderMarkdownBlockContent(blk, depth = 0) {
     aside.append(makeEl("div", "md-callout-title", blk.title));
     if (blk.text) {
       const body = makeEl("div", "md-callout-body");
-      body.append(renderMarkdownFragment(blk.text, depth + 1));
+      body.append(renderMarkdownFragment(blk.text, depth + 1, view));
       aside.append(body);
     }
     return aside;
   }
   if (blk.type === "image") {
-    return buildZoomableImageFigure(blk.url, blk.alt, blk.alt);
+    const own = resolveInBundle(view, blk.url);
+    return buildMedia(own?.href ?? blk.url, blk.alt, own?.file);
   }
   if (blk.type === "ordered_list") {
     const ol = makeEl("ol", "md-list md-list-ordered");
     if (blk.start && blk.start !== 1) ol.start = blk.start;
     for (const item of blk.items) {
       const li = document.createElement("li");
-      appendInline(li, item);
+      appendInline(li, item, { view });
       ol.append(li);
     }
     return ol;
@@ -488,7 +469,7 @@ function renderMarkdownBlockContent(blk, depth = 0) {
     const ul = makeEl("ul", "md-list");
     for (const item of blk.items) {
       const li = document.createElement("li");
-      appendInline(li, item);
+      appendInline(li, item, { view });
       ul.append(li);
     }
     return ul;
@@ -503,7 +484,7 @@ function renderMarkdownBlockContent(blk, depth = 0) {
     const htr = document.createElement("tr");
     for (const cell of blk.headers) {
       const th = document.createElement("th");
-      appendInline(th, cell);
+      appendInline(th, cell, { view });
       htr.append(th);
     }
     thead.append(htr);
@@ -512,7 +493,7 @@ function renderMarkdownBlockContent(blk, depth = 0) {
       const tr = document.createElement("tr");
       for (const cell of row) {
         const td = document.createElement("td");
-        appendInline(td, cell);
+        appendInline(td, cell, { view });
         tr.append(td);
       }
       tbody.append(tr);
@@ -522,19 +503,19 @@ function renderMarkdownBlockContent(blk, depth = 0) {
     return scroll;
   }
   const p = makeEl("p", "md-p");
-  appendInline(p, blk.text);
+  appendInline(p, blk.text, { view });
   return p;
 }
 
 /**
  * Render safe Markdown blocks into a DOM fragment for forms, forum posts, and descriptions (zero innerHTML).
  */
-export function renderMarkdownFragment(markdown, depth = 0) {
+export function renderMarkdownFragment(markdown, depth = 0, view = null) {
   const frag = document.createDocumentFragment();
   const blocks = parseMarkdownBlocks(formatMessageBody(markdown));
   for (const blk of blocks) {
     const wrap = makeEl("div", "md-block");
-    wrap.append(renderMarkdownBlockContent(blk, depth));
+    wrap.append(renderMarkdownBlockContent(blk, depth, view));
     frag.append(wrap);
   }
   return frag;
@@ -628,20 +609,8 @@ export function applyDiffDecision(decisions, hunkId, decision) {
   return { ...decisions, [hunkId]: allowed };
 }
 
-export function paginateGallery(items, page, perPage = 3) {
-  const safePerPage = Math.max(1, perPage);
-  const totalPages = Math.max(1, Math.ceil(items.length / safePerPage));
-  const clamped = Math.max(0, Math.min(page, totalPages - 1));
-  const start = clamped * safePerPage;
-  return {
-    page: clamped,
-    totalPages,
-    slice: items.slice(start, start + safePerPage),
-  };
-}
-
-function appendInline(parent, text, { allowImages = true } = {}) {
-  for (const tok of parseInlineTokens(text)) {
+function appendInline(parent, text, { allowImages = true, view = null } = {}) {
+  for (const tok of parseInlineTokens(text, view)) {
     if (tok.type === "text") {
       parent.append(typeof document.createTextNode === "function" ? document.createTextNode(tok.text) : tok.text);
     } else if (tok.type === "br") {
@@ -652,15 +621,15 @@ function appendInline(parent, text, { allowImages = true } = {}) {
       parent.append(code);
     } else if (tok.type === "strong") {
       const strong = document.createElement("strong");
-      strong.textContent = tok.text;
+      appendInline(strong, tok.text, { allowImages, view });
       parent.append(strong);
     } else if (tok.type === "em") {
       const em = document.createElement("em");
-      em.textContent = tok.text;
+      appendInline(em, tok.text, { allowImages, view });
       parent.append(em);
     } else if (tok.type === "image") {
       if (allowImages) {
-        parent.append(buildZoomableImageFigure(tok.src, tok.alt, tok.alt, "md-figure-inline"));
+        parent.append(buildMedia(tok.src, tok.alt, tok.file, "md-figure-inline"));
       } else if (tok.alt) {
         parent.append(typeof document.createTextNode === "function" ? document.createTextNode(tok.alt) : tok.alt);
       }
@@ -896,7 +865,23 @@ function attachRevisionBar(root, artifact, { onRenderContent, onAfterChange }) {
 }
 
 // 1. Markdown report with anchored inline comments, revision history, and in-page find
-export function renderMarkdownArtifact(artifact, { onAddComment }) {
+function noteIcon() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "icon");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M4 4h12v9.5H9.5L6 16.5v-3H4z");
+  svg.append(path);
+  return svg;
+}
+
+const LONG_DOCUMENT = 14;
+
+const plainTitle = (text) => String(text || "").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+
+/** `shownTitle` is the title above the document. A first heading with the same words is hidden. */
+export function renderMarkdownArtifact(artifact, { onAddComment, shownTitle }) {
   const root = makeEl("section", "artifact artifact-markdown");
   const bodyHost = makeEl("div", "artifact-body-host");
   const findCtrl = createFindBar(bodyHost);
@@ -917,18 +902,26 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
       const wrap = makeEl("div", "md-block");
       wrap.dataset.anchor = blk.id;
 
-      const contentNode = renderMarkdownBlockContent(blk);
+      const contentNode = renderMarkdownBlockContent(blk, 0, artifact.view);
 
       const row = makeEl("div", "md-block-row");
       row.append(contentNode);
 
       const anchorComments = commentsByAnchor.get(blk.id) || [];
-      const noteBtn = makeEl(
-        "button",
-        "btn btn-quiet md-comment-btn",
-        anchorComments.length ? `Notes (${anchorComments.length})` : "Note",
-      );
+      wrap.hidden = blk === blocks[0] && blk.type === "heading" && anchorComments.length === 0 &&
+        plainTitle(blk.text) !== "" && plainTitle(blk.text) === plainTitle(shownTitle);
+      const noteBtn = makeEl("button", "md-comment-btn");
       noteBtn.type = "button";
+      const noteLabel = anchorComments.length ? `Notes (${anchorComments.length})` : "Add a note";
+      noteBtn.setAttribute("aria-label", noteLabel);
+      noteBtn.title = noteLabel;
+      noteBtn.append(noteIcon(), ...(anchorComments.length ? [makeEl("span", null, String(anchorComments.length))] : []));
+      noteBtn.classList.toggle("has-notes", anchorComments.length > 0);
+      // Touch has no hover: a tap on a paragraph shows its note button.
+      row.addEventListener("click", () => {
+        bodyHost.querySelector?.(".md-block-row.is-active")?.classList.remove("is-active");
+        row.classList.add("is-active");
+      });
       row.append(noteBtn);
       wrap.append(row);
 
@@ -975,7 +968,8 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
     }
   }
 
-  const hasRevBar = attachRevisionBar(root, artifact, {
+  const tools = makeEl("div", "doc-tools");
+  const hasRevBar = attachRevisionBar(tools, artifact, {
     onRenderContent: (chosenRev, diffPanel) => {
       if (diffPanel) {
         bodyHost.replaceChildren(diffPanel);
@@ -992,7 +986,10 @@ export function renderMarkdownArtifact(artifact, { onAddComment }) {
     drawMarkdown(artifact.markdown || "");
   }
 
-  root.append(findCtrl.bar, bodyHost);
+  // A short note needs no search field.
+  if (parseMarkdownBlocks(artifact.markdown || "").length >= LONG_DOCUMENT) tools.append(findCtrl.bar);
+  if (tools.childNodes.length) root.append(tools);
+  root.append(bodyHost);
   return root;
 }
 
@@ -1237,7 +1234,7 @@ function attachSendBar(form, artifact, values, draft, { onSubmit, onCancel }) {
 }
 
 export function renderFormArtifact(artifact, options = {}) {
-  const {delivery, hideWaitingHumanPill, onReload} = options;
+  const {onReload} = options;
   if (artifact.submittedAt && (options.previousRequest || (!artifact.conflict && !artifact.editing))) return renderAnswer(artifact, options);
   const root = makeEl("section", "artifact artifact-form");
   const draft = draftFor(artifact);
@@ -1246,16 +1243,6 @@ export function renderFormArtifact(artifact, options = {}) {
     root.append(makeEl("p", "banner banner-warn", "This request changed. Review the current choices before you send."));
   }
 
-
-  const deliveryInfo = formatDeliveryStatus(delivery);
-  if (deliveryInfo && !artifact.editing && !(hideWaitingHumanPill && deliveryInfo.stage === "waiting_human")) {
-    const statusRow = makeEl("div", "form-delivery-bar");
-    statusRow.dataset.deliveryStage = deliveryInfo.stage;
-    statusRow.append(
-      makeEl("span", `delivery-pill delivery-pill-${deliveryInfo.tone}`, deliveryInfo.label),
-    );
-    root.append(statusRow);
-  }
   if (artifact.description) {
     const brief = makeEl("div", "form-description form-brief");
     brief.append(renderMarkdownFragment(artifact.description));
@@ -1583,101 +1570,70 @@ function buildGalleryTileSvg(item) {
 
 export function renderGalleryArtifact(artifact, { onGalleryUpdate, onGalleryDecide }) {
   const root = makeEl("section", "artifact artifact-gallery");
-  let page = 0;
-  const perPage = artifact.perPage || 3;
-  let items = (artifact.items || []).map((x) => ({ ...x }));
-
-  const summary = makeEl("p", "mono-meta");
+  const items = (artifact.items || []).map((x) => ({ ...x }));
+  const summary = makeEl("p", "gallery-summary");
   const grid = makeEl("div", "gallery-grid");
-  const pager = makeEl("div", "gallery-pager");
-  root.append(summary, grid, pager);
+  root.append(summary, grid);
 
-  function draw() {
-    const active = items.filter((it) => !it.removed);
-    const pickedCount = active.filter((it) => it.picked).length;
-    summary.textContent = `${pickedCount} picked, ${active.length} shown`;
+  const count = () => {
+    const kept = items.filter((item) => !item.removed).length;
+    const picked = items.filter((item) => item.picked && !item.removed).length;
+    summary.textContent = [`${kept} ${kept === 1 ? "picture" : "pictures"}`, picked ? `${picked} picked` : "", kept < items.length ? `${items.length - kept} removed` : ""].filter(Boolean).join(", ");
+  };
 
-    const sliceState = paginateGallery(active, page, perPage);
-    page = sliceState.page;
-    grid.replaceChildren();
-
-    for (const item of sliceState.slice) {
-      const card = makeEl("article", `gallery-card ${item.picked ? "is-picked" : ""}`);
-      const frame = makeEl("div", "gallery-frame");
-      // The built-in icon study draws swatches. Never substitute a swatch for a supplied source.
-      frame.append(item.src === undefined && item.swatch
-        ? buildGalleryTileSvg(item)
-        : buildImage(item.src, item.title));
-      const meta = makeEl("div", "gallery-meta");
-      meta.append(makeEl("h4", null, item.title), makeEl("span", "mono-meta", item.caption || ""));
-
-      const controls = makeEl("div", "gallery-actions");
-      const pickBtn = makeEl("button", `btn ${item.picked ? "btn-primary" : "btn-secondary"}`, item.picked ? "Picked" : "Pick");
-      pickBtn.type = "button";
-      const runGalleryAction = async (action, applyLocal) => {
-        pickBtn.disabled = true;
-        removeBtn.disabled = true;
-        try {
-          if (typeof onGalleryDecide === "function") {
-            const ok = await onGalleryDecide(item.id, action);
-            if (ok === false) return;
-          }
-          applyLocal();
-          onGalleryUpdate?.(items);
-          draw();
-        } catch {
-          // Error is reported by caller; keep server-confirmed state.
-        } finally {
-          pickBtn.disabled = false;
-          removeBtn.disabled = false;
-        }
-      };
-
-      pickBtn.addEventListener("click", () => {
-        const action = item.picked ? "reset" : "pick";
-        void runGalleryAction(action, () => {
-          item.picked = !item.picked;
-          item.removed = false;
-        });
-      });
-
-      const removeBtn = makeEl("button", "btn btn-quiet", "Remove");
-      removeBtn.type = "button";
-      removeBtn.addEventListener("click", () => {
-        void runGalleryAction("remove", () => {
-          item.removed = true;
-          item.picked = false;
-        });
-      });
-
-      controls.append(pickBtn, removeBtn);
-      card.append(frame, meta, controls);
-      grid.append(card);
-    }
-
-    pager.replaceChildren();
-    const prevBtn = makeEl("button", "btn btn-secondary", "Previous");
-    prevBtn.type = "button";
-    prevBtn.disabled = sliceState.page <= 0;
-    prevBtn.addEventListener("click", () => {
-      page = Math.max(0, page - 1);
-      draw();
-    });
-
-    const indicator = makeEl("span", "mono-meta", `Page ${sliceState.page + 1} of ${sliceState.totalPages}`);
-
-    const nextBtn = makeEl("button", "btn btn-secondary", "Next");
-    nextBtn.type = "button";
-    nextBtn.disabled = sliceState.page >= sliceState.totalPages - 1;
-    nextBtn.addEventListener("click", () => {
-      page = Math.min(sliceState.totalPages - 1, page + 1);
-      draw();
-    });
-
-    pager.append(prevBtn, indicator, nextBtn);
-  }
-
-  draw();
+  // A removed picture keeps its place and can come back, so no other picture moves under the pointer.
+  const buildCard = (item) => {
+    const card = makeEl("article", "gallery-card");
+    const frame = makeEl("div", "gallery-frame");
+    // The built-in icon study draws swatches. Never substitute a swatch for a supplied source.
+    const picture = item.src === undefined && item.swatch ? buildGalleryTileSvg(item) : buildImage(item.src, item.title, "gallery-picture");
+    if (picture.tagName === "IMG") {
+      const open = makeEl("button", "gallery-open");
+      open.type = "button";
+      open.setAttribute("aria-label", `Open ${item.title || "the picture"}`);
+      open.append(picture);
+      open.addEventListener("click", () => openPictures(picture));
+      frame.append(open);
+    } else frame.append(picture);
+    const meta = makeEl("div", "gallery-meta");
+    if (item.title) meta.append(makeEl("h4", null, item.title));
+    if (item.caption) meta.append(makeEl("p", "gallery-caption", item.caption));
+    const pick = makeEl("button", "btn gallery-pick");
+    const remove = makeEl("button", "btn btn-quiet gallery-remove");
+    pick.type = remove.type = "button";
+    const actions = makeEl("div", "gallery-actions");
+    actions.append(pick, remove);
+    const sync = () => {
+      card.classList.toggle("is-picked", Boolean(item.picked && !item.removed));
+      card.classList.toggle("is-removed", Boolean(item.removed));
+      pick.classList.toggle("btn-primary", Boolean(item.picked));
+      pick.classList.toggle("btn-secondary", !item.picked);
+      pick.textContent = item.picked ? "Picked" : "Pick";
+      pick.setAttribute("aria-pressed", String(Boolean(item.picked)));
+      pick.hidden = Boolean(item.removed);
+      remove.textContent = item.removed ? "Put back" : "Remove";
+      count();
+    };
+    const run = async (action, change) => {
+      pick.disabled = remove.disabled = true;
+      try {
+        if (typeof onGalleryDecide === "function" && await onGalleryDecide(item.id, action) === false) return;
+        Object.assign(item, change);
+        onGalleryUpdate?.(items);
+        sync();
+      } catch {
+        // The caller shows the error. The card keeps the state that the server confirmed.
+      } finally {
+        pick.disabled = remove.disabled = false;
+      }
+    };
+    pick.addEventListener("click", () => void run(item.picked ? "reset" : "pick", { picked: !item.picked, removed: false }));
+    remove.addEventListener("click", () => void run(item.removed ? "reset" : "remove", { picked: false, removed: !item.removed }));
+    card.append(frame, meta, actions);
+    sync();
+    return card;
+  };
+  grid.append(...items.map(buildCard));
   return root;
 }
 
@@ -1808,165 +1764,6 @@ export function renderDashboardArtifact(artifact) {
   return root;
 }
 
-const HTML_IFRAME_CSP = "default-src 'none'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;";
-const HTML_VIEW = Object.freeze({ READER: 'reader', FULL: 'full' });
-const MAX_READER_HEIGHT = 12000;
-
-export function buildSandboxedHtmlSrcdoc(rendered, theme = globalThis.document?.documentElement?.dataset?.theme) {
-  const source = String(rendered ?? '');
-  const policy = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${HTML_IFRAME_CSP}">`;
-  // Only the server's canonical prefix can precede the CSP. Never search arbitrary
-  // HTML for a <head> token: it could be inside a comment, attribute or stylesheet.
-  const prefix = source.match(/^[\t\n\f\r ]*<!doctype html>[\t\n\f\r ]*<html(?: (?:id|class|style|lang|dir|role|title|hidden|tabindex|width|height|(?:aria|data)-[\w.:-]*)="[^"<>]*")*>[\t\n\f\r ]*<head>/i)?.[0];
-  if (prefix) return prefix + policy + source.slice(prefix.length);
-
-  // Legacy or malformed wrappers are not fragments. Fail closed instead of trying
-  // to sanitize HTML again with string replacements in the browser.
-  const fragment = /<(?:!|\/?(?:html|head|body|meta|base|link)\b)/i.test(source) ? '' : source;
-  const scheme = theme === 'dark' || theme === 'light' ? theme : 'light dark';
-  const base = `<style>:root{color-scheme:${scheme};font-family:system-ui,sans-serif;overflow-wrap:anywhere}img,svg{max-width:100%}</style>`;
-  return `<!DOCTYPE html><html lang="en"><head>${policy}${base}</head><body>${fragment}</body></html>`;
-}
-
-// 6. The same iframe stays mounted in the reader and in the modal top layer.
-export function renderHtmlArtifact(artifact, { theme, onTitle } = {}) {
-  const root = makeEl('dialog', 'artifact artifact-html');
-  root.setAttribute('open', '');
-  const toolbar = makeEl('div', 'html-artifact-toolbar');
-  const title = makeEl('strong', 'html-artifact-title', artifact.title || 'HTML artifact');
-  const toggle = makeEl('button', 'btn btn-quiet', 'Open full view');
-  toggle.type = 'button';
-  toolbar.append(title, toggle);
-  const frame = makeEl('iframe', 'html-artifact-frame');
-  // Same origin lets the parent measure layout. Never grant scripts: the sandbox
-  // also denies forms, popups and top navigation. CSP independently denies scripts.
-  frame.setAttribute('sandbox', 'allow-same-origin');
-  frame.setAttribute('referrerpolicy', 'no-referrer');
-  frame.setAttribute('title', title.textContent);
-  root.setAttribute('aria-label', title.textContent);
-  let view = { tag: HTML_VIEW.READER };
-  let observer;
-  let pending = 0;
-  function measure() {
-    if (pending || view.tag !== HTML_VIEW.READER) return;
-    pending = requestAnimationFrame(() => {
-      pending = 0;
-      if (!frame.isConnected || view.tag !== HTML_VIEW.READER || !frame.contentDocument?.body) return;
-      // Measure from a stable viewport each time, so 100vh layouts cannot grow on
-      // every observation and a collapsed disclosure can shrink the frame again.
-      // Keep the parent's scroll range intact during the temporary shrink.
-      root.style.minHeight = `${root.offsetHeight}px`;
-      frame.style.removeProperty('height');
-      const { documentElement: page, body } = frame.contentDocument;
-      // scrollHeight includes the viewport even if a short document does not fill it.
-      const height = page.scrollHeight > page.clientHeight || !page.offsetHeight
-        ? page.scrollHeight : Math.max(page.offsetHeight, body.offsetTop + body.scrollHeight);
-      frame.style.height = `${Math.min(height, MAX_READER_HEIGHT)}px`;
-      root.style.removeProperty('min-height');
-    });
-  }
-  // WebKit also blocks parent-installed key handlers in the scriptless document.
-  // Return focus after a background tap, but never steal it from a native control.
-  function restoreFocus() {
-    requestAnimationFrame(() => {
-      const doc = frame.contentDocument;
-      if (view.tag === HTML_VIEW.FULL && document.activeElement === frame && doc?.activeElement === doc?.body) {
-        toggle.focus({ preventScroll: true });
-      }
-    });
-  }
-  const back = () => transition('back');
-  /** @param {'open' | 'close' | 'back' | 'detach'} event */
-  function transition(event) {
-    if (view.tag === HTML_VIEW.READER && event === 'open') {
-      root.close();
-      root.showModal();
-      toggle.textContent = 'Close full view';
-      window.addEventListener('blur', restoreFocus);
-      let entry = null;
-      try {
-        const key = window.navigation?.currentEntry?.key;
-        // No app entry key (app.js ENTRY_KEY): once the modal closes, a history move
-        // into this entry is a move like any other and starts a visit for its address.
-        history.pushState({ ...history.state, htmlFullView: true, postboxEntry: null }, '');
-        entry = { key };
-        window.addEventListener('popstate', back, { once: true });
-      } catch (error) {
-        console.warn('Browser history is unavailable for full view.', error.name);
-      }
-      view = { tag: HTML_VIEW.FULL, entry };
-    } else if (view.tag === HTML_VIEW.FULL && event !== 'open') {
-      window.removeEventListener('popstate', back);
-      window.removeEventListener('blur', restoreFocus);
-      // Local links can add iframe history. Use the exact parent entry, never
-      // history.length (which includes forward entries and can overshoot the app).
-      if (event !== 'back' && view.entry && history.state?.htmlFullView) {
-        if (view.entry.key) {
-          window.navigation.traverseTo(view.entry.key).finished.catch(error => {
-            console.warn('Could not return to the reader history entry.', error.name);
-          });
-        } else history.back();
-      }
-      view = { tag: HTML_VIEW.READER };
-      if (event === 'detach') return;
-      root.close();
-      root.show();
-      toggle.textContent = 'Open full view';
-      measure();
-    } else return;
-    toggle.focus({ preventScroll: true });
-  }
-  function keydown(event) {
-    if (view.tag !== HTML_VIEW.FULL) return;
-    event.stopPropagation(); // No Mail shortcuts behind the modal.
-    if (event.key === 'Escape' || event.key === 'BrowserBack') {
-      event.preventDefault();
-      transition('close');
-    }
-  }
-  toggle.addEventListener('click', () => transition(view.tag === HTML_VIEW.FULL ? 'close' : 'open'));
-  root.addEventListener('cancel', event => { event.preventDefault(); transition('close'); });
-  root.addEventListener('keydown', keydown);
-  frame.addEventListener('load', () => {
-    observer?.disconnect();
-    const doc = frame.contentDocument;
-    if (!doc?.body) return;
-    if (doc.title) {
-      title.textContent = doc.title;
-      frame.setAttribute('title', doc.title);
-      root.setAttribute('aria-label', doc.title);
-      onTitle?.(doc.title);
-    }
-    // Bare fragments on links resolve against the embedding URL in WebKit. Pin
-    // them to this document before enabling interaction. No frame scripts needed.
-    for (const link of doc.querySelectorAll('a')) {
-      const href = link.getAttribute('href') || link.getAttribute('xlink:href');
-      link.removeAttribute('xlink:href');
-      link.removeAttribute('target');
-      if (href?.startsWith('#')) link.setAttribute('href', `about:srcdoc${href}`);
-      else link.removeAttribute('href');
-    }
-    frame.inert = false;
-    observer = new ResizeObserver(() => {
-      if (!frame.isConnected) {
-        observer.disconnect();
-        transition('detach');
-      } else measure();
-    });
-    observer.observe(document.documentElement); // Host height can change without a width change.
-    observer.observe(frame);
-    observer.observe(doc.body);
-    observer.observe(doc.documentElement);
-    doc.fonts.ready.then(measure);
-    measure();
-  });
-  frame.inert = true;
-  frame.setAttribute('srcdoc', buildSandboxedHtmlSrcdoc(artifact.html, theme));
-  root.append(toolbar, frame);
-  return root;
-}
-
-// 7. Link-preview Card artifact
 export function renderCardArtifact(artifact) {
   const root = makeEl("section", "artifact artifact-card");
   const body = makeEl("article", "card-artifact-surface");

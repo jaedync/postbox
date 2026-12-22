@@ -264,6 +264,15 @@ export function syncDisplayOf(sync) {
   }
 }
 
+const firstAgent = (people) => (people ?? []).find((person) => person?.via === "agent")?.handle;
+
+// The agent that a row and a header name: the newest writer, then the publisher of the file.
+// `participants` also holds sessions that only read the thread, so it comes last.
+export function senderOf(thread) {
+  return firstAgent(thread?.contributors) || firstAgent([thread?.artifact_author]) ||
+    thread?.owner_handle || thread?.record?.state?.owner || firstAgent(thread?.participants) || null;
+}
+
 export function bucketOfThread(thread) {
   if (thread?.trashed_at != null) {
     return "trash";

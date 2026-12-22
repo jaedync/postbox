@@ -608,7 +608,7 @@ function makeBackIcon() {
   return svg;
 }
 
-function stripMarkdownPreview(text) {
+export function stripMarkdownPreview(text) {
   return String(text || "")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]+)`/g, "$1")
@@ -2181,6 +2181,20 @@ function rosterSignature(topic, peers) {
     assignmentLabel(topic.thread), topic.participants.map(h => [peers.get(h)?.status, peers.get(h)?.forum_listening])]);
 }
 
+// The people list is a popup: a press outside it or Escape closes it.
+function closeRosterFrom(event) {
+  const open = document.querySelector('.topic-roster[open]');
+  if (!open || (event.type === 'keydown' ? event.key !== 'Escape' : open.contains(event.target) || event.target.closest?.('.profile-popover'))) return;
+  open.open = false;
+  if (event.type !== 'keydown') return;
+  event.stopPropagation();
+  open.querySelector('summary').focus({ preventScroll: true });
+}
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('pointerdown', closeRosterFrom);
+  document.addEventListener('keydown', closeRosterFrom, true);
+}
+
 function updateForumHeading(headMain, topic, peers) {
   const prior = headMain.querySelector?.('.topic-roster');
   const expanded = Boolean(prior?.open);
@@ -2290,7 +2304,7 @@ function renderForumTopicStage(
     const backBtn = el("button", "btn btn-quiet agents-back-btn");
     backBtn.type = "button";
     backBtn.setAttribute("aria-label", "Back to conversations");
-    backBtn.append(makeBackIcon(), el("span", null, "Back"));
+    backBtn.append(makeBackIcon(), el("span", null, "Agents"));
     backBtn.addEventListener("click", () => callbacks.onSelectConversation?.(null));
     mobileBar.append(backBtn, headActions);
     stageHead.replaceChildren(mobileBar, headMain);

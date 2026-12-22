@@ -3,6 +3,8 @@
 // checks the first two colors against the full compiler for every preset.
 (() => {
   const presets = {
+    'airmail-light': ['light', '#ffffff', '#141f30'],
+    'airmail-dark': ['dark', '#1b212a', '#e9eef6'],
     'letterpress-light': ['light', '#fffefa', '#202421'],
     'letterpress-dark': ['dark', '#1c1e1d', '#f8f6ee'],
     'carbon-light': ['light', '#ffffff', '#16191f'],
@@ -34,6 +36,7 @@
     'solarized-dark': ['dark', '#002b36', '#b0babb'],
   };
   const families = [
+    ['airmail', 'airmail-light', 'airmail-dark'],
     ['letterpress', 'letterpress-light', 'letterpress-dark'],
     ['carbon', 'carbon-light', 'carbon-dark'],
     ['cassis', 'cassis-light', 'cassis-dark'],

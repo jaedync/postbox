@@ -641,7 +641,6 @@ test("normalizeArtifact converts server ArtifactWithRevision payloads for form, 
       rev: 1,
       body_text: "",
       payload: {
-        page_size: 4,
         items: [
           { id: "i1", title: "One", src: "https://example.org/1.png", decision: "picked" },
           { id: "i2", title: "Two", src: "https://example.org/2.png", decision: "removed" },
@@ -649,7 +648,6 @@ test("normalizeArtifact converts server ArtifactWithRevision payloads for form, 
       },
     },
   });
-  assert.equal(gal.perPage, 4);
   assert.equal(gal.items[0].picked, true);
   assert.equal(gal.items[1].removed, true);
 
@@ -924,12 +922,17 @@ test("demo mode supports password login/change lifecycle, delivery stage update,
   assert.equal(submitted.delivery.stage, "sent");
 });
 
-test("HTML never falls back to the raw source when the server rendering is absent", () => {
-  const artifact = normalizeArtifact({
-    artifact: { id: 'missing', title: 'No rendering', kind: 'html' },
-    revision: { rev: 1, body_text: '<meta http-equiv="refresh"><script>marker()</script>' },
-  });
-  assert.equal(artifact.html, '');
+test("an artifact made of files keeps its view and never carries its source into the page", () => {
+  const view = { viewer: 'page', entry: 'index.html', base_url: '/a/cap/', files: [] };
+  for (const kind of ['html', 'files']) {
+    const artifact = normalizeArtifact({
+      artifact: { id: 'page', title: 'Page', kind, current_rev: 2 }, view,
+      revision: { rev: 1, kind, body_text: '<script>marker()</script>', rendered_html: '<p>old</p>' },
+    });
+    assert.equal(artifact.kind, kind);
+    assert.deepEqual(artifact.view, view);
+    assert.doesNotMatch(JSON.stringify(artifact), /marker|old/);
+  }
 });
 
 test("normalizeArtifact preserves html, card, motion, dashboard tables/series, and timestamps; getThread fetches single threads", async () => {
@@ -942,7 +945,8 @@ test("normalizeArtifact preserves html, card, motion, dashboard tables/series, a
       server_rev: 0,
       current_rev: 1,
       thread_id: null,
-      author: "worker-1",
+      author: "worker-1::pi-audit-1a2b@host",
+      author_handle: "audit-work",
       via: "agent",
       created_at: 1700000100,
       updated_at: 1700000200,
@@ -956,8 +960,8 @@ test("normalizeArtifact preserves html, card, motion, dashboard tables/series, a
     },
   });
   assert.equal(htmlArt.kind, "html");
-  assert.equal(htmlArt.html, "<h1>Raw</h1>");
   assert.equal(htmlArt.thread_id, null);
+  assert.equal(htmlArt.author, "audit-work");
   assert.equal(htmlArt.created_at, 1700000100);
   assert.equal(htmlArt.updated_at, 1700000200);
 

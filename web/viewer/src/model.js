@@ -13,7 +13,7 @@ import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
 import { USDLoader } from 'three/examples/jsm/loaders/USDLoader.js';
-import { CHROME, COARSE, el, fetchBytes, fileName, icon, onTheme, passKeysToStage, setState, sourceUrl } from './shared.js';
+import { CHROME, COARSE, el, fail, fetchBytes, fileName, icon, onTheme, passKeysToStage, setState, sourceUrl } from './shared.js';
 
 // Print formats put Z up. The scene puts Y up.
 const Z_UP = new Set(['stl', '3mf', 'ply']);
@@ -353,4 +353,4 @@ function explain(error) {
   return error?.message || 'This model cannot be shown.';
 }
 
-start().catch((error) => { console.error(error); onTheme(); setState('error', explain(error)); });
+start().catch((error) => { onTheme(); fail(error, explain(error)); });

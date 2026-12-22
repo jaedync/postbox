@@ -26,7 +26,7 @@ const olderPayloads = {
   dashboard: { kpis: [{ label: 'Pictures', value: 6 }] },
   motion: { fps: 24, tracks: [] }, card: { description: 'Earlier card' },
 };
-const older = kind => `.standalone-artifact-detail[data-artifact-id="old-${kind}"] .artifact-${kind}`;
+const older = kind => `.standalone-artifact-detail[data-artifact-id="old-${kind}"] ${kind === 'html' ? '.stage' : `.artifact-${kind}`}`;
 const hash = page => new URL(page.url()).hash;
 const paint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const visit = (page, target) => page.evaluate(value => new Promise(resolve => {
@@ -46,6 +46,10 @@ function fixture() {
   data.artifacts.solo = {
     artifact: { id: 'solo', title: 'Standalone report', thread_id: null, kind: 'markdown', current_rev: 1, server_rev: 1 },
     revision: { rev: 1, body_text: 'Standalone content' },
+  };
+  data.artifacts.titled = {
+    artifact: { id: 'titled', title: 'Weekly report', thread_id: null, kind: 'markdown', current_rev: 1, server_rev: 1 },
+    revision: { rev: 1, body_text: '# Weekly  Report\n\nIts content\n\n# Second' },
   };
   data.artifacts.form = {
     artifact: { id: 'form', title: 'Review', thread_id: null, kind: 'form', current_rev: 1, server_rev: 1 },
@@ -142,9 +146,26 @@ for (const [name, options] of [
     await page.locator(selected('review-1')).waitFor();
     await page.goBack();
     await checkReport(page);
-    await page.locator('.standalone-back-btn').tap();
+    await page.locator('#mobile-back-btn, .standalone-back-btn').filter({ visible: true }).tap();
     await page.locator(row).waitFor();
     assert.equal(hash(page), '');
+  });
+
+  scenario('a report link opens in its thread, also when the list is slower than the report', async ({ page, url }) => {
+    const list = await hold(page, '**/api/threads');
+    await page.goto(url + '#/artifact/review-0');
+    await list.request;
+    await page.waitForTimeout(400);
+    await list.release();
+    await page.locator(selected('review-0')).waitFor();
+    assert.equal(await page.locator('.standalone-artifact-detail').count(), 0);
+  });
+
+  scenario('a report does not repeat its title', async ({ page, url, }) => {
+    await page.goto(url + '#/artifact/titled');
+    await page.getByText('Its content', { exact: true }).waitFor();
+    const headings = await page.locator('.standalone-artifact-detail').getByRole('heading').allTextContents();
+    assert.deepEqual(headings, ['Weekly report', 'Second']);
   });
 
   scenario('all older attachments open by ID without reading the parent thread', async ({ page, url, reads }) => {

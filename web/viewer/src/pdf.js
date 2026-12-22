@@ -1,9 +1,11 @@
 import { pdfjsLib } from './pdf-engine.js';
 import { EventBus, FindState, LinkTarget, PDFFindController, PDFLinkService, PDFViewer } from 'pdfjs-dist/legacy/web/pdf_viewer.mjs';
-import { CHROME, COARSE, el, fileName, icon, onTheme, passKeysToStage, setProgress, setState, sourceUrl } from './shared.js';
+import { CHROME, COARSE, el, fail, fileName, icon, linkError, onTheme, passKeysToStage, setProgress, setState, sourceUrl } from './shared.js';
 
 // document.currentScript is set only while a classic script runs, so read it now.
 const HERE = new URL('./', document.currentScript.src).href;
+
+const WORKER_LIMIT_MS = 5000;
 
 /** Fonts, character maps and image decoders are one file, fetched only when a document needs one. */
 let pack;
@@ -23,10 +25,21 @@ class PackedData {
 }
 
 // A worker needs the origin of its page. This page has an opaque origin, so the worker comes from a blob.
-async function workerUrl() {
+// Chromium refuses a module worker from a blob here, and then PDF.js reads the document in the page.
+// So the viewer starts a classic worker. If the start fails, the script runs in the page.
+async function startWorker() {
   const response = await fetch(`${HERE}pdf.worker.js`, { credentials: 'omit' });
   if (!response.ok) throw new Error('The PDF reader did not load. Try again.');
-  return URL.createObjectURL(new Blob([await response.text()], { type: 'text/javascript' }));
+  const script = URL.createObjectURL(new Blob([await response.text()], { type: 'text/javascript' }));
+  let worker;
+  const started = await new Promise((done) => {
+    worker = new Worker(script);
+    worker.addEventListener('message', () => done(true), { once: true });
+    worker.addEventListener('error', () => done(false), { once: true });
+    setTimeout(done, WORKER_LIMIT_MS, false);
+  }).catch(() => false);
+  if (started) pdfjsLib.GlobalWorkerOptions.workerPort = worker;
+  else { worker?.terminate(); await import(script); }
 }
 
 const ICONS = {
@@ -100,7 +113,7 @@ async function start() {
   passKeysToStage();
   const url = sourceUrl();
   document.title = fileName(url);
-  pdfjsLib.GlobalWorkerOptions.workerSrc = await workerUrl();
+  await startWorker();
   const container = document.getElementById('pages');
   const bus = new EventBus();
   const linkService = new PDFLinkService({ eventBus: bus, externalLinkTarget: LinkTarget.BLANK, externalLinkRel: 'noopener noreferrer nofollow' });
@@ -116,7 +129,8 @@ async function start() {
   // On a wide screen a page at full width is too large to read, so the fit has an upper limit.
   let fitted = true;
   const fit = () => { viewer.currentScaleValue = 'page-width'; if (viewer.currentScale > 1.5) viewer.currentScale = 1.5; fitted = true; };
-  bus.on('pagesinit', fit);
+  // PDF.js scrolls to the edge of page 1 and hides the space above it.
+  bus.on('pagesinit', () => { fit(); container.scrollTop = 0; });
   const task = pdfjsLib.getDocument({ url: url.href, withCredentials: false, useWorkerFetch: false, BinaryDataFactory: PackedData, cMapUrl: 'pack/', cMapPacked: true, standardFontDataUrl: 'pack/', wasmUrl: 'pack/', isEvalSupported: false });
   task.onProgress = ({ loaded, total }) => setProgress(loaded, total);
   task.onPassword = (answer, reason) => {
@@ -126,7 +140,7 @@ async function start() {
     document.getElementById('note').append(form);
     input.focus();
   };
-  const pdf = await task.promise.catch((error) => { throw new Error(error?.name === 'InvalidPDFException' ? 'This file is not a readable PDF. Download it to check it in another program.' : error?.message || 'This document cannot be shown.'); });
+  const pdf = await task.promise.catch((error) => { throw error?.status >= 400 ? linkError(error.status) : new Error(error?.name === 'InvalidPDFException' ? 'This file is not a readable PDF. Download it to check it in another program.' : error?.message || 'This document cannot be shown.'); });
   viewer.setDocument(pdf);
   linkService.setDocument(pdf, null);
   await drawn;
@@ -140,4 +154,4 @@ async function start() {
   setState('ready');
 }
 
-start().catch((error) => { console.error(error); setState('error', error.message || 'This document cannot be shown.'); });
+start().catch((error) => fail(error, error.message || 'This document cannot be shown.'));

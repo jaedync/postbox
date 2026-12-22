@@ -6,6 +6,7 @@ const TOKEN_STORAGE_KEY = "postbox_api_token";
 
 const SSE_EVENT_NAMES = [
   "thread_updated",
+  "artifact_updated",
   "thread_created",
   "thread_state_changed",
   "thread_reply",
@@ -111,7 +112,8 @@ export function normalizeArtifact(raw, extras = {}) {
     id: meta.id,
     slug: meta.slug,
     title: meta.title,
-    kind: meta.kind,
+    // An older revision can have another kind than the current one.
+    kind: revision.kind ?? meta.kind,
     server_rev: meta.server_rev ?? 0,
     artifact_rev: revision.rev ?? meta.current_rev ?? 1,
     artifact_unread: raw.artifact_unread === true,
@@ -119,13 +121,17 @@ export function normalizeArtifact(raw, extras = {}) {
     current_rev: meta.current_rev ?? revision.rev ?? 1,
     thread_id: meta.thread_id ?? null,
     private: Boolean(meta.private),
-    author: meta.author,
+    author: meta.author_handle || meta.author,
     via: meta.via,
     created_at: meta.created_at ?? null,
     updated_at: meta.updated_at ?? null,
+    view: raw.view && typeof raw.view === "object" ? raw.view : null,
   };
 
-  if (meta.kind === "markdown") {
+  // A stage shows these from their files (stage.js). The text of a page stays on the server.
+  if (base.kind === "files" || base.kind === "html") return base;
+
+  if (base.kind === "markdown") {
     const rawComments = Array.isArray(extras.comments)
       ? extras.comments
       : Array.isArray(raw.comments)
@@ -135,25 +141,6 @@ export function normalizeArtifact(raw, extras = {}) {
       ...base,
       kind: "markdown",
       markdown: revision.body_text ?? payload.markdown ?? "",
-      comments: rawComments.map((c) => ({
-        ...c,
-        anchor: c.anchor ?? c.anchor_target ?? "blk-0",
-      })),
-    };
-  }
-
-  if (meta.kind === "html") {
-    const rawComments = Array.isArray(extras.comments)
-      ? extras.comments
-      : Array.isArray(raw.comments)
-        ? raw.comments
-        : [];
-    return {
-      ...base,
-      kind: "html",
-      // Only the server rendering has passed the document and stylesheet allowlists.
-      html: typeof revision.rendered_html === 'string' ? revision.rendered_html : '',
-      markdown: revision.body_text ?? "",
       comments: rawComments.map((c) => ({
         ...c,
         anchor: c.anchor ?? c.anchor_target ?? "blk-0",
@@ -222,7 +209,6 @@ export function normalizeArtifact(raw, extras = {}) {
         : [];
     return {
       ...base,
-      perPage: payload.page_size ?? raw.gallery_page?.page_size ?? 3,
       items: srcItems.map((it) => ({
         ...it,
         picked: it.decision === "picked" || Boolean(it.picked),
@@ -615,7 +601,6 @@ function buildDemoFixtures() {
           id: "art-gallery-1",
           kind: "gallery",
           artifact_rev: 1,
-          perPage: 3,
           items: [
             { id: "g1", title: "Study 01 · Warm cream", caption: "Radius 8px", swatch: "#faf6f1", ink: "#2c2825", accent: "#c45a2d", radius: 8, picked: true, removed: false },
             { id: "g2", title: "Study 02 · Linen", caption: "Radius 14px", swatch: "#f1e8dc", ink: "#2c2825", accent: "#a8471f", radius: 14, picked: false, removed: false },
@@ -1781,8 +1766,8 @@ export function createApiClient({
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       return requestJson(`/api/artifacts${suffix}`);
     },
-    async getArtifact(artifactId) {
-      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}`);
+    async getArtifact(artifactId, rev) {
+      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}${rev ? `?rev=${Number(rev)}` : ''}`);
     },
     async getArtifactComments(artifactId) {
       return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/comments`);

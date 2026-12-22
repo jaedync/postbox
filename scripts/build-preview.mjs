@@ -151,7 +151,7 @@ async function buildPreview(out) {
   html = replace(html, "__POSTBOX_UI_VERSION__", "demo");
   html = replace(html, "<title>Postbox</title>", "<title>Postbox · Demo</title>");
   html = replace(html, '<span class="brand-name">Postbox</span>', '<span class="brand-name">Postbox</span><span class="demo-label">Demo</span>');
-  html = replace(html, '<div class="topbar-right">', '<div class="topbar-right"><span class="mobile-only meta-text">Demo</span>');
+  html = replace(html, '<div id="topbar-right" class="topbar-right">', '<div id="topbar-right" class="topbar-right"><span class="mobile-only meta-text">Demo</span>');
   html = html.replace(/\s*<link rel="(?:manifest|icon|apple-touch-icon|preload|modulepreload)"[^>]*>/g, "");
   html = replace(html, '</head>', `<link rel="icon" href="data:,">\n  <style>${styles()}</style></head>`);
   html = replace(html, '</body>', `<script>${js}</script></body>`);

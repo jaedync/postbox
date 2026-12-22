@@ -12,7 +12,7 @@ const custom = { id:'deep-blue', appearance:'dark', background:'#101c32', foregr
 const scenarios = [
   ['dark', 'cassis', 'light'], ['light', 'postmark', 'dark'], ['system', 'catppuccin', 'dark'],
   ['system', 'nord', 'light'], ['light', 'custom', 'light', custom],
-  ['system', 'custom', 'dark', {background:'invalid'}], ['blocked', 'letterpress', 'dark'],
+  ['system', 'custom', 'dark', {background:'invalid'}], ['blocked', 'airmail', 'dark'],
 ];
 
 async function paint(page) {

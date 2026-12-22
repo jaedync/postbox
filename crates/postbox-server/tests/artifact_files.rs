@@ -221,9 +221,13 @@ async fn inline_html_and_markdown_get_views_and_links() {
     assert_eq!(html["view"]["entry"], "index.html");
     assert_eq!((&html["view"]["file_count"], &html["view"]["total_bytes"]), (&json!(1), &json!(raw.len())));
     let page = hub.open(&format!("{}index.html", base(&html)), &[("range", "bytes=0-3")]).await;
-    assert_eq!((page.status, page.bytes.as_slice()), (StatusCode::PARTIAL_CONTENT, b"<h1>".as_slice()));
+    assert_eq!((page.status, page.bytes.as_slice()), (StatusCode::PARTIAL_CONTENT, b"<!do".as_slice()));
     let page = hub.open(&base(&html), &[]).await;
-    assert_eq!(page.bytes, raw.as_bytes());
+    let text = String::from_utf8(page.bytes).unwrap();
+    assert!(text.contains(&format!("<body>\n{raw}\n</body>")), "a fragment gets a document around it: {text}");
+    let own = "<!doctype html><title>Own</title><p>As sent";
+    let full = hub.publish(&[], json!({ "kind": "html", "body": own })).await;
+    assert_eq!(hub.open(&base(&full), &[]).await.bytes, own.as_bytes());
     let download = hub.open(&format!("{}~download", base(&html)), &[]).await;
     assert!(download.header("content-disposition").contains("bundle.html"));
     let clash = hub.try_publish(&[("index.html", b"x")], json!({ "kind": "html", "body": raw })).await;

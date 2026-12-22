@@ -79,7 +79,7 @@ The kinds are `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motio
 
 - `files` also works with `markdown` and `html`. A relative link in the text then opens the file with that path.
 - An HTML `body` becomes the file `index.html`.
-- `entry` is the file that opens first. The default is `index.html`, then the only file, then the only page at the top level.
+- `entry` is the file that opens first. The default is `index.html`, then the only file, then the only page at the top level, then `README.md` or the only Markdown file at the top level.
 - An artifact has at most 2,000 files. A path is relative, uses `/` and has at most 512 bytes.
 - Upload the bytes first. If the hub does not have a file, the answer is `422` with `code: "missing_blobs"` and the list `missing`.
 - The scanner reads the first 2 MiB of each text file. It refuses secrets in files as it does in a body.

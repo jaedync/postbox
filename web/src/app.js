@@ -15,6 +15,7 @@ import {
   isSuppressedAuditEvent,
   normalizeActivityPayload,
   renderAgentsWorkspace,
+  stripMarkdownPreview,
   tagProfileTrigger,
 } from "./agents-view.js";
 import { createAvatarNode } from "./avatars.js";
@@ -33,7 +34,6 @@ import {
   renderDiffArtifact,
   renderFormArtifact,
   renderGalleryArtifact,
-  renderHtmlArtifact,
   renderMarkdownArtifact,
   renderMarkdownFragment,
   renderMotionArtifact,
@@ -69,6 +69,7 @@ import {
   parseMailHash,
   pendingArtifactRead,
   reduce,
+  senderOf,
   syncDisplayOf,
   viewportForWidth,
   visibleThreads,
@@ -90,6 +91,11 @@ import {
   saveCustomTheme,
 } from "./themes.js";
 import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
+import { inLayer } from './layers.js';
+import { closeLightbox } from './lightbox.js';
+import { closeOverlay, openMenu } from './overlay.js';
+import { STAGE_ICONS, createStage, isStageArtifact } from './stage.js';
+import { ICONS, icon } from './viewers.js';
 
 const THEME_STORAGE_KEY = "postbox_theme";
 const THEME_PRESET_STORAGE_KEY = "postbox_theme_preset";
@@ -102,6 +108,26 @@ const MAIL_FILTER_LABELS = {
   snoozed: "Snoozed",
   all: "All",
   trash: "Trash",
+};
+
+const MAIL_FILTER_ICONS = {
+  inbox: ["M3 11.5 5.2 4h9.6L17 11.5V16H3z", "M3 11.5h4l1.2 2h3.6l1.2-2h4"],
+  artifacts: ICONS.model,
+  snoozed: ["M16.8 10a6.8 6.8 0 1 1-13.6 0 6.8 6.8 0 0 1 13.6 0", "M10 6.2V10l2.4 1.6"],
+  all: ["M3 5.5h14", "M3 10h14", "M3 14.5h14"],
+  trash: ["M3.8 5.5h12.4", "M7.8 5.5v-2h4.4v2", "M5.2 5.5l.8 11h8l.8-11", "M8.4 8.6v5", "M11.6 8.6v5"],
+};
+
+const KIND_ICONS = {
+  ...ICONS,
+  form: ["M3.5 3.5h13v13h-13z", "M6.4 7.4l1 1 1.8-2", "M11.4 7.4h2.6", "M6.4 12.4l1 1 1.8-2", "M11.4 12.4h2.6"],
+  html: ICONS.page,
+  files: ICONS.folder,
+  diff: ["M6.5 4v5", "M4 6.5h5", "M11 13.5h5", "M14.5 4 5.5 16"],
+  gallery: ["M3.5 3.5H9V9H3.5z", "M11 3.5h5.5V9H11z", "M3.5 11H9v5.5H3.5z", "M11 11h5.5v5.5H11z"],
+  dashboard: ["M3.5 16.5h13", "M5.5 13.5v-3", "M10 13.5V5", "M14.5 13.5V8"],
+  card: ["M3 5h14v10H3z", "M5.8 8.4h5", "M5.8 11.4h8.4"],
+  motion: ["M3 13c3-8 5 4 7-2s4-5 7-4"],
 };
 
 const EMPTY_FILTER_MESSAGES = {
@@ -522,6 +548,7 @@ function syncLinkedPost(thread, resizing = false) {
   if (!demoMode && !messagesLoadedFor.has(target.threadId)) return;
   if (!article || mountedDetail.isTrashed) return missingPost(target);
   postLink = nextPostLink(postLink, { type: 'REVEAL', target });
+  toggleDiscussion(true);
   revealPost(article);
   if (tag === 'Opening') dispatch({ type: 'LINK_OPENED' });
   // The post can already be in place, so the reveal may fire no scroll event.
@@ -634,6 +661,7 @@ async function applyPendingDeepLink() {
         state.linkHold === visit;
       try {
         const normalized = await hydrateNormalizedArtifact(raw);
+        if (normalized?.thread_id) await firstList();
         if (!currentVisit()) return;
         if (normalized?.id !== target.id) return failDeepLink('Artifact content is unavailable.');
         // A summary can change during hydration. Use the thread reader only if it can show
@@ -641,8 +669,11 @@ async function applyPendingDeepLink() {
         const matches = thread => thread.id === normalized.thread_id && thread.artifact_id === target.id &&
           (thread.artifact_rev == null || thread.artifact_rev === normalized.artifact_rev) &&
           (thread.artifact_server_rev == null || thread.artifact_server_rev === normalized.server_rev);
-        const parent = state.threads.find(matches) || state.trashedThreads.find(matches);
-        if (parent) {
+        const inList = [...state.threads, ...state.trashedThreads].find(thread => thread.id === normalized.thread_id);
+        // An agent often gives the link of a file before the list has its thread.
+        const parent = inList ?? (normalized.thread_id ? await resolveThreadById(normalized.thread_id) : null);
+        if (!currentVisit()) return;
+        if (parent && matches(parent)) {
           if (parent.artifact?.id !== target.id) {
             dispatch({ type: "THREAD_UPSERT", thread: { ...parent, artifact: normalized } });
           }
@@ -674,6 +705,13 @@ let threadReadSequence = 0;
 const formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
 let threadsLoadedOnce = false;
+const listWaiters = [];
+const FIRST_LIST_LIMIT_MS = 800;
+/** Gives the first list a short time. Without it, a link cannot know that its thread is in Mail. */
+const firstList = () => threadsLoadedOnce ? null : new Promise(done => {
+  listWaiters.push(done);
+  window.setTimeout(done, FIRST_LIST_LIMIT_MS);
+});
 const RESUME_DEBOUNCE_MS = 1500;
 // Past this, a returning page reloads its lists even when the stream looks healthy.
 const RESUME_REFRESH_AFTER_MS = 3000;
@@ -711,6 +749,10 @@ const dom = {
   settingsDefaultPwDot: document.getElementById("settings-default-pw-dot"),
   mobileTabBar: document.getElementById("mobile-tab-bar"),
   mobileTabMailBadge: document.getElementById("mobile-tab-mail-badge"),
+  mobileTabArtifactsBadge: document.getElementById("mobile-tab-artifacts-badge"),
+  mailNavSlot: document.getElementById("mail-nav-slot"),
+  sidebarSearch: document.getElementById("sidebar-search"),
+  topbarRight: document.getElementById("topbar-right"),
   mobileTabAgentsBadge: document.getElementById("mobile-tab-agents-badge"),
   mobileTabSettingsDot: document.getElementById("mobile-tab-settings-dot"),
 
@@ -774,14 +816,14 @@ function applyThemeAttribute() {
 }
 
 function listWidthLimit() {
-  const percent = parseFloat(getComputedStyle(dom.workspacePane).getPropertyValue("--list-cap"));
+  const percent = parseFloat(getComputedStyle(dom.mainColumn).getPropertyValue("--list-cap"));
   if (!Number.isFinite(percent)) return MAX_LIST_WIDTH;
-  return clampListWidth(dom.workspacePane.getBoundingClientRect().width * percent / 100);
+  return clampListWidth(dom.mainColumn.getBoundingClientRect().width * percent / 100);
 }
 
 function applyListWidthStyle(width = state.listWidth, limit = listWidthLimit()) {
   // Keep the saved preference when the grid temporarily caps the list.
-  dom.workspacePane.style.setProperty("--list-w", `${width}px`);
+  dom.mainColumn.style.setProperty("--list-w", `${width}px`);
   dom.paneResizer.setAttribute("aria-valuemax", String(limit));
   dom.paneResizer.setAttribute("aria-valuenow", String(Math.min(width, limit)));
 }
@@ -1043,14 +1085,25 @@ function agentsScrollKey(s) {
   return topic ? `agents:topic:${topic}` : `agents:${s.agentsMode}`;
 }
 
-function saveScrollForState(s, next) {
+// A resize lays the rows out again before the app hears of it, and WebKit then keeps no row in its
+// place. So the split list notes where the open row is, and a narrow list can put it back there.
+let heldRow = null;
+function holdOpenRow() {
+  const id = isWideViewport() && !dom.listPane.hidden ? activeThreadOf(state)?.id : null;
+  const row = threadRowMap.get(id)?.li;
+  heldRow = row ? { id, offset: rowOffset(row) } : null;
+}
+const rowOffset = row => row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top;
+
+function saveScrollForState(s, next, resized) {
   if (!s) return;
   if (s.view.tag === "Mail") {
     if (dom.listContent && !dom.listPane.hidden) {
       // The list is hidden on phones, so the browser cannot anchor it during a refresh.
       const top = dom.listContent.scrollTop;
       const row = next.view.tag === "Thread" ? threadRowMap.get(next.view.id)?.li : null;
-      const offset = row ? row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top : 0;
+      const held = resized && heldRow?.id === row?.dataset.threadId ? heldRow : null;
+      const offset = held ? held.offset : row ? rowOffset(row) : 0;
       scrollMemory.set(`mail-list:${s.view.filter}`, { top, id: row?.dataset.threadId, offset });
     }
   } else if (s.view.tag === "Agents") {
@@ -1082,6 +1135,12 @@ function revealWorkspace() {
   if (startupPending()) window.dispatchEvent(new Event('postbox-ready'));
 }
 
+// A focus that follows a press or a link shows no ring. After a key it does.
+let lastInputWasKey = false;
+document.addEventListener("keydown", () => { lastInputWasKey = true; }, true);
+document.addEventListener("pointerdown", () => { lastInputWasKey = false; }, true);
+const quietFocus = () => ({ preventScroll: true, focusVisible: lastInputWasKey });
+
 function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
@@ -1109,7 +1168,7 @@ function dispatch(action) {
     (prev.view.tag === "Agents" && next.view.tag === "Agents" && agentsScrollKey(prev) !== agentsScrollKey(next));
 
   if (viewChanged) {
-    saveScrollForState(prev, next);
+    saveScrollForState(prev, next, action.type === "VIEWPORT_CHANGED");
     if (prev.view.tag === "Search" && action.type === "OPEN_THREAD") {
       // Reveal the hit in split Mail now, or when Back restores the list on smaller screens.
       scrollMemory.set(`mail-list:${activeMailFilter(next)}`, { top: 0, id: action.id, offset: 0 });
@@ -1190,6 +1249,8 @@ function dispatch(action) {
     pendingPurgeId = null;
     closeActiveReactionPicker();
     profilePopover.close();
+    closeOverlay();
+    closeLightbox();
   } else if (state.sync.tag === 'AuthRequired' || prev.viewer?.handle !== state.viewer?.handle) {
     profilePopover.close();
   }
@@ -1225,7 +1286,10 @@ function dispatch(action) {
     syncNavigationFocus(prev, focused);
   }
   syncCalm();
-  if (action.type === "THREADS_LOADED") threadsLoadedOnce = true;
+  if (action.type === "THREADS_LOADED") {
+    threadsLoadedOnce = true;
+    for (const done of listWaiters.splice(0)) done();
+  }
   syncAttention(action.type === 'THREADS_LOADED' || action.type === 'SYNC_AUTH_REQUIRED');
 
   if (pendingScrollRestore) {
@@ -1235,8 +1299,7 @@ function dispatch(action) {
     if (restore.target === "list" && dom.listContent && !dom.listPane.hidden) {
       const row = threadRowMap.get(saved?.id)?.li;
       if (row) {
-        const offset = row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top;
-        dom.listContent.scrollTop += offset - saved.offset;
+        dom.listContent.scrollTop += rowOffset(row) - saved.offset;
       } else {
         dom.listContent.scrollTop = saved?.top ?? 0;
       }
@@ -1257,10 +1320,10 @@ function dispatch(action) {
   ) {
     dom.detailPane.scrollTop = 0;
   }
-  if (action.type === 'OPEN_THREAD' && state.view.tag === 'Thread') dom.mobileBackBtn.focus({ preventScroll: true });
+  if (action.type === 'OPEN_THREAD' && state.view.tag === 'Thread') dom.mobileBackBtn.focus(quietFocus());
   if ((action.type === 'MOVE_SELECTION' || action.type === 'OPEN_THREAD') && state.view.tag === 'Mail') {
     const item = threadRowMap.get(state.activeThreadId)?.mainBtn;
-    item?.focus({ preventScroll:true });
+    item?.focus(quietFocus());
     item?.scrollIntoView({block:'nearest'});
   }
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
@@ -1274,6 +1337,7 @@ function dispatch(action) {
   if (state.view.tag === 'Agents') markSelectedConversationRead();
   void markOpenedReportRead();
   const active = activeThreadOf(state);
+  if (heldRow?.id !== active?.id) holdOpenRow();
   if (active && (state.view.tag === "Thread" || (state.view.tag === "Mail" && isWideViewport()))) {
     if (state.sync.tag === 'AuthRequired') return;
     syncLinkedPost(active, action.type === 'VIEWPORT_CHANGED');
@@ -1303,9 +1367,9 @@ async function hydrateNormalizedArtifact(raw) {
   let answersEnvelope = null;
   let revisions = Array.isArray(raw.revisions) ? raw.revisions : null;
 
-  // The HTML reader displays only this rendering. Fetching its unused history
-  // would also make the hub parse and sanitize every historical document again.
-  if (!demoMode && artifactId && kind !== 'html') {
+  // The stage loads an older revision only when the reader picks one, so the list of revisions
+  // is not needed here.
+  if (!demoMode && artifactId && kind !== 'html' && kind !== 'files') {
     const revPromise =
       kind === "markdown" || kind === "diff" || (raw.artifact?.current_rev || 1) > 1
         ? api.getArtifactRevisions(artifactId).catch(() => null)
@@ -1332,9 +1396,9 @@ async function hydrateNormalizedArtifact(raw) {
   return normalized;
 }
 
-async function loadNormalizedArtifact(artifactId) {
+async function loadNormalizedArtifact(artifactId, rev) {
   if (!artifactId) return null;
-  const raw = await api.getArtifact(artifactId);
+  const raw = await api.getArtifact(artifactId, rev);
   return hydrateNormalizedArtifact(raw);
 }
 
@@ -2090,6 +2154,7 @@ function scheduleSseRefresh(needsActivity) {
     const includeActivity = sseRefreshNeedsActivity || state.view.tag === "Agents";
     sseRefreshNeedsActivity = false;
     void refreshThreads({ withFleet: !includeActivity });
+    void refreshOpenFile();
     if (includeActivity) {
       void refreshPeers();
       void refreshActivity();
@@ -2107,6 +2172,21 @@ function stopEvents() {
   window.clearTimeout(highlightAgentTimer);
   sseRefreshTimer = offlineVersionCheckTimer = highlightAgentTimer = null;
   pendingSseRefresh = pendingSseNeedsActivity = sseRefreshNeedsActivity = false;
+}
+
+/** A file that is open without its thread gets its new revision here. */
+async function refreshOpenFile() {
+  const { view } = state;
+  const open = view.tag === "Artifact" && view.phase === "Ready" ? view.artifact : null;
+  if (!isStageArtifact(open) || open.artifact_rev !== open.current_rev) return;
+  try {
+    const raw = await api.getArtifact(view.id);
+    if (!((raw?.artifact ?? raw)?.current_rev > open.current_rev)) return;
+    const next = await hydrateNormalizedArtifact(raw);
+    if (next && state.view.tag === "Artifact" && state.view.artifact === open) dispatch({ type: "ARTIFACT_LOADED", id: view.id, artifact: next });
+  } catch (error) {
+    console.warn("The open file was not checked for a new revision.", error?.status);
+  }
 }
 
 function reconnectEvents() {
@@ -2190,6 +2270,7 @@ function renderSidebar(counts) {
   for (const badge of [dom.mailNavBadge, dom.mobileTabMailBadge]) {
     showCount(badge, counts.inbox, counts.inbox === 1 ? 'Inbox item' : 'Inbox items');
   }
+  showCount(dom.mobileTabArtifactsBadge, counts.artifacts, 'unread');
   for (const badge of [dom.agentsNavBadge, dom.mobileTabAgentsBadge]) {
     showCount(badge, onlinePeers, 'online');
   }
@@ -2207,7 +2288,7 @@ function renderSidebar(counts) {
     const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
     dom.mobileTabBar.hidden = authGate;
     const activeTab = mailActive
-      ? "mail"
+      ? (activeMailFilter(state) === "artifacts" ? "artifacts" : "mail")
       : agentsActive
         ? "agents"
         : searchActive
@@ -2226,9 +2307,11 @@ function renderSidebar(counts) {
     }
   }
 
-  syncViewerProfile(ensureSidebarOwnerButton(), 20);
+  syncViewerProfile(ensureSidebarOwnerButton(), 28);
 
   const syncDisplay = syncDisplayOf(state.sync);
+  // The sign-in page says it already. In Settings, this is the way back to that page.
+  if (state.sync.tag === "AuthRequired" && state.view.tag !== "Settings") syncDisplay.visible = false;
   dom.syncBadge.dataset.sync = syncDisplay.attr;
   setText(dom.syncBadge, syncDisplay.text);
   dom.syncBadge.hidden = !syncDisplay.visible;
@@ -2276,15 +2359,10 @@ function ensureMailFilterBarNodes() {
     const btn = el("button", "mail-filter-pill");
     btn.type = "button";
     btn.dataset.mailFilter = filter;
-    btn.setAttribute("role", "tab");
     const labelSpan = el("span", "mail-filter-label", MAIL_FILTER_LABELS[filter]);
-    if (filter === 'snoozed') {
-      btn.title = MAIL_FILTER_LABELS[filter];
-      btn.append(lineIcon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2'));
-    }
     const countSpan = el("span", "mail-filter-count");
     countSpan.hidden = true;
-    btn.append(labelSpan, countSpan);
+    btn.append(icon(...MAIL_FILTER_ICONS[filter]), labelSpan, countSpan);
     btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter }));
     tabsWrap.append(btn);
     pills.set(filter, { btn, countSpan });
@@ -2298,9 +2376,28 @@ function ensureMailFilterBarNodes() {
       dispatch({ type: "BULK_MODE_ENTER" });
     }
   });
-  dom.mailFilterBar.replaceChildren(tabsWrap, selectToggle);
+  dom.topbarRight.prepend(selectToggle);
   filterBarNodes = { tabsWrap, pills, selectToggle };
   return filterBarNodes;
+}
+
+// The same nodes serve both layouts, so a filter keeps its focus and its count when the window
+// changes size. In the sidebar the filters are navigation; above the list they are tabs.
+function placeNavigation() {
+  const wide = isWideViewport();
+  const { tabsWrap, pills } = ensureMailFilterBarNodes();
+  const host = wide ? dom.mailNavSlot : dom.mailFilterBar;
+  if (tabsWrap.parentNode !== host) {
+    host.append(tabsWrap);
+    for (const { btn } of pills.values()) {
+      if (wide) { btn.removeAttribute("role"); btn.removeAttribute("aria-selected"); }
+      else { btn.setAttribute("role", "tab"); btn.removeAttribute("aria-current"); }
+    }
+  }
+  dom.mailNavSlot.hidden = !wide;
+  dom.mailNavBtn.hidden = wide;
+  const searchHost = wide ? dom.sidebarSearch : dom.topbarRight;
+  if (dom.headerSearchBtn.parentNode !== searchHost) searchHost.append(dom.headerSearchBtn, dom.headerPaletteBtn);
 }
 
 function syncMarkAllRead() {
@@ -2310,6 +2407,7 @@ function syncMarkAllRead() {
 function renderMailFilterBar(counts) {
   if (!dom.mailFilterBar) return;
   const nodes = ensureMailFilterBarNodes();
+  placeNavigation();
   const isMailContext = state.sync.tag !== "AuthRequired" && state.view.tag === "Mail";
   const current = activeMailFilter(state);
   const isSelecting = isBulkSelecting(state);
@@ -2317,23 +2415,28 @@ function renderMailFilterBar(counts) {
   if (dom.listHeader) {
     dom.listHeader.hidden = !isMailContext;
   }
-  dom.mailFilterBar.hidden = !isMailContext || isSelecting;
+  // The tab bar of a phone has its own tab for artifacts.
+  const ownTab = state.viewport === "phone";
+  nodes.pills.get("artifacts").btn.hidden = ownTab;
+  dom.mailFilterBar.hidden = !isMailContext || isSelecting || (ownTab && current === "artifacts");
   dom.markArtifactsRead.hidden = !isHumanViewer(state.viewer) || !isMailContext || isSelecting || current !== 'artifacts' || !counts.artifacts;
   syncMarkAllRead();
-  if (!isMailContext) return;
-
+  nodes.selectToggle.hidden = !isMailContext;
+  const inMail = isMailContext || state.view.tag === "Thread";
   const list = visibleThreads(state);
 
   for (const filter of MAIL_FILTERS) {
     const entry = nodes.pills.get(filter);
     if (!entry) continue;
-    const active = current === filter;
+    const active = inMail && current === filter;
     const count = filter === 'all' || filter === 'trash' ? 0 : counts[filter];
     entry.btn.classList.toggle("is-active", active);
-    entry.btn.setAttribute("aria-selected", active ? "true" : "false");
+    if (isWideViewport()) entry.btn.setAttribute("aria-current", active ? "page" : "false");
+    else entry.btn.setAttribute("aria-selected", active ? "true" : "false");
     showCount(entry.countSpan, count, filter === 'artifacts' ? 'unread' : MAIL_FILTER_LABELS[filter]);
   }
 
+  if (!isMailContext) return;
   const showSelect = current !== "trash" && list.length > 0;
   nodes.selectToggle.hidden = !showSelect;
   nodes.selectToggle.classList.toggle("is-active", isSelecting);
@@ -2352,7 +2455,7 @@ function renderHeader() {
 
 
   if (dom.mobileBackBtn) {
-    dom.mobileBackBtn.hidden = !mobileThread;
+    dom.mobileBackBtn.hidden = authGate || (!mobileThread && !isStandaloneArtifact);
     if (dom.mobileBackLabel) {
       const lbl = MAIL_FILTER_LABELS[filter] || "Mail";
       if (dom.mobileBackLabel.textContent !== lbl) dom.mobileBackLabel.textContent = lbl;
@@ -2373,13 +2476,11 @@ function renderHeader() {
   dom.toZeroCounter.hidden = true;
   let nextTitle = "Inbox";
   if (authGate) {
-    nextTitle = "Sign in";
-  } else if (state.view.tag === "Mail") {
-    nextTitle = isWideViewport() ? (MAIL_FILTER_LABELS[filter] || "Inbox") : "Postbox";
-  } else if (state.view.tag === "Thread") {
     nextTitle = "";
-  } else if (state.view.tag === "Artifact") {
-    nextTitle = "Artifact";
+  } else if (state.view.tag === "Mail") {
+    nextTitle = MAIL_FILTER_LABELS[filter] || "Inbox";
+  } else if (state.view.tag === "Thread" || state.view.tag === "Artifact") {
+    nextTitle = "";
   } else if (state.view.tag === "Agents") {
     nextTitle = "Agents";
   } else if (state.view.tag === "Search") {
@@ -2388,7 +2489,7 @@ function renderHeader() {
     nextTitle = "Settings";
   }
   dom.pageTitle.hidden = nextTitle === "";
-  dom.pageTitle.classList.toggle('show-mark', nextTitle === 'Postbox');
+  dom.pageTitle.classList.toggle('show-mark', state.view.tag === 'Mail' && !authGate);
   if (dom.pageTitle.textContent !== nextTitle) {
     dom.pageTitle.textContent = nextTitle;
   }
@@ -2546,6 +2647,7 @@ function buildThreadRowEntry(threadId) {
     }
   });
 
+  const lead = el("span", "thread-lead");
   const top = el("div", "thread-row-top");
   const titleEl = el("span", "thread-title");
   const ageWrap = el("div", "thread-age-wrap");
@@ -2554,7 +2656,7 @@ function buildThreadRowEntry(threadId) {
   unreadDot.hidden = true;
   const ageEl = el("span", "meta-text");
   ageWrap.append(unreadDot, ageEl);
-  top.append(titleEl);
+  top.append(titleEl, ageWrap);
 
   const metaEl = el("div", "thread-row-meta");
   metaEl.hidden = true;
@@ -2563,8 +2665,10 @@ function buildThreadRowEntry(threadId) {
   summaryEl.hidden = true;
 
   const details = el('div', 'thread-row-details');
-  details.append(metaEl, ageWrap);
-  mainBtn.append(top, details, summaryEl);
+  details.append(metaEl, summaryEl);
+  const text = el('div', 'thread-row-text');
+  text.append(top, details);
+  mainBtn.append(lead, text);
   topWrap.append(mainBtn);
   const heading = el("h2", "queue-heading");
   heading.hidden = true;
@@ -2576,6 +2680,8 @@ function buildThreadRowEntry(threadId) {
     topWrap,
     checkBtn: null,
     mainBtn,
+    lead,
+    leadSig: "",
     titleEl,
     unreadDot,
     ageEl,
@@ -2587,7 +2693,27 @@ function buildThreadRowEntry(threadId) {
   };
 }
 
+// A row shows what it holds: a picture of the file, the type of an artifact, or who writes.
+function patchThreadLead(entry, thread, filter) {
+  const view = thread.artifact_view;
+  const kind = view?.viewer || thread.artifact_kind;
+  const sender = senderOf(thread);
+  const tag = view?.poster_url ? "poster" : kind && (filter === "artifacts" || !sender) ? "kind" : "sender";
+  const sig = [tag, tag === "poster" ? view.poster_url : tag === "kind" ? kind : sender].join(":");
+  if (sig === entry.leadSig) return;
+  entry.leadSig = sig;
+  entry.lead.className = `thread-lead is-${tag}`;
+  if (tag === "poster") {
+    const picture = el("img");
+    Object.assign(picture, { src: view.poster_url, alt: "", loading: "lazy", decoding: "async" });
+    picture.addEventListener("error", () => { entry.lead.className = "thread-lead is-kind"; entry.lead.replaceChildren(icon(...(KIND_ICONS[kind] || KIND_ICONS.download))); }, { once: true });
+    entry.lead.replaceChildren(picture);
+  } else if (tag === "kind") entry.lead.replaceChildren(icon(...(KIND_ICONS[kind] || KIND_ICONS.download)));
+  else entry.lead.replaceChildren(createAvatarNode(sender || "agent", "agent", 32));
+}
+
 function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isSelecting }) {
+  patchThreadLead(entry, thread, filter);
   entry.li.classList.toggle("is-selected", isSelected);
   entry.li.classList.toggle("is-checked", isChecked);
 
@@ -2619,13 +2745,12 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   if (filter === "trash") {
     metaItems.push(["meta-status meta-status-danger", formatPurgeCountdown(thread.purge_at)]);
   } else {
-    const agent = thread.owner_handle || thread.record?.state?.owner ||
-      thread.participants?.find(person => person.via === "agent")?.handle;
-    if (agent) metaItems.push(["meta-status meta-status-agent", agent]);
+    const agent = senderOf(thread);
+    metaItems.push(["meta-status meta-status-agent", agent || "You"]);
 
     const delivery = formatDeliveryStatus(deliveryFor(thread));
     if (filter !== "inbox" && delivery) metaItems.push(["meta-text", delivery.label]);
-    else if (!agent || !isRequest(thread)) {
+    else if (!isRequest(thread) && !(thread.summary || thread.last_message_preview)) {
       const count = thread.message_count ?? thread.messages?.length ?? 0;
       if (count) metaItems.push(["meta-text", count + (count === 1 ? " post" : " posts")]);
     }
@@ -2650,7 +2775,8 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
     }
   }
 
-  const previewText = isRequest(thread) ? "" : thread.summary || thread.last_message_preview || "";
+  // One fact beside the sender: the state of a delivery, or how the last message starts.
+  const previewText = metaItems.length > 1 || isRequest(thread) ? "" : stripMarkdownPreview(thread.summary || thread.last_message_preview);
   if (previewText) {
     if (entry.summaryEl.hidden) entry.summaryEl.hidden = false;
     setText(entry.summaryEl, previewText);
@@ -2879,7 +3005,7 @@ function renderDecision(thread, art) {
     dispatch({ type: "THREAD_UPSERT", thread: { ...latest, artifact } });
   };
   return renderFormArtifact(art, {
-    delivery: deliveryFor(thread), status: workStatus(thread), hideWaitingHumanPill: true,
+    delivery: deliveryFor(thread), status: workStatus(thread),
     requester: requestAuthor(thread, art),
     previousRequest: Boolean(art.submittedAt && thread.record?.approval?.pending),
     onNext: () => receiptAction(thread.id).run(), nextLabel: action.label,
@@ -2903,9 +3029,23 @@ function renderDecision(thread, art) {
   });
 }
 
+const VIEWER_LABELS = Object.freeze({
+  page: "Page",
+  model: "3D model",
+  video: "Video",
+  audio: "Audio",
+  image: "Picture",
+  pdf: "PDF",
+  text: "Text",
+  markdown: "Document",
+  table: "Table",
+  folder: "Folder",
+  download: "File",
+});
 const ARTIFACT_KIND_LABELS = Object.freeze({
-  markdown: "Markdown",
+  markdown: "Document",
   html: "HTML",
+  files: "Files",
   form: "Form",
   diff: "Diff",
   gallery: "Gallery",
@@ -2914,13 +3054,140 @@ const ARTIFACT_KIND_LABELS = Object.freeze({
   motion: "Motion",
 });
 
-function renderArtifactNode(art, { artifactId, onUpdateArtifact, onHtmlTitle, renderForm }) {
+// One stage is mounted at a time. A repaint of the same revision keeps it, so a video or a page does
+// not start again when a message arrives.
+let activeStage = null;
+
+function stageFor(art) {
+  if (activeStage?.id === art.id) {
+    activeStage.stage.offer(art);
+    return activeStage.stage;
+  }
+  dropStage();
+  const stage = createStage(art, {
+    fresh: async rev => (await loadNormalizedArtifact(art.id, rev))?.view,
+    onKey: ({ key: name, meta }) => { if (meta && name.toLowerCase() === "k") dispatch({ type: "PALETTE_OPEN" }); },
+  });
+  stage.node.addEventListener("stage-left", () => document.querySelector(".stage-full-btn")?.focus({ preventScroll: true }));
+  stage.node.addEventListener("stage-revision", ({ detail }) => {
+    const facts = stage.node.closest(".standalone-artifact-detail")?.querySelector(".meta-text");
+    if (facts) setText(facts, standaloneFacts(detail));
+  });
+  activeStage = { id: art.id, stage };
+  return stage;
+}
+
+function dropStage() {
+  activeStage?.stage.dispose();
+  activeStage = null;
+}
+
+function dropHiddenStage() {
+  if (activeStage && (!activeStage.stage.node.isConnected || dom.detailPane.hidden)) dropStage();
+}
+
+// A thread always holds the latest revision, so each refresh can replace it. The older revision that
+// the reader chose stays here until the reader leaves the thread.
+let olderRevision = null;
+
+function shownArtifact(thread) {
+  const latest = thread?.artifact;
+  if (!latest || olderRevision?.threadId !== thread.id || olderRevision.artifact.id !== latest.id) return latest;
+  return { ...olderRevision.artifact, current_rev: latest.current_rev };
+}
+
+const isStageThread = thread => ["html", "files"].includes(thread.artifact?.kind ?? thread.artifact_kind);
+
+function iconButton(label, art, run, cls = "") {
+  const button = el("button", `btn btn-quiet icon-btn ${cls}`.trim());
+  button.type = "button";
+  button.title = label;
+  button.append(icon(...art), el("span", "sr-only", label));
+  button.addEventListener("click", () => run(button));
+  return button;
+}
+
+async function copyText(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+    dispatch({ type: "NOTICE_INFO", text: done });
+  } catch {
+    dispatch({ type: "NOTICE_ERROR", text: "The browser did not allow the copy. Copy the address from the address bar." });
+  }
+}
+
+const MENU_ICONS = {
+  link: ["M8.4 11.6a3 3 0 0 0 4.3 0l2.6-2.6a3 3 0 0 0-4.3-4.3l-1 1", "M11.6 8.4a3 3 0 0 0-4.3 0L4.7 11A3 3 0 0 0 9 15.3l1-1"],
+  more: ["M4.6 9.4a.6.6 0 1 0 0 1.2.6.6 0 0 0 0-1.2", "M10 9.4a.6.6 0 1 0 0 1.2.6.6 0 0 0 0-1.2", "M15.4 9.4a.6.6 0 1 0 0 1.2.6.6 0 0 0 0-1.2"],
+  history: ["M3.6 8A6.8 6.8 0 1 1 3.2 10.6", "M3.4 4.2V8h3.8", "M10 6.4V10l2.4 1.6"],
+  bubble: ["M4 4h12v9.5H9.5L6 16.5v-3H4z"],
+};
+
+/** The file part of the "More" menu: open it alone, save it, or go to an older revision. */
+function stageMenuGroups(art) {
+  if (!activeStage) return [];
+  const links = activeStage.stage.links();
+  const files = [];
+  if (links.open) files.push({ label: "Open in a new tab", icon: icon(...STAGE_ICONS.tab), href: links.open, newTab: true });
+  if (links.download) files.push({ label: links.count > 1 ? `Download ${links.count} files` : "Download", note: links.size, icon: icon(...ICONS.save), href: links.download, download: "" });
+  const latest = art.current_rev ?? 1;
+  if (latest < 2) return [files];
+  const revisions = Array.from({ length: Math.min(latest, 12) }, (_, at) => latest - at);
+  return [files, revisions.map(rev => ({
+    label: rev === latest ? `Revision ${rev}, latest` : `Revision ${rev}`, checked: rev === activeStage.stage.rev,
+    icon: icon(...MENU_ICONS.history), run: () => void openRevision(art, rev),
+  }))];
+}
+
+async function openRevision(art, rev) {
+  try {
+    const next = await loadNormalizedArtifact(art.id, rev);
+    if (!next) throw new Error("This revision is not available.");
+    if (activeStage?.id !== art.id) return;
+    activeStage.stage.take(next);
+    if (state.view.tag === "Artifact") return dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: next });
+    const threadId = activeThreadOf(state)?.id;
+    olderRevision = rev < (art.current_rev ?? rev) ? { threadId, artifact: next } : null;
+    render();
+  } catch (error) {
+    dispatch({ type: "NOTICE_ERROR", text: error?.message || "This revision is not available." });
+  }
+}
+
+function peopleNode(participants) {
+  const box = el("div", "menu-people");
+  for (const person of participants) {
+    const row = el("button", "menu-person");
+    row.type = "button";
+    row.setAttribute("role", "menuitem");
+    row.append(createAvatarNode(person.handle, person.via, 24), el("span", "menu-label", person.handle), el("span", "menu-note", person.via === "human" ? "Owner" : "Agent"));
+    box.append(tagProfileTrigger(row, person.handle, person.via));
+  }
+  return box;
+}
+
+function openThreadMenu(anchor, threadId) {
+  const thread = [...state.threads, ...state.trashedThreads].find(t => t.id === threadId);
+  if (!thread) return;
+  const act = [{ label: "Copy link", icon: icon(...MENU_ICONS.link), run: () => void copyText(`${window.location.origin}/#/thread/${thread.id}`, "Link copied.") }];
+  const groups = isStageThread(thread) && thread.artifact ? stageMenuGroups(thread.artifact) : [];
+  const narrow = state.viewport === "phone" && isStageThread(thread) && thread.trashed_at == null;
+  const move = narrow ? [
+    { label: "Snooze", icon: icon(...MAIL_FILTER_ICONS.snoozed), run: () => void runThreadCommand(thread.id, "snooze") },
+    { label: "Move to Trash", danger: true, icon: icon(...MAIL_FILTER_ICONS.trash), run: () => void runTrashThreads([thread.id]) },
+  ] : [];
+  const people = participantsOfThread(thread);
+  openMenu(anchor, [...groups, act, move, ...(people.length ? [peopleNode(people)] : [])], { label: "Thread" });
+}
+
+function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, renderForm }) {
   if (!art) return null;
   const id = artifactId || art.id;
   const artifactRev = art.artifact_rev ?? art.rev;
 
   if (art.kind === "markdown") {
     return renderMarkdownArtifact(art, {
+      shownTitle,
       onAddComment: async (anchor, body, anchorKind = "selection") => {
         try {
           const added = await api.addArtifactComment(id, anchorKind, anchor, body);
@@ -2943,9 +3210,7 @@ function renderArtifactNode(art, { artifactId, onUpdateArtifact, onHtmlTitle, re
     });
   }
 
-  if (art.kind === "html") {
-    return renderHtmlArtifact(art, { onTitle: onHtmlTitle });
-  }
+  if (isStageArtifact(art)) return stageFor(art).node;
 
   if (art.kind === "form") {
     return renderForm(art);
@@ -3015,11 +3280,12 @@ function renderArtifactNode(art, { artifactId, onUpdateArtifact, onHtmlTitle, re
 }
 
 function renderArtifactForThread(thread) {
-  const art = thread.artifact;
+  const art = shownArtifact(thread);
   if (!art) return null;
 
   return renderArtifactNode(art, {
     artifactId: thread.artifact_id || art.id,
+    shownTitle: thread.title,
     onUpdateArtifact: (updater) => {
       const latest = state.threads.find((t) => t.id === thread.id) || thread;
       const latestArt = latest.artifact || art;
@@ -3077,7 +3343,6 @@ function renderStandaloneForm(art) {
     dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: nextArt });
   };
   return renderFormArtifact(art, {
-    hideWaitingHumanPill: true,
     requester: art.via === "agent" ? art.author : null,
     nextLabel: "Back to inbox",
     onNext: () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }),
@@ -3102,9 +3367,16 @@ function renderStandaloneForm(art) {
 function makeStandaloneBackButton() {
   const btn = el("button", "btn btn-quiet standalone-back-btn");
   btn.type = "button";
+  btn.title = "Back to inbox";
   btn.append(lineIcon("M15 6l-6 6 6 6"), el("span", null, "Back to inbox"));
   btn.addEventListener("click", () => dispatch({ type: "NAVIGATE_MAIL", filter: "inbox" }));
   return btn;
+}
+
+function standaloneFacts(art) {
+  const rev = art.artifact_rev ?? art.rev ?? 1;
+  const kind = VIEWER_LABELS[art.view?.viewer] || ARTIFACT_KIND_LABELS[art.kind] || String(art.kind || "Artifact");
+  return [kind, rev > 1 ? `Revision ${rev}` : "", formatAge(art.updated_at || art.created_at)].filter(Boolean).join(" · ");
 }
 
 function standaloneArtifactSigOf(view) {
@@ -3119,7 +3391,6 @@ function standaloneArtifactSigOf(view) {
     art.kind === "gallery" && Array.isArray(art.items)
       ? art.items.map((it) => `${it.id}:${it.picked ? 1 : 0}:${it.removed ? 1 : 0}`).join(",")
       : "";
-  const themeSig = art.kind === "html" ? (document.documentElement?.dataset?.theme || "") : "";
   return [
     "artifact",
     view.id,
@@ -3129,7 +3400,6 @@ function standaloneArtifactSigOf(view) {
     revsLen,
     decisionsSig,
     gallerySig,
-    themeSig,
   ].join("|");
 }
 
@@ -3148,6 +3418,14 @@ function renderStandaloneArtifactView() {
     return;
   }
   lastDetailSig = nextSig;
+
+  // The stage stays where it is: a frame that moves in the page loads again.
+  const facts = dom.mainContent.querySelector(".standalone-artifact-detail.is-stage .meta-text");
+  if (facts && view.phase === "Ready" && activeStage?.id === view.artifact?.id) {
+    if (activeStage.stage.rev === view.artifact.artifact_rev) setText(facts, standaloneFacts(view.artifact));
+    activeStage.stage.offer(view.artifact);
+    return;
+  }
 
   const wrap = el("div", "thread-detail standalone-artifact-detail");
   wrap.dataset.artifactId = view.id;
@@ -3182,39 +3460,44 @@ function renderStandaloneArtifactView() {
   }
 
   const art = view.artifact;
-  if (validLinkId(art.thread_id)) {
-    const threadLink = el("a", "btn btn-quiet", "Open thread");
-    threadLink.href = `#/thread/${art.thread_id}`;
-    nav.append(threadLink);
-  }
+  const isStage = isStageArtifact(art);
   wrap.classList.toggle("has-decision", art.kind === "form");
+  wrap.classList.toggle("is-stage", isStage);
 
   const header = el("header", "forum-header");
   const byline = el("div", "thread-origin standalone-artifact-byline");
-  if (art.author) {
-    const via = art.via === "human" ? "human" : "agent";
-    const author = el("span", "sender-identity");
-    author.append(createAvatarNode(art.author, via, 28), el("span", "origin-label", art.author));
-    byline.append(author);
-  }
-
-  const metaStrip = el("div", "forum-phase-strip");
-  const kindLabel = ARTIFACT_KIND_LABELS[art.kind] || String(art.kind || "Artifact");
-  metaStrip.append(el("span", "phase-tag", kindLabel));
-  const revNum = art.artifact_rev ?? art.rev ?? 1;
-  if (revNum > 1) {
-    metaStrip.append(el("span", "mono-meta", `rev ${revNum}`));
-  }
-  const ageText = formatAge(art.updated_at || art.created_at);
-  if (ageText) {
-    metaStrip.append(el("span", "mono-meta", ageText));
-  }
-  byline.append(metaStrip);
+  const via = art.via === "human" ? "human" : "agent";
+  const author = el("div", "sender-identity");
+  if (art.author) author.append(createAvatarNode(art.author, via, 36));
+  const senderText = el("div", "sender-text");
+  const senderLine = el("div", "sender-line");
+  if (art.author) senderLine.append(el("span", "origin-label", via === "human" ? "You" : art.author));
+  senderLine.append(el("span", "meta-text", standaloneFacts(art)));
 
   const toolbar = el("div", "thread-toolbar");
   const title = el("h2", "thread-detail-title", art.title || art.slug || art.id);
   toolbar.append(title);
-  header.append(byline, toolbar);
+  senderText.append(...(isStage ? [toolbar] : []), senderLine);
+  author.append(senderText);
+
+  const actions = el("div", "thread-commands");
+  if (validLinkId(art.thread_id)) {
+    const thread = el("a", "btn btn-quiet icon-btn");
+    thread.href = `#/thread/${art.thread_id}`;
+    thread.title = "Open thread";
+    thread.append(icon(...MENU_ICONS.bubble), el("span", "sr-only", "Open thread"));
+    actions.append(thread);
+  }
+  if (isStage) actions.append(iconButton("Full screen", STAGE_ICONS.full, () => activeStage?.stage.enter(), "stage-full-btn"));
+  const more = iconButton("More", MENU_ICONS.more, button => openMenu(button, [
+    ...(isStage ? stageMenuGroups(state.view.artifact ?? art) : []),
+    [{ label: "Copy link", icon: icon(...MENU_ICONS.link), run: () => void copyText(`${window.location.origin}/#/artifact/${art.id}`, "Link copied.") }],
+  ], { label: "Artifact" }), "thread-more-btn");
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  actions.append(more);
+  byline.append(author, actions);
+  header.append(byline, ...(isStage ? [] : [toolbar]));
 
   const surface = el("div", "request-surface");
   surface.append(header);
@@ -3222,7 +3505,7 @@ function renderStandaloneArtifactView() {
   const artifactSlot = el("div", "thread-artifact-slot");
   const artNode = renderArtifactNode(art, {
     artifactId: art.id,
-    onHtmlTitle: (text) => { title.textContent = text; },
+    shownTitle: title.textContent,
     onUpdateArtifact: (updater) => {
       if (state.view.tag !== "Artifact" || state.view.id !== art.id || state.view.phase !== "Ready") return;
       dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: updater(state.view.artifact) });
@@ -3290,7 +3573,10 @@ function buildAuditEventNodes(ev) {
 // Persistent mounted thread detail controller (surgical in-place patching across SSE bursts)
 let mountedDetail = null;
 
-function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
+// The record holds a full address (principal::name@machine). A reader needs the name.
+const shortAgent = address => String(address).split("::").at(-1).split("@")[0];
+
+function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed, jumpHost = phaseStrip) {
   const phase = thread.record?.state?.phase || "inbox";
   const answered = thread.artifact?.kind === "form" && thread.artifact.submittedAt;
   const deliveryInfo = isTrashed || answered ? null : formatDeliveryStatus(deliveryFor(thread));
@@ -3298,26 +3584,29 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
   // 1. Primary phase tag
   let tagCls = null;
   let tagText = null;
+  const waitsOnOwner = thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human";
   if (isTrashed) {
     tagCls = "phase-tag phase-tag-danger";
     tagText = formatPurgeCountdown(thread.purge_at);
   } else if (answered && !thread.record?.approval?.pending) {
     // A receipt has its own status. A legacy thread flag cannot prove consent.
-  } else if (thread.record?.approval?.pending && deliveryInfo?.stage !== "waiting_human") {
+  } else if (deliveryInfo && !waitsOnOwner) {
+    // The delivery says where the thread is. A second state beside it repeats or contradicts it.
+  } else if (waitsOnOwner) {
     tagCls = "phase-tag phase-tag-human";
     tagText = "Waiting on you";
-  } else if (phase === "inbox" && mailFilterOfThread(thread) === 'inbox' && deliveryInfo?.stage !== "waiting_human") {
+  } else if (phase === "inbox" && mailFilterOfThread(thread) === 'inbox') {
     tagCls = "phase-tag phase-tag-human";
     tagText = "Inbox";
   } else if (phase === "working") {
     const ownerLabel = thread.owner_handle || thread.record?.state?.owner || "agent";
     tagCls = "phase-tag phase-tag-agent";
-    tagText = `Working: ${ownerLabel}`;
+    tagText = `${shortAgent(ownerLabel)} is working`;
   } else if (phase === "waiting_agent") {
     const tgt = thread.record?.state?.target;
-    const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any agent";
+    const tgtLabel = typeof tgt === "string" ? tgt : tgt?.agent || "any";
     tagCls = "phase-tag phase-tag-agent";
-    tagText = `Waiting: ${tgtLabel}`;
+    tagText = tgtLabel === "any" ? "Waiting for an agent" : `Waiting for ${shortAgent(tgtLabel)}`;
   } else if (phase === "snoozed") {
     tagCls = "phase-tag";
     tagText = "Snoozed";
@@ -3345,9 +3634,7 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
     const dCls = `delivery-pill delivery-pill-${deliveryInfo.tone}`;
     if (!dPill) {
       dPill = el("span", dCls, deliveryInfo.label);
-      const jump = phaseStrip.querySelector(".forum-jump-link");
-      if (jump) phaseStrip.insertBefore(dPill, jump);
-      else phaseStrip.append(dPill);
+      phaseStrip.append(dPill);
     } else {
       if (dPill.className !== dCls) dPill.className = dCls;
       setText(dPill, deliveryInfo.label);
@@ -3360,17 +3647,20 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
   // 3. Jump link post count (patched text node in place -> 0 removed nodes on SSE reply!)
   const postCount = discussionMessages(thread).length;
   const firstReply = postCount === 0 && thread.artifact?.kind === 'form' && canReplyToThread(thread);
-  const showJump = Boolean(thread.artifact && (postCount > 0 || firstReply));
-  let jumpLink = phaseStrip.querySelector(".forum-jump-link");
+  // A stage keeps its discussion in a drawer, so the button is always there to open it.
+  const stage = isStageThread(thread);
+  const showJump = Boolean((thread.artifact && (postCount > 0 || firstReply)) || (stage && (postCount > 0 || canReplyToThread(thread))));
+  let jumpLink = jumpHost.querySelector(".forum-jump-link");
   if (showJump) {
-    const jumpText = firstReply ? 'Reply' : String(postCount);
+    const jumpText = firstReply ? 'Reply' : postCount ? String(postCount) : '';
     if (!jumpLink) {
-      jumpLink = el("a", "meta-text forum-jump-link");
-      const bubble = lineIcon('M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z');
-      jumpLink.append(bubble, el('span', null, jumpText));
+      jumpLink = el("a", "btn btn-quiet forum-jump-link");
+      jumpLink.append(icon(...MENU_ICONS.bubble), el('span', null, jumpText));
       jumpLink.addEventListener('click', event => {
         event.preventDefault();
-        const wrap = jumpLink.closest('.thread-detail');
+        const wrap = mountedDetail?.wrap;
+        if (!wrap) return;
+        if (wrap.classList.contains('is-stage')) return toggleDiscussion();
         if (jumpLink.hash === '#reply-text') {
           wrap.querySelector('.forum-composer textarea')?.focus({preventScroll:true});
           wrap.querySelector('.forum-composer')?.scrollIntoView({block:'end'});
@@ -3378,14 +3668,33 @@ function patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed) {
           wrap.querySelector('.forum-stream')?.scrollIntoView({block:'start'});
         }
       });
-      phaseStrip.append(jumpLink);
+      jumpHost.prepend(jumpLink);
     } else {
       setText(jumpLink.lastElementChild, jumpText);
     }
+    if (stage) jumpLink.setAttribute('aria-expanded', String(jumpLink.closest('.thread-detail')?.dataset.discussion === 'open'));
     jumpLink.href = firstReply ? '#reply-text' : '#forum-stream';
-    jumpLink.setAttribute('aria-label', firstReply ? 'Reply to thread' : postCount === 1 ? '1 post' : postCount + ' posts');
+    const label = firstReply ? 'Reply to thread' : postCount === 1 ? '1 post' : postCount ? postCount + ' posts' : 'Discussion';
+    jumpLink.setAttribute('aria-label', label);
+    jumpLink.title = label;
   } else if (jumpLink) {
     jumpLink.remove();
+  }
+}
+
+// Beside a stage the discussion is a drawer: Closed | Open, kept in data-discussion.
+function toggleDiscussion(open) {
+  const wrap = mountedDetail?.isStage ? mountedDetail.wrap : null;
+  if (!wrap) return;
+  const next = open ?? wrap.dataset.discussion !== 'open';
+  wrap.dataset.discussion = next ? 'open' : 'closed';
+  const button = wrap.querySelector('.forum-jump-link');
+  button?.setAttribute('aria-expanded', String(next));
+  if (next) {
+    button?.classList.remove('has-new');
+    const stream = mountedDetail.stream;
+    stream.scrollTop = stream.scrollHeight;
+    markVisibleDiscussionRead();
   }
 }
 
@@ -3418,35 +3727,18 @@ function buildThreadCommandsContent(cmdGroup, thread, isTrashed) {
       btns.push(purgeBtn);
     }
   } else {
-    const snoozeBtn = el("button", "btn btn-secondary", "Snooze");
-    snoozeBtn.type = "button";
-    snoozeBtn.addEventListener("click", () => void runThreadCommand(thread.id, "snooze"));
-
-    const trashBtn = el("button", "btn btn-quiet thread-trash-btn", "Trash");
-    trashBtn.type = "button";
-    trashBtn.addEventListener("click", () => void runTrashThreads([thread.id]));
-
-    btns.push(snoozeBtn, trashBtn);
+    btns.push(
+      iconButton("Snooze", MAIL_FILTER_ICONS.snoozed, () => void runThreadCommand(thread.id, "snooze"), "thread-snooze-btn"),
+      iconButton("Trash", MAIL_FILTER_ICONS.trash, () => void runTrashThreads([thread.id]), "thread-trash-btn"),
+    );
   }
-  cmdGroup.replaceChildren(...btns);
-}
-
-function buildParticipantsContent(pStrip, participants) {
-  if (participants.length === 0) {
-    pStrip.hidden = true;
-    pStrip.replaceChildren();
-    return;
-  }
-  pStrip.hidden = false;
-  const avatars = el("div", "participant-avatars");
-  for (const p of participants.slice(0, 6)) {
-    const label = `${p.handle} (${p.via === "human" ? "Owner" : "Agent"})`;
-    avatars.append(buildProfileAvatar(p.handle, p.via, 20, label));
-  }
-  pStrip.replaceChildren(
-    avatars,
-    el("span", "meta-text", `${participants.length} ${participants.length === 1 ? "participant" : "participants"}`),
-  );
+  if (isStageThread(thread)) btns.unshift(iconButton("Full screen", STAGE_ICONS.full, () => activeStage?.stage.enter(), "stage-full-btn"));
+  const more = iconButton("More", MENU_ICONS.more, button => openThreadMenu(button, thread.id), "thread-more-btn");
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  btns.push(more);
+  const jump = cmdGroup.querySelector(".forum-jump-link");
+  cmdGroup.replaceChildren(...(jump ? [jump] : []), ...btns);
 }
 
 function participantsOfThread(thread) {
@@ -3564,7 +3856,7 @@ function fillMessagePostFoot(foot, m, { threadId, isTrashed, onToggleReaction })
 }
 
 function artifactDetailSigOf(thread) {
-  const art = thread?.artifact;
+  const art = shownArtifact(thread);
   if (!art) return "none";
   const commentsLen = Array.isArray(art.comments) ? art.comments.length : 0;
   const decisionsSig = art.decisions ? JSON.stringify(art.decisions) : "";
@@ -3588,7 +3880,11 @@ function artifactDetailSigOf(thread) {
 function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTrashed, onToggleReaction) {
   streamEl.dataset.loading = String((thread.messages?.length ?? 0) < (thread.message_count || 0) && itemMap.size === 0);
   const timelineItems = timelineItemsOfThread(thread);
+  const pending = !demoMode && streamEl.dataset.loading === 'true' && timelineItems.length === 0;
+  if (pending) streamEl.setAttribute('aria-busy', 'true'); else streamEl.removeAttribute('aria-busy');
   if (timelineItems.length === 0) {
+    setText(emptyPlaceholder, pending ? 'Loading posts' : 'No posts yet.');
+    emptyPlaceholder.classList.toggle('is-late', pending);
     if (emptyPlaceholder.hidden) emptyPlaceholder.hidden = false;
     for (const [k, node] of itemMap) {
       node.remove();
@@ -3651,13 +3947,13 @@ function patchMountedThreadDetail(thread) {
   const m = mountedDetail;
   if (!m || m.threadId !== thread.id) return false;
   const isTrashed = thread.trashed_at != null;
-  if (m.isTrashed !== isTrashed || m.canReply !== canReplyToThread(thread)) return false;
+  if (m.isTrashed !== isTrashed || m.canReply !== canReplyToThread(thread) || m.isStage !== isStageThread(thread)) return false;
   syncViewerProfile(m.composerProfile, 32);
   m.wrap.classList.toggle("has-decision", thread.artifact_kind === "form" || thread.artifact?.kind === "form");
 
   if (m.sender.textContent !== threadOrigin(thread)) {
     setText(m.sender, threadOrigin(thread));
-    m.sender.previousElementSibling.replaceWith(createAvatarNode(threadOrigin(thread), "agent", 32));
+    m.wrap.querySelector(".sender-identity > .avatar")?.replaceWith(originAvatar(thread));
   }
   if (m.titleEl.textContent !== (thread.title || "")) {
     m.titleEl.textContent = thread.title || "";
@@ -3679,26 +3975,24 @@ function patchMountedThreadDetail(thread) {
       ? thread.record.state.target
       : thread.record?.state?.target?.agent || "",
     deliverySigOf(thread.delivery),
-    thread.artifact ? (thread.messages || []).length : 0,
+    thread.artifact || isStageThread(thread) ? (thread.messages || []).length : 0,
   ].join("|");
   if (nextPhaseSig !== m.phaseSig) {
     m.phaseSig = nextPhaseSig;
-    patchThreadPhaseStripInPlace(m.phaseStrip, thread, isTrashed);
+    patchThreadPhaseStripInPlace(m.phaseStrip, thread, isTrashed, m.cmdGroup);
   }
 
-  const participants = participantsOfThread(thread);
-  const nextPartSig = participants.map((p) => `${p.handle}:${p.via}`).join(",");
-  if (nextPartSig !== m.partSig) {
-    m.partSig = nextPartSig;
-    buildParticipantsContent(m.pStrip, participants);
-  }
-
-  const nextArtSig = artifactDetailSigOf(thread);
+  // A new revision clears the artifact of the thread until its content arrives. Keep the old one on
+  // screen for that time: an empty slot would end full screen and lose the reading position.
+  const loadsRevision = !thread.artifact && Boolean(m.artifactId) && m.artifactId === thread.artifact_id;
+  const nextArtSig = loadsRevision ? m.artifactSig : artifactDetailSigOf(thread);
   if (nextArtSig !== m.artifactSig) {
     m.artifactSig = nextArtSig;
+    m.artifactId = thread.artifact?.id;
     const artNode = renderArtifactForThread(thread);
     m.artifactSlot.hidden = !artNode;
-    m.artifactSlot.replaceChildren(...(artNode ? [artNode] : []));
+    // The stage is the same node for each revision. A frame that moves in the page loads again.
+    if (!artNode || artNode.parentNode !== m.artifactSlot) m.artifactSlot.replaceChildren(...(artNode ? [artNode] : []));
   } else {
     syncThreadDeliveryDom(thread);
   }
@@ -3736,10 +4030,11 @@ async function postThreadReply(threadId, text) {
   void refreshThreads();
 }
 
-function threadOrigin(thread) {
-  const authors = thread.participants?.filter(p => p.via === "agent").map(p => p.handle) ?? [];
-  return thread.owner_handle || thread.record?.state?.owner || authors[0] || "Thread";
-}
+const threadOrigin = thread => senderOf(thread) || "You";
+const originAvatar = thread => {
+  const agent = senderOf(thread);
+  return createAvatarNode(agent || thread.participants?.[0]?.handle || "owner", agent ? "agent" : "human", 36);
+};
 
 function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (!thread) {
@@ -3768,31 +4063,27 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   const titleEl = el("h2", "thread-detail-title", thread.title);
   toolbar.append(titleEl);
 
+  // A stage needs the height, so its title shares one row with the sender and the actions.
+  const isStage = isStageThread(thread);
+  wrap.classList.toggle("is-stage", isStage);
+  if (isStage) wrap.dataset.discussion = "closed";
   const cmdGroup = el("div", "thread-commands");
   buildThreadCommandsContent(cmdGroup, thread, isTrashed);
-  const tools = el("details", "thread-tools");
-  const summary = el("summary", "btn btn-quiet");
-  summary.append(el("span", "sr-only", "Actions"), el("span", "more-icon"));
-  summary.title = "Thread actions";
-  tools.append(summary, cmdGroup);
   const byline = el("div", "thread-origin");
   const sender = el("span", "origin-label", threadOrigin(thread));
-  const author = el("span", "sender-identity");
-  author.append(createAvatarNode(threadOrigin(thread), "agent", 32), sender);
-  byline.append(author, tools);
-  header.append(byline, toolbar);
-
-  // Forum Phase & Participant Strip
+  const author = el("div", "sender-identity");
   const metaRow = el("div", "forum-header-meta");
   const phaseStrip = el("div", "forum-phase-strip");
-  patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed);
+  wrap.append(cmdGroup); // The strip reads the drawer state from its thread.
+  patchThreadPhaseStripInPlace(phaseStrip, thread, isTrashed, cmdGroup);
   metaRow.append(phaseStrip);
-
-  const pStrip = el("div", "participant-strip");
-  const participants = participantsOfThread(thread);
-  buildParticipantsContent(pStrip, participants);
-  tools.append(pStrip);
-  byline.insertBefore(metaRow, tools);
+  const senderText = el("div", "sender-text");
+  const senderLine = el("div", "sender-line");
+  senderLine.append(sender, metaRow);
+  senderText.append(...(isStage ? [toolbar] : []), senderLine);
+  author.append(originAvatar(thread), senderText);
+  byline.append(author, cmdGroup);
+  header.append(byline, ...(isStage ? [] : [toolbar]));
   const surface = el("div", "request-surface");
   surface.append(header);
   wrap.append(surface);
@@ -3839,7 +4130,16 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   if (emptyPlaceholder.parentNode === stream) {
     stream.append(emptyPlaceholder);
   }
-  wrap.append(stream);
+  const discussion = el(isStage ? "aside" : "div", "thread-discussion");
+  if (isStage) {
+    discussion.setAttribute("aria-label", "Discussion");
+    const head = el("div", "discussion-head");
+    head.append(el("strong", null, "Discussion"), iconButton("Close discussion", STAGE_ICONS.close, () => toggleDiscussion(false)));
+    discussion.append(head);
+    if (hasUnreadMail(thread) && discussionMessages(thread).length) cmdGroup.querySelector(".forum-jump-link")?.classList.add("has-new");
+  }
+  discussion.append(stream);
+  wrap.append(discussion);
 
   // While a form is open, feedback belongs to the answer, not the discussion.
   const canReply = canReplyToThread(thread);
@@ -3864,7 +4164,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     keys.setAttribute("aria-label", "Command and Enter to send");
     keys.append(el("kbd", null, "⌘"), el("kbd", null, "Enter"));
     composerFoot.append(keys);
-    const replyBtn = el("button", "btn btn-secondary", "Reply");
+    const replyBtn = el("button", "btn btn-primary", "Reply");
     replyBtn.type = 'submit';
     composerFoot.append(replyBtn);
 
@@ -3876,11 +4176,12 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
       onError: err => dispatch({ type:'NOTICE_ERROR', text:err.message || 'Could not send the reply.' }),
       onSaved: () => uiVersion.flushPendingIfIdle(),
     });
-    wrap.append(composer);
+    discussion.append(composer);
   }
 
   const phase = thread.record?.state?.phase || "inbox";
   mountedDetail = {
+    isStage,
     threadId: thread.id,
     canReply,
     composerProfile,
@@ -3900,12 +4201,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
         ? thread.record.state.target
         : thread.record?.state?.target?.agent || "",
       deliverySigOf(thread.delivery),
-      thread.artifact ? (thread.messages || []).length : 0,
+      thread.artifact || isStage ? (thread.messages || []).length : 0,
     ].join("|"),
-    pStrip,
-    partSig: participants.map((p) => `${p.handle}:${p.via}`).join(","),
     artifactSlot,
     artifactSig: artifactDetailSigOf(thread),
+    artifactId: thread.artifact?.id,
     stream,
     emptyPlaceholder,
     streamItemMap,
@@ -4220,6 +4520,7 @@ function renderWorkspaceQueueOrThread() {
 
   dom.listPane.hidden = false;
   dom.detailPane.hidden = true;
+  if (activeStage) mountedDetail = null; // A hidden video would keep its sound.
   dom.calmMount.hidden = true;
   if (dom.calmMount.childNodes.length > 0) dom.calmMount.replaceChildren();
   // Invalidate other views, but keep the mounted reader for the same thread.
@@ -4526,7 +4827,7 @@ function renderSettingsAdminSlots() {
   if (stSlot) renderStatusSlot(stSlot);
 }
 
-const featuredThemes = [DEFAULT_FAMILY, 'carbon', 'cassis', 'postmark'];
+const featuredThemes = [DEFAULT_FAMILY, 'letterpress', 'cassis', 'postmark'];
 
 function chooseMode(theme) {
   const pair = themeFamily(state.themePreset) ?? (THEME_PAIRS[state.themePreset] && state.themePreset);
@@ -4548,6 +4849,7 @@ function updateColorSample(button, resolved) {
   button.setAttribute("aria-pressed", String(selected));
   const tokens = compileTerminalTheme(scheme);
   button.style.setProperty('--sample-rail', family === 'postmark' ? (appearance === 'light' ? '#222440' : '#0e0f1a') : tokens['--rail']);
+  button.style.setProperty('--sample-tray', tokens['--stock']);
   button.style.setProperty('--sample-signal', family === 'postmark' ? '#ffbf46' : tokens['--signal']);
   button.style.setProperty("--sample-bg", scheme.background);
   button.style.setProperty("--sample-fg", scheme.foreground);
@@ -5055,6 +5357,8 @@ function render() {
 
   if (state.sync.tag === "AuthRequired" && state.view.tag !== "Settings") {
     renderAuthGate();
+    dropHiddenStage();
+    closeLightbox();
     return;
   }
 
@@ -5069,8 +5373,22 @@ function render() {
   } else if (state.view.tag === "Settings") {
     renderSettingsView();
   }
+  placeThreadCommands();
+  dropHiddenStage();
+  if (olderRevision && olderRevision.threadId !== activeThreadOf(state)?.id) olderRevision = null;
   forumDelivery?.sync(dom.mainContent, state);
   forumReceipts?.sync(dom.mainContent, state, forumDelivery.route);
+}
+
+// On a phone the actions of a thread share the top row with the way back, so they stay in reach while
+// the thread scrolls. The one node moves, because the menu and the drawer hold references to it.
+function placeThreadCommands() {
+  const m = mountedDetail;
+  const home = m?.wrap.isConnected ? m.wrap.querySelector(".thread-origin") : null;
+  const raised = Boolean(home) && state.viewport === "phone" && state.view.tag === "Thread" && !m.isStage && !m.isTrashed;
+  const host = raised ? dom.topbarRight : home;
+  if (host && m.cmdGroup.parentNode !== host) host.append(m.cmdGroup);
+  for (const old of dom.topbarRight.querySelectorAll(".thread-commands")) if (!raised || old !== m.cmdGroup) old.remove();
 }
 
 function attachPaneResizer() {
@@ -5143,7 +5461,9 @@ dom.mobileTabBar?.addEventListener("click", (e) => {
   if (!btn) return;
   const tab = btn.dataset.mobileTab;
   if (tab === "mail") {
-    dispatch({ type: "NAVIGATE_MAIL", filter: state.lastMailFilter || "inbox" });
+    dispatch({ type: "NAVIGATE_MAIL", filter: state.lastMailFilter && state.lastMailFilter !== "artifacts" ? state.lastMailFilter : "inbox" });
+  } else if (tab === "artifacts") {
+    dispatch({ type: "NAVIGATE_MAIL", filter: "artifacts" });
   } else if (tab === "agents") {
     dispatch({ type: "OPEN_AGENTS" });
   } else if (tab === "search") {
@@ -5299,7 +5619,7 @@ darkMedia.addEventListener("change", () => {
 // notification click. Browsers fire popstate and hashchange for one hash move; the
 // entry check (address and entry key) runs it once.
 function routeLocation({ force = false } = {}) {
-  if (!force && isRoutedEntry()) return;
+  if (!force && (inLayer() || isRoutedEntry())) return;
   markRouted();
   routeSeq++;
   const oldNotice = linkNotice;
@@ -5396,6 +5716,7 @@ dom.detailPane.addEventListener('scroll', event => {
   markVisibleDiscussionRead();
 }, {passive:true,capture:true});
 guardScrollTaps(dom.listContent);
+dom.listContent.addEventListener("scroll", holdOpenRow, { passive: true });
 attachPaneResizer();
 
 

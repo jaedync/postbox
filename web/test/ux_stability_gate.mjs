@@ -15,12 +15,14 @@
 //     --shots <dir>      Save after/audit WebKit screenshots to <dir>
 //     --no-fail          Report metrics without exiting non-zero (for baseline capture)
 
+import { MAIL_NAV } from './layout_contract.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyWorkspaceCsp } from './workspace_csp.mjs';
+import { serveFiles } from './file_routes.mjs';
 import { cancelledFetch } from './webkit-errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -452,6 +454,7 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
     const server = http.createServer(async (req, res) => {
       const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
       const pathname = reqUrl.pathname;
+      if (await serveFiles(req, res, { bundles: data.bundles, webRoot: rootDir })) return;
 
       if (pathname === "/slow-media/canary-snapshot.webp") {
         setTimeout(() => {
@@ -744,7 +747,7 @@ export function startUxMockServer(rootDir, data = makeRichMockData()) {
         if (artMatch && data.artifacts[artMatch[1]]) {
           const item = data.artifacts[artMatch[1]];
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ artifact: item.artifact, revision: item.revision, artifact_unread: item.artifact_unread }));
+          res.end(JSON.stringify({ artifact: item.artifact, revision: item.revision, view: item.view ?? null, artifact_unread: item.artifact_unread }));
           return;
         }
 
@@ -1054,7 +1057,7 @@ async function runProfile(browser, mock, profile) {
     };
 
     // --- Scenario 4: Filter Switching & View Switching VGS + Pill Churn ---
-    const chromeLandmarks = ["header.topbar", "#workspace-pane"];
+    const chromeLandmarks = ["header.topbar", "#page-title"];
     const beforeFilter = await captureLandmarks(page, chromeLandmarks);
     await page.evaluate(() => {
       window.__filterChurn = 0;
@@ -1172,22 +1175,22 @@ async function runProfile(browser, mock, profile) {
       } else {
         await press(page.locator("#menu-btn"));
         await page.waitForSelector("#sidebar.is-open");
-        await press(page.locator("#nav-mail-btn"));
+        await press(page.locator(MAIL_NAV));
       }
     } else if (profile.viewport.width < 1240) {
       const visible = await page.evaluate(() => {
-        const r = document.getElementById("nav-mail-btn")?.getBoundingClientRect();
+        const r = document.querySelector('#mail-nav-slot:not([hidden]) [data-mail-filter="inbox"], #nav-mail-btn:not([hidden])')?.getBoundingClientRect();
         return r && r.left >= 0 && r.right <= window.innerWidth;
       });
       if (visible) {
-        await press(page.locator("#nav-mail-btn"));
+        await press(page.locator(MAIL_NAV));
       } else {
         await press(page.locator("#menu-btn"));
         await page.waitForSelector("#sidebar.is-open");
-        await press(page.locator("#nav-mail-btn"));
+        await press(page.locator(MAIL_NAV));
       }
     } else {
-      await press(page.locator("#nav-mail-btn"));
+      await press(page.locator(MAIL_NAV));
     }
     await page.waitForSelector(".thread-row");
     await page.waitForTimeout(100);
@@ -1202,7 +1205,7 @@ async function runProfile(browser, mock, profile) {
 
     // --- Scenario 8 (mobile): Scroll Continuity across Artifacts -> Thread -> Back ---
     if (profile.isMobile) {
-      await press(page.locator('[data-mail-filter="artifacts"]'));
+      await press(page.locator('[data-mail-filter="artifacts"]:visible, [data-mobile-tab="artifacts"]:visible'));
       const targetScroll = 260;
       const beforeListScroll = await page.evaluate((y) => {
         const listEl = document.getElementById("list-content");
@@ -1232,7 +1235,7 @@ async function runProfile(browser, mock, profile) {
         afterPx: roundPx(afterBackScroll),
         deltaPx: roundPx(Math.abs(afterBackScroll - beforeListScroll.pos)),
       };
-      await press(page.locator('[data-mail-filter="inbox"]'));
+      await press(page.locator('[data-mail-filter="inbox"]:visible, [data-mobile-tab="mail"]:visible').first());
       await page.waitForTimeout(180);
     }
 
@@ -1377,13 +1380,12 @@ async function runProfile(browser, mock, profile) {
     await press(page.locator('[data-mail-filter="all"]'));
     await page.waitForSelector('[data-thread-id="t-ux-working"]');
     await press(page.locator('[data-thread-id="t-ux-working"] .thread-row-main'));
-    await press(page.locator(".thread-tools summary"));
     await page.waitForSelector(".thread-commands button");
     await page.waitForTimeout(100);
 
     const toastLandmarks = ["header.topbar", "#workspace-pane", "#list-pane", "#detail-pane", ".forum-header"];
     const beforeToast = await captureLandmarks(page, toastLandmarks);
-    await press(page.locator(".thread-commands button", { hasText: "Snooze" }));
+    await press(page.locator(".thread-snooze-btn"));
     await page.waitForSelector("#notice-bar:not([hidden])");
     await page.waitForTimeout(120);
     const duringToast = await captureLandmarks(page, toastLandmarks);

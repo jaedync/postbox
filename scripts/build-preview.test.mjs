@@ -164,7 +164,7 @@ test('Mail and Agents share one reply draft per conversation until it sends', as
 test('a phone receipt offers a path to the first reply, then links to the discussion', async t => {
   const page = await openPreview(t);
   await page.locator('.request-row .thread-row-main').filter({hasText:'Which map'}).tap();
-  const jump = page.locator('.thread-origin .forum-jump-link');
+  const jump = page.locator('#topbar-right .forum-jump-link');
   assert.equal(await jump.count(), 0);
   await page.getByText('Paths',{exact:true}).tap();
   await page.locator('.postbox-form button[type=submit]').tap();
@@ -336,6 +336,9 @@ test('the checkmark is legible and tabbing through a long form keeps typing abov
   await page.locator('[data-mobile-tab=settings]').tap();
   await page.locator('.color-sample[data-family=postmark]').tap();
   await page.locator('[data-mobile-tab=mail]').tap();
+  // A tap that lands while the list still scrolls only stops the scroll.
+  await page.locator('.request-row .thread-row-main').last().scrollIntoViewIfNeeded();
+  await page.waitForTimeout(200);
   await page.locator('.request-row .thread-row-main').last().tap();
   const check = page.locator('.choice-item input[type=checkbox]').first();
   await check.check();
@@ -421,7 +424,7 @@ for (const framed of [false, true]) {
       await select(rows.filter({ hasText: "Deploy release 0.6?" }));
       const form = view.locator(".postbox-form");
       assert.equal(await view.locator('.form-skip, .forum-composer').count(), 0);
-      assert.equal(await view.locator('html').getAttribute('data-theme-id'), 'letterpress-light');
+      assert.equal(await view.locator('html').getAttribute('data-theme-id'), 'airmail-light');
       const submit = form.getByRole('button', {name:'Submit', exact:true});
       const feedback = form.getByRole('textbox',{name:/Additional feedback/});
       const note = 'Use version 0.5.\n<keep this literal>';

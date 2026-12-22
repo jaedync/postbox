@@ -291,18 +291,48 @@ function defineScheme(raw) {
   });
 }
 
-// The mark shows location, independently of button ink and semantic status.
-export const DEFAULT_FAMILY = 'letterpress';
-const surfaces = Object.freeze({
-  "letterpress-light": { signal: "#bc2d21", rail: "#edeee9", stock: "#f8f9f5", field: "#ffffff", keyline: "#818680" },
-  "letterpress-dark": { signal: "#ff8774", rail: "#121413", stock: "#171918", field: "#242724", keyline: "#7e837e" },
-  "carbon-light": { signal: "#1638cd", rail: "#eff2f5", stock: "#fafbfd", field: "#ffffff", keyline: "#818b9b" },
-  "carbon-dark": { signal: "#91a8ff", rail: "#0f1115", stock: "#13151a", field: "#1a1e26", keyline: "#717b8d" },
-  "cassis-light": { signal: "#981650", rail: "#eeeaf2", stock: "#faf8fb", field: "#ffffff", keyline: "#8f8291" },
-  "cassis-dark": { signal: "#ff9eba", rail: "#161118", stock: "#201a23", field: "#28222a", keyline: "#857789" },
+export const DEFAULT_FAMILY = 'airmail';
+// Roles that a terminal palette does not have: the signal (unread, needs you, the brand mark),
+// the border of an input, and the ink that tints the zones. Every other surface comes from the zones below.
+const roleColors = Object.freeze({
+  "airmail-light": { signal: "#cf3418", keyline: "#7d8a9c", tint: "#1d3d70" },
+  "airmail-dark": { signal: "#ff7f61", keyline: "#6d7a8d" },
+  "letterpress-light": { signal: "#bc2d21", keyline: "#818680" },
+  "letterpress-dark": { signal: "#ff8774", keyline: "#7e837e" },
+  "carbon-light": { signal: "#1638cd", keyline: "#818b9b" },
+  "carbon-dark": { signal: "#91a8ff", keyline: "#717b8d" },
+  "cassis-light": { signal: "#981650", keyline: "#8f8291" },
+  "cassis-dark": { signal: "#ff9eba", keyline: "#857789" },
 });
 
+/**
+ * The workspace has four zones that a reader must tell apart without a border: the desk
+ * (navigation), the tray (lists), the sheet (what you read, the scheme background) and the raised
+ * surface (menus, the selected row). In a light scheme the desk is darkest and a raised surface is
+ * white. In a dark scheme height is lightness, so the desk is darkest there too.
+ */
+function zonesOf(bg, fg, isDark, tint = fg) {
+  if (isDark) {
+    // A near-black background has little room below it, so its steps use more of that room.
+    const deep = relativeLuminance(bg) < 0.0095;
+    return { rail: mixHex(bg, "#000000", deep ? 0.8 : 0.52), stock: mixHex(bg, "#000000", deep ? 0.42 : 0.28), raised: mixHex(bg, fg, 0.075), field: mixHex(bg, "#000000", 0.2) };
+  }
+  return { rail: mixHex(bg, tint, 0.145), stock: mixHex(bg, tint, 0.062), raised: bg, field: bg };
+}
+
 export const BUILTIN_THEMES = Object.freeze([
+  defineScheme({
+    id: "airmail-light", name: "Airmail Light", appearance: "light",
+    background: "#ffffff", foreground: "#141f30", cursor: "#1e49c2",
+    selectionBackground: "#e4ecff", accent: "#1e49c2",
+    ansi: [...DEFAULT_LIGHT_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
+  defineScheme({
+    id: "airmail-dark", name: "Airmail Dark", appearance: "dark",
+    background: "#1b212a", foreground: "#e9eef6", cursor: "#8db0ff",
+    selectionBackground: "#26385f", accent: "#8db0ff",
+    ansi: [...DEFAULT_DARK_ANSI], license: THEME_LICENSE_WARM_PAPER,
+  }),
   defineScheme({
     id: "letterpress-light", name: "Letterpress Light", appearance: "light",
     background: "#fffefa", foreground: "#202421", cursor: "#262b28",
@@ -623,6 +653,8 @@ export const BUILTIN_THEME_BY_ID = Object.freeze(
 
 const LICENSE_FAMILY_LABEL_BY_ID = Object.freeze(
   Object.assign(Object.create(null), {
+    "airmail-light": "Postbox Airmail",
+    "airmail-dark": "Postbox Airmail",
     "letterpress-light": "Postbox Letterpress",
     "letterpress-dark": "Postbox Letterpress",
     "carbon-light": "Postbox Carbon",
@@ -691,6 +723,7 @@ export const BUILTIN_THEME_LICENSES = buildThemeLicenseSummaries(BUILTIN_THEMES)
 
 export const THEME_PAIRS = Object.freeze(
   Object.assign(Object.create(null), {
+    airmail: Object.freeze({ light: "airmail-light", dark: "airmail-dark" }),
     letterpress: Object.freeze({ light: "letterpress-light", dark: "letterpress-dark" }),
     carbon: Object.freeze({ light: "carbon-light", dark: "carbon-dark" }),
     cassis: Object.freeze({ light: "cassis-light", dark: "cassis-dark" }),
@@ -858,11 +891,14 @@ export function compileTerminalTheme(rawScheme) {
   const line = mixHex(bg, fg, isDark ? 0.12 : 0.11);
   const lineStrong = mixHex(bg, fg, isDark ? 0.22 : 0.21);
 
-  const fg2 = ensureContrastDual(mixHex(fg, bg, isDark ? 0.22 : 0.24), bgSubtle, bg, 4.5);
-  const fg3 = ensureContrastDual(mixHex(fg, bg, isDark ? 0.34 : 0.35), bgSubtle, bg, 4.5);
+  const roles = Object.hasOwn(roleColors, scheme.id) ? roleColors[scheme.id] : null;
+  const zones = zonesOf(bg, fg, isDark, roles?.tint);
+  // The zone nearest to the text color is the hardest one to read on.
+  const hardest = isDark ? zones.raised : zones.rail;
+  const fg2 = ensureContrastDual(mixHex(fg, bg, isDark ? 0.24 : 0.26), hardest, bg, 4.5);
+  const fg3 = ensureContrastDual(mixHex(fg, bg, isDark ? 0.36 : 0.38), hardest, bg, 4.5);
 
   const accentBase = pickAccentColor(scheme);
-  const roles = Object.hasOwn(surfaces, scheme.id) ? surfaces[scheme.id] : null;
   const independentSelection = roles || THEME_PAIRS.postmark[scheme.appearance] === scheme.id;
   const selection = independentSelection ? scheme.cursor : accentBase;
   const accentTint = independentSelection ? scheme.selectionBackground : mixHex(bg, selection, isDark ? 0.15 : 0.10);
@@ -899,9 +935,10 @@ export function compileTerminalTheme(rawScheme) {
     appearance: scheme.appearance,
     colorScheme: scheme.appearance,
     "--signal": roles?.signal ?? accentInk,
-    "--rail": roles?.rail ?? bgSubtle,
-    "--stock": roles?.stock ?? bg,
-    "--field": roles?.field ?? bg,
+    "--rail": zones.rail,
+    "--stock": zones.stock,
+    "--raised": zones.raised,
+    "--field": zones.field,
     "--keyline": roles?.keyline ?? ensureContrast(lineStrong, bg, 3.1),
     "--bg": bg,
     "--bg-subtle": bgSubtle,
@@ -1298,7 +1335,7 @@ export function parseTerminalThemeText(text, fallbackName = "Imported Theme") {
 // ---------------------------------------------------------------------------
 
 const ALLOWED_THEME_TOKEN_KEYS = Object.freeze([
-  "--rail", "--stock", "--field", "--keyline", "--signal",
+  "--rail", "--stock", "--raised", "--field", "--keyline", "--signal",
   "--bg",
   "--bg-subtle",
   "--bg-hover",

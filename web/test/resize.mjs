@@ -150,8 +150,8 @@ test('the separator reports the real cap and uses drag distance, not the grab po
   const { page, resize } = await preview(t, 1024);
   const handle = page.locator('#pane-resizer');
   const width = () => page.locator('#list-pane').evaluate(el => Math.round(el.getBoundingClientRect().width));
-  const cap = await width();
   for (let i = 0; i < 7; i++) await handle.press('ArrowRight');
+  const cap = await width();
   assert.equal(Number(await handle.getAttribute('aria-valuemax')), cap);
   assert.equal(Number(await handle.getAttribute('aria-valuenow')), cap);
   await handle.press('ArrowLeft');

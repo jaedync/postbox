@@ -58,6 +58,12 @@ const SRC_THEMES_JS: &str = include_str!("../../../web/src/themes.js");
 const SRC_MOTION_JS: &str = include_str!("../../../web/src/motion.js");
 const SRC_PROFILE_POPOVER_JS: &str = include_str!("../../../web/src/profile-popover.js");
 const SRC_UI_VERSION_JS: &str = include_str!("../../../web/src/ui-version.js");
+const SRC_OVERLAY_JS: &str = include_str!("../../../web/src/overlay.js");
+const SRC_LAYERS_JS: &str = include_str!("../../../web/src/layers.js");
+const SRC_LIGHTBOX_JS: &str = include_str!("../../../web/src/lightbox.js");
+const SRC_FILE_TEXT_JS: &str = include_str!("../../../web/src/file-text.js");
+const SRC_VIEWERS_JS: &str = include_str!("../../../web/src/viewers.js");
+const SRC_STAGE_JS: &str = include_str!("../../../web/src/stage.js");
 
 /// Deterministic 16-hex fingerprint over all embedded Web UI assets.
 /// Changes automatically whenever any HTML, CSS, or JS file in `web/` changes.
@@ -98,6 +104,11 @@ pub fn ui_version() -> &'static str {
             SRC_MOTION_JS,
             SRC_PROFILE_POPOVER_JS,
             SRC_UI_VERSION_JS,
+            SRC_OVERLAY_JS,
+            SRC_LIGHTBOX_JS,
+            SRC_FILE_TEXT_JS,
+            SRC_VIEWERS_JS,
+            SRC_STAGE_JS,
         ] {
             combined.extend_from_slice(chunk.as_bytes());
             combined.push(0);
@@ -380,6 +391,12 @@ async fn src_js(
         "motion.js" => SRC_MOTION_JS,
         "profile-popover.js" => SRC_PROFILE_POPOVER_JS,
         "ui-version.js" => SRC_UI_VERSION_JS,
+        "overlay.js" => SRC_OVERLAY_JS,
+        "layers.js" => SRC_LAYERS_JS,
+        "lightbox.js" => SRC_LIGHTBOX_JS,
+        "file-text.js" => SRC_FILE_TEXT_JS,
+        "viewers.js" => SRC_VIEWERS_JS,
+        "stage.js" => SRC_STAGE_JS,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     let mut resp = static_response(body, "application/javascript; charset=utf-8");

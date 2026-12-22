@@ -546,9 +546,9 @@ async function runDesktopSuite(browser, baseUrl) {
   assert.equal(await page.locator(".forum-phase-strip .delivery-pill").textContent(), "Waiting on you");
   assert.equal(await page.locator(".nav-live-dot").count(), 0, "Sidebar must contain zero .nav-live-dot nodes");
 
-  // Thread detail toolbar must have ONLY Snooze and Trash (no Settle)
+  // Snooze, Trash and one menu, with no Settle.
   const toolbarButtons = await page.locator(".thread-commands button").allTextContents();
-  assert.deepEqual(toolbarButtons, ["Snooze", "Trash"]);
+  assert.deepEqual(toolbarButtons, ["Snooze", "Trash", "More"]);
   // Verify pure-vector avatars are present with zero <text>
   assert.ok((await page.locator(".avatar").count()) >= 3, "Mail thread must render vector avatars");
   assert.equal(await page.locator(".avatar text").count(), 0);
@@ -622,10 +622,10 @@ async function runDesktopSuite(browser, baseUrl) {
       const pill = chip.querySelector(".agent-model-pill");
       if (!pill) return true;
       const pillRect = pill.getBoundingClientRect();
-      return Math.round(chipRect.width) === 256 && pillRect.right <= chipRect.right + 0.5;
+      return Math.round(chipRect.width) === 248 && pillRect.right <= chipRect.right + 0.5;
     }),
   );
-  assert.equal(modelPillOverflow, true, "Model pills must fit inside fixed 256px desktop card without overflow");
+  assert.equal(modelPillOverflow, true, "Model pills must fit inside fixed 248px desktop card without overflow");
   const statTexts = await page.locator('[data-carousel-primary] .agent-chip-last-seen').allTextContents();
   assert.equal(statTexts.length, 3, "Every live agent chip must display an activity stat");
   for (const txt of statTexts) {
@@ -766,7 +766,7 @@ async function runDesktopSuite(browser, baseUrl) {
 
   // Verify terminal color scheme switcher + open-source theme licenses disclosure
   assert.equal(await page.locator(".color-sample").count(), 4);
-  for (const family of ['letterpress','carbon','cassis','postmark']) {
+  for (const family of ['airmail','letterpress','cassis','postmark']) {
     await page.locator('.color-sample[data-family="' + family + '"]').click();
     for (const mode of ['light','dark']) {
       await page.locator('.theme-option-btn[data-theme-option="' + mode + '"]').click();
@@ -825,8 +825,7 @@ async function runDesktopSuite(browser, baseUrl) {
   for (let remaining = await inboxRows.count(); remaining > 0; remaining--) {
     const active = await page.locator('.thread-detail').getAttribute('data-thread-id');
     const row = page.locator('.thread-row[data-thread-id="' + active + '"]');
-    await page.locator('.thread-tools summary').click();
-    await page.locator('.thread-commands button', { hasText: 'Snooze' }).click();
+    await page.locator('.thread-snooze-btn').click();
     await row.waitFor({state:'detached'});
     assert.equal(await inboxRows.count(), remaining - 1);
   }
@@ -956,7 +955,7 @@ async function runIphoneSuite(browser, baseUrl) {
 
   const chipWidths = await page.locator('[data-carousel-primary] .agent-chip').evaluateAll(nodes =>
     nodes.map(node => Math.round(node.getBoundingClientRect().width)));
-  assert.ok(chipWidths.length > 0 && chipWidths.every(w => w === 244), "iPhone agent chips must remain 244px wide");
+  assert.ok(chipWidths.length > 0 && chipWidths.every(w => w === 248), "iPhone agent chips must remain 248px wide");
   const modeRects = () => page.locator(".agents-mode-btn").evaluateAll(ns => ns.map(n => {
     const { x, width, height } = n.getBoundingClientRect();
     return [x, width, height];
@@ -1081,9 +1080,9 @@ async function runLiveAuthAndDeliverySuite(browser) {
 
     // Verify image lightbox opens on click and closes on Escape
     await page.locator(".form-media-image .md-figure-img").first().click();
-    await page.waitForSelector(".media-lightbox");
+    await page.waitForSelector("dialog.lightbox");
     await page.keyboard.press("Escape");
-    assert.equal(await page.locator(".media-lightbox").count(), 0, "Lightbox must close on Escape");
+    assert.equal(await page.locator("dialog.lightbox").count(), 0, "Lightbox must close on Escape");
 
     // Capture Dark Desktop (scrolled to show diagram + image + form controls), iPad Pro touch, and iPhone touch
     await page.emulateMedia({ colorScheme: "dark" });

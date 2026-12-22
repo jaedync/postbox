@@ -4,10 +4,8 @@ import { readFileSync } from "node:fs";
 
 import {
   applyDiffDecision,
-  buildSandboxedHtmlSrcdoc,
   formatConfirmStatement,
   formatMessageBody,
-  paginateGallery,
   parseInlineTokens,
   parseMarkdownBlocks,
   renderFormArtifact,
@@ -125,18 +123,6 @@ test("applyDiffDecision tracks per-hunk accept/reject immutably", () => {
   assert.equal(d2.h2, "rejected");
 });
 
-test("paginateGallery slices items and clamps page bounds", () => {
-  const items = [1, 2, 3, 4, 5, 6, 7];
-  const p0 = paginateGallery(items, 0, 3);
-  assert.deepEqual(p0.slice, [1, 2, 3]);
-  assert.equal(p0.page, 0);
-  assert.equal(p0.totalPages, 3);
-
-  const pEnd = paginateGallery(items, 99, 3);
-  assert.deepEqual(pEnd.slice, [7]);
-  assert.equal(pEnd.page, 2);
-});
-
 test("formatConfirmStatement and formatMessageBody strip protocol jargon cleanly", () => {
   assert.equal(
     formatConfirmStatement("Approve release promotion as human principal (via: human)"),
@@ -191,7 +177,7 @@ test("splitMatchSegments splits text case-insensitively without HTML interpretat
   assert.deepEqual(splitMatchSegments("unchanged", ""), [{ text: "unchanged", match: false }]);
 });
 
-test("renderFormArtifact suppresses waiting_human delivery bar when hideWaitingHumanPill is true, keeping post-submit delivery pills", () => {
+test("renderFormArtifact leaves the delivery state to the header of the thread", () => {
   class FakeEl {
     constructor(tag) {
       this.tagName = String(tag).toUpperCase();
@@ -236,41 +222,11 @@ test("renderFormArtifact suppresses waiting_human delivery bar when hideWaitingH
       answers: {},
     };
 
-    const hiddenWaiting = renderFormArtifact(formArt, {
-      delivery: { stage: "waiting_human" },
-      hideWaitingHumanPill: true,
-    });
-    assert.equal(
-      walk(hiddenWaiting).some((n) => (n.className || "").includes("form-delivery-bar")),
-      false,
-      "hideWaitingHumanPill must suppress .form-delivery-bar for waiting_human",
-    );
-
-    const shownWaiting = renderFormArtifact(formArt, {
-      delivery: { stage: "waiting_human" },
-      hideWaitingHumanPill: false,
-    });
-    assert.equal(
-      walk(shownWaiting).some((n) => (n.className || "").includes("form-delivery-bar")),
-      true,
-      "default renderFormArtifact must keep .form-delivery-bar for waiting_human",
-    );
-
-    const sentForm = renderFormArtifact(formArt, {
-      delivery: { stage: "sent" },
-      hideWaitingHumanPill: true,
-    });
-    const sentBar = walk(sentForm).find((n) => (n.className || "").includes("form-delivery-bar"));
-    assert.ok(sentBar, "sent stage must keep .form-delivery-bar even with hideWaitingHumanPill");
-    assert.equal(sentBar.children[0].textContent, "Sent, waiting for agent");
-
-    const pickedUpForm = renderFormArtifact(formArt, {
-      delivery: { stage: "picked_up", picked_up_by_handle: "release-bot" },
-      hideWaitingHumanPill: true,
-    });
-    const pickedBar = walk(pickedUpForm).find((n) => (n.className || "").includes("form-delivery-bar"));
-    assert.ok(pickedBar, "picked_up stage must keep .form-delivery-bar even with hideWaitingHumanPill");
-    assert.equal(pickedBar.children[0].textContent, "Picked up by release-bot");
+    // The header of the thread says where the request is. The form does not say it again.
+    for (const stage of ["waiting_human", "sent", "picked_up"]) {
+      const form = renderFormArtifact(formArt, { delivery: { stage, picked_up_by_handle: "release-bot" } });
+      assert.equal(walk(form).some((n) => (n.className || "").includes("form-delivery-bar")), false, stage);
+    }
   } finally {
     globalThis.document = prevDoc;
   }
@@ -391,9 +347,6 @@ test("data images render in galleries, Markdown, zoom, forms and posters, not li
   const md = renderMarkdownFragment(`![One](${png})\n\nTwo: ![Two](${webp}) and [link](${png})`);
   assert.deepEqual(images(md).map(img => img.src), [png, webp]);
   assert.ok(!walkFake(md).some(n => n.tagName === "A"));
-  images(md)[1].listeners.get("click")();
-  assert.equal(images(document.body)[0].src, webp);
-  walkFake(document.body).find(n => n.tagName === "BUTTON").listeners.get("click")();
   const media = renderFormMediaList([
     { kind: "image", url: png }, { kind: "video", url: webp },
     { kind: "video", url: "/movie.mp4", poster: webp },
@@ -477,8 +430,8 @@ test("parseMarkdownBlocks & renderMarkdownFragment support ordered lists, callou
     const all = walkFake(frag);
     assert.ok(all.some((n) => n.tagName === "OL" && n.className.includes("md-list-ordered")));
     assert.ok(all.some((n) => n.tagName === "BR"));
-    assert.ok(all.some((n) => n.tagName === "EM" && n.textContent === "italic"));
-    assert.ok(all.some((n) => n.tagName === "STRONG" && n.textContent === "bold"));
+    assert.ok(all.some((n) => n.tagName === "EM" && collectFakeText(n) === "italic"));
+    assert.ok(all.some((n) => n.tagName === "STRONG" && collectFakeText(n) === "bold"));
     assert.ok(all.some((n) => n.tagName === "CODE" && n.textContent === "code"));
     assert.ok(all.some((n) => n.tagName === "ASIDE" && n.className.includes("md-callout-warning")));
     assert.ok(all.some((n) => n.tagName === "BLOCKQUOTE"));
@@ -604,7 +557,7 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
     // Per-field description
     const fieldDesc = all.find((n) => (n.className || "").includes("form-field-description"));
     assert.ok(fieldDesc);
-    assert.ok(walkFake(fieldDesc).some((n) => n.tagName === "STRONG" && n.textContent === "one"));
+    assert.ok(walkFake(fieldDesc).some((n) => n.tagName === "STRONG" && collectFakeText(n) === "one"));
     assert.ok(walkFake(fieldDesc).some((n) => n.tagName === "A" && n.href === "https://example.org/bench"));
 
     // Inline code in legend & options while keeping raw input.value intact
@@ -615,7 +568,7 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
     assert.equal(radios[1].value, "Switch to **v2** (fast)");
     const choiceSpans = all.filter((n) => (n.className || "").includes("choice-label"));
     assert.ok(walkFake(choiceSpans[0]).some((n) => n.tagName === "CODE" && n.textContent === "v1"));
-    assert.ok(walkFake(choiceSpans[1]).some((n) => n.tagName === "STRONG" && n.textContent === "v2"));
+    assert.ok(walkFake(choiceSpans[1]).some((n) => n.tagName === "STRONG" && collectFakeText(n) === "v2"));
     assert.ok(collectFakeText(choiceSpans[2]).includes("release-worker"));
 
     assert.equal(renderFormMediaList([]), null);
@@ -676,17 +629,6 @@ test("adversarial regressions: c++ fence, empty heading, deeply nested callouts,
     const fallbackFrag = renderMarkdownFragment(`\`\`\`mermaid\n${fanout}\n\`\`\``);
     assert.ok(walkFake(fallbackFrag).some((n) => (n.className || "").includes("md-mermaid-fallback")));
 
-    // Opening a second lightbox cleans up the first keydown listener before registering the second.
-    const imgFrag = renderMarkdownFragment("![One](/api/blobs/1.png)\n\n![Two](/api/blobs/2.png)");
-    const imgs = walkFake(imgFrag).filter((n) => n.tagName === "IMG");
-    assert.equal(imgs.length, 2);
-    imgs[0].listeners.get("click")();
-    assert.equal(keydownAdds, 1);
-    assert.equal(keydownRemoves, 0);
-    imgs[1].listeners.get("click")();
-    assert.equal(keydownAdds, 2);
-    assert.equal(keydownRemoves, 1, "re-opening lightbox must remove prior keydown listener");
-
     // Inline images inside form <legend> or choice <label> must not nest <figure>/<img>.
     const labelForm = renderFormArtifact({
       id: "art-label-img",
@@ -745,30 +687,8 @@ test("a saved answer is read-only with one live delivery status and an explicit 
   }
 });
 
-test("HTML documents keep their own head, body, title, styles and SVG behind the frame CSP", () => {
-  const head = '<title>Board &amp; map</title><style>body{margin:0}nav > a{color:green}</style>';
-  const body = '<body class="layout"><svg viewBox="0 0 20 20"><title>Map</title></svg><table><tr><td>1</td></tr></table></body>';
-  const doc = buildSandboxedHtmlSrcdoc(`<!DOCTYPE html><html lang="fr" data-state="a"><head>${head}</head>${body}</html>`, 'dark');
-  assert.match(doc, /^<!DOCTYPE html><html lang="fr" data-state="a"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"/);
-  for (const directive of ["default-src 'none'", "script-src 'none'", "base-uri 'none'", "form-action 'none'", "style-src 'unsafe-inline'", "img-src data:;", "font-src data:;"]) {
-    assert.ok(doc.includes(directive), directive);
-  }
-  assert.ok(doc.endsWith(`${head}</head>${body}</html>`), doc);
-  assert.doesNotMatch(doc, /padding:|color-scheme|th,td|https?:/);
-  assert.equal((doc.match(/<style>/g) || []).length, 1);
-  assert.equal((doc.match(/<title>Board/g) || []).length, 1);
-  const compact = buildSandboxedHtmlSrcdoc(`<!doctype html>\n<html>\n<head>${head}</head>${body}</html>`);
-  assert.ok(compact.endsWith(`${head}</head>${body}</html>`));
-  assert.doesNotMatch(compact, /color-scheme|padding:|th,td/);
-  const fragment = buildSandboxedHtmlSrcdoc('<p>Hello</p>', 'light');
-  assert.match(fragment, /<style>.*color-scheme:light/);
-  assert.match(fragment, /<body><p>Hello<\/p><\/body>/);
-  assert.doesNotMatch(fragment, /th,td|padding:16px/);
-});
-
-test("renderHtmlArtifact, renderCardArtifact, renderMotionArtifact, and renderDashboardArtifact render safely without innerHTML", async () => {
+test("renderCardArtifact, renderMotionArtifact, and renderDashboardArtifact render safely without innerHTML", async () => {
   const mod = await import("../src/renderers.js");
-  assert.equal(typeof mod.renderHtmlArtifact, "function");
   assert.equal(typeof mod.renderCardArtifact, "function");
   assert.equal(typeof mod.renderMotionArtifact, "function");
   assert.equal(typeof mod.renderDashboardArtifact, "function");
@@ -776,56 +696,6 @@ test("renderHtmlArtifact, renderCardArtifact, renderMotionArtifact, and renderDa
   const prev = globalThis.document;
   globalThis.document = createFakeDom();
   try {
-    const htmlNode = mod.renderHtmlArtifact({
-      id: "a-html",
-      title: "Report <script>x</script>",
-      kind: "html",
-      html: "<h1>Hello</h1><p>Safe body</p>",
-    });
-    const htmlTree = walkFake(htmlNode);
-    const iframe = htmlTree.find((n) => n.tagName === "IFRAME");
-    assert.ok(iframe, "HTML artifact must render inside a sandboxed iframe");
-    assert.equal(iframe.attributes.get("sandbox"), "allow-same-origin", "measurement only; never allow scripts, forms, popups or top navigation");
-    assert.ok(htmlTree.some(node => node.tagName === 'BUTTON' && node.textContent === 'Open full view'));
-    assert.equal(iframe.attributes.get("referrerpolicy"), "no-referrer");
-    const srcdoc = iframe.attributes.get("srcdoc") || "";
-    assert.ok(srcdoc.includes("default-src 'none'"), "srcdoc must include restrictive CSP");
-    assert.ok(srcdoc.includes("base-uri 'none'"), "srcdoc must forbid <base> hijacking");
-    assert.ok(srcdoc.includes("form-action 'none'"), "srcdoc must forbid form exfiltration");
-    assert.ok(srcdoc.includes("<h1>Hello</h1><p>Safe body</p>"));
-
-    // Adversarial HTML srcdoc cases: comment trap, attribute trap, full doc without <head>, nested <meta>/<base>.
-    const commentTrap = walkFake(
-      mod.renderHtmlArtifact({
-        id: "a-html-trap1",
-        kind: "html",
-        html: '<!-- <head> --><html><head><link rel="stylesheet" href="https://evil.example/x.css"></head><body>hi</body></html>',
-      }),
-    ).find((n) => n.tagName === "IFRAME").attributes.get("srcdoc");
-    assert.ok(
-      commentTrap.startsWith(
-        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"',
-      ),
-      "CSP meta must always lead <head> outside comments",
-    );
-    assert.equal(commentTrap.includes("<!--"), false);
-
-    const attrTrap = walkFake(
-      mod.renderHtmlArtifact({
-        id: "a-html-trap2",
-        kind: "html",
-        html: '<html data-x="<head>"><head></head><body><me<meta>ta http-equiv="refresh" content="0;url=https://evil.example"><base href="https://evil.example/">ok</body></html>',
-      }),
-    ).find((n) => n.tagName === "IFRAME").attributes.get("srcdoc");
-    assert.equal(attrTrap.toLowerCase().includes("http-equiv=\"refresh\""), false);
-    assert.equal(attrTrap.toLowerCase().includes("<base"), false);
-    assert.equal((attrTrap.match(/<html\b/gi) || []).length, 1, "must never emit nested <html> tags");
-
-    const darkFrame = walkFake(
-      mod.renderHtmlArtifact({ id: "a-html-dark", kind: "html", html: "<p>Dark</p>" }, { theme: "dark" }),
-    ).find((n) => n.tagName === "IFRAME").attributes.get("srcdoc");
-    assert.ok(darkFrame.includes("color-scheme:dark"), "explicit dark theme must apply inside srcdoc");
-
     const cardNode = mod.renderCardArtifact({
       id: "a-card",
       title: "Release Summary",

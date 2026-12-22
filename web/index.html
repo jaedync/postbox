@@ -70,11 +70,16 @@
         </button>
       </div>
 
+      <!-- app.js puts Search and Commands here on a wide screen, and in the top bar otherwise. -->
+      <div id="sidebar-search" class="sidebar-search"></div>
+
       <nav id="primary-nav" class="nav-group nav-primary" aria-label="Primary navigation">
         <button id="nav-mail-btn" class="nav-item" type="button">
           <span class="nav-label">Mail</span>
           <span id="nav-mail-badge" class="nav-count" hidden></span>
         </button>
+        <!-- The mail filters: here on a wide screen, above the list otherwise. -->
+        <div id="mail-nav-slot" class="mail-nav-slot" hidden></div>
         <button id="nav-agents-btn" class="nav-item" type="button">
           <span class="nav-label">Agents</span>
           <span id="nav-agents-badge" class="nav-count" hidden></span>
@@ -121,18 +126,20 @@
           <span id="to-zero-counter" class="zero-counter" hidden></span>
         </div>
 
-        <div class="topbar-right">
+        <div id="topbar-right" class="topbar-right">
           <button id="mobile-sync-pill" class="mobile-sync-pill" type="button" data-sync="idle" hidden></button>
 
           <button id="mark-artifacts-read" class="btn btn-quiet" type="button" hidden>Mark all read</button>
           <button id="header-palette-btn" class="btn btn-quiet palette-trigger-btn" type="button" aria-label="Command palette" aria-haspopup="dialog" aria-controls="command-palette">
             <span class="palette-trigger-label">Commands</span>
+            <kbd class="palette-trigger-key" aria-hidden="true">⌘K</kbd>
           </button>
           <button id="header-search-btn" class="btn btn-quiet icon-btn header-search-btn" type="button" aria-label="Search">
             <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
               <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
               <path d="M16 16l4.2 4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
+            <span class="header-search-label" aria-hidden="true">Search</span>
           </button>
         </div>
       </header>
@@ -173,6 +180,15 @@
             <span id="mobile-tab-mail-badge" class="mobile-tab-badge" hidden></span>
           </span>
           <span class="mobile-tab-label">Inbox</span>
+        </button>
+        <button class="mobile-tab-btn" type="button" data-mobile-tab="artifacts" aria-label="Artifacts">
+          <span class="mobile-tab-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 3.5l7.5 4.2v8.6L12 20.5l-7.5-4.2V7.7zM4.7 7.9L12 12l7.3-4.1M12 12v8.3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="mobile-tab-artifacts-badge" class="mobile-tab-badge" hidden></span>
+          </span>
+          <span class="mobile-tab-label">Artifacts</span>
         </button>
         <button class="mobile-tab-btn" type="button" data-mobile-tab="agents" aria-label="Agents">
           <span class="mobile-tab-icon-wrap">

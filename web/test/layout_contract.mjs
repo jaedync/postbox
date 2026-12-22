@@ -6,14 +6,14 @@ async function sidebarPositions(view) {
   return view.evaluate(async () => {
     await document.fonts.ready;
     const result = {};
-    for (const item of ['mail', 'agents']) {
-      const button = document.getElementById('nav-' + item + '-btn');
-      const badge = document.getElementById('nav-' + item + '-badge');
+    const inbox = document.querySelector('#mail-nav-slot:not([hidden]) [data-mail-filter="inbox"]') || document.getElementById('nav-mail-btn');
+    for (const [item, button] of [['mail', inbox], ['agents', document.getElementById('nav-agents-btn')]]) {
+      const badge = button.querySelector('.nav-count, .mail-filter-count');
       const text = document.createRange();
       text.selectNodeContents(badge);
       const digit = text.getBoundingClientRect();
       const row = button.getBoundingClientRect();
-      const label = button.querySelector('.nav-label').getBoundingClientRect();
+      const label = button.querySelector('.nav-label, .mail-filter-label').getBoundingClientRect();
       const icon = button.querySelector('svg').getBoundingClientRect();
       result[item] = {
         count: badge.textContent, right: row.right - digit.right, center: digit.y + digit.height / 2 - row.y,
@@ -24,12 +24,16 @@ async function sidebarPositions(view) {
   });
 }
 
+// The way to Mail in the sidebar: the Inbox entry on a wide screen, one Mail entry in the drawer.
+export const MAIL_NAV = '#mail-nav-slot [data-mail-filter="inbox"]:visible, #nav-mail-btn:visible';
+
 export async function checkNavigation(view) {
   const positions = [await sidebarPositions(view)];
-  for (const name of ['agents', 'settings', 'mail']) {
-    const tab = view.locator('#nav-' + name + '-btn');
+  for (const target of ['#nav-agents-btn', '#nav-settings-btn', MAIL_NAV]) {
+    const tab = view.locator(target);
     await tab.click();
-    await view.locator('#nav-' + name + '-btn[aria-current="page"]').waitFor();
+    await view.locator('.nav-primary [aria-current="page"]:visible, .nav-bottom [aria-current="page"]:visible').waitFor();
+    assert.equal(await tab.getAttribute('aria-current'), 'page');
     positions.push(await sidebarPositions(view));
   }
   const rows = positions.flatMap(frame => [frame.mail, frame.agents]);
@@ -66,7 +70,12 @@ export async function checkFilterPositions(view) {
   const pills = view.locator('.mail-filter-pill');
   const frames = [];
   for (const tab of ['inbox', 'artifacts', 'all', 'snoozed', 'trash', 'inbox']) {
-    await view.locator('[data-mail-filter="' + tab + '"]').click();
+    // On a phone the tab bar holds Artifacts.
+    await view.locator(`[data-mail-filter="${tab}"]:visible, #mobile-tab-bar:visible [data-mobile-tab="${tab}"]`).click();
+    if (tab === 'artifacts' && !await pills.first().isVisible()) {
+      await view.locator('[data-mobile-tab="mail"]').click();
+      continue;
+    }
     frames.push(await pills.evaluateAll(items => items.map(item => {
       const box = item.getBoundingClientRect();
       return [box.x, box.width, box.height];

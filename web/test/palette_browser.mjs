@@ -73,7 +73,7 @@ async function refilter(page) {
     assert.equal(await page.locator(`${active} .palette-option-title`).textContent(), filter);
   }
   await page.keyboard.press("Enter");
-  assert.equal(await page.locator('.mail-filter-pill[aria-selected="true"]').getAttribute("data-mail-filter"), "all");
+  assert.equal(await page.locator('.mail-filter-pill.is-active').getAttribute("data-mail-filter"), "all");
 }
 
 async function selectThread(page) {

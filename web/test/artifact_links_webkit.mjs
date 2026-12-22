@@ -1,5 +1,6 @@
 // cargo build -p postbox-cli && node --test web/test/artifact_links_webkit.mjs
 // The hub serves the embedded app. Rebuild the binary after editing web/.
+import { MAIL_NAV } from './layout_contract.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -525,14 +526,14 @@ for (const held of [false, true]) test(`Forward to the Inbox address shows Inbox
     await page.getByText('Invalid link.').waitFor();
   }
   await visit(page, '#/mail/all');
-  await page.locator('[data-mail-filter="all"][aria-selected="true"]').waitFor();
+  await page.locator('[data-mail-filter="all"].is-active').waitFor();
   await visit(page, '#/mail/inbox');
-  await page.locator('[data-mail-filter="inbox"][aria-selected="true"]').waitFor();
+  await page.locator('[data-mail-filter="inbox"].is-active').waitFor();
   await page.goBack();
-  await page.locator('[data-mail-filter="all"][aria-selected="true"]').waitFor();
+  await page.locator('[data-mail-filter="all"].is-active').waitFor();
   await page.goForward();
   await page.waitForTimeout(500);
-  assert.equal(await page.locator('[data-mail-filter="inbox"][aria-selected="true"]').count(), 1, 'Inbox is the active filter');
+  assert.equal(await page.locator('[data-mail-filter="inbox"].is-active').count(), 1, 'Inbox is the active filter');
 });
 
 test('a valid link clears the notice of an earlier invalid link', async t => {
@@ -1306,7 +1307,7 @@ test('a pending Delete rejected after the reader moved to Search clears the choi
   await page.waitForTimeout(300);
   gate.resolve();
   await page.waitForTimeout(1500);
-  await page.locator('#nav-mail-btn').click();
+  await page.locator(MAIL_NAV).click();
   await api('/api/threads/' + id + '/restore', {}, human);
   await page.waitForTimeout(2000);
   await page.keyboard.press('#');
@@ -1346,7 +1347,7 @@ test('a pending Delete rejected after the reader left, with a slow refresh, stil
   await page.waitForTimeout(800);
   trashGate.resolve();
   await page.waitForTimeout(1500);
-  await page.locator('#nav-mail-btn').click();
+  await page.locator(MAIL_NAV).click();
   await api('/api/threads/' + id + '/restore', {}, human);
   await page.waitForTimeout(2000);
   await page.keyboard.press('#');
@@ -1407,7 +1408,7 @@ test('a late rejection does not clear a new choice of the restored thread', asyn
   sendGate.resolve();
   await replied.promise;
   await api('/api/threads/' + id + '/restore', {}, human);
-  await page.locator('#nav-mail-btn').click();
+  await page.locator(MAIL_NAV).click();
   await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor();
   await page.locator(`.thread-row[data-thread-id="${id}"]`).click();
   await page.waitForTimeout(500);
@@ -1620,7 +1621,7 @@ test('a link that clears an old link error starts its hold before the next rende
   assert.deepEqual(writes.filter(w => w.includes(fallback)), [], 'the earlier default row is not read');
 });
 
-test('Forward into an old HTML full view entry starts a link visit', async t => {
+test('Forward into the full screen of a page that is gone starts a link visit', async t => {
   const page = await newPage(t);
   const { origin, password, id, api } = await fixture(t);
   const { id: html } = await api('/api/threads', { slug: 'page', title: 'A page request' });
@@ -1630,10 +1631,10 @@ test('Forward into an old HTML full view entry starts a link visit', async t => 
   await signIn(page, origin, password);
   await visit(page, `#/thread/${html}`);
   await page.locator(`.thread-detail[data-thread-id="${html}"]`).waitFor();
-  await page.getByRole('button', { name: 'Open full view' }).click();
-  await page.getByRole('button', { name: 'Close full view' }).waitFor();
+  await page.getByRole('button', { name: 'Full screen', exact: true }).click();
+  await page.locator('dialog.stage:modal').waitFor();
   await page.goBack();
-  await page.getByRole('button', { name: 'Open full view' }).waitFor();
+  await page.locator('dialog.stage:not(:modal)').waitFor();
   await page.waitForTimeout(500);
   await page.keyboard.press('Delete');
   await page.getByText('Moved to Trash.').first().waitFor();
