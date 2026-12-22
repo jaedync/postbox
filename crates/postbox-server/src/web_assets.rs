@@ -33,91 +33,71 @@ const ICON_512_PNG: &[u8] = include_bytes!("../../../web/icon-512.png");
 const ICON_MASKABLE_512_PNG: &[u8] = include_bytes!("../../../web/icon-maskable-512.png");
 const SW_JS: &str = include_str!("../../../web/sw.js");
 
-const SRC_APP_JS: &str = include_str!("../../../web/src/app.js");
-const SRC_DECISIONS_JS: &str = include_str!("../../../web/src/decisions.js");
-const SRC_PUSH_JS: &str = include_str!("../../../web/src/push.js");
-const SRC_API_JS: &str = include_str!("../../../web/src/api.js");
-const SRC_STATE_JS: &str = include_str!("../../../web/src/state.js");
-const SRC_RENDERERS_JS: &str = include_str!("../../../web/src/renderers.js");
-const SRC_MERMAID_JS: &str = include_str!("../../../web/src/mermaid.js");
-const SRC_CALM_JS: &str = include_str!("../../../web/src/calm.js");
-const SRC_CALM_PICK_JS: &str = include_str!("../../../web/src/calm-pick.js");
-const SRC_PAINTINGS_JS: &str = include_str!("../../../web/src/paintings.js");
-const SRC_PALETTE_JS: &str = include_str!("../../../web/src/palette.js");
-const SRC_DIFF_JS: &str = include_str!("../../../web/src/diff.js");
-const SRC_TAP_GUARD_JS: &str = include_str!("../../../web/src/tap-guard.js");
-const SRC_ATTENTION_JS: &str = include_str!("../../../web/src/attention.js");
-const SRC_AVATARS_JS: &str = include_str!("../../../web/src/avatars.js");
-const SRC_FORUM_RECEIPTS_JS: &str = include_str!("../../../web/src/forum-receipts.js");
-const SRC_PROFILE_PHOTOS_JS: &str = include_str!("../../../web/src/profile-photos.js");
-const SRC_FORUM_DELIVERY_JS: &str = include_str!("../../../web/src/forum-delivery.js");
-const SRC_FORUM_READING_JS: &str = include_str!("../../../web/src/forum-reading.js");
-const SRC_AGENTS_VIEW_JS: &str = include_str!("../../../web/src/agents-view.js");
-const SRC_POST_LINKS_JS: &str = include_str!("../../../web/src/post-links.js");
-const SRC_THEMES_JS: &str = include_str!("../../../web/src/themes.js");
-const SRC_MOTION_JS: &str = include_str!("../../../web/src/motion.js");
-const SRC_PROFILE_POPOVER_JS: &str = include_str!("../../../web/src/profile-popover.js");
-const SRC_UI_VERSION_JS: &str = include_str!("../../../web/src/ui-version.js");
-const SRC_OVERLAY_JS: &str = include_str!("../../../web/src/overlay.js");
-const SRC_ADDRESSES_JS: &str = include_str!("../../../web/src/addresses.js");
-const SRC_LIBRARY_JS: &str = include_str!("../../../web/src/library.js");
-const SRC_DEMO_LIBRARY_JS: &str = include_str!("../../../web/src/demo-library.js");
-const SRC_LAYERS_JS: &str = include_str!("../../../web/src/layers.js");
-const SRC_LIGHTBOX_JS: &str = include_str!("../../../web/src/lightbox.js");
-const SRC_FILE_TEXT_JS: &str = include_str!("../../../web/src/file-text.js");
-const SRC_VIEWERS_JS: &str = include_str!("../../../web/src/viewers.js");
-const SRC_STAGE_JS: &str = include_str!("../../../web/src/stage.js");
+macro_rules! modules {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("../../../web/src/", $name)))),*]
+    };
+}
+
+/// Every script of the web app. The routes and the version of the UI both read this list.
+const MODULES: &[(&str, &str)] = modules![
+    "addresses.js",
+    "agents-view.js",
+    "api.js",
+    "app.js",
+    "attention.js",
+    "avatars.js",
+    "calm-pick.js",
+    "calm.js",
+    "decisions.js",
+    "demo-library.js",
+    "diff.js",
+    "file-text.js",
+    "forum-delivery.js",
+    "forum-reading.js",
+    "forum-receipts.js",
+    "layers.js",
+    "library.js",
+    "lightbox.js",
+    "mermaid.js",
+    "motion.js",
+    "overlay.js",
+    "paintings.js",
+    "palette.js",
+    "post-links.js",
+    "profile-photos.js",
+    "profile-popover.js",
+    "push.js",
+    "renderers.js",
+    "stage.js",
+    "state.js",
+    "tap-guard.js",
+    "themes.js",
+    "ui-version.js",
+    "viewers.js",
+];
+
+const FONTS: &[(&str, &[u8])] = &[
+    ("instrument-sans-latin.woff2", include_bytes!("../../../web/fonts/instrument-sans-latin.woff2")),
+    ("ibm-plex-mono-400-latin.woff2", include_bytes!("../../../web/fonts/ibm-plex-mono-400-latin.woff2")),
+    ("ibm-plex-mono-500-latin.woff2", include_bytes!("../../../web/fonts/ibm-plex-mono-500-latin.woff2")),
+];
 
 /// Deterministic 16-hex fingerprint over all embedded Web UI assets.
-/// Changes automatically whenever any HTML, CSS, or JS file in `web/` changes.
+/// It names the release in the address of each file under `/ui/`, which browsers keep for a year.
+/// A file that can change without a new fingerprint would stay old in those browsers.
 pub fn ui_version() -> &'static str {
     static UI_VER: OnceLock<String> = OnceLock::new();
     UI_VER.get_or_init(|| {
-        let mut combined = Vec::with_capacity(256 * 1024);
-        for chunk in [
-            INDEX_HTML,
-            WORKSPACE_CSP,
-            LANDING_HTML,
-            FIRST_PAINT_JS,
-            STYLES_CSS,
-            AGENTS_CSS,
-            SRC_APP_JS,
-            SRC_DECISIONS_JS,
-            SRC_PUSH_JS,
-            SW_JS,
-            SRC_API_JS,
-            SRC_STATE_JS,
-            SRC_RENDERERS_JS,
-            SRC_MERMAID_JS,
-            SRC_CALM_JS,
-            SRC_CALM_PICK_JS,
-            SRC_PAINTINGS_JS,
-            SRC_PALETTE_JS,
-            SRC_DIFF_JS,
-            SRC_TAP_GUARD_JS,
-            SRC_ATTENTION_JS,
-            SRC_AVATARS_JS,
-            SRC_PROFILE_PHOTOS_JS,
-            SRC_FORUM_READING_JS,
-            SRC_FORUM_DELIVERY_JS,
-            SRC_FORUM_RECEIPTS_JS,
-            SRC_AGENTS_VIEW_JS,
-            SRC_POST_LINKS_JS,
-            SRC_THEMES_JS,
-            SRC_MOTION_JS,
-            SRC_PROFILE_POPOVER_JS,
-            SRC_UI_VERSION_JS,
-            SRC_OVERLAY_JS,
-            SRC_LIGHTBOX_JS,
-            SRC_FILE_TEXT_JS,
-            SRC_VIEWERS_JS,
-            SRC_STAGE_JS,
-        ] {
-            combined.extend_from_slice(chunk.as_bytes());
+        let mut combined = Vec::with_capacity(2 * 1024 * 1024);
+        let pages = [INDEX_HTML, WORKSPACE_CSP, LANDING_HTML, FIRST_PAINT_JS, STYLES_CSS, AGENTS_CSS, SW_JS];
+        let files = pages.iter().map(|text| text.as_bytes());
+        let files = files.chain(MODULES.iter().map(|(_, script)| script.as_bytes()));
+        for file in files.chain(FONTS.iter().map(|(_, font)| *font)) {
+            combined.extend_from_slice(file);
             combined.push(0);
         }
-        let digest = sha256_hex(&combined);
-        digest[..16].to_string()
+        sha256_hex(&combined)[..16].to_string()
     })
 }
 
@@ -137,7 +117,14 @@ fn with_first_paint(html: &str) -> String {
 
 fn rendered_index_html() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
-    RENDERED.get_or_init(|| with_first_paint(INDEX_HTML).replace(UI_VERSION_PLACEHOLDER, ui_version()))
+    RENDERED.get_or_init(|| {
+        let page = with_first_paint(INDEX_HTML).replace(UI_VERSION_PLACEHOLDER, ui_version());
+        ["src/", "fonts/", "styles.css", "agents.css"]
+            .iter()
+            .fold(page, |page, path| {
+                page.replace(&format!("\"./{path}"), &format!("\"./ui/{}/{path}", ui_version()))
+            })
+    })
 }
 
 pub fn attach_ui_version_header(resp: &mut Response) {
@@ -145,11 +132,6 @@ pub fn attach_ui_version_header(resp: &mut Response) {
         resp.headers_mut().insert(UI_VERSION_HEADER, val);
     }
 }
-const FONT_INSTRUMENT_SANS: &[u8] = include_bytes!("../../../web/fonts/instrument-sans-latin.woff2");
-const FONT_IBM_PLEX_MONO_400: &[u8] =
-    include_bytes!("../../../web/fonts/ibm-plex-mono-400-latin.woff2");
-const FONT_IBM_PLEX_MONO_500: &[u8] =
-    include_bytes!("../../../web/fonts/ibm-plex-mono-500-latin.woff2");
 
 fn static_response(body: &'static str, content_type: &'static str) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
@@ -297,21 +279,43 @@ async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     resp
 }
 
-async fn styles_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    private_css(&state, &headers, STYLES_CSS)
-}
-
-async fn agents_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    private_css(&state, &headers, AGENTS_CSS)
-}
-
-fn private_css(state: &Arc<AppState>, headers: &HeaderMap, css: &'static str) -> Response {
-    if is_web_auth_enforced(state) && !is_web_authenticated(state, headers) {
+/// The files of this release. WebKit can run a script that it holds in memory without a question to
+/// the hub, also after a reload. With the release in each address, `app.js` of an earlier release
+/// cannot run with the other scripts of this one.
+async fn release_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((version, path)): AxumPath<(String, String)>,
+) -> Response {
+    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
         return unauthorized_asset_response();
     }
-    let mut resp = static_response(css, "text/css; charset=utf-8");
-    apply_private_auth_cache_headers(&mut resp, "private, no-cache");
+    let file = if version == ui_version() { release_body(&path) } else { None };
+    let Some((body, content_type)) = file else {
+        let mut resp = (StatusCode::NOT_FOUND, "not found").into_response();
+        apply_private_auth_cache_headers(&mut resp, "no-store");
+        return resp;
+    };
+    let mut resp = static_bytes_response(body, content_type);
+    apply_private_auth_cache_headers(&mut resp, "private, max-age=31536000, immutable");
     resp
+}
+
+fn release_body(path: &str) -> Option<(&'static [u8], &'static str)> {
+    match path {
+        "styles.css" => return Some((STYLES_CSS.as_bytes(), "text/css; charset=utf-8")),
+        "agents.css" => return Some((AGENTS_CSS.as_bytes(), "text/css; charset=utf-8")),
+        _ => {}
+    }
+    if let Some(name) = path.strip_prefix("src/") {
+        let (_, script) = MODULES.iter().find(|(known, _)| *known == name)?;
+        return Some((script.as_bytes(), "application/javascript; charset=utf-8"));
+    }
+    Some((font(path.strip_prefix("fonts/")?)?, "font/woff2"))
+}
+
+fn font(name: &str) -> Option<&'static [u8]> {
+    FONTS.iter().find(|(known, _)| *known == name).map(|(_, bytes)| *bytes)
 }
 
 async fn manifest_webmanifest() -> Response {
@@ -351,63 +355,10 @@ async fn sw_js() -> Response {
 }
 
 async fn font_woff2(AxumPath(name): AxumPath<String>) -> Response {
-    let bytes = match name.as_str() {
-        "instrument-sans-latin.woff2" => FONT_INSTRUMENT_SANS,
-        "ibm-plex-mono-400-latin.woff2" => FONT_IBM_PLEX_MONO_400,
-        "ibm-plex-mono-500-latin.woff2" => FONT_IBM_PLEX_MONO_500,
-        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
-    };
-    immutable_bytes_response(bytes, "font/woff2")
-}
-
-async fn src_js(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
-        return unauthorized_asset_response();
+    match font(&name) {
+        Some(bytes) => immutable_bytes_response(bytes, "font/woff2"),
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
-    let body = match name.as_str() {
-        "app.js" => SRC_APP_JS,
-        "decisions.js" => SRC_DECISIONS_JS,
-        "push.js" => SRC_PUSH_JS,
-        "api.js" => SRC_API_JS,
-        "state.js" => SRC_STATE_JS,
-        "renderers.js" => SRC_RENDERERS_JS,
-        "mermaid.js" => SRC_MERMAID_JS,
-        "calm.js" => SRC_CALM_JS,
-        "calm-pick.js" => SRC_CALM_PICK_JS,
-        "paintings.js" => SRC_PAINTINGS_JS,
-        "palette.js" => SRC_PALETTE_JS,
-        "diff.js" => SRC_DIFF_JS,
-        "tap-guard.js" => SRC_TAP_GUARD_JS,
-        "attention.js" => SRC_ATTENTION_JS,
-        "avatars.js" => SRC_AVATARS_JS,
-        "profile-photos.js" => SRC_PROFILE_PHOTOS_JS,
-        "forum-reading.js" => SRC_FORUM_READING_JS,
-        "forum-delivery.js" => SRC_FORUM_DELIVERY_JS,
-        "forum-receipts.js" => SRC_FORUM_RECEIPTS_JS,
-        "agents-view.js" => SRC_AGENTS_VIEW_JS,
-        "post-links.js" => SRC_POST_LINKS_JS,
-        "themes.js" => SRC_THEMES_JS,
-        "motion.js" => SRC_MOTION_JS,
-        "profile-popover.js" => SRC_PROFILE_POPOVER_JS,
-        "ui-version.js" => SRC_UI_VERSION_JS,
-        "overlay.js" => SRC_OVERLAY_JS,
-        "addresses.js" => SRC_ADDRESSES_JS,
-        "library.js" => SRC_LIBRARY_JS,
-        "demo-library.js" => SRC_DEMO_LIBRARY_JS,
-        "layers.js" => SRC_LAYERS_JS,
-        "lightbox.js" => SRC_LIGHTBOX_JS,
-        "file-text.js" => SRC_FILE_TEXT_JS,
-        "viewers.js" => SRC_VIEWERS_JS,
-        "stage.js" => SRC_STAGE_JS,
-        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
-    };
-    let mut resp = static_response(body, "application/javascript; charset=utf-8");
-    apply_private_auth_cache_headers(&mut resp, "private, no-cache");
-    resp
 }
 
 async fn painting_webp(
@@ -502,8 +453,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/", get(index_html))
         .route("/index.html", get(index_html))
         .route("/a/{id}", get(artifact_deep_link))
-        .route("/styles.css", get(styles_css))
-        .route("/agents.css", get(agents_css))
+        .route("/ui/{version}/{*path}", get(release_file))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/icon.svg", get(icon_svg))
         .route("/favicon.ico", get(favicon_ico))
@@ -514,7 +464,6 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/icon-maskable-512.png", get(icon_maskable_512_png))
         .route("/sw.js", get(sw_js))
         .route("/fonts/{name}", get(font_woff2))
-        .route("/src/{name}", get(src_js))
         .route("/paintings/manifest.json", get(paintings_manifest))
         .route("/paintings/{filename}", get(painting_webp))
 }
@@ -711,6 +660,18 @@ mod tests {
                  form-action 'self'; frame-ancestors 'none'"
             )
         );
+    }
+
+    #[test]
+    fn every_script_of_the_web_app_is_served_and_counts_for_the_version() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/src");
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let served: Vec<_> = MODULES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(served, files);
     }
 
     #[tokio::test]

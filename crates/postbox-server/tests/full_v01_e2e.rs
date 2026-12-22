@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use postbox_core::{Config, Principal};
+use postbox_server::web_assets::ui_version;
 use postbox_server::{router, AppState};
 use postbox_store::Store;
 use tower::ServiceExt;
@@ -26,15 +27,16 @@ async fn embedded_web_pwa_assets_are_served_without_api_auth() {
     let state = AppState::new(store);
     let app = router(state);
 
+    let ui = format!("/ui/{}", ui_version());
     for (path, expected_ct, expected_needle) in [
         ("/", "text/html", "Postbox"),
-        ("/styles.css", "text/css", "--bg"),
+        (format!("{ui}/styles.css").as_str(), "text/css", "--bg"),
         ("/manifest.webmanifest", "application/manifest+json", "Postbox"),
         ("/icon.svg", "image/svg+xml", "<svg"),
-        ("/sw.js", "application/javascript", "CACHE"),
-        ("/src/app.js", "application/javascript", "createApiClient"),
-        ("/src/calm.js", "application/javascript", "pickPainting"),
-        ("/src/paintings.js", "application/javascript", "PAINTINGS"),
+        ("/sw.js", "application/javascript", "showNotification"),
+        (&format!("{ui}/src/app.js"), "application/javascript", "createApiClient"),
+        (&format!("{ui}/src/calm.js"), "application/javascript", "pickPainting"),
+        (&format!("{ui}/src/paintings.js"), "application/javascript", "PAINTINGS"),
     ] {
         let resp = app
             .clone()

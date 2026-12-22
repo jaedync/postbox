@@ -1,6 +1,6 @@
 //! Integration tests for v0.6 backend deliverables:
 //! 1. Opaque landing page (`web/landing.html`) & HttpOnly `postbox_session` cookie auth + logout
-//! 2. Auth-gated `/src/*`, `/styles.css`, `/paintings/*` vs public PWA assets
+//! 2. Auth-gated `/ui/<version>/*`, `/paintings/*` vs public PWA assets
 //! 3. Real agent read/write `last_activity_at` tracking (separate from keepalive heartbeats)
 //!    on `GET /api/peers`, `GET /api/activity`, and live `peer_activity` events.
 
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use postbox_core::{Config, Principal};
+use postbox_server::web_assets::ui_version;
 use postbox_server::{router, AppState, ServerMode};
 use postbox_store::Store;
 use serde_json::{json, Value};
@@ -136,10 +137,13 @@ async fn opaque_landing_page_and_asset_auth_gates_in_hub_mode() {
     }
 
     // 2. Unauthenticated internal JS/CSS/paintings and /api/calm/current return 401 Unauthorized.
+    let ui = format!("/ui/{}", ui_version());
     for gated in [
-        "/src/app.js",
-        "/src/agents-view.js",
-        "/styles.css",
+        format!("{ui}/src/app.js").as_str(),
+        &format!("{ui}/src/agents-view.js"),
+        &format!("{ui}/styles.css"),
+        &format!("{ui}/fonts/instrument-sans-latin.woff2"),
+        "/ui/0123456789abcdef/src/app.js",
         "/paintings/manifest.json",
         "/paintings/aic-113100.webp",
         "/api/calm/current",
@@ -248,14 +252,21 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
     // 3. Authenticated GET / with session cookie serves full index.html.
     let (st, _, html) = raw_req(&app, "GET", "/", &[("cookie", &cookie_header)], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(html.contains("./src/app.js"));
+    let ui = format!("/ui/{}", ui_version());
+    assert!(html.contains(&format!("\".{ui}/src/app.js\"")));
+    for path in ["src/", "styles.css", "agents.css", "fonts/"] {
+        assert!(!html.contains(&format!("\"./{path}")), "{path} has no version");
+    }
     assert!(html.contains("command-palette"));
     assert!(html.contains("Mail"));
 
-    // 4. Authenticated GET /src/app.js, /styles.css, /paintings/*, /api/calm/current, and /api/threads succeed with cookie.
+    // 4. Authenticated GET /ui/<version>/*, /paintings/*, /api/calm/current, and /api/threads succeed with cookie.
+    let immutable = Some("private, max-age=31536000, immutable");
     for (path, expected_cc) in [
-        ("/src/app.js", Some("private, no-cache")),
-        ("/styles.css", Some("private, no-cache")),
+        (format!("{ui}/src/app.js").as_str(), immutable),
+        (&format!("{ui}/styles.css"), immutable),
+        (&format!("{ui}/agents.css"), immutable),
+        (&format!("{ui}/fonts/ibm-plex-mono-400-latin.woff2"), immutable),
         ("/paintings/manifest.json", Some("private, no-cache")),
         (
             "/paintings/aic-113100.webp",
@@ -287,6 +298,24 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
         }
     }
 
+    // A file of another release, or without a release, is never answered with a file of this one.
+    for path in [
+        "/ui/0123456789abcdef/src/app.js",
+        &format!("{ui}/src/absent.js"),
+        &format!("{ui}/index.html"),
+        "/src/app.js",
+        "/styles.css",
+    ] {
+        let (st, resp_hdrs, _) =
+            raw_req(&app, "GET", path, &[("cookie", &cookie_header)], None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
+        let cache = resp_hdrs.get(header::CACHE_CONTROL);
+        assert!(
+            !path.starts_with("/ui/") || cache.is_some_and(|value| value == "no-store"),
+            "{path} must not stay in a cache: {cache:?}"
+        );
+    }
+
     // 5. POST /api/auth/logout with same-origin proof revokes the token and clears the cookie.
     let (st, logout_hdrs, logout_body) = json_req(
         &app,
@@ -313,7 +342,7 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
     assert!(cleared.contains("SameSite=Lax"));
     assert!(cleared.contains("Path=/"));
 
-    // 6. Revoked cookie/bearer fails closed on API + /src/app.js and restores opaque landing.html on GET /.
+    // 6. Revoked cookie/bearer fails closed on API + app.js and restores opaque landing.html on GET /.
     let (st_api, _, _) =
         raw_req(&app, "GET", "/api/threads", &[("cookie", &cookie_header)], None).await;
     assert_eq!(st_api, StatusCode::UNAUTHORIZED);
@@ -324,7 +353,7 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
     assert_eq!(st_bearer, StatusCode::UNAUTHORIZED);
 
     let (st_js, _, _) =
-        raw_req(&app, "GET", "/src/app.js", &[("cookie", &cookie_header)], None).await;
+        raw_req(&app, "GET", &format!("{ui}/src/app.js"), &[("cookie", &cookie_header)], None).await;
     assert_eq!(st_js, StatusCode::UNAUTHORIZED);
 
     let (st_root, _, landing_again) =
