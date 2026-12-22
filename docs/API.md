@@ -130,6 +130,39 @@ The answers of `POST /api/artifacts`, `GET /api/artifacts/{id}` and each item of
 - The viewers are `page`, `image`, `video`, `audio`, `model`, `pdf`, `markdown`, `text`, `table`, `folder` and `download`.
 - Each thread of `GET /api/threads` has `artifact_view` with `viewer`, `poster_url`, `file_count` and `total_bytes`, or `null`.
 
+### `GET /api/library`
+
+One list of every artifact that the caller can see, also an artifact without a thread. The newest change comes first.
+
+| Parameter | Value |
+|---|---|
+| `type` | Optional. One of `document`, `page`, `form`, `image`, `video`, `audio`, `model`, `data`, `diff`, `other`. |
+| `q` | Optional, 1 to 200 characters. Each word must be in the title or in the author name. Case does not matter. |
+| `before` | Optional. The `next` value of the previous page. |
+| `limit` | 1 to 100. The default is 60. |
+
+A bad value gives `400` with `error`.
+
+```json
+{
+  "items": [{ "id": "…", "title": "Release notes", "kind": "markdown", "type": "document", "updated_at": 1767225600,
+              "preview": [{ "role": "p", "text": "The new list shows every artifact." }, { "role": "li", "text": "faster" }] }],
+  "counts": { "all": 3, "document": 1, "form": 1, "data": 1 },
+  "next": "1767225600.0190a1b2-…"
+}
+```
+
+- An item has the fields of an item of `GET /api/artifacts`, with `view` when it has files, and `type` and `preview`.
+- `type` comes from the kind. For a bundle of files it comes from the viewer of the entry: `text` and `pdf` are `document`, `table` is `data`, `folder` and `download` are `other`.
+- `counts` obeys `q` but not `type`. It names only the types that have items.
+- `next` is `null` on the last page. Items with the same second have a fixed order, so a walk through the pages gives each item once.
+- `preview` holds at most 14 blocks of plain text, with 700 characters in all. It is absent when there is nothing to show.
+  The roles are `h`, `p`, `li`, `code`, `q` and `tr` (cells joined with ` | `) for documents and tables,
+  `q` and `o` for the fields and options of a form, `add`, `del` and `ctx` for the first hunk of a diff,
+  and `m` (label, tab, value) for the metrics of a dashboard. Pages, images, video, audio, models and PDF files have none.
+- A caller without a token sees only public items, in the list, the counts and the matches of `q`. Its `q` does not search author names, because it does not see them.
+- Trashed artifacts are not in the list.
+
 ### `GET /a/{link}/{path}`
 
 Serves the original bytes of one file. The link is a signed permission to read one revision. It needs no cookie and no token.

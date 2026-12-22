@@ -32,6 +32,7 @@ pub mod calm_api;
 pub mod events;
 pub mod federation;
 pub mod forum_api;
+pub mod library_api;
 pub mod liveness;
 mod notifications;
 pub mod password_auth;
@@ -1446,6 +1447,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(profile_photos::router())
         .merge(trash_api::router())
         .merge(artifacts_api::router())
+        .merge(library_api::router())
         .merge(artifact_files::poster::router())
         .merge(artifact_files::serve::router())
         .merge(blobs::api::router())

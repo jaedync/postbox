@@ -13,7 +13,7 @@ use super::types::{
 };
 
 /// Columns of [`row_to_artifact`], from the table `artifacts` without an alias.
-fn artifact_columns() -> String {
+pub(super) fn artifact_columns() -> String {
     format!(
         "id, slug, title, {}, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at,
          COALESCE(session, author),
@@ -34,7 +34,7 @@ pub(crate) fn author_name(handle: Option<String>, key: &str, via: &str) -> Strin
     })
 }
 
-fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
+pub(super) fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, rusqlite::Error> {
     let kind_raw: String = r.get(3)?;
     let via: String = r.get(9)?;
     let kind = ArtifactKind::parse(&kind_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;

@@ -147,7 +147,7 @@ pub(crate) fn lock_store(state: &AppState) -> Result<std::sync::MutexGuard<'_, p
 }
 
 /// A caller without a token sees the token of an artifact, as before, and not the name of the session.
-fn hide_session(principal: &Principal, artifact: &mut ArtifactRecord) {
+pub(crate) fn hide_session(principal: &Principal, artifact: &mut ArtifactRecord) {
     if matches!(principal, Principal::Public) {
         artifact.author_handle.clear();
     }
