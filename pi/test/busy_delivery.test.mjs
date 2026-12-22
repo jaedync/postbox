@@ -77,6 +77,7 @@ async function pi(t) {
     },
     prompt() { state.active = true; hooks.agent_start({}, ctx); },
     settle(aborted = false, during = () => {}) {
+      if (!aborted) assert.equal(hooks.agent_before_settle({ outcome: "completed" }, ctx), undefined);
       state.active = false;
       state.settling = true;
       hooks.agent_settled({ aborted }, ctx);
@@ -163,6 +164,49 @@ test("messages that arrive while Pi settles share one run and never wait for ano
   assert.deepEqual(a.runs, ["message 1"]);
   a.turn();
   assert.deepEqual(a.read(), ["message 1", "message 2"]);
+});
+
+test("a slow settle: a second message joins the run that the first one asked for", async t => {
+  const a = await pi(t);
+  a.prompt();
+  a.settle(false, () => { a.receive(message(1)); a.receive(message(2)); a.tick(3_000); });
+  assert.deepEqual(a.runs, ["message 1"]);
+  assert.deepEqual(a.turn(), { continue: true });
+  assert.deepEqual(a.read(), ["message 1", "message 2"]);
+});
+
+test("a run that never begins does not hold later messages for ever", async t => {
+  const a = await pi(t);
+  a.state.settling = true;
+  a.receive(message(1));
+  a.receive(message(2));
+  a.tick(29_000);
+  assert.deepEqual(a.runs, []);
+  a.state.settling = false;
+  a.tick(1_500);
+  assert.deepEqual(a.runs, ["message 2"]);
+});
+
+test("a call that another extension takes back is asked for again, until a request has the message", async t => {
+  const a = await pi(t);
+  a.prompt();
+  a.receive(message(1));
+  a.turn();
+  const ask = () => a.hooks.agent_before_settle({ outcome: "completed" }, a.ctx);
+  assert.deepEqual(ask(), { continue: true });
+  a.request();
+  assert.equal(ask(), undefined);
+});
+
+test("a wait cancelled after its message was written asks for one call, not for ever", async t => {
+  const a = await pi(t);
+  a.prompt();
+  const watch = a.ext.subscribeReply({ target: { kind: "thread", thread_id: "other" }, since: 0 });
+  a.receive({ ...post(1, "other"), notify_peer: undefined });
+  assert.deepEqual(a.turn(), { continue: true });
+  watch.unsubscribe();
+  a.request();
+  assert.equal(a.hooks.agent_before_settle({ outcome: "completed" }, a.ctx), undefined);
 });
 
 test("nothing starts a run during a compaction; the messages start one after it", async t => {

@@ -413,6 +413,8 @@ export function restoreSubscriptionLedger(entries, sessionId) {
 
 /** How often held messages look for the end of a compaction. */
 const IDLE_CHECK_MS = 250;
+/** How long a run that Pi was asked for may take to begin. */
+const START_LIMIT_MS = 30_000;
 const TRASH_RETRY_LIMIT_MS = 5 * 60_000;
 const PEER_RELEASE_SLACK_SECONDS = 2;
 
@@ -768,7 +770,10 @@ export default function registerPostboxExtension(pi, options = {}) {
   const held = new Set();
   /** @type {"Idle" | "Starting" | "Running" | "Settling"} */
   let run = "Idle";
+  let startLimit = 0;
   let heldTimer = null;
+  // A message was written to a busy session and no model request has come after it.
+  let unread = false;
 
   const sessionIsBusy = () => run !== "Idle" || lastCtx?.isIdle?.() === false;
 
@@ -790,7 +795,11 @@ export default function registerPostboxExtension(pi, options = {}) {
         // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
         pi.sendMessage(replyMessage(wake), starts ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: false });
         // Pi defers a run asked for while it settles the last one, and stays idle until then.
-        if (starts && lastCtx?.isIdle?.() === true) run = "Starting";
+        if (starts && lastCtx?.isIdle?.() === true) {
+          run = "Starting";
+          startLimit = nowMs() + START_LIMIT_MS;
+        }
+        if (!start) unread = true;
       } catch (err) {
         reportError(err); // Keep the durable wake for the next runtime.
       }
@@ -805,7 +814,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     heldTimer = setTimeout(() => {
       heldTimer = null;
       if (!sessionStarted || !held.size || run === "Running" || run === "Settling") return;
-      if (lastCtx?.isIdle?.() === false) return watchForIdle();
+      // Pi is also idle while it waits to begin the run it was asked for. A second run asked
+      // for now would wait for the whole first one; the first one's turns deliver instead.
+      if (lastCtx?.isIdle?.() === false || (run === "Starting" && nowMs() < startLimit)) return watchForIdle();
       run = "Idle";
       deliverHeld(true);
     }, IDLE_CHECK_MS);
@@ -891,6 +902,12 @@ export default function registerPostboxExtension(pi, options = {}) {
     enqueue(...ready);
   };
 
+  // Another extension's turn_end can take back the call asked for there. Ask again for a
+  // message that no request has had. Pi skips this event after Esc.
+  pi.on("agent_before_settle", ({ outcome } = {}) => {
+    if (outcome === "completed" && unread) return { continue: true };
+  });
+
   // Pi reports idle after continuations and auto-retries, not at agent_end.
   pi.on("agent_settled", (event, ctx) => {
     if (sessionStarted && ctx) lastCtx = ctx;
@@ -902,6 +919,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     transitionLedger(ledger, { op: "set_aside", except: new Set(start ? [...held].map(wake => wake.forum) : []) });
     run = "Idle";
     if (sessionStarted) deliverHeld(start);
+    unread = false;
     if (sessionStarted && lastRegisterInfo && !lastRegisterInfo.forum_listening && canRecoverForum()) {
       lastRegisterInfo = {...lastRegisterInfo,forum_listening:true};
       return sendPeerHeartbeat();
@@ -940,6 +958,7 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   pi.on("context_with_system", ({ messages }) => {
     if (!sessionStarted) return;
+    unread = false;
     // A crash after message_end may leave a custom_message in history as well as a pending
     // wake. Keep just the most recent copy in each request, without changing Pi's history.
     const seen = new Set();
@@ -1299,6 +1318,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     clearTimeout(heldTimer);
     heldTimer = null;
     held.clear();
+    unread = false;
     run = "Idle";
     const lastCursor = watcher && typeof watcher.cursor === "string" ? watcher.cursor : null;
     if (wasStarted) {

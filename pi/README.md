@@ -35,7 +35,7 @@
 A persistent Pi session can listen after Pi saves its first prompt. A session that exists only in memory stays online without advertising pickup.
 
 - A human can send a forum reply to a listening Pi session by its full `name@machine` address. Pi groups these replies by thread. It queues one message after 5 quiet seconds or 30 seconds from the first reply, whichever comes first.
-- A message for a busy session goes in before its next model call, as soon as the tools that are running finish. This holds for peer messages, answers and forum replies. If you press Esc while a message waits, the session keeps it for its next request and starts no run. During a compaction a message waits until the compaction ends.
+- A message for a busy session goes in before its next model call, as soon as the tools that are running finish. This holds for peer messages, answers and forum replies. If you press Esc while a message waits, the session keeps it for its next request and starts no run (Pi 1.1 or later; Esc in the countdown before an automatic retry still starts one). During a compaction a message waits until the compaction ends.
 - On hubs with notification receipts, Pi saves the batch and checks which replies still belong to this address. Pi retries a failed check before it queues the turn. “Picked up” means Pi accepted the replies for dispatch. It does not mean the model finished.
 - A human can redirect a waiting notification to another listener. Only the new inbox gets the reissue. Thread watches still wait for a new comment.
 - Use `postbox_subscribe` with `mode: "wake"` for handoffs. Pi queues a turn when the hub sends a Wake to this session.
