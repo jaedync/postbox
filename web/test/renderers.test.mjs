@@ -177,7 +177,7 @@ test("splitMatchSegments splits text case-insensitively without HTML interpretat
   assert.deepEqual(splitMatchSegments("unchanged", ""), [{ text: "unchanged", match: false }]);
 });
 
-test("renderFormArtifact leaves the delivery state to the header of the thread", () => {
+test("renderFormArtifact leaves the delivery state to the header, and shows one box for notes", () => {
   class FakeEl {
     constructor(tag) {
       this.tagName = String(tag).toUpperCase();
@@ -227,6 +227,24 @@ test("renderFormArtifact leaves the delivery state to the header of the thread",
       const form = renderFormArtifact(formArt, { delivery: { stage, picked_up_by_handle: "release-bot" } });
       assert.equal(walk(form).some((n) => (n.className || "").includes("form-delivery-bar")), false, stage);
     }
+
+    // One box for notes. The form has one at its end, and an agent often adds its own.
+    const notesBoxes = (fields, more = {}) => walk(renderFormArtifact({ ...formArt, ...more, fields: [...formArt.fields, ...fields] }))
+      .filter((n) => n.className === "form-feedback" && !n.hidden).length;
+    const field = (id, label, required = false) => ({ id, kind: "text", label, required });
+    assert.equal(notesBoxes([]), 1);
+    for (const own of [
+      field("notes", "Other instructions (optional)"), field("detail", "Comments or request for more detail"),
+      field("q5", "Anything else?"), field("q10_other", "10. What to keep out?"), field("direct_target", "SSH target or extra instructions"),
+    ]) assert.equal(notesBoxes([own]), 0, own.label);
+    for (const specific of [
+      field("topic", "Topic of the blog post"), field("role", "Your role in the brother-in-law study"), field("notes", "Release notes", true),
+      { ...field("notes", "Notes?"), kind: "choice", options: ["Yes", "No"] },
+    ]) assert.equal(notesBoxes([specific]), 1, specific.label);
+    // Text that the reader already sent in the box stays there to edit.
+    assert.equal(notesBoxes([field("notes", "Notes")], { editing: true, feedback: "Use 0.5" }), 1);
+    const tags = (label) => walk(renderFormArtifact({ ...formArt, fields: [field("notes", label)] })).filter((n) => n.className === "optional-label" ).length;
+    assert.equal(tags("Notes") - tags("Optional notes or instructions"), 1, "the label already says optional");
   } finally {
     globalThis.document = prevDoc;
   }

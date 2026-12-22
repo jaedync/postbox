@@ -355,7 +355,8 @@ async function run(browser, profile, out) {
           return tile.top < edge && tile.bottom > edge;
         }).length,
         minSize: Math.min(...rects.map((r) => Math.min(r.width, r.height))),
-        overlap: rects.some((r, i) => i && r.top < rects[i - 1].bottom && r.left < rects[i - 1].right),
+        // Rows touch, and a scroll position can add a fraction of a pixel.
+        overlap: rects.some((r, i) => i && r.top < rects[i - 1].bottom - 0.5 && r.left < rects[i - 1].right - 0.5),
       };
     });
     check(metric.topic.clipped === 0, 'The roster ends through a portrait');

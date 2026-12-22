@@ -1085,9 +1085,17 @@ function initialValues(fields, draft, previous) {
 }
 
 const FEEDBACK_LIMIT = 4000;
+const NOTES_WORDS = /(^|[^a-z])(notes?|other|else|feedback|comments?|instructions?|tweaks?|additional|extra)([^a-z]|$)/i;
 
-function addFeedback(form, value) {
+/** True when the agent already asks for free notes, so that the form does not show two boxes for them. */
+function asksForNotes(fields) {
+  return (fields || []).some(field => (field.kind ?? field.type) === 'text' && !field.required &&
+    NOTES_WORDS.test(`${field.id} ${field.label}`));
+}
+
+function addFeedback(form, value, fields) {
   const label = makeEl('label', 'form-feedback');
+  label.hidden = !value && asksForNotes(fields);
   const title = makeEl('span', 'form-label', 'Additional feedback');
   title.append(makeEl('span', 'optional-label', 'Optional'));
   const area = makeEl('textarea', 'text-area');
@@ -1170,7 +1178,7 @@ function keepInputVisible(form, actions) {
 }
 
 function attachSendBar(form, artifact, values, draft, { onSubmit, onCancel }) {
-  const {area: feedback, validate} = addFeedback(form, draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : ''));
+  const {area: feedback, validate} = addFeedback(form, draft.feedback ?? (artifact.editing ? artifact.feedback ?? '' : ''), artifact.fields);
   const controls = addSendControls(form, artifact.editing && onCancel);
   keepInputVisible(form, controls.actions);
   const { submit, review, override } = controls;
@@ -1282,7 +1290,7 @@ export function renderFormArtifact(artifact, options = {}) {
     const group = makeEl("fieldset", "form-group");
     const legend = makeEl("legend", "form-label");
     appendInline(legend, field.label || "", { allowImages: false });
-    if (!field.required && !/optional\)?$/i.test(field.label)) legend.append(makeEl("span", "optional-label", "Optional"));
+    if (!field.required && !/\boptional\b/i.test(field.label)) legend.append(makeEl("span", "optional-label", "Optional"));
     group.append(legend);
 
     if (field.description) {

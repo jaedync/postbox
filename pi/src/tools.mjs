@@ -920,7 +920,7 @@ export function createPostboxTools(client, options = {}) {
             },
             body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
             content: { type: "string", description: "Alias for body." },
-            payload: { type: "object", description: "Structured payload for form (supports description, media, and per-field description/media), gallery, dashboard, motion, or card." },
+            payload: { type: "object", description: "Structured payload for form (supports description, media, and per-field description/media; it already ends with an optional notes box, so do not add one), gallery, dashboard, motion, or card." },
             private: { type: "boolean", description: "Mark artifact as private (default: true; kept for backward compatibility)." },
             allow_infra: { type: "boolean", description: "Allow private infrastructure warnings (default: false)." },
             create_thread: {

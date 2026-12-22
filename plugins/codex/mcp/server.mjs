@@ -297,7 +297,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         content: { type: "string", description: "Alias for body." },
         payload: {
           type: "object",
-          description: "Structured payload for form, gallery, dashboard, motion, or card.",
+          description: "Structured payload for form (it already ends with an optional notes box, so do not add one), gallery, dashboard, motion, or card.",
         },
         thread_id: { type: "string", description: "Optional durable thread ID to link." },
         slug: { type: "string", description: "Optional URL slug." },
@@ -332,7 +332,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         },
         fields: {
           type: "array",
-          description: "Interactive Postbox form fields (choice, multi, scale, text, confirm), each supporting optional description and media.",
+          description: "Interactive Postbox form fields (choice, multi, scale, text, confirm), each supporting optional description and media. The form already ends with an optional notes box, so do not add one.",
           items: { type: "object" },
         },
         form: {
