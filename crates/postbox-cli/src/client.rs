@@ -477,6 +477,20 @@ pub fn resolve_cli_display_name(explicit: Option<&str>) -> Option<String> {
     )
 }
 
+/// The address and the name that this command sends to the hub.
+///
+/// The hub gives a name without an address to the token, and many sessions share one token. So an
+/// automatic name (a folder or a tab) needs an address; `--name` and `POSTBOX_NAME` always count.
+pub fn resolve_cli_identity(peer: Option<&str>, name: Option<&str>) -> (Option<String>, Option<String>) {
+    let peer = resolve_cli_peer(peer);
+    let set = std::env::var("POSTBOX_NAME").ok();
+    let name = match &peer {
+        Some(_) => resolve_cli_display_name(name),
+        None => [name, set.as_deref()].into_iter().flatten().find_map(sanitize_agent_display_name),
+    };
+    (peer, name)
+}
+
 pub fn resolve_cli_peer(explicit: Option<&str>) -> Option<String> {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(p.to_string());
@@ -500,8 +514,7 @@ pub async fn api_json(
     body: Option<Value>,
 ) -> Result<Value, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
-    let peer = resolve_cli_peer(None);
-    let display_name = resolve_cli_display_name(None);
+    let (peer, display_name) = resolve_cli_identity(None, None);
     let mut extra: Vec<(&str, &str)> = Vec::new();
     if let Some(ref p) = peer {
         extra.push(("X-Postbox-Peer", p.as_str()));

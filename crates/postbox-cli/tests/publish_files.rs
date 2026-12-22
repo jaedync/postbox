@@ -182,6 +182,31 @@ async fn a_publish_from_the_shell_of_a_session_has_the_name_of_the_session() {
     assert_eq!(publish(&[("POSTBOX_PARENT_PEER", session), ("POSTBOX_NAME", "bracket-2")]), "bracket-2");
 }
 
+/// Many sessions share one token. A command without a session address must not give the token the name
+/// of its folder, because each older artifact of the token then shows that name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_without_a_session_does_not_name_the_token_after_its_folder() {
+    let hub = Hub::start(false).await;
+    hub.write("bracket-parts/note.md", "# Bracket");
+    let made = hub.publish_json(&["bracket-parts/note.md"]);
+    let id = made["artifact"]["id"].as_str().unwrap();
+    let create = |slug: &str, env: &[(&str, &str)]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .env_clear()
+            .env("POSTBOX_TOKEN", &hub.token)
+            .envs(env.iter().copied())
+            .current_dir(hub.files.path().join("bracket-parts"))
+            .args(["--server", &hub.url, "thread", "create", "--slug", slug, "--title", slug])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    create("one", &[("HERDR_TAB_NAME", "tab-7")]);
+    assert_eq!(hub.artifact(id).await["artifact"]["author_handle"], "writer");
+    create("two", &[("POSTBOX_NAME", "bracket-bot")]);
+    assert_eq!(hub.artifact(id).await["artifact"]["author_handle"], "bracket-bot");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_or_a_list_becomes_one_artifact() {
     let hub = Hub::start(false).await;

@@ -12,7 +12,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::client::{resolve_cli_display_name, resolve_cli_peer};
+use crate::client::resolve_cli_identity;
 
 /// Part size. A proxy in front of a hub can limit the size of one request body.
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
@@ -65,14 +65,9 @@ pub struct LocalBlob {
 /// has the name of that session, and the name of the folder would replace it. The other commands do
 /// not read this address, because it changes which threads they own and which events they get.
 fn publisher() -> (Option<String>, Option<String>) {
-    let env = |key: &str| std::env::var(key).ok().filter(|value| !value.trim().is_empty());
-    match (resolve_cli_peer(None), env("POSTBOX_PARENT_PEER")) {
-        (None, Some(session)) => {
-            let name = env("POSTBOX_NAME").and_then(|name| resolve_cli_display_name(Some(&name)));
-            (Some(session.trim().to_string()), name)
-        }
-        (peer, _) => (peer, resolve_cli_display_name(None)),
-    }
+    let (peer, name) = resolve_cli_identity(None, None);
+    let session = || std::env::var("POSTBOX_PARENT_PEER").ok().map(|key| key.trim().to_string());
+    (peer.or_else(session).filter(|key| !key.is_empty()), name)
 }
 
 pub struct Hub {

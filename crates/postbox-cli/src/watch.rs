@@ -13,8 +13,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 
 use crate::client::{
-    http_or_https_request_typed, http_or_https_request_with_headers, resolve_cli_display_name,
-    resolve_cli_peer, url_encode, RequestError,
+    http_or_https_request_typed, http_or_https_request_with_headers, resolve_cli_identity,
+    url_encode, RequestError,
 };
 
 /// Maximum duration of a single `/api/wait` HTTP request so reverse proxies never drop connections.
@@ -667,8 +667,8 @@ pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
     ]
 }
 
-fn resolve_peer_header(opts: &WatchOptions) -> Option<String> {
-    resolve_cli_peer(opts.as_peer.as_deref().or(opts.peer.as_deref()))
+fn resolve_identity(opts: &WatchOptions) -> (Option<String>, Option<String>) {
+    resolve_cli_identity(opts.as_peer.as_deref().or(opts.peer.as_deref()), opts.name.as_deref())
 }
 
 fn build_identity_headers<'a>(
@@ -1018,8 +1018,7 @@ pub async fn run_watch_with_config(
         Some(raw) => Some(validate_herdr_target(raw)?),
         None => None,
     };
-    let peer_header = resolve_peer_header(&opts);
-    let name_header = resolve_cli_display_name(opts.name.as_deref());
+    let (peer_header, name_header) = resolve_identity(&opts);
     let deadline =
         resolve_watch_timeout_ms(&opts)?.map(|ms| Instant::now() + Duration::from_millis(ms));
 
@@ -1723,7 +1722,7 @@ mod tests {
             Some(("artifact_id", "art-123".into()))
         );
         assert_eq!(
-            resolve_peer_header(&opts).as_deref(),
+            resolve_identity(&opts).0.as_deref(),
             Some("agy-1a2b@host")
         );
     }

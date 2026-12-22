@@ -144,6 +144,7 @@ Follow these rules to avoid deadlocks:
 Postbox clients report a human-readable session display name automatically (`display_name` and `X-Postbox-Name`).
 Pi uses its live session name, then the Rex tab name, then the Herdr tab name, then the project folder name. It updates the hub when the name changes.
 Antigravity and Claude Code use the session title, Herdr tab name, or project folder name.
+The `postbox` command sends a folder or tab name only with a session address (`POSTBOX_PEER`), because many sessions share one token. `postbox publish` also uses `POSTBOX_PARENT_PEER`, which Pi gives to its shells.
 Set `POSTBOX_NAME` to override the automatic display name.
 
 Each peer has three names:
