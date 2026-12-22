@@ -80,8 +80,39 @@ test('F opens and closes full screen, and stays a letter in a text field', async
   assert.equal(await isFull(page), false);
   await page.keyboard.press('Meta+k');
   await page.locator('#palette-input').waitFor();
+  await page.locator('#palette-close-btn').focus(); // Not a text field, so only the search itself stops the key.
   await page.keyboard.press('f');
   assert.equal(await isFull(page), false, 'the search is above the reader');
+  await page.locator('#palette-close-btn').tap();
+  await page.evaluate(() => window.dispatchEvent(new Event('keydown'))); // Autofill sends a key event without a key.
+});
+
+test('a new revision closes the menu, and the next menu names what the file can show', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const folder = (text) => ({ 'README.md': `# ${text}\n`, 'data.csv': 'a\n1\n' });
+  const made = publish('guide', folder('Guide one'));
+  await open(page, made.id);
+  const stage = page.locator('.stage');
+  const more = page.locator('.thread-more-btn').filter({ visible: true });
+  const item = (name) => page.getByRole('menuitem', { name });
+  await stage.getByRole('heading', { name: 'Guide one' }).waitFor();
+  await more.tap();
+  await item('Show source').tap();
+  await stage.locator('.code-line', { hasText: 'Guide one' }).waitFor();
+  await more.tap();
+  await item('Show document').waitFor();
+  publish('guide', folder('Guide two'), '--update', made.id);
+  await stage.getByRole('heading', { name: 'Guide two' }).waitFor();
+  await item('Show document').waitFor({ state: 'detached' });
+
+  await more.tap();
+  await item('Show source').waitFor();
+  publish('guide', { ...folder('Guide three'), 'index.html': '<!doctype html><title>Guide</title><p>A page</p>' }, '--update', made.id);
+  await page.locator('.stage[data-viewer=page]').waitFor();
+  await item('Show source').waitFor({ state: 'detached' });
+  await more.tap();
+  await item('Copy link').waitFor();
+  assert.equal(await item(/^Show (source|document)/).count(), 0, 'a page has no source view');
 });
 
 test('posts show when the artifact of their thread does not load', async (t) => {

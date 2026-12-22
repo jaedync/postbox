@@ -24,7 +24,7 @@ export function isStageArtifact(artifact) {
 
 /** F opens and closes full screen. In a text field it is a letter. */
 export function isFullKey(event) {
-  return event.key.toLowerCase() === 'f' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat
+  return event.key?.toLowerCase() === 'f' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat
     && !event.target?.closest?.('input, textarea, select, [contenteditable]');
 }
 
@@ -111,10 +111,11 @@ export function createStage(artifact, { fresh, onKey } = {}) {
       if (disposed || turn !== order) return;
     }
     mounted?.dispose();
+    mounted = null;
     const file = fileOf(path);
     const kind = path === null && view.viewer ? 'folder' : path === entry && view.viewer !== 'folder' ? view.viewer : file.viewer;
     const href = path === null ? '' : fileHref(view, file.path);
-    if (path !== null && !href) { body.replaceChildren(el('p', 'viewer-note', 'This artifact has no file to show.')); return; }
+    if (path !== null && !href) { syncTools(); body.replaceChildren(el('p', 'viewer-note', 'This artifact has no file to show.')); return; }
     mounted = kind === 'page' || kind === 'model' || kind === 'pdf'
       ? frameViewer(kind, href, file)
       : createViewer(kind, href, file, { files: view.files || [], hrefOf: (name) => fileHref(view, name), onOpen: (name) => void show(name), poster: view.poster_url, startAt, onEnded, hasEnded: () => linksEnd(0), renderDocument: (text, from) => renderMarkdownFragment(text, 0, { ...view, entry: from }) });
@@ -124,7 +125,7 @@ export function createStage(artifact, { fresh, onKey } = {}) {
     syncBar();
   }
   function syncTools() {
-    const shownTools = mounted.tools || [];
+    const shownTools = mounted?.tools || [];
     tools.replaceChildren(...shownTools);
     tools.hidden = !shownTools.length;
   }
@@ -195,6 +196,7 @@ export function createStage(artifact, { fresh, onKey } = {}) {
   function take(next) {
     offered.replaceChildren();
     if (next.artifact_rev === shown.artifact_rev) return;
+    closeOverlay(); // An open menu or file list belongs to the revision that goes away.
     const stay = path !== entry && next.view?.files?.some((file) => file.path === path);
     shown = next;
     view = next.view || {};
@@ -233,7 +235,7 @@ export function createStage(artifact, { fresh, onKey } = {}) {
     get rev() { return shown.artifact_rev; },
     /** True while a document shows its source, and undefined for a file that is not a document. */
     get source() { return mounted?.source; },
-    set source(on) { mounted.source = on; syncTools(); },
+    set source(on) { if (mounted?.source !== undefined) { mounted.source = on; syncTools(); } },
     /** The links for the menu of the artifact. */
     links() {
       const file = path === null ? null : fileOf(path);
