@@ -87,7 +87,8 @@ function createCard(item, { age }) {
   const node = el('a', 'card');
   const view = el('div', 'card-view');
   view.setAttribute('aria-hidden', 'true');
-  const title = el('span', 'card-title'), dot = el('span', 'unread-dot'), meta = el('span', 'card-meta');
+  const title = el('span', 'card-title'), dot = el('span', 'unread-dot'), meta = el('span', 'card-meta'), by = el('span', 'card-by'), when = el('span', 'card-age');
+  meta.append(by, when);
   dot.setAttribute('aria-label', 'Unread');
   dot.setAttribute('role', 'img');
   const top = el('span', 'card-top');
@@ -112,6 +113,7 @@ function createCard(item, { age }) {
     const plain = item.type === 'image' && item.view?.entry && item.view.total_bytes < PICTURE_LIMIT;
     if (poster || plain) {
       view.dataset.shows = 'picture';
+      view.dataset.type = item.type;
       view.replaceChildren(picture(poster || item.view.base_url + item.view.entry.split('/').map(encodeURIComponent).join('/'), showIcon));
     } else if (isPage()) {
       if (isNear) showPage(); else showIcon();
@@ -131,7 +133,8 @@ function createCard(item, { age }) {
       node.href = itemHref(item);
       title.textContent = item.title;
       dot.hidden = !unread;
-      meta.textContent = [item.author_handle || item.author, age(item.updated_at)].filter(Boolean).join(' · ');
+      by.textContent = item.author_handle || item.author || '';
+      when.textContent = (by.textContent ? ' · ' : '') + age(item.updated_at);
     },
     near(value) {
       isNear = value;

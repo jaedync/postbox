@@ -295,6 +295,28 @@ test('a page in a card follows its revision, and gets a new link before the old 
   await api(`/api/threads/${note.thread}/trash`, {});
 });
 
+test('a long agent name leaves the age in view, and a type label sits in the middle', async (t) => {
+  const { page, card } = await app(t, 'iPad');
+  await page.route((url) => url.pathname === '/api/library', async (route) => {
+    const answer = await route.fetch(), body = await answer.json();
+    for (const item of body.items) item.author_handle = 'an-agent-with-a-name-that-is-much-longer-than-its-card-2';
+    await route.fulfill({ response: answer, json: body });
+  });
+  await page.reload();
+  await card('Harbour plan').waitFor();
+  const facts = await page.evaluate(() => {
+    const box = (node) => node.getBoundingClientRect(), card = document.querySelector('.card');
+    const chip = document.querySelector('.library-type'), text = document.createRange();
+    text.selectNodeContents(chip.firstChild);
+    const age = card.querySelector('.card-age');
+    return { age: age.textContent, inside: box(age).right <= box(card).right + 1, cut: card.querySelector('.card-by').scrollWidth > card.querySelector('.card-by').clientWidth,
+      off: Math.abs((box(text).top + box(text).bottom) / 2 - (box(chip).top + box(chip).bottom) / 2) };
+  });
+  assert.match(facts.age, /\S/);
+  assert.deepEqual([facts.inside, facts.cut], [true, true]);
+  assert.ok(facts.off <= 1.5, `${facts.off} px from the middle`);
+});
+
 test('the next cards load before the reader comes to the end', async (t) => {
   const { page, card } = await app(t, 'Mac');
   await card('Harbour plan').waitFor();
