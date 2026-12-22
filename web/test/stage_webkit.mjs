@@ -208,9 +208,16 @@ test('a folder with a read-me opens as a document, and its links stay in the art
   await stage.getByRole('heading', { name: 'More' }).waitFor();
   await page.waitForFunction(() => document.querySelector('.stage .md-figure-img')?.naturalWidth === 640);
   assert.match(await stage.locator('.stage-file').innerText(), /docs\/more\.md/);
-  await stage.getByRole('button', { name: 'Show source' }).tap();
+  // Nothing covers the text. The menu changes between the document and its source.
+  const more = page.locator('.thread-more-btn').filter({ visible: true });
+  assert.equal(await stage.locator('.stage-tools').isVisible(), false);
+  await more.tap();
+  await page.getByRole('menuitem', { name: 'Show source' }).tap();
   await stage.locator('.code-line', { hasText: '![A view]' }).waitFor();
-  await stage.getByRole('button', { name: 'Show source' }).tap();
+  await stage.getByRole('button', { name: 'Copy all' }).waitFor();
+  await more.tap();
+  await page.getByRole('menuitem', { name: 'Show document' }).tap();
+  assert.equal(await stage.locator('.stage-tools').isVisible(), false);
   await stage.getByRole('link', { name: 'Back' }).tap();
   await stage.getByRole('heading', { name: 'Read me first' }).waitFor();
   assert.equal(page.url(), address);

@@ -3136,6 +3136,8 @@ function stageMenuGroups(art) {
   const files = [];
   if (links.open) files.push({ label: "Open in a new tab", icon: icon(...STAGE_ICONS.tab), href: links.open, newTab: true });
   if (links.download) files.push({ label: links.count > 1 ? `Download ${links.count} files` : "Download", note: links.size, icon: icon(...ICONS.save), href: links.download, download: "" });
+  const { stage } = activeStage;
+  if (stage.source !== undefined) files.push({ label: stage.source ? "Show document" : "Show source", icon: icon(...ICONS.text), run: () => { stage.source = !stage.source; } });
   const latest = art.current_rev ?? 1;
   if (latest < 2) return [files];
   const revisions = Array.from({ length: Math.min(latest, 12) }, (_, at) => latest - at);

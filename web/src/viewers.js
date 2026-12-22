@@ -465,14 +465,15 @@ function documentViewer(href, file, context) {
     event.preventDefault();
     context.onOpen(other.path);
   });
-  const showSource = (on) => {
-    node.replaceChildren(on ? plain.node : paper);
-    for (const tool of plain.tools) tool.hidden = !on;
-    source.setAttribute('aria-pressed', String(on));
+  // No tools on a document: they would cover its text. The menu of the artifact shows its source.
+  let source = false;
+  return {
+    node,
+    get tools() { return source ? plain.tools : []; },
+    get source() { return source; },
+    set source(on) { source = on; node.replaceChildren(on ? plain.node : paper); },
+    dispose() { stop.abort(); plain.dispose(); }
   };
-  const source = toolButton('Show source', ICONS.text, () => showSource(source.getAttribute('aria-pressed') !== 'true'));
-  showSource(false);
-  return { node, tools: [source, ...plain.tools], dispose() { stop.abort(); plain.dispose(); } };
 }
 
 // ---------------------------------------------------------------- folder and other files

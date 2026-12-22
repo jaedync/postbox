@@ -120,9 +120,13 @@ export function createStage(artifact, { fresh, onKey } = {}) {
       : createViewer(kind, href, file, { files: view.files || [], hrefOf: (name) => fileHref(view, name), onOpen: (name) => void show(name), poster: view.poster_url, startAt, onEnded, hasEnded: () => linksEnd(0), renderDocument: (text, from) => renderMarkdownFragment(text, 0, { ...view, entry: from }) });
     root.dataset.viewer = kind;
     body.replaceChildren(mounted.node);
-    tools.replaceChildren(...(mounted.tools || []));
-    tools.hidden = !mounted.tools?.length;
+    syncTools();
     syncBar();
+  }
+  function syncTools() {
+    const shownTools = mounted.tools || [];
+    tools.replaceChildren(...shownTools);
+    tools.hidden = !shownTools.length;
   }
 
   // ---- the row with the file name, only when there is more than one file
@@ -227,6 +231,9 @@ export function createStage(artifact, { fresh, onKey } = {}) {
     take,
     offer,
     get rev() { return shown.artifact_rev; },
+    /** True while a document shows its source, and undefined for a file that is not a document. */
+    get source() { return mounted?.source; },
+    set source(on) { mounted.source = on; syncTools(); },
     /** The links for the menu of the artifact. */
     links() {
       const file = path === null ? null : fileOf(path);
