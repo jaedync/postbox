@@ -945,7 +945,7 @@ test("normalizeArtifact preserves html, card, motion, dashboard tables/series, a
       server_rev: 0,
       current_rev: 1,
       thread_id: null,
-      author: "worker-1::pi-audit-1a2b@host",
+      author: "worker-1",
       author_handle: "audit-work",
       via: "agent",
       created_at: 1700000100,

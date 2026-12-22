@@ -443,6 +443,7 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
 .forum-stream { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 /* A quick answer shows no loading text. */
 .is-late { animation: appear 0s 500ms both; }
+.is-failed { display: flex; align-items: center; gap: 12px; }
 @keyframes appear { from { opacity: 0; } to { opacity: 1; } }
 .thread-detail:not(.is-stage) > .request-surface:has(.thread-artifact-slot:not([hidden])) + .thread-discussion .forum-stream:has(.forum-post, .forum-event-divider) { padding-top: 20px; border-top: 1px solid var(--hair); }
 .has-decision .forum-stream:not(:has(.forum-post, .forum-event-divider)) { display: none; }

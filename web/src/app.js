@@ -348,6 +348,7 @@ if (window.postboxStartHeld) state = reduce(state, { type: 'LINK_FAILED' });
 
 const artifactLoadsInFlight = new Set();
 const messagesLoadedFor = new Set();
+const messagesFailedFor = new Set();
 let highlightAgentTimer = null;
 const POST_UNAVAILABLE = 'Post unavailable.';
 let postLink = { tag: 'Idle' };
@@ -1578,12 +1579,17 @@ async function ensureThreadArtifact(threadId) {
         dispatch({ type: 'SYNC_AUTH_REQUIRED' });
         return null;
       }
+      messagesFailedFor.add(threadId);
       dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
       return null;
     }) : Promise.resolve(null);
 
     const artifactId = current.artifact_id;
-    let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId) : current.artifact;
+    // The posts still show when the artifact does not load.
+    let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId).catch(error => {
+      dispatch({ type: "NOTICE_ERROR", text: error?.message || "Failed to load thread details." });
+      return null;
+    }) : current.artifact;
 
     const response = await timelinePromise;
     const latest =
@@ -1601,7 +1607,7 @@ async function ensureThreadArtifact(threadId) {
     if (!needsArtifact || (latest.artifact && latest.artifact !== current.artifact)) loaded = latest.artifact;
     const timeline = (response?.thread_id == null || response.thread_id === threadId) &&
       acceptsTimeline(current, latest, response?.messages) ? response : null;
-    if (timeline) messagesLoadedFor.add(threadId);
+    if (timeline) { messagesLoadedFor.add(threadId); messagesFailedFor.delete(threadId); }
     else if (response && current !== latest) retryCurrent = activeThreadOf(state)?.id === threadId;
     const hydratedMessages = timeline?.messages ?? null;
     const hydratedEvents = Array.isArray(timeline?.events) ? timeline.events : null;
@@ -3880,11 +3886,23 @@ function artifactDetailSigOf(thread) {
 function reconcileThreadStream(streamEl, emptyPlaceholder, itemMap, thread, isTrashed, onToggleReaction) {
   streamEl.dataset.loading = String((thread.messages?.length ?? 0) < (thread.message_count || 0) && itemMap.size === 0);
   const timelineItems = timelineItemsOfThread(thread);
-  const pending = !demoMode && streamEl.dataset.loading === 'true' && timelineItems.length === 0;
+  const missing = !demoMode && streamEl.dataset.loading === 'true' && timelineItems.length === 0;
+  const failed = missing && messagesFailedFor.has(thread.id);
+  const pending = missing && !failed;
   if (pending) streamEl.setAttribute('aria-busy', 'true'); else streamEl.removeAttribute('aria-busy');
   if (timelineItems.length === 0) {
-    setText(emptyPlaceholder, pending ? 'Loading posts' : 'No posts yet.');
+    const words = pending ? 'Loading posts' : failed ? 'The posts did not load.' : 'No posts yet.';
+    if (emptyPlaceholder.firstChild?.data !== words) {
+      emptyPlaceholder.textContent = words;
+      if (failed) {
+        const again = el('button', 'btn btn-secondary', 'Try again');
+        again.type = 'button';
+        again.addEventListener('click', () => { messagesFailedFor.delete(thread.id); render(); void ensureThreadArtifact(thread.id); });
+        emptyPlaceholder.append(again);
+      }
+    }
     emptyPlaceholder.classList.toggle('is-late', pending);
+    emptyPlaceholder.classList.toggle('is-failed', failed);
     if (emptyPlaceholder.hidden) emptyPlaceholder.hidden = false;
     for (const [k, node] of itemMap) {
       node.remove();

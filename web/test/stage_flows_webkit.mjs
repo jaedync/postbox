@@ -34,6 +34,41 @@ test('a thread with posts never says that it has none while they load', async (t
   assert.equal(await stream.getAttribute('aria-busy'), null);
 });
 
+test('posts that do not load say so, and load after a press', async (t) => {
+  const { page } = await signedIn(t, 'iPhone');
+  const made = publish('note', { 'report.md': '# Note' });
+  await post(made.thread, 'The first post');
+  let broken = true;
+  await page.route('**/api/threads/*/timeline*', (route) => (broken ? route.fulfill({ status: 500, body: 'no' }) : route.continue()));
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${made.thread}`);
+  const stream = page.locator('#forum-stream');
+  await stream.getByText('The posts did not load.').waitFor();
+  assert.equal(await stream.getByText('Loading posts').isVisible(), false);
+  assert.equal(await stream.getAttribute('aria-busy'), null);
+  await page.waitForTimeout(500);
+  assert.ok(await stream.getByRole('button', { name: 'Try again' }).isVisible());
+  // The app can also try again by itself, so the hub answers only from the press on.
+  await page.exposeFunction('nowWorks', () => { broken = false; });
+  await stream.getByRole('button', { name: 'Try again' }).evaluate((button) => button.addEventListener('click', (event) => {
+    if (button.dataset.ready) return;
+    event.stopImmediatePropagation();
+    void globalThis.nowWorks().then(() => { button.dataset.ready = '1'; button.click(); });
+  }, { capture: true }));
+  await stream.getByRole('button', { name: 'Try again' }).tap();
+  await stream.getByText('The first post').waitFor();
+  assert.equal(await stream.getByText('The posts did not load.').isVisible(), false);
+});
+
+test('posts show when the artifact of their thread does not load', async (t) => {
+  const { page } = await signedIn(t, 'iPhone');
+  const made = publish('note', { 'report.md': '# Note' });
+  await post(made.thread, 'The first post');
+  await page.route(`**/api/artifacts/${made.id}*`, (route) => route.fulfill({ status: 500, body: 'no' }));
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${made.thread}`);
+  await page.locator('#forum-stream').getByText('The first post').waitFor();
+  assert.equal(await page.locator('#forum-stream').getAttribute('aria-busy'), null);
+});
+
 for (const profile of Object.keys(devicesUnderTest)) {
   test(`${profile}: an older revision stays open when a message arrives`, async (t) => {
     const { page } = await signedIn(t, profile);
