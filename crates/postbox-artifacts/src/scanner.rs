@@ -70,6 +70,11 @@ struct BuiltinPatterns {
     secret_assignment: Regex,
     /// The same rule for a long line, where a value without quotes ends at a code sign.
     long_line_assignment: Regex,
+    /// A call, an index or a member at the start of a value.
+    code_expression: Regex,
+    /// A text in quotes that is long enough for a secret.
+    quoted_text: Regex,
+    shell_assignment: Regex,
     ipv4: Regex,
     private_host: Regex,
     user_path: Regex,
@@ -132,6 +137,11 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
             long_line_assignment: rule(&format!(
                 r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']?|([^\s"',;:(){{}}\[\]<>=&|?!+*]{{8,}}))"#
             )),
+            code_expression: rule(
+                r"^(?:[A-Za-z_$]+(?:\?\.|\.|::))*[A-Za-z_$]+(?:\((?:[^)]*\)|\s*$)|\[[^\]]*\])|^(?:[A-Za-z_$]+(?:\?\.|\.))+[A-Za-z_$]+\s*[;,)}]|^(?:self|this|settings|config|args|process|os|env|request|req|form|props|state|options)(?:\??\.[A-Za-z_$]+)+\s*$",
+            ),
+            shell_assignment: rule(r"(?:^|\s)(?:[A-Z][A-Z0-9_]*|export\s+[A-Za-z0-9_]+)=$"),
+            quoted_text: rule(r#"["'`]([^\s"'`]{10,})["'`]"#),
             ipv4: rule(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"),
             private_host: rule(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|internal|ts\.net)\b"),
             user_path: rule(r#"(?:/home/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?|/Users/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?)"#),
@@ -166,6 +176,54 @@ fn is_code_name(line: &str, word: regex::Match<'_>) -> bool {
     let ends_at_code =
         line[word.end()..].starts_with(|c: char| !c.is_whitespace() && c != '"' && c != '\'');
     ends_at_code && !word.as_str().contains(|c: char| c.is_ascii_digit())
+}
+
+/// `password = form.password.value;` and `token = os.environ["TOKEN"]` read a secret and do not
+/// hold it. A text in quotes with letters and digits can be the secret, so it still counts, and so
+/// does a default beside the name. `DB_PASSWORD=a.b;` in a shell or an .env file is never code.
+fn reads_a_value(patterns: &BuiltinPatterns, line: &str, value: regex::Match<'_>) -> bool {
+    let (before, rest) = line.split_at(value.start());
+    let mixed = |text: &str| {
+        text.contains(|c: char| c.is_ascii_digit()) && text.contains(|c: char| c.is_ascii_alphabetic())
+    };
+    !before.ends_with(['"', '\''])
+        && !patterns.shell_assignment.is_match(before)
+        && patterns.code_expression.is_match(rest)
+        && !patterns.quoted_text.captures_iter(rest).any(|text| mixed(&text[1]))
+        && !has_default_text(rest)
+}
+
+/// `get("NAME", "text")` and `env.NAME || "text"`: a text that is not the first argument of a call
+/// is the value itself. The first argument, `["NAME"]` and the options in `{}` are names.
+fn has_default_text(expression: &str) -> bool {
+    let (mut depth, mut before) = (0_i32, ' ');
+    let mut quote: Option<(char, usize, bool)> = None;
+    for (at, c) in expression.char_indices() {
+        if let Some((mark, start, is_name)) = quote {
+            if c == mark {
+                let text: &str = &expression[start..at];
+                if !is_name && text.len() >= 8 && !text.contains(char::is_whitespace) && !is_placeholder_value(text) {
+                    return true;
+                }
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some((c, at + 1, depth > 1 || matches!(before, '(' | '['))),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' | ';' if depth == 0 => return false,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+        if !c.is_whitespace() {
+            before = c;
+        }
+    }
+    false
 }
 
 fn is_private_ipv4(a: u8, b: u8) -> bool {
@@ -333,6 +391,7 @@ impl PublishScanner {
             let word = caps.get(2).filter(|word| !is_code_name(line_str, *word));
             if let Some(val) = caps.get(1).or(word)
                 && !is_placeholder_value(val.as_str())
+                && !reads_a_value(patterns, line_str, val)
             {
                 out.push(ScanFinding {
                     tier: FindingTier::Secret,
@@ -593,6 +652,45 @@ mod tests {
             rules(&scanner.scan_file(".env", b"DB_PASSWORD=ab,cd(ef,gh")),
             ["secret-assignment"]
         );
+    }
+
+    #[test]
+    fn code_that_reads_a_secret_is_not_a_secret() {
+        let scanner = PublishScanner::new(&[]).unwrap();
+        for code in [
+            "const password = document.querySelector('#pw').value;",
+            "password = os.environ[\"DB_PASSWORD\"]",
+            "let token = getAccessToken(user);",
+            "const apiKey = form.elements.key.value;",
+            "login({ password: this.password, token: props.token })",
+            "api_key = settings.api_key",
+            "secret = Secrets::load(path)?;",
+            "connect(user=args.user, password=args.password)",
+            "this.password=event.target.value;",
+            "const password = data.login.password;",
+            "password = os.environ.get('POSTBOX_PASSWORD', '')",
+            "api_key = os.getenv(\"SERVICE_API_KEY\") or prompt()",
+            "send({ password: form.password.value, type: 'application/json' })",
+            "const access_token = request('/session', { method: 'POST', cache: 'no-store-at-all' });",
+        ] {
+            assert_eq!(rules(&scanner.scan_file("a.js", code.as_bytes())), Vec::<&str>::new(), "{code}");
+        }
+        for held in [
+            "password = 'Sup3rS3cret(value)'",
+            "password = decodeBase64(\"SHVudGVyMjIyMg9\")",
+            "DB_PASSWORD=correct-horse-battery",
+            "DB_PASSWORD=Hunter2.something.long",
+            "password: hunter(two-and-more",
+            "password=correct.horse.battery",
+            "export DB_PASSWORD=correct.horse.battery;",
+            "export db_password=correct.horse.battery;",
+            "DB_PASSWORD=Correct(horse)battery",
+            "password = os.environ.get('DB_PASSWORD', 'TrustNoOne!')",
+            "password = os.getenv(\"DB_PASSWORD\") or \"TrustNoOne\"",
+            "const password = process.env.DB_PASSWORD || 'correct-horse';",
+        ] {
+            assert_eq!(rules(&scanner.scan_file(".env", held.as_bytes())), ["secret-assignment"], "{held}");
+        }
     }
 
     #[test]
