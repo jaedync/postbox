@@ -41,7 +41,8 @@ async function open(t, store = [], address = peer, head = 0, pickup = null) {
   client.createWatcher = () => watcher;
   client.register = async () => ({ event_seq: head });
   const ctx = {
-    mode: "rpc", isIdle: () => true,
+    // No isIdle: a run starts and ends only where a test says so. busy_delivery.test.mjs covers runs.
+    mode: "rpc",
     sessionManager: { getSessionId: () => "session", getBranch: () => store },
   };
   const ext = registerPostboxExtension({
@@ -52,7 +53,7 @@ async function open(t, store = [], address = peer, head = 0, pickup = null) {
       store.push({ type: "custom", customType, data: structuredClone(data) });
     },
     sendMessage(message, options) {
-      assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+      assert.ok(options.triggerTurn === false || options.deliverAs === "steer");
       queue.push({ role: "custom", ...message });
     },
   }, { client, onError: (err) => errors.push(err) });
@@ -76,6 +77,7 @@ async function open(t, store = [], address = peer, head = 0, pickup = null) {
     },
     request(...messages) { return hooks.context_with_system({ messages })?.messages ?? messages; },
     end(outcome = "completed") { hooks.turn_end({ outcome }, ctx); },
+    start() { hooks.agent_start({}, ctx); },
     settled(idleCtx = ctx) { hooks.agent_settled({}, idleCtx); },
   };
 }
@@ -236,15 +238,16 @@ test("a failed batch write reports the error and retries without dropping or dup
   assert.deepEqual(a.queue.map(m => m.details.seqs), [[1]]);
 });
 
-test("a due window joins a busy run; a second window waits for the first matching completed turn", async t => {
+test("a due window joins a busy run at its next turn; a second window waits for the first matching completed turn", async t => {
   const tick = clock(t);
   const a = await open(t);
-  a.ctx.isIdle = () => false;
+  a.start();
   a.receive(reply(1));
   tick(4_000);
   a.receive(reply(2));
-  assert.equal(a.queue.length, 0, "the quiet window still groups them");
   tick(5_000);
+  assert.equal(a.queue.length, 0, "due, and held for the end of the turn");
+  a.end();
   assert.deepEqual(a.queue.map(m => m.content), [[reply(1), reply(2)].map(formatReplySummary).join("\n")]);
   a.request(a.queue[0]);
   a.receive(reply(3));
@@ -387,9 +390,10 @@ test("freeze a batch before pickup, omit stale members, and do not block direct 
   a.receive({ kind: "peer_message", seq: 5, to: peer, text: "urgent", ...topic });
   assert.deepEqual(a.calls, [{ thread: "topic", ids: [id(1), id(2), id(4)] }]);
   assert.deepEqual(a.queue.map(m => m.details.seq), [5]);
-  a.ctx.isIdle = () => false;
+  a.start();
   finish({ accepted: [id(4), id(2)] });
   await drain();
+  a.end();
   const batch = a.queue[1];
   assert.equal(batch.details.id, frozen.id);
   assert.deepEqual(batch.details.seqs, [2, 3, 4]);

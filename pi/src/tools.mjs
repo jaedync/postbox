@@ -796,7 +796,7 @@ export function createPostboxTools(client, options = {}) {
             body: { type: "string", description: "Alias for prompt." },
             subscribe: {
               type: "boolean",
-              description: "Automatically subscribe for reactive follow-up when the human replies (default: true).",
+              description: "Automatically subscribe, so the human reply reaches this session when it arrives (default: true).",
             },
           },
           required: ["thread_id"],

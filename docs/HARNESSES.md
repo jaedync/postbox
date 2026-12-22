@@ -70,7 +70,7 @@ The watcher emits `replay_error` if it cannot recover the history. Check the inb
 
 ### Reactive Messages
 
-The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers peer messages and subscribed replies via `pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" })`. An idle session starts a turn. A busy one reads the message before its next model call, after the tools that are running finish.
+The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers peer messages and subscribed replies with `pi.sendMessage`. An idle session starts a turn. For a busy one the extension holds the message until the current turn ends and adds it to the session there (`{ triggerTurn: false }`), so the next model call has it. It does not use Pi's steering queue, because Esc and Alt+Up empty that queue.
 
 #### Human Form or Approval Gate (Pi)
 

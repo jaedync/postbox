@@ -119,7 +119,7 @@ function formatFormAnswerLines(answers) {
 }
 
 /**
- * Format a clean, human-readable follow-up summary for a matched Postbox reply event.
+ * Format a clean, human-readable summary for a matched Postbox reply event.
  *
  * @param {Record<string, unknown>} ev
  */
@@ -361,6 +361,13 @@ function transitionLedger(state, d) {
         wake.phase = "Pending";
       }
       break;
+    case "set_aside":
+      // The run is over and did not read these. Their text is in the session for its next
+      // request, and must not block a later human post on the topic.
+      for (const wake of pending.values()) {
+        if (wake.forum?.phase === "Queued" && !d.except.has(wake.forum)) wake.forum.phase = "Interrupted";
+      }
+      break;
     case "request":
       for (const [seq, wake] of pending) wake.phase = d.matches.has(seq) ? "InTurn" : "Pending";
       break;
@@ -398,12 +405,14 @@ export function restoreSubscriptionLedger(entries, sessionId) {
   for (const entry of Array.isArray(entries) ? entries : []) {
     if (entry?.type !== "custom" || entry.customType !== SUBSCRIPTION_ENTRY_TYPE) continue;
     const d = entry.data;
-    if (!d || d.sessionId !== sessionId || ["request", "queue", "start_pickup", "retry_pickup"].includes(d.op)) continue;
+    if (!d || d.sessionId !== sessionId || ["request", "queue", "start_pickup", "retry_pickup", "set_aside"].includes(d.op)) continue;
     transitionLedger(state, d);
   }
   return state;
 }
 
+/** How often held messages look for the end of a compaction. */
+const IDLE_CHECK_MS = 250;
 const TRASH_RETRY_LIMIT_MS = 5 * 60_000;
 const PEER_RELEASE_SLACK_SECONDS = 2;
 
@@ -482,7 +491,7 @@ function askerMatchesPrincipal(asker, principal) {
  * Registers:
  * - Postbox tools (fast peer RPC, durable threads & GTD, human approvals, artifacts, and reactive reply subscriptions).
  * - `/inbox` slash command opening the GTD TUI overlay.
- * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and reactive follow-up turns.
+ * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and message delivery.
  *
  * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage: Function, appendEntry?: Function }} pi
  * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number, directory?: ReturnType<typeof createDirectory>, markdown?: { kind: string, lines: Function } | null }} [options]
@@ -753,47 +762,66 @@ export default function registerPostboxExtension(pi, options = {}) {
     };
   };
 
-  // Messages given to Pi that no run has taken yet, by wake ID.
-  const queued = new Map();
-  // The queued messages that were still waiting when the last run ended.
-  let leftBehind = [];
+  // Wakes for a busy session wait here, in order, not in Pi's queue: Esc and Alt+Up empty that
+  // queue, and /compact keeps it for a later run. `run` follows Pi's run events; "Starting" is a
+  // run that Pi was asked for and has not begun.
+  const held = new Set();
+  /** @type {"Idle" | "Starting" | "Running" | "Settling"} */
+  let run = "Idle";
+  let heldTimer = null;
 
-  const enqueue = (wake) => {
-    const message = replyMessage(wake);
-    queued.set(message.details.id, message);
-    try {
-      // "steer" reaches a busy session before its next model call. A "followUp" waits for the
-      // whole run, and a run can last a day. An idle session starts a turn either way.
-      // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
-      pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
-    } catch (err) {
-      queued.delete(message.details.id);
-      reportError(err); // Keep the durable wake for the next runtime.
-    }
+  const sessionIsBusy = () => run !== "Idle" || lastCtx?.isIdle?.() === false;
+
+  // The wake as the ledger has it now: a cancelled one is gone, and a batch may have lost its first member.
+  const stillPending = (wake) => {
+    if (!wake.forum) return ledger.pending.get(wake.event.seq) === wake ? wake : undefined;
+    return wake.forum.seqs?.map(n => ledger.pending.get(n)).find(w => w?.forum === wake.forum);
   };
 
-  pi.on("message_start", ({ message }) => {
-    if (message?.role === "custom" && message.customType === REPLY_TYPE) queued.delete(message.details?.id);
-  });
-  pi.on("agent_end", () => {
-    leftBehind = [...queued.keys()];
-  });
-
-  // Esc empties Pi's queue. Write what was in it to the session, so the next request has it,
-  // but start no run: the owner has just stopped one.
-  const keepCleared = () => {
-    for (const id of leftBehind) {
-      const message = queued.get(id);
-      queued.delete(id);
-      if (!message || ledger.cancelled.has(id) || !ledger.pending.has(message.details.seq)) continue;
+  // Write the held messages to the session. The last one starts a run if `start` is true.
+  const deliverHeld = (start) => {
+    clearTimeout(heldTimer);
+    heldTimer = null;
+    const wakes = [...held].map(stillPending).filter(Boolean);
+    held.clear();
+    for (const [i, wake] of wakes.entries()) {
+      const starts = start && i === wakes.length - 1;
       try {
-        pi.sendMessage(message, { triggerTurn: false });
+        // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
+        pi.sendMessage(replyMessage(wake), starts ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: false });
+        // Pi defers a run asked for while it settles the last one, and stays idle until then.
+        if (starts && lastCtx?.isIdle?.() === true) run = "Starting";
       } catch (err) {
-        reportError(err);
+        reportError(err); // Keep the durable wake for the next runtime.
       }
     }
-    leftBehind = [];
+    return wakes.length > 0;
   };
+
+  // A run delivers what is held at its next turn_end. Compaction and a run that never starts
+  // have no such event, so look again.
+  const watchForIdle = () => {
+    clearTimeout(heldTimer);
+    heldTimer = setTimeout(() => {
+      heldTimer = null;
+      if (!sessionStarted || !held.size || run === "Running" || run === "Settling") return;
+      if (lastCtx?.isIdle?.() === false) return watchForIdle();
+      run = "Idle";
+      deliverHeld(true);
+    }, IDLE_CHECK_MS);
+    heldTimer.unref?.();
+  };
+
+  const enqueue = (...wakes) => {
+    for (const wake of wakes) held.add(wake);
+    if (!held.size) return;
+    if (!sessionIsBusy()) deliverHeld(true);
+    else if (run === "Idle" || run === "Starting") watchForIdle();
+  };
+
+  pi.on("agent_start", () => {
+    run = "Running";
+  });
 
   const pickup = async (owner, batch, event) => {
     let deferred = false;
@@ -860,14 +888,20 @@ export default function registerPostboxExtension(pi, options = {}) {
       forumTimer = setTimeout(flushForum, Math.min(next - now, FORUM_LIMIT_MS));
       forumTimer.unref?.();
     }
-    for (const wake of ready) enqueue(wake);
+    enqueue(...ready);
   };
 
   // Pi reports idle after continuations and auto-retries, not at agent_end.
-  pi.on("agent_settled", (_event, ctx) => {
+  pi.on("agent_settled", (event, ctx) => {
     if (sessionStarted && ctx) lastCtx = ctx;
-    if (sessionStarted) keepCleared();
+    run = "Settling";
     flushForum();
+    // After Esc the session keeps the messages for its next request, but starts no run:
+    // the owner has just stopped one.
+    const start = event?.aborted !== true;
+    transitionLedger(ledger, { op: "set_aside", except: new Set(start ? [...held].map(wake => wake.forum) : []) });
+    run = "Idle";
+    if (sessionStarted) deliverHeld(start);
     if (sessionStarted && lastRegisterInfo && !lastRegisterInfo.forum_listening && canRecoverForum()) {
       lastRegisterInfo = {...lastRegisterInfo,forum_listening:true};
       return sendPeerHeartbeat();
@@ -949,6 +983,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
     transitionLedger(ledger, { op: "turn_end" });
     flushForum();
+    // Pi appends these after the tool results of this turn, so the next model call has them. A
+    // failed or aborted turn keeps them for the retry or for agent_settled.
+    if (outcome === "completed" && deliverHeld(false)) return { continue: true };
   });
 
   const subscribeReply = ({ target, since = null, once = true }) => {
@@ -1191,9 +1228,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         spec.since ??= head;
         if (persist("add", spec)) attachToWatcher(spec);
       }
-      for (const wake of [...ledger.pending.values()]) {
-        if (!wake.forum) enqueue(wake);
-      }
+      enqueue(...[...ledger.pending.values()].filter(wake => !wake.forum));
       flushForum();
     }
     watcher.start();
@@ -1261,6 +1296,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     clearHeartbeat();
     clearTimeout(forumTimer);
     forumTimer = null;
+    clearTimeout(heldTimer);
+    heldTimer = null;
+    held.clear();
+    run = "Idle";
     const lastCursor = watcher && typeof watcher.cursor === "string" ? watcher.cursor : null;
     if (wasStarted) {
       persist("cursor", {
