@@ -171,30 +171,17 @@ pub fn render_markdown_with_files(markdown: &str, files: &MarkdownFiles<'_>) -> 
 }
 
 fn render_markdown(markdown: &str, files: Option<&MarkdownFiles<'_>>) -> String {
-    let lines: Vec<&str> = markdown.lines().collect();
     let mut out = String::new();
-    let mut i = 0usize;
+    for block in Blocks::new(markdown) {
+        render_block(&mut out, block, files);
+    }
+    out
+}
 
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-        // Fenced code blocks.
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            let lang = rest.trim();
-            i += 1;
-            let mut code = String::new();
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                code.push_str(lines[i]);
-                code.push('\n');
-                i += 1;
-            }
-            if i < lines.len() {
-                i += 1;
-            }
+fn render_block(out: &mut String, block: Block<'_>, files: Option<&MarkdownFiles<'_>>) {
+    let inline = |raw: &str| render_inline_safe(raw, files);
+    match block {
+        Block::Code { lang, lines } => {
             let class_attr = if !lang.is_empty()
                 && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
@@ -202,116 +189,169 @@ fn render_markdown(markdown: &str, files: Option<&MarkdownFiles<'_>>) -> String 
             } else {
                 String::new()
             };
+            let code: String = lines.iter().flat_map(|line| [*line, "\n"]).collect();
             out.push_str(&format!("<pre><code{class_attr}>{}</code></pre>\n", escape_html(&code)));
-            continue;
         }
-        // Headings.
-        if let Some(level) = heading_level(trimmed) {
-            let content = trimmed[level..].trim_start();
-            out.push_str(&format!("<h{level}>{}</h{level}>\n", render_inline_safe(content, files)));
-            i += 1;
-            continue;
+        Block::Heading { level, text } => {
+            out.push_str(&format!("<h{level}>{}</h{level}>\n", inline(text)));
         }
-        // Horizontal rule.
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            out.push_str("<hr>\n");
-            i += 1;
-            continue;
+        Block::Rule => out.push_str("<hr>\n"),
+        Block::Quote(lines) => {
+            out.push_str(&format!("<blockquote><p>{}</p></blockquote>\n", inline(&lines.join(" "))));
         }
-        // Blockquote.
-        if trimmed.starts_with('>') {
-            let mut quote_lines = Vec::new();
-            while i < lines.len() && lines[i].trim().starts_with('>') {
-                quote_lines.push(lines[i].trim().trim_start_matches('>').trim_start());
-                i += 1;
-            }
-            out.push_str(&format!(
-                "<blockquote><p>{}</p></blockquote>\n",
-                render_inline_safe(&quote_lines.join(" "), files)
-            ));
-            continue;
+        Block::Bullets(items) => render_list(out, "ul", &items, files),
+        Block::Numbered(items) => render_list(out, "ol", &items, files),
+        Block::Table { head, rows } => render_table(out, &head, &rows, files),
+        Block::Paragraph(lines) => {
+            out.push_str(&format!("<p>{}</p>\n", inline(&lines.join(" "))));
         }
-        // Unordered list.
-        if is_ul_item(trimmed) {
-            out.push_str("<ul>\n");
-            while i < lines.len() && is_ul_item(lines[i].trim()) {
-                let item = lines[i].trim()[2..].trim();
-                out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item, files)));
-                i += 1;
-            }
-            out.push_str("</ul>\n");
-            continue;
+    }
+}
+
+fn render_list(out: &mut String, tag: &str, items: &[&str], files: Option<&MarkdownFiles<'_>>) {
+    out.push_str(&format!("<{tag}>\n"));
+    for item in items {
+        out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item, files)));
+    }
+    out.push_str(&format!("</{tag}>\n"));
+}
+
+fn render_table(out: &mut String, head: &[&str], rows: &[Vec<&str>], files: Option<&MarkdownFiles<'_>>) {
+    out.push_str("<table>\n<thead>\n<tr>");
+    for cell in head {
+        out.push_str(&format!("<th>{}</th>", render_inline_safe(cell, files)));
+    }
+    out.push_str("</tr>\n</thead>\n<tbody>\n");
+    for cells in rows {
+        out.push_str("<tr>");
+        for cell in cells {
+            out.push_str(&format!("<td>{}</td>", render_inline_safe(cell, files)));
         }
-        // Ordered list.
-        if let Some(first) = strip_ol_prefix(trimmed) {
-            out.push_str("<ol>\n");
-            out.push_str(&format!("<li>{}</li>\n", render_inline_safe(first, files)));
-            i += 1;
-            while i < lines.len() {
-                if let Some(item) = strip_ol_prefix(lines[i].trim()) {
-                    out.push_str(&format!("<li>{}</li>\n", render_inline_safe(item, files)));
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            out.push_str("</ol>\n");
-            continue;
-        }
-        // Markdown pipe table.
-        if trimmed.contains('|')
-            && i + 1 < lines.len()
-            && is_table_separator(lines[i + 1].trim())
-        {
-            let headers = split_table_row(trimmed);
-            i += 2;
-            out.push_str("<table>\n<thead>\n<tr>");
-            for cell in &headers {
-                out.push_str(&format!("<th>{}</th>", render_inline_safe(cell, files)));
-            }
-            out.push_str("</tr>\n</thead>\n<tbody>\n");
-            while i < lines.len() {
-                let row_trimmed = lines[i].trim();
-                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
-                    break;
-                }
-                let cells = split_table_row(row_trimmed);
-                out.push_str("<tr>");
-                for cell in &cells {
-                    out.push_str(&format!("<td>{}</td>", render_inline_safe(cell, files)));
-                }
-                out.push_str("</tr>\n");
-                i += 1;
-            }
-            out.push_str("</tbody>\n</table>\n");
-            continue;
-        }
-        // Paragraph.
-        let mut para = Vec::new();
-        while i < lines.len() {
-            let t = lines[i].trim();
-            if t.is_empty()
-                || t.starts_with("```")
-                || heading_level(t).is_some()
-                || t == "---"
-                || t == "***"
-                || t == "___"
-                || t.starts_with('>')
-                || is_ul_item(t)
-                || strip_ol_prefix(t).is_some()
-                || (t.contains('|')
-                    && i + 1 < lines.len()
-                    && is_table_separator(lines[i + 1].trim()))
-            {
-                break;
-            }
-            para.push(t);
-            i += 1;
-        }
-        out.push_str(&format!("<p>{}</p>\n", render_inline_safe(&para.join(" "), files)));
+        out.push_str("</tr>\n");
+    }
+    out.push_str("</tbody>\n</table>\n");
+}
+
+/// One block of a Markdown document. The renderer and the library preview read the same blocks.
+pub(crate) enum Block<'a> {
+    Code { lang: &'a str, lines: Vec<&'a str> },
+    Heading { level: usize, text: &'a str },
+    Rule,
+    Quote(Vec<&'a str>),
+    Bullets(Vec<&'a str>),
+    Numbered(Vec<&'a str>),
+    Table { head: Vec<&'a str>, rows: Vec<Vec<&'a str>> },
+    Paragraph(Vec<&'a str>),
+}
+
+/// The blocks of a Markdown document, in order.
+pub(crate) struct Blocks<'a> {
+    lines: Vec<&'a str>,
+    i: usize,
+}
+
+impl<'a> Blocks<'a> {
+    pub(crate) fn new(markdown: &'a str) -> Self {
+        Self { lines: markdown.lines().collect(), i: 0 }
     }
 
-    out
+    fn trimmed(&self, at: usize) -> Option<&'a str> {
+        self.lines.get(at).map(|line| line.trim())
+    }
+
+    fn starts_table(&self, at: usize) -> bool {
+        self.trimmed(at).is_some_and(|t| t.contains('|'))
+            && self.trimmed(at + 1).is_some_and(is_table_separator)
+    }
+
+    /// Take lines while `keep` returns a value for the trimmed line.
+    fn take_while<T>(&mut self, keep: impl Fn(&'a str) -> Option<T>) -> Vec<T> {
+        let mut taken = Vec::new();
+        while let Some(value) = self.trimmed(self.i).and_then(&keep) {
+            taken.push(value);
+            self.i += 1;
+        }
+        taken
+    }
+
+    fn code(&mut self, lang: &'a str) -> Block<'a> {
+        let mut lines = Vec::new();
+        while let Some(line) = self.lines.get(self.i).filter(|l| !l.trim().starts_with("```")) {
+            lines.push(*line);
+            self.i += 1;
+        }
+        if self.i < self.lines.len() {
+            self.i += 1;
+        }
+        Block::Code { lang, lines }
+    }
+
+    fn table(&mut self, first: &'a str) -> Block<'a> {
+        self.i += 2;
+        let rows = self.take_while(|t| (!t.is_empty() && t.contains('|')).then(|| split_table_row(t)));
+        Block::Table { head: split_table_row(first), rows }
+    }
+
+    fn ends_paragraph(&self, t: &str) -> bool {
+        t.is_empty()
+            || t.starts_with("```")
+            || heading_level(t).is_some()
+            || is_rule(t)
+            || t.starts_with('>')
+            || is_ul_item(t)
+            || strip_ol_prefix(t).is_some()
+            || self.starts_table(self.i)
+    }
+
+    fn paragraph(&mut self, first: &'a str) -> Block<'a> {
+        let mut lines = vec![first];
+        self.i += 1;
+        while let Some(t) = self.trimmed(self.i).filter(|t| !self.ends_paragraph(t)) {
+            lines.push(t);
+            self.i += 1;
+        }
+        Block::Paragraph(lines)
+    }
+}
+
+impl<'a> Iterator for Blocks<'a> {
+    type Item = Block<'a>;
+
+    fn next(&mut self) -> Option<Block<'a>> {
+        while self.trimmed(self.i)?.is_empty() {
+            self.i += 1;
+        }
+        let t = self.trimmed(self.i)?;
+        if let Some(rest) = t.strip_prefix("```") {
+            self.i += 1;
+            return Some(self.code(rest.trim()));
+        }
+        if let Some(level) = heading_level(t) {
+            self.i += 1;
+            return Some(Block::Heading { level, text: t[level..].trim_start() });
+        }
+        if is_rule(t) {
+            self.i += 1;
+            return Some(Block::Rule);
+        }
+        if t.starts_with('>') {
+            return Some(Block::Quote(self.take_while(|t| t.strip_prefix('>').map(|_| t.trim_start_matches('>').trim_start()))));
+        }
+        if is_ul_item(t) {
+            return Some(Block::Bullets(self.take_while(|t| is_ul_item(t).then(|| t[2..].trim()))));
+        }
+        if strip_ol_prefix(t).is_some() {
+            return Some(Block::Numbered(self.take_while(strip_ol_prefix)));
+        }
+        if self.starts_table(self.i) {
+            return Some(self.table(t));
+        }
+        Some(self.paragraph(t))
+    }
+}
+
+fn is_rule(trimmed: &str) -> bool {
+    trimmed == "---" || trimmed == "***" || trimmed == "___"
 }
 
 fn is_table_separator(trimmed: &str) -> bool {
@@ -427,7 +467,7 @@ fn parse_numeric_entity(part: &str, radix: u32, prefix_len: usize) -> Option<(ch
 }
 
 /// Decode HTML numeric (`&#97;`, `&#x61;`, with or without `;`) and named entities.
-fn decode_html_entities(input: &str) -> String {
+pub(crate) fn decode_html_entities(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
