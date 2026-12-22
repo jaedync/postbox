@@ -1249,6 +1249,8 @@ fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
                 | "peer_activity"
                 | "peer_updated"
                 | "thread_updated"
+                | "thread_created"
+                | "artifact_updated"
         )
 }
 

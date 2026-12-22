@@ -351,6 +351,16 @@ pub(crate) async fn publish(
         state.broadcast_peer_activity_for(res.artifact.thread_id.clone(), activity_handle, at);
     } else if (had_artifact_id || had_thread_id) && let Some(tid) = &res.artifact.thread_id {
         notify_thread_changed(state, tid.clone(), at);
+    } else if had_artifact_id {
+        // A screen can show an artifact without a thread. No other event tells it to look again.
+        let _ = state.events.send(HubEvent {
+            kind: "artifact_updated".into(),
+            thread_id: None,
+            phase: None,
+            actor_handle: None,
+            deliveries: Vec::new(),
+            at,
+        });
     }
     let mut out = serde_json::to_value(res).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
