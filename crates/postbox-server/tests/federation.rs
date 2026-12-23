@@ -1035,6 +1035,20 @@ async fn an_answer_that_another_hub_did_not_take_can_be_sent_again() {
     }
 }
 
+/// The other hub refuses an answer for good when its ask ended. A new try cannot succeed.
+#[tokio::test]
+async fn an_answer_that_another_hub_refuses_ends_the_ask() {
+    let (app, _state, [worker, _, relay]) = hub_with_a_remote(&[404]).await;
+    let ask = serde_json::json!({"kind":"peer_ask","correlation_id":"r3","from":"far@m9","to":"worker@m1","text":"ready?"});
+    let (status, answer) = post_json(&app, "/api/federation/forward", &relay, ask).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    for expected in [StatusCode::BAD_GATEWAY, StatusCode::NOT_FOUND] {
+        let reply = serde_json::json!({"correlation_id":"r3","from":"worker@m1","text":"yes"});
+        let (status, answer) = post_json(&app, "/api/peers/reply", &worker, reply).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+}
+
 #[tokio::test]
 async fn cli_smoke_help_and_doctor_against_local_daemon() {
     let bin = find_postbox_binary().expect("compiled postbox binary must exist");

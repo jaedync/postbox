@@ -77,6 +77,7 @@ import {
 } from "./state.js";
 import { initPush, mountPushSettings } from "./push.js";
 import { createReadOrder } from "./read-order.js";
+import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
@@ -852,14 +853,14 @@ let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
 let lastNoticeSig = "";
 const listReads = createReadOrder();
+const topicChanges = createTopicChanges();
 const trashReads = createReadOrder();
 const peerReads = createReadOrder();
 const activityReads = createReadOrder();
 const viewerReads = createReadOrder();
 const passwordReads = createReadOrder();
-const formSubmitsInFlight = new Set();
-/** A new list would replace the form while its answer is on the way. The sign-in screen has no form. */
-const formHoldsList = () => formSubmitsInFlight.size > 0 && !state.signInPending;
+// A new list waits for these answers, because it would replace their forms. Each session has its own set.
+let formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
 let threadsLoadedOnce = false;
 const listWaiters = [];
@@ -1299,6 +1300,14 @@ document.addEventListener("keydown", () => { lastInputWasKey = true; }, true);
 document.addEventListener("pointerdown", () => { lastInputWasKey = false; }, true);
 const quietFocus = () => ({ preventScroll: true, focusVisible: lastInputWasKey });
 
+const LIST_ACTIONS = new Set(['THREADS_LOADED', 'TRASH_LOADED', 'SYNC_AUTH_REQUIRED']);
+/** Every other action that changes the topics is newer than the lists that still run. */
+function noteTopicChanges(prev, action) {
+  if (LIST_ACTIONS.has(action.type)) return;
+  if (state.threads !== prev.threads) topicChanges.note(prev.threads, state.threads, listReads.newest());
+  if (state.trashedThreads !== prev.trashedThreads && trashReads.discard()) scheduleSseRefresh(false);
+}
+
 function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
@@ -1351,6 +1360,7 @@ function dispatch(action) {
   if (moved) pendingDeepLink = null;
 
   state = next;
+  noteTopicChanges(prev, action);
   if (readLimit && (activeThreadOf(state)?.id !== readLimit || action.type === 'READER_CHOSE' ||
       (['OPEN_THREAD', 'SELECT_THREAD'].includes(action.type) && !action.linkVisit && !action.postVisit))) readLimit = null;
   if (prev.linkHold.tag !== next.linkHold.tag) saveNavigationState();
@@ -1370,6 +1380,8 @@ function dispatch(action) {
     adminReadSequence++;
     clearThreadRows();
     threadsLoadedOnce = false;
+    formSubmitsInFlight = new Set();
+    topicChanges.clear();
     for (const reads of [listReads, trashReads, activityReads, viewerReads, passwordReads]) reads.discard();
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
     if (pendingDeepLink || postLink.tag === 'Waiting') state = reduce(state, { type: 'LINK_STARTED' });
@@ -1613,7 +1625,6 @@ async function markOpenedReportRead() {
   try {
     await saveReportRead(id, rev, state.viewer);
     if (seen !== readMarkedFor || standalone) return;
-    discardListReads();
     const latest = state.threads.find(t => t.id === thread.id);
     if (latest?.artifact_id === id && latest.artifact_rev === rev && latest.artifact_unread) {
       dispatch({ type: 'THREAD_UPSERT', thread: { ...latest, artifact_unread: false } });
@@ -1660,7 +1671,6 @@ async function markActiveThreadRead(thread, conversation = null) {
   try {
     const reads = await savePostRead(thread.id, lastId, state.viewer);
     if (seen !== readMarkedFor) return;
-    discardListReads();
     const latest = state.threads.find((t) => t.id === thread.id);
     if (!latest || latest.messages?.at(-1)?.id !== lastId || latest.message_count > msgs.length) return;
     dispatch({ type: 'THREAD_UPSERT', thread: { ...latest, unread_for_human: false, reads } });
@@ -1874,7 +1884,6 @@ function keepNewerPostVisit(id) {
   dispatch({ type: 'OPEN_THREAD', id, postVisit: true });
 }
 function readerActed(id, ok, command) {
-  if (ok) discardListReads();
   const { visit, post, effect, serial } = command;
   if (post) {
     const rest = [...(pendingPostEffects.get(post) ?? [])];
@@ -2103,12 +2112,6 @@ async function runPurgeThread(id) {
   }
 }
 
-/** The reader changed a topic. A list from before the change would undo it on the page. */
-function discardListReads() {
-  const running = [listReads, trashReads].map(reads => reads.discard());
-  if (running.includes(true)) scheduleSseRefresh(false);
-}
-
 async function refreshTrash() {
   const read = trashReads.start();
   try {
@@ -2190,10 +2193,10 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
   }
   const read = listReads.start();
   try {
-    const threads = await api.listThreads();
+    const rows = await api.listThreads();
     if (!read.isCurrent()) return;
     const target = postLink.tag !== 'Missing' && postLink.target;
-    if (target && !threads.some(t => t.id === target.threadId)) {
+    if (target && !rows.some(t => t.id === target.threadId)) {
       // A link can outlive the first page of summaries. Recheck on live refresh
       // so losing the reader's row cannot silently select a different thread.
       const extra = await api.getThread(target.threadId).catch(error => {
@@ -2201,13 +2204,16 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
         throw error;
       });
       if (!read.isCurrent()) return;
-      if (postLink.target === target && extra?.id === target.threadId && extra.trashed_at == null) threads.push(extra);
+      if (postLink.target === target && extra?.id === target.threadId && extra.trashed_at == null) rows.push(extra);
     }
-    if (formHoldsList()) {
+    if (formSubmitsInFlight.size > 0) {
       pendingSseRefresh = true;
       return;
     }
+    const newest = read.isNewest();
     read.show();
+    const { threads, kept } = topicChanges.merge(rows, read.number, state.threads);
+    if (kept) scheduleSseRefresh(false);
     // The live update can beat both the snooze response and the row animation.
     // Leave the visited post before selection advances, not on a cold link.
     // Only the reader's own accepted Snooze from this visit ends it; a pending one
@@ -2234,11 +2240,12 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
       void initPush({ api }).reconcile(completed);
     }
     // A successful list request cannot prove that a newly opened stream works.
-    if (
+    // An older list cannot prove that the newest one did not fail.
+    if (newest && (
       state.sync.tag === "Offline" ||
       state.sync.tag === "Error" ||
       state.sync.tag === "Reconnecting"
-    ) {
+    )) {
       if (unsubscribeEvents?.isStable?.()) {
         dispatch({ type: "SYNC_LIVE", cursor: state.sync.cursor || 1 });
       } else if (unsubscribeEvents?.isOpen?.()) {
@@ -2326,7 +2333,7 @@ let sseRefreshNeedsActivity = false;
 function scheduleSseRefresh(needsActivity) {
   if (state.sync.tag === 'AuthRequired') return;
   if (needsActivity) sseRefreshNeedsActivity = true;
-  if (formHoldsList()) {
+  if (formSubmitsInFlight.size > 0) {
     pendingSseRefresh = true;
     if (needsActivity) pendingSseNeedsActivity = true;
     return;
@@ -2334,7 +2341,7 @@ function scheduleSseRefresh(needsActivity) {
   if (sseRefreshTimer !== null) return;
   sseRefreshTimer = window.setTimeout(() => {
     sseRefreshTimer = null;
-    if (formHoldsList()) {
+    if (formSubmitsInFlight.size > 0) {
       pendingSseRefresh = true;
       if (sseRefreshNeedsActivity) pendingSseNeedsActivity = true;
       sseRefreshNeedsActivity = false;
@@ -3169,10 +3176,10 @@ function renderThreadList(filter) {
 async function submitDecision(thread, artifact, payload) {
   if (formSubmitsInFlight.has(thread.id)) return;
   const id = artifact.id;
-  formSubmitsInFlight.add(thread.id);
+  const inFlight = formSubmitsInFlight;
+  inFlight.add(thread.id);
   try {
     const result = await api.submitArtifactAnswers(id, payload);
-    discardListReads();
     const latest = state.threads.find(t => t.id === thread.id);
     if (!latest || latest.artifact_id !== id || state.sync.tag === "AuthRequired") return;
     if (result.conflict) {
@@ -3205,8 +3212,8 @@ async function submitDecision(thread, artifact, payload) {
   } catch (err) {
     dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
   } finally {
-    formSubmitsInFlight.delete(thread.id);
-    if (!formSubmitsInFlight.size) {
+    inFlight.delete(thread.id);
+    if (inFlight === formSubmitsInFlight && !inFlight.size) {
       pendingSseRefresh = false;
       pendingSseNeedsActivity = false;
       void refreshThreads();

@@ -99,6 +99,156 @@ test('a sign-in shows the topics while events arrive faster than the list answer
   await row(page).filter({ hasText: 'A topic under load' }).waitFor({ timeout: 6000 });
 });
 
+/** Holds the next list, which the hub makes now. `later` decides on each list after it. */
+const olderList = async (page, later = (route) => route.continue()) => {
+  const slow = release();
+  const made = release();
+  let lists = 0;
+  await page.route('**/api/threads', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    lists += 1;
+    if (lists > 1) return later(route, lists);
+    const answer = await route.fetch();
+    made.go();
+    await slow.held;
+    return route.fulfill({ response: answer }).catch(() => {});
+  });
+  await post(first, 'News');
+  await made.held;
+  return { answer: async () => { slow.go(); await page.waitForTimeout(600); }, lists: () => lists };
+};
+
+for (const profile of ['iPad', 'iPhone']) {
+  test(`${profile}: a topic that a link opens stays open when an older list answers`, async (t) => {
+    const { page } = await signedIn(t, profile);
+    await row(page).first().waitFor();
+    // Lists after the older one do not answer, so only the older one can close the topic.
+    const older = await olderList(page, () => null);
+    const id = await topic(`new-${profile}`, 'A new question');
+    await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+    const open = page.locator(`.thread-detail[data-thread-id="${id}"]`);
+    await open.waitFor();
+    await older.answer();
+    assert.ok(await open.isVisible());
+    assert.equal(await page.evaluate(() => location.hash), `#/thread/${id}`);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+}
+
+test('a link that opens before a slow first list does not make that list longer', async (t) => {
+  const { page } = await signedIn(t, 'iPhone');
+  const { id, thread } = publish('cold', { 'report.md': '# From a notification' });
+  const slow = release();
+  let lists = 0;
+  await page.route('**/api/threads', async (route) => {
+    lists += 1;
+    if (lists > 1) return null;
+    await slow.held;
+    return route.continue();
+  });
+  await page.goto('about:blank');
+  // The page gets the topic itself after 800 ms, because the list takes longer.
+  const got = page.waitForResponse((response) => response.url().endsWith(`/api/threads/${thread}`));
+  await page.goto(`${hub.origin}/#/artifact/${id}`);
+  await got;
+  await page.waitForTimeout(700);
+  slow.go();
+  await page.locator(`.thread-detail[data-thread-id="${thread}"]`).waitFor({ timeout: 3000 });
+  await page.waitForTimeout(500);
+  assert.ok(await page.locator(`.thread-detail[data-thread-id="${thread}"]`).isVisible());
+  await page.evaluate(() => { location.hash = '#/mail/inbox'; });
+  await row(page).filter({ hasText: 'Private topic one' }).waitFor({ timeout: 3000 });
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+test('artifacts that the reader marked as read stay read when an older list answers', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  for (const name of ['read-1', 'read-2']) publish(name, { 'report.md': `# Report ${name}` });
+  await page.evaluate(() => { location.hash = '#/mail/artifacts'; });
+  await page.locator('#mark-artifacts-read').waitFor();
+  await page.waitForTimeout(700);
+  const older = await olderList(page, () => null);
+  await page.locator('#mark-artifacts-read').tap();
+  await page.locator('#mark-artifacts-read').waitFor({ state: 'hidden' });
+  // The button hides at the tap. The hub saves the marks after it.
+  await page.waitForTimeout(700);
+  await older.answer();
+  assert.equal(await page.locator('#mark-artifacts-read').isVisible(), false);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+test('a new list follows an older one that lacks a change', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const id = await topic('quiet', 'A quiet topic');
+  await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor();
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  await page.waitForTimeout(700);
+  // The hub gets neither this command nor the read mark of the next topic, so no event asks for a list.
+  await page.route('**/read', (route) => route.abort());
+  await page.route('**/command', (route) => route.fulfill({ contentType: 'application/json', body: '{"next":{"state":{"phase":"snoozed"}}}' }));
+  const older = await olderList(page);
+  await page.waitForTimeout(500);
+  assert.equal(older.lists(), 1);
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press('s');
+  await page.waitForTimeout(600);
+  assert.equal(older.lists(), 1);
+  await older.answer();
+  assert.equal(older.lists(), 2);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+test('a topic that the reader trashed stays in Trash when an older Trash list answers', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const id = await topic('to-trash', 'A topic for the Trash');
+  await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor();
+  await page.waitForTimeout(700);
+  const slow = release();
+  const made = release();
+  let lists = 0;
+  await page.route('**/api/trash', async (route) => {
+    lists += 1;
+    if (lists > 1) return null;
+    const answer = await route.fetch();
+    made.go();
+    await slow.held;
+    return route.fulfill({ response: answer }).catch(() => {});
+  });
+  await post(first, 'News');
+  await made.held;
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press('Delete');
+  await notice(page, 'Moved to Trash.').waitFor();
+  slow.go();
+  await page.waitForTimeout(400);
+  await page.evaluate(() => { location.hash = '#/mail/trash'; });
+  await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor({ timeout: 3000 });
+  assert.ok(lists > 1, 'a new Trash list follows');
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+test('an older list does not hide that the newest one failed', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await row(page).first().waitFor();
+  const failed = release();
+  const older = await olderList(page, async (route, count) => {
+    if (count !== 2) return route.continue();
+    await route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"The hub is busy."}' });
+    return failed.go();
+  });
+  await topic('after-failure', 'Private topic of the failed list');
+  await failed.held;
+  const badge = page.locator('#sync-status');
+  await page.waitForFunction(() => document.querySelector('#sync-status').dataset.sync !== 'Live');
+  const shown = await badge.getAttribute('data-sync');
+  await older.answer();
+  assert.equal(await badge.getAttribute('data-sync'), shown);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
 test('the reader\'s own change stays while an older list answers', async (t) => {
   const { page } = await signedIn(t, 'iPad');
   const id = await topic('leaving', 'A topic that leaves');
@@ -152,6 +302,8 @@ test('an answer on its way does not hold the sign-in screen', async (t) => {
   await page.locator('.auth-gate').waitFor();
   await signIn(page);
   await row(page).first().waitFor({ timeout: 5000 });
+  await topic('after-form', 'A topic after the form');
+  await row(page).filter({ hasText: 'A topic after the form' }).waitFor({ timeout: 5000 });
 });
 
 test('the reader finds the open topic and discussion again after a new sign-in', async (t) => {

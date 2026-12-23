@@ -327,7 +327,7 @@ Delivers a message to a local peer or forwards it to a remote daemon.
 
 Requires `human` or `agent` scope.
 Sends a correlated ask (`correlation_id`, `timeout_ms`) and blocks until a matching reply arrives or returns `504 Gateway Timeout`.
-The `correlation_id` of an open ask belongs to its first asker (`409` for another agent). An open ask from another hub also keeps its id.
+A `correlation_id` belongs to its first asker (`409` for another agent). An open ask from another hub also keeps its id.
 
 ### `POST /api/peers/reply`
 

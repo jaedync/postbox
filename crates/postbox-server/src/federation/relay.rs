@@ -237,8 +237,9 @@ pub(super) fn recorded_ask(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// The id of an open ask belongs to its first asker, who can still wait for it after a restart of
-/// the hub. A second ask with the same id would move that wait to another target.
+/// An ask id belongs to its first asker, who can still wait for it after a restart of the hub.
+/// A second ask with the same id would move that wait to another target. The id stays with its
+/// asker after the ask ended, because the target can still answer the text that it read before.
 fn enforce_ask_id_owner(
     state: &AppState,
     principal: &Principal,
@@ -249,7 +250,7 @@ fn enforce_ask_id_owner(
         return Ok(());
     };
     match recorded_ask(state, ask_id)? {
-        Some(ask) if ask.is_open && ask.asker != from && !principal_owns_peer(state, id, &ask.asker)? => Err((
+        Some(ask) if ask.asker != from && !principal_owns_peer(state, id, &ask.asker)? => Err((
             StatusCode::CONFLICT,
             format!("correlation_id `{ask_id}` belongs to an ask from another peer"),
         )),
@@ -272,12 +273,31 @@ pub(super) fn ask_target(
     Ok(recorded_ask(state, ask_id)?.and_then(|ask| ask.target))
 }
 
+/// Another hub did not take a message.
+struct ForwardFailure {
+    /// The other hub refused the message, so the same message fails again.
+    refused: bool,
+    response: (StatusCode, String),
+}
+
+impl From<(StatusCode, String)> for ForwardFailure {
+    fn from(response: (StatusCode, String)) -> Self {
+        Self { refused: false, response }
+    }
+}
+
+impl From<ForwardFailure> for (StatusCode, String) {
+    fn from(failure: ForwardFailure) -> Self {
+        failure.response
+    }
+}
+
 async fn post_forward_envelope(
     endpoint: &str,
     token: Option<&str>,
     envelope: &ForwardEnvelope,
     action_label: &str,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), ForwardFailure> {
     ensure_outbound_host_allowed(endpoint).await?;
     let payload = serde_json::to_value(envelope)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -292,10 +312,13 @@ async fn post_forward_envelope(
     .map_err(|e| (StatusCode::BAD_GATEWAY, format!("remote {action_label} failed: {e}")))?;
     if resp.status >= 400 {
         // Never reflect remote response bodies in 502 errors (SSRF oracle defense, H6).
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!("remote daemon rejected {action_label} with HTTP {}", resp.status),
-        ));
+        return Err(ForwardFailure {
+            refused: resp.status < 500 && !matches!(resp.status, 408 | 429),
+            response: (
+                StatusCode::BAD_GATEWAY,
+                format!("remote daemon rejected {action_label} with HTTP {}", resp.status),
+            ),
+        });
     }
     Ok(())
 }
@@ -539,10 +562,10 @@ pub(super) async fn peer_ask(
                     .fail_ask(&correlation_id, AskFailureReason::Cancelled, failed_at)
             {
                 state.publish_ask_failed(ev.ask_id, ev.asker, ev.target, &ev.reason, failed_at);
-                return Err(map_text_err(err));
+                return Err(map_text_err(err.into()));
             }
             // A concurrent reply or timeout already resolved the registered ask.
-            tracing::warn!(status = %err.0, "forward request failed after ask resolution");
+            tracing::warn!(status = %err.response.0, "forward request failed after ask resolution");
         }
     } else {
         let msg = RelayMessage {
@@ -743,12 +766,14 @@ pub(super) async fn peer_reply(
         )
         .await
         {
-            // The other hub did not take the answer, so the peer can send it again.
-            lock_inner(&state)?
-                .pending_remote_replies
-                .entry(body.correlation_id)
-                .or_insert(route);
-            return Err(err);
+            if !err.refused {
+                // The answer did not arrive, so the peer can send it again.
+                lock_inner(&state)?
+                    .pending_remote_replies
+                    .entry(body.correlation_id)
+                    .or_insert(route);
+            }
+            return Err(err.into());
         }
         let latency_ms = at.saturating_sub(route.created_at).saturating_mul(1000);
         record_reply_activity(

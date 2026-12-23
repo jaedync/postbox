@@ -811,7 +811,7 @@ async fn an_agent_cannot_reuse_the_id_of_an_ask_from_another_agent() {
     let (st, v) = call(&app, "POST", "/api/peers/reply", Some(&bob), Some(answer)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&other), Some(ask("worker-2@m1", "bob@m1"))).await;
-    assert_eq!(st, StatusCode::ACCEPTED, "the id of an answered ask is free: {v}");
+    assert_eq!(st, StatusCode::CONFLICT, "bob can still answer the first text with this id: {v}");
 }
 
 /// The reply route of an ask from another hub is known by its id. A local ask with that id would

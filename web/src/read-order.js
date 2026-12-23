@@ -10,6 +10,7 @@ export function createReadOrder() {
     start() {
       const read = ++started;
       return {
+        number: read,
         isCurrent: () => read > shown,
         isNewest: () => read === started && read > shown,
         /** True when the caller must show this answer. */
@@ -20,6 +21,8 @@ export function createReadOrder() {
         },
       };
     },
+    /** The number of the newest read. */
+    newest: () => started,
     /** The running reads are from before a change. True when one ran, so that a new read must follow. */
     discard() {
       const running = started > shown;

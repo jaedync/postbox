@@ -74,6 +74,7 @@ const MODULES: &[(&str, &str)] = modules![
     "state.js",
     "tap-guard.js",
     "themes.js",
+    "topic-changes.js",
     "ui-version.js",
     "viewers.js",
 ];
