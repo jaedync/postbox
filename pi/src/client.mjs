@@ -806,6 +806,7 @@ export class PostboxWatcher extends EventEmitter {
       const resp = await new Promise((resolve, reject) => {
         const req = mod.request(url, { method: "GET", headers, timeout: 3000 }, (res) => {
           res.setEncoding("utf8");
+          res.on("error", reject);
           let raw = "";
           res.on("data", (c) => {
             raw += c;

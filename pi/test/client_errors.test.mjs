@@ -17,6 +17,8 @@ test("waitForReply fails when the connection ends inside the answer", { timeout:
   t.after(() => server.close());
   const client = new PostboxClient({ baseUrl: `http://127.0.0.1:${server.address().port}`, token: "test", socketPath: "/nonexistent" });
   await assert.rejects(client.waitForReply({ threadId: "t1", timeoutMs: 1000 }), { code: "ECONNRESET" });
+  // The start of a session waits for this one.
+  assert.equal(await client.createWatcher().fetchHeadSeq(), null);
 });
 
 test("a target that names a kind without its id is an error, not a watch on everything", () => {
