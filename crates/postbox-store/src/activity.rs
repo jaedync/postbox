@@ -837,9 +837,12 @@ impl Store {
         Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| row.created_at))
     }
 
-    /// Look up the peer that a recorded ask was sent to.
-    pub fn lookup_ask_target(&self, correlation_id: &str) -> Result<Option<String>, StoreError> {
-        Ok(find_ask_row(&self.conn, correlation_id)?.and_then(|row| row.to_peer))
+    /// Look up the asker of a recorded ask and the peer that it was sent to.
+    pub fn lookup_ask_peers(
+        &self,
+        correlation_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| (row.from_peer, row.to_peer)))
     }
 
     /// Return all active thread leases (`owner`, `ActiveLeaseSummary`) for non-trashed working threads.

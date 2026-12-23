@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{now_secs, AppState, HubEvent};
 
 use super::peers::{deliver_local_message, enqueue_local_message};
-use super::relay::{ask_target, enforce_ask_target, lookup_remote_target};
+use super::relay::{ask_target, enforce_ask_target, lookup_remote_target, recorded_ask};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
@@ -96,11 +96,18 @@ fn enforce_foreign_sender(
     let Principal::Agent { id } = principal else {
         return Ok(());
     };
-    let registered_here = lock_inner(state)?
+    let from = from.trim();
+    let inner = lock_inner(state)?;
+    let mut owners = inner
         .peers
-        .get(from.trim())
-        .is_some_and(|peer| peer.endpoint.is_none() && peer.owner_principal_id != *id);
-    if registered_here {
+        .values()
+        .filter(|peer| {
+            peer.endpoint.is_none()
+                && (peer.address == from || (!from.contains('@') && peer.name == from))
+        })
+        .map(|peer| peer.owner_principal_id == *id)
+        .peekable();
+    if owners.peek().is_some() && !owners.any(|own| own) {
         return Err((
             StatusCode::FORBIDDEN,
             format!("agent `{id}` cannot relay a message from `{from}`"),
@@ -178,6 +185,16 @@ async fn forward_peer_ask(
         Some(ep) if !ep.trim().is_empty() => Some(validate_endpoint(ep)?),
         _ => None,
     };
+    // The inbox and the reply check know an ask by its id, so an id of this hub is not free.
+    if state.liveness.pending_target(&correlation_id).is_some()
+        || state.liveness.has_ended(&correlation_id)
+        || recorded_ask(state, &correlation_id)?.is_some()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("correlation_id `{correlation_id}` belongs to an ask of this hub"),
+        ));
+    }
     let now = now_secs();
     {
         let mut inner = lock_inner(state)?;

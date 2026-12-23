@@ -203,9 +203,56 @@ pub(crate) fn enforce_ask_target(
         return Ok(());
     };
     match ask_target(state, ask_id)? {
-        Some(target) if !principal_owns_peer(state, id, &target)? => Err((
+        Some(target) if !answers_for(state, id, &target)? => Err((
             StatusCode::FORBIDDEN,
             format!("agent `{id}` cannot answer an ask that was sent to `{target}`"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The owner of a peer answers for it. An ask can also name a peer without its machine: the clients
+/// of each peer with that name take it, so each of their owners may answer.
+fn answers_for(state: &AppState, id: &str, target: &str) -> Result<bool, (StatusCode, String)> {
+    if principal_owns_peer(state, id, target)? {
+        return Ok(true);
+    }
+    Ok(!target.contains('@')
+        && lock_inner(state)?
+            .peers
+            .values()
+            .any(|peer| peer.name == target && peer.owner_principal_id == id))
+}
+
+/// The asker and the target of an ask in the activity log.
+pub(super) fn recorded_ask(
+    state: &AppState,
+    ask_id: &str,
+) -> Result<Option<(String, Option<String>)>, (StatusCode, String)> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store
+        .lookup_ask_peers(ask_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// An ask id belongs to its first asker, who can still wait for it after a restart of the hub.
+/// A second ask with the same id would move that wait to another target.
+fn enforce_ask_id_owner(
+    state: &AppState,
+    principal: &Principal,
+    ask_id: &str,
+    from: &str,
+) -> Result<(), (StatusCode, String)> {
+    let Principal::Agent { id } = principal else {
+        return Ok(());
+    };
+    match recorded_ask(state, ask_id)? {
+        Some((asker, _)) if asker != from && !principal_owns_peer(state, id, &asker)? => Err((
+            StatusCode::CONFLICT,
+            format!("correlation_id `{ask_id}` belongs to an ask from another peer"),
         )),
         _ => Ok(()),
     }
@@ -223,13 +270,7 @@ pub(super) fn ask_target(
     if let Some(route) = lock_inner(state)?.pending_remote_replies.get(ask_id) {
         return Ok(Some(route.asked_peer.clone()));
     }
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store
-        .lookup_ask_target(ask_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    Ok(recorded_ask(state, ask_id)?.and_then(|(_, target)| target))
 }
 
 async fn post_forward_envelope(
@@ -389,6 +430,7 @@ pub(super) async fn peer_ask(
                     "correlation_id must be 1..=128 characters",
                 ));
             }
+            enforce_ask_id_owner(&state, &principal, &trimmed, &body.from).map_err(map_text_err)?;
             trimmed
         }
         None => Uuid::now_v7().to_string(),

@@ -764,6 +764,68 @@ async fn an_agent_cannot_answer_an_ask_that_another_hub_sent_to_another_agent() 
     assert_eq!(st, StatusCode::CONFLICT, "the reply route is gone: {v}");
 }
 
+/// A tool can name a peer without its machine. The clients of that name take the ask, so they answer it.
+#[tokio::test]
+async fn the_owner_of_a_short_name_answers_an_ask_for_that_name() {
+    let h = Harness::new();
+    let (st, v) = h.req("POST", "/api/peers/register", Some(&h.agent1), Some(json!({"peer":"carol@m1"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for (id, uri) in [("s1", "/api/peers/reply"), ("s2", "/api/rpc")] {
+        let ask = json!({"from":"worker-2@m1","to":"carol","text":"ready?","correlation_id":id,"wait":false});
+        let (st, v) = h.req("POST", "/api/peers/ask", Some(&h.agent2), Some(ask)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+        let answer = |from: &str| Some(json!({"op":"reply","ask_id":id,"correlation_id":id,"from":from,"text":"yes"}));
+        let (st, v) = h.req("POST", uri, Some(&h.bob), answer("bob@m1")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{id}: {v}");
+        let (st, v) = h.req("POST", uri, Some(&h.agent1), answer("carol@m1")).await;
+        assert_eq!(st, StatusCode::OK, "{id}: {v}");
+    }
+}
+
+/// An ask id belongs to its first asker. A second ask with the same id could move the first one,
+/// which waits through a restart, to another target.
+#[tokio::test]
+async fn an_agent_cannot_reuse_the_id_of_an_ask_from_another_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("postbox.db");
+    let open = || Store::open(&path, Config::default()).unwrap();
+    let mut store = open();
+    let mut issue = |id: &str| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap();
+    let (asker, other) = (issue("worker-1"), issue("worker-2"));
+    let (app, state) = build_app(store);
+    let ask = |from: &str, to: &str| json!({"from":from,"to":to,"text":"?","correlation_id":"c1","wait":false});
+    let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&asker), Some(ask("worker-1@m1", "bob@m1"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    drop((app, state));
+
+    let (app, _state) = build_app(open());
+    let mut relayed = ask("far@m9", "worker-2@m2");
+    relayed["kind"] = json!("peer_ask");
+    for (uri, body) in [("/api/peers/ask", ask("worker-2@m1", "worker-2@m2")), ("/api/federation/forward", relayed)] {
+        let (st, v) = call(&app, "POST", uri, Some(&other), Some(body)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{uri}: {v}");
+    }
+    let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&asker), Some(ask("worker-1@m1", "bob@m1"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "the first asker can ask again: {v}");
+}
+
+/// The inbox leaves out asks that ended. An ask from another hub must not look like one of them.
+#[tokio::test]
+async fn an_ask_from_another_hub_is_refused_or_delivered_but_never_lost() {
+    let h = Harness::new();
+    let ask = json!({"from":"worker-1@m1","to":"bob@m1","text":"first","correlation_id":"status","timeout_ms":20});
+    let (st, _) = h.req("POST", "/api/peers/ask", Some(&h.agent1), Some(ask)).await;
+    assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+    for (id, expected) in [("status", StatusCode::CONFLICT), ("other", StatusCode::OK)] {
+        let relayed = json!({"kind":"peer_ask","from":"far@m9","to":"bob@m1","text":id,"correlation_id":id});
+        let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.human), Some(relayed)).await;
+        assert_eq!(st, expected, "{v}");
+    }
+    let (_, inbox) = h.req("GET", "/api/peers/inbox/bob@m1", Some(&h.bob), None).await;
+    assert_eq!(inbox.as_array().unwrap().len(), 1, "{inbox}");
+    assert_eq!(inbox[0]["text"], "other");
+}
+
 /// The relay between hubs must not let an agent speak for a peer that another token registered here.
 #[tokio::test]
 async fn an_agent_cannot_speak_for_a_local_peer_through_the_relay() {
@@ -774,8 +836,10 @@ async fn an_agent_cannot_speak_for_a_local_peer_through_the_relay() {
         let message = |from: &str| {
             Some(json!({"kind":kind,"correlation_id":from,"from":from,"to":"worker-1@m1","text":"hi"}))
         };
-        let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message("bob@m1")).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{kind}: {v}");
+        for forged in ["bob@m1", "bob"] {
+            let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message(forged)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{kind} from {forged}: {v}");
+        }
         let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message("far@m9")).await;
         assert_eq!(st, StatusCode::OK, "{kind}: {v}");
     }

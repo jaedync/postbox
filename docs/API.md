@@ -327,12 +327,13 @@ Delivers a message to a local peer or forwards it to a remote daemon.
 
 Requires `human` or `agent` scope.
 Sends a correlated ask (`correlation_id`, `timeout_ms`) and blocks until a matching reply arrives or returns `504 Gateway Timeout`.
+A `correlation_id` belongs to its first asker (`409` for another agent).
 
 ### `POST /api/peers/reply`
 
 Requires `human` or `agent` scope.
 Resolves a pending local ask or forwards the reply back to the originating remote daemon.
-An agent can answer only an ask that was sent to one of its own peers (`403` otherwise). The human can answer any ask.
+An agent can answer only an ask that was sent to one of its own peers (`403` otherwise). An ask to a name without a machine belongs to each peer with that name. The human can answer any ask.
 
 ### `GET /api/peers/inbox/{peer}`
 
@@ -343,6 +344,7 @@ An ask that has its reply, timed out or was cancelled is not in the list.
 
 Requires `human` or `agent` bearer token (`401` if unauthenticated).
 An agent token cannot send `from` a peer that another token registered on this hub, and `peer_reply` must answer an ask that this hub sent to a remote peer (`403` otherwise).
+The hub does not know which token a remote hub uses, so each agent token can relay an answer from a remote peer.
 Accepts a `ForwardEnvelope` tagged by `kind`:
 
 - `peer_send`
