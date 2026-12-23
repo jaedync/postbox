@@ -2,7 +2,7 @@
 //   cargo build -p postbox-cli && node --test web/test/settings_webkit.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hub, publish, signedIn } from './stage_hub.mjs';
+import { hub, password, publish, signedIn } from './stage_hub.mjs';
 
 const headers = { authorization: `Bearer ${hub.token}`, 'content-type': 'application/json' };
 const topic = async (slug, title) => {
@@ -15,6 +15,12 @@ await topic('two', 'Private topic two');
 const row = (page) => page.locator('.thread-row');
 const notice = (page, text) => page.locator('#notice-bar').getByText(text);
 const release = () => { let go; const held = new Promise((done) => { go = done; }); return { held, go }; };
+/** The hub refuses the next request of the page, because its session ended. */
+const endSession = async (page) => {
+  await page.context().clearCookies();
+  await topic(`end-${crypto.randomUUID()}`, 'Private topic later');
+  await page.locator('.auth-gate').waitFor();
+};
 const settings = async (page) => {
   await page.evaluate(() => { location.hash = '#/settings'; });
   await page.locator('.settings-view').waitFor();
@@ -28,9 +34,7 @@ for (const profile of ['iPad', 'iPhone']) {
     // The palette can be open when the session ends.
     await page.keyboard.press('Control+k');
     await palette.waitFor();
-    await page.context().clearCookies();
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
-    await page.locator('.auth-gate').waitFor();
+    await endSession(page);
     await palette.waitFor({ state: 'hidden' });
     await page.evaluate(() => document.activeElement?.blur());
     await page.keyboard.press('Control+k');
@@ -47,6 +51,46 @@ for (const profile of ['iPad', 'iPhone']) {
     assert.equal(await palette.isVisible(), false);
   });
 }
+
+test('a sign-in that the hub does not answer shows no topic of the last session', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await row(page).first().waitFor();
+  await endSession(page);
+  await page.route('**/api/**', (route) => route.abort());
+  await page.getByText('Use bearer token').tap();
+  await page.getByLabel('Bearer token').fill('not-a-token');
+  await page.locator('.auth-token-form button').tap();
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Control+k');
+  assert.ok(await page.locator('.auth-gate').isVisible());
+  assert.equal(await page.locator('#command-palette').isVisible(), false);
+  assert.doesNotMatch(await page.locator('body').innerText(), /Private topic/);
+  await page.unroute('**/api/**');
+  await page.locator('#auth-password-input').fill(password);
+  await page.locator('.auth-submit-btn').tap();
+  await row(page).first().waitFor();
+});
+
+test('an open menu and a new token go away when the session ends', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const made = publish('plan', { 'index.html': '<h1>Plan</h1>', 'secret-plan.txt': 'x' });
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${made.thread}`);
+  await page.locator('.thread-more-btn').filter({ visible: true }).tap();
+  await page.getByRole('menuitem', { name: 'Copy link' }).waitFor();
+  await endSession(page);
+  assert.equal(await page.getByRole('menuitem').count(), 0);
+
+  await page.locator('#auth-password-input').fill(password);
+  await page.locator('.auth-submit-btn').tap();
+  await page.locator('.auth-gate').waitFor({ state: 'detached' });
+  await settings(page);
+  await page.getByLabel('Token label').fill('short');
+  await page.getByRole('button', { name: 'Create token' }).tap();
+  await page.locator('.minted-token-secret').waitFor();
+  await page.context().clearCookies();
+  await topic('end-token', 'Private topic last');
+  await page.locator('.minted-token-secret').waitFor({ state: 'detached' });
+});
 
 test('Copy says that a new token was copied only when it was', async (t) => {
   const { page } = await signedIn(t, 'iPad');
@@ -71,6 +115,7 @@ test('Settings names the way of sign-in after a token is saved and cleared', asy
   await section.locator('input').fill(hub.token);
   await section.getByRole('button', { name: 'Save' }).tap();
   await section.getByText('Manual bearer token saved in this browser.').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Save', 'the focus stays in the form');
   await section.getByRole('button', { name: 'Clear' }).tap();
   await section.getByText('Signed in with HttpOnly session cookie.').waitFor();
   assert.equal(await section.getByRole('button', { name: 'Clear' }).count(), 0);

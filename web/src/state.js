@@ -140,6 +140,7 @@ export function createInitialState(overrides = {}) {
     highlightedAgent: null,
     calm: { tag: "Hidden" },
     sync: { tag: "Idle" },
+    signInPending: false,
     afterSend: { tag: "Idle" },
     linkHold: { tag: 'None' },
     // The thread that the reader chose since the page load: see chosenThreadId.
@@ -168,6 +169,12 @@ export function createInitialState(overrides = {}) {
     lastSearch: { tag: "Search", phase: "Idle", query: "" },
     demoMode: Boolean(overrides.demoMode),
   };
+}
+
+// From the end of a session until the hub sends a list again. A request that is still on its way
+// proves no sign-in.
+export function isSignedOut(state) {
+  return state.sync.tag === 'AuthRequired' || state.signInPending === true;
 }
 
 export function isBulkSelecting(state) {
@@ -827,6 +834,7 @@ function reduceWorkspace(state, action) {
         ...state,
         threads,
         afterSend,
+        signInPending: false,
         sync: state.sync.tag === "AuthRequired" ? { tag: "Idle" } : state.sync,
       };
       return syncQueueSelection(next, true);
@@ -1329,7 +1337,7 @@ function reduceWorkspace(state, action) {
     }
 
     case "PALETTE_OPEN":
-      return state.palette.tag === "Open" || state.sync.tag === "AuthRequired"
+      return state.palette.tag === "Open" || isSignedOut(state)
         ? state
         : { ...state, palette: { tag: "Open" }, drawerOpen: false };
 
@@ -1337,7 +1345,7 @@ function reduceWorkspace(state, action) {
       return state.palette.tag === "Closed" ? state : { ...state, palette: { tag: "Closed" } };
 
     case "PALETTE_TOGGLE":
-      return state.sync.tag === "AuthRequired" ? state : {
+      return isSignedOut(state) ? state : {
         ...state,
         palette: state.palette.tag === "Open" ? { tag: "Closed" } : { tag: "Open" },
         drawerOpen: false,
@@ -1431,6 +1439,20 @@ function reduceWorkspace(state, action) {
       return {
         ...state,
         sync: { tag: "AuthRequired" },
+        signInPending: true,
+        // The next reader can be another person, or nobody.
+        threads: [],
+        trashedThreads: [],
+        peers: [],
+        activity: [],
+        selectedIds: [],
+        bulkMode: { tag: "Off" },
+        selectedIndex: 0,
+        activeThreadId: null,
+        agentsFilterHandle: null,
+        agentsSelectedConversation: null,
+        highlightedAgent: null,
+        notice: state.notice.undo ? { tag: "None" } : state.notice,
         artifactReads: { tag: 'Idle' },
         viewer: null,
         topicFilter: 'all',
@@ -1544,7 +1566,7 @@ export function mapKeyToAction(state, keyEvent) {
   if (state.drawerOpen) return key === "Escape" ? { type: "DRAWER_CLOSE" } : null;
 
   // The sign-in screen covers the topics of the last reader: no key opens or changes them.
-  if (state.sync.tag === 'AuthRequired' && key !== "Escape") return null;
+  if (isSignedOut(state) && key !== "Escape") return null;
 
   if (mod && !keyEvent.altKey && !keyEvent.shiftKey && String(key || "").toLowerCase() === "k") {
     return { type: "PALETTE_TOGGLE" };

@@ -21,6 +21,7 @@ import {
   isReadOnlyArtifact,
   mailFilterCounts,
   mailFilterOfThread,
+  isSignedOut,
   mapKeyToAction,
   parseDeepLinkLocation,
   hasArtifactQuery,
@@ -487,7 +488,7 @@ test('property: marking a batch read survives refreshes and never overwrites new
     const complete = { type: 'ARTIFACTS_READ_DONE', batch, saved };
     const locked = reduce(state, { type: 'SYNC_AUTH_REQUIRED' });
     assert.equal(reduce(locked, complete), locked);
-    assert.equal(count(locked), 4);
+    assert.deepEqual(locked.threads, [], 'the topics leave with the session');
     state = reduce(state, { type: 'OPEN_AGENTS' });
     const before = state.threads;
     state = reduce(state, complete);
@@ -840,6 +841,19 @@ test('a standalone report, a new sign-in or the sign-in screen does not choose a
   for (const type of ['PALETTE_OPEN', 'PALETTE_TOGGLE']) assert.equal(reduce(signedOut, { type }).palette.tag, 'Closed', type);
   assert.equal(reduce(reduce(acting, { type: 'PALETTE_OPEN' }), { type: 'SYNC_AUTH_REQUIRED' }).palette.tag, 'Closed');
   assert.deepEqual(mapKeyToAction(signedOut, { key: 'Escape' }), { type: 'CLOSE_OR_BACK' });
+  // The topics of the ended session leave the page. The screen stays until the hub sends a new list.
+  const undo = { type: 'NOTICE_INFO', text: 'Moved to Trash.', undo: { kind: 'restore_threads', ids: ['t-1'] } };
+  const ended = reduce(reduce(acting, undo), { type: 'SYNC_AUTH_REQUIRED' });
+  for (const list of ['threads', 'trashedThreads', 'peers', 'activity', 'selectedIds']) assert.deepEqual(ended[list], [], list);
+  assert.equal(ended.activeThreadId, null);
+  assert.equal(ended.notice.tag, 'None', 'Undo needs a session');
+  for (const type of ['SYNC_CONNECTING', 'SYNC_RECONNECTING', 'SYNC_OFFLINE', 'SYNC_ERROR']) {
+    const trying = reduce(ended, { type });
+    assert.equal(isSignedOut(trying), true, type);
+    assert.equal(mapKeyToAction(trying, { key: 'k', metaKey: true }), null, type);
+    assert.equal(reduce(trying, { type: 'PALETTE_OPEN' }).palette.tag, 'Closed', type);
+  }
+  assert.equal(isSignedOut(reduce(ended, { type: 'THREADS_LOADED', threads: sampleThreads() })), false);
 });
 
 test('a change of the signed-in person clears the choice and an opened link; the first viewer load does not', () => {

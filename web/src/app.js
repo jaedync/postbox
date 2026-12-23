@@ -56,6 +56,7 @@ import {
   hasUnreadMail,
   isBulkSelecting,
   isHumanViewer,
+  isSignedOut,
   viewerChanged,
   mailFilterCounts,
   mailFilterOfThread,
@@ -527,7 +528,7 @@ const VIEW_NAMES = { Agents: 'Agents', Library: 'Artifacts', Search: 'Search', S
 /** The browser shows this name in its tab, in its history, and on a long press of its Back button. */
 function titleOfView() {
   const { view } = state;
-  if (state.sync.tag === 'AuthRequired') return 'Postbox';
+  if (isSignedOut(state)) return 'Postbox';
   const thread = view.tag === 'Thread' || isThreadAddress(addressOf(state)) ? activeThreadOf(state) : null;
   const name = thread?.title || (view.tag === 'Artifact' ? view.artifact?.title : null) || VIEW_NAMES[view.tag] || MAIL_FILTER_LABELS[activeMailFilter(state)];
   return name ? `${name} · Postbox` : 'Postbox';
@@ -980,7 +981,7 @@ const attention = createAttention();
 
 // The count must match the "Needs you" rows. Before the first list it stays plain.
 function syncAttention(reconcile = false) {
-  if (state.sync.tag === "AuthRequired") attention.update(null, { reconcile });
+  if (isSignedOut(state)) attention.update(null, { reconcile });
   else if (threadsLoadedOnce) attention.update(state.threads.filter(isRequest).length, { reconcile });
 }
 
@@ -1352,6 +1353,9 @@ function dispatch(action) {
   if (action.type === 'SYNC_AUTH_REQUIRED') {
     // A list or event from the previous sign-in must not reopen a view or consume its URL.
     stopEvents();
+    closeOverlay();
+    closeActiveReactionPicker();
+    mintedSecret = null;
     threadsLoadedOnce = false;
     threadReadSequence++;
     viewerReadSequence++;
@@ -1506,7 +1510,7 @@ function syncCalm() {
     filter === "inbox" &&
     counts.inbox === 0 &&
     !hasHeldThread &&
-    state.sync.tag !== "AuthRequired";
+    !isSignedOut(state);
   calm.sync(shouldShow, state.calm.tag);
 }
 
@@ -2456,7 +2460,7 @@ function renderSidebar(counts) {
 
   // Mobile 1-thumb bottom tab bar sync
   if (dom.mobileTabBar) {
-    const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
+    const authGate = isSignedOut(state) && state.view.tag !== "Settings";
     dom.mobileTabBar.hidden = authGate;
     const activeTab = mailActive
       ? (artifactsActive || activeMailFilter(state) === "artifacts" ? "artifacts" : "mail")
@@ -2567,7 +2571,7 @@ function openArtifacts(layout) {
 }
 
 function renderLayoutToggle({ layoutToggle }, inLibrary) {
-  layoutToggle.hidden = state.sync.tag === "AuthRequired" || !inLibrary && (state.view.tag !== "Mail" || state.view.filter !== "artifacts" || isBulkSelecting(state));
+  layoutToggle.hidden = isSignedOut(state) || !inLibrary && (state.view.tag !== "Mail" || state.view.filter !== "artifacts" || isBulkSelecting(state));
   const label = inLibrary ? "Show as list" : "Show as grid";
   if (layoutToggle.title === label) return;
   layoutToggle.title = label;
@@ -2602,7 +2606,7 @@ function renderMailFilterBar(counts) {
   if (!dom.mailFilterBar) return;
   const nodes = ensureMailFilterBarNodes();
   placeNavigation();
-  const isMailContext = state.sync.tag !== "AuthRequired" && state.view.tag === "Mail";
+  const isMailContext = !isSignedOut(state) && state.view.tag === "Mail";
   const current = activeMailFilter(state);
   const isSelecting = isBulkSelecting(state);
 
@@ -2647,7 +2651,7 @@ function renderHeader() {
   const filter = activeMailFilter(state);
   const mobileThread = state.view.tag === "Thread";
   const isStandaloneArtifact = state.view.tag === "Artifact";
-  const signedOut = state.sync.tag === "AuthRequired";
+  const signedOut = isSignedOut(state);
   const authGate = signedOut && state.view.tag !== "Settings";
 
 
@@ -4588,13 +4592,9 @@ function renderAuthGate() {
         isDefaultPassword: Boolean(res?.is_default_password),
       });
       dispatch({ type: "NOTICE_CLEAR" });
-      lastDetailSig = null;
-      if (!demoMode) {
-        reconnectEvents();
-        await refreshThreads();
-      } else {
-        dispatch({ type: "SYNC_LIVE", cursor: 1 });
-      }
+      if (!demoMode) reconnectEvents();
+      await refreshThreads();
+      if (demoMode) dispatch({ type: "SYNC_LIVE", cursor: 1 });
     } catch (err) {
       errorBox.textContent = err?.message || "Invalid password.";
       errorBox.hidden = false;
@@ -4630,7 +4630,6 @@ function renderAuthGate() {
     const nextToken = tokenInput.value.trim();
     saveStoredToken(nextToken);
     dispatch({ type: "NOTICE_CLEAR" });
-    lastDetailSig = null;
     if (!demoMode) {
       reconnectEvents();
       void refreshThreads();
@@ -5102,6 +5101,11 @@ function renderSessionToken() {
           : "Signed in with HttpOnly session cookie.",
     ),
   );
+  const renderAgain = () => {
+    const next = renderSessionToken();
+    tokenSection.replaceWith(next);
+    next.querySelector('button[type="submit"]').focus({ preventScroll: true });
+  };
   const tokenForm = el("form", "token-form");
   const tokenInput = el("input", "text-input");
   tokenInput.type = "password";
@@ -5122,7 +5126,7 @@ function renderSessionToken() {
       profilePhotos?.clear();
       viewerReadSequence++;
       saveStoredToken("");
-      tokenSection.replaceWith(renderSessionToken());
+      renderAgain();
       dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
       if (!demoMode) {
         reconnectEvents();
@@ -5137,7 +5141,7 @@ function renderSessionToken() {
     profilePhotos?.clear();
     viewerReadSequence++;
     saveStoredToken(nextToken);
-    tokenSection.replaceWith(renderSessionToken());
+    renderAgain();
     dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
     if (!demoMode) {
       reconnectEvents();
@@ -5212,7 +5216,7 @@ function renderSettingsView() {
 
   lastDetailSig = "settings";
   const wrap = el("div", "settings-view");
-  if (!demoMode && state.sync.tag !== "AuthRequired") {
+  if (!demoMode && !isSignedOut(state)) {
     const push = el("section", "settings-card");
     const controls = el("div", "push-controls");
     push.append(el("h3", "section-heading", "Decision alerts"), controls);
@@ -5582,10 +5586,10 @@ function render() {
   renderHeader();
   renderMailFilterBar(counts);
 
-  const wideStage = (state.view.tag === "Agents" || state.view.tag === "Library") && state.sync.tag !== "AuthRequired";
+  const wideStage = (state.view.tag === "Agents" || state.view.tag === "Library") && !isSignedOut(state);
   dom.mainContent.classList.toggle("is-wide-stage", wideStage);
 
-  if (state.sync.tag === "AuthRequired" && state.view.tag !== "Settings") {
+  if (isSignedOut(state) && state.view.tag !== "Settings") {
     renderAuthGate();
     dropHiddenStage();
     closeLightbox();
@@ -5818,7 +5822,7 @@ window.addEventListener("keydown", (e) => {
 
   keyGuard.recordKey(e.key, { inEditable });
 
-  const covered = state.palette.tag === "Open" || state.drawerOpen || state.sync.tag === "AuthRequired";
+  const covered = state.palette.tag === "Open" || state.drawerOpen || isSignedOut(state);
   if (!action && !covered && isFullKey(e) && activeStage?.stage.node.checkVisibility()) {
     e.preventDefault();
     activeStage.stage.enter();
@@ -5961,7 +5965,7 @@ function markVisibleDiscussionRead() {
 // Scrolling alone does not.
 for (const type of ['pointerdown', 'input']) {
   document.addEventListener(type, event => {
-    if (!event.isTrusted || state.sync.tag === 'AuthRequired') return;
+    if (!event.isTrusted || isSignedOut(state)) return;
     const shown = event.target instanceof Element && event.target.closest(
       '.thread-detail[data-thread-id], .agent-forum-head[data-thread-id], .agent-forum-stream[data-thread-id], ' +
       '.agent-forum-composer[data-thread-id]');
