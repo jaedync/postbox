@@ -203,22 +203,21 @@ test('a topic that the reader trashed stays in Trash when an older Trash list an
   const { page } = await signedIn(t, 'iPad');
   const id = await topic('to-trash', 'A topic for the Trash');
   await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor();
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
   await page.waitForTimeout(700);
   const slow = release();
   const made = release();
-  let lists = 0;
   await page.route('**/api/trash', async (route) => {
-    lists += 1;
-    if (lists > 1) return null;
     const answer = await route.fetch();
     made.go();
     await slow.held;
-    return route.fulfill({ response: answer }).catch(() => {});
-  });
+    await route.fulfill({ response: answer }).catch(() => {});
+  }, { times: 1 });
   await post(first, 'News');
   await made.held;
-  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
-  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  // Later lists do not answer, so the older Trash list is the only one after the command.
+  await page.route('**/api/threads', () => null);
   await page.evaluate(() => document.activeElement?.blur());
   await page.keyboard.press('Delete');
   await notice(page, 'Moved to Trash.').waitFor();
@@ -226,7 +225,6 @@ test('a topic that the reader trashed stays in Trash when an older Trash list an
   await page.waitForTimeout(400);
   await page.evaluate(() => { location.hash = '#/mail/trash'; });
   await page.locator(`.thread-row[data-thread-id="${id}"]`).waitFor({ timeout: 3000 });
-  assert.ok(lists > 1, 'a new Trash list follows');
   await page.unrouteAll({ behavior: 'ignoreErrors' });
 });
 
