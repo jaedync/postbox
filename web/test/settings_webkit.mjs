@@ -138,6 +138,8 @@ for (const profile of ['iPad', 'iPhone']) {
 test('a link that opens before a slow first list does not make that list longer', async (t) => {
   const { page } = await signedIn(t, 'iPhone');
   const { id, thread } = publish('cold', { 'report.md': '# From a notification' });
+  // The old page must not take the first list.
+  await page.goto('about:blank');
   const slow = release();
   let lists = 0;
   await page.route('**/api/threads', async (route) => {
@@ -146,7 +148,6 @@ test('a link that opens before a slow first list does not make that list longer'
     await slow.held;
     return route.continue();
   });
-  await page.goto('about:blank');
   // The page gets the topic itself after 800 ms, because the list takes longer.
   const got = page.waitForResponse((response) => response.url().endsWith(`/api/threads/${thread}`));
   await page.goto(`${hub.origin}/#/artifact/${id}`);

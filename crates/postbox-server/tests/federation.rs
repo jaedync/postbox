@@ -1020,13 +1020,17 @@ async fn an_answer_with_the_short_name_of_the_asked_remote_peer_reaches_the_aske
 /// The answer to another hub can fail on the way. The peer can then send it again.
 #[tokio::test]
 async fn an_answer_that_another_hub_did_not_take_can_be_sent_again() {
-    let (app, _state, [worker, _, relay]) = hub_with_a_remote(&[500, 200]).await;
+    let (app, _state, [worker, _, relay]) = hub_with_a_remote(&[500, 401, 403, 408, 429, 200]).await;
     let ask = serde_json::json!({"kind":"peer_ask","correlation_id":"r2","from":"far@m9","to":"worker@m1","text":"ready?"});
     let (status, answer) = post_json(&app, "/api/federation/forward", &relay, ask).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     for (expected, case) in [
         (StatusCode::BAD_GATEWAY, "the other hub fails"),
-        (StatusCode::OK, "the second try arrives"),
+        (StatusCode::BAD_GATEWAY, "it does not know the token"),
+        (StatusCode::BAD_GATEWAY, "the token has no right"),
+        (StatusCode::BAD_GATEWAY, "it waited too long"),
+        (StatusCode::BAD_GATEWAY, "it gets too many messages"),
+        (StatusCode::OK, "the next try arrives"),
         (StatusCode::NOT_FOUND, "the ask has its answer"),
     ] {
         let reply = serde_json::json!({"correlation_id":"r2","from":"worker@m1","text":"yes"});

@@ -313,7 +313,8 @@ async fn post_forward_envelope(
     if resp.status >= 400 {
         // Never reflect remote response bodies in 502 errors (SSRF oracle defense, H6).
         return Err(ForwardFailure {
-            refused: resp.status < 500 && !matches!(resp.status, 408 | 429),
+            // The owner can correct a wrong token (401, 403) before the reply route expires.
+            refused: resp.status < 500 && !matches!(resp.status, 401 | 403 | 408 | 429),
             response: (
                 StatusCode::BAD_GATEWAY,
                 format!("remote daemon rejected {action_label} with HTTP {}", resp.status),
