@@ -404,6 +404,13 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityItem> {
     })
 }
 
+/// The two ends of a recorded ask.
+#[derive(Debug)]
+pub struct AskPeers {
+    pub asker: String,
+    pub target: Option<String>,
+}
+
 #[derive(Debug)]
 struct StoredAskRow {
     id: String,
@@ -841,8 +848,11 @@ impl Store {
     pub fn lookup_ask_peers(
         &self,
         correlation_id: &str,
-    ) -> Result<Option<(String, Option<String>)>, StoreError> {
-        Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| (row.from_peer, row.to_peer)))
+    ) -> Result<Option<AskPeers>, StoreError> {
+        Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| AskPeers {
+            asker: row.from_peer,
+            target: row.to_peer,
+        }))
     }
 
     /// Return all active thread leases (`owner`, `ActiveLeaseSummary`) for non-trashed working threads.

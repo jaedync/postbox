@@ -228,7 +228,7 @@ fn answers_for(state: &AppState, id: &str, target: &str) -> Result<bool, (Status
 pub(super) fn recorded_ask(
     state: &AppState,
     ask_id: &str,
-) -> Result<Option<(String, Option<String>)>, (StatusCode, String)> {
+) -> Result<Option<postbox_store::activity::AskPeers>, (StatusCode, String)> {
     let store = state
         .store
         .lock()
@@ -250,7 +250,7 @@ fn enforce_ask_id_owner(
         return Ok(());
     };
     match recorded_ask(state, ask_id)? {
-        Some((asker, _)) if asker != from && !principal_owns_peer(state, id, &asker)? => Err((
+        Some(ask) if ask.asker != from && !principal_owns_peer(state, id, &ask.asker)? => Err((
             StatusCode::CONFLICT,
             format!("correlation_id `{ask_id}` belongs to an ask from another peer"),
         )),
@@ -270,7 +270,7 @@ pub(super) fn ask_target(
     if let Some(route) = lock_inner(state)?.pending_remote_replies.get(ask_id) {
         return Ok(Some(route.asked_peer.clone()));
     }
-    Ok(recorded_ask(state, ask_id)?.and_then(|(_, target)| target))
+    Ok(recorded_ask(state, ask_id)?.and_then(|ask| ask.target))
 }
 
 async fn post_forward_envelope(
