@@ -68,6 +68,7 @@ const MODULES: &[(&str, &str)] = modules![
     "profile-photos.js",
     "profile-popover.js",
     "push.js",
+    "read-order.js",
     "renderers.js",
     "stage.js",
     "state.js",

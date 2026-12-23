@@ -76,6 +76,7 @@ import {
   visibleThreads,
 } from "./state.js";
 import { initPush, mountPushSettings } from "./push.js";
+import { createReadOrder } from "./read-order.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
@@ -850,8 +851,15 @@ let mintedSecret = null;
 let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
 let lastNoticeSig = "";
-let threadReadSequence = 0;
+const listReads = createReadOrder();
+const trashReads = createReadOrder();
+const peerReads = createReadOrder();
+const activityReads = createReadOrder();
+const viewerReads = createReadOrder();
+const passwordReads = createReadOrder();
 const formSubmitsInFlight = new Set();
+/** A new list would replace the form while its answer is on the way. The sign-in screen has no form. */
+const formHoldsList = () => formSubmitsInFlight.size > 0 && !state.signInPending;
 let pendingSseRefresh = false;
 let threadsLoadedOnce = false;
 const listWaiters = [];
@@ -868,7 +876,7 @@ let pendingSseNeedsActivity = false;
 const scrollMemory = new Map();
 let pendingScrollRestore = null;
 
-let adminState = {
+const NO_ADMIN_DATA = Object.freeze({
   tag: "Idle",
   devices: [],
   devicesUnsupported: false,
@@ -877,7 +885,9 @@ let adminState = {
   tokensError: null,
   status: null,
   statusUnsupported: false,
-};
+});
+let adminState = NO_ADMIN_DATA;
+let adminReadSequence = 0;
 
 let readMarkedFor = new Set();
 
@@ -1356,10 +1366,11 @@ function dispatch(action) {
     closeOverlay();
     closeActiveReactionPicker();
     mintedSecret = null;
+    adminState = NO_ADMIN_DATA;
+    adminReadSequence++;
+    clearThreadRows();
     threadsLoadedOnce = false;
-    threadReadSequence++;
-    viewerReadSequence++;
-    activityReadSequence++;
+    for (const reads of [listReads, trashReads, activityReads, viewerReads, passwordReads]) reads.discard();
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
     if (pendingDeepLink || postLink.tag === 'Waiting') state = reduce(state, { type: 'LINK_STARTED' });
   }
@@ -1370,7 +1381,7 @@ function dispatch(action) {
     dropDrafts();
     forumDelivery?.clear();
     forumReceipts?.clear();
-    peerReadSequence++;
+    peerReads.discard();
     readMarkedFor = new Set();
     if (mountedDetail || dom.mainContent.querySelector('.agent-forum-composer')) {
       mountedDetail = null;
@@ -1602,6 +1613,7 @@ async function markOpenedReportRead() {
   try {
     await saveReportRead(id, rev, state.viewer);
     if (seen !== readMarkedFor || standalone) return;
+    discardListReads();
     const latest = state.threads.find(t => t.id === thread.id);
     if (latest?.artifact_id === id && latest.artifact_rev === rev && latest.artifact_unread) {
       dispatch({ type: 'THREAD_UPSERT', thread: { ...latest, artifact_unread: false } });
@@ -1648,6 +1660,7 @@ async function markActiveThreadRead(thread, conversation = null) {
   try {
     const reads = await savePostRead(thread.id, lastId, state.viewer);
     if (seen !== readMarkedFor) return;
+    discardListReads();
     const latest = state.threads.find((t) => t.id === thread.id);
     if (!latest || latest.messages?.at(-1)?.id !== lastId || latest.message_count > msgs.length) return;
     dispatch({ type: 'THREAD_UPSERT', thread: { ...latest, unread_for_human: false, reads } });
@@ -1861,6 +1874,7 @@ function keepNewerPostVisit(id) {
   dispatch({ type: 'OPEN_THREAD', id, postVisit: true });
 }
 function readerActed(id, ok, command) {
+  if (ok) discardListReads();
   const { visit, post, effect, serial } = command;
   if (post) {
     const rest = [...(pendingPostEffects.get(post) ?? [])];
@@ -2089,11 +2103,17 @@ async function runPurgeThread(id) {
   }
 }
 
+/** The reader changed a topic. A list from before the change would undo it on the page. */
+function discardListReads() {
+  const running = [listReads, trashReads].map(reads => reads.discard());
+  if (running.includes(true)) scheduleSseRefresh(false);
+}
+
 async function refreshTrash() {
-  const sequence = threadReadSequence;
+  const read = trashReads.start();
   try {
     const res = await api.listTrash();
-    if (sequence !== threadReadSequence || state.sync.tag === 'AuthRequired') return;
+    if (state.sync.tag === 'AuthRequired' || !read.show()) return;
     dispatch({ type: "TRASH_LOADED", threads: res?.threads || [] });
   } catch (err) {
     if (err?.status !== 401 && err?.status !== 403 && err?.status !== 404) {
@@ -2102,40 +2122,38 @@ async function refreshTrash() {
   }
 }
 
-let peerReadSequence = 0;
 async function refreshPeers() {
   // An older roster must not revive a listener after a disconnect.
-  const sequence = ++peerReadSequence;
+  const read = peerReads.start();
   try {
     const peers = await api.listPeers();
-    if (sequence !== peerReadSequence || state.sync.tag === 'AuthRequired') return;
+    if (state.sync.tag === 'AuthRequired' || !read.show()) return;
     dispatch({ type: "PEERS_LOADED", peers });
   } catch {
     // Non-fatal if peers endpoint is unavailable.
   }
 }
 
-let viewerReadSequence = 0;
 async function refreshViewer() {
-  const sequence = ++viewerReadSequence;
+  const read = viewerReads.start();
   try {
     const viewer = await api.getMe();
-    if (!viewer || sequence !== viewerReadSequence || state.sync.tag === 'AuthRequired') return;
+    if (!viewer || state.sync.tag === 'AuthRequired' || !read.show()) return;
     dispatch({ type: 'VIEWER_LOADED', viewer });
     void profilePhotos?.refresh(viewer);
   } catch (error) {
-    if (sequence !== viewerReadSequence) return;
+    if (!read.isNewest()) return;
     if (error?.status === 401 || error?.status === 403) profilePhotos?.clear();
     else console.warn('Could not refresh the signed-in profile.');
   }
 }
 
 async function refreshPasswordStatus() {
-  const sequence = threadReadSequence;
+  const read = passwordReads.start();
   try {
     const status = await api.getPasswordStatus();
-    if (sequence !== threadReadSequence || state.sync.tag === 'AuthRequired') return;
-    if (status && typeof status.is_default_password === "boolean") {
+    if (state.sync.tag === 'AuthRequired') return;
+    if (status && typeof status.is_default_password === "boolean" && read.show()) {
       dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: status.is_default_password });
     }
   } catch {
@@ -2143,12 +2161,11 @@ async function refreshPasswordStatus() {
   }
 }
 
-let activityReadSequence = 0;
 async function refreshActivity() {
-  const sequence = ++activityReadSequence;
+  const read = activityReads.start();
   try {
     const raw = await api.getActivity();
-    if (!raw || sequence !== activityReadSequence || state.sync.tag === 'AuthRequired') return;
+    if (!raw || state.sync.tag === 'AuthRequired' || !read.show()) return;
     const normalized = normalizeActivityPayload(raw, state.peers);
     // Only the peer endpoint reports the current listener capability.
     if (demoMode && Array.isArray(raw?.peers)) {
@@ -2160,8 +2177,10 @@ async function refreshActivity() {
   }
 }
 
-async function refreshThreads({ withFleet = true } = {}) {
+/** `live`: an event asked for this list. It does not cancel a slow list that still runs. */
+async function refreshThreads({ withFleet = true, live = false } = {}) {
   if (state.sync.tag === 'AuthRequired') return;
+  if (!live) listReads.discard();
   // This request already covers events received before it started.
   if (sseRefreshTimer !== null) {
     window.clearTimeout(sseRefreshTimer);
@@ -2169,10 +2188,10 @@ async function refreshThreads({ withFleet = true } = {}) {
     withFleet ||= sseRefreshNeedsActivity;
     sseRefreshNeedsActivity = false;
   }
-  const sequence = ++threadReadSequence;
+  const read = listReads.start();
   try {
     const threads = await api.listThreads();
-    if (sequence !== threadReadSequence) return;
+    if (!read.isCurrent()) return;
     const target = postLink.tag !== 'Missing' && postLink.target;
     if (target && !threads.some(t => t.id === target.threadId)) {
       // A link can outlive the first page of summaries. Recheck on live refresh
@@ -2181,13 +2200,14 @@ async function refreshThreads({ withFleet = true } = {}) {
         if (error?.status === 404 || error?.status === 405) return null;
         throw error;
       });
-      if (sequence !== threadReadSequence) return;
+      if (!read.isCurrent()) return;
       if (postLink.target === target && extra?.id === target.threadId && extra.trashed_at == null) threads.push(extra);
     }
-    if (formSubmitsInFlight.size > 0) {
+    if (formHoldsList()) {
       pendingSseRefresh = true;
       return;
     }
+    read.show();
     // The live update can beat both the snooze response and the row animation.
     // Leave the visited post before selection advances, not on a cold link.
     // Only the reader's own accepted Snooze from this visit ends it; a pending one
@@ -2238,9 +2258,11 @@ async function refreshThreads({ withFleet = true } = {}) {
     void refreshPasswordStatus();
     void applyPendingDeepLink();
   } catch (err) {
-    if (sequence !== threadReadSequence) return;
+    if (!read.isCurrent()) return;
     if (err?.status === 401 || err?.status === 403) {
       dispatch({ type: "SYNC_AUTH_REQUIRED" });
+    } else if (!read.isNewest()) {
+      // The list that runs now reports the state of the connection.
     } else if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
       // Keep the healthy SSE stream intact; surface a clickable sync error without triggering a reconnect loop.
       dispatch({ type: "SYNC_ERROR", error: err?.message || "Failed to load threads" });
@@ -2249,8 +2271,6 @@ async function refreshThreads({ withFleet = true } = {}) {
     }
   }
 }
-
-let adminReadSequence = 0;
 
 async function loadAdminConsoleData() {
   const sequence = ++adminReadSequence;
@@ -2306,7 +2326,7 @@ let sseRefreshNeedsActivity = false;
 function scheduleSseRefresh(needsActivity) {
   if (state.sync.tag === 'AuthRequired') return;
   if (needsActivity) sseRefreshNeedsActivity = true;
-  if (formSubmitsInFlight.size > 0) {
+  if (formHoldsList()) {
     pendingSseRefresh = true;
     if (needsActivity) pendingSseNeedsActivity = true;
     return;
@@ -2314,7 +2334,7 @@ function scheduleSseRefresh(needsActivity) {
   if (sseRefreshTimer !== null) return;
   sseRefreshTimer = window.setTimeout(() => {
     sseRefreshTimer = null;
-    if (formSubmitsInFlight.size > 0) {
+    if (formHoldsList()) {
       pendingSseRefresh = true;
       if (sseRefreshNeedsActivity) pendingSseNeedsActivity = true;
       sseRefreshNeedsActivity = false;
@@ -2323,7 +2343,7 @@ function scheduleSseRefresh(needsActivity) {
     // Coalesce peer updates with the thread burst. The fleet stays independent of a slow thread fetch.
     const includeActivity = sseRefreshNeedsActivity || state.view.tag === "Agents";
     sseRefreshNeedsActivity = false;
-    void refreshThreads({ withFleet: !includeActivity });
+    void refreshThreads({ withFleet: !includeActivity, live: true });
     void refreshOpenFile();
     if (state.view.tag === "Library") void library?.refresh();
     if (includeActivity) {
@@ -2814,6 +2834,10 @@ function renderBulkBar(bucket) {
 
 // Keyed thread list DOM cache (zero teardown on SSE bursts, selection, or checkbox toggle)
 const threadRowMap = new Map();
+function clearThreadRows() {
+  for (const { li } of threadRowMap.values()) li.remove();
+  threadRowMap.clear();
+}
 let threadListUl = null;
 let threadListEmptyEl = null;
 
@@ -3082,10 +3106,7 @@ function renderThreadList(filter) {
       dom.listContent.append(threadListEmptyEl);
     }
     // Remove stale rows cleanly when switching to an empty filter
-    for (const [id, entry] of threadRowMap) {
-      entry.li.remove();
-      threadRowMap.delete(id);
-    }
+    clearThreadRows();
     return;
   }
 
@@ -3151,7 +3172,7 @@ async function submitDecision(thread, artifact, payload) {
   formSubmitsInFlight.add(thread.id);
   try {
     const result = await api.submitArtifactAnswers(id, payload);
-    threadReadSequence += 1;
+    discardListReads();
     const latest = state.threads.find(t => t.id === thread.id);
     if (!latest || latest.artifact_id !== id || state.sync.tag === "AuthRequired") return;
     if (result.conflict) {
@@ -4558,7 +4579,15 @@ function renderAuthGate() {
 
   const errorBox = el("div", "banner banner-error auth-gate-error");
   errorBox.hidden = true;
+  errorBox.setAttribute("role", "alert");
   gate.append(errorBox);
+  // The button that had the focus was disabled, so the focus goes back to the field.
+  const showError = (text, input) => {
+    errorBox.textContent = text;
+    errorBox.hidden = false;
+    input.focus();
+    input.select();
+  };
 
   const pwForm = el("form", "auth-password-form");
   const pwInput = el("input", "text-input");
@@ -4592,12 +4621,12 @@ function renderAuthGate() {
         isDefaultPassword: Boolean(res?.is_default_password),
       });
       dispatch({ type: "NOTICE_CLEAR" });
-      if (!demoMode) reconnectEvents();
+      if (demoMode) dispatch({ type: "SYNC_CONNECTING" });
+      else reconnectEvents();
       await refreshThreads();
       if (demoMode) dispatch({ type: "SYNC_LIVE", cursor: 1 });
     } catch (err) {
-      errorBox.textContent = err?.message || "Invalid password.";
-      errorBox.hidden = false;
+      showError(err?.message || "Invalid password.", pwInput);
     } finally {
       pwSubmit.disabled = false;
     }
@@ -4630,9 +4659,12 @@ function renderAuthGate() {
     const nextToken = tokenInput.value.trim();
     saveStoredToken(nextToken);
     dispatch({ type: "NOTICE_CLEAR" });
+    errorBox.hidden = true;
     if (!demoMode) {
       reconnectEvents();
-      void refreshThreads();
+      void refreshThreads().then(() => {
+        if (state.sync.tag === "AuthRequired") showError("The hub refused this token.", tokenInput);
+      });
     }
   });
   disclosure.append(tokenForm);
@@ -4661,10 +4693,7 @@ function renderWorkspaceQueueOrThread() {
     dom.workspacePane.classList.add("is-calm");
     dom.listPane.hidden = false;
     dom.bulkBar.hidden = true;
-    for (const [id, entry] of threadRowMap) {
-      entry.li.remove();
-      threadRowMap.delete(id);
-    }
+    clearThreadRows();
     dom.detailPane.hidden = false;
     if (mountedDetail || dom.mainContent.childNodes.length > 0) {
       dom.mainContent.replaceChildren();
@@ -4851,8 +4880,16 @@ async function runSearch(query) {
   }
 }
 
+/** An ended session can read nothing of the hub, so each part says the same. */
+function renderSignedOutSlot(slot) {
+  if (!isSignedOut(state)) return false;
+  slot.append(el("p", "meta-text", "Sign in to see this part."));
+  return true;
+}
+
 function renderDevicesSlot(slot) {
   slot.replaceChildren();
+  if (renderSignedOutSlot(slot)) return;
   if (adminState.tag === "Loading") {
     slot.append(el("p", "meta-text", "Loading pending device logins..."));
     return;
@@ -4918,6 +4955,7 @@ function renderDevicesSlot(slot) {
 
 function renderTokensSlot(slot) {
   slot.replaceChildren();
+  if (renderSignedOutSlot(slot)) return;
   if (mintedSecret) {
     const panel = el("div", "minted-token-panel");
     panel.append(
@@ -4995,6 +5033,7 @@ function renderTokensSlot(slot) {
 
 function renderStatusSlot(slot) {
   slot.replaceChildren();
+  if (renderSignedOutSlot(slot)) return;
   if (adminState.tag === "Loading") {
     slot.append(el("p", "meta-text", "Loading server status..."));
     return;
@@ -5124,7 +5163,7 @@ function renderSessionToken() {
     clearBtn.type = "button";
     clearBtn.addEventListener("click", () => {
       profilePhotos?.clear();
-      viewerReadSequence++;
+      viewerReads.discard();
       saveStoredToken("");
       renderAgain();
       dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
@@ -5139,7 +5178,7 @@ function renderSessionToken() {
     e.preventDefault();
     const nextToken = tokenInput.value.trim();
     profilePhotos?.clear();
-    viewerReadSequence++;
+    viewerReads.discard();
     saveStoredToken(nextToken);
     renderAgain();
     dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
@@ -5159,7 +5198,7 @@ function renderSessionToken() {
   signOutBtn.addEventListener("click", async () => {
     signOutBtn.disabled = true;
     profilePhotos?.clear();
-    viewerReadSequence++;
+    viewerReads.discard();
     try {
       await api.logout();
     } catch {
@@ -5308,6 +5347,7 @@ function renderSettingsView() {
       newInput.value = "";
       confirmInput.value = "";
       pwSuccess.hidden = false;
+      passwordReads.discard();
       dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false });
       dispatch({ type: "NOTICE_CLEAR" });
     } catch (err) {

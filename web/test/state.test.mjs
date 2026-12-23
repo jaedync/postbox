@@ -845,7 +845,11 @@ test('a standalone report, a new sign-in or the sign-in screen does not choose a
   const undo = { type: 'NOTICE_INFO', text: 'Moved to Trash.', undo: { kind: 'restore_threads', ids: ['t-1'] } };
   const ended = reduce(reduce(acting, undo), { type: 'SYNC_AUTH_REQUIRED' });
   for (const list of ['threads', 'trashedThreads', 'peers', 'activity', 'selectedIds']) assert.deepEqual(ended[list], [], list);
-  assert.equal(ended.activeThreadId, null);
+  // The same reader finds the open topic and conversation again. The ids show nothing.
+  assert.equal(ended.activeThreadId, acting.activeThreadId);
+  assert.ok(acting.activeThreadId);
+  const talking = { ...acting, agentsSelectedConversation: 'thread:t-1' };
+  assert.equal(reduce(talking, { type: 'SYNC_AUTH_REQUIRED' }).agentsSelectedConversation, 'thread:t-1');
   assert.equal(ended.notice.tag, 'None', 'Undo needs a session');
   for (const type of ['SYNC_CONNECTING', 'SYNC_RECONNECTING', 'SYNC_OFFLINE', 'SYNC_ERROR']) {
     const trying = reduce(ended, { type });

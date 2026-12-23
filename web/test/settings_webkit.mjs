@@ -2,14 +2,16 @@
 //   cargo build -p postbox-cli && node --test web/test/settings_webkit.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hub, password, publish, signedIn } from './stage_hub.mjs';
+import { hub, password, post, publish, signedIn } from './stage_hub.mjs';
 
 const headers = { authorization: `Bearer ${hub.token}`, 'content-type': 'application/json' };
 const topic = async (slug, title) => {
   const answer = await fetch(`${hub.origin}/api/threads`, { method: 'POST', headers, body: JSON.stringify({ slug, title, initial_phase: 'inbox', body: title }) });
   assert.ok(answer.ok, String(answer.status));
+  const made = await answer.json();
+  return made.id ?? made.thread.id;
 };
-await topic('one', 'Private topic one');
+const first = await topic('one', 'Private topic one');
 await topic('two', 'Private topic two');
 
 const row = (page) => page.locator('.thread-row');
@@ -20,6 +22,20 @@ const endSession = async (page) => {
   await page.context().clearCookies();
   await topic(`end-${crypto.randomUUID()}`, 'Private topic later');
   await page.locator('.auth-gate').waitFor();
+};
+const signIn = async (page) => {
+  await page.locator('#auth-password-input').fill(password);
+  await page.locator('.auth-submit-btn').tap();
+};
+/** Agents write all the time, and the hub needs longer for its list than the time between two posts. */
+const busyHub = async (t, page) => {
+  await page.route('**/api/threads', async (route) => {
+    await new Promise((done) => setTimeout(done, 700));
+    await route.continue().catch(() => {});
+  });
+  let writing = Promise.resolve();
+  const timer = setInterval(() => { writing = post(first, 'News'); }, 250);
+  t.after(async () => { clearInterval(timer); await writing; });
 };
 const settings = async (page) => {
   await page.evaluate(() => { location.hash = '#/settings'; });
@@ -68,6 +84,132 @@ test('a sign-in that the hub does not answer shows no topic of the last session'
   await page.unroute('**/api/**');
   await page.locator('#auth-password-input').fill(password);
   await page.locator('.auth-submit-btn').tap();
+  await row(page).first().waitFor();
+});
+
+test('a sign-in shows the topics while events arrive faster than the list answers', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await row(page).first().waitFor();
+  await endSession(page);
+  await busyHub(t, page);
+  await signIn(page);
+  await row(page).first().waitFor({ timeout: 6000 });
+  assert.equal(await page.locator('.auth-gate').count(), 0);
+  await topic('under-load', 'A topic under load');
+  await row(page).filter({ hasText: 'A topic under load' }).waitFor({ timeout: 6000 });
+});
+
+test('the reader\'s own change stays while an older list answers', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const id = await topic('leaving', 'A topic that leaves');
+  const leaving = page.locator(`.thread-row[data-thread-id="${id}"]`);
+  await leaving.waitFor();
+  // The next list is from before the change, and it answers after the change.
+  const slow = release();
+  const asked = page.waitForRequest('**/api/threads');
+  await page.route('**/api/threads', async (route) => {
+    const answer = await route.fetch();
+    await slow.held;
+    await route.fulfill({ response: answer });
+  }, { times: 1 });
+  await post(first, 'News');
+  await asked;
+  await page.waitForTimeout(300);
+  // Later lists do not answer, so only the older one can bring the topic back.
+  await page.route('**/api/threads', (route) => (route.request().method() === 'GET' ? null : route.continue()));
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press('s');
+  await leaving.waitFor({ state: 'detached' });
+  slow.go();
+  await page.waitForTimeout(600);
+  assert.equal(await leaving.count(), 0);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
+test('an answer on its way does not hold the sign-in screen', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  const id = await topic('form', 'A question');
+  const form = await fetch(`${hub.origin}/api/artifacts`, { method: 'POST', headers, body: JSON.stringify({ title: 'Ready?', kind: 'form', thread_id: id, payload: { fields: [{ id: 'go', type: 'choice', label: 'Ready?', options: ['Yes', 'No'] }] } }) });
+  assert.ok(form.ok, String(form.status));
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+  const slow = release();
+  t.after(slow.go);
+  await page.route('**/api/artifacts/*/answers', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await slow.held;
+    await route.abort().catch(() => {});
+  });
+  await page.getByText('Yes', { exact: true }).tap();
+  const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/answers'));
+  await page.locator('.thread-detail form button[type="submit"]').tap();
+  await sent;
+  await page.context().clearCookies();
+  await page.evaluate(() => { dispatchEvent(new Event('offline')); dispatchEvent(new Event('online')); });
+  await page.locator('.auth-gate').waitFor();
+  await signIn(page);
+  await row(page).first().waitFor({ timeout: 5000 });
+});
+
+test('the reader finds the open topic and discussion again after a new sign-in', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await row(page).first().waitFor();
+  await post(first, 'A discussion');
+  for (const place of [`#/thread/${first}`, `#/agents/thread:${first}`]) {
+    await page.evaluate((to) => { location.hash = to; }, place);
+    await page.locator(`[data-thread-id="${first}"]:not(.thread-row)`).filter({ visible: true }).first().waitFor();
+    const address = await page.evaluate(() => location.hash);
+    await endSession(page);
+    await signIn(page);
+    await page.locator('.auth-gate').waitFor({ state: 'detached' });
+    await page.locator(`[data-thread-id="${first}"]:not(.thread-row)`).filter({ visible: true }).first().waitFor();
+    assert.equal(await page.evaluate(() => location.hash), address);
+  }
+});
+
+test('demo: the first sign-in after a sign-out opens the topics', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await page.goto(`${hub.origin}/?demo=1`);
+  await settings(page);
+  await page.locator('#settings-signout-btn').tap();
+  await page.evaluate(() => { location.hash = '#/mail/inbox'; });
+  await page.locator('#auth-password-input').fill('postbox');
+  await page.locator('.auth-submit-btn').tap();
+  await page.locator('.auth-gate').waitFor({ state: 'detached', timeout: 4000 });
+  await row(page).first().waitFor();
+});
+
+test('Settings shows no token, device or status of an ended session', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await settings(page);
+  const tokens = page.locator('#settings-tokens-slot');
+  const status = page.locator('#settings-status-slot');
+  await tokens.getByText('stage').first().waitFor();
+  await status.locator('.status-grid').waitFor();
+  await page.context().clearCookies();
+  await topic('end-settings', 'Private topic end');
+  await tokens.getByText('stage').first().waitFor({ state: 'detached' });
+  assert.equal(await status.locator('.status-grid').count(), 0);
+  assert.match(await tokens.innerText(), /Sign in/);
+});
+
+test('the sign-in screen says why a sign-in failed, and keeps the focus in the form', async (t) => {
+  const { page } = await signedIn(t, 'iPad');
+  await row(page).first().waitFor();
+  await endSession(page);
+  assert.equal(await page.locator('.thread-row').count(), 0, 'no row of the last session stays in the page');
+  const error = page.locator('.auth-gate-error');
+  await page.locator('#auth-password-input').fill('wrong');
+  await page.locator('.auth-submit-btn').tap();
+  await error.getByText(/password/i).waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'auth-password-input');
+  await page.getByText('Use bearer token').tap();
+  await page.getByLabel('Bearer token').fill('not-a-token');
+  await page.locator('.auth-token-form button').tap();
+  await error.getByText('The hub refused this token.').waitFor();
+  assert.doesNotMatch(await error.innerText(), /password/i);
+  await signIn(page);
   await row(page).first().waitFor();
 });
 
