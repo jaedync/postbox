@@ -424,6 +424,24 @@ impl LivenessEngine {
         inner.record_terminal(&ask_id);
     }
 
+    /// The peer that a pending ask waits for.
+    pub(crate) fn pending_target(&self, ask_id: &str) -> Option<String> {
+        let inner = self.inner.lock().expect("liveness mutex poisoned");
+        match &inner.asks.get(ask_id)?.lifecycle {
+            AskLifecycle::Pending { target, .. } => Some(target.clone()),
+            _ => None,
+        }
+    }
+
+    /// True after a known ask got its reply or failed. An unknown ask is not ended.
+    pub(crate) fn has_ended(&self, ask_id: &str) -> bool {
+        let inner = self.inner.lock().expect("liveness mutex poisoned");
+        inner
+            .asks
+            .get(ask_id)
+            .is_some_and(|ask| !matches!(ask.lifecycle, AskLifecycle::Pending { .. }))
+    }
+
     /// Complete a pending ask with a reply, returning elapsed milliseconds when `ask_id` was `Pending`.
     pub fn complete_reply_with_latency(
         &self,

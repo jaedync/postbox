@@ -1397,6 +1397,9 @@ async fn rpc_http(
                         format!("agent `{id}` cannot send RPC with from `{from}`"),
                     ));
                 }
+                if let RpcRequest::Reply { ask_id, .. } = &req {
+                    federation::enforce_ask_target(&state, &principal, ask_id)?;
+                }
             }
             RpcRequest::PollInbox { peer } => {
                 if !federation::principal_owns_peer(&state, id, peer)? {

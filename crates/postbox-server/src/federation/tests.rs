@@ -276,6 +276,7 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
             "stale-ask".into(),
             RemoteReplyRoute {
                 reply_to_peer: "a@m1".into(),
+                asked_peer: "worker@m2".into(),
                 reply_endpoint: None,
                 reply_token: None,
                 created_at: 100,
@@ -285,6 +286,7 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
             "fresh-ask".into(),
             RemoteReplyRoute {
                 reply_to_peer: "b@m1".into(),
+                asked_peer: "worker@m2".into(),
                 reply_endpoint: None,
                 reply_token: None,
                 created_at: 350,

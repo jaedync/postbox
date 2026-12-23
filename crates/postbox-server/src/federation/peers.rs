@@ -272,7 +272,7 @@ pub(crate) async fn drain_inboxes(
 ) -> Result<(Vec<RelayMessage>, Vec<PeerMessage>), (StatusCode, String)> {
     let mut broker = state.broker.lock().await;
     let mut inner = lock_inner(state)?;
-    let relay = match transport {
+    let relay: Vec<RelayMessage> = match transport {
         InboxTransport::Socket => Vec::new(),
         InboxTransport::Http => inner
             .inboxes
@@ -303,7 +303,19 @@ pub(crate) async fn drain_inboxes(
             queue.retain(|m| !taken.contains(m.id.as_str()));
         }
     }
-    Ok((relay, local))
+    drop(inner);
+    // A reply to an ask that ended gets 404, so the ask is no work for its target.
+    let open = |ask_id: &str| !state.liveness.has_ended(ask_id);
+    Ok((
+        relay
+            .into_iter()
+            .filter(|m| m.kind != "ask" || open(&m.correlation_id))
+            .collect(),
+        local
+            .into_iter()
+            .filter(|m| m.ask_id.as_deref().is_none_or(open))
+            .collect(),
+    ))
 }
 
 pub(crate) enum InboxTransport {
@@ -950,7 +962,13 @@ pub(super) async fn heartbeat_peer(
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     bearer_token: None,
-                    cwd: ".".to_string(),
+                    cwd: parsed
+                        .cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(".")
+                        .to_string(),
                     model: incoming_model,
                     harness: incoming_harness,
                     last_seen_at: now,

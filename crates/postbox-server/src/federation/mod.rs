@@ -51,6 +51,7 @@ pub use validation::{
     principal_owns_peer, require_relay_principal, resolve_effective_principal_key,
     resolve_peer_effective_key, sanitize_harness, sanitize_model, MAX_HARNESS_LEN, MAX_MODEL_LEN,
 };
+pub(crate) use relay::enforce_ask_target;
 pub(crate) use validation::require_human;
 
 /// Mount device-code auth, scoped token lifecycle, peer relay, and federation routes.

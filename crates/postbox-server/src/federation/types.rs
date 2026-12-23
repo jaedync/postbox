@@ -372,6 +372,7 @@ pub struct RelayMessage {
 #[derive(Debug, Clone)]
 pub(super) struct RemoteReplyRoute {
     pub(super) reply_to_peer: String,
+    pub(super) asked_peer: String,
     pub(super) reply_endpoint: Option<String>,
     pub(super) reply_token: Option<String>,
     pub(super) created_at: u64,

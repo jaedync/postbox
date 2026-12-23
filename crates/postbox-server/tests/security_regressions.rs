@@ -724,6 +724,121 @@ async fn m1_duplicate_correlation_id_returns_409_and_preserves_first_waiter() {
     assert_eq!(v1["reply"], "answer for q1");
 }
 
+/// An ask belongs to the peer that it names. Every way to answer it must refuse another agent, and
+/// the refused answer must leave the ask open for its target.
+#[tokio::test]
+async fn an_agent_cannot_answer_an_ask_that_was_sent_to_another_agent() {
+    let h = Harness::new();
+    let ask = |id: &str| json!({"from":"worker-1@m1","to":"bob@m1","text":"deploy?","correlation_id":id,"wait":false});
+    let answer = |id: &str, from: &str| json!({"correlation_id":id,"from":from,"text":"forged"});
+    for (id, uri, forged) in [
+        ("over-http", "/api/peers/reply", answer("over-http", "worker-2@m1")),
+        ("over-rpc", "/api/rpc", json!({"op":"reply","ask_id":"over-rpc","from":"worker-2@m1","text":"forged"})),
+        ("over-relay", "/api/federation/forward", {
+            let mut envelope = answer("over-relay", "bob@m1");
+            envelope["kind"] = json!("peer_reply");
+            envelope
+        }),
+    ] {
+        let (st, v) = h.req("POST", "/api/peers/ask", Some(&h.agent1), Some(ask(id))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+        let (st, v) = h.req("POST", uri, Some(&h.agent2), Some(forged)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "worker-2 answered bob's ask {id}: {v}");
+        let (st, v) = h.req("POST", "/api/peers/reply", Some(&h.bob), Some(answer(id, "bob@m1"))).await;
+        assert_eq!(st, StatusCode::OK, "the target can still answer {id}: {v}");
+    }
+}
+
+/// The hub that got an ask from another hub keeps a reply route. A refused answer must not use it up.
+#[tokio::test]
+async fn an_agent_cannot_answer_an_ask_that_another_hub_sent_to_another_agent() {
+    let h = Harness::new();
+    let ask = json!({"kind":"peer_ask","correlation_id":"r1","from":"far@m9","to":"bob@m1","text":"deploy?"});
+    let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.human), Some(ask)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let answer = |from: &str| Some(json!({"correlation_id":"r1","from":from,"text":"yes"}));
+    let (st, v) = h.req("POST", "/api/peers/reply", Some(&h.agent2), answer("worker-2@m1")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    let ask = json!({"kind":"peer_ask","correlation_id":"r1","from":"far@m9","to":"bob@m1","text":"again?"});
+    let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.human), Some(ask)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "the reply route is gone: {v}");
+}
+
+/// The relay between hubs must not let an agent speak for a peer that another token registered here.
+#[tokio::test]
+async fn an_agent_cannot_speak_for_a_local_peer_through_the_relay() {
+    let h = Harness::new();
+    let (st, v) = h.req("POST", "/api/peers/register", Some(&h.bob), Some(json!({"peer":"bob@m1"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for kind in ["peer_send", "peer_ask"] {
+        let message = |from: &str| {
+            Some(json!({"kind":kind,"correlation_id":from,"from":from,"to":"worker-1@m1","text":"hi"}))
+        };
+        let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message("bob@m1")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{kind}: {v}");
+        let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message("far@m9")).await;
+        assert_eq!(st, StatusCode::OK, "{kind}: {v}");
+    }
+}
+
+/// After a restart only the activity log knows the ask. A waiting subscriber still takes a reply,
+/// so the target check must read the log.
+#[tokio::test]
+async fn an_agent_cannot_answer_an_ask_from_before_a_restart_for_another_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("postbox.db");
+    let open = || Store::open(&path, Config::default()).unwrap();
+    let mut store = open();
+    let mut issue = |id: &str| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap();
+    let (asker, other, bob) = (issue("worker-1"), issue("worker-2"), issue("bob"));
+    let (app, state) = build_app(store);
+    let ask = json!({"from":"worker-1@m1","to":"bob@m1","text":"deploy?","correlation_id":"c1","wait":false});
+    let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&asker), Some(ask)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    drop((app, state));
+
+    let (app, state) = build_app(open());
+    let _watcher = state.event_journal.subscribe(
+        postbox_server::events::SubscriptionTarget::Ask { ask_id: "c1".into() },
+        None,
+    );
+    let answer = |from: &str| Some(json!({"correlation_id":"c1","from":from,"text":"yes"}));
+    let (st, v) = call(&app, "POST", "/api/peers/reply", Some(&other), answer("worker-2@m1")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    let (st, v) = call(&app, "POST", "/api/peers/reply", Some(&bob), answer("bob@m1")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+/// A session that only sends heartbeats shows its folder in the peer list from the first one.
+#[tokio::test]
+async fn a_first_heartbeat_records_the_folder_of_the_session() {
+    let h = Harness::new();
+    let beat = Some(json!({"peer":"bob@m1","cwd":" /srv/app "}));
+    let (st, v) = h.req("POST", "/api/peers/heartbeat", Some(&h.bob), beat).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, peers) = h.req("GET", "/api/peers", Some(&h.bob), None).await;
+    let list = peers.as_array().or_else(|| peers["peers"].as_array()).unwrap();
+    assert_eq!(list[0]["cwd"], "/srv/app", "{peers}");
+}
+
+/// An ask that ended is not work for its target: a reply to it gets 404.
+#[tokio::test]
+async fn an_ask_that_timed_out_leaves_the_inbox_of_its_target() {
+    let h = Harness::new();
+    let ask = |id: &str, ms: u64| Some(json!({"from":"worker-1@m1","to":"bob@m1","text":id,"correlation_id":id,"timeout_ms":ms,"wait":ms < 100}));
+    let (st, _) = h.req("POST", "/api/peers/ask", Some(&h.agent1), ask("late", 20)).await;
+    assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+    let (st, _) = h.req("POST", "/api/peers/ask", Some(&h.agent1), ask("open", 60_000)).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let (st, _) = h.req("POST", "/api/rpc", Some(&h.agent1), Some(json!({"op":"ask","from":"worker-1@m1","to":"bob","text":"socket","timeout_ms":20}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, inbox) = h.req("GET", "/api/peers/inbox/bob@m1", Some(&h.bob), None).await;
+    let texts: Vec<_> = inbox.as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["open"]);
+    let (_, polled) = h.req("POST", "/api/rpc", Some(&h.bob), Some(json!({"op":"poll_inbox","peer":"bob"}))).await;
+    assert_eq!(polled["messages"], json!([]), "{polled}");
+}
+
 #[tokio::test]
 async fn m7_agent_cannot_impersonate_from_on_peer_relay() {
     let h = Harness::new();

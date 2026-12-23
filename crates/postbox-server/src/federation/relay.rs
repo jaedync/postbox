@@ -75,13 +75,13 @@ pub(super) struct PeerReplyBody {
     text: String,
 }
 
-struct RemoteTarget {
+pub(super) struct RemoteTarget {
     endpoint: String,
     bearer_token: Option<String>,
     created_at: Option<u64>,
 }
 
-fn lookup_remote_target(
+pub(super) fn lookup_remote_target(
     state: &AppState,
     peer_addr: &str,
 ) -> Result<Option<RemoteTarget>, (StatusCode, String)> {
@@ -190,6 +190,46 @@ fn enforce_agent_identity(
         }
         Principal::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     }
+}
+
+/// An agent may answer an ask only if it may also read it: the ask went to a peer that it owns.
+/// The human may answer any ask.
+pub(crate) fn enforce_ask_target(
+    state: &AppState,
+    principal: &Principal,
+    ask_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    let Principal::Agent { id } = principal else {
+        return Ok(());
+    };
+    match ask_target(state, ask_id)? {
+        Some(target) if !principal_owns_peer(state, id, &target)? => Err((
+            StatusCode::FORBIDDEN,
+            format!("agent `{id}` cannot answer an ask that was sent to `{target}`"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The peer that an ask was sent to: a pending ask, an ask from another hub, or an ask from
+/// before a restart that only the activity log still holds.
+pub(super) fn ask_target(
+    state: &AppState,
+    ask_id: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    if let Some(target) = state.liveness.pending_target(ask_id) {
+        return Ok(Some(target));
+    }
+    if let Some(route) = lock_inner(state)?.pending_remote_replies.get(ask_id) {
+        return Ok(Some(route.asked_peer.clone()));
+    }
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store
+        .lookup_ask_target(ask_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn post_forward_envelope(
@@ -602,6 +642,7 @@ pub(super) async fn peer_reply(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
     enforce_agent_identity(&state, &principal, &body.from, "from")?;
+    enforce_ask_target(&state, &principal, &body.correlation_id)?;
     validate_text_body(&body.text, "text")?;
     let at = now_secs();
 

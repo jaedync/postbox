@@ -837,6 +837,11 @@ impl Store {
         Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| row.created_at))
     }
 
+    /// Look up the peer that a recorded ask was sent to.
+    pub fn lookup_ask_target(&self, correlation_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(find_ask_row(&self.conn, correlation_id)?.and_then(|row| row.to_peer))
+    }
+
     /// Return all active thread leases (`owner`, `ActiveLeaseSummary`) for non-trashed working threads.
     pub fn list_active_thread_leases(&self) -> Result<Vec<(String, ActiveLeaseSummary)>, StoreError> {
         let mut stmt = self.conn.prepare(

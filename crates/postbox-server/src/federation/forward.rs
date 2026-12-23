@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::{now_secs, AppState, HubEvent};
 
 use super::peers::{deliver_local_message, enqueue_local_message};
+use super::relay::{ask_target, enforce_ask_target, lookup_remote_target};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
@@ -22,6 +23,12 @@ pub(super) async fn federation_forward(
     Json(envelope): Json<ForwardEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
+    if let ForwardEnvelope::PeerSend { from, .. }
+    | ForwardEnvelope::PeerAsk { from, .. }
+    | ForwardEnvelope::PeerReply { from, .. } = &envelope
+    {
+        enforce_foreign_sender(&state, &principal, from)?;
+    }
     match envelope {
         ForwardEnvelope::PeerSend {
             correlation_id,
@@ -53,7 +60,10 @@ pub(super) async fn federation_forward(
             correlation_id,
             from,
             text,
-        } => forward_peer_reply(&state, correlation_id, from, text).await,
+        } => {
+            enforce_relayed_answer(&state, &principal, &correlation_id)?;
+            forward_peer_reply(&state, correlation_id, from, text).await
+        }
         ForwardEnvelope::ThreadHandoff {
             source_machine,
             slug,
@@ -74,6 +84,43 @@ pub(super) async fn federation_forward(
             )
         }
     }
+}
+
+/// Another hub speaks for its own peers. A peer that a different token registered on this hub
+/// speaks for itself.
+fn enforce_foreign_sender(
+    state: &AppState,
+    principal: &Principal,
+    from: &str,
+) -> Result<(), (StatusCode, String)> {
+    let Principal::Agent { id } = principal else {
+        return Ok(());
+    };
+    let registered_here = lock_inner(state)?
+        .peers
+        .get(from.trim())
+        .is_some_and(|peer| peer.endpoint.is_none() && peer.owner_principal_id != *id);
+    if registered_here {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("agent `{id}` cannot relay a message from `{from}`"),
+        ));
+    }
+    Ok(())
+}
+
+/// Another hub answers only an ask that this hub sent to it. All other asks belong to a peer here.
+fn enforce_relayed_answer(
+    state: &AppState,
+    principal: &Principal,
+    correlation_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    if let Some(target) = ask_target(state, correlation_id)?
+        && lookup_remote_target(state, &target)?.is_some()
+    {
+        return Ok(());
+    }
+    enforce_ask_target(state, principal, correlation_id)
 }
 
 async fn forward_peer_send(
@@ -169,6 +216,7 @@ async fn forward_peer_ask(
             correlation_id.clone(),
             RemoteReplyRoute {
                 reply_to_peer: from.clone(),
+                asked_peer: to.clone(),
                 reply_endpoint: safe_endpoint,
                 reply_token: safe_token,
                 created_at: now,

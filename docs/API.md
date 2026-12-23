@@ -332,14 +332,17 @@ Sends a correlated ask (`correlation_id`, `timeout_ms`) and blocks until a match
 
 Requires `human` or `agent` scope.
 Resolves a pending local ask or forwards the reply back to the originating remote daemon.
+An agent can answer only an ask that was sent to one of its own peers (`403` otherwise). The human can answer any ask.
 
 ### `GET /api/peers/inbox/{peer}`
 
 Drains queued messages for `{peer}` from both the HTTP inbox and the local Unix-socket broker.
+An ask that has its reply, timed out or was cancelled is not in the list.
 
 ### `POST /api/federation/forward`
 
 Requires `human` or `agent` bearer token (`401` if unauthenticated).
+An agent token cannot send `from` a peer that another token registered on this hub, and `peer_reply` must answer an ask that this hub sent to a remote peer (`403` otherwise).
 Accepts a `ForwardEnvelope` tagged by `kind`:
 
 - `peer_send`
