@@ -392,6 +392,7 @@ export declare class PostboxClient extends EventEmitter {
   listPeers(): Promise<PeerInfo[]>;
   send(params: { from?: string; to: string; text: string; threadId?: string }): Promise<RpcOkResponse>;
   pollInbox(peer?: string): Promise<PeerMessage[]>;
+  /** `correlationId` and `wait: false` need HTTP. On the local socket they are an error. */
   ask(params: { from?: string; to: string; text: string; timeoutMs?: number; correlationId?: string; wait?: boolean }): Promise<RpcOkResponse>;
   reply(params: { askId: string; from?: string; text: string }): Promise<RpcOkResponse>;
   healthz(): Promise<{ status: string; service: string }>;

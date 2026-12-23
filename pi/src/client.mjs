@@ -557,7 +557,7 @@ export function normalizeSubscriptionTarget(raw) {
   }
   if (raw.kind === "human_thread") {
     const thread_id = nonEmptyTrimmed(raw.thread_id);
-    if (!thread_id) throw new Error("a human reply wait requires a thread_id");
+    if (!thread_id) throw new Error("incomplete subscription target: a human reply wait requires a thread_id");
     return Object.freeze({ kind: "human_thread", thread_id });
   }
   if (raw.kind === "thread" && typeof raw.thread_id === "string" && raw.thread_id.trim()) {
@@ -597,6 +597,8 @@ export function normalizeSubscriptionTarget(raw) {
   if (candidates.length > 1) {
     throw new Error("specify at most one subscription target: thread_id, artifact_id, ask_id, or peer");
   }
+  // A kind without its id must not widen to a watch on everything.
+  if (!candidates.length && raw.kind != null) throw new Error(`incomplete subscription target: ${raw.kind}`);
   return candidates[0] ?? Object.freeze({ kind: "all" });
 }
 
@@ -1754,6 +1756,7 @@ export class PostboxClient extends EventEmitter {
         throw err;
       }
     }
+    if (correlationId || !wait) throw new Error("An ask on the local socket waits for its reply and gets its own id. Use HTTP for wait: false or correlationId.");
     return this.rpc(
       { op: "ask", from, to, text, timeout_ms: timeoutMs },
       { timeoutMs: timeoutMs + 2000 },
@@ -2047,6 +2050,7 @@ export class PostboxClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       const req = mod.request(url, { method: "GET", headers, timeout: clientTimeout }, (res) => {
         res.setEncoding("utf8");
+        res.on("error", reject); // The connection can end inside the answer.
         let raw = "";
         res.on("data", (chunk) => {
           raw += chunk;

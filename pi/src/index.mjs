@@ -192,6 +192,8 @@ export function formatReplySummary(ev) {
 }
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+/** A restart of the hub fails one or two heartbeats. More failures need a warning. */
+const HEARTBEAT_FAILURES_BEFORE_WARNING = 3;
 /** Session entry type for durable, per-session reply subscriptions (see restoreSubscriptionLedger). */
 export const SUBSCRIPTION_ENTRY_TYPE = "postbox-subscription";
 const REPLY_TYPE = "postbox-reply";
@@ -509,6 +511,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   let watcher = null;
   let identityRecovery = null;
   let heartbeatTimer = null;
+  let heartbeatFailures = 0;
   let forumTimer = null;
   let forumListening = false;
   let closed = false;
@@ -640,13 +643,16 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (activeModel) {
       payload.model = activeModel;
     }
-    return Promise.resolve(hbFn(payload)).catch((err) => {
+    return Promise.resolve(hbFn(payload)).then(() => { heartbeatFailures = 0; }, (err) => {
       if (err?.status === 403 && !closed && lastRegisterInfo && typeof client.register === "function") {
         return client.register({...lastRegisterInfo,forum_listening:canRecoverForum()}).catch(reportError);
         return;
       }
+      heartbeatFailures += 1;
       if (typeof options.onError === "function") {
         options.onError(err);
+      } else if (heartbeatFailures === HEARTBEAT_FAILURES_BEFORE_WARNING && !closed) {
+        reportError(new Error(`${heartbeatFailures} heartbeats in a row failed: ${err?.message ?? err}`));
       }
     });
   };
