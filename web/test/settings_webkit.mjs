@@ -104,6 +104,10 @@ test('the reader\'s own change stays while an older list answers', async (t) => 
   const id = await topic('leaving', 'A topic that leaves');
   const leaving = page.locator(`.thread-row[data-thread-id="${id}"]`);
   await leaving.waitFor();
+  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
+  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
+  // The read mark of the open topic is a change too. It is over before the slow list starts.
+  await page.waitForTimeout(700);
   // The next list is from before the change, and it answers after the change.
   const slow = release();
   const asked = page.waitForRequest('**/api/threads');
@@ -117,8 +121,6 @@ test('the reader\'s own change stays while an older list answers', async (t) => 
   await page.waitForTimeout(300);
   // Later lists do not answer, so only the older one can bring the topic back.
   await page.route('**/api/threads', (route) => (route.request().method() === 'GET' ? null : route.continue()));
-  await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
-  await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
   await page.evaluate(() => document.activeElement?.blur());
   await page.keyboard.press('s');
   await leaving.waitFor({ state: 'detached' });
