@@ -791,7 +791,7 @@ async fn an_agent_cannot_reuse_the_id_of_an_ask_from_another_agent() {
     let open = || Store::open(&path, Config::default()).unwrap();
     let mut store = open();
     let mut issue = |id: &str| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap();
-    let (asker, other) = (issue("worker-1"), issue("worker-2"));
+    let (asker, other, bob) = (issue("worker-1"), issue("worker-2"), issue("bob"));
     let (app, state) = build_app(store);
     let ask = |from: &str, to: &str| json!({"from":from,"to":to,"text":"?","correlation_id":"c1","wait":false});
     let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&asker), Some(ask("worker-1@m1", "bob@m1"))).await;
@@ -807,6 +807,27 @@ async fn an_agent_cannot_reuse_the_id_of_an_ask_from_another_agent() {
     }
     let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&asker), Some(ask("worker-1@m1", "bob@m1"))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "the first asker can ask again: {v}");
+    let answer = json!({"correlation_id":"c1","from":"bob@m1","text":"yes"});
+    let (st, v) = call(&app, "POST", "/api/peers/reply", Some(&bob), Some(answer)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&other), Some(ask("worker-2@m1", "bob@m1"))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "the id of an answered ask is free: {v}");
+}
+
+/// The reply route of an ask from another hub is known by its id. A local ask with that id would
+/// take the answer, and the inbox would leave the ask out when the local one ends.
+#[tokio::test]
+async fn a_local_ask_cannot_take_the_id_of_an_ask_from_another_hub() {
+    let h = Harness::new();
+    let relayed = json!({"kind":"peer_ask","correlation_id":"dup","from":"far@m9","to":"bob@m1","text":"deploy?"});
+    let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.human), Some(relayed)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let ask = json!({"from":"worker-2@m1","to":"worker-1@m1","text":"?","correlation_id":"dup","timeout_ms":20});
+    let (st, v) = h.req("POST", "/api/peers/ask", Some(&h.agent2), Some(ask)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "duplicate_ask_id", "{v}");
+    let (_, inbox) = h.req("GET", "/api/peers/inbox/bob@m1", Some(&h.bob), None).await;
+    assert_eq!(inbox[0]["text"], "deploy?", "{inbox}");
 }
 
 /// The inbox leaves out asks that ended. An ask from another hub must not look like one of them.

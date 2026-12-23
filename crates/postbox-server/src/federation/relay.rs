@@ -19,7 +19,7 @@ use crate::{now_secs, AppState, HubEvent};
 
 use super::http_client::http_request;
 use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
-use super::types::{ForwardEnvelope, RelayMessage};
+use super::types::{FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
     allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
     require_relay_principal, resolve_effective_principal_key, resolve_peer_effective_key,
@@ -78,21 +78,20 @@ pub(super) struct PeerReplyBody {
 pub(super) struct RemoteTarget {
     endpoint: String,
     bearer_token: Option<String>,
-    created_at: Option<u64>,
 }
 
 pub(super) fn lookup_remote_target(
     state: &AppState,
     peer_addr: &str,
 ) -> Result<Option<RemoteTarget>, (StatusCode, String)> {
-    let inner = lock_inner(state)?;
-    Ok(inner.peers.get(peer_addr).and_then(|p| {
-        p.endpoint.as_ref().map(|endpoint| RemoteTarget {
-            endpoint: endpoint.clone(),
-            bearer_token: p.bearer_token.clone(),
-            created_at: None,
-        })
-    }))
+    Ok(lock_inner(state)?.peers.get(peer_addr).and_then(remote_target))
+}
+
+fn remote_target(peer: &FederatedPeerRecord) -> Option<RemoteTarget> {
+    Some(RemoteTarget {
+        endpoint: peer.endpoint.clone()?,
+        bearer_token: peer.bearer_token.clone(),
+    })
 }
 
 struct PeerTrafficRecord<'a> {
@@ -238,8 +237,8 @@ pub(super) fn recorded_ask(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// An ask id belongs to its first asker, who can still wait for it after a restart of the hub.
-/// A second ask with the same id would move that wait to another target.
+/// The id of an open ask belongs to its first asker, who can still wait for it after a restart of
+/// the hub. A second ask with the same id would move that wait to another target.
 fn enforce_ask_id_owner(
     state: &AppState,
     principal: &Principal,
@@ -250,7 +249,7 @@ fn enforce_ask_id_owner(
         return Ok(());
     };
     match recorded_ask(state, ask_id)? {
-        Some(ask) if ask.asker != from && !principal_owns_peer(state, id, &ask.asker)? => Err((
+        Some(ask) if ask.is_open && ask.asker != from && !principal_owns_peer(state, id, &ask.asker)? => Err((
             StatusCode::CONFLICT,
             format!("correlation_id `{ask_id}` belongs to an ask from another peer"),
         )),
@@ -441,13 +440,24 @@ pub(super) async fn peer_ask(
     let event_seq = state.event_journal.head_seq();
     let at = now_secs();
 
-    let rx = match state.liveness.register_ask(
-        correlation_id.clone(),
-        body.from.clone(),
-        body.to.clone(),
-        at,
-        timeout_ms,
-    ) {
+    let registered = {
+        // An ask from another hub has its id in the reply routes. Hold them until this ask has its
+        // own id, because `forward_peer_ask` looks at the asks of this hub under the same lock.
+        let mut inner = lock_inner(&state).map_err(map_text_err)?;
+        inner.sweep_stale_remote_replies(at);
+        if inner.pending_remote_replies.contains_key(&correlation_id) {
+            Err(RegisterAskError::DuplicateAskId)
+        } else {
+            state.liveness.register_ask(
+                correlation_id.clone(),
+                body.from.clone(),
+                body.to.clone(),
+                at,
+                timeout_ms,
+            )
+        }
+    };
+    let rx = match registered {
         Ok(rx) => rx,
         Err(RegisterAskError::DuplicateAskId) => {
             return Err((
@@ -719,23 +729,28 @@ pub(super) async fn peer_reply(
     }
 
     // 2. Check remote ask reply routes (originated from another daemon).
-    if let Some(target) = resolve_remote_reply_route(&state, &body.correlation_id)? {
+    if let Some((target, route)) = take_remote_reply_route(&state, &body.correlation_id)? {
         let envelope = ForwardEnvelope::PeerReply {
             correlation_id: body.correlation_id.clone(),
             from: body.from.clone(),
             text: body.text.clone(),
         };
-        post_forward_envelope(
+        if let Err(err) = post_forward_envelope(
             &target.endpoint,
             target.bearer_token.as_deref(),
             &envelope,
             "reply",
         )
-        .await?;
-        let latency_ms = target
-            .created_at
-            .map(|c| at.saturating_sub(c).saturating_mul(1000))
-            .unwrap_or(0);
+        .await
+        {
+            // The other hub did not take the answer, so the peer can send it again.
+            lock_inner(&state)?
+                .pending_remote_replies
+                .entry(body.correlation_id)
+                .or_insert(route);
+            return Err(err);
+        }
+        let latency_ms = at.saturating_sub(route.created_at).saturating_mul(1000);
         record_reply_activity(
             &state,
             &principal,
@@ -778,28 +793,23 @@ pub(super) async fn peer_reply(
     ))
 }
 
-fn resolve_remote_reply_route(
+/// Takes the route, so that only one answer is on its way to the other hub at a time.
+fn take_remote_reply_route(
     state: &AppState,
     correlation_id: &str,
-) -> Result<Option<RemoteTarget>, (StatusCode, String)> {
+) -> Result<Option<(RemoteTarget, RemoteReplyRoute)>, (StatusCode, String)> {
     let mut inner = lock_inner(state)?;
     let Some(route) = inner.pending_remote_replies.remove(correlation_id) else {
         return Ok(None);
     };
-    if let Some(endpoint) = route.reply_endpoint {
-        return Ok(Some(RemoteTarget {
-            endpoint,
-            bearer_token: route.reply_token,
-            created_at: Some(route.created_at),
-        }));
-    }
-    Ok(inner.peers.get(&route.reply_to_peer).and_then(|p| {
-        p.endpoint.as_ref().map(|endpoint| RemoteTarget {
+    let target = match &route.reply_endpoint {
+        Some(endpoint) => Some(RemoteTarget {
             endpoint: endpoint.clone(),
-            bearer_token: p.bearer_token.clone(),
-            created_at: Some(route.created_at),
-        })
-    }))
+            bearer_token: route.reply_token.clone(),
+        }),
+        None => inner.peers.get(&route.reply_to_peer).and_then(remote_target),
+    };
+    Ok(target.map(|target| (target, route)))
 }
 
 pub(super) async fn peer_inbox(

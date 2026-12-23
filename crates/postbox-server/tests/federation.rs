@@ -954,6 +954,87 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
     srv_b.abort();
 }
 
+/// A hub with the agents `worker`, `claude` and `relay`, and another hub behind `far@m9` and
+/// `claude@m9` that answers each forwarded message with the next status of `answers`.
+async fn hub_with_a_remote(answers: &'static [u16]) -> (axum::Router, Arc<AppState>, [String; 3]) {
+    // SAFETY: Isolated to this test binary, like in the two-daemon test above.
+    unsafe {
+        std::env::set_var("POSTBOX_ALLOW_LOCAL_FEDERATION", "1");
+    }
+    let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let remote = axum::Router::new().fallback(move || {
+        let status = answers[turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(answers.len() - 1)];
+        async move { (StatusCode::from_u16(status).unwrap(), "{}") }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, remote).await;
+    });
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store.issue_token(&Principal::Human { id: "owner".into() }, "web", 1).unwrap();
+    let tokens = ["worker", "claude", "relay"]
+        .map(|id| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap());
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+    for (token, body) in [
+        (&tokens[0], serde_json::json!({"peer":"worker@m1"})),
+        (&tokens[1], serde_json::json!({"peer":"claude@m1"})),
+        (&human, serde_json::json!({"peer":"claude@m9","endpoint":endpoint,"bearer_token":"pbx_x"})),
+        (&human, serde_json::json!({"peer":"far@m9","endpoint":endpoint,"bearer_token":"pbx_x"})),
+    ] {
+        let (status, answer) = post_json(&app, "/api/peers/register", token, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    (app, state, tokens)
+}
+
+async fn post_json(app: &axum::Router, uri: &str, token: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let request = Request::post(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    (response.status(), json_body(response).await)
+}
+
+/// Another hub can name its peer without the machine, also when a peer of this hub has that name.
+#[tokio::test]
+async fn an_answer_with_the_short_name_of_the_asked_remote_peer_reaches_the_asker() {
+    let (app, state, [worker, _, relay]) = hub_with_a_remote(&[200]).await;
+    let ask = serde_json::json!({"from":"worker@m1","to":"claude@m9","text":"ready?","correlation_id":"r1","wait":false});
+    let (status, answer) = post_json(&app, "/api/peers/ask", &worker, ask).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let reply = |from: &str| serde_json::json!({"kind":"peer_reply","correlation_id":"r1","from":from,"text":"yes"});
+    let (status, answer) = post_json(&app, "/api/federation/forward", &relay, reply("claude@m1")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the local peer was not asked: {answer}");
+    let (status, answer) = post_json(&app, "/api/federation/forward", &relay, reply("claude")).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let activity = state.store.lock().unwrap().query_activity(postbox_store::ActivityFilter::default()).unwrap();
+    let recorded = activity.items.iter().find(|row| row.kind == postbox_store::ActivityKind::Reply).unwrap();
+    assert_eq!(recorded.from_peer, "claude@m9", "the answer belongs to the peer that was asked");
+}
+
+/// The answer to another hub can fail on the way. The peer can then send it again.
+#[tokio::test]
+async fn an_answer_that_another_hub_did_not_take_can_be_sent_again() {
+    let (app, _state, [worker, _, relay]) = hub_with_a_remote(&[500, 200]).await;
+    let ask = serde_json::json!({"kind":"peer_ask","correlation_id":"r2","from":"far@m9","to":"worker@m1","text":"ready?"});
+    let (status, answer) = post_json(&app, "/api/federation/forward", &relay, ask).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    for (expected, case) in [
+        (StatusCode::BAD_GATEWAY, "the other hub fails"),
+        (StatusCode::OK, "the second try arrives"),
+        (StatusCode::NOT_FOUND, "the ask has its answer"),
+    ] {
+        let reply = serde_json::json!({"correlation_id":"r2","from":"worker@m1","text":"yes"});
+        let (status, answer) = post_json(&app, "/api/peers/reply", &worker, reply).await;
+        assert_eq!(status, expected, "{case}: {answer}");
+    }
+}
+
 #[tokio::test]
 async fn cli_smoke_help_and_doctor_against_local_daemon() {
     let bin = find_postbox_binary().expect("compiled postbox binary must exist");

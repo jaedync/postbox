@@ -23,10 +23,7 @@ pub(super) async fn federation_forward(
     Json(envelope): Json<ForwardEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let principal = require_relay_principal(&state, &headers)?;
-    if let ForwardEnvelope::PeerSend { from, .. }
-    | ForwardEnvelope::PeerAsk { from, .. }
-    | ForwardEnvelope::PeerReply { from, .. } = &envelope
-    {
+    if let ForwardEnvelope::PeerSend { from, .. } | ForwardEnvelope::PeerAsk { from, .. } = &envelope {
         enforce_foreign_sender(&state, &principal, from)?;
     }
     match envelope {
@@ -61,7 +58,7 @@ pub(super) async fn federation_forward(
             from,
             text,
         } => {
-            enforce_relayed_answer(&state, &principal, &correlation_id)?;
+            let from = relayed_answer_sender(&state, &principal, &correlation_id, from)?;
             forward_peer_reply(&state, correlation_id, from, text).await
         }
         ForwardEnvelope::ThreadHandoff {
@@ -117,17 +114,28 @@ fn enforce_foreign_sender(
 }
 
 /// Another hub answers only an ask that this hub sent to it. All other asks belong to a peer here.
-fn enforce_relayed_answer(
+/// Returns the full name of the sender: the other hub can name its peer without the machine, and a
+/// peer of this hub can have the same short name.
+fn relayed_answer_sender(
     state: &AppState,
     principal: &Principal,
     correlation_id: &str,
-) -> Result<(), (StatusCode, String)> {
-    if let Some(target) = ask_target(state, correlation_id)?
-        && lookup_remote_target(state, &target)?.is_some()
+    from: String,
+) -> Result<String, (StatusCode, String)> {
+    let remote = match ask_target(state, correlation_id)? {
+        Some(target) if lookup_remote_target(state, &target)?.is_some() => Some(target),
+        _ => None,
+    };
+    if let Some(asked) = remote.as_ref()
+        && asked.split_once('@').is_some_and(|(name, _)| name == from.trim())
     {
-        return Ok(());
+        return Ok(asked.clone());
     }
-    enforce_ask_target(state, principal, correlation_id)
+    enforce_foreign_sender(state, principal, &from)?;
+    if remote.is_none() {
+        enforce_ask_target(state, principal, correlation_id)?;
+    }
+    Ok(from)
 }
 
 async fn forward_peer_send(
@@ -186,18 +194,19 @@ async fn forward_peer_ask(
         _ => None,
     };
     // The inbox and the reply check know an ask by its id, so an id of this hub is not free.
-    if state.liveness.pending_target(&correlation_id).is_some()
-        || state.liveness.has_ended(&correlation_id)
-        || recorded_ask(state, &correlation_id)?.is_some()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("correlation_id `{correlation_id}` belongs to an ask of this hub"),
-        ));
-    }
+    let recorded = recorded_ask(state, &correlation_id)?.is_some();
     let now = now_secs();
     {
         let mut inner = lock_inner(state)?;
+        if recorded
+            || state.liveness.pending_target(&correlation_id).is_some()
+            || state.liveness.has_ended(&correlation_id)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("correlation_id `{correlation_id}` belongs to an ask of this hub"),
+            ));
+        }
         inner.sweep_stale_remote_replies(now);
         if inner.pending_remote_replies.contains_key(&correlation_id) {
             return Err((

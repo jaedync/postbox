@@ -409,6 +409,8 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityItem> {
 pub struct AskPeers {
     pub asker: String,
     pub target: Option<String>,
+    /// False after the reply or a failure.
+    pub is_open: bool,
 }
 
 #[derive(Debug)]
@@ -852,6 +854,7 @@ impl Store {
         Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| AskPeers {
             asker: row.from_peer,
             target: row.to_peer,
+            is_open: row.status == ActivityStatus::Pending,
         }))
     }
 
