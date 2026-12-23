@@ -1972,8 +1972,12 @@ async function runBulkCommand(ids, action) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
   } else if (okCount > 0) {
     const verb = action === "snooze" ? "Snoozed" : "Updated";
-    dispatch({ type: "NOTICE_INFO", text: `${verb} ${okCount} ${okCount === 1 ? "thread" : "threads"}.` });
+    dispatch({ type: lastError ? "NOTICE_ERROR" : "NOTICE_INFO", text: `${verb} ${okCount} ${okCount === 1 ? "thread" : "threads"}.${unchangedNote(targets.length - okCount, lastError)}` });
   }
+}
+
+function unchangedNote(count, error) {
+  return count ? ` ${count} did not change: ${error?.message || "The hub refused the command."}` : "";
 }
 
 async function runTrashThreads(ids) {
@@ -2025,7 +2029,8 @@ async function runTrashThreads(ids) {
   if (trashedIds.length > 0) {
     dispatch({
       type: "NOTICE_INFO",
-      text: trashedIds.length === 1 ? "Moved to Trash." : `Moved ${trashedIds.length} threads to Trash.`,
+      text: (targets.length === 1 ? "Moved to Trash." : `Moved ${trashedIds.length} ${trashedIds.length === 1 ? "thread" : "threads"} to Trash.`) +
+        unchangedNote(targets.length - trashedIds.length, lastError),
       undo: { kind: "restore_threads", ids: trashedIds },
     });
   }
@@ -2052,8 +2057,9 @@ async function runRestoreThreads(ids) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Restore failed." });
   } else if (okCount > 0) {
     dispatch({
-      type: "NOTICE_INFO",
-      text: okCount === 1 ? "Restored from Trash." : `Restored ${okCount} threads.`,
+      type: lastError ? "NOTICE_ERROR" : "NOTICE_INFO",
+      text: (targets.length === 1 ? "Restored from Trash." : `Restored ${okCount} ${okCount === 1 ? "thread" : "threads"}.`) +
+        unchangedNote(targets.length - okCount, lastError),
     });
   }
 }
@@ -2240,7 +2246,10 @@ async function refreshThreads({ withFleet = true } = {}) {
   }
 }
 
+let adminReadSequence = 0;
+
 async function loadAdminConsoleData() {
+  const sequence = ++adminReadSequence;
   adminState = { ...adminState, tag: "Loading", devicesError: null, tokensError: null };
   if (state.view.tag === "Settings") renderSettingsAdminSlots();
 
@@ -2249,6 +2258,7 @@ async function loadAdminConsoleData() {
     api.listTokens(),
     api.getAdminStatus(),
   ]);
+  if (sequence !== adminReadSequence) return;
 
   const next = {
     tag: "Loaded",
@@ -2637,7 +2647,8 @@ function renderHeader() {
   const filter = activeMailFilter(state);
   const mobileThread = state.view.tag === "Thread";
   const isStandaloneArtifact = state.view.tag === "Artifact";
-  const authGate = state.sync.tag === "AuthRequired" && state.view.tag !== "Settings";
+  const signedOut = state.sync.tag === "AuthRequired";
+  const authGate = signedOut && state.view.tag !== "Settings";
 
 
   if (dom.mobileBackBtn) {
@@ -2653,10 +2664,10 @@ function renderHeader() {
   }
 
   if (dom.headerPaletteBtn) {
-    dom.headerPaletteBtn.hidden = authGate;
+    dom.headerPaletteBtn.hidden = signedOut;
   }
   if (dom.headerSearchBtn) {
-    dom.headerSearchBtn.hidden = authGate;
+    dom.headerSearchBtn.hidden = signedOut;
   }
 
   dom.toZeroCounter.hidden = true;
@@ -3295,12 +3306,12 @@ function iconButton(label, art, run, cls = "") {
   return button;
 }
 
-async function copyText(text, done) {
+async function copyText(text, done, otherWay = "Copy the address from the address bar.") {
   try {
     await navigator.clipboard.writeText(text);
     dispatch({ type: "NOTICE_INFO", text: done });
   } catch {
-    dispatch({ type: "NOTICE_ERROR", text: "The browser did not allow the copy. Copy the address from the address bar." });
+    dispatch({ type: "NOTICE_ERROR", text: `The browser did not allow the copy. ${otherWay}` });
   }
 }
 
@@ -3330,18 +3341,21 @@ function stageMenuGroups(art) {
   }))];
 }
 
+let revisionChoice = 0;
+
 async function openRevision(art, rev) {
+  const choice = ++revisionChoice;
   try {
     const next = await loadNormalizedArtifact(art.id, rev);
+    if (choice !== revisionChoice || activeStage?.id !== art.id) return;
     if (!next) throw new Error("This revision is not available.");
-    if (activeStage?.id !== art.id) return;
     activeStage.stage.take(next);
     if (state.view.tag === "Artifact") return dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: next });
     const threadId = activeThreadOf(state)?.id;
     olderRevision = rev < (art.current_rev ?? rev) ? { threadId, artifact: next } : null;
     render();
   } catch (error) {
-    dispatch({ type: "NOTICE_ERROR", text: error?.message || "This revision is not available." });
+    if (choice === revisionChoice) dispatch({ type: "NOTICE_ERROR", text: error?.message || "This revision is not available." });
   }
 }
 
@@ -4915,17 +4929,7 @@ function renderTokensSlot(slot) {
     const actions = el("div", "minted-token-actions");
     const copyBtn = el("button", "btn btn-primary minted-copy-btn", "Copy");
     copyBtn.type = "button";
-    copyBtn.addEventListener("click", async () => {
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(mintedSecret.token);
-        }
-        copyBtn.textContent = "Copied";
-        dispatch({ type: "NOTICE_INFO", text: "Token copied to clipboard." });
-      } catch {
-        dispatch({ type: "NOTICE_ERROR", text: "Clipboard copy unavailable. Copy the token text manually." });
-      }
-    });
+    copyBtn.addEventListener("click", () => void copyText(mintedSecret.token, "Token copied.", "Select the token and copy it."));
     const dismissBtn = el("button", "btn btn-quiet", "Dismiss");
     dismissBtn.type = "button";
     dismissBtn.addEventListener("click", () => {
@@ -5081,6 +5085,94 @@ function colorSamples(resolved) {
     group.append(button);
   }
   return group;
+}
+
+function renderSessionToken() {
+  const storedToken = loadStoredToken();
+  const tokenSection = el("section", "settings-card");
+  tokenSection.append(el("h3", "section-heading", "Browser session token"));
+  tokenSection.append(
+    el(
+      "p",
+      "meta-text",
+      storedToken
+        ? "Manual bearer token saved in this browser."
+        : demoMode
+          ? "Not set."
+          : "Signed in with HttpOnly session cookie.",
+    ),
+  );
+  const tokenForm = el("form", "token-form");
+  const tokenInput = el("input", "text-input");
+  tokenInput.type = "password";
+  tokenInput.value = storedToken;
+  tokenInput.placeholder = "Paste bearer token";
+  tokenInput.autocomplete = "off";
+  tokenInput.autocapitalize = "off";
+  tokenInput.setAttribute("autocorrect", "off");
+  tokenInput.spellcheck = false;
+  tokenInput.setAttribute("aria-label", "Bearer token");
+  const saveBtn = el("button", "btn btn-secondary", "Save");
+  saveBtn.type = "submit";
+  tokenForm.append(tokenInput, saveBtn);
+  if (storedToken) {
+    const clearBtn = el("button", "btn btn-quiet", "Clear");
+    clearBtn.type = "button";
+    clearBtn.addEventListener("click", () => {
+      profilePhotos?.clear();
+      viewerReadSequence++;
+      saveStoredToken("");
+      tokenSection.replaceWith(renderSessionToken());
+      dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
+      if (!demoMode) {
+        reconnectEvents();
+        void refreshThreads();
+      }
+    });
+    tokenForm.append(clearBtn);
+  }
+  tokenForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const nextToken = tokenInput.value.trim();
+    profilePhotos?.clear();
+    viewerReadSequence++;
+    saveStoredToken(nextToken);
+    tokenSection.replaceWith(renderSessionToken());
+    dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
+    if (!demoMode) {
+      reconnectEvents();
+      void refreshThreads();
+      void loadAdminConsoleData();
+    }
+  });
+  tokenSection.append(tokenForm);
+
+  const signOutRow = el("div", "settings-signout-row");
+  signOutRow.append(el("span", "meta-text", "Browser session"));
+  const signOutBtn = el("button", "btn btn-secondary", "Sign out");
+  signOutBtn.type = "button";
+  signOutBtn.id = "settings-signout-btn";
+  signOutBtn.addEventListener("click", async () => {
+    signOutBtn.disabled = true;
+    profilePhotos?.clear();
+    viewerReadSequence++;
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session even if server logout fails.
+    }
+    saveStoredToken("");
+    dispatch({ type: "SYNC_AUTH_REQUIRED" });
+    if (demoMode) {
+      dispatch({ type: "NOTICE_INFO", text: "Signed out." });
+      signOutBtn.disabled = false;
+    } else {
+      window.location.replace("/");
+    }
+  });
+  signOutRow.append(signOutBtn);
+  tokenSection.append(signOutRow);
+  return tokenSection;
 }
 
 function renderSettingsView() {
@@ -5440,90 +5532,7 @@ function renderSettingsView() {
   wrap.append(statusSection);
 
   // 5. Session bearer token
-  const storedToken = loadStoredToken();
-  const tokenSection = el("section", "settings-card");
-  tokenSection.append(el("h3", "section-heading", "Browser session token"));
-  tokenSection.append(
-    el(
-      "p",
-      "meta-text",
-      storedToken
-        ? "Manual bearer token saved in this browser."
-        : demoMode
-          ? "Not set."
-          : "Signed in with HttpOnly session cookie.",
-    ),
-  );
-  const tokenForm = el("form", "token-form");
-  const tokenInput = el("input", "text-input");
-  tokenInput.type = "password";
-  tokenInput.value = storedToken;
-  tokenInput.placeholder = "Paste bearer token";
-  tokenInput.autocomplete = "off";
-  tokenInput.autocapitalize = "off";
-  tokenInput.setAttribute("autocorrect", "off");
-  tokenInput.spellcheck = false;
-  tokenInput.setAttribute("aria-label", "Bearer token");
-  const saveBtn = el("button", "btn btn-secondary", "Save");
-  saveBtn.type = "submit";
-  tokenForm.append(tokenInput, saveBtn);
-  if (storedToken) {
-    const clearBtn = el("button", "btn btn-quiet", "Clear");
-    clearBtn.type = "button";
-    clearBtn.addEventListener("click", () => {
-      profilePhotos?.clear();
-      viewerReadSequence++;
-      saveStoredToken("");
-      tokenInput.value = "";
-      dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
-      if (!demoMode) {
-        reconnectEvents();
-        void refreshThreads();
-      }
-    });
-    tokenForm.append(clearBtn);
-  }
-  tokenForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const nextToken = tokenInput.value.trim();
-    profilePhotos?.clear();
-    viewerReadSequence++;
-    saveStoredToken(nextToken);
-    dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
-    if (!demoMode) {
-      reconnectEvents();
-      void refreshThreads();
-      void loadAdminConsoleData();
-    }
-  });
-  tokenSection.append(tokenForm);
-
-  const signOutRow = el("div", "settings-signout-row");
-  signOutRow.append(el("span", "meta-text", "Browser session"));
-  const signOutBtn = el("button", "btn btn-secondary", "Sign out");
-  signOutBtn.type = "button";
-  signOutBtn.id = "settings-signout-btn";
-  signOutBtn.addEventListener("click", async () => {
-    signOutBtn.disabled = true;
-    profilePhotos?.clear();
-    viewerReadSequence++;
-    try {
-      await api.logout();
-    } catch {
-      // Clear local session even if server logout fails.
-    }
-    saveStoredToken("");
-    dispatch({ type: "SYNC_AUTH_REQUIRED" });
-    if (demoMode) {
-      dispatch({ type: "NOTICE_INFO", text: "Signed out." });
-      signOutBtn.disabled = false;
-    } else {
-      window.location.replace("/");
-    }
-  });
-  signOutRow.append(signOutBtn);
-  tokenSection.append(signOutRow);
-  wrap.append(tokenSection);
+  wrap.append(renderSessionToken());
 
   // 6. Keyboard shortcuts
   const keysSection = el("section", "settings-card");

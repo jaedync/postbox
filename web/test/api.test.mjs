@@ -189,6 +189,13 @@ test("submitArtifactAnswers sends expected_rev and artifact_rev, handles 409 cur
   assert.equal(conflict.server_rev, 5);
 });
 
+test("a conflict without a revision number does not get an invented one", async () => {
+  const fetchImpl = async () => makeJsonResponse(409, { error: "stale artifact_rev" });
+  const api = createApiClient({ demoMode: false, getToken: () => "tok-human", fetchImpl });
+  const conflict = await api.submitArtifactAnswers("art-form-1", { server_rev: 3, artifact_rev: 2, answers: {} });
+  assert.deepEqual(conflict, { conflict: true, server_rev: null });
+});
+
 test("demo mode submitArtifactAnswers does not fake thread approval", async () => {
   const api = createApiClient({ demoMode: true });
   const before = (await api.listThreads()).find((t) => t.id === "t-form");

@@ -12,6 +12,7 @@ import {
   classifyAgentActivityTier,
   computeLoopCopyCount,
   createCarouselState,
+  createPauseTimers,
   filterActivityByAgent,
   filterAgentThreads,
   filterLivePeers,
@@ -781,6 +782,32 @@ test("renderAgentsWorkspace renders path chips, contrast tiers, zero status dots
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test("each pause of the agent strip ends by itself after its own quiet time", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ended = [];
+  const pauses = createPauseTimers(1600, (reason) => ended.push(reason));
+  pauses.end("touch");
+  t.mock.timers.tick(1000);
+  pauses.end("wheel");
+  t.mock.timers.tick(600);
+  assert.deepEqual(ended, ["touch"], "a wheel turn must not keep the touch pause");
+  t.mock.timers.tick(500);
+  pauses.end("wheel");
+  t.mock.timers.tick(1599);
+  assert.deepEqual(ended, ["touch"], "each new wheel turn starts the quiet time again");
+  t.mock.timers.tick(1);
+  assert.deepEqual(ended, ["touch", "wheel"]);
+  pauses.end("touch");
+  pauses.end("wheel");
+  pauses.hold("touch");
+  t.mock.timers.tick(1600);
+  assert.deepEqual(ended, ["touch", "wheel", "wheel"], "a new touch holds only the touch pause");
+  pauses.end("touch");
+  pauses.dispose();
+  t.mock.timers.tick(5000);
+  assert.equal(ended.length, 3);
 });
 
 test("carousel state machine invariants hold across 500 random event sequences", () => {

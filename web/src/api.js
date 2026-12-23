@@ -2010,7 +2010,7 @@ export function createApiClient({
         const data = await res.json().catch(() => ({}));
         return {
           conflict: true,
-          server_rev: data.server_rev ?? data.current_rev ?? expectedRev + 1,
+          server_rev: data.server_rev ?? data.current_rev ?? null,
         };
       }
       if (!res.ok) {

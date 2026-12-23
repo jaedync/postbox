@@ -1329,7 +1329,7 @@ function reduceWorkspace(state, action) {
     }
 
     case "PALETTE_OPEN":
-      return state.palette.tag === "Open"
+      return state.palette.tag === "Open" || state.sync.tag === "AuthRequired"
         ? state
         : { ...state, palette: { tag: "Open" }, drawerOpen: false };
 
@@ -1337,7 +1337,7 @@ function reduceWorkspace(state, action) {
       return state.palette.tag === "Closed" ? state : { ...state, palette: { tag: "Closed" } };
 
     case "PALETTE_TOGGLE":
-      return {
+      return state.sync.tag === "AuthRequired" ? state : {
         ...state,
         palette: state.palette.tag === "Open" ? { tag: "Closed" } : { tag: "Open" },
         drawerOpen: false,
@@ -1435,6 +1435,7 @@ function reduceWorkspace(state, action) {
         viewer: null,
         topicFilter: 'all',
         drawerOpen: false,
+        palette: { tag: "Closed" },
         lastSearch: idleSearch,
         view: nextView,
         afterSend: transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" }),
@@ -1542,10 +1543,12 @@ export function mapKeyToAction(state, keyEvent) {
   const mod = Boolean(keyEvent.metaKey || keyEvent.ctrlKey);
   if (state.drawerOpen) return key === "Escape" ? { type: "DRAWER_CLOSE" } : null;
 
+  // The sign-in screen covers the topics of the last reader: no key opens or changes them.
+  if (state.sync.tag === 'AuthRequired' && key !== "Escape") return null;
+
   if (mod && !keyEvent.altKey && !keyEvent.shiftKey && String(key || "").toLowerCase() === "k") {
     return { type: "PALETTE_TOGGLE" };
   }
-
 
   if (state.palette?.tag === "Open") {
     if (key === "Escape") return { type: "PALETTE_CLOSE" };
@@ -1568,9 +1571,6 @@ export function mapKeyToAction(state, keyEvent) {
   if (key === "/") {
     return { type: "OPEN_SEARCH", query: "" };
   }
-  // The sign-in screen covers the list: no list or thread key acts behind it.
-  if (state.sync.tag === 'AuthRequired') return null;
-
 
   if (state.view.tag === "Mail") {
     const list = visibleThreads(state);

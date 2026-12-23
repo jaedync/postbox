@@ -491,6 +491,23 @@ export function computeLoopCopyCount(viewportWidth, groupWidth) {
  * Closed lifecycle state for the activity-driven live-agent carousel.
  * Phases: Fits | ActiveHold | IdleDrift | Paused | Disposed
  */
+/** One timer for each reason to pause, so that a wheel turn does not keep the pause of a touch. */
+export function createPauseTimers(delayMs, onEnd) {
+  const timers = new Map();
+  const hold = (reason) => {
+    clearTimeout(timers.get(reason));
+    timers.delete(reason);
+  };
+  const end = (reason) => {
+    hold(reason);
+    timers.set(reason, setTimeout(() => {
+      timers.delete(reason);
+      onEnd(reason);
+    }, delayMs));
+  };
+  return { hold, end, dispose: () => [...timers.keys()].forEach(hold) };
+}
+
 export function createCarouselState() {
   return Object.freeze({ phase: "Fits", reasons: Object.freeze([]) });
 }
@@ -1596,7 +1613,6 @@ function attachFleetCarousel(
   let rafId = null;
   let lastFrameTs = null;
   let lastStatTickTs = 0;
-  let interactionResumeTimer = null;
   let resizeObserver = null;
   let periodPx = 0;
   let floatOffset = Number(container._fleetCarouselOffset) || 0;
@@ -1710,28 +1726,24 @@ function attachFleetCarousel(
     ensureClones(groupWidth);
   };
 
-  const scheduleInteractionResume = (reason) => {
-    if (interactionResumeTimer) clearTimeout(interactionResumeTimer);
-    interactionResumeTimer = setTimeout(() => {
-      interactionResumeTimer = null;
-      if (cState.phase === "Disposed") return;
-      activePauseReasons.delete(reason);
-      if (periodPx > 0) {
-        floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
-        stripWrap.scrollLeft = floatOffset;
-        container._fleetCarouselOffset = floatOffset;
-      }
-      lastFrameTs = null;
-      const nowSecs = Math.floor(Date.now() / 1000);
-      cState = transitionCarouselState(cState, {
-        type: "RESUME",
-        reason,
-        allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
-        reducedMotion: prefersReducedMotion(),
-      });
-      stripWrap.dataset.carouselPhase = cState.phase;
-    }, CAROUSEL_INTERACTION_RESUME_MS);
-  };
+  const interactionPauses = createPauseTimers(CAROUSEL_INTERACTION_RESUME_MS, (reason) => {
+    if (cState.phase === "Disposed") return;
+    activePauseReasons.delete(reason);
+    if (periodPx > 0) {
+      floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
+      stripWrap.scrollLeft = floatOffset;
+      container._fleetCarouselOffset = floatOffset;
+    }
+    lastFrameTs = null;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    cState = transitionCarouselState(cState, {
+      type: "RESUME",
+      reason,
+      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
+      reducedMotion: prefersReducedMotion(),
+    });
+    stripWrap.dataset.carouselPhase = cState.phase;
+  });
 
   const onPointerEnter = (ev) => {
     if (ev?.pointerType === "touch") return;
@@ -1777,22 +1789,19 @@ function attachFleetCarousel(
     stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onTouchStart = () => {
-    if (interactionResumeTimer) {
-      clearTimeout(interactionResumeTimer);
-      interactionResumeTimer = null;
-    }
+    interactionPauses.hold("touch");
     activePauseReasons.add("touch");
     cState = transitionCarouselState(cState, { type: "PAUSE", reason: "touch" });
     stripWrap.dataset.carouselPhase = cState.phase;
   };
   const onTouchEnd = () => {
-    scheduleInteractionResume("touch");
+    interactionPauses.end("touch");
   };
   const onWheel = () => {
     activePauseReasons.add("wheel");
     cState = transitionCarouselState(cState, { type: "PAUSE", reason: "wheel" });
     stripWrap.dataset.carouselPhase = cState.phase;
-    scheduleInteractionResume("wheel");
+    interactionPauses.end("wheel");
   };
   const onScroll = () => {
     if (periodPx <= 0 || cState.phase !== "Paused") return;
@@ -1828,10 +1837,7 @@ function attachFleetCarousel(
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-    if (interactionResumeTimer) {
-      clearTimeout(interactionResumeTimer);
-      interactionResumeTimer = null;
-    }
+    interactionPauses.dispose();
     if (resizeObserver) {
       resizeObserver.disconnect();
       resizeObserver = null;

@@ -834,6 +834,12 @@ test('a standalone report, a new sign-in or the sign-in screen does not choose a
   for (const action of [{ type: 'MOVE_SELECTION', delta: 1 }, { type: 'SELECT_THREAD', id: 't-1' }, { type: 'READER_CHOSE', id: 't-1' }]) {
     assert.equal(chosenThreadId(reduce(signedOut, action)), null, action.type);
   }
+  // Search and the command palette show topics, so they stay closed too.
+  assert.equal(mapKeyToAction(signedOut, { key: '/' }), null);
+  for (const inEditable of [false, true]) assert.equal(mapKeyToAction(signedOut, { key: 'k', metaKey: true, inEditable }), null);
+  for (const type of ['PALETTE_OPEN', 'PALETTE_TOGGLE']) assert.equal(reduce(signedOut, { type }).palette.tag, 'Closed', type);
+  assert.equal(reduce(reduce(acting, { type: 'PALETTE_OPEN' }), { type: 'SYNC_AUTH_REQUIRED' }).palette.tag, 'Closed');
+  assert.deepEqual(mapKeyToAction(signedOut, { key: 'Escape' }), { type: 'CLOSE_OR_BACK' });
 });
 
 test('a change of the signed-in person clears the choice and an opened link; the first viewer load does not', () => {
