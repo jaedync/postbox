@@ -121,6 +121,7 @@ impl LocalBroker {
 
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
+    pub read_pool: Option<Arc<postbox_store::StoreReadPool>>,
     pub(crate) broker: AsyncMutex<LocalBroker>,
     reply_order: AsyncMutex<()>,
     pub(crate) events: broadcast::Sender<HubEvent>,
@@ -214,16 +215,28 @@ impl AppState {
         store.on_poster_link(move |id, rev, sha256| {
             artifact_files::view::poster_link(&signer, id, rev, sha256)
         });
+        let federation = federation::FederationState::new();
+        let token_cache = federation.token_cache();
+        store.on_token_revoked(move || token_cache.invalidate_all());
+        let read_pool = match store.open_read_pool(postbox_store::DEFAULT_READ_POOL_SIZE) {
+            Ok(Some(pool)) => Some(Arc::new(pool)),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to open WAL read-only pool; falling back to writer store");
+                None
+            }
+        };
         let store = Arc::new(Mutex::new(store));
         let event_journal = events::EventJournal::from_store(Arc::clone(&store), initial_head_seq);
         let (events, _) = broadcast::channel(512);
         Arc::new(Self {
             store,
+            read_pool,
             broker: AsyncMutex::new(LocalBroker::new()),
             reply_order: AsyncMutex::new(()),
             events,
             event_journal,
-            federation: federation::FederationState::new(),
+            federation,
             liveness: liveness::LivenessEngine::new(),
             password_limiter: password_auth::LoginRateLimiter::new(),
             paintings_dir,
@@ -240,6 +253,95 @@ impl AppState {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<HubEvent> {
         self.events.subscribe()
+    }
+
+    /// Return `true` when this instance has an active bounded WAL read-only connection pool.
+    pub fn has_read_pool(&self) -> bool {
+        self.read_pool.is_some()
+    }
+
+    /// Execute a read-only `Store` closure off Tokio worker threads using the bounded WAL RO pool.
+    /// For in-memory databases (`read_pool == None`), runs directly against the RAM-backed store.
+    pub(crate) async fn run_read<T, E, F>(
+        &self,
+        on_internal: fn(&'static str) -> E,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        F: FnOnce(&Store) -> Result<T, E> + Send + 'static,
+    {
+        if let Some(pool) = self.read_pool.clone() {
+            tokio::task::spawn_blocking(move || {
+                let ro = pool.checkout();
+                f(&ro)
+            })
+            .await
+            .map_err(|_| on_internal("blocking read task failed"))?
+        } else {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| on_internal("lock poisoned"))?;
+            f(&guard)
+        }
+    }
+
+    /// Resolve auth for middleware without locking SQLite on cache hits and without stalling Tokio
+    /// workers on cache misses.
+    pub(crate) async fn resolve_auth_async(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<federation::AuthContext, StatusCode> {
+        let Some(token) = federation::extract_credential_token(headers)? else {
+            return Ok(federation::AuthContext::Public);
+        };
+        let cache = self.federation.token_cache();
+        if let Some(cached) = cache.get(&token) {
+            return federation::FederationState::auth_context_from_token(cached);
+        }
+        let gen_before = cache.generation();
+        let tok_for_db = token.clone();
+        let tok = self
+            .run_read(
+                |_| StatusCode::INTERNAL_SERVER_ERROR,
+                move |store| {
+                    store
+                        .authenticate_scoped(&tok_for_db)
+                        .map_err(|_| StatusCode::UNAUTHORIZED)
+                },
+            )
+            .await?;
+        cache.insert_if_fresh(&token, tok.clone(), gen_before);
+        federation::FederationState::auth_context_from_token(tok)
+    }
+
+    /// Async counterpart of [`FederationState::resolve_auth_or_ticket`] for middleware.
+    pub(crate) async fn resolve_auth_or_ticket_async(
+        &self,
+        headers: &HeaderMap,
+        ticket: Option<&str>,
+        now: u64,
+    ) -> Result<federation::AuthContext, StatusCode> {
+        if headers.contains_key(axum::http::header::AUTHORIZATION) {
+            return self.resolve_auth_async(headers).await;
+        }
+        if let Some(t) = ticket {
+            match self.federation.resolve_event_ticket(t, now) {
+                Ok(ctx) => return Ok(ctx),
+                Err(StatusCode::UNAUTHORIZED)
+                    if federation::extract_session_cookie(headers).is_some() =>
+                {
+                    return self.resolve_auth_async(headers).await;
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        if federation::extract_session_cookie(headers).is_some() {
+            return self.resolve_auth_async(headers).await;
+        }
+        Ok(federation::AuthContext::Public)
     }
 
     /// Resolve a peer's handle without ever holding `federation.inner` while locking `store`.
@@ -783,14 +885,25 @@ async fn list_threads(
         .federation
         .resolve_auth_with(&state.store, &headers, cached.as_ref())
         .map_err(|status| (status, "unauthorized".into()))?;
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let mut threads = store.list_threads(q.phase.as_deref()).map_err(map_store_err)?;
-    if let federation::AuthContext::Scoped { scope: federation::TokenScope::Human, principal_id } = viewer {
-        store.load_human_state(&principal_id, &mut threads).map_err(map_store_err)?;
-    }
+    let phase = q.phase;
+    let threads = state
+        .run_read(
+            |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+            move |store| {
+                let mut threads = store.list_threads(phase.as_deref()).map_err(map_store_err)?;
+                if let federation::AuthContext::Scoped {
+                    scope: federation::TokenScope::Human,
+                    principal_id,
+                } = viewer
+                {
+                    store
+                        .load_human_state(&principal_id, &mut threads)
+                        .map_err(map_store_err)?;
+                }
+                Ok(threads)
+            },
+        )
+        .await?;
     Ok(Json(threads))
 }
 
@@ -1238,51 +1351,60 @@ async fn post_message(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    // The journal reacquires the store lock. Serialize replies across that gap
-    // so another writer cannot publish first or sample an earlier timestamp.
+    // Serialize reply commits so another writer cannot publish first or sample an earlier timestamp.
     let order = state.reply_order.lock().await;
     let at = now_secs();
-    let (msg, delivery_update) = {
-        let mut store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        if let Principal::Agent { ref id } = effective
-            && preferred_name.is_some()
-        {
-            store
-                .upsert_agent_handle(id, preferred_name.as_deref(), at)
-                .map_err(map_store_err)?;
-        }
-        let msg = store
-            .append_message(&id, &effective, &body.kind, &body.body, at)
-            .map_err(map_store_err)?;
-        let delivery_update = if let Principal::Agent { ref id } = effective {
-            let _ = store.record_principal_activity(id, at);
-            store
-                .mark_delivery_picked_up(&msg.thread_id, &msg.author, &msg.author_handle, at)
-                .map_err(map_store_err)?
-        } else {
-            None
-        };
-        (msg, delivery_update)
-    };
+    let state_c = Arc::clone(&state);
+    let tid = id.clone();
+    let msg_kind = body.kind;
+    let msg_body = body.body;
+    let effective_c = effective.clone();
+    let ((msg, delivery_update), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+        state_c
+            .event_journal
+            .commit_with_events(at, move |store| -> Result<_, (StatusCode, String)> {
+                if let Principal::Agent { ref id } = effective_c
+                    && preferred_name.is_some()
+                {
+                    store
+                        .upsert_agent_handle(id, preferred_name.as_deref(), at)
+                        .map_err(map_store_err)?;
+                }
+                let msg = store
+                    .append_message(&tid, &effective_c, &msg_kind, &msg_body, at)
+                    .map_err(map_store_err)?;
+                let delivery_update = if let Principal::Agent { ref id } = effective_c {
+                    let _ = store.record_principal_activity(id, at);
+                    store
+                        .mark_delivery_picked_up(&msg.thread_id, &msg.author, &msg.author_handle, at)
+                        .map_err(map_store_err)?
+                } else {
+                    None
+                };
+                let mut kinds = Vec::with_capacity(2);
+                kinds.push(events::ResponseEventKind::thread_reply(&msg, None, false));
+                if let Some(ref delivery) = delivery_update {
+                    kinds.push(events::ResponseEventKind::DeliveryUpdated {
+                        thread_id: tid.clone(),
+                        artifact_id: delivery.artifact_id.clone(),
+                        delivery: delivery.clone(),
+                    });
+                }
+                Ok(((msg, delivery_update), kinds))
+            })
+            .map_err(map_store_err)?
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "blocking write task failed".into()))??;
+    drop(order);
+    let ev_seq = events
+        .first()
+        .map(|ev| ev.seq)
+        .unwrap_or_else(|| state.event_journal.head_seq());
     if let Principal::Agent { ref id } = principal {
         state.sync_registered_peer_handle(peer_header.as_deref(), id, &msg.author_handle, at);
     }
-    let ev = state.event_journal.publish(
-        events::ResponseEventKind::thread_reply(&msg, None, false), at,
-    );
-    drop(order);
-    if let Some(delivery) = delivery_update {
-        state.event_journal.publish(
-            events::ResponseEventKind::DeliveryUpdated {
-                thread_id: id.clone(),
-                artifact_id: delivery.artifact_id.clone(),
-                delivery,
-            },
-            at,
-        );
+    if delivery_update.is_some() {
         let _ = state.events.send(HubEvent {
             kind: "thread_updated".into(),
             thread_id: Some(id),
@@ -1303,7 +1425,7 @@ async fn post_message(
         StatusCode::CREATED,
         Json(PostedMessage {
             message: msg,
-            event_seq: ev.seq,
+            event_seq: ev_seq,
             notify_peer: None,
             delivery_id: None,
         }),
@@ -1344,21 +1466,34 @@ async fn list_messages(
         _ => (None, None),
     };
     let at = now_secs();
-    let (messages, activity_handle) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let messages = store
-            .list_messages_enriched(&id, viewer_pid.as_deref())
-            .map_err(map_store_err)?;
-        let activity_handle = if let Some(ref pid) = agent_pid {
-            let _ = store.record_principal_activity(pid, at);
-            store.lookup_handle(pid).ok().flatten()
-        } else {
-            None
-        };
-        (messages, activity_handle)
+    let tid = id.clone();
+    let (messages, activity_handle) = if let Some(pid) = agent_pid.clone() {
+        let store_mutex = Arc::clone(&state.store);
+        tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+            let store = store_mutex
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+            let messages = store
+                .list_messages_enriched(&tid, viewer_pid.as_deref())
+                .map_err(map_store_err)?;
+            let _ = store.record_principal_activity(&pid, at);
+            let activity_handle = store.lookup_handle(&pid).ok().flatten();
+            Ok((messages, activity_handle))
+        })
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "blocking task failed".into()))??
+    } else {
+        let messages = state
+            .run_read(
+                |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+                move |store| {
+                    store
+                        .list_messages_enriched(&tid, viewer_pid.as_deref())
+                        .map_err(map_store_err)
+                },
+            )
+            .await?;
+        (messages, None)
     };
     if agent_pid.is_some() {
         state.broadcast_peer_activity_for(Some(id), activity_handle, at);
@@ -1376,14 +1511,24 @@ async fn thread_summary(
         .federation
         .resolve_auth_with(&state.store, &headers, cached.as_ref())
         .map_err(|status| (status, "unauthorized".into()))?;
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let mut thread = store.get_thread(&id).map_err(map_store_err)?;
-    if let federation::AuthContext::Scoped { scope: federation::TokenScope::Human, principal_id } = viewer {
-        store.load_human_state(&principal_id, std::slice::from_mut(&mut thread)).map_err(map_store_err)?;
-    }
+    let thread = state
+        .run_read(
+            |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+            move |store| {
+                let mut thread = store.get_thread(&id).map_err(map_store_err)?;
+                if let federation::AuthContext::Scoped {
+                    scope: federation::TokenScope::Human,
+                    principal_id,
+                } = viewer
+                {
+                    store
+                        .load_human_state(&principal_id, std::slice::from_mut(&mut thread))
+                        .map_err(map_store_err)?;
+                }
+                Ok(thread)
+            },
+        )
+        .await?;
     Ok(Json(thread))
 }
 
@@ -1391,14 +1536,15 @@ async fn search_threads(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<SearchHit>>, (StatusCode, String)> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store
-        .search(&q.q, q.limit.unwrap_or(20).min(100))
-        .map(Json)
-        .map_err(map_store_err)
+    let query = q.q;
+    let limit = q.limit.unwrap_or(20).min(100);
+    let hits = state
+        .run_read(
+            |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+            move |store| store.search(&query, limit).map_err(map_store_err),
+        )
+        .await?;
+    Ok(Json(hits))
 }
 
 async fn rpc_http(

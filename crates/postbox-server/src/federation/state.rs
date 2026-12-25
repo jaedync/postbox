@@ -1,11 +1,90 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::{header, HeaderMap, StatusCode};
 use postbox_core::Principal;
-use postbox_store::Store;
+use postbox_store::{Store, StoredToken};
+use sha2::{Digest, Sha256};
+
+const MAX_TOKEN_CACHE_ENTRIES: usize = 1024;
+
+fn hash_token_bytes(raw: &str) -> [u8; 32] {
+    Sha256::digest(raw.as_bytes()).into()
+}
+
+/// Generation-guarded in-memory cache of active bearer/cookie tokens keyed by SHA-256 digest.
+/// Any revocation increments `generation` under the write lock and clears all entries so a
+/// concurrent DB read started before revocation can never re-populate a revoked token.
+pub(crate) struct TokenAuthCache {
+    generation: AtomicU64,
+    entries: RwLock<HashMap<[u8; 32], StoredToken>>,
+}
+
+impl TokenAuthCache {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn get(&self, raw_token: &str) -> Option<StoredToken> {
+        let key = hash_token_bytes(raw_token);
+        let guard = self
+            .entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(&key).cloned()
+    }
+
+    pub(crate) fn insert_if_fresh(&self, raw_token: &str, tok: StoredToken, expected_gen: u64) {
+        let key = hash_token_bytes(raw_token);
+        let mut guard = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        if guard.len() >= MAX_TOKEN_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, tok);
+    }
+
+    pub(crate) fn invalidate_all(&self) {
+        let mut guard = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard.clear();
+    }
+}
+
+/// Extract a bearer token or `postbox_session` cookie. Returns `Err(401)` for malformed/empty
+/// `Authorization` headers and `Ok(None)` when neither credential is present.
+pub(crate) fn extract_credential_token(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
+    if let Some(raw_header) = headers.get(header::AUTHORIZATION) {
+        let header_str = raw_header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let tok = header_str
+            .strip_prefix("Bearer ")
+            .or_else(|| header_str.strip_prefix("bearer "))
+            .unwrap_or(header_str)
+            .trim();
+        if tok.is_empty() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        return Ok(Some(tok.to_string()));
+    }
+    Ok(extract_session_cookie(headers))
+}
 
 pub const SESSION_COOKIE_NAME: &str = "postbox_session";
 
@@ -117,6 +196,7 @@ pub struct FederationState {
     pub(super) inner: Mutex<FederationInner>,
     pub(super) sessions: Mutex<super::history::Tracker>,
     allow_local_federation: AtomicBool,
+    token_cache: Arc<TokenAuthCache>,
 }
 
 impl Default for FederationState {
@@ -131,7 +211,21 @@ impl FederationState {
             inner: Mutex::new(FederationInner::new()),
             sessions: Mutex::default(),
             allow_local_federation: AtomicBool::new(false),
+            token_cache: Arc::new(TokenAuthCache::new()),
         }
+    }
+
+    pub(crate) fn token_cache(&self) -> Arc<TokenAuthCache> {
+        Arc::clone(&self.token_cache)
+    }
+
+    /// Convert a verified [`StoredToken`] into its [`AuthContext`].
+    pub(crate) fn auth_context_from_token(rec: StoredToken) -> Result<AuthContext, StatusCode> {
+        let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Ok(AuthContext::Scoped {
+            scope,
+            principal_id: rec.principal_id,
+        })
     }
 
     /// Enable or disable loopback/private federation targets on this instance without mutating
@@ -328,30 +422,24 @@ impl FederationState {
         store_mutex: &Mutex<Store>,
         headers: &HeaderMap,
     ) -> Result<Option<postbox_store::StoredToken>, StatusCode> {
-        let token: String = if let Some(raw_header) = headers.get(header::AUTHORIZATION) {
-            let header_str = raw_header.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
-            let tok = header_str
-                .strip_prefix("Bearer ")
-                .or_else(|| header_str.strip_prefix("bearer "))
-                .unwrap_or(header_str)
-                .trim();
-            if tok.is_empty() {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
-            tok.to_string()
-        } else if let Some(cookie_tok) = extract_session_cookie(headers) {
-            cookie_tok
-        } else {
+        let Some(token) = extract_credential_token(headers)? else {
             return Ok(None);
         };
-
-        let store = store_mutex
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        store
-            .authenticate_scoped(&token)
-            .map(Some)
-            .map_err(|_| StatusCode::UNAUTHORIZED)
+        if let Some(cached) = self.token_cache.get(&token) {
+            return Ok(Some(cached));
+        }
+        let gen_before = self.token_cache.generation();
+        let tok = {
+            let store = store_mutex
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            store
+                .authenticate_scoped(&token)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?
+        };
+        self.token_cache
+            .insert_if_fresh(&token, tok.clone(), gen_before);
+        Ok(Some(tok))
     }
 
     /// Mint a short-lived SSE / `/api/wait` ticket bound to an authenticated principal.

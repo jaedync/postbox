@@ -795,15 +795,20 @@ impl AppState {
 
         self.last_handle_sweep_at.fetch_max(now, Ordering::Relaxed);
 
-        let Ok(store) = self.store.lock() else {
-            return 0;
-        };
-        match store.prune_unreferenced_ephemeral_handles(
-            &active_principals,
-            PEER_PRUNE_AFTER_SECS,
-            now,
-        ) {
-            Ok(pruned) => {
+        let store_mutex = std::sync::Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || {
+            let Ok(store) = store_mutex.lock() else {
+                return Ok(0);
+            };
+            store.prune_unreferenced_ephemeral_handles(
+                &active_principals,
+                PEER_PRUNE_AFTER_SECS,
+                now,
+            )
+        })
+        .await
+        {
+            Ok(Ok(pruned)) => {
                 if pruned > 0 {
                     tracing::info!(
                         pruned,
@@ -812,8 +817,12 @@ impl AppState {
                 }
                 pruned
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!("periodic ephemeral handle prune failed: {e}");
+                0
+            }
+            Err(e) => {
+                tracing::warn!("periodic ephemeral handle prune task failed: {e}");
                 0
             }
         }

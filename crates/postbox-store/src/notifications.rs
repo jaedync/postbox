@@ -138,7 +138,7 @@ impl Store {
         )? {
             return Err(StoreError::ThreadNotFound(thread.into()));
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT n.message_id, n.delivery_id, n.notify_peer, n.requested_at, n.picked_up_at
              FROM messages m JOIN forum_notifications n ON n.message_id=m.id
              WHERE m.thread_id=?1 AND m.via='human' AND m.author=?2

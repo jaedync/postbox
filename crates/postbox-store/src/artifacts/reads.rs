@@ -24,7 +24,7 @@ impl Store {
         rows: &mut [ThreadSummary],
     ) -> Result<(), StoreError> {
         self.load_follows(viewer, rows)?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT artifact_id, MAX(artifact_rev) FROM artifact_reads
              WHERE principal_id IN ('', ?1) GROUP BY artifact_id",
         )?;

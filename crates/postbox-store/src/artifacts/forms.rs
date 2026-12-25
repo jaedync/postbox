@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use postbox_artifacts::form::{check_server_rev, require_human_principal, FormSchema};
 use postbox_artifacts::{ArtifactError, ArtifactKind};
 use postbox_core::Principal;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 
 use crate::Store;
 
@@ -81,9 +81,7 @@ impl Store {
             feedback,
             allow_partial,
         } = input;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
 
         let row: Option<(String, i64, i64, Option<String>)> = tx
             .query_row(
@@ -183,7 +181,7 @@ impl Store {
              JOIN artifact_revisions r ON r.artifact_id = a.artifact_id AND r.rev = a.artifact_rev
              WHERE a.artifact_id = ?1 AND r.private = 0 ORDER BY a.id ASC"
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let answers = stmt
             .query_map(params![artifact_id], StoredFormAnswer::from_row)?
             .collect::<Result<Vec<_>, _>>()?;

@@ -5,13 +5,15 @@
 //! provenance (`via: human | agent | public`), and FTS5 search synchronization.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use postbox_core::{
     apply, Command, Config, Principal, SubMode, Target, ThreadRecord, ThreadState,
     TransitionError, TransitionOutcome,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -24,9 +26,11 @@ pub mod delivery;
 pub mod forum;
 pub mod notifications;
 pub mod profile_photos;
+pub mod read_pool;
 pub mod session_history;
 pub mod trash;
 
+pub use read_pool::{ReadStoreGuard, StoreReadPool, DEFAULT_READ_POOL_SIZE};
 pub use rusqlite;
 pub use activity::{
     canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
@@ -57,6 +61,7 @@ const SCHEMA: &str = r#"
 PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS tokens (
     id TEXT PRIMARY KEY,
@@ -344,11 +349,55 @@ pub enum ReplayPurge<'a> {
 }
 
 type ReplayPurgeHandler = Box<dyn Fn(ReplayPurge<'_>) + Send>;
+type TokenRevokedHandler = Arc<dyn Fn() + Send + Sync>;
+
+/// Unified write handle that opens `BEGIN IMMEDIATE` when standalone or a `SAVEPOINT`
+/// when already executing inside [`Store::with_immediate_tx`].
+pub(crate) enum WriteTx<'a> {
+    Immediate(rusqlite::Transaction<'a>),
+    Savepoint(rusqlite::Savepoint<'a>),
+}
+
+impl Deref for WriteTx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Immediate(tx) => tx,
+            Self::Savepoint(sp) => sp,
+        }
+    }
+}
+
+impl WriteTx<'_> {
+    pub(crate) fn commit(self) -> rusqlite::Result<()> {
+        match self {
+            Self::Immediate(tx) => tx.commit(),
+            Self::Savepoint(sp) => sp.commit(),
+        }
+    }
+}
+
+struct ImmediateTxGuard<'a> {
+    store: &'a mut Store,
+    committed: bool,
+}
+
+impl Drop for ImmediateTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.store.conn.execute_batch("ROLLBACK");
+            self.store.in_tx = false;
+        }
+    }
+}
 
 pub struct Store {
     conn: Connection,
     cfg: Config,
+    in_tx: bool,
     on_purge: Option<ReplayPurgeHandler>,
+    on_token_revoked: Option<TokenRevokedHandler>,
     poster_link: Option<artifacts::PosterLink>,
 }
 
@@ -625,7 +674,34 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
-        Ok(Self { conn, cfg, on_purge: None, poster_link: None })
+        Ok(Self {
+            conn,
+            cfg,
+            in_tx: false,
+            on_purge: None,
+            on_token_revoked: None,
+            poster_link: None,
+        })
+    }
+
+    /// Open a read-only WAL connection (`SQLITE_OPEN_READ_ONLY`, `query_only = ON`, `busy_timeout = 5000`).
+    /// Never runs migrations or opens write transactions.
+    pub fn open_read_only(path: impl AsRef<Path>, cfg: Config) -> Result<Self, StoreError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        Ok(Self {
+            conn,
+            cfg,
+            in_tx: false,
+            on_purge: None,
+            on_token_revoked: None,
+            poster_link: None,
+        })
     }
 
     pub fn open_in_memory(cfg: Config) -> Result<Self, StoreError> {
@@ -645,11 +721,121 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
-        Ok(Self { conn, cfg, on_purge: None, poster_link: None })
+        Ok(Self {
+            conn,
+            cfg,
+            in_tx: false,
+            on_purge: None,
+            on_token_revoked: None,
+            poster_link: None,
+        })
+    }
+
+    /// File path of the underlying SQLite database, or `None` for an in-memory store.
+    pub fn db_path(&self) -> Option<PathBuf> {
+        self.conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Open a bounded WAL read-only connection pool sharing this database file and poster signer.
+    /// Returns `Ok(None)` for in-memory stores.
+    pub fn open_read_pool(&self, size: usize) -> Result<Option<StoreReadPool>, StoreError> {
+        let Some(path) = self.db_path() else {
+            return Ok(None);
+        };
+        StoreReadPool::open(&path, self.cfg, size, self.poster_link.clone()).map(Some)
     }
 
     pub fn on_replay_purge(&mut self, handler: impl Fn(ReplayPurge<'_>) + Send + 'static) {
         self.on_purge = Some(Box::new(handler));
+    }
+
+    /// Register a callback invoked synchronously whenever any token is revoked.
+    pub fn on_token_revoked(&mut self, handler: impl Fn() + Send + Sync + 'static) {
+        self.on_token_revoked = Some(Arc::new(handler));
+    }
+
+    fn notify_token_revoked(&self) {
+        if let Some(ref handler) = self.on_token_revoked {
+            handler();
+        }
+    }
+
+    /// Return `true` when SQLite is in autocommit mode (no active transaction on this connection).
+    pub fn is_autocommit(&self) -> bool {
+        self.conn.is_autocommit()
+    }
+
+    /// Query `(PRAGMA synchronous, PRAGMA temp_store)` for durability and configuration verification.
+    pub fn pragma_synchronous_and_temp_store(&self) -> Result<(i64, i64), StoreError> {
+        let sync: i64 = self.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+        let temp: i64 = self.conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+        Ok((sync, temp))
+    }
+
+    /// Query `(PRAGMA query_only, PRAGMA busy_timeout, PRAGMA temp_store)` on this connection.
+    pub fn pragma_read_only_settings(&self) -> Result<(i64, i64, i64), StoreError> {
+        let qo: i64 = self.conn.query_row("PRAGMA query_only", [], |r| r.get(0))?;
+        let bt: i64 = self.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        let ts: i64 = self.conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+        Ok((qo, bt, ts))
+    }
+
+    /// Execute `f` inside one `BEGIN IMMEDIATE` transaction so multi-step handlers commit with a
+    /// single WAL fsync while preserving `PRAGMA synchronous = FULL` durability.
+    /// Nested calls join the enclosing transaction via a SQLite savepoint.
+    pub fn with_immediate_tx<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        if self.in_tx {
+            self.conn.execute_batch("SAVEPOINT postbox_nested_tx")?;
+            match f(self) {
+                Ok(val) => {
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT postbox_nested_tx")?;
+                    return Ok(val);
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT postbox_nested_tx; RELEASE SAVEPOINT postbox_nested_tx",
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        self.in_tx = true;
+        let guard = ImmediateTxGuard {
+            store: self,
+            committed: false,
+        };
+        let result = f(guard.store);
+        match result {
+            Ok(val) => {
+                guard.store.conn.execute_batch("COMMIT")?;
+                let mut guard = guard;
+                guard.committed = true;
+                guard.store.in_tx = false;
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn begin_write(&mut self) -> rusqlite::Result<WriteTx<'_>> {
+        if self.in_tx {
+            self.conn.savepoint().map(WriteTx::Savepoint)
+        } else {
+            self.conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map(WriteTx::Immediate)
+        }
     }
 
     pub fn config(&self) -> Config {
@@ -709,16 +895,14 @@ impl Store {
         keep_from: u64,
         traffic: Option<(&str, PeerActivity<'_>)>,
     ) -> Result<bool, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let visible = Self::persist_publication_on_tx(&tx, seq, at, event_json, keep_from, traffic)?;
         tx.commit()?;
         Ok(visible)
     }
 
     fn persist_publication_on_tx(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Connection,
         seq: u64,
         at: u64,
         event_json: &str,
@@ -800,7 +984,7 @@ impl Store {
     ) -> Result<Vec<String>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT event_json FROM event_replay ORDER BY seq DESC LIMIT ?1")?;
+            .prepare_cached("SELECT event_json FROM event_replay ORDER BY seq DESC LIMIT ?1")?;
         let mut rows = stmt.query(params![capacity])?;
         let mut left = max_bytes;
         let mut events = Vec::new();
@@ -870,26 +1054,24 @@ impl Store {
     /// Resolve a bearer token into its durable scoped token record, failing closed if unknown or revoked.
     pub fn authenticate_scoped(&self, raw_token: &str) -> Result<StoredToken, StoreError> {
         let hash = hash_secret(raw_token);
-        let row: Option<StoredToken> = self
-            .conn
-            .query_row(
-                "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
-                 FROM tokens t
-                 LEFT JOIN handles h ON h.principal_id = t.principal_id
-                 WHERE t.hash = ?1",
-                params![hash],
-                |r| {
-                    Ok(StoredToken {
-                        id: r.get(0)?,
-                        scope: r.get(1)?,
-                        principal_id: r.get(2)?,
-                        handle: r.get(3)?,
-                        label: r.get(4)?,
-                        created_at: r.get::<_, i64>(5)? as u64,
-                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                    })
-                },
-            )
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+             FROM tokens t
+             LEFT JOIN handles h ON h.principal_id = t.principal_id
+             WHERE t.hash = ?1",
+        )?;
+        let row: Option<StoredToken> = stmt
+            .query_row(params![hash], |r| {
+                Ok(StoredToken {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    principal_id: r.get(2)?,
+                    handle: r.get(3)?,
+                    label: r.get(4)?,
+                    created_at: r.get::<_, i64>(5)? as u64,
+                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                })
+            })
             .optional()?;
         match row {
             Some(tok) if tok.revoked_at.is_none() => Ok(tok),
@@ -913,7 +1095,7 @@ impl Store {
 
     /// List all token metadata stored in SQLite (never returns hashes or plaintext secrets).
     pub fn list_tokens(&self) -> Result<Vec<StoredToken>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
              FROM tokens t
              LEFT JOIN handles h ON h.principal_id = t.principal_id
@@ -969,6 +1151,7 @@ impl Store {
             params![now as i64, id],
         )?;
         tx.commit()?;
+        self.notify_token_revoked();
         tok.revoked_at = Some(now);
         Ok(tok)
     }
@@ -998,6 +1181,9 @@ impl Store {
                 params![now as i64],
             )?,
         };
+        if changed > 0 {
+            self.notify_token_revoked();
+        }
         Ok(changed)
     }
 
@@ -1016,6 +1202,9 @@ impl Store {
             "UPDATE tokens SET revoked_at = ?1 WHERE hash = ?2 AND revoked_at IS NULL",
             params![now as i64, hash],
         )?;
+        if changed > 0 {
+            self.notify_token_revoked();
+        }
         Ok(changed > 0)
     }
 
@@ -1131,9 +1320,8 @@ impl Store {
         actor: &Principal,
         now: u64,
     ) -> Result<TransitionOutcome, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cfg = self.cfg;
+        let tx = self.begin_write()?;
         let raw: Option<String> = tx
             .query_row(
                 "SELECT state_json FROM threads WHERE id = ?1 AND trashed_at IS NULL",
@@ -1146,10 +1334,10 @@ impl Store {
 
         // Always advance clock forward monotonically before applying command if `now > current.clock`.
         if now > current.clock && !matches!(cmd, Command::Tick { .. }) {
-            current = apply(&current, &Command::Tick { now }, self.cfg)?.next;
+            current = apply(&current, &Command::Tick { now }, cfg)?.next;
         }
 
-        let outcome = apply(&current, cmd, self.cfg)?;
+        let outcome = apply(&current, cmd, cfg)?;
         if matches!(cmd, Command::AgentAskHuman { .. }) {
             // A new gate gets a new decision scope (old answers cannot decide it).
             delivery::open_approval_scope(&tx, thread_id)?;
@@ -1187,16 +1375,14 @@ impl Store {
         body: &str,
         now: u64,
     ) -> Result<StoredMessage, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let message = Self::append_message_on_tx(&tx, thread_id, principal, kind, body, now)?;
         tx.commit()?;
         Ok(message)
     }
 
     fn append_message_on_tx(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Connection,
         thread_id: &str,
         principal: &Principal,
         kind: &str,
@@ -1261,7 +1447,7 @@ impl Store {
         if exists.is_none() {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, thread_id, via, author, kind, body, created_at
              FROM messages
              WHERE thread_id = ?1
@@ -1319,7 +1505,7 @@ impl Store {
     }
 
     pub fn load_follows(&self, viewer: &str, rows: &mut [ThreadSummary]) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare("SELECT thread_id FROM forum_follows WHERE principal_id=?1")?;
+        let mut stmt = self.conn.prepare_cached("SELECT thread_id FROM forum_follows WHERE principal_id=?1")?;
         let ids = stmt.query_map([viewer], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
         for row in rows {
@@ -1386,7 +1572,7 @@ impl Store {
              WHERE {filter}
              ORDER BY t.updated_at DESC"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SummaryRow> {
             Ok(SummaryRow {
                 id: r.get(0)?,
@@ -1541,7 +1727,7 @@ impl Store {
                  WHERE {filter} AND ar.trashed_at IS NULL GROUP BY ar.thread_id, key, ar.via
              ) ORDER BY thread_id, src, k"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(bind))?;
         let mut seen: HashMap<String, SummaryPeople> = HashMap::new();
         while let Some(row) = rows.next()? {
@@ -1584,7 +1770,7 @@ impl Store {
         }
         // Allocate the first slots across topics. FTS5 needs a live MATCH cursor
         // for snippet(), so only generate snippets for the selected rows.
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "WITH ranked AS (
                  SELECT fts_search.rowid AS hit,
                         ROW_NUMBER() OVER (PARTITION BY fts_search.thread_id ORDER BY fts_search.rowid DESC) AS turn

@@ -219,19 +219,19 @@ pub async fn auth_scope_middleware(
     let auth = if is_event_stream_route(&method, &path) {
         let ticket = extract_query_param(req.uri().query(), "ticket");
         state
-            .federation
-            .resolve_auth_or_ticket(&state.store, req.headers(), ticket.as_deref(), now_secs())
+            .resolve_auth_or_ticket_async(req.headers(), ticket.as_deref(), now_secs())
+            .await
             .map_err(|s| (s, "invalid or revoked token".into()))?
     } else if is_public_auth_route && !req.headers().contains_key(axum::http::header::AUTHORIZATION) {
         // Allow browsers carrying a revoked/stale `postbox_session` cookie to re-authenticate.
-        match state.federation.resolve_auth(&state.store, req.headers()) {
+        match state.resolve_auth_async(req.headers()).await {
             Ok(ctx) => ctx,
             Err(_) => AuthContext::Public,
         }
     } else {
         state
-            .federation
-            .resolve_auth(&state.store, req.headers())
+            .resolve_auth_async(req.headers())
+            .await
             .map_err(|s| (s, "invalid or revoked token".into()))?
     };
 

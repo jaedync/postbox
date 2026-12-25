@@ -43,7 +43,7 @@ impl Store {
     }
 
     pub(crate) fn insert_answer_event(
-        tx: &rusqlite::Transaction<'_>, seq: u64, artifact: &str, server_rev: u64, decision: GateDecision,
+        tx: &rusqlite::Connection, seq: u64, artifact: &str, server_rev: u64, decision: GateDecision,
     ) -> Result<(), StoreError> {
         let inserted = tx.execute(
             "INSERT INTO form_answer_events(seq, answer_id, decision_json)

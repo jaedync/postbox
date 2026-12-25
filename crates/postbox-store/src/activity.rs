@@ -570,9 +570,7 @@ impl Store {
         activity: PeerActivity<'_>,
         at: u64,
     ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         activity.insert(&tx, at)?;
         crate::forum::record_activity_on_conn(&tx, sender, at)?;
         tx.commit()?;
@@ -581,9 +579,7 @@ impl Store {
 
     /// Persist one activity item and enforce the bounded retention cap.
     pub fn record_activity(&mut self, input: NewActivity) -> Result<ActivityItem, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let item = insert_activity_row(&tx, &input)?;
         tx.commit()?;
         Ok(item)
@@ -599,9 +595,7 @@ impl Store {
         latency_ms: u64,
         now: u64,
     ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         insert_reply(
             &tx,
             correlation_id,
@@ -635,9 +629,7 @@ impl Store {
         now: u64,
         fallback_peers: Option<(&str, &str, &str, &str)>,
     ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
 
         let already_recorded: i64 = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM peer_traffic WHERE correlation_id = ?1 AND kind = 'ask_failed')",

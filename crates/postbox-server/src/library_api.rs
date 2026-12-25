@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::artifact_files::view::records_with_views;
 use crate::artifacts_api::{
-    auth_principal_with, err_json, lock_store, map_artifact_err, map_view_err, ApiError,
+    auth_principal_with, err_json, map_artifact_err, map_view_err, ApiError,
 };
 use crate::blobs::BlobStore;
 use crate::AppState;
@@ -100,19 +100,24 @@ async fn library(
     }
     let Query(params) = params.map_err(|rejection| bad(&rejection.body_text()))?;
     let query = parse_query(params)?;
-    let (page, items, sources) = {
-        let store = lock_store(&state)?;
-        let mut page = store.library(&query).map_err(map_artifact_err)?;
-        let mut records = Vec::with_capacity(page.items.len());
-        let mut sources = Vec::with_capacity(page.items.len());
-        for item in std::mem::take(&mut page.items) {
-            sources.push((item.library_type, item.record.title.clone(), item.source));
-            records.push(item.record);
-        }
-        let items = records_with_views(&state, &store, records).map_err(map_view_err)?;
-        (page, items, sources)
-    };
-    // The previews read files and parse text, so they run after the store lock is free.
+    let state_c = Arc::clone(&state);
+    let (page, items, sources) = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let mut page = store.library(&query).map_err(map_artifact_err)?;
+                let mut records = Vec::with_capacity(page.items.len());
+                let mut sources = Vec::with_capacity(page.items.len());
+                for item in std::mem::take(&mut page.items) {
+                    sources.push((item.library_type, item.record.title.clone(), item.source));
+                    records.push(item.record);
+                }
+                let items = records_with_views(&state_c, store, records).map_err(map_view_err)?;
+                Ok((page, items, sources))
+            },
+        )
+        .await?;
+    // The previews read files and parse text, so they run after the RO connection is returned.
     let blobs = state.blobs.clone();
     let items = tokio::task::spawn_blocking(move || with_previews(items, sources, blobs.as_deref()))
         .await

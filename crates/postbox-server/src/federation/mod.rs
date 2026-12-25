@@ -37,6 +37,7 @@ pub use peers::{
     resolve_peer_last_activity, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS,
     PEER_STALE_AFTER_SECS,
 };
+pub(crate) use state::extract_credential_token;
 pub use state::{
     extract_raw_auth_token, extract_session_cookie, FederationState, SESSION_COOKIE_NAME,
 };

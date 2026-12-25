@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use postbox_core::{Target, ThreadRecord, ThreadState};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::{Store, StoreError};
@@ -845,9 +845,7 @@ impl Store {
         thread_id: &str,
         event: DeliveryTransitionEvent,
     ) -> Result<Option<DeliveryView>, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let Some(current) = load_record(&tx, thread_id)? else {
             return Ok(None);
         };
@@ -879,9 +877,7 @@ impl Store {
             ));
         }
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.begin_write()?;
         let thread_exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL",

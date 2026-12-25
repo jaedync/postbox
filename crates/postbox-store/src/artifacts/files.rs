@@ -2,6 +2,7 @@
 //! The bytes live outside SQLite; only the server touches them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use postbox_artifacts::bundle::{viewer_for, BundleFile, Viewer, INDEX_HTML, POSTER_PATH};
 use postbox_artifacts::ArtifactKind;
@@ -132,7 +133,7 @@ pub struct ThreadArtifactView {
     pub total_bytes: u64,
 }
 
-pub(crate) type PosterLink = Box<dyn Fn(&str, u64, &str) -> Option<String> + Send>;
+pub(crate) type PosterLink = Arc<dyn Fn(&str, u64, &str) -> Option<String> + Send + Sync>;
 
 /// Columns of [`row_to_summary`], for `artifact_revisions r` and `artifacts a`. "~poster" is `POSTER_PATH`.
 const SUMMARY_COLUMNS: &str = "COALESCE(r.kind, a.kind), r.entry, octet_length(r.body_text),
@@ -263,7 +264,7 @@ impl Store {
     pub fn revision_files(
         &self, artifact_id: &str, rev: u64,
     ) -> Result<Vec<BundleFile>, ArtifactStoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT path, sha256, size, mime FROM artifact_files
              WHERE artifact_id = ?1 AND rev = ?2 AND path != ?3 ORDER BY path",
         )?;
@@ -344,8 +345,15 @@ impl Store {
     }
 
     /// Set the function that signs poster links. The store has no signing key.
-    pub fn on_poster_link(&mut self, link: impl Fn(&str, u64, &str) -> Option<String> + Send + 'static) {
-        self.poster_link = Some(Box::new(link));
+    pub fn on_poster_link(
+        &mut self,
+        link: impl Fn(&str, u64, &str) -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.poster_link = Some(Arc::new(link));
+    }
+
+    pub(crate) fn set_poster_link_arc(&mut self, link: PosterLink) {
+        self.poster_link = Some(link);
     }
 
     /// Add `artifact_view` to all rows of a thread list with one query.

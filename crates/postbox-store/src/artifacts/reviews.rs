@@ -131,7 +131,7 @@ impl Store {
         artifact_id: &str,
         artifact_rev: u64,
     ) -> Result<HashMap<String, StoredHunkReview>, ArtifactStoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT artifact_id, artifact_rev, hunk_id, state, note, via, principal_id, updated_at
              FROM artifact_hunk_reviews WHERE artifact_id = ?1 AND artifact_rev = ?2",
         )?;
@@ -238,7 +238,7 @@ impl Store {
         artifact_id: &str,
         artifact_rev: u64,
     ) -> Result<HashMap<String, StoredGalleryDecision>, ArtifactStoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT artifact_id, artifact_rev, item_id, decision, via, principal_id, updated_at
              FROM artifact_gallery_decisions WHERE artifact_id = ?1 AND artifact_rev = ?2",
         )?;

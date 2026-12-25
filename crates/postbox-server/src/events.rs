@@ -827,6 +827,98 @@ impl EventJournal {
         self.publish_recorded(event, at, None)
     }
 
+    /// Execute `f` and persist all emitted journal events in ONE `BEGIN IMMEDIATE` WAL
+    /// transaction (preserving `PRAGMA synchronous = FULL` with a single fsync), then
+    /// retain and broadcast the committed events only after the SQLite commit succeeds.
+    pub(crate) fn commit_with_events<T, E>(
+        &self,
+        at: u64,
+        f: impl FnOnce(&mut postbox_store::Store) -> Result<(T, Vec<ResponseEventKind>), E>,
+    ) -> Result<Result<(T, Vec<SequencedEvent>), E>, postbox_store::StoreError> {
+        enum CommitErr<E> {
+            App(E),
+            Store(postbox_store::StoreError),
+        }
+        impl<E> From<postbox_store::rusqlite::Error> for CommitErr<E> {
+            fn from(err: postbox_store::rusqlite::Error) -> Self {
+                Self::Store(postbox_store::StoreError::Sql(err))
+            }
+        }
+
+        let _pub_guard = self
+            .publish_gate
+            .lock()
+            .expect("event journal publish mutex poisoned");
+        let JournalStorage::Wal(store_mutex) = &self.storage else {
+            unreachable!("AppState journals are backed by the store")
+        };
+        let mut store = store_mutex.lock().expect("store mutex poisoned");
+        let tx_result: Result<(T, Vec<(Arc<SequencedEvent>, usize, u64, bool)>), CommitErr<E>> =
+            store.with_immediate_tx(|s| {
+                let (val, kinds) = f(s).map_err(CommitErr::App)?;
+                if kinds.is_empty() {
+                    return Ok((val, Vec::new()));
+                }
+                let (first_seq, batch_keep_from, total_bytes, staged_events) = {
+                    let inner = self.inner.lock().expect("event journal mutex poisoned");
+                    let first_seq = inner.next_seq;
+                    let mut staged = Vec::with_capacity(kinds.len());
+                    let mut total_bytes = 0usize;
+                    for (i, kind) in kinds.into_iter().enumerate() {
+                        let seq = first_seq + i as u64;
+                        let ev = Arc::new(SequencedEvent {
+                            seq,
+                            at,
+                            event: kind,
+                        });
+                        let json =
+                            serde_json::to_string(ev.as_ref()).expect("journal event is JSON");
+                        total_bytes = total_bytes.saturating_add(json.len());
+                        staged.push((ev, json));
+                    }
+                    let keep_from = inner.keep_from(staged.len(), total_bytes);
+                    (first_seq, keep_from, total_bytes, staged)
+                };
+                let mut persisted = Vec::with_capacity(staged_events.len());
+                for (ev, json) in staged_events {
+                    let keep_from = if total_bytes <= MAX_REPLAY_BYTES {
+                        batch_keep_from
+                    } else if json.len() > MAX_REPLAY_BYTES {
+                        ev.seq.saturating_add(1)
+                    } else {
+                        first_seq
+                    };
+                    let visible = s
+                        .persist_publication(ev.seq, at, &json, keep_from, None)
+                        .map_err(CommitErr::Store)?;
+                    persisted.push((ev, json.len(), keep_from, visible));
+                }
+                Ok((val, persisted))
+            });
+
+        let (val, persisted) = match tx_result {
+            Ok(ok) => ok,
+            Err(CommitErr::App(app_err)) => return Ok(Err(app_err)),
+            Err(CommitErr::Store(store_err)) => return Err(store_err),
+        };
+
+        let mut out_events = Vec::with_capacity(persisted.len());
+        if !persisted.is_empty() {
+            let mut inner = self.inner.lock().expect("event journal mutex poisoned");
+            for (ev, json_len, keep_from, visible) in persisted {
+                debug_assert_eq!(inner.next_seq, ev.seq);
+                inner.next_seq = ev.seq.saturating_add(1);
+                if visible {
+                    inner.retain_event(Arc::clone(&ev), json_len, keep_from);
+                    let _ = self.tx.send(Arc::clone(&ev));
+                }
+                out_events.push(Arc::unwrap_or_clone(ev));
+            }
+        }
+        drop(store);
+        Ok(Ok((val, out_events)))
+    }
+
     fn publish_recorded(
         &self,
         event: ResponseEventKind,

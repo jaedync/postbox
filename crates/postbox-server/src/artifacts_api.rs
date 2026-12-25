@@ -441,180 +441,220 @@ pub(crate) fn notify_thread_changed(state: &AppState, thread_id: String, at: u64
 
 async fn list_artifacts(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     Query(q): Query<ListArtifactsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let include_private = !matches!(principal, Principal::Public);
     let limit = q.limit.unwrap_or(50).min(200);
-    let store = lock_store(&state)?;
-    let thread_filter = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let state_c = Arc::clone(&state);
+    let out = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let thread_filter = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
 
-    if let Some(ref query) = q.q
-        && !query.trim().is_empty()
-    {
-        if thread_filter.is_some() {
-            return Err(err_json(
-                StatusCode::BAD_REQUEST,
-                "q and thread_id cannot be combined".to_string(),
-            ));
-        }
-        let hits = store
-            .search_artifacts(query, include_private, limit)
-            .map_err(map_artifact_err)?;
-        return Ok(Json(serde_json::json!({ "hits": hits })));
-    }
+                if let Some(ref query) = q.q
+                    && !query.trim().is_empty()
+                {
+                    if thread_filter.is_some() {
+                        return Err(err_json(
+                            StatusCode::BAD_REQUEST,
+                            "q and thread_id cannot be combined".to_string(),
+                        ));
+                    }
+                    let hits = store
+                        .search_artifacts(query, include_private, limit)
+                        .map_err(map_artifact_err)?;
+                    return Ok(serde_json::json!({ "hits": hits }));
+                }
 
-    let kind = match q.kind.as_deref() {
-        Some(raw) => Some(ArtifactKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
-        None => None,
-    };
-    if let Some(thread_id) = thread_filter {
-        let mut items = store
-            .list_thread_artifacts(thread_id, kind, include_private, limit)
-            .map_err(map_artifact_err)?;
-        items.iter_mut().for_each(|item| hide_session(&principal, item));
-        let items = records_with_views(&state, &store, items).map_err(map_view_err)?;
-        return Ok(Json(serde_json::json!({ "artifacts": items })));
-    }
-    let mut items = store
-        .list_artifacts(kind, include_private, limit)
-        .map_err(map_artifact_err)?;
-    items.iter_mut().for_each(|item| hide_session(&principal, item));
-    let items = records_with_views(&state, &store, items).map_err(map_view_err)?;
-    Ok(Json(serde_json::json!({ "artifacts": items })))
+                let kind = match q.kind.as_deref() {
+                    Some(raw) => Some(ArtifactKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
+                    None => None,
+                };
+                if let Some(thread_id) = thread_filter {
+                    let mut items = store
+                        .list_thread_artifacts(thread_id, kind, include_private, limit)
+                        .map_err(map_artifact_err)?;
+                    items.iter_mut().for_each(|item| hide_session(&principal, item));
+                    let items = records_with_views(&state_c, store, items).map_err(map_view_err)?;
+                    return Ok(serde_json::json!({ "artifacts": items }));
+                }
+                let mut items = store
+                    .list_artifacts(kind, include_private, limit)
+                    .map_err(map_artifact_err)?;
+                items.iter_mut().for_each(|item| hide_session(&principal, item));
+                let items = records_with_views(&state_c, store, items).map_err(map_view_err)?;
+                Ok(serde_json::json!({ "artifacts": items }))
+            },
+        )
+        .await?;
+    Ok(Json(out))
 }
 
 async fn get_artifact(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<GetArtifactQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let store = lock_store(&state)?;
-    let mut fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
-    check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
-    hide_session(&principal, &mut fetched.artifact);
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
+    let state_c = Arc::clone(&state);
+    let out = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let mut fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
+                check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
+                hide_session(&principal, &mut fetched.artifact);
 
-    let mut extra = serde_json::Map::new();
-    if let Some(view) = full_view(&state, &store, &mut fetched).map_err(map_view_err)? {
-        extra.insert("view".into(), serde_json::json!(view));
-    }
-    if let Principal::Human { id: viewer } = &principal
-        && fetched.artifact.kind != ArtifactKind::Form
-        && fetched.revision.rev == fetched.artifact.current_rev
-    {
-        let unread = store.artifact_unread_for(viewer, &id, fetched.revision.rev).map_err(map_artifact_err)?;
-        extra.insert("artifact_unread".into(), unread.into());
-    }
-    match fetched.artifact.kind {
-        ArtifactKind::Diff => {
-            let reviews = store
-                .list_hunk_reviews(&id, fetched.revision.rev)
-                .map_err(map_artifact_err)?;
-            if let Ok(mut doc) = serde_json::from_value::<DiffDocument>(fetched.revision.payload.clone()) {
-                for file in &mut doc.files {
-                    for hunk in &mut file.hunks {
-                        if let Some(r) = reviews.get(&hunk.id) {
-                            hunk.review_state = r.state;
+                let mut extra = serde_json::Map::new();
+                if let Some(view) = full_view(&state_c, store, &mut fetched).map_err(map_view_err)? {
+                    extra.insert("view".into(), serde_json::json!(view));
+                }
+                if let Principal::Human { id: viewer } = &principal
+                    && fetched.artifact.kind != ArtifactKind::Form
+                    && fetched.revision.rev == fetched.artifact.current_rev
+                {
+                    let unread = store
+                        .artifact_unread_for(viewer, &id, fetched.revision.rev)
+                        .map_err(map_artifact_err)?;
+                    extra.insert("artifact_unread".into(), unread.into());
+                }
+                match fetched.artifact.kind {
+                    ArtifactKind::Diff => {
+                        let reviews = store
+                            .list_hunk_reviews(&id, fetched.revision.rev)
+                            .map_err(map_artifact_err)?;
+                        if let Ok(mut doc) =
+                            serde_json::from_value::<DiffDocument>(fetched.revision.payload.clone())
+                        {
+                            for file in &mut doc.files {
+                                for hunk in &mut file.hunks {
+                                    if let Some(r) = reviews.get(&hunk.id) {
+                                        hunk.review_state = r.state;
+                                    }
+                                }
+                            }
+                            fetched.revision.payload =
+                                serde_json::to_value(&doc).unwrap_or(fetched.revision.payload);
+                        }
+                        extra.insert(
+                            "hunk_reviews".into(),
+                            serde_json::to_value(reviews).unwrap_or_default(),
+                        );
+                    }
+                    ArtifactKind::Gallery => {
+                        let decisions = store
+                            .list_gallery_decisions(&id, fetched.revision.rev)
+                            .map_err(map_artifact_err)?;
+                        if let Ok(mut gallery) =
+                            serde_json::from_value::<GalleryPayload>(fetched.revision.payload.clone())
+                        {
+                            for item in &mut gallery.items {
+                                if let Some(d) = decisions.get(&item.id) {
+                                    item.decision = d.decision;
+                                }
+                            }
+                            let page_view = gallery.paginate(q.page.unwrap_or(1), q.page_size);
+                            fetched.revision.payload =
+                                serde_json::to_value(&gallery).unwrap_or(fetched.revision.payload);
+                            extra.insert(
+                                "gallery_page".into(),
+                                serde_json::to_value(page_view).unwrap_or_default(),
+                            );
                         }
                     }
+                    _ => {}
                 }
-                fetched.revision.payload = serde_json::to_value(&doc).unwrap_or(fetched.revision.payload);
-            }
-            extra.insert(
-                "hunk_reviews".into(),
-                serde_json::to_value(reviews).unwrap_or_default(),
-            );
-        }
-        ArtifactKind::Gallery => {
-            let decisions = store
-                .list_gallery_decisions(&id, fetched.revision.rev)
-                .map_err(map_artifact_err)?;
-            if let Ok(mut gallery) =
-                serde_json::from_value::<GalleryPayload>(fetched.revision.payload.clone())
-            {
-                for item in &mut gallery.items {
-                    if let Some(d) = decisions.get(&item.id) {
-                        item.decision = d.decision;
+
+                let mut out = serde_json::to_value(&fetched).unwrap_or_default();
+                if let Some(obj) = out.as_object_mut() {
+                    for (k, v) in extra {
+                        obj.insert(k, v);
                     }
                 }
-                let page_view = gallery.paginate(q.page.unwrap_or(1), q.page_size);
-                fetched.revision.payload =
-                    serde_json::to_value(&gallery).unwrap_or(fetched.revision.payload);
-                extra.insert(
-                    "gallery_page".into(),
-                    serde_json::to_value(page_view).unwrap_or_default(),
-                );
-            }
-        }
-        _ => {}
-    }
-
-    let mut out = serde_json::to_value(&fetched).unwrap_or_default();
-    if let Some(obj) = out.as_object_mut() {
-        for (k, v) in extra {
-            obj.insert(k, v);
-        }
-    }
+                Ok(out)
+            },
+        )
+        .await?;
     Ok(Json(out))
 }
 
 async fn list_revisions(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let store = lock_store(&state)?;
-    let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
-    check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
-    let mut revisions = store
-        .list_artifact_revisions(&id)
-        .map_err(map_artifact_err)?;
-    if matches!(principal, Principal::Public) {
-        revisions.retain(|r| !r.private);
-    }
-    Ok(Json(serde_json::json!({
-        "artifact_id": id,
-        "current_rev": meta.artifact.current_rev,
-        "revisions": revisions,
-    })))
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
+    let out = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+                check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
+                let mut revisions = store
+                    .list_artifact_revisions(&id)
+                    .map_err(map_artifact_err)?;
+                if matches!(principal, Principal::Public) {
+                    revisions.retain(|r| !r.private);
+                }
+                Ok(serde_json::json!({
+                    "artifact_id": id,
+                    "current_rev": meta.artifact.current_rev,
+                    "revisions": revisions,
+                }))
+            },
+        )
+        .await?;
+    Ok(Json(out))
 }
 
 async fn export_artifact(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<GetArtifactQuery>,
 ) -> Result<Response, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let store = lock_store(&state)?;
-    let fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
-    check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
+    let (filename, doc) = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let fetched = store.get_artifact(&id, q.rev).map_err(map_artifact_err)?;
+                check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
 
-    let body_html = match fetched.revision.rendered_html {
-        Some(ref html) => html.clone(),
-        None if fetched.revision.kind.is_document() => {
-            return Err(err_json(
-                StatusCode::BAD_REQUEST,
-                "this artifact has files; download them from the path ~download below view.base_url",
-            ));
-        }
-        None => {
-            let pretty = serde_json::to_string_pretty(&fetched.revision.payload).unwrap_or_default();
-            format!("<pre><code>{}</code></pre>", escape_html(&pretty))
-        }
-    };
-    let doc = export_offline_html(&fetched.artifact.title, fetched.artifact.kind, &body_html);
-    let safe_slug: String = fetched
-        .artifact
-        .slug
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let filename = format!("{}-rev{}.html", safe_slug, fetched.revision.rev);
+                let body_html = match fetched.revision.rendered_html {
+                    Some(ref html) => html.clone(),
+                    None if fetched.revision.kind.is_document() => {
+                        return Err(err_json(
+                            StatusCode::BAD_REQUEST,
+                            "this artifact has files; download them from the path ~download below view.base_url",
+                        ));
+                    }
+                    None => {
+                        let pretty = serde_json::to_string_pretty(&fetched.revision.payload)
+                            .unwrap_or_default();
+                        format!("<pre><code>{}</code></pre>", escape_html(&pretty))
+                    }
+                };
+                let doc = export_offline_html(&fetched.artifact.title, fetched.artifact.kind, &body_html);
+                let safe_slug: String = fetched
+                    .artifact
+                    .slug
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let filename = format!("{}-rev{}.html", safe_slug, fetched.revision.rev);
+                Ok((filename, doc))
+            },
+        )
+        .await?;
     Ok((
         StatusCode::OK,
         [
@@ -684,193 +724,239 @@ struct ThreadFormCompletion {
 
 async fn post_answers(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<SubmitAnswerInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let at = now_secs();
     // Consent needs a revision binding: the client must name the revision it showed.
     let rev_bound = body.expected_artifact_rev.is_some();
-    let mut gate_decision = GateDecision::Unchanged;
-    let (stored, thread_id, completion) = {
-        let mut store = lock_store(&state)?;
-        let stored = store
-            .submit_form_response(&id, body, &principal, at)
-            .map_err(map_artifact_err)?;
-        let fetched = store.get_artifact(&id, None).map_err(map_artifact_err)?;
-        let thread_id = fetched.artifact.thread_id;
-        let mut completion = None;
-        let before = match thread_id.as_deref() {
-            Some(tid) if matches!(principal, Principal::Human { .. }) => match store.get_thread(tid) {
-                Ok(thread) => Some(thread),
-                Err(StoreError::ThreadNotFound(_)) => None,
-                Err(e) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-            },
-            _ => None,
-        };
-        if let Some(before_thread) = before
-            && let Some(ref tid) = thread_id
-        {
-            let title = fetched.artifact.title.as_str();
-            let payload = &fetched.revision.payload;
-            let internal = |e: StoreError| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-            // An answer decides the pending gate only when it is in the gate's scope: the
-            // newest live form of the thread, at a version that had no human answer before
-            // the gate opened. Consent requires a complete, revision-bound answer with
-            // `true` on every confirm field. Every other in-scope answer closes the gate as a
-            // plain answer or a decline. Out-of-scope answers leave the gate pending.
-            let consent = match form_consent(payload, &stored.answers) {
-                FormConsent::Approved if !stored.unanswered.is_empty() => FormConsent::NoConsent,
-                decision => decision,
-            };
-            let gate_pending = before_thread.record.approval.pending;
-            let in_scope = store
-                .answer_in_gate_scope(tid, &stored.artifact_id, stored.artifact_rev, stored.id)
-                .map_err(internal)?;
-            let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
-            let mut deliveries = Vec::new();
-
-            if gate_pending && in_scope {
-                let explicit_consent = rev_bound && consent == FormConsent::Approved;
-                let gate_cmd = if explicit_consent {
-                    Command::HumanApprove {
-                        principal: principal.clone(),
-                    }
-                } else {
-                    Command::HumanAnswer {
-                        principal: principal.clone(),
-                    }
-                };
-                match store.apply_command(tid, &gate_cmd, &principal, at) {
-                    Ok(out) => {
-                        gate_decision = match consent {
-                            FormConsent::Approved if rev_bound => GateDecision::Approved,
-                            FormConsent::Declined => GateDecision::Declined,
-                            _ => GateDecision::Answered,
-                        };
-                        deliveries.extend(out.deliveries);
-                        if explicit_consent {
-                            store
-                                .record_approval_scope(tid, &stored.artifact_id, stored.artifact_rev)
-                                .map_err(internal)?;
+    let state_c = Arc::clone(&state);
+    let ((stored, gate_decision, completion), events) = tokio::task::spawn_blocking(move || {
+        state_c
+            .event_journal
+            .commit_with_events(at, move |store| {
+                let mut gate_decision = GateDecision::Unchanged;
+                let stored = store
+                    .submit_form_response(&id, body, &principal, at)
+                    .map_err(map_artifact_err)?;
+                let fetched = store.get_artifact(&id, None).map_err(map_artifact_err)?;
+                let thread_id = fetched.artifact.thread_id;
+                let mut completion = None;
+                let before = match thread_id.as_deref() {
+                    Some(tid) if matches!(principal, Principal::Human { .. }) => {
+                        match store.get_thread(tid) {
+                            Ok(thread) => Some(thread),
+                            Err(StoreError::ThreadNotFound(_)) => None,
+                            Err(e) => {
+                                return Err(err_json(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    e.to_string(),
+                                ))
+                            }
                         }
                     }
-                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
-                    Err(e) => return Err(internal(e)),
-                }
-            } else if !gate_pending
-                && before_thread.record.approval.approved_by.is_some()
-                && consent != FormConsent::Approved
-                && store.approval_scope(tid).map_err(internal)?
-                    == Some((stored.artifact_id.clone(), stored.artifact_rev))
-            {
-                // A later answer on the approved form version that is not explicit consent
-                // withdraws the earlier consent.
-                match store.apply_command(
-                    tid,
-                    &Command::HumanRevoke {
-                        principal: principal.clone(),
-                    },
-                    &principal,
-                    at,
-                ) {
-                    Ok(out) => {
-                        gate_decision = GateDecision::Withdrawn;
-                        deliveries.extend(out.deliveries);
-                    }
-                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
-                    Err(e) => return Err(internal(e)),
-                }
-            }
-            // Out of inbox only when the gate closed, or when no gate was pending.
-            let reopen = if gate_pending {
-                gate_decision != GateDecision::Unchanged
-            } else {
-                was_inbox && before_thread.delivery.as_ref().is_none_or(|d| d.artifact_id == id)
-            };
+                    _ => None,
+                };
+                if let Some(before_thread) = before
+                    && let Some(ref tid) = thread_id
+                {
+                    let title = fetched.artifact.title.as_str();
+                    let payload = &fetched.revision.payload;
+                    let internal =
+                        |e: StoreError| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                    // An answer decides the pending gate only when it is in the gate's scope: the
+                    // newest live form of the thread, at a version that had no human answer before
+                    // the gate opened. Consent requires a complete, revision-bound answer with
+                    // `true` on every confirm field. Every other in-scope answer closes the gate as a
+                    // plain answer or a decline. Out-of-scope answers leave the gate pending.
+                    let consent = match form_consent(payload, &stored.answers) {
+                        FormConsent::Approved if !stored.unanswered.is_empty() => {
+                            FormConsent::NoConsent
+                        }
+                        decision => decision,
+                    };
+                    let gate_pending = before_thread.record.approval.pending;
+                    let in_scope = store
+                        .answer_in_gate_scope(
+                            tid,
+                            &stored.artifact_id,
+                            stored.artifact_rev,
+                            stored.id,
+                        )
+                        .map_err(internal)?;
+                    let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
+                    let mut deliveries = Vec::new();
 
-            if reopen {
-                match store.apply_command(
-                    tid,
-                    &Command::HumanHandoff {
-                        principal: principal.clone(),
-                        next_target: Target::Any,
-                    },
-                    &principal,
-                    at,
-                ) {
-                    Ok(out) => deliveries.extend(out.deliveries),
-                    Err(StoreError::Transition(TransitionError::InvalidState)) => {}
-                    Err(e) => {
+                    if gate_pending && in_scope {
+                        let explicit_consent = rev_bound && consent == FormConsent::Approved;
+                        let gate_cmd = if explicit_consent {
+                            Command::HumanApprove {
+                                principal: principal.clone(),
+                            }
+                        } else {
+                            Command::HumanAnswer {
+                                principal: principal.clone(),
+                            }
+                        };
+                        match store.apply_command(tid, &gate_cmd, &principal, at) {
+                            Ok(out) => {
+                                gate_decision = match consent {
+                                    FormConsent::Approved if rev_bound => GateDecision::Approved,
+                                    FormConsent::Declined => GateDecision::Declined,
+                                    _ => GateDecision::Answered,
+                                };
+                                deliveries.extend(out.deliveries);
+                                if explicit_consent {
+                                    store
+                                        .record_approval_scope(
+                                            tid,
+                                            &stored.artifact_id,
+                                            stored.artifact_rev,
+                                        )
+                                        .map_err(internal)?;
+                                }
+                            }
+                            Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                            Err(e) => return Err(internal(e)),
+                        }
+                    } else if !gate_pending
+                        && before_thread.record.approval.approved_by.is_some()
+                        && consent != FormConsent::Approved
+                        && store.approval_scope(tid).map_err(internal)?
+                            == Some((stored.artifact_id.clone(), stored.artifact_rev))
+                    {
+                        // A later answer on the approved form version that is not explicit consent
+                        // withdraws the earlier consent.
+                        match store.apply_command(
+                            tid,
+                            &Command::HumanRevoke {
+                                principal: principal.clone(),
+                            },
+                            &principal,
+                            at,
+                        ) {
+                            Ok(out) => {
+                                gate_decision = GateDecision::Withdrawn;
+                                deliveries.extend(out.deliveries);
+                            }
+                            Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                            Err(e) => return Err(internal(e)),
+                        }
+                    }
+                    // Out of inbox only when the gate closed, or when no gate was pending.
+                    let reopen = if gate_pending {
+                        gate_decision != GateDecision::Unchanged
+                    } else {
+                        was_inbox
+                            && before_thread
+                                .delivery
+                                .as_ref()
+                                .is_none_or(|d| d.artifact_id == id)
+                    };
+
+                    if reopen {
+                        match store.apply_command(
+                            tid,
+                            &Command::HumanHandoff {
+                                principal: principal.clone(),
+                                next_target: Target::Any,
+                            },
+                            &principal,
+                            at,
+                        ) {
+                            Ok(out) => deliveries.extend(out.deliveries),
+                            Err(StoreError::Transition(TransitionError::InvalidState)) => {}
+                            Err(e) => {
+                                return Err(err_json(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    e.to_string(),
+                                ));
+                            }
+                        }
+                    }
+
+                    let summary_body = format_form_answer_summary(title, payload, &stored);
+                    if let Err(e) =
+                        store.append_message(tid, &principal, "form_answer", &summary_body, at)
+                        && !matches!(e, StoreError::ThreadNotFound(_))
+                    {
                         return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
                     }
+                    if let Err(err) = store.record_activity(NewActivity {
+                        kind: ActivityKind::FormAnswered,
+                        correlation_id: Some(stored.artifact_id.clone()),
+                        from_peer: stored.principal_id.clone(),
+                        from_handle: "you".to_string(),
+                        to_peer: None,
+                        to_handle: None,
+                        thread_id: Some(tid.clone()),
+                        thread_title: Some(before_thread.title.clone()),
+                        body: summary_body,
+                        status: ActivityStatus::Sent,
+                        latency_ms: None,
+                        created_at: at,
+                    }) {
+                        tracing::warn!(error = %err, "could not record form activity");
+                    }
+
+                    // Return the committed state with the answer. A saved answer does not
+                    // necessarily close the current gate (for example, an old form edit).
+                    let thread = serde_json::to_value(store.get_thread(tid).map_err(internal)?)
+                        .map_err(|_| {
+                            err_json(StatusCode::INTERNAL_SERVER_ERROR, "thread encoding failed")
+                        })?;
+                    let phase = thread["record"]["state"]["phase"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            err_json(StatusCode::INTERNAL_SERVER_ERROR, "missing thread phase")
+                        })?
+                        .to_owned();
+
+                    completion = Some(ThreadFormCompletion {
+                        thread,
+                        thread_id: tid.clone(),
+                        phase,
+                        deliveries,
+                    });
                 }
-            }
 
-            let summary_body = format_form_answer_summary(title, payload, &stored);
-            if let Err(e) = store.append_message(tid, &principal, "form_answer", &summary_body, at)
-                && !matches!(e, StoreError::ThreadNotFound(_))
-            {
-                return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-            }
-            if let Err(err) = store.record_activity(NewActivity {
-                kind: ActivityKind::FormAnswered,
-                correlation_id: Some(stored.artifact_id.clone()),
-                from_peer: stored.principal_id.clone(),
-                from_handle: "you".to_string(),
-                to_peer: None,
-                to_handle: None,
-                thread_id: Some(tid.clone()),
-                thread_title: Some(before_thread.title.clone()),
-                body: summary_body,
-                status: ActivityStatus::Sent,
-                latency_ms: None,
-                created_at: at,
-            }) {
-                tracing::warn!(error = %err, "could not record form activity");
-            }
-
-            // Return the committed state with the answer. A saved answer does not
-            // necessarily close the current gate (for example, an old form edit).
-            let thread = serde_json::to_value(store.get_thread(tid).map_err(internal)?)
-                .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "thread encoding failed"))?;
-            let phase = thread["record"]["state"]["phase"].as_str()
-                .ok_or_else(|| err_json(StatusCode::INTERNAL_SERVER_ERROR, "missing thread phase"))?
-                .to_owned();
-
-            completion = Some(ThreadFormCompletion {
-                thread,
-                thread_id: tid.clone(),
-                phase,
-                deliveries,
-            });
-        }
-        (stored, thread_id, completion)
-    };
+                // Publish FormAnswered FIRST so `/api/wait` on artifact_id or thread_id matches cleanly.
+                let actor = stored.principal_id.clone();
+                let mut kinds = Vec::with_capacity(2);
+                kinds.push(ResponseEventKind::form_answered(
+                    stored.clone(),
+                    thread_id,
+                    gate_decision,
+                ));
+                if let Some(ref comp) = completion {
+                    kinds.push(ResponseEventKind::ThreadStateChanged {
+                        thread_id: comp.thread_id.clone(),
+                        phase: comp.phase.clone(),
+                        actor: Some(actor),
+                        deliveries: comp.deliveries.clone(),
+                    });
+                }
+                Ok(((stored, gate_decision, completion), kinds))
+            })
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    })
+    .await
+    .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "blocking write task failed"))??;
 
     let mut out = serde_json::to_value(&stored)
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "answer encoding failed"))?;
-    let actor = stored.principal_id.clone();
-    // Publish FormAnswered FIRST so `/api/wait` on artifact_id or thread_id matches it cleanly.
-    let ev = state.event_journal.publish(
-        ResponseEventKind::form_answered(stored, thread_id, gate_decision),
-        at,
-    );
-    out["event_seq"] = serde_json::json!(ev.seq);
+    let ev_seq = events
+        .first()
+        .map(|ev| ev.seq)
+        .unwrap_or_else(|| state.event_journal.head_seq());
+    out["event_seq"] = serde_json::json!(ev_seq);
     out["gate_decision"] = serde_json::json!(gate_decision);
     if let Some(comp) = completion {
         out["delivery"] = comp.thread["delivery"].clone();
         out["thread"] = comp.thread;
-        state.event_journal.publish(
-            ResponseEventKind::ThreadStateChanged {
-                thread_id: comp.thread_id.clone(),
-                phase: comp.phase.clone(),
-                actor: Some(actor),
-                deliveries: comp.deliveries.clone(),
-            },
-            at,
-        );
         let _ = state.events.send(HubEvent {
             kind: "thread_updated".into(),
             thread_id: Some(comp.thread_id.clone()),
@@ -892,13 +978,19 @@ async fn get_answers(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
-    let store = lock_store(&state)?;
-    let meta = store.get_artifact_meta(&id).map_err(map_artifact_err)?;
-    check_private_access(meta.artifact.private || meta.revision_private, &principal)?;
-    let include_private = !matches!(principal, Principal::Public);
-    let env = store
-        .list_form_answers(&id, include_private)
-        .map_err(map_artifact_err)?;
+    let env = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let meta = store.get_artifact_meta(&id).map_err(map_artifact_err)?;
+                check_private_access(meta.artifact.private || meta.revision_private, &principal)?;
+                let include_private = !matches!(principal, Principal::Public);
+                store
+                    .list_form_answers(&id, include_private)
+                    .map_err(map_artifact_err)
+            },
+        )
+        .await?;
     Ok(Json(serde_json::to_value(env).unwrap_or_default()))
 }
 
@@ -957,21 +1049,29 @@ async fn get_comments(
     Query(q): Query<ListCommentsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
-    let store = lock_store(&state)?;
-    let meta = store.get_artifact_meta(&id).map_err(map_artifact_err)?;
-    check_private_access(meta.artifact.private || meta.revision_private, &principal)?;
     let kind = match q.anchor_kind.as_deref() {
         Some(raw) => Some(AnchorKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
         None => None,
     };
-    let include_private = !matches!(principal, Principal::Public);
-    let comments = store
-        .list_artifact_comments(&id, kind, q.anchor_target.as_deref(), include_private)
-        .map_err(map_artifact_err)?;
-    Ok(Json(serde_json::json!({
-        "artifact_id": id,
-        "comments": comments,
-    })))
+    let anchor_target = q.anchor_target;
+    let out = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let meta = store.get_artifact_meta(&id).map_err(map_artifact_err)?;
+                check_private_access(meta.artifact.private || meta.revision_private, &principal)?;
+                let include_private = !matches!(principal, Principal::Public);
+                let comments = store
+                    .list_artifact_comments(&id, kind, anchor_target.as_deref(), include_private)
+                    .map_err(map_artifact_err)?;
+                Ok(serde_json::json!({
+                    "artifact_id": id,
+                    "comments": comments,
+                }))
+            },
+        )
+        .await?;
+    Ok(Json(out))
 }
 
 async fn post_hunk_review(

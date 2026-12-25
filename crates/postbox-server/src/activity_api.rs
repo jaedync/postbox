@@ -227,65 +227,71 @@ async fn get_activity(
         broker.peers.values().cloned().collect::<Vec<_>>()
     };
 
-    // 3. Query durable activity + active thread leases + `handles.last_activity_at` under `state.store` alone.
-    let (mut feed, active_leases, activity_map, extra_broker_views) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let feed = store.query_activity(filter.clone()).map_err(map_store_err)?;
-        let leases = store.list_active_thread_leases().map_err(map_store_err)?;
-        let activity_map = store.get_last_activity_map().unwrap_or_default();
+    // 3. Query durable activity + active thread leases + `handles.last_activity_at` on the RO pool.
+    let filter_c = filter.clone();
+    let live_addrs: std::collections::HashSet<String> = live_peers_with_owners
+        .iter()
+        .map(|(lp, _)| lp.address.clone())
+        .collect();
+    let (mut feed, active_leases, activity_map, extra_broker_views) = state
+        .run_read(
+            |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+            move |store| {
+                let feed = store.query_activity(filter_c).map_err(map_store_err)?;
+                let leases = store.list_active_thread_leases().map_err(map_store_err)?;
+                let activity_map = store.get_last_activity_map().unwrap_or_default();
 
-        let mut extra = Vec::new();
-        for p in broker_peers {
-            let addr = if p.name.contains('@') {
-                p.name.clone()
-            } else {
-                format!("{}@{}", p.name, p.machine)
-            };
-            if live_peers_with_owners.iter().any(|(lp, _)| lp.address == addr) {
-                continue;
-            }
-            let base = if p.status == "offline" {
-                PeerStatus::Offline
-            } else {
-                PeerStatus::Online
-            };
-            let status = transition_peer_status(
-                base,
-                PeerEvent::Tick {
-                    last_seen_at: p.last_seen_at,
-                    stale_after: PEER_STALE_AFTER_SECS,
-                    offline_after: PEER_OFFLINE_AFTER_SECS,
-                },
-                now,
-            );
-            let handle = store
-                .lookup_handle(&addr)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| candidate_agent_handle(&addr, 0));
-            let last_activity_at = resolve_peer_last_activity(None, &addr, &activity_map);
-            extra.push(PeerView {
-                address: addr,
-                name: p.name,
-                machine: p.machine,
-                handle,
-                label: None,
-                status,
-                forum_listening: false,
-                transport: PeerTransport::LocalUnix,
-                endpoint: None,
-                cwd: p.cwd,
-                model: None,
-                harness: None,
-                last_seen_at: p.last_seen_at,
-                last_activity_at,
-            });
-        }
-        (feed, leases, activity_map, extra)
-    };
+                let mut extra = Vec::new();
+                for p in broker_peers {
+                    let addr = if p.name.contains('@') {
+                        p.name.clone()
+                    } else {
+                        format!("{}@{}", p.name, p.machine)
+                    };
+                    if live_addrs.contains(&addr) {
+                        continue;
+                    }
+                    let base = if p.status == "offline" {
+                        PeerStatus::Offline
+                    } else {
+                        PeerStatus::Online
+                    };
+                    let status = transition_peer_status(
+                        base,
+                        PeerEvent::Tick {
+                            last_seen_at: p.last_seen_at,
+                            stale_after: PEER_STALE_AFTER_SECS,
+                            offline_after: PEER_OFFLINE_AFTER_SECS,
+                        },
+                        now,
+                    );
+                    let handle = store
+                        .lookup_handle(&addr)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| candidate_agent_handle(&addr, 0));
+                    let last_activity_at = resolve_peer_last_activity(None, &addr, &activity_map);
+                    extra.push(PeerView {
+                        address: addr,
+                        name: p.name,
+                        machine: p.machine,
+                        handle,
+                        label: None,
+                        status,
+                        forum_listening: false,
+                        transport: PeerTransport::LocalUnix,
+                        endpoint: None,
+                        cwd: p.cwd,
+                        model: None,
+                        harness: None,
+                        last_seen_at: p.last_seen_at,
+                        last_activity_at,
+                    });
+                }
+                Ok((feed, leases, activity_map, extra))
+            },
+        )
+        .await?;
 
     let mut live_peers: Vec<PeerView> = live_peers_with_owners
         .into_iter()

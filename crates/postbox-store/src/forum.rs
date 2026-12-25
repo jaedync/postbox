@@ -943,7 +943,7 @@ pub(crate) fn ensure_handle_on_conn(
 /// posts in `list_messages` order, not by UUID or the time a request arrived.
 /// A stale request must not refresh the receipt for a later post.
 pub(super) fn record_thread_read_on_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     thread_id: &str,
     principal_id: &str,
     via: &str,
@@ -973,7 +973,7 @@ fn load_reactions_for_message(
     message_id: &str,
     viewer_principal_id: Option<&str>,
 ) -> Result<Vec<ReactionSummary>, StoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT emoji, principal_id, handle
          FROM message_reactions
          WHERE message_id = ?1
@@ -1260,7 +1260,7 @@ impl Store {
 
     /// List all server-assigned handles.
     pub fn list_handles(&self) -> Result<Vec<HandleRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT principal_id, handle, via, created_at, last_activity_at FROM handles ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1286,7 +1286,7 @@ impl Store {
 
     /// Return a map of `principal_id -> last_activity_at` for all principals with recorded real activity.
     pub fn get_last_activity_map(&self) -> Result<HashMap<String, u64>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT principal_id, last_activity_at
              FROM handles
              WHERE last_activity_at IS NOT NULL",
@@ -1430,7 +1430,7 @@ impl Store {
 
     /// List current read receipts for a thread.
     pub fn list_thread_reads(&self, thread_id: &str) -> Result<Vec<ThreadReadReceipt>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT principal_id, handle, via, last_read_message_id, read_at
              FROM thread_reads
              WHERE thread_id = ?1
@@ -1466,7 +1466,7 @@ impl Store {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, a.at, a.via, a.actor, COALESCE(h.handle, ''), a.action, a.detail
              FROM audit a
              LEFT JOIN handles h ON h.principal_id = a.actor

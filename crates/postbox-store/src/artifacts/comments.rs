@@ -114,7 +114,7 @@ impl Store {
              JOIN artifact_revisions r ON r.artifact_id = c.artifact_id AND r.rev = c.artifact_rev
              WHERE c.artifact_id = ?1 AND r.private = 0 ORDER BY c.created_at ASC"
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let all = stmt
             .query_map(params![artifact_id], |r| {
                 let kind_raw: String = r.get(3)?;

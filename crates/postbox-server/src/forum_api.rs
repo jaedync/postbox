@@ -308,35 +308,56 @@ async fn get_thread_timeline(
     AxumPath(thread_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let viewer = require_forum_actor_with(&state, &headers, cached.as_ref()).ok();
-    let viewer_pid = viewer.as_ref().map(|a| a.principal_key.as_str());
     let preferred_name = crate::extract_preferred_name(&headers, None);
     let now = now_secs();
+    let tid = thread_id.clone();
 
-    let (messages, events, reads, participants, viewer_handle, delivery) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let viewer_handle = match &viewer {
-            Some(a) if a.via == "agent" => store
-                .upsert_agent_handle(&a.principal_key, preferred_name.as_deref(), now)
-                .ok(),
-            Some(a) => store.ensure_handle(&a.principal_key, &a.via, now).ok(),
-            None => None,
-        };
-        let messages = store
-            .list_messages_enriched(&thread_id, viewer_pid)
-            .map_err(map_store_err)?;
-        let events = store.list_thread_audit(&thread_id).map_err(map_store_err)?;
-        let reads = store.list_thread_reads(&thread_id).map_err(map_store_err)?;
-        let participants = store.thread_participants(&messages, &events, &reads);
-        let delivery = store.get_delivery(&thread_id).map_err(map_store_err)?;
-        if let Some(ref a) = viewer
-            && a.scope == "agent"
-        {
-            let _ = store.record_principal_activity(&a.principal_key, now);
-        }
-        (messages, events, reads, participants, viewer_handle, delivery)
+    let (messages, events, reads, participants, viewer_handle, delivery) = if let Some(ref a) = viewer {
+        let store_mutex = Arc::clone(&state.store);
+        let principal_key = a.principal_key.clone();
+        let via = a.via.clone();
+        let scope = a.scope.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+            let store = store_mutex
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+            let viewer_handle = if via == "agent" {
+                store
+                    .upsert_agent_handle(&principal_key, preferred_name.as_deref(), now)
+                    .ok()
+            } else {
+                store.ensure_handle(&principal_key, &via, now).ok()
+            };
+            let messages = store
+                .list_messages_enriched(&tid, Some(principal_key.as_str()))
+                .map_err(map_store_err)?;
+            let events = store.list_thread_audit(&tid).map_err(map_store_err)?;
+            let reads = store.list_thread_reads(&tid).map_err(map_store_err)?;
+            let participants = store.thread_participants(&messages, &events, &reads);
+            let delivery = store.get_delivery(&tid).map_err(map_store_err)?;
+            if scope == "agent" {
+                let _ = store.record_principal_activity(&principal_key, now);
+            }
+            Ok((messages, events, reads, participants, viewer_handle, delivery))
+        })
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "blocking task failed".into()))??
+    } else {
+        state
+            .run_read(
+                |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+                move |store| {
+                    let messages = store
+                        .list_messages_enriched(&tid, None)
+                        .map_err(map_store_err)?;
+                    let events = store.list_thread_audit(&tid).map_err(map_store_err)?;
+                    let reads = store.list_thread_reads(&tid).map_err(map_store_err)?;
+                    let participants = store.thread_participants(&messages, &events, &reads);
+                    let delivery = store.get_delivery(&tid).map_err(map_store_err)?;
+                    Ok((messages, events, reads, participants, None, delivery))
+                },
+            )
+            .await?
     };
     if let (Some(a), Some(h)) = (&viewer, viewer_handle.as_deref())
         && a.via == "agent"
