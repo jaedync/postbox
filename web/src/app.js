@@ -5144,7 +5144,7 @@ function renderSessionToken() {
         ? "Manual bearer token saved in this browser."
         : demoMode
           ? "Not set."
-          : "Signed in with HttpOnly session cookie.",
+          : "Signed in with browser session.",
     ),
   );
   const renderAgain = () => {

@@ -180,7 +180,7 @@
 .exchange-meta { flex: none; display: inline-flex; align-items: center; gap: 10px; }
 .exchange-kind-tag, .ask-status-pill { font-size: 13px; color: var(--fg-2); }
 .ask-status-replied { color: var(--ok-fg); }
-.ask-status-pending { color: var(--signal); }
+.ask-status-pending { color: var(--signal-ink, var(--signal)); }
 .ask-status-failed { color: var(--err-fg); }
 .exchange-body { font-size: 16px; line-height: 1.55; }
 .ask-reply { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding: 14px 16px; border-radius: var(--r-md); background: var(--stock); }

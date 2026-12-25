@@ -26,6 +26,8 @@ import {
 } from "../src/themes.js";
 
 const REQUIRED_CSS_VARS = [
+  "--signal",
+  "--signal-ink",
   "--bg",
   "--bg-subtle",
   "--bg-hover",
@@ -168,6 +170,11 @@ test("all curated built-in terminal themes exist, have valid 16-color palettes, 
     }
 
     assert.ok(contrastRatio(c['--signal'], c['--bg']) >= 4.5, scheme.id + ' mobile count');
+    const railPress = mixHex(c["--rail"], c["--fg"], 0.11);
+    assert.ok(contrastRatio(c["--signal-ink"], c["--rail"]) >= 4.5, `${scheme.id} --signal-ink/--rail`);
+    assert.ok(contrastRatio(c["--signal-ink"], railPress) >= 4.5, `${scheme.id} --signal-ink/rail-press`);
+    assert.ok(contrastRatio(c["--signal-ink"], c["--stock"]) >= 4.5, `${scheme.id} --signal-ink/--stock`);
+    assert.ok(contrastRatio(c["--signal-ink"], c["--bg"]) >= 4.5, `${scheme.id} --signal-ink/--bg`);
     assert.ok(contrastRatio(c["--fg"], c["--bg"]) >= 7.0, `${scheme.id} --fg/--bg`);
     const rail = c["--rail"];
     assert.ok(contrastRatio(c["--fg"], rail) >= 4.5, `${scheme.id} sidebar title contrast`);

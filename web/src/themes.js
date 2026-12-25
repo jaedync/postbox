@@ -929,12 +929,22 @@ export function compileTerminalTheme(rawScheme) {
   const codeBorder = mixHex(bg, fg, isDark ? 0.15 : 0.14);
   const codeFg = ensureContrast(fg, codeBg, 7.0);
 
+  const signal = roles?.signal ?? accentInk;
+  const railPress = mixHex(zones.rail, fg, 0.11);
+  const signalInk = ensureContrastDual(
+    ensureContrastDual(signal, railPress, zones.rail, 4.5),
+    zones.stock,
+    bg,
+    4.5,
+  );
+
   return Object.freeze({
     id: scheme.id,
     name: scheme.name,
     appearance: scheme.appearance,
     colorScheme: scheme.appearance,
-    "--signal": roles?.signal ?? accentInk,
+    "--signal": signal,
+    "--signal-ink": signalInk,
     "--rail": zones.rail,
     "--stock": zones.stock,
     "--raised": zones.raised,
@@ -1335,7 +1345,7 @@ export function parseTerminalThemeText(text, fallbackName = "Imported Theme") {
 // ---------------------------------------------------------------------------
 
 const ALLOWED_THEME_TOKEN_KEYS = Object.freeze([
-  "--rail", "--stock", "--raised", "--field", "--keyline", "--signal",
+  "--rail", "--stock", "--raised", "--field", "--keyline", "--signal", "--signal-ink",
   "--bg",
   "--bg-subtle",
   "--bg-hover",

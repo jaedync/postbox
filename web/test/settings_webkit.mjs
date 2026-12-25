@@ -407,13 +407,13 @@ test('Settings names the way of sign-in after a token is saved and cleared', asy
   const { page } = await signedIn(t, 'iPhone');
   await settings(page);
   const section = page.locator('.settings-card', { hasText: 'Browser session token' });
-  await section.getByText('Signed in with HttpOnly session cookie.').waitFor();
+  await section.getByText('Signed in with browser session.').waitFor();
   await section.locator('input').fill(hub.token);
   await section.getByRole('button', { name: 'Save' }).tap();
   await section.getByText('Manual bearer token saved in this browser.').waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Save', 'the focus stays in the form');
   await section.getByRole('button', { name: 'Clear' }).tap();
-  await section.getByText('Signed in with HttpOnly session cookie.').waitFor();
+  await section.getByText('Signed in with browser session.').waitFor();
   assert.equal(await section.getByRole('button', { name: 'Clear' }).count(), 0);
 });
 

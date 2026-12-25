@@ -14,7 +14,7 @@
   --postbox-styles: 1;
   color-scheme: light;
   /* These are the Airmail colors. themes.js replaces them with the chosen theme. */
-  --signal: #cf3418; --rail: #dee3ea; --stock: #f1f3f6; --raised: #ffffff; --field: #ffffff; --keyline: #7d8a9c; --bg: #ffffff; --bg-subtle: #f7f7f8; --bg-hover: #eff0f1; --bg-active: #e7e8ea; --fg: #141f30; --fg-2: #515966; --fg-3: #5f666f; --line: #e5e6e8; --line-strong: #ced0d4; --accent: #1e49c2; --accent-ink: #1e49c2; --accent-fill: #1e49c2; --accent-on-fill: #faf8f5; --accent-tint: #e4ecff; --agent-tint: #eaf0f0; --agent-fg: #2b6b66; --ok-bg: #e6efe9; --ok-fg: #1f6b3a; --err-bg: #f7e7e6; --err-fg: #b42318; --add-bg: #e4ede7; --del-bg: #f6e5e3; --mark-bg: #e5d2af; --mark-fg: #141f30; --code-bg: #f4f5f6; --code-border: #dee0e2; --code-fg: #141f30;
+  --signal: #cf3418; --signal-ink: #a52913; --rail: #dee3ea; --stock: #f1f3f6; --raised: #ffffff; --field: #ffffff; --keyline: #7d8a9c; --bg: #ffffff; --bg-subtle: #f7f7f8; --bg-hover: #eff0f1; --bg-active: #e7e8ea; --fg: #141f30; --fg-2: #515966; --fg-3: #5f666f; --line: #e5e6e8; --line-strong: #ced0d4; --accent: #1e49c2; --accent-ink: #1e49c2; --accent-fill: #1e49c2; --accent-on-fill: #faf8f5; --accent-tint: #e4ecff; --agent-tint: #eaf0f0; --agent-fg: #2b6b66; --ok-bg: #e6efe9; --ok-fg: #1f6b3a; --err-bg: #f7e7e6; --err-fg: #b42318; --add-bg: #e4ede7; --del-bg: #f6e5e3; --mark-bg: #e5d2af; --mark-fg: #141f30; --code-bg: #f4f5f6; --code-border: #dee0e2; --code-fg: #141f30;
 
   --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-serif: var(--font-sans);
@@ -47,12 +47,12 @@
 @media (prefers-color-scheme: dark) {
   :root[data-theme="system"] {
     color-scheme: dark;
-    --signal: #ff7f61; --rail: #0d1014; --stock: #13181e; --raised: #2a3039; --field: #161a22; --keyline: #6d7a8d; --bg: #1b212a; --bg-subtle: #242a33; --bg-hover: #2d333c; --bg-active: #363c45; --fg: #e9eef6; --fg-2: #b8bdc5; --fg-3: #9fa4ad; --line: #343a42; --line-strong: #484e57; --accent: #8db0ff; --accent-ink: #8db0ff; --accent-fill: #8db0ff; --accent-on-fill: #1b212a; --accent-tint: #26385f; --agent-tint: #2f3e48; --agent-fg: #a1e4f2; --ok-bg: #303d3f; --ok-fg: #a8dab5; --err-bg: #3e383e; --err-fg: #f6aea9; --add-bg: #323f40; --del-bg: #403940; --mark-bg: #685f3d; --mark-fg: #e9eef6; --code-bg: #262c35; --code-border: #3a4049; --code-fg: #e9eef6;
+    --signal: #ff7f61; --signal-ink: #ff7f61; --rail: #0d1014; --stock: #13181e; --raised: #2a3039; --field: #161a22; --keyline: #6d7a8d; --bg: #1b212a; --bg-subtle: #242a33; --bg-hover: #2d333c; --bg-active: #363c45; --fg: #e9eef6; --fg-2: #b8bdc5; --fg-3: #9fa4ad; --line: #343a42; --line-strong: #484e57; --accent: #8db0ff; --accent-ink: #8db0ff; --accent-fill: #8db0ff; --accent-on-fill: #1b212a; --accent-tint: #26385f; --agent-tint: #2f3e48; --agent-fg: #a1e4f2; --ok-bg: #303d3f; --ok-fg: #a8dab5; --err-bg: #3e383e; --err-fg: #f6aea9; --add-bg: #323f40; --del-bg: #403940; --mark-bg: #685f3d; --mark-fg: #e9eef6; --code-bg: #262c35; --code-border: #3a4049; --code-fg: #e9eef6;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --signal: #ff7f61; --rail: #0d1014; --stock: #13181e; --raised: #2a3039; --field: #161a22; --keyline: #6d7a8d; --bg: #1b212a; --bg-subtle: #242a33; --bg-hover: #2d333c; --bg-active: #363c45; --fg: #e9eef6; --fg-2: #b8bdc5; --fg-3: #9fa4ad; --line: #343a42; --line-strong: #484e57; --accent: #8db0ff; --accent-ink: #8db0ff; --accent-fill: #8db0ff; --accent-on-fill: #1b212a; --accent-tint: #26385f; --agent-tint: #2f3e48; --agent-fg: #a1e4f2; --ok-bg: #303d3f; --ok-fg: #a8dab5; --err-bg: #3e383e; --err-fg: #f6aea9; --add-bg: #323f40; --del-bg: #403940; --mark-bg: #685f3d; --mark-fg: #e9eef6; --code-bg: #262c35; --code-border: #3a4049; --code-fg: #e9eef6;
+  --signal: #ff7f61; --signal-ink: #ff7f61; --rail: #0d1014; --stock: #13181e; --raised: #2a3039; --field: #161a22; --keyline: #6d7a8d; --bg: #1b212a; --bg-subtle: #242a33; --bg-hover: #2d333c; --bg-active: #363c45; --fg: #e9eef6; --fg-2: #b8bdc5; --fg-3: #9fa4ad; --line: #343a42; --line-strong: #484e57; --accent: #8db0ff; --accent-ink: #8db0ff; --accent-fill: #8db0ff; --accent-on-fill: #1b212a; --accent-tint: #26385f; --agent-tint: #2f3e48; --agent-fg: #a1e4f2; --ok-bg: #303d3f; --ok-fg: #a8dab5; --err-bg: #3e383e; --err-fg: #f6aea9; --add-bg: #323f40; --del-bg: #403940; --mark-bg: #685f3d; --mark-fg: #e9eef6; --code-bg: #262c35; --code-border: #3a4049; --code-fg: #e9eef6;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -138,7 +138,10 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
 :is(.nav-item, .mail-nav-slot .mail-filter-pill).is-active { background: var(--press); color: var(--fg); font-weight: 600; }
 .nav-item > svg { flex: none; width: 20px; height: 20px; }
 .nav-count, .mail-nav-slot .mail-filter-count { margin-inline-start: auto; font-size: 13px; font-weight: 500; color: var(--fg-2); }
-.mail-nav-slot [data-mail-filter="inbox"] .mail-filter-count { color: var(--signal); font-weight: 650; }
+.nav-item.is-active .nav-count,
+.mail-nav-slot .mail-filter-pill.is-active .mail-filter-count { color: var(--fg); }
+.mail-nav-slot [data-mail-filter="inbox"] .mail-filter-count,
+.mail-nav-slot [data-mail-filter="inbox"].is-active .mail-filter-count { color: var(--signal-ink, var(--signal)); font-weight: 650; }
 #nav-agents-btn { margin-top: 14px; }
 .nav-label-wrap { display: inline-flex; align-items: center; gap: 8px; }
 .sidebar-spacer { flex: 1 1 0; min-height: 16px; }
@@ -213,7 +216,8 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
   :is(.nav-item, .mail-nav-slot .mail-filter-pill), .sidebar-search .header-search-btn { flex-direction: column; justify-content: center; gap: 4px; min-height: 56px; padding: 6px 2px; font-size: 11.5px; line-height: 14px; font-weight: 550; text-align: center; }
   .header-search-label { font-size: 11.5px; line-height: 14px; }
   .nav-count, .mail-nav-slot .mail-filter-count { position: absolute; top: 4px; left: calc(50% + 8px); min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--rail); font-size: 11px; line-height: 18px; text-align: center; }
-  .mail-nav-slot [data-mail-filter="inbox"] .mail-filter-count { background: var(--signal); color: var(--bg); }
+  .mail-nav-slot [data-mail-filter="inbox"] .mail-filter-count,
+  .mail-nav-slot [data-mail-filter="inbox"].is-active .mail-filter-count { background: var(--signal); color: var(--bg); }
   .nav-bottom-row { flex-direction: column-reverse; }
   .nav-bottom-row .nav-item { width: 100%; }
   .nav-label-wrap { gap: 4px; }
@@ -234,7 +238,7 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
 .mail-filter-bar .mail-filter-pill:hover { background: var(--hover); color: var(--fg); }
 .mail-filter-bar .mail-filter-pill.is-active { background: var(--raised); color: var(--fg); box-shadow: var(--shadow-low); }
 .mail-filter-bar .mail-filter-count { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--fg-2); }
-.mail-filter-bar [data-mail-filter="inbox"] .mail-filter-count { color: var(--signal); }
+.mail-filter-bar [data-mail-filter="inbox"] .mail-filter-count { color: var(--signal-ink, var(--signal)); }
 .btn.mail-select-toggle-btn { padding: 0 10px; }
 
 .bulk-bar { display: flex; align-items: center; gap: 4px; min-height: calc(var(--ctrl-h) + 10px); padding: 0 12px; overflow-x: auto; scrollbar-width: none; background: var(--stock); }
@@ -506,7 +510,7 @@ button.reaction-pill:hover { background: var(--press); }
 .copy-post-link { grid-column: 1 / -1; display: grid; place-items: center; min-height: var(--nav-h); margin-top: 4px; border-radius: 10px; background: var(--hover); color: var(--fg); font-weight: 550; text-decoration: none; }
 .copy-post-link:hover { background: var(--press); }
 
-@media (max-width: 767.98px) { .thread-detail-title { font-size: 27px; } .thread-detail { gap: 24px; } .thread-commands { margin-right: -10px; } }
+@media (max-width: 767.98px) { .thread-detail-title { font-size: 27px; } .thread-detail { gap: 24px; } .thread-commands { margin-right: -10px; } .topbar-right .thread-commands { margin-right: 0; } }
 @media (max-width: 380px) {
   .thread-detail-title { font-size: 24px; }
   .thread-origin { gap: 8px; }
