@@ -720,6 +720,7 @@ struct ThreadFormCompletion {
     thread_id: String,
     phase: String,
     deliveries: Vec<DeliveryEvent>,
+    state_changed: bool,
 }
 
 async fn post_answers(
@@ -789,6 +790,7 @@ async fn post_answers(
                         .map_err(internal)?;
                     let was_inbox = matches!(before_thread.record.state, ThreadState::Inbox);
                     let mut deliveries = Vec::new();
+                    let mut state_changed = false;
 
                     if gate_pending && in_scope {
                         let explicit_consent = rev_bound && consent == FormConsent::Approved;
@@ -803,6 +805,7 @@ async fn post_answers(
                         };
                         match store.apply_command(tid, &gate_cmd, &principal, at) {
                             Ok(out) => {
+                                state_changed = true;
                                 gate_decision = match consent {
                                     FormConsent::Approved if rev_bound => GateDecision::Approved,
                                     FormConsent::Declined => GateDecision::Declined,
@@ -839,6 +842,7 @@ async fn post_answers(
                             at,
                         ) {
                             Ok(out) => {
+                                state_changed = true;
                                 gate_decision = GateDecision::Withdrawn;
                                 deliveries.extend(out.deliveries);
                             }
@@ -867,7 +871,10 @@ async fn post_answers(
                             &principal,
                             at,
                         ) {
-                            Ok(out) => deliveries.extend(out.deliveries),
+                            Ok(out) => {
+                                state_changed = true;
+                                deliveries.extend(out.deliveries);
+                            }
                             Err(StoreError::Transition(TransitionError::InvalidState)) => {}
                             Err(e) => {
                                 return Err(err_json(
@@ -920,6 +927,7 @@ async fn post_answers(
                         thread_id: tid.clone(),
                         phase,
                         deliveries,
+                        state_changed,
                     });
                 }
 
@@ -931,7 +939,9 @@ async fn post_answers(
                     thread_id,
                     gate_decision,
                 ));
-                if let Some(ref comp) = completion {
+                if let Some(ref comp) = completion
+                    && comp.state_changed
+                {
                     kinds.push(ResponseEventKind::ThreadStateChanged {
                         thread_id: comp.thread_id.clone(),
                         phase: comp.phase.clone(),

@@ -1318,6 +1318,7 @@ export class PostboxWatcher extends EventEmitter {
  */
 export class PostboxClient extends EventEmitter {
   #idleSockets = [];
+  #resolvedTransport = null;
 
   /**
    * @param {{ socketPath?: string | null, baseUrl?: string, token?: string | null, principal?: string, transport?: "auto" | "unix" | "http", requestTimeoutMs?: number, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, credentialsPath?: string | null, env?: NodeJS.ProcessEnv, homedir?: string, onWarning?: (msg: string) => void }} [options]
@@ -1387,11 +1388,19 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
+   * Return the active peer address (registered qualified peer when available, otherwise principal).
+   */
+  activePeer() {
+    return this.peer ?? this.principal;
+  }
+
+  /**
    * Return true when peer RPC operations should route over HTTP/HTTPS (central hub mode).
    */
   usesHttpTransport() {
     if (this.transport === "http") return true;
     if (this.transport === "unix") return false;
+    if (this.#resolvedTransport) return this.#resolvedTransport === "http";
     if (isRemoteBaseUrl(this.baseUrl)) return true;
     return !this.socketPath || !fs.existsSync(this.socketPath);
   }
@@ -1597,6 +1606,7 @@ export class PostboxClient extends EventEmitter {
       }
       if (forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
       const peer = await this.httpJson("POST", "/api/peers/register", body);
+      if (this.transport === "auto") this.#resolvedTransport = "http";
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
         if (this.peer !== peer.address) this.canonicalPrincipal = null;
         this.peer = peer.address;
@@ -1606,7 +1616,9 @@ export class PostboxClient extends EventEmitter {
       }
       return { status: "ok", peer, event_seq: peer.event_seq };
     }
-    return this.rpc({ op: "register", id, name, machine, cwd });
+    const resp = await this.rpc({ op: "register", id, name, machine, cwd });
+    if (this.transport === "auto") this.#resolvedTransport = "unix";
+    return resp;
   }
 
   /**
@@ -1707,7 +1719,7 @@ export class PostboxClient extends EventEmitter {
   async heartbeat(params = {}) {
     const body = params.name
       ? { name: params.name, ...(params.machine ? { machine: params.machine } : {}) }
-      : { peer: params.peer ?? this.peer ?? this.principal };
+      : { peer: params.peer ?? this.activePeer() };
     const resolvedDisplayName =
       sanitizeDisplayName(params.displayName ?? params.display_name) ?? this.displayName;
     if (resolvedDisplayName) {
@@ -1740,7 +1752,7 @@ export class PostboxClient extends EventEmitter {
   async disconnect(params = {}) {
     const body = params.name
       ? { name: params.name, ...(params.machine ? { machine: params.machine } : {}) }
-      : { peer: params.peer ?? this.principal };
+      : { peer: params.peer ?? this.activePeer() };
     return this.httpJson("POST", "/api/peers/disconnect", body);
   }
 
@@ -1756,7 +1768,7 @@ export class PostboxClient extends EventEmitter {
   /**
    * @param {{ from?: string, to: string, text: string, threadId?: string }} params
    */
-  async send({ from = this.principal, to, text, threadId }) {
+  async send({ from = this.activePeer(), to, text, threadId }) {
     if (this.usesHttpTransport()) {
       const body = { from, to, text };
       if (threadId) body.thread_id = threadId;
@@ -1773,7 +1785,7 @@ export class PostboxClient extends EventEmitter {
   /**
    * @param {string} [peer]
    */
-  async pollInbox(peer = this.principal) {
+  async pollInbox(peer = this.activePeer()) {
     if (this.usesHttpTransport()) {
       const msgs = await this.httpJson("POST", `/api/peers/inbox/${encodeURIComponent(peer)}`, {});
       if (!Array.isArray(msgs)) return [];
@@ -1789,7 +1801,7 @@ export class PostboxClient extends EventEmitter {
   /**
    * @param {{ from?: string, to: string, text: string, timeoutMs?: number, correlationId?: string, wait?: boolean }} params
    */
-  async ask({ from = this.principal, to, text, timeoutMs = 30_000, correlationId, wait = true }) {
+  async ask({ from = this.activePeer(), to, text, timeoutMs = 30_000, correlationId, wait = true }) {
     if (this.usesHttpTransport()) {
       const body = { from, to, text, timeout_ms: timeoutMs, wait };
       if (correlationId) body.correlation_id = correlationId;
@@ -1832,7 +1844,7 @@ export class PostboxClient extends EventEmitter {
   /**
    * @param {{ askId: string, from?: string, text: string }} params
    */
-  async reply({ askId, from = this.principal, text }) {
+  async reply({ askId, from = this.activePeer(), text }) {
     if (this.usesHttpTransport()) {
       const resp = await this.httpJson("POST", "/api/peers/reply", {
         correlation_id: askId,

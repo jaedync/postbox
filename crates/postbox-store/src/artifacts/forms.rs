@@ -85,7 +85,7 @@ impl Store {
 
         let row: Option<(String, i64, i64, Option<String>)> = tx
             .query_row(
-                "SELECT kind, current_rev, server_rev, thread_id FROM artifacts WHERE id = ?1",
+                "SELECT kind, current_rev, server_rev, thread_id FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
                 params![artifact_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -174,6 +174,13 @@ impl Store {
         include_private: bool,
     ) -> Result<FormAnswersEnvelope, ArtifactStoreError> {
         let art = self.get_artifact(artifact_id, None)?.artifact;
+        if !include_private && art.private {
+            return Ok(FormAnswersEnvelope {
+                artifact_id: artifact_id.to_string(),
+                server_rev: art.server_rev,
+                answers: Vec::new(),
+            });
+        }
         let sql = if include_private {
             "SELECT a.* FROM artifact_form_answers a WHERE a.artifact_id = ?1 ORDER BY a.id ASC"
         } else {

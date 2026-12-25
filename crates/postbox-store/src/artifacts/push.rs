@@ -45,10 +45,21 @@ impl std::fmt::Debug for PushTarget {
     }
 }
 
-fn require_live_human(token: &StoredToken) -> Result<(), ArtifactStoreError> {
-    if token.scope != "human" || token.revoked_at.is_some() {
+fn require_live_human_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    token: &StoredToken,
+) -> Result<(), ArtifactStoreError> {
+    let live: i64 = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM tokens
+            WHERE id = ?1 AND scope = 'human' AND principal_id = ?2 AND revoked_at IS NULL
+        )",
+        params![token.id, token.principal_id],
+        |r| r.get(0),
+    )?;
+    if live == 0 {
         return Err(ArtifactStoreError::Forbidden(
-            "push subscriptions require a human login".into(),
+            "push subscriptions require a live human login".into(),
         ));
     }
     Ok(())
@@ -127,7 +138,11 @@ impl Store {
         token: &StoredToken,
         now: u64,
     ) -> Result<StoredPushSubscription, ArtifactStoreError> {
-        require_live_human(token)?;
+        if token.scope != "human" || token.revoked_at.is_some() {
+            return Err(ArtifactStoreError::Forbidden(
+                "push subscriptions require a human login".into(),
+            ));
+        }
         if !endpoint.starts_with("https://")
             || p256dh.trim().is_empty()
             || auth_key.trim().is_empty()
@@ -142,6 +157,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_live_human_on_tx(&tx, token)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT id, principal_id FROM push_subscriptions WHERE endpoint = ?1",
@@ -188,9 +204,16 @@ impl Store {
         sub_id: &str,
         token: &StoredToken,
     ) -> Result<(), ArtifactStoreError> {
-        require_live_human(token)?;
-        let owner: Option<String> = self
+        if token.scope != "human" || token.revoked_at.is_some() {
+            return Err(ArtifactStoreError::Forbidden(
+                "push subscriptions require a human login".into(),
+            ));
+        }
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_live_human_on_tx(&tx, token)?;
+        let owner: Option<String> = tx
             .query_row(
                 "SELECT principal_id FROM push_subscriptions WHERE id = ?1",
                 params![sub_id],
@@ -204,7 +227,15 @@ impl Store {
                 "cannot delete another principal's push subscription".into(),
             ));
         }
-        self.expire_push_subscription(sub_id)?;
+        tx.execute(
+            "DELETE FROM push_deliveries WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        tx.execute(
+            "DELETE FROM push_subscriptions WHERE id = ?1",
+            params![sub_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

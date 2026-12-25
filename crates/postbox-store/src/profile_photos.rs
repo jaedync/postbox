@@ -46,12 +46,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A scoped peer key must not also name an independently issued token.
+        // A scoped peer key must not also name an active independently issued token.
         let handle: Option<String> = tx
             .query_row(
                 "SELECT handle FROM handles WHERE principal_id = ?1 AND via = ?2
              AND NOT (?2 = 'agent' AND instr(?1, '::') > 0 AND EXISTS (
-                 SELECT 1 FROM tokens WHERE principal_id = ?1
+                 SELECT 1 FROM tokens WHERE principal_id = ?1 AND revoked_at IS NULL
              ))",
                 params![id, via],
                 |row| row.get(0),

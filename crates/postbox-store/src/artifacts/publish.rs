@@ -114,6 +114,18 @@ fn resolve_target_revision(
     now: u64,
 ) -> Result<TargetRevision, ArtifactStoreError> {
     let Some(existing_id) = &input.artifact_id else {
+        if let Some(ref tid) = input.thread_id {
+            let trashed: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT trashed_at FROM threads WHERE id = ?1",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matches!(trashed, Some(Some(_))) {
+                return Err(ArtifactStoreError::NotFound(tid.clone()));
+            }
+        }
         return Ok(TargetRevision {
             artifact_id: Uuid::now_v7().to_string(),
             slug: input.slug.clone(),

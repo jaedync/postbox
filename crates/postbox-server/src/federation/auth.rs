@@ -374,11 +374,14 @@ pub(super) struct CreateTokenBody {
     principal_id: Option<String>,
 }
 
+/// Grace window after approval so a client polling near pending expiry can collect its one-time token.
+pub(super) const APPROVED_TOKEN_PICKUP_WINDOW_SECS: u64 = 120;
+
 pub(super) fn sweep_expired_devices(inner: &mut FederationInner, now: u64) {
-    inner.device_by_code.retain(|_, rec| {
-        let pending_expired =
-            matches!(rec.state, DeviceAuthState::Pending { expires_at } if now >= expires_at);
-        !pending_expired && now < rec.expires_at
+    inner.device_by_code.retain(|_, rec| match &rec.state {
+        DeviceAuthState::Pending { expires_at } => now < *expires_at && now < rec.expires_at,
+        DeviceAuthState::Approved { .. } => now < rec.expires_at,
+        DeviceAuthState::Denied | DeviceAuthState::Expired => now < rec.expires_at,
     });
     let valid_codes: std::collections::HashSet<&String> = inner.device_by_code.keys().collect();
     inner
@@ -525,8 +528,11 @@ fn ensure_pending_not_expired(
 ) -> Result<(), (StatusCode, String)> {
     match current_state {
         DeviceAuthState::Pending { expires_at } if now >= *expires_at => {
-            if let Some(rec) = inner.device_by_code.get_mut(device_code) {
-                rec.state = DeviceAuthState::Expired;
+            if let Some(rec) = inner.device_by_code.get_mut(device_code)
+                && let Ok(expired) =
+                    transition_device_auth(&rec.state, DeviceAuthCommand::Expire, now)
+            {
+                rec.state = expired;
             }
             Err((StatusCode::GONE, "device code has expired".into()))
         }
@@ -636,6 +642,9 @@ pub(super) async fn device_approve(
                     rec.state = next_state;
                     rec.requested_scope = effective_scope;
                     rec.plaintext_token = Some(plaintext);
+                    rec.expires_at = rec
+                        .expires_at
+                        .max(now.saturating_add(APPROVED_TOKEN_PICKUP_WINDOW_SECS));
                 }
                 Ok(())
             }
@@ -685,7 +694,11 @@ pub(super) async fn device_deny(
     let next_state = transition_device_auth(&rec.state, DeviceAuthCommand::Deny, now).map_err(
         |e| match e {
             DeviceAuthError::Expired => {
-                rec.state = DeviceAuthState::Expired;
+                if let Ok(expired) =
+                    transition_device_auth(&rec.state, DeviceAuthCommand::Expire, now)
+                {
+                    rec.state = expired;
+                }
                 (StatusCode::GONE, e.to_string())
             }
             _ => (StatusCode::CONFLICT, e.to_string()),

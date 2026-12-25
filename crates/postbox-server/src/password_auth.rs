@@ -107,14 +107,26 @@ impl LoginRateLimiter {
                 Self::prune_queue(q, now);
                 !q.is_empty() || state.in_flight.get(k).copied().unwrap_or(0) > 0
             });
-            if state.failures.len() >= MAX_TRACKED_KEYS
-                && let Some(oldest_key) = state
+            if state.failures.len() >= MAX_TRACKED_KEYS {
+                // Prefer evicting a non-locked key over an actively locked-out key.
+                let victim = state
                     .failures
                     .iter()
+                    .filter(|(k, q)| {
+                        let active = state.in_flight.get(*k).copied().unwrap_or(0);
+                        q.len().saturating_add(active) < MAX_LOGIN_FAILURES
+                    })
                     .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
-                    .map(|(k, _)| k.clone())
-            {
-                state.failures.remove(&oldest_key);
+                    .or_else(|| {
+                        state
+                            .failures
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(oldest_key) = victim {
+                    state.failures.remove(&oldest_key);
+                }
             }
         }
     }
@@ -213,6 +225,9 @@ impl LoginRateLimiter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let active = st.in_flight.get(key).copied().unwrap_or(0);
         let Some(queue) = st.failures.get_mut(key) else {
+            if active >= MAX_LOGIN_FAILURES {
+                return Err(LOGIN_WINDOW_SECS);
+            }
             return Ok(());
         };
         Self::prune_queue(queue, now);

@@ -41,9 +41,31 @@ struct MarkReadBody {
 struct ForumActor {
     principal_key: String,
     token_principal_id: String,
-    via: String,
-    scope: String,
+    scope: TokenScope,
     peer: Option<String>,
+}
+
+impl ForumActor {
+    fn via(&self) -> &'static str {
+        if self.scope == TokenScope::Human {
+            "human"
+        } else {
+            "agent"
+        }
+    }
+
+    fn scope_name(&self) -> &'static str {
+        match self.scope {
+            TokenScope::Human => "human",
+            TokenScope::Agent => "agent",
+            TokenScope::Read => "read",
+            TokenScope::Keep => "keep",
+        }
+    }
+
+    fn is_agent_write(&self) -> bool {
+        self.scope == TokenScope::Agent
+    }
 }
 
 fn require_forum_actor_with(
@@ -60,23 +82,12 @@ fn require_forum_actor_with(
             scope,
             principal_id,
         } => {
-            let scope_name = match scope {
-                TokenScope::Human => "human",
-                TokenScope::Agent => "agent",
-                TokenScope::Read => "read",
-                TokenScope::Keep => "keep",
-            };
-            let via = if matches!(scope, TokenScope::Human) {
-                "human".to_string()
-            } else {
-                "agent".to_string()
-            };
             let peer_header = headers
                 .get("x-postbox-peer")
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let effective_key = if via == "agent" {
+            let effective_key = if scope != TokenScope::Human {
                 resolve_effective_principal_key(&principal_id, peer_header.as_deref())
             } else {
                 principal_id.clone()
@@ -84,8 +95,7 @@ fn require_forum_actor_with(
             Ok(ForumActor {
                 principal_key: effective_key,
                 token_principal_id: principal_id,
-                via,
-                scope: scope_name.to_string(),
+                scope,
                 peer: peer_header,
             })
         }
@@ -101,22 +111,41 @@ async fn get_me(
     let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
     let now = now_secs();
     let preferred_name = crate::extract_preferred_name(&headers, None);
-    let handle = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        if actor.via == "agent" {
+    let handle = match actor.scope {
+        TokenScope::Agent => {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
             store
                 .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), now)
                 .map_err(map_store_err)?
-        } else {
+        }
+        TokenScope::Human => {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
             store
-                .ensure_handle(&actor.principal_key, &actor.via, now)
+                .ensure_handle(&actor.principal_key, "human", now)
                 .map_err(map_store_err)?
         }
+        TokenScope::Read | TokenScope::Keep => {
+            let principal_key = actor.principal_key.clone();
+            state
+                .run_read(
+                    |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+                    move |store| {
+                        let existing = store.lookup_handle(&principal_key).map_err(map_store_err)?;
+                        Ok(existing.unwrap_or_else(|| {
+                            postbox_store::forum::candidate_agent_handle(&principal_key, 0)
+                        }))
+                    },
+                )
+                .await?
+        }
     };
-    if actor.via == "agent" {
+    if actor.is_agent_write() {
         state.sync_registered_peer_handle(
             actor.peer.as_deref(),
             &actor.token_principal_id,
@@ -125,9 +154,9 @@ async fn get_me(
         );
     }
     Ok(Json(MeResponse {
-        principal_id: actor.principal_key,
-        via: actor.via,
-        scope: actor.scope,
+        principal_id: actor.principal_key.clone(),
+        via: actor.via().to_string(),
+        scope: actor.scope_name().to_string(),
         handle,
         peer: actor.peer,
     }))
@@ -141,10 +170,10 @@ async fn toggle_reaction(
     Json(body): Json<ReactionBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
-    if actor.scope == "read" {
+    if !actor.scope.can_write_threads() {
         return Err((
             StatusCode::FORBIDDEN,
-            "read-only token cannot add message reactions".into(),
+            "read or keep token cannot add message reactions".into(),
         ));
     }
     let at = now_secs();
@@ -154,7 +183,7 @@ async fn toggle_reaction(
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        if actor.via == "agent" && preferred_name.is_some() {
+        if actor.is_agent_write() && preferred_name.is_some() {
             store
                 .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), at)
                 .map_err(map_store_err)?;
@@ -164,17 +193,17 @@ async fn toggle_reaction(
                 &thread_id,
                 &message_id,
                 &actor.principal_key,
-                &actor.via,
+                actor.via(),
                 &body.emoji,
                 at,
             )
             .map_err(map_store_err)?;
-        if actor.via == "agent" {
+        if actor.is_agent_write() {
             let _ = store.record_principal_activity(&actor.principal_key, at);
         }
         outcome
     };
-    if actor.via == "agent" {
+    if actor.is_agent_write() {
         state.sync_registered_peer_handle(
             actor.peer.as_deref(),
             &actor.token_principal_id,
@@ -192,9 +221,9 @@ async fn toggle_reaction(
         ResponseEventKind::MessageReaction {
             thread_id: thread_id.clone(),
             message_id: message_id.clone(),
-            actor: actor.principal_key,
+            actor: actor.principal_key.clone(),
             actor_handle: Some(outcome.handle.clone()),
-            via: actor.via,
+            via: actor.via().to_string(),
             emoji: body.emoji.trim().to_string(),
             toggled: outcome.toggled,
         },
@@ -216,6 +245,12 @@ async fn mark_thread_read(
     body: Option<Json<MarkReadBody>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
+    if !actor.scope.can_write_threads() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "read or keep token cannot mark threads read".into(),
+        ));
+    }
     let last_read_id = body.and_then(|Json(b)| b.last_read_message_id);
     let at = now_secs();
     let preferred_name = crate::extract_preferred_name(&headers, None);
@@ -224,7 +259,7 @@ async fn mark_thread_read(
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        if actor.via == "agent" && preferred_name.is_some() {
+        if actor.is_agent_write() && preferred_name.is_some() {
             store
                 .upsert_agent_handle(&actor.principal_key, preferred_name.as_deref(), at)
                 .map_err(map_store_err)?;
@@ -233,12 +268,12 @@ async fn mark_thread_read(
             .mark_thread_read(
                 &thread_id,
                 &actor.principal_key,
-                &actor.via,
+                actor.via(),
                 last_read_id.as_deref(),
                 at,
             )
             .map_err(map_store_err)?;
-        let delivery_update = if actor.via == "agent" {
+        let delivery_update = if actor.is_agent_write() {
             let _ = store.record_principal_activity(&actor.principal_key, at);
             store
                 .mark_delivery_picked_up(&thread_id, &actor.principal_key, &handle, at)
@@ -248,7 +283,7 @@ async fn mark_thread_read(
         };
         (handle, reads, delivery_update)
     };
-    if actor.via == "agent" {
+    if actor.is_agent_write() {
         state.sync_registered_peer_handle(
             actor.peer.as_deref(),
             &actor.token_principal_id,
@@ -275,7 +310,7 @@ async fn mark_thread_read(
             at,
         });
     }
-    if actor.via == "agent" {
+    if actor.is_agent_write() {
         state.broadcast_peer_activity_for(Some(thread_id.clone()), Some(handle.clone()), at);
     }
 
@@ -284,7 +319,7 @@ async fn mark_thread_read(
             thread_id: thread_id.clone(),
             actor: actor.principal_key.clone(),
             actor_handle: Some(handle.clone()),
-            via: actor.via,
+            via: actor.via().to_string(),
             last_read_message_id: reads
                 .iter()
                 .find(|r| r.principal_id == actor.principal_key)
@@ -312,60 +347,65 @@ async fn get_thread_timeline(
     let now = now_secs();
     let tid = thread_id.clone();
 
-    let (messages, events, reads, participants, viewer_handle, delivery) = if let Some(ref a) = viewer {
-        let store_mutex = Arc::clone(&state.store);
-        let principal_key = a.principal_key.clone();
-        let via = a.via.clone();
-        let scope = a.scope.clone();
-        tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
-            let store = store_mutex
-                .lock()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-            let viewer_handle = if via == "agent" {
-                store
-                    .upsert_agent_handle(&principal_key, preferred_name.as_deref(), now)
-                    .ok()
-            } else {
-                store.ensure_handle(&principal_key, &via, now).ok()
-            };
-            let messages = store
-                .list_messages_enriched(&tid, Some(principal_key.as_str()))
-                .map_err(map_store_err)?;
-            let events = store.list_thread_audit(&tid).map_err(map_store_err)?;
-            let reads = store.list_thread_reads(&tid).map_err(map_store_err)?;
-            let participants = store.thread_participants(&messages, &events, &reads);
-            let delivery = store.get_delivery(&tid).map_err(map_store_err)?;
-            if scope == "agent" {
-                let _ = store.record_principal_activity(&principal_key, now);
-            }
-            Ok((messages, events, reads, participants, viewer_handle, delivery))
-        })
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "blocking task failed".into()))??
-    } else {
-        state
-            .run_read(
-                |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
-                move |store| {
-                    let messages = store
-                        .list_messages_enriched(&tid, None)
-                        .map_err(map_store_err)?;
-                    let events = store.list_thread_audit(&tid).map_err(map_store_err)?;
-                    let reads = store.list_thread_reads(&tid).map_err(map_store_err)?;
-                    let participants = store.thread_participants(&messages, &events, &reads);
-                    let delivery = store.get_delivery(&tid).map_err(map_store_err)?;
-                    Ok((messages, events, reads, participants, None, delivery))
-                },
-            )
-            .await?
+    let (messages, events, reads, participants, viewer_handle, delivery) = match viewer.as_ref() {
+        Some(a) if a.scope.can_write_threads() => {
+            let store_mutex = Arc::clone(&state.store);
+            let principal_key = a.principal_key.clone();
+            let scope = a.scope;
+            tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+                let store = store_mutex
+                    .lock()
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+                let viewer_handle = if scope == TokenScope::Agent {
+                    store
+                        .upsert_agent_handle(&principal_key, preferred_name.as_deref(), now)
+                        .ok()
+                } else {
+                    store.ensure_handle(&principal_key, "human", now).ok()
+                };
+                let messages = store
+                    .list_messages_enriched(&tid, Some(principal_key.as_str()))
+                    .map_err(map_store_err)?;
+                let events = store.list_thread_audit(&tid).map_err(map_store_err)?;
+                let reads = store.list_thread_reads(&tid).map_err(map_store_err)?;
+                let participants = store.thread_participants(&messages, &events, &reads);
+                let delivery = store.get_delivery(&tid).map_err(map_store_err)?;
+                if scope == TokenScope::Agent {
+                    let _ = store.record_principal_activity(&principal_key, now);
+                }
+                Ok((messages, events, reads, participants, viewer_handle, delivery))
+            })
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "blocking task failed".into()))??
+        }
+        other => {
+            let viewer_key = other.map(|a| a.principal_key.clone());
+            state
+                .run_read(
+                    |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
+                    move |store| {
+                        let viewer_handle = match viewer_key.as_deref() {
+                            Some(pk) => store.lookup_handle(pk).ok().flatten(),
+                            None => None,
+                        };
+                        let messages = store
+                            .list_messages_enriched(&tid, viewer_key.as_deref())
+                            .map_err(map_store_err)?;
+                        let events = store.list_thread_audit(&tid).map_err(map_store_err)?;
+                        let reads = store.list_thread_reads(&tid).map_err(map_store_err)?;
+                        let participants = store.thread_participants(&messages, &events, &reads);
+                        let delivery = store.get_delivery(&tid).map_err(map_store_err)?;
+                        Ok((messages, events, reads, participants, viewer_handle, delivery))
+                    },
+                )
+                .await?
+        }
     };
     if let (Some(a), Some(h)) = (&viewer, viewer_handle.as_deref())
-        && a.via == "agent"
+        && a.is_agent_write()
     {
         state.sync_registered_peer_handle(a.peer.as_deref(), &a.token_principal_id, h, now);
-        if a.scope == "agent" {
-            state.broadcast_peer_activity_for(Some(thread_id.clone()), Some(h.to_string()), now);
-        }
+        state.broadcast_peer_activity_for(Some(thread_id.clone()), Some(h.to_string()), now);
     }
 
     Ok(Json(serde_json::json!({
@@ -409,7 +449,7 @@ async fn set_follow(
     Json(body): Json<FollowPreference>,
 ) -> Result<Json<FollowPreference>, (StatusCode, String)> {
     let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
-    if actor.scope != "human" {
+    if actor.scope != TokenScope::Human {
         return Err((StatusCode::FORBIDDEN, "human account required".into()));
     }
     state.store.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?

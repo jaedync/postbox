@@ -804,6 +804,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         if (starts && lastCtx?.isIdle?.() === true) {
           run = "Starting";
           startLimit = nowMs() + START_LIMIT_MS;
+          watchForIdle();
         }
         if (!start) unread = true;
       } catch (err) {
@@ -817,15 +818,20 @@ export default function registerPostboxExtension(pi, options = {}) {
   // have no such event, so look again.
   const watchForIdle = () => {
     clearTimeout(heldTimer);
+    if (!sessionStarted || run === "Running" || run === "Settling" || (!held.size && run !== "Starting")) {
+      heldTimer = null;
+      return;
+    }
+    const delay = held.size ? IDLE_CHECK_MS : Math.max(1, startLimit - nowMs());
     heldTimer = setTimeout(() => {
       heldTimer = null;
-      if (!sessionStarted || !held.size || run === "Running" || run === "Settling") return;
+      if (!sessionStarted || (!held.size && run !== "Starting") || run === "Running" || run === "Settling") return;
       // Pi is also idle while it waits to begin the run it was asked for. A second run asked
       // for now would wait for the whole first one; the first one's turns deliver instead.
       if (lastCtx?.isIdle?.() === false || (run === "Starting" && nowMs() < startLimit)) return watchForIdle();
       run = "Idle";
-      deliverHeld(true);
-    }, IDLE_CHECK_MS);
+      if (held.size) deliverHeld(true);
+    }, delay);
     heldTimer.unref?.();
   };
 
@@ -838,6 +844,8 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   pi.on("agent_start", () => {
     run = "Running";
+    clearTimeout(heldTimer);
+    heldTimer = null;
   });
 
   const pickup = async (owner, batch, event) => {

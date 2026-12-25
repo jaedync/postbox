@@ -36,7 +36,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, i64, i64)> = tx
             .query_row(
-                "SELECT title, current_rev, private FROM artifacts WHERE id = ?1",
+                "SELECT title, current_rev, private FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
                 params![artifact_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -104,7 +104,10 @@ impl Store {
         anchor_target: Option<&str>,
         include_private: bool,
     ) -> Result<Vec<StoredComment>, ArtifactStoreError> {
-        let _ = self.get_artifact(artifact_id, None)?;
+        let art = self.get_artifact(artifact_id, None)?.artifact;
+        if !include_private && art.private {
+            return Ok(Vec::new());
+        }
         let sql = if include_private {
             "SELECT c.id, c.artifact_id, c.artifact_rev, c.anchor_kind, c.anchor_target, c.body, c.author, c.via, c.created_at
              FROM artifact_comments c WHERE c.artifact_id = ?1 ORDER BY c.created_at ASC"

@@ -22,7 +22,7 @@ fn load_latest_payload_for_kind(
 ) -> Result<(u64, String), ArtifactStoreError> {
     let row: Option<(String, i64)> = tx
         .query_row(
-            "SELECT kind, current_rev FROM artifacts WHERE id = ?1",
+            "SELECT kind, current_rev FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
             params![artifact_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

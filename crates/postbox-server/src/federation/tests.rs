@@ -270,6 +270,48 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
         assert!(!inner.device_code_by_user.contains_key("OLD-1"));
         assert!(inner.device_by_code.contains_key("dev-fresh"));
         assert!(inner.device_code_by_user.contains_key("NEW-1"));
+
+        // P-12: Approving at expires_at - 1 extends pickup window so sweeping at original expires_at
+        // keeps the uncollected token available until pickup_until.
+        use super::auth::APPROVED_TOKEN_PICKUP_WINDOW_SECS;
+        let orig_expiry = 300u64;
+        let approve_at = orig_expiry - 1;
+        let approved_state = transition_device_auth(
+            &DeviceAuthState::Pending {
+                expires_at: orig_expiry,
+            },
+            DeviceAuthCommand::Approve {
+                token_id: "tok-pickup".into(),
+                scope: TokenScope::Agent,
+            },
+            approve_at,
+        )
+        .unwrap();
+        let extended_expiry = orig_expiry.max(approve_at + APPROVED_TOKEN_PICKUP_WINDOW_SECS);
+        inner.device_by_code.insert(
+            "dev-approved".into(),
+            DeviceAuthRecord {
+                requested_scope: TokenScope::Agent,
+                label: "pickup".into(),
+                created_at: 100,
+                expires_at: extended_expiry,
+                state: approved_state,
+                plaintext_token: Some("pb_one_time_secret".into()),
+            },
+        );
+        inner
+            .device_code_by_user
+            .insert("APP-1".into(), "dev-approved".into());
+        sweep_expired_devices(&mut inner, orig_expiry);
+        assert!(
+            inner.device_by_code.contains_key("dev-approved"),
+            "approved uncollected token must survive sweep at original pending expiry"
+        );
+        sweep_expired_devices(&mut inner, extended_expiry);
+        assert!(
+            !inner.device_by_code.contains_key("dev-approved"),
+            "approved record is swept once extended pickup window elapses"
+        );
     }
 
     // 3. Stale pending_remote_replies older than 300s are swept during liveness ticks.

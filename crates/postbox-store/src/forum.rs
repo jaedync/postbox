@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS handles (
     handle TEXT UNIQUE NOT NULL,
     via TEXT NOT NULL CHECK (via IN ('human', 'agent')),
     created_at INTEGER NOT NULL,
-    last_activity_at INTEGER
+    last_activity_at INTEGER,
+    last_touched_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS message_reactions (
@@ -162,6 +163,9 @@ fn migrate_handles_activity_column(conn: &Connection) -> Result<(), StoreError> 
         .collect::<Result<Vec<_>, _>>()?;
     if !cols.iter().any(|c| c == "last_activity_at") {
         conn.execute("ALTER TABLE handles ADD COLUMN last_activity_at INTEGER", [])?;
+    }
+    if !cols.iter().any(|c| c == "last_touched_at") {
+        conn.execute("ALTER TABLE handles ADD COLUMN last_touched_at INTEGER", [])?;
     }
     Ok(())
 }
@@ -523,62 +527,91 @@ pub fn is_handle_unreferenced_on_conn(
     Ok(referenced == 0)
 }
 
-fn touch_agent_handle_created_at(
+#[derive(Clone, Copy)]
+enum ReclaimPolicy<'a> {
+    None,
+    Reclaim {
+        active: &'a HashSet<String>,
+        offline: &'a HashSet<String>,
+    },
+}
+
+fn touch_agent_handle(
     conn: &Connection,
     principal_id: &str,
     now: u64,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE handles SET created_at = MAX(created_at, ?2) WHERE principal_id = ?1 AND via = 'agent'",
+        "UPDATE handles
+         SET last_touched_at = MAX(COALESCE(last_touched_at, created_at), ?2)
+         WHERE principal_id = ?1 AND via = 'agent'",
         params![principal_id, now as i64],
     )?;
     Ok(())
 }
 
-fn try_claim_or_reclaim_candidate(
+fn try_claim_candidate(
     conn: &Connection,
     principal_id: &str,
     candidate: &str,
-    active_principals: &HashSet<String>,
-    offline_principals: &HashSet<String>,
+    policy: ReclaimPolicy<'_>,
     now: u64,
 ) -> Result<Option<String>, StoreError> {
-    let owner: Option<(String, String, i64)> = conn
+    let owner: Option<(String, String, i64, Option<i64>)> = conn
         .query_row(
-            "SELECT principal_id, via, created_at FROM handles WHERE handle = ?1",
+            "SELECT principal_id, via, created_at, last_touched_at FROM handles WHERE handle = ?1",
             params![candidate],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some((other, other_via, other_created_at)) = owner {
+    if let Some((other, other_via, other_created_at, other_touched_at)) = owner {
         if other == principal_id {
-            touch_agent_handle_created_at(conn, principal_id, now)?;
+            touch_agent_handle(conn, principal_id, now)?;
             return Ok(Some(candidate.to_string()));
         }
-        let explicitly_offline = offline_principals.contains(&other);
-        let past_grace = (other_created_at.max(0) as u64)
-            <= now.saturating_sub(HANDLE_RECLAIM_GRACE_SECS);
-        if other_via != "agent"
-            || active_principals.contains(&other)
-            || (!explicitly_offline && !past_grace)
-            || !is_handle_unreferenced_on_conn(conn, &other, candidate)?
-        {
-            return Ok(None);
-        }
-        let deleted = conn.execute(
-            "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
-            params![other],
-        )?;
-        if deleted == 0 {
-            return Ok(None);
+        match policy {
+            ReclaimPolicy::None => return Ok(None),
+            ReclaimPolicy::Reclaim { active, offline } => {
+                let explicitly_offline = offline.contains(&other);
+                let touched = other_touched_at.unwrap_or(other_created_at).max(0) as u64;
+                let past_grace = touched <= now.saturating_sub(HANDLE_RECLAIM_GRACE_SECS);
+                if other_via != "agent"
+                    || active.contains(&other)
+                    || (!explicitly_offline && !past_grace)
+                    || !is_handle_unreferenced_on_conn(conn, &other, candidate)?
+                {
+                    return Ok(None);
+                }
+                let deleted = conn.execute(
+                    "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
+                    params![other],
+                )?;
+                if deleted == 0 {
+                    return Ok(None);
+                }
+            }
         }
     }
     match conn.execute(
-        "INSERT INTO handles(principal_id, handle, via, created_at)
-         VALUES(?1, ?2, 'agent', ?3)
-         ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle, created_at = MAX(handles.created_at, excluded.created_at)",
+        "INSERT INTO handles(principal_id, handle, via, created_at, last_touched_at)
+         VALUES(?1, ?2, 'agent', ?3, ?3)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           handle = excluded.handle,
+           last_touched_at = MAX(COALESCE(handles.last_touched_at, handles.created_at), excluded.last_touched_at)
+         WHERE handles.via = 'agent'",
         params![principal_id, candidate, now as i64],
     ) {
+        Ok(0) => {
+            // Existing row has via = 'human' (concurrent insert); preserve it unchanged.
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT handle FROM handles WHERE principal_id = ?1",
+                    params![principal_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(existing)
+        }
         Ok(_) => Ok(Some(candidate.to_string())),
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -589,12 +622,11 @@ fn try_claim_or_reclaim_candidate(
     }
 }
 
-fn ensure_agent_handle_reclaiming_on_conn(
+fn ensure_agent_handle_on_conn(
     conn: &Connection,
     principal_id: &str,
     preferred_name: Option<&str>,
-    active_principals: &HashSet<String>,
-    offline_principals: &HashSet<String>,
+    policy: ReclaimPolicy<'_>,
     now: u64,
 ) -> Result<String, StoreError> {
     let existing: Option<(String, String)> = conn
@@ -615,13 +647,26 @@ fn ensure_agent_handle_reclaiming_on_conn(
     let try_upgrade_numbered =
         |cur: &str, base: &str, use_candidate_fn: bool| -> Result<String, StoreError> {
             let Some(cur_num) = numbered_variant_index(cur, base) else {
-                touch_agent_handle_created_at(conn, principal_id, now)?;
+                touch_agent_handle(conn, principal_id, now)?;
                 return Ok(cur.to_string());
             };
             // Preserve historical handle immutability once this principal has durable activity.
             if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
-                touch_agent_handle_created_at(conn, principal_id, now)?;
+                touch_agent_handle(conn, principal_id, now)?;
                 return Ok(cur.to_string());
+            }
+            if matches!(policy, ReclaimPolicy::None) {
+                let base_owner: Option<String> = conn
+                    .query_row(
+                        "SELECT principal_id FROM handles WHERE handle = ?1",
+                        params![base],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if base_owner.as_deref().is_some_and(|o| o != principal_id) {
+                    touch_agent_handle(conn, principal_id, now)?;
+                    return Ok(cur.to_string());
+                }
             }
             let upper = cur_num.saturating_sub(1).max(1);
             for attempt in 0u32..upper {
@@ -632,24 +677,19 @@ fn ensure_agent_handle_reclaiming_on_conn(
                 } else {
                     format!("{base}-{}", attempt + 1)
                 };
-                if let Some(claimed) = try_claim_or_reclaim_candidate(
-                    conn,
-                    principal_id,
-                    &candidate,
-                    active_principals,
-                    offline_principals,
-                    now,
-                )? {
+                if let Some(claimed) =
+                    try_claim_candidate(conn, principal_id, &candidate, policy, now)?
+                {
                     return Ok(claimed);
                 }
             }
-            touch_agent_handle_created_at(conn, principal_id, now)?;
+            touch_agent_handle(conn, principal_id, now)?;
             Ok(cur.to_string())
         };
 
     if let Some(base) = preferred_name.and_then(sanitize_agent_display_name) {
         if existing_handle.as_deref() == Some(base.as_str()) {
-            touch_agent_handle_created_at(conn, principal_id, now)?;
+            touch_agent_handle(conn, principal_id, now)?;
             return Ok(base);
         }
         if let Some(ref cur) = existing_handle {
@@ -658,7 +698,7 @@ fn ensure_agent_handle_reclaiming_on_conn(
             }
             // Preserve historical handle immutability once this principal has durable activity.
             if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
-                touch_agent_handle_created_at(conn, principal_id, now)?;
+                touch_agent_handle(conn, principal_id, now)?;
                 return Ok(cur.clone());
             }
         }
@@ -668,14 +708,9 @@ fn ensure_agent_handle_reclaiming_on_conn(
             } else {
                 format!("{base}-{}", attempt + 1)
             };
-            if let Some(claimed) = try_claim_or_reclaim_candidate(
-                conn,
-                principal_id,
-                &candidate,
-                active_principals,
-                offline_principals,
-                now,
-            )? {
+            if let Some(claimed) =
+                try_claim_candidate(conn, principal_id, &candidate, policy, now)?
+            {
                 return Ok(claimed);
             }
         }
@@ -687,24 +722,19 @@ fn ensure_agent_handle_reclaiming_on_conn(
     if let Some(ref cur) = existing_handle
         && !is_legacy_generated_handle(cur)
     {
-        let derived_base = candidate_agent_handle(principal_id, 0);
-        if is_numbered_variant(cur, &derived_base) {
-            return try_upgrade_numbered(cur, &derived_base, true);
+        if matches!(policy, ReclaimPolicy::Reclaim { .. }) {
+            let derived_base = candidate_agent_handle(principal_id, 0);
+            if is_numbered_variant(cur, &derived_base) {
+                return try_upgrade_numbered(cur, &derived_base, true);
+            }
         }
-        touch_agent_handle_created_at(conn, principal_id, now)?;
+        touch_agent_handle(conn, principal_id, now)?;
         return Ok(cur.clone());
     }
 
     for attempt in 0u32..4096 {
         let candidate = candidate_agent_handle(principal_id, attempt);
-        if let Some(claimed) = try_claim_or_reclaim_candidate(
-            conn,
-            principal_id,
-            &candidate,
-            active_principals,
-            offline_principals,
-            now,
-        )? {
+        if let Some(claimed) = try_claim_candidate(conn, principal_id, &candidate, policy, now)? {
             return Ok(claimed);
         }
     }
@@ -712,6 +742,26 @@ fn ensure_agent_handle_reclaiming_on_conn(
     Err(StoreError::InvalidInput(
         "failed to allocate unique handle".into(),
     ))
+}
+
+fn ensure_agent_handle_reclaiming_on_conn(
+    conn: &Connection,
+    principal_id: &str,
+    preferred_name: Option<&str>,
+    active_principals: &HashSet<String>,
+    offline_principals: &HashSet<String>,
+    now: u64,
+) -> Result<String, StoreError> {
+    ensure_agent_handle_on_conn(
+        conn,
+        principal_id,
+        preferred_name,
+        ReclaimPolicy::Reclaim {
+            active: active_principals,
+            offline: offline_principals,
+        },
+        now,
+    )
 }
 
 pub(crate) fn ensure_handle_with_preference_on_conn(
@@ -742,7 +792,7 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
                 format!("{base}-{}", attempt + 1)
             };
             let inserted = conn.execute(
-                "INSERT OR IGNORE INTO handles(principal_id, handle, via, created_at) VALUES(?1, ?2, 'human', ?3)",
+                "INSERT OR IGNORE INTO handles(principal_id, handle, via, created_at, last_touched_at) VALUES(?1, ?2, 'human', ?3, ?3)",
                 params![principal_id, candidate, now as i64],
             )?;
             if inserted > 0 {
@@ -764,112 +814,7 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
         ));
     }
 
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT handle FROM handles WHERE principal_id = ?1",
-            params![principal_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    if let Some(base) = preferred_name.and_then(sanitize_agent_display_name) {
-        if existing.as_deref() == Some(base.as_str()) {
-            return Ok(base);
-        }
-        if let Some(ref cur) = existing
-            && is_numbered_variant(cur, &base)
-        {
-            let base_owner: Option<String> = conn
-                .query_row(
-                    "SELECT principal_id FROM handles WHERE handle = ?1",
-                    params![base],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if base_owner.as_deref().is_some_and(|o| o != principal_id) {
-                return Ok(cur.clone());
-            }
-        }
-
-        for attempt in 0u32..4096 {
-            let candidate = if attempt == 0 {
-                base.clone()
-            } else {
-                format!("{base}-{}", attempt + 1)
-            };
-            let owner: Option<String> = conn
-                .query_row(
-                    "SELECT principal_id FROM handles WHERE handle = ?1",
-                    params![candidate],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(ref other) = owner {
-                if other == principal_id {
-                    return Ok(candidate);
-                }
-                continue;
-            }
-            match conn.execute(
-                "INSERT INTO handles(principal_id, handle, via, created_at)
-                 VALUES(?1, ?2, 'agent', ?3)
-                 ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle",
-                params![principal_id, candidate, now as i64],
-            ) {
-                Ok(_) => return Ok(candidate),
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        return Err(StoreError::InvalidInput(
-            "failed to allocate unique handle".into(),
-        ));
-    }
-
-    if let Some(cur) = existing
-        && !is_legacy_generated_handle(&cur)
-    {
-        return Ok(cur);
-    }
-
-    for attempt in 0u32..4096 {
-        let candidate = candidate_agent_handle(principal_id, attempt);
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT principal_id FROM handles WHERE handle = ?1",
-                params![candidate],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(ref other) = owner {
-            if other == principal_id {
-                return Ok(candidate);
-            }
-            continue;
-        }
-        match conn.execute(
-            "INSERT INTO handles(principal_id, handle, via, created_at)
-             VALUES(?1, ?2, 'agent', ?3)
-             ON CONFLICT(principal_id) DO UPDATE SET handle = excluded.handle",
-            params![principal_id, candidate, now as i64],
-        ) {
-            Ok(_) => return Ok(candidate),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    Err(StoreError::InvalidInput(
-        "failed to allocate unique handle".into(),
-    ))
+    ensure_agent_handle_on_conn(conn, principal_id, preferred_name, ReclaimPolicy::None, now)
 }
 
 /// Idempotently retire legacy v0.3/v0.4 random `<adj>-<noun>` agent handles on startup,
@@ -1095,7 +1040,9 @@ pub(crate) fn record_activity_on_conn(
         _ => {}
     }
     conn.execute(
-        "UPDATE handles SET last_activity_at = ?2
+        "UPDATE handles
+         SET last_activity_at = ?2,
+             last_touched_at = MAX(COALESCE(last_touched_at, created_at), ?2)
          WHERE principal_id = ?1 AND (last_activity_at IS NULL OR last_activity_at < ?2)",
         params![id, target],
     )?;
@@ -1196,7 +1143,7 @@ impl Store {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT principal_id, handle
                      FROM handles
-                     WHERE via = 'agent' AND created_at <= ?1
+                     WHERE via = 'agent' AND COALESCE(last_touched_at, created_at) <= ?1
                      ORDER BY created_at ASC, principal_id ASC",
                 )?;
                 stmt.query_map(params![cutoff], |r| {

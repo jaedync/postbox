@@ -384,17 +384,13 @@ fn error_response(error: ServeError) -> Response {
 async fn respond(
     state: &AppState,
     raw_cap: &str,
+    cap: &Capability,
     path: &str,
     request: &HeaderMap,
     is_get: bool,
     download: bool,
 ) -> Result<Response, ServeError> {
-    let cap = match state.links.check(raw_cap, now_secs())? {
-        LinkCheck::Valid(cap) => cap,
-        LinkCheck::Expired => return Err(ServeError::Expired),
-        LinkCheck::Invalid => return Err(ServeError::NotFound),
-    };
-    match (Lookup { state, cap: &cap }).target(path)? {
+    match (Lookup { state, cap }).target(path)? {
         Target::File(found) => {
             let download = download || path == DOWNLOAD_PATH;
             let is_pdf = found.mime == PDF_MIME;
@@ -431,18 +427,23 @@ async fn serve(
         return (StatusCode::BAD_REQUEST, "the Host header is missing or invalid").into_response();
     };
     let download = query.download.as_deref().is_some_and(|v| !matches!(v, "" | "0" | "false"));
-    let mut response = respond(&state, &raw_cap, &path, &request, method == Method::GET, download)
-        .await
-        .unwrap_or_else(error_response);
+    let (mut response, policy_cap) = match state.links.check(&raw_cap, now_secs()) {
+        Ok(LinkCheck::Valid(cap)) => {
+            let resp = respond(&state, &raw_cap, &cap, &path, &request, method == Method::GET, download)
+                .await
+                .unwrap_or_else(error_response);
+            (resp, raw_cap.as_str())
+        }
+        Ok(LinkCheck::Expired) => (error_response(ServeError::Expired), "invalid"),
+        Ok(LinkCheck::Invalid) => (error_response(ServeError::NotFound), "invalid"),
+        Err(err) => (error_response(err.into()), "invalid"),
+    };
     let mime = response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    // A bad link can hold any text. Only a verified link may enter the policy.
-    let verified = !matches!(state.links.check(&raw_cap, 0), Ok(LinkCheck::Invalid) | Err(_));
-    let policy_cap = if verified { raw_cap.as_str() } else { "invalid" };
     policy::apply(response.headers_mut(), &origin, policy_cap, &mime);
     response
 }

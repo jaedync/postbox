@@ -146,11 +146,12 @@ function startLoad(state, extra = {}) {
 export const MAX_ATTACHMENTS = 9;
 export const MAX_MESSAGES = 200;
 
-/** A thread is new when it changed after this session last opened it, or it sent an event and was never opened. */
+/** A thread is new when it sent an unviewed event, or it changed after this session last opened it. */
 export function isNewThread(state, thread) {
+  if ((state.news ?? []).includes(thread?.id)) return true;
   const seen = state.seen?.[thread?.id];
+  if (seen === undefined) return false;
   const updated = Number(thread?.updated_at) || 0;
-  if (seen === undefined) return (state.news ?? []).includes(thread?.id);
   return updated > seen;
 }
 
@@ -661,9 +662,21 @@ export function reduceInboxTui(state, action) {
       const effects = [];
       const viewed = shownThreadId(next.viewState) === action.threadId;
       const at = Number(entry.at) || 0;
-      if (viewed && at > (next.seen?.[action.threadId] ?? -Infinity)) {
-        next = Object.freeze({ ...next, seen: Object.freeze({ ...next.seen, [action.threadId]: at }) });
-        effects.push({ type: "MarkSeen", threadId: action.threadId, updatedAt: at });
+      const prevSeen = next.seen?.[action.threadId];
+      const hasNews = next.news.includes(action.threadId) || Object.hasOwn(next.newsAt, action.threadId);
+      if (viewed && (at > (prevSeen ?? -Infinity) || hasNews)) {
+        const nextSeenAt = prevSeen === undefined ? at : Math.max(prevSeen, at);
+        const nextSeen = Object.freeze({ ...next.seen, [action.threadId]: nextSeenAt });
+        let nextNews = next.news;
+        let nextNewsAt = next.newsAt;
+        if (hasNews) {
+          nextNews = Object.freeze(next.news.filter((id) => id !== action.threadId));
+          const copy = { ...next.newsAt };
+          delete copy[action.threadId];
+          nextNewsAt = Object.freeze(copy);
+        }
+        next = Object.freeze({ ...next, seen: nextSeen, news: nextNews, newsAt: nextNewsAt });
+        effects.push({ type: "MarkSeen", threadId: action.threadId, updatedAt: nextSeenAt });
       }
       // News came while it loaded: load it again.
       if (viewed && (entry.phase === "LoadingAgain" || updatedAtOf(next, action.threadId) > at)) {
@@ -1271,12 +1284,14 @@ export async function openInboxOverlay(ui, client, options = {}) {
       const paint = createPaint(theme);
       let closed = false;
       const dispatch = (action) => {
+        if (closed) return;
         const next = reduceInboxTui(state, action);
         state = next.state;
         for (const effect of next.effects) void runEffect(effect);
-        tui?.requestRender?.();
+        if (!closed) tui?.requestRender?.();
       };
       const runEffect = async (effect) => {
+        if (closed) return;
         try {
           if (effect.type === "Close") {
             closed = true;
@@ -1290,8 +1305,11 @@ export async function openInboxOverlay(ui, client, options = {}) {
           }
           if (effect.type === "LoadThreads") {
             try {
-              dispatch({ type: "ThreadsLoaded", token: effect.token, threads: await client.listThreads() });
+              const threads = await client.listThreads();
+              if (closed) return;
+              dispatch({ type: "ThreadsLoaded", token: effect.token, threads });
             } catch (err) {
+              if (closed) return;
               dispatch({ type: "ThreadsLoadFailed", token: effect.token, error: errorText(err) });
             }
             return;
@@ -1303,10 +1321,12 @@ export async function openInboxOverlay(ui, client, options = {}) {
                 client.listMessages(effect.threadId),
                 typeof client.listThreadArtifacts === "function" ? client.listThreadArtifacts(effect.threadId) : Promise.resolve([]),
               ]);
+              if (closed) return;
               // Details (size, items) are optional: a failed fetch keeps the list record and says so.
               const listed = artifacts.slice(0, MAX_ATTACHMENTS);
               const detailed = await Promise.allSettled(listed.map((a) =>
                 typeof client.getArtifact === "function" ? client.getArtifact(a.id) : Promise.resolve(a)));
+              if (closed) return;
               const failures = detailed.filter((d) => d.status === "rejected");
               const attachments = listed.map((a, i) => attachmentSummary(detailed[i].status === "fulfilled" ? detailed[i].value : a)).filter(Boolean);
               const warning = failures.length
@@ -1314,6 +1334,7 @@ export async function openInboxOverlay(ui, client, options = {}) {
                 : null;
               dispatch({ type: "ThreadLoaded", threadId: effect.threadId, token: effect.token, messages: messages.slice(-MAX_MESSAGES), attachments, warning });
             } catch (err) {
+              if (closed) return;
               dispatch({ type: "ThreadLoadFailed", threadId: effect.threadId, token: effect.token, error: errorText(err) });
             }
             return;
@@ -1321,11 +1342,13 @@ export async function openInboxOverlay(ui, client, options = {}) {
           if (effect.type === "LoadArtifact") {
             try {
               const read = await readArtifact(client, effect.artifactId, { dir: options.attachmentsDir ?? attachmentsDir() });
+              if (closed) return;
               options.directory?.setSaved?.(read.summary.id, read.savedPath);
               const { images, ...rest } = read;
               dispatch({ type: "ArtifactLoaded", artifactId: effect.artifactId, token: effect.token,
                 read: { ...rest, images: images.map(({ item, title, src: from, path, mimeType }) => ({ item, title, src: from, path, mimeType })) } });
             } catch (err) {
+              if (closed) return;
               dispatch({ type: "ArtifactLoadFailed", artifactId: effect.artifactId, token: effect.token, error: errorText(err) });
             }
             return;
@@ -1333,31 +1356,37 @@ export async function openInboxOverlay(ui, client, options = {}) {
           // After a change the list loads again; news on the open thread then loads it (see ThreadsLoaded).
           if (effect.type === "ClaimThread") {
             await client.sendCommand(effect.threadId, { action: "claim" });
+            if (closed) return;
             dispatch({ type: "ActionCompleted", message: "Thread claimed." });
             dispatch({ type: "RefreshList" });
           } else if (effect.type === "SettleThread") {
             await client.sendCommand(effect.threadId, { action: "settle" });
+            if (closed) return;
             dispatch({ type: "ActionCompleted", message: "Thread marked done." });
             dispatch({ type: "RefreshList" });
           } else if (effect.type === "SnoozeThread") {
             const wakeAt = Math.floor(Date.now() / 1000) + effect.durationSeconds;
             await client.sendCommand(effect.threadId, { action: "snooze", wake_at: wakeAt });
+            if (closed) return;
             dispatch({ type: "ActionCompleted", message: "Thread snoozed." });
             dispatch({ type: "RefreshList" });
           } else if (effect.type === "SubmitReply") {
             await client.postMessage(effect.threadId, { kind: "message", body: effect.body });
+            if (closed) return;
             dispatch({ type: "ActionCompleted", message: "Reply posted." });
             dispatch({ type: "RefreshList" });
             // updated_at has whole seconds: a reply in the same second as the last change would not show from the list alone.
             dispatch({ type: "ReloadThread", threadId: effect.threadId });
           }
         } catch (err) {
-          state = reduceInboxTui(state, {
+          if (closed) return;
+          dispatch({
             type: "ActionFailed",
             error: err instanceof Error ? err.message : String(err),
-          }).state;
+          });
+          return;
         }
-        tui?.requestRender?.();
+        if (!closed) tui?.requestRender?.();
       };
 
       // A Postbox event marks its thread as news, refreshes the list, and reloads the thread if it is on screen.
