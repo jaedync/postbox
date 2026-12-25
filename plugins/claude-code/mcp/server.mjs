@@ -2169,7 +2169,7 @@ export function createMcpRequestHandler(options = {}) {
             const result = await executeTool(toolName, validated, conn, session, effectiveCwd());
             return ok(result);
           } catch (err) {
-            if (shouldInvalidateConn(err)) {
+            if (shouldInvalidateConn(err) && session.conn === conn) {
               session.conn = null;
               session.registered = false;
             }

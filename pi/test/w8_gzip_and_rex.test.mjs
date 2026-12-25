@@ -37,6 +37,21 @@ test("PostboxClient sends Accept-Encoding: gzip and decodes gzipped JSON on http
       res.end(Buffer.from("not-valid-gzip-bytes"));
       return;
     }
+    if (req.url === "/api/empty204") {
+      res.writeHead(204, { "Content-Encoding": "gzip" });
+      res.end();
+      return;
+    }
+    if (req.url === "/api/empty200") {
+      res.writeHead(200, { "Content-Encoding": "gzip", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    if (req.url === "/api/head" && req.method === "HEAD") {
+      res.writeHead(200, { "Content-Encoding": "gzip", "Content-Length": String(gzPayload.length) });
+      res.end();
+      return;
+    }
     if (req.url?.startsWith("/api/wait?") && req.url.includes("since=9007199254740991")) {
       const body = zlib.gzipSync(Buffer.from(JSON.stringify({ cursor_reset: true, last_seq: 42 })));
       res.writeHead(408, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
@@ -69,6 +84,11 @@ test("PostboxClient sends Accept-Encoding: gzip and decodes gzipped JSON on http
   assert.deepEqual(plain, { ok: true });
 
   await assert.rejects(() => client.httpJson("GET", "/api/corrupt-gzip"));
+
+  // H2 regression: empty bodies with Content-Encoding: gzip must return null cleanly without Z_BUF_ERROR.
+  assert.equal(await client.httpJson("GET", "/api/empty204"), null);
+  assert.equal(await client.httpJson("GET", "/api/empty200"), null);
+  assert.equal(await client.httpJson("HEAD", "/api/head"), null);
 
   const waited = await client.waitForReply({ threadId: "thr-0000", timeoutMs: 1000 });
   assert.equal(waited.matched, true);

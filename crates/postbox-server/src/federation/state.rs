@@ -304,9 +304,7 @@ impl FederationState {
         let mut listener_expired = false;
         let mut any_went_offline = false;
         for rec in inner.peers.values_mut() {
-            let was_offline = rec.status == PeerStatus::Offline;
-            rec.tick(now, stale_after, offline_after);
-            if !was_offline && rec.status == PeerStatus::Offline {
+            if rec.tick(now, stale_after, offline_after) {
                 any_went_offline = true;
             }
             // A list or a post may already have observed stale status. Consume
@@ -437,9 +435,15 @@ impl FederationState {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(inner.peers.len());
+        let mut any_went_offline = false;
         for rec in inner.peers.values_mut() {
-            rec.tick(now, stale_after, offline_after);
+            if rec.tick(now, stale_after, offline_after) {
+                any_went_offline = true;
+            }
             out.push((rec.view(None), rec.owner_principal_id.clone()));
+        }
+        if any_went_offline {
+            inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
         }
         out
     }

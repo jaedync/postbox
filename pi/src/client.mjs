@@ -31,39 +31,45 @@ const MAX_MODEL_LEN = 128;
 const MAX_HARNESS_LEN = 32;
 const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
 
-function isGzipResponse(res) {
-  const enc = res.headers?.["content-encoding"];
-  if (typeof enc !== "string") return false;
-  return enc.split(",").some((part) => {
-    const token = part.trim().toLowerCase();
-    return token === "gzip" || token === "x-gzip";
-  });
+function isGzipResponse(res, method) {
+  if (method === "HEAD") return false;
+  const status = res.statusCode ?? 0;
+  if (status === 204 || status === 304) return false;
+  if (res.headers?.["content-length"] === "0") return false;
+  const raw = res.headers?.["content-encoding"];
+  const text = Array.isArray(raw) ? raw.join(",") : raw;
+  if (typeof text !== "string") return false;
+  const tokens = text
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  return tokens.length === 1 && (tokens[0] === "gzip" || tokens[0] === "x-gzip");
 }
 
 function readHttpResponseText(res, { method, routePath, onComplete, onError }) {
-  const gzip = isGzipResponse(res);
-  const stream = gzip ? zlib.createGunzip() : res;
+  const gzip = isGzipResponse(res, method);
+  let gunzip = null;
   let ended = false;
+  let failed = false;
   let totalBytes = 0;
   const chunks = [];
   const fail = (err) => {
-    if (gzip) {
-      res.unpipe(stream);
-      stream.destroy();
+    if (failed || ended) return;
+    failed = true;
+    if (gunzip) {
+      gunzip.destroy();
+      gunzip = null;
     }
     res.destroy();
     onError(err);
   };
-  res.on("error", fail);
-  if (gzip) {
-    stream.on("error", fail);
-  }
-  res.on("close", () => {
-    if (!ended && !res.complete) {
-      fail(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
-    }
-  });
-  stream.on("data", (chunk) => {
+  const finish = () => {
+    if (failed || ended) return;
+    ended = true;
+    onComplete(Buffer.concat(chunks, totalBytes).toString("utf8"));
+  };
+  const onDecodedChunk = (chunk) => {
+    if (failed || ended) return;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalBytes += buf.length;
     if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
@@ -71,14 +77,42 @@ function readHttpResponseText(res, { method, routePath, onComplete, onError }) {
       return;
     }
     chunks.push(buf);
+  };
+  res.on("error", fail);
+  res.on("close", () => {
+    if (!failed && !ended && !res.complete) {
+      fail(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
+    }
   });
-  stream.on("end", () => {
-    ended = true;
-    onComplete(Buffer.concat(chunks, totalBytes).toString("utf8"));
+  res.on("data", (chunk) => {
+    if (failed || ended) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buf.length === 0) return;
+    if (gzip) {
+      if (!gunzip) {
+        gunzip = zlib.createGunzip();
+        gunzip.on("error", fail);
+        gunzip.on("data", onDecodedChunk);
+        gunzip.on("end", finish);
+      }
+      if (!gunzip.write(buf)) {
+        res.pause();
+        gunzip.once("drain", () => {
+          if (!failed && !ended) res.resume();
+        });
+      }
+    } else {
+      onDecodedChunk(buf);
+    }
   });
-  if (gzip) {
-    res.pipe(stream);
-  }
+  res.on("end", () => {
+    if (failed || ended) return;
+    if (gunzip) {
+      gunzip.end();
+    } else {
+      finish();
+    }
+  });
 }
 
 // Warm keep-alive agents (> 20s heartbeat, below reverse-proxy idle timeout)

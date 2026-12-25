@@ -2466,6 +2466,21 @@ test("W8: MCP daemon httpJsonRequest sends Accept-Encoding: gzip, decodes gzippe
       res.end(Buffer.from("corrupt-gzip-payload"));
       return;
     }
+    if (req.url === "/api/empty204") {
+      res.writeHead(204, { "Content-Encoding": "gzip" });
+      res.end();
+      return;
+    }
+    if (req.url === "/api/empty200") {
+      res.writeHead(200, { "Content-Encoding": "gzip", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    if (req.url === "/api/head" && req.method === "HEAD") {
+      res.writeHead(200, { "Content-Encoding": "gzip", "Content-Length": String(gzPayload.length) });
+      res.end();
+      return;
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
   });
@@ -2482,7 +2497,12 @@ test("W8: MCP daemon httpJsonRequest sends Accept-Encoding: gzip, decodes gzippe
 
   await assert.rejects(() => httpJsonRequest({ baseUrl, method: "GET", routePath: "/api/corrupt" }));
 
-  assert.equal(seenAcceptEncoding.length, 3);
+  // H2 regression: empty 204/200/HEAD responses with Content-Encoding: gzip must resolve cleanly.
+  assert.equal((await httpJsonRequest({ baseUrl, method: "GET", routePath: "/api/empty204" })).data, null);
+  assert.equal((await httpJsonRequest({ baseUrl, method: "GET", routePath: "/api/empty200" })).data, null);
+  assert.equal((await httpJsonRequest({ baseUrl, method: "HEAD", routePath: "/api/head" })).data, null);
+
+  assert.equal(seenAcceptEncoding.length, 6);
   for (const ae of seenAcceptEncoding) {
     assert.match(String(ae), /\bgzip\b/i, "MCP daemon must advertise Accept-Encoding: gzip");
   }
@@ -2543,4 +2563,89 @@ test("W8: MCP ensureConn resets session.registered when cached conn fails with E
   assert.equal(r3.result.isError, undefined, JSON.stringify(r3.result));
   assert.equal(ensureCount, 2);
   assert.equal(server2Registrations, 1, "reconnecting to restarted daemon must re-register peer");
+});
+
+test("W8 H3 regression: stale in-flight tools/call 401 from old conn must not wipe a freshly reconnected session", async (t) => {
+  let releaseStaleT1 = null;
+  let srv1ThreadsCalls = 0;
+  let srv2Regs = 0;
+  let ensureCount = 0;
+
+  const srv1 = http.createServer((req, res) => {
+    if (req.url === "/api/peers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ address: "stale-t1@host", handle: "stale-t1" }));
+      return;
+    }
+    srv1ThreadsCalls += 1;
+    if (srv1ThreadsCalls === 1) {
+      // Hold T1 open until after T3 has reconnected on srv2.
+      releaseStaleT1 = () => {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "stale token" }));
+      };
+      return;
+    }
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "token rotated" }));
+  });
+  await new Promise((resolve) => srv1.listen(0, "127.0.0.1", resolve));
+  const url1 = `http://127.0.0.1:${srv1.address().port}`;
+
+  const srv2 = http.createServer((req, res) => {
+    if (req.url === "/api/peers/register") {
+      srv2Regs += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ address: "stale-t1@host", handle: "stale-t1" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify([]));
+  });
+  await new Promise((resolve) => srv2.listen(0, "127.0.0.1", resolve));
+  const url2 = `http://127.0.0.1:${srv2.address().port}`;
+  t.after(() => {
+    srv1.close();
+    srv2.close();
+  });
+
+  const handler = createMcpRequestHandler({
+    autoRegister: true,
+    peer: "stale-t1@host",
+    ensureConnection: () => {
+      ensureCount += 1;
+      return { serverUrl: ensureCount === 1 ? url1 : url2, token: `tok-${ensureCount}` };
+    },
+  });
+  t.after(() => handler.shutdown());
+
+  // 1. Start T1 on conn1 and wait until it is held at srv1.
+  const t1Promise = handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  const holdDeadline = Date.now() + 2_000;
+  while (!releaseStaleT1 && Date.now() < holdDeadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(releaseStaleT1, "T1 must be in flight on srv1");
+
+  // 2. T2 fails with 401 on conn1 -> clears conn1.
+  const t2 = await handler({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t2.result.isError, true);
+
+  // 3. T3 reconnects to conn2 and registers cleanly.
+  const t3 = await handler({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t3.result.isError, undefined, JSON.stringify(t3.result));
+  assert.equal(ensureCount, 2);
+  assert.equal(srv2Regs, 1);
+
+  // 4. Stale T1 now resolves with 401 from old conn1 -> must NOT invalidate healthy conn2!
+  releaseStaleT1();
+  const t1 = await t1Promise;
+  assert.equal(t1.result.isError, true);
+  assert.equal(handler.getSession().registered, true, "stale T1 error must not clear newly registered conn2");
+
+  // 5. T4 reuses cached conn2 without calling ensureConnection or re-registering.
+  const t4 = await handler({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t4.result.isError, undefined);
+  assert.equal(ensureCount, 2, "T4 must reuse cached conn2");
+  assert.equal(srv2Regs, 1, "T4 must not re-register on conn2");
 });

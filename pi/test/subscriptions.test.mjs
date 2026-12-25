@@ -115,6 +115,7 @@ async function spawnPostboxDaemon(t, binPath, tempDir, extraArgs, { socketPath =
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString();
     });
+    const closed = new Promise((resolve) => child.once("close", resolve));
     try {
       await waitForDaemonReady(baseUrl, socketPath, child);
       t.after(async () => {
@@ -131,19 +132,23 @@ async function spawnPostboxDaemon(t, binPath, tempDir, extraArgs, { socketPath =
             });
           });
         }
+        fs.rmSync(tempDir, { recursive: true, force: true });
       });
       return { child, baseUrl, port, getStderr: () => stderr };
     } catch (err) {
       if (!child.killed && child.exitCode === null) {
         child.kill("SIGKILL");
       }
+      await Promise.race([closed, new Promise((r) => setTimeout(r, 500)).then(() => {})]);
       lastErr = new Error(`${err.message}\nstderr: ${stderr}`);
       if (stderr.includes("AddrInUse") || stderr.includes("Address already in use")) {
         continue;
       }
+      fs.rmSync(tempDir, { recursive: true, force: true });
       throw lastErr;
     }
   }
+  fs.rmSync(tempDir, { recursive: true, force: true });
   throw lastErr ?? new Error("failed to start postbox daemon");
 }
 
@@ -184,9 +189,6 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-subs-"));
   const socketPath = path.join(tempDir, "local.sock");
   const dbPath = path.join(tempDir, "postbox.db");
-  t.after(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  });
 
   const { baseUrl } = await spawnPostboxDaemon(t, binPath, tempDir, ["--local"], { socketPath });
 
@@ -422,10 +424,6 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-hub-"));
   const dbPath = path.join(tempDir, "postbox.db");
   const missingSocket = path.join(tempDir, "no-local.sock");
-  t.after(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  });
-
   // Bootstrap DB schema via token bootstrap before starting hub mode.
   const boot = spawnSync(
     binPath,

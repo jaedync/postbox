@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use postbox_server::federation::{HttpResponse, MAX_HTTP_RESPONSE_BYTES};
 use postbox_store::sanitize_agent_display_name;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -352,7 +352,18 @@ pub async fn http_or_https_request_typed(
     let mut headers = HashMap::with_capacity(resp.headers().len());
     for (k, v) in resp.headers() {
         if let Ok(val) = v.to_str() {
-            headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+            let key = k.as_str().to_ascii_lowercase();
+            if key == "content-encoding" {
+                headers
+                    .entry(key)
+                    .and_modify(|cur: &mut String| {
+                        cur.push_str(", ");
+                        cur.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_string());
+            } else {
+                headers.insert(key, val.to_string());
+            }
         }
     }
 
@@ -379,13 +390,16 @@ pub async fn http_or_https_request_typed(
     }
 
     let is_gzip = headers.get("content-encoding").is_some_and(|v| {
-        v.split(',').any(|part| {
-            let token = part.trim();
-            token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip")
-        })
+        let tokens: Vec<&str> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        tokens.len() == 1
+            && (tokens[0].eq_ignore_ascii_case("gzip") || tokens[0].eq_ignore_ascii_case("x-gzip"))
     });
     let decoded = if is_gzip && !raw.is_empty() {
-        let mut decoder = GzDecoder::new(raw.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
+        let mut decoder = MultiGzDecoder::new(raw.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).map_err(|e| {
             RequestError::TransientTransport(format!(

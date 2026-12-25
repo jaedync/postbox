@@ -23,23 +23,28 @@ async function startFakeHub() {
     const url = new URL(req.url, "http://x");
     if (url.pathname === "/api/wait") {
       hub.inFlightWaits += 1;
-      try {
-        const since = Number(url.searchParams.get("since") ?? "-1");
-        const head = journal.length ? journal[journal.length - 1].seq : 0;
-        if (since > head) {
-          // Same answer as the real server for a cursor past the journal head.
-          res.writeHead(408, { "content-type": "application/json" });
-          res.end(JSON.stringify({ matched: false, timeout: true, cursor_reset: true, last_seq: head }));
-          return;
+      let done = false;
+      const finishWait = () => {
+        if (!done) {
+          done = true;
+          hub.inFlightWaits -= 1;
         }
-        const ev = journal.find((e) => e.seq > since && matches(url.searchParams, e));
-        res.writeHead(ev ? 200 : 408, { "content-type": "application/json" });
-        res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false, timeout: true, last_seq: head }));
-        hub.replayed.add(url.searchParams.get("artifact_id"));
+      };
+      res.once("finish", finishWait);
+      res.once("close", finishWait);
+      const since = Number(url.searchParams.get("since") ?? "-1");
+      const head = journal.length ? journal[journal.length - 1].seq : 0;
+      if (since > head) {
+        // Same answer as the real server for a cursor past the journal head.
+        res.writeHead(408, { "content-type": "application/json" });
+        res.end(JSON.stringify({ matched: false, timeout: true, cursor_reset: true, last_seq: head }));
         return;
-      } finally {
-        hub.inFlightWaits -= 1;
       }
+      const ev = journal.find((e) => e.seq > since && matches(url.searchParams, e));
+      res.writeHead(ev ? 200 : 408, { "content-type": "application/json" });
+      res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false, timeout: true, last_seq: head }));
+      hub.replayed.add(url.searchParams.get("artifact_id"));
+      return;
     }
     if (url.pathname === "/api/events") {
       const last = req.headers["last-event-id"];

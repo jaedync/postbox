@@ -790,49 +790,42 @@ export function httpJsonRequest({
 
       const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
         responseStarted = true;
-        const enc = res.headers?.["content-encoding"];
+        const status = res.statusCode ?? 0;
+        const rawEnc = res.headers?.["content-encoding"];
+        const encText = Array.isArray(rawEnc) ? rawEnc.join(",") : rawEnc;
+        const encTokens =
+          typeof encText === "string"
+            ? encText
+                .split(",")
+                .map((part) => part.trim().toLowerCase())
+                .filter(Boolean)
+            : [];
         const gzip =
-          typeof enc === "string" &&
-          enc.split(",").some((part) => {
-            const token = part.trim().toLowerCase();
-            return token === "gzip" || token === "x-gzip";
-          });
-        const stream = gzip ? zlib.createGunzip() : res;
+          method !== "HEAD" &&
+          status !== 204 &&
+          status !== 304 &&
+          res.headers?.["content-length"] !== "0" &&
+          encTokens.length === 1 &&
+          (encTokens[0] === "gzip" || encTokens[0] === "x-gzip");
+        let gunzip = null;
         let ended = false;
+        let failed = false;
         let totalBytes = 0;
         const chunks = [];
         const failStream = (err) => {
-          if (gzip) {
-            res.unpipe(stream);
-            stream.destroy();
+          if (failed || ended) return;
+          failed = true;
+          if (gunzip) {
+            gunzip.destroy();
+            gunzip = null;
           }
           res.destroy();
           finishReject(err);
         };
-        res.on("error", failStream);
-        if (gzip) {
-          stream.on("error", failStream);
-        }
-        res.on("close", () => {
-          if (!ended && !res.complete) {
-            failStream(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
-          }
-        });
-        stream.on("data", (chunk) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          totalBytes += buf.length;
-          if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
-            failStream(
-              new Error(`HTTP ${method} ${routePath} response exceeded ${MAX_JSON_RESPONSE_BYTES} byte limit`),
-            );
-            return;
-          }
-          chunks.push(buf);
-        });
-        stream.on("end", () => {
+        const finishStream = () => {
+          if (failed || ended) return;
           ended = true;
           const raw = Buffer.concat(chunks, totalBytes).toString("utf8");
-          const status = res.statusCode ?? 0;
           let parsed = null;
           if (raw.length > 0) {
             try {
@@ -858,10 +851,54 @@ export function httpJsonRequest({
             return;
           }
           finishResolve({ status, data: parsed ?? (raw.length > 0 ? raw : null) });
+        };
+        const onDecodedChunk = (chunk) => {
+          if (failed || ended) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
+            failStream(
+              new Error(`HTTP ${method} ${routePath} response exceeded ${MAX_JSON_RESPONSE_BYTES} byte limit`),
+            );
+            return;
+          }
+          chunks.push(buf);
+        };
+        res.on("error", failStream);
+        res.on("close", () => {
+          if (!failed && !ended && !res.complete) {
+            failStream(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
+          }
         });
-        if (gzip) {
-          res.pipe(stream);
-        }
+        res.on("data", (chunk) => {
+          if (failed || ended) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (buf.length === 0) return;
+          if (gzip) {
+            if (!gunzip) {
+              gunzip = zlib.createGunzip();
+              gunzip.on("error", failStream);
+              gunzip.on("data", onDecodedChunk);
+              gunzip.on("end", finishStream);
+            }
+            if (!gunzip.write(buf)) {
+              res.pause();
+              gunzip.once("drain", () => {
+                if (!failed && !ended) res.resume();
+              });
+            }
+          } else {
+            onDecodedChunk(buf);
+          }
+        });
+        res.on("end", () => {
+          if (failed || ended) return;
+          if (gunzip) {
+            gunzip.end();
+          } else {
+            finishStream();
+          }
+        });
       });
 
       req.on("timeout", () => {

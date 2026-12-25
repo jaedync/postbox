@@ -53,11 +53,20 @@ pub(crate) fn require_forum_listener(
         ));
     }
     let mut inner = lock_inner(state)?;
-    if let Some(rec) = inner.peers.get_mut(address) {
-        rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
-        if rec.forum_listening() {
-            return Ok(rec.owner_principal_id.clone());
-        }
+    let (went_offline, listening_owner) = if let Some(rec) = inner.peers.get_mut(address) {
+        let off = rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
+        let owner = rec
+            .forum_listening()
+            .then(|| rec.owner_principal_id.clone());
+        (off, owner)
+    } else {
+        (false, None)
+    };
+    if went_offline {
+        inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
+    }
+    if let Some(owner) = listening_owner {
+        return Ok(owner);
     }
     Err((
         StatusCode::CONFLICT,
@@ -72,9 +81,7 @@ pub(super) fn prune_expired_offline_peers(
     let mut expired = Vec::new();
     let mut any_went_offline = false;
     for rec in inner.peers.values_mut() {
-        let was_offline = rec.status == PeerStatus::Offline;
-        rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
-        if !was_offline && rec.status == PeerStatus::Offline {
+        if rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS) {
             any_went_offline = true;
         }
         if rec.status == PeerStatus::Offline
@@ -1023,11 +1030,11 @@ pub(super) async fn heartbeat_peer(
         if did_db_sync {
             let mut newly_offline = false;
             for rec in inner.peers.values_mut() {
-                if !matched_addrs.contains(&rec.address) && rec.status != PeerStatus::Offline {
-                    rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
-                    if rec.status == PeerStatus::Offline {
-                        newly_offline = true;
-                    }
+                if !matched_addrs.contains(&rec.address)
+                    && rec.status != PeerStatus::Offline
+                    && rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS)
+                {
+                    newly_offline = true;
                 }
             }
             if newly_offline {

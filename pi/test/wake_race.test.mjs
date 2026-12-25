@@ -83,7 +83,7 @@ test("race property: random live/replay interleavings deliver every event once, 
     }
     const expected = hub.journal.filter((e) => e.from !== "dev-2").map((e) => e.seq);
     await waitUntil(() => got.length >= expected.length, 3000);
-    await sleep(100);
+    await flushWatcher(hub, watcher);
     watcher.stop();
     assert.deepEqual(got, expected, "run " + run);
     await hub.close();

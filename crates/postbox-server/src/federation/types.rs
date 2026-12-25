@@ -301,7 +301,10 @@ impl FederatedPeerRecord {
         self.forum_opt_in != next || self.forum_listening() != next
     }
 
-    pub(super) fn tick(&mut self, now: u64, stale_after: u64, offline_after: u64) {
+    /// Advance presence status from `last_seen_at`; returns `true` when the peer transitions to `Offline`.
+    #[must_use]
+    pub(super) fn tick(&mut self, now: u64, stale_after: u64, offline_after: u64) -> bool {
+        let was_offline = self.status == PeerStatus::Offline;
         self.status = transition_peer_status(
             self.status,
             PeerEvent::Tick {
@@ -311,6 +314,7 @@ impl FederatedPeerRecord {
             },
             now,
         );
+        !was_offline && self.status == PeerStatus::Offline
     }
 
     pub(super) fn view(&self, last_activity_at: Option<u64>) -> PeerView {

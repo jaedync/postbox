@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -169,7 +169,19 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-encoding" {
+                headers
+                    .entry(key)
+                    .and_modify(|cur: &mut String| {
+                        cur.push_str(", ");
+                        cur.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_string());
+            } else {
+                headers.insert(key, val.to_string());
+            }
         }
     }
 
@@ -184,13 +196,17 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
     };
 
     let is_gzip = headers.get("content-encoding").is_some_and(|v| {
-        v.split(',').any(|part| {
-            let token = part.trim();
-            token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip")
-        })
+        let tokens: Vec<&str> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        tokens.len() == 1
+            && (tokens[0].eq_ignore_ascii_case("gzip") || tokens[0].eq_ignore_ascii_case("x-gzip"))
     });
     let decoded = if is_gzip && !unchunked.is_empty() {
-        let mut decoder = GzDecoder::new(unchunked.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
+        let mut decoder =
+            MultiGzDecoder::new(unchunked.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).map_err(|e| {
             HttpClientError::MalformedResponse(format!("invalid gzip body: {e}"))

@@ -631,3 +631,81 @@ async fn w8_b20_disk_full_sync_heartbeat_fast_path_skips_sqlite_writes() {
         "steady-state heartbeat must skip SQLite touch and stay on memory fast path"
     );
 }
+
+#[tokio::test]
+async fn w8_h1_regression_snapshot_peer_views_bumps_offline_epoch_for_numbered_upgrade() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
+    use postbox_store::Store;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, token_a) = store
+        .issue_scoped_token("agent", "agent-server-a", "host-a", 1)
+        .unwrap();
+    let (_, token_b) = store
+        .issue_scoped_token("agent", "agent-server-b", "host-b", 2)
+        .unwrap();
+    let state = AppState::new(store);
+    let mut headers_a = HeaderMap::new();
+    headers_a.insert("authorization", format!("Bearer {token_a}").parse().unwrap());
+    let mut headers_b = HeaderMap::new();
+    headers_b.insert("authorization", format!("Bearer {token_b}").parse().unwrap());
+
+    // 1. Register Peer A (`worker`) and Peer B (`worker-2`).
+    let reg_a = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_a,
+        Json(serde_json::from_value(serde_json::json!({
+            "peer": "worker-1111@host",
+            "cwd": "/work"
+        })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(serde_json::to_value(&reg_a).unwrap()["handle"], "worker");
+
+    let reg_b = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_b.clone(),
+        Json(serde_json::from_value(serde_json::json!({
+            "peer": "worker-2222@host",
+            "cwd": "/work"
+        })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(serde_json::to_value(&reg_b).unwrap()["handle"], "worker-2");
+
+    // 2. Age Peer A past PEER_OFFLINE_AFTER_SECS, then call snapshot_peer_views_with_owners
+    //    (matching GET /api/agents) which flips Peer A's status to Offline and MUST bump offline_epoch.
+    let now = crate::now_secs();
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        let rec = inner.peers.get_mut("worker-1111@host").unwrap();
+        rec.last_seen_at = now.saturating_sub(PEER_OFFLINE_AFTER_SECS + 10);
+    }
+    let views = state.federation.snapshot_peer_views_with_owners(
+        now,
+        peers::PEER_STALE_AFTER_SECS,
+        PEER_OFFLINE_AFTER_SECS,
+    );
+    assert!(views.iter().any(|(v, _)| v.address == "worker-1111@host" && v.status == PeerStatus::Offline));
+
+    // 3. Peer B heartbeats -> offline_epoch incremented, so Peer B must bypass fast path and upgrade to `worker`.
+    let hb_b = peers::heartbeat_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_b,
+        Bytes::from_static(br#"{"peer":"worker-2222@host"}"#),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        hb_b["handle"], "worker",
+        "numbered peer B must upgrade to `worker` after snapshot_peer_views_with_owners ticks Peer A offline"
+    );
+}
