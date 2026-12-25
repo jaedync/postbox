@@ -80,8 +80,10 @@ pub struct Hub {
 impl Hub {
     pub fn new(server: &str, token: Option<&str>) -> Result<Self, HubError> {
         let http = reqwest::Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| HubError::Other(format!("cannot start the HTTP client: {e}")))?;
         let (peer, name) = publisher();
