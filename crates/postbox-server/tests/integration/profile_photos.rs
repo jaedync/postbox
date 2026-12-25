@@ -7,7 +7,7 @@ use postbox_store::Store;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-const PHOTO: &[u8] = include_bytes!("../../../web/favicon-32.png");
+const PHOTO: &[u8] = include_bytes!("../../../../web/favicon-32.png");
 const MINE: &str = "/api/me/photo";
 const PHOTOS: &str = "/api/profile-photos";
 

@@ -1099,7 +1099,7 @@ fn p18_rate_limiter_check_limit_matches_in_flight_and_eviction_preserves_locked_
     let mut active_guards = Vec::new();
     let mut now = 1000u64;
     for _ in 0..150 {
-        now += (rng.next() % 12) as u64;
+        now += rng.next() % 12;
         let k = keys[rng.range(keys.len())];
         let check_ok = limiter3.check_limit(k, now).is_ok();
         match rng.range(4) {

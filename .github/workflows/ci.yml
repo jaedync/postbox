@@ -4,22 +4,29 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   fast-checks:
-    name: Web Unit Tests, Plugin Parity & Shell Syntax
+    name: Web Unit Tests, Formal Drift, Plugin Parity & Shell Syntax
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -28,6 +35,21 @@ jobs:
 
       - name: Run web tests
         run: node --test web/test/*.test.mjs
+
+      - name: Check formal verification drift
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const manifest = JSON.parse(fs.readFileSync("formal/thread-engine/fv.json", "utf8"));
+            const paths = manifest.covers.map((c) => c.path);
+            const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();
+            if (diff) {
+              console.error("Formal verification drift detected after " + manifest.syncCommit + ":\n" + diff);
+              process.exit(1);
+            }
+            console.log("in sync: no covered file changed after " + manifest.syncCommit);
+          '
 
       - name: Verify MCP plugin byte-identity
         run: |
@@ -42,32 +64,39 @@ jobs:
       - name: Validate shell script syntax
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/verify-all.sh scripts/install-local.sh deploy/postbox-backup.sh plugins/codex/install.sh
+          bash -n scripts/verify-all.sh scripts/install-local.sh deploy/postbox-backup.sh plugins/codex/install.sh .githooks/pre-push
 
-  rust:
-    name: Rust Lint, Test & Formal Conformance
+  build-bin:
+    name: Build Postbox Binary
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 8
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          filter: blob:none
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
-      - name: Cache Cargo registry and target
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          cache-on-failure: false
 
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run workspace and formal conformance tests
-        run: cargo test --workspace
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Build postbox binary for integration tests
         run: cargo build --bin postbox
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
 
       - name: Upload postbox binary
         uses: actions/upload-artifact@v4
@@ -76,14 +105,87 @@ jobs:
           path: target/debug/postbox
           retention-days: 1
 
+  clippy:
+    name: Rust Clippy Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          filter: blob:none
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          cache-on-failure: false
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+  rust-test:
+    name: Rust Test & Formal Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          filter: blob:none
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+          cache-on-failure: false
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run workspace and formal conformance tests
+        run: |
+          cargo nextest run --workspace
+          cargo test --workspace --doc
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
   node:
     name: Pi, Claude Code & Codex Integration Tests
-    needs: rust
+    needs: build-bin
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          filter: blob:none
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -135,3 +237,23 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  ci-ok:
+    name: CI Gate
+    needs: [fast-checks, build-bin, clippy, rust-test, node, gitleaks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify all required jobs succeeded
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          node -e '
+            const results = JSON.parse(process.env.RESULTS);
+            if (!Array.isArray(results) || results.length === 0 || results.some((r) => r !== "success")) {
+              console.error("CI gate failed; job results:", results);
+              process.exit(1);
+            }
+            console.log("All CI jobs passed:", results.length);
+          '

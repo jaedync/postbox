@@ -143,7 +143,7 @@ fi
 
 step "8/8 Shell syntax and gitleaks secret scan"
 sh -n scripts/install.sh
-bash -n scripts/verify-all.sh deploy/postbox-backup.sh plugins/codex/install.sh
+bash -n scripts/verify-all.sh deploy/postbox-backup.sh plugins/codex/install.sh .githooks/pre-push
 
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks detect --no-git --source . --redact

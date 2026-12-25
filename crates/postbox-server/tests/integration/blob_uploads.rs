@@ -1,12 +1,11 @@
 //! Upload protocol of the blob store: resume, conflicts, limits and collection.
 
-mod file_support;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use file_support::{id, roomy_disk, Hub, GIB};
+use crate::file_support::{id, roomy_disk, Hub, GIB};
 use postbox_artifacts::content_hash_hex;
 use postbox_server::blobs::gc::{collect_blobs, BLOB_GRACE_SECS};
 use postbox_server::blobs::{BlobConfig, DiskSpace};

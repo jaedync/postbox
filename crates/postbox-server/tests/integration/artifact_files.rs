@@ -1,9 +1,8 @@
 //! Publish and serve files: views, capability links, ranges, policy headers and archives.
 
-mod file_support;
 
 use axum::http::StatusCode;
-use file_support::{base, id, Hub};
+use crate::file_support::{base, id, Hub};
 use postbox_artifacts::content_hash_hex;
 use serde_json::{json, Value};
 

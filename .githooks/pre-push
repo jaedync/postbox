@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Fast local pre-push check (< 9 s budget): whitespace, shell syntax, plugin
+# byte-identity, actionlint on workflow changes, web unit tests on web changes,
+# and cargo check on Rust changes.
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
+# Resolve diff base safely across feature branches and main pushes.
+BASE=""
+for candidate in "@{upstream}" "origin/main" "main"; do
+  if git rev-parse --verify --quiet "$candidate" >/dev/null 2>&1; then
+    mb="$(git merge-base "$candidate" HEAD 2>/dev/null || true)"
+    if [[ -n "$mb" && "$mb" != "$(git rev-parse HEAD)" ]]; then
+      BASE="$mb"
+      break
+    fi
+  fi
+done
+
+if [[ -n "$BASE" ]]; then
+  git diff --check "${BASE}..HEAD"
+  mapfile -t CHANGED < <(git diff --name-only --diff-filter=ACMRD "${BASE}..HEAD")
+else
+  git diff --check
+  mapfile -t CHANGED < <(git status --porcelain | awk '{print $NF}')
+fi
+
+if [[ "${#CHANGED[@]}" -eq 0 ]]; then
+  exit 0
+fi
+
+has_web=0
+has_rust=0
+has_plugins=0
+has_workflows=0
+has_shell=0
+
+for f in "${CHANGED[@]}"; do
+  case "$f" in
+    web/*) has_web=1 ;;
+    crates/*|Cargo.toml|Cargo.lock) has_rust=1 ;;
+    plugins/*|pi/src/publish_files.mjs|skill/postbox/SKILL.md) has_plugins=1 ;;
+    .github/workflows/*) has_workflows=1 ;;
+    *.sh|.githooks/*) has_shell=1 ;;
+  esac
+done
+
+if [[ "$has_shell" == "1" ]]; then
+  sh -n scripts/install.sh
+  bash -n scripts/verify-all.sh scripts/install-local.sh deploy/postbox-backup.sh plugins/codex/install.sh .githooks/pre-push
+fi
+
+if [[ "$has_plugins" == "1" ]]; then
+  for plugin in antigravity codex; do
+    for file in server.mjs daemon.mjs publish_files.mjs; do
+      cmp -s "plugins/claude-code/mcp/${file}" "plugins/${plugin}/mcp/${file}"
+    done
+  done
+  cmp -s pi/src/publish_files.mjs plugins/claude-code/mcp/publish_files.mjs
+  cmp -s skill/postbox/SKILL.md plugins/antigravity/skills/postbox/SKILL.md
+fi
+
+if [[ "$has_workflows" == "1" ]] && command -v actionlint >/dev/null 2>&1; then
+  actionlint .github/workflows/*.yml
+fi
+
+if [[ "$has_web" == "1" ]]; then
+  node --test web/test/*.test.mjs
+fi
+
+if [[ "$has_rust" == "1" ]]; then
+  if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+    PARENT_DIR="$(dirname "$REPO_ROOT")"
+    if [[ "$PARENT_DIR" == *.worktrees ]]; then
+      export CARGO_TARGET_DIR="${PARENT_DIR}/.shared-target"
+    fi
+  fi
+  cargo check --workspace --tests
+fi

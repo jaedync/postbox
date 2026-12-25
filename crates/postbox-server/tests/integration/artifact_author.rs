@@ -1,11 +1,10 @@
 //! An artifact shows the name of the session that published it. The token keeps the rights, and the
 //! address of the session (its host and folder) stays in the hub.
 
-mod file_support;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use file_support::{id, Hub, Reply};
+use crate::file_support::{id, Hub, Reply};
 use serde_json::{json, Value};
 
 async fn publish_as(hub: &Hub, token: &str, session: Option<(&str, &str)>, body: Value) -> Reply {

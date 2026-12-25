@@ -1,11 +1,10 @@
 //! The library: one list of every artifact that a reader may see, with types, counts and previews.
 
-mod file_support;
 
 use std::collections::HashSet;
 
 use axum::http::StatusCode;
-use file_support::{Hub, Reply};
+use crate::file_support::{Hub, Reply};
 use serde_json::{json, Value};
 
 async fn post(hub: &Hub, body: Value) -> Value {
