@@ -25,19 +25,43 @@ export function forumKey(event) {
   return JSON.stringify([event.notify_peer, event.thread_id]);
 }
 
+/**
+ * Compute the effective runtime phase of a durable forum batch by combining its
+ * durable phase ("Waiting" | "AwaitingPickup" | "Ready") with the optional volatile
+ * runtime overlay ("PickingUp" | "Queued" | "Interrupted" | "Retained").
+ */
+export function effectiveForumPhase(batch, volatile = null) {
+  if (!batch) return null;
+  if (batch.phase === "Waiting") return "Waiting";
+  if (batch.phase === "AwaitingPickup") {
+    return volatile?.pickup?.get(batch.id)?.phase === "PickingUp"
+      ? "PickingUp"
+      : "AwaitingPickup";
+  }
+  if (batch.phase === "Ready") {
+    return volatile?.batchPhase?.get(batch.id) ?? "Ready";
+  }
+  return batch.phase;
+}
+
+export function pickupDue(batch, volatile = null) {
+  return volatile?.pickup?.get(batch?.id)?.due ?? 0;
+}
+
 // Derive work from the ledger, not a second queue. A late note cannot postpone
 // a due window. A frozen batch blocks only its own peer and thread.
-export function forumSchedule(pending) {
+export function forumSchedule(pending, volatile = null) {
   const windows = new Map();
   const running = new Set();
   const batches = new Map();
   for (const [seq, wake] of pending) {
     const batch = wake.forum;
-    if (!batch || batch.phase === "Retained") continue;
+    const phase = effectiveForumPhase(batch, volatile);
+    if (!batch || phase === "Retained") continue;
     const key = forumKey(wake.event);
-    if (batch.phase !== "Waiting") {
+    if (phase !== "Waiting") {
       running.add(key);
-      if (batch.phase === "AwaitingPickup" || batch.phase === "Ready") batches.set(batch, wake);
+      if (phase === "AwaitingPickup" || phase === "Ready") batches.set(batch, wake);
       continue;
     }
     const { at } = batch;
