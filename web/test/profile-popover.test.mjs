@@ -223,7 +223,8 @@ test("popover state machine enforces closed phases across randomized event seque
   );
 });
 
-test("createProfilePopoverController handles hover bridge, focus, tap toggle, Escape, and outside click", async () => {
+test("createProfilePopoverController handles hover bridge, focus, tap toggle, Escape, and outside click", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   class FakeEl {
     constructor(tag) {
       this.tagName = String(tag).toUpperCase();
@@ -361,7 +362,7 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
     assert.equal(controller.getState().phase, "PendingOpen");
     assert.equal(controller.element.hidden, true);
 
-    await new Promise((r) => setTimeout(r, 30));
+    t.mock.timers.tick(20);
     assert.equal(controller.isOpen(), true);
     assert.equal(controller.element.hidden, false);
     assert.equal(controller.element.dataset.profileKind, "agent");
@@ -398,7 +399,7 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
     fakeRoot.dispatch("pointerover", { pointerType: "mouse", target: controller.element });
     assert.equal(controller.getState().phase, "Open");
 
-    await new Promise((r) => setTimeout(r, 40));
+    t.mock.timers.tick(40);
     assert.equal(controller.isOpen(), true, "Popover must stay open when pointer moved into card");
 
     // 3. Escape closes immediately
@@ -443,7 +444,7 @@ test("createProfilePopoverController handles hover bridge, focus, tap toggle, Es
     // Moving pointer onto a Text node child inside agentTrigger must not reset or break hover.
     const textChild = { nodeType: 3, parentElement: agentTrigger };
     fakeRoot.dispatch("pointerover", { pointerType: "mouse", target: textChild });
-    await new Promise((r) => setTimeout(r, 30));
+    t.mock.timers.tick(20);
     assert.equal(controller.isOpen(), true, "popover must open despite unrelated scroll and child Text node hover");
 
     // 7b. Unrelated scroll keeps open popover open; ancestor scroll closes it.

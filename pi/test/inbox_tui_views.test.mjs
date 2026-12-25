@@ -234,7 +234,11 @@ function fakeClient(calls, opts = {}) {
   };
 }
 
-const settle = () => new Promise((r) => setTimeout(r, 15));
+const settle = async () => {
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((r) => setImmediate(r));
+  }
+};
 
 test("the overlay is framed, loads messages and attachments, reads one, and refreshes on new events", async () => {
   const calls = [];

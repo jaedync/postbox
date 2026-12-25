@@ -1,0 +1,20 @@
+# Rules of the fix-guards package that this repository runs.
+# Run `fixguard --rules` to list every available rule.
+rules = [
+  "py-subprocess-timeout-kills-child-only",
+  "py-non-atomic-state-write",
+  "py-except-pass",
+  "py-contextlib-suppress-broad",
+  "py-test-fixed-sleep",
+  "py-elapsed-time-bound",
+  "rs-test-fixed-sleep",
+  "ts-exec-timeout-kills-child-only",
+  "ts-non-atomic-state-write",
+  "ts-swallowed-catch",
+  "ts-promise-catch-noop",
+  "ts-test-fixed-sleep",
+  "ts-elapsed-time-bound",
+]
+exclude = [
+  "web/viewer/dist",
+]

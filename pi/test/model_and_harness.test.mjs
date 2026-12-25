@@ -192,7 +192,13 @@ test("Pi extension broadcasts harness + model on register, updates live on model
 
   // Trigger model_select mid-session and verify immediate heartbeat.
   await hooks.get("model_select")({ model: { provider: "openai", id: "gpt-5.4" } }, ctx);
-  await new Promise((r) => setTimeout(r, 30));
+  const hbDeadline = Date.now() + 2_000;
+  while (
+    !requests.some((r) => r.url === "/api/peers/heartbeat" && r.body?.model === "openai/gpt-5.4") &&
+    Date.now() < hbDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
 
   const switchHb = requests.find(
     (r) => r.url === "/api/peers/heartbeat" && r.body?.model === "openai/gpt-5.4",

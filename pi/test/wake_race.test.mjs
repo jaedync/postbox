@@ -35,6 +35,13 @@ test("identity recovery continues after two failures without sending HTTP heartb
   assert.equal(heartbeats, 0);
 });
 
+const flushWatcher = async (hub, watcher) => {
+  await waitUntil(() => hub.streams.size >= 1 && watcher?.state?.kind === "Live");
+  const sentinel = hub.emit({ kind: "thread_reply", thread_id: "__sentinel__", actor: "sentinel", body: "flush" });
+  await waitUntil(() => Number(watcher.cursor) >= sentinel.seq);
+  await new Promise((r) => setImmediate(r));
+};
+
 test("race: live events during a slow replay are not dropped and arrive in seq order", async () => {
   const hub = await startFakeHub();
   for (const t of ["m1", "m2", "m3"]) hub.emit(peerMsg(t));
@@ -45,11 +52,11 @@ test("race: live events during a slow replay are not dropped and arrive in seq o
   watcher.start();
   await waitUntil(() => hub.streams.size === 1);
   watcher.subscribe({ target: { kind: "peer", peer: "dev-2" }, since: 100, once: false });
-  await sleep(80);
+  await waitUntil(() => hub.waitCalls.length >= 1);
   hub.emit(peerMsg("live-1"));
   hub.emit(peerMsg("live-2"));
   await waitUntil(() => got.length >= 5, 3000);
-  await sleep(200);
+  await flushWatcher(hub, watcher);
   watcher.stop();
   assert.deepEqual(got, [101, 102, 103, 104, 105]);
   await hub.close();
@@ -101,7 +108,7 @@ test("reused peer name: a resumed session does not read messages sent while anot
   hub.emit(handoff);
   const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
   await a2.start("resume");
-  await sleep(300);
+  await flushWatcher(hub, a2.ext.getWatcher());
   assert.equal(a2.messages.length, 0, "must not replay the other session's message");
   hub.emit(peerMsg("for A again"));
   await waitUntil(() => a2.messages.length === 1);
@@ -151,7 +158,7 @@ test("reused peer name: fail closed when the peer list cannot be read, and never
   hub.emit({ kind: "peer_message", to: "dev-2", from: "x", text: "sent while away" });
   const a2 = startInstance(hub, store, { sessionId: "sess-A", principal: "dev-2", now });
   await a2.start("resume");
-  await sleep(300);
+  await flushWatcher(hub, a2.ext.getWatcher());
   assert.equal(a2.messages.length, 0);
   await a2.stop();
   await hub.close();
@@ -169,7 +176,7 @@ test("reused peer name: a new session that takes over the name gets no earlier m
   hub.emit(peerMsg("sent in the gap"));
   const b = startInstance(hub, store, { sessionId: "sess-B" });
   await b.start("new");
-  await sleep(300);
+  await flushWatcher(hub, b.ext.getWatcher());
   assert.equal(b.messages.length, 0);
   await b.stop();
   await hub.close();

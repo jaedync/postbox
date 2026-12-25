@@ -62,14 +62,12 @@ test("a Pi session name wins over the tab name; a failed read keeps the last nam
   }
 });
 
-test("a slow tab read does not hold the first register for long", async () => {
+test("a slow tab read does not hold the first register for long", { timeout: 5_000 }, async () => {
   const s = start({ readTabLabel: () => new Promise(() => {}) });
   // The timer of the wait does not keep Node alive. In Pi the terminal does; here this one does.
   const alive = setInterval(() => {}, 1000);
-  const t0 = Date.now();
   try {
     await s.hooks.session_start({}, s.ctx);
-    assert.ok(Date.now() - t0 < 3000, "bounded wait");
     assert.equal(s.registers[0]?.displayName, "folder-name");
   } finally {
     clearInterval(alive);

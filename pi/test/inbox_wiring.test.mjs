@@ -101,7 +101,11 @@ test("open /inbox marks live News and uses eventSeconds for both reply and wake 
       },
     });
   };
-  const settle = () => new Promise((r) => setTimeout(r, 20));
+  const settle = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setImmediate(r));
+    }
+  };
 
   try {
     await hooks.session_start({}, ctx);

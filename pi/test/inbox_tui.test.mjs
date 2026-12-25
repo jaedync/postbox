@@ -264,8 +264,11 @@ test("normalizeTerminalKey maps escape sequences and openInboxOverlay bridges Pi
     fakeClient,
   );
 
-  // Allow microtasks from async effects to settle.
-  await new Promise((r) => setTimeout(r, 20));
+  // Wait deterministically for all async effects to settle.
+  const end = Date.now() + 2_000;
+  while (!calls.some((c) => c[0] === "cmd" && c[2].action === "settle") && Date.now() < end) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
   assert.ok(renders > 0);
   assert.ok(calls.some((c) => c[0] === "cmd" && c[2].action === "claim"));
   assert.ok(calls.some((c) => c[0] === "msg" && c[2].body === "hi"));

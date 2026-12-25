@@ -10,7 +10,7 @@ const ENTRY_TYPE = "postbox-subscription";
 async function startFakeHub() {
   const journal = [];
   const streams = new Set();
-  const hub = { journal, streams, silent: false, sseConnects: [], replayed: new Set() };
+  const hub = { journal, streams, silent: false, sseConnects: [], replayed: new Set(), inFlightWaits: 0 };
   const matches = (q, ev) => {
     if (q.get("artifact_id")) return ev.artifact_id === q.get("artifact_id");
     if (q.get("thread_id")) return ev.thread_id === q.get("thread_id");
@@ -22,19 +22,24 @@ async function startFakeHub() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
     if (url.pathname === "/api/wait") {
-      const since = Number(url.searchParams.get("since") ?? "-1");
-      const head = journal.length ? journal[journal.length - 1].seq : 0;
-      if (since > head) {
-        // Same answer as the real server for a cursor past the journal head.
-        res.writeHead(408, { "content-type": "application/json" });
-        res.end(JSON.stringify({ matched: false, timeout: true, cursor_reset: true, last_seq: head }));
+      hub.inFlightWaits += 1;
+      try {
+        const since = Number(url.searchParams.get("since") ?? "-1");
+        const head = journal.length ? journal[journal.length - 1].seq : 0;
+        if (since > head) {
+          // Same answer as the real server for a cursor past the journal head.
+          res.writeHead(408, { "content-type": "application/json" });
+          res.end(JSON.stringify({ matched: false, timeout: true, cursor_reset: true, last_seq: head }));
+          return;
+        }
+        const ev = journal.find((e) => e.seq > since && matches(url.searchParams, e));
+        res.writeHead(ev ? 200 : 408, { "content-type": "application/json" });
+        res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false, timeout: true, last_seq: head }));
+        hub.replayed.add(url.searchParams.get("artifact_id"));
         return;
+      } finally {
+        hub.inFlightWaits -= 1;
       }
-      const ev = journal.find((e) => e.seq > since && matches(url.searchParams, e));
-      res.writeHead(ev ? 200 : 408, { "content-type": "application/json" });
-      res.end(JSON.stringify(ev ? { matched: true, event: ev } : { matched: false, timeout: true, last_seq: head }));
-      hub.replayed.add(url.searchParams.get("artifact_id"));
-      return;
     }
     if (url.pathname === "/api/events") {
       const last = req.headers["last-event-id"];
@@ -63,6 +68,12 @@ async function startFakeHub() {
       server.closeAllConnections?.();
       server.close(r);
     });
+  hub.flushWatcher = async (watcher) => {
+    await waitUntil(() => hub.streams.size >= 1 && watcher?.state?.kind === "Live" && hub.inFlightWaits === 0);
+    const sentinel = hub.emit({ kind: "thread_reply", thread_id: "__sentinel__", actor: "sentinel", body: "flush" });
+    await waitUntil(() => Number(watcher.cursor) >= sentinel.seq && hub.inFlightWaits === 0);
+    await new Promise((r) => setImmediate(r));
+  };
   return hub;
 }
 
@@ -198,12 +209,12 @@ test("no duplicate: SSE plus replay plus a second restart deliver the answer exa
   await waitUntil(() => hub.streams.size === 1);
   hub.emit(answer());
   await waitUntil(() => a.messages.length >= 1);
-  await sleep(150);
+  await hub.flushWatcher(a.ext.getWatcher());
   assert.equal(a.messages.length, 1, "overlapping subscriptions must not wake twice for one event");
   await a.stop("reload");
   const b = startInstance(hub, store);
   await b.start("reload");
-  await sleep(250);
+  await hub.flushWatcher(b.ext.getWatcher());
   assert.equal(b.messages.length, 0, "a delivered answer must not wake again after restart");
   await b.stop();
   await hub.close();
@@ -222,7 +233,8 @@ test("isolation: a forked or new session does not inherit or steal the subscript
   await f.start("fork");
   const n = startInstance(hub, store, { sessionId: "sess-N" });
   await n.start("new");
-  await sleep(250);
+  await hub.flushWatcher(f.ext.getWatcher());
+  await hub.flushWatcher(n.ext.getWatcher());
   assert.equal(f.messages.length, 0);
   assert.equal(n.messages.length, 0);
   assert.equal(f.client.acks.length + n.client.acks.length, 0, "no false pickup");
@@ -242,7 +254,8 @@ test("self-authored events never wake, even on replay", async () => {
   const a = startInstance(hub, store, { principal: "dev-2" });
   await a.start("startup");
   a.ext.subscribeReply({ target: { kind: "artifact", artifact_id: "art-1" }, since: 100, once: true });
-  await sleep(200);
+  await waitUntil(() => hub.replayed.has("art-1"));
+  await hub.flushWatcher(a.ext.getWatcher());
   assert.equal(a.messages.length, 0);
   const ev = hub.emit(answer());
   await waitUntil(() => a.messages.length === 1);
@@ -266,7 +279,7 @@ test("direct peer messages sent while the session was away wake it by default, i
   const b = startInstance(hub, store, { principal: "dev-2" });
   await b.start("resume");
   await waitUntil(() => b.messages.length === 2);
-  await sleep(150);
+  await hub.flushWatcher(b.ext.getWatcher());
   assert.equal(b.messages.length, 2);
   assert.match(b.messages[0], /second/);
   assert.match(b.messages[1], /third/);
@@ -308,7 +321,7 @@ test("idle: a silent half-open SSE stream is detected and the missed answer is r
   await waitUntil(() => a.ext.getWatcher()?.cursor === "101" && hub.replayed.has("art-1"));
   hub.silent = true;
   hub.emit(answer());
-  await sleep(50);
+  await waitUntil(() => hub.sseConnects.length >= 2, 3000);
   hub.silent = false;
   await waitUntil(() => a.messages.length === 1, 3000);
   assert.ok(hub.sseConnects.length >= 2, "watcher must reconnect after idle timeout");
@@ -325,10 +338,10 @@ test("idle without a stream cursor: reconnect re-runs the since-bound replay", a
   await waitUntil(() => hub.streams.size === 1);
   hub.silent = true;
   hub.emit(answer());
-  await sleep(50);
+  await waitUntil(() => hub.sseConnects.length >= 2, 3000);
   hub.silent = false;
   await waitUntil(() => a.messages.length === 1, 3000);
-  await sleep(300);
+  await hub.flushWatcher(a.ext.getWatcher());
   assert.equal(a.messages.length, 1);
   await a.stop();
   await hub.close();
@@ -337,15 +350,18 @@ test("idle without a stream cursor: reconnect re-runs the since-bound replay", a
 test("no false pickup: no ack when the follow-up could not be delivered", async () => {
   const hub = await startFakeHub();
   const store = [];
+  let deliveryAttempts = 0;
   const a = startInstance(hub, store, {
     sendMessage: () => {
+      deliveryAttempts += 1;
       throw new Error("session busy");
     },
   });
   await a.start("startup");
   a.ext.subscribeReply({ target: { kind: "artifact", artifact_id: "art-1" }, since: 100, once: true });
   hub.emit(answer());
-  await sleep(250);
+  await waitUntil(() => deliveryAttempts >= 1);
+  await hub.flushWatcher(a.ext.getWatcher());
   assert.equal(a.client.acks.length, 0);
   await a.stop("reload");
   const b = startInstance(hub, store);

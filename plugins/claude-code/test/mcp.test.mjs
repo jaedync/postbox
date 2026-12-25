@@ -46,17 +46,32 @@ function resolvePostboxBin() {
   );
 }
 
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => resolve(port));
+async function getFreePort() {
+  const tryBind = (port) =>
+    new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.on("error", (err) => {
+        if (port !== 0 && err?.code === "EADDRINUSE") {
+          resolve(null);
+        } else {
+          reject(err);
+        }
+      });
+      srv.listen(port, "127.0.0.1", () => {
+        const addr = srv.address();
+        const bound = typeof addr === "object" && addr ? addr.port : 0;
+        srv.close(() => resolve(bound));
+      });
     });
-  });
+  // Prefer ports outside Linux's default ephemeral range (32768-60999) so host outbound TCP
+  // connections cannot race and steal the port between probe and daemon bind.
+  for (let i = 0; i < 16; i += 1) {
+    const candidate = 20_000 + Math.floor(Math.random() * 11_000);
+    const bound = await tryBind(candidate);
+    if (bound !== null) return bound;
+  }
+  return tryBind(0);
 }
 
 class StdioMcpClient {
@@ -590,8 +605,23 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
       wait: true,
     },
   });
-  // Wait briefly for alpha -> beta ask to be registered, then beta asks alpha to trigger cycle!
-  await new Promise((r) => setTimeout(r, 80));
+  // Wait deterministically for alpha -> beta ask to be registered on the hub, then beta asks alpha to trigger cycle!
+  let askMsg = null;
+  const askDeadline = Date.now() + 3_000;
+  while (Date.now() < askDeadline) {
+    const res = await fetch(`${expectedUrl}/api/peers/inbox/${encodeURIComponent("beta@local")}`, {
+      headers: { Authorization: `Bearer ${savedCreds.token}` },
+    });
+    if (res.ok) {
+      const inbox = await res.json();
+      if (Array.isArray(inbox)) {
+        askMsg = inbox.find((m) => m.kind === "ask") ?? null;
+        if (askMsg) break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(askMsg, "beta must have pending ask");
   const cycleResp = await mcp.request("tools/call", {
     name: "postbox_ask",
     arguments: {
@@ -605,14 +635,7 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
   assert.equal(cycleResp.result.isError, true, "deadlock cycle must return tool error");
   assert.match(cycleResp.result.content[0].text, /cycle/i);
 
-  // Now drain beta's inbox and reply via postbox_reply so pendingAsk completes cleanly.
-  const betaInbox = await (
-    await fetch(`${expectedUrl}/api/peers/inbox/${encodeURIComponent("beta@local")}`, {
-      headers: { Authorization: `Bearer ${savedCreds.token}` },
-    })
-  ).json();
-  const askMsg = betaInbox.find((m) => m.kind === "ask");
-  assert.ok(askMsg, "beta must have pending ask");
+  // Now reply via postbox_reply using the ask drained above so pendingAsk completes cleanly.
 
   const replyResp = await mcp.request("tools/call", {
     name: "postbox_reply",
@@ -1355,7 +1378,13 @@ test("MCP server sends display_name on register/heartbeat and X-Postbox-Name on 
 
   // Update title env -> next heartbeat sends updated display_name and X-Postbox-Name.
   dynEnv.AGY_CONVERSATION_TITLE = "Crucible Release";
-  await new Promise((r) => setTimeout(r, 80));
+  const hbDeadline = Date.now() + 2_000;
+  while (
+    !requests.some((r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-release") &&
+    Date.now() < hbDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
 
   const hbReq = requests.find(
     (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-release",
@@ -1446,7 +1475,17 @@ test("postbox_ask_human uses atomic create_thread (zero orphan threads on failur
 
   // Trigger roots/list via notifications/initialized and verify workspace discovery reports crucible.
   await handle({ jsonrpc: "2.0", method: "notifications/initialized" });
-  await new Promise((r) => setTimeout(r, 60));
+  const rootDeadline = Date.now() + 2_000;
+  while (
+    !requests.some(
+      (r) =>
+        (r.url === "/api/peers/register" || r.url === "/api/peers/heartbeat") &&
+        r.body?.display_name === "crucible",
+    ) &&
+    Date.now() < rootDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
 
   const rootReport = requests.find(
     (r) =>
@@ -1459,7 +1498,13 @@ test("postbox_ask_human uses atomic create_thread (zero orphan threads on failur
   // Changing workspace root triggers heartbeat with updated display_name and cwd.
   currentRoot = { uri: "file:///home/developer/dev/kiln", name: "kiln" };
   await handle({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
-  await new Promise((r) => setTimeout(r, 60));
+  const kilnDeadline = Date.now() + 2_000;
+  while (
+    !requests.some((r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "kiln") &&
+    Date.now() < kilnDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
   const changedHb = requests.find(
     (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "kiln",
   );

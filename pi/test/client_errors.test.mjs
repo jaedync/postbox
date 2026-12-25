@@ -59,7 +59,10 @@ test("heartbeats that keep failing give one warning, and one more after the next
   const ctx = { mode: "tui", hasUI: true, cwd: "/", ui: { notify: (text) => { if (/heartbeat/.test(text)) warnings.push(text); }, setStatus() {} } };
   await hooks.get("session_start")({}, ctx);
   t.after(() => hooks.get("session_shutdown")?.({}, ctx));
-  const until = async (count) => { while (beats < count) await sleep(5); await sleep(5); };
+  const until = async (count) => {
+    while (beats < count) await sleep(5);
+    await new Promise((r) => setImmediate(r));
+  };
   await until(8);
   assert.deepEqual(warnings, ["Postbox: 3 heartbeats in a row failed: HTTP 500: the hub failed"]);
   works = true;

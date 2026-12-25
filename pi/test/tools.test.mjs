@@ -643,7 +643,15 @@ test("session_start auto-subscribes incoming peer messages, preserves pending su
     },
     null,
   );
-  await new Promise((r) => setTimeout(r, 10));
+  const waitUntil = async (pred, timeoutMs = 2_000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`condition not met in ${timeoutMs} ms`);
+  };
+  await waitUntil(() => followUps.length === 1 && stub.calls.some((c) => c[0] === "ackDelivery"));
 
   assert.equal(followUps.length, 1);
   assert.match(followUps[0].content, /Owner \(via: human\)/);
@@ -962,10 +970,21 @@ test("Pi session_start and live session rename send updated display_name and X-P
   assert.equal(regReq.body.display_name, "crucible-soak");
   assert.equal(regReq.nameHeader, "crucible-soak");
 
+  const waitUntil = async (pred, timeoutMs = 2_000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`condition not met in ${timeoutMs} ms`);
+  };
+
   // Rename session and trigger turn hook -> immediate heartbeat with updated display_name & header.
   currentSessionName = "crucible-bench";
   await hooks.get("before_agent_start")({}, ctx);
-  await new Promise((r) => setTimeout(r, 25));
+  await waitUntil(() =>
+    requests.some((r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-bench"),
+  );
 
   const renameHb = requests.find(
     (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-bench",
@@ -975,7 +994,9 @@ test("Pi session_start and live session rename send updated display_name and X-P
 
   // Rename again without turn hook -> next periodic heartbeat timer tick syncs the new name.
   currentSessionName = "crucible-verify";
-  await new Promise((r) => setTimeout(r, 80));
+  await waitUntil(() =>
+    requests.some((r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-verify"),
+  );
 
   const tickHb = requests.find(
     (r) => r.url === "/api/peers/heartbeat" && r.body?.display_name === "crucible-verify",

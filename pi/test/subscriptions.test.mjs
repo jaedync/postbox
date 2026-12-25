@@ -82,10 +82,13 @@ function seedToken(dbPath, via, principalId, label) {
   return raw;
 }
 
-async function waitForDaemonReady(baseUrl, socketPath, timeoutMs = 10_000) {
+async function waitForDaemonReady(baseUrl, socketPath, child = null, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (fs.existsSync(socketPath)) {
+    if (child && child.exitCode !== null) {
+      throw new Error(`postbox daemon exited early with code ${child.exitCode}`);
+    }
+    if (!socketPath || fs.existsSync(socketPath)) {
       try {
         const res = await fetch(`${baseUrl}/healthz`);
         if (res.ok) return;
@@ -93,9 +96,55 @@ async function waitForDaemonReady(baseUrl, socketPath, timeoutMs = 10_000) {
         // Retry until ready.
       }
     }
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error(`postbox daemon did not become ready within ${timeoutMs} ms`);
+}
+
+async function spawnPostboxDaemon(t, binPath, tempDir, extraArgs, { socketPath = null } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const port = await getFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(
+      binPath,
+      ["--data-dir", tempDir, "serve", ...extraArgs, "--addr", `127.0.0.1:${port}`],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    try {
+      await waitForDaemonReady(baseUrl, socketPath, child);
+      t.after(async () => {
+        if (!child.killed && child.exitCode === null) {
+          child.kill("SIGTERM");
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              resolve();
+            }, 3000);
+            child.once("exit", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+      });
+      return { child, baseUrl, port, getStderr: () => stderr };
+    } catch (err) {
+      if (!child.killed && child.exitCode === null) {
+        child.kill("SIGKILL");
+      }
+      lastErr = new Error(`${err.message}\nstderr: ${stderr}`);
+      if (stderr.includes("AddrInUse") || stderr.includes("Address already in use")) {
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+  throw lastErr ?? new Error("failed to start postbox daemon");
 }
 
 async function waitUntil(predicate, timeoutMs = 3000) {
@@ -135,39 +184,11 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-subs-"));
   const socketPath = path.join(tempDir, "local.sock");
   const dbPath = path.join(tempDir, "postbox.db");
-  const port = await getFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
-
-  const child = spawn(binPath, ["--data-dir", tempDir, "serve", "--local", "--addr", `127.0.0.1:${port}`], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk.toString();
-  });
-
-  t.after(async () => {
-    if (!child.killed) {
-      child.kill("SIGTERM");
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolve();
-        }, 3000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+  t.after(() => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  try {
-    await waitForDaemonReady(baseUrl, socketPath);
-  } catch (err) {
-    throw new Error(`${err.message}\nstderr: ${stderr}`);
-  }
+  const { baseUrl } = await spawnPostboxDaemon(t, binPath, tempDir, ["--local"], { socketPath });
 
   const tokenAgent = seedToken(dbPath, "agent", "pi-worker", "worker");
   const tokenPeer = seedToken(dbPath, "agent", "peer-helper", "helper");
@@ -401,8 +422,9 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-hub-"));
   const dbPath = path.join(tempDir, "postbox.db");
   const missingSocket = path.join(tempDir, "no-local.sock");
-  const port = await getFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
 
   // Bootstrap DB schema via token bootstrap before starting hub mode.
   const boot = spawnSync(
@@ -412,49 +434,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   );
   assert.equal(boot.status, 0, `bootstrap failed: ${boot.stderr}`);
 
-  const child = spawn(
-    binPath,
-    ["--data-dir", tempDir, "serve", "--mode", "hub", "--addr", `127.0.0.1:${port}`],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let stderr = "";
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk.toString();
-  });
-
-  t.after(async () => {
-    if (!child.killed) {
-      child.kill("SIGTERM");
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolve();
-        }, 3000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  // Wait for HTTP /healthz only (hub mode creates zero local.sock).
-  const deadline = Date.now() + 10_000;
-  let healthy = false;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${baseUrl}/healthz`);
-      if (res.ok) {
-        healthy = true;
-        break;
-      }
-    } catch {
-      // Retry until ready.
-    }
-    await new Promise((r) => setTimeout(r, 30));
-  }
-  assert.ok(healthy, `hub did not become healthy\nstderr: ${stderr}`);
+  const { baseUrl } = await spawnPostboxDaemon(t, binPath, tempDir, ["--mode", "hub"]);
   assert.equal(fs.existsSync(path.join(tempDir, "local.sock")), false, "hub mode must not create local.sock");
 
   const tokenAlpha = seedToken(dbPath, "agent", "pi-alpha", "alpha");
@@ -800,8 +780,12 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     ask_id: failAskId,
   });
 
-  // Allow the ask to register on the hub before shutting down pi-beta.
-  await new Promise((r) => setTimeout(r, 50));
+  // Wait deterministically until the ask is registered on the hub before shutting down pi-beta.
+  for (let i = 0; i < 100; i += 1) {
+    const msgs = await betaClient.pollInbox("pi-beta");
+    if (msgs.some((m) => m.ask_id === failAskId)) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
   await betaHooks.get("session_shutdown")();
 
   const askOutcome = await pendingAskOutcome;

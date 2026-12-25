@@ -155,4 +155,16 @@ else
   echo "Notice: gitleaks not installed; skipped secret scan."
 fi
 
+FIXGUARD_BIN=""
+if command -v fixguard >/dev/null 2>&1; then
+  FIXGUARD_BIN="$(command -v fixguard)"
+elif [[ -x "${HOME}/.local/bin/fixguard" ]]; then
+  FIXGUARD_BIN="${HOME}/.local/bin/fixguard"
+fi
+if [[ -n "$FIXGUARD_BIN" && -f lint/fix-guards/fixguard.toml ]]; then
+  "$FIXGUARD_BIN" --root .
+else
+  echo "Notice: fixguard not installed; skipped ast-grep slop ratchet."
+fi
+
 printf '\nAll verification checks passed.\n'

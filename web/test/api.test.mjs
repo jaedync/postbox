@@ -234,6 +234,15 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
     }
   }
 
+  const waitUntil = async (pred, timeoutMs = 2_000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`condition not met in ${timeoutMs} ms`);
+  };
+
   // Case 1: server returns ticket
   const apiTicket = createApiClient({
     demoMode: false,
@@ -247,7 +256,7 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
       liveCursor = c;
     },
   });
-  await new Promise((r) => setTimeout(r, 15));
+  await waitUntil(() => openedUrls.length >= 1 && liveCursor === 1);
   assert.equal(openedUrls[0], "/api/events?ticket=tkt-123&heartbeat=true");
   assert.equal(liveCursor, 1);
   assert.ok(registeredEvents.includes("peer_updated"), "SSE client must subscribe to peer_updated");
@@ -262,7 +271,7 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
     EventSourceImpl: FakeEventSource,
   });
   const unsub2 = apiFallback.subscribeEvents({});
-  await new Promise((r) => setTimeout(r, 15));
+  await waitUntil(() => openedUrls.length >= 2);
   assert.equal(openedUrls[1], "/api/events?heartbeat=true");
   unsub2();
 
@@ -279,7 +288,7 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
     onOffline: (msg) => offlineErrors.push(msg),
     onAuthRequired: (msg) => authErrors.push(msg),
   });
-  await new Promise((r) => setTimeout(r, 15));
+  await waitUntil(() => authErrors.length >= 1);
   assert.equal(openedUrls.length, 2);
   assert.equal(offlineErrors.length, 0);
   assert.equal(authErrors.length, 1);
@@ -288,6 +297,14 @@ test("subscribeEvents requests /api/events/ticket and falls back to /api/events 
 });
 
 test("subscribeEvents self-heals with fresh tickets on drop, avoids false offline flashes, and recovers cleanly", async () => {
+  const waitUntil = async (pred, timeoutMs = 2_000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`condition not met in ${timeoutMs} ms`);
+  };
   const sources = [];
   let ticketSeq = 0;
 
@@ -336,37 +353,41 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
     onAuthRequired: (msg) => events.push(["auth", msg]),
   });
 
-  await new Promise((r) => setTimeout(r, 10));
+  await waitUntil(() => sources.length >= 1);
   assert.equal(sources.length, 1);
   assert.equal(sources[0].url, "/api/events?ticket=tkt-1&heartbeat=true");
   sources[0].onopen();
   assert.deepEqual(events.at(-1), ["live", 1, false]);
   // The connect beat, then a later beat after the dwell, prove the stream.
   sources[0].beat();
-  await new Promise((r) => setTimeout(r, 40));
-  sources[0].beat();
+  await waitUntil(() => {
+    sources[0].beat();
+    return unsub.isStable();
+  });
 
   // 1. Transient drop #1: closes broken source, stays quiet (zero false Offline flash!), re-mints fresh tkt-2!
   sources[0].onerror();
   assert.equal(sources[0].closed, true, "broken EventSource must be closed immediately");
   assert.equal(events.some((e) => e[0] === "offline"), false, "first transient drop must not scream Offline");
 
-  await new Promise((r) => setTimeout(r, 30));
+  await waitUntil(() => sources.length >= 2);
   assert.equal(sources.length, 2, "must open fresh EventSource after backoff");
   assert.equal(sources[1].url, "/api/events?ticket=tkt-2&heartbeat=true", "must mint fresh ticket instead of reusing expired tkt-1");
   sources[1].onopen();
   assert.deepEqual(events.at(-1), ["live", 2, true]);
   sources[1].beat();
-  await new Promise((r) => setTimeout(r, 40));
-  sources[1].beat();
+  await waitUntil(() => {
+    sources[1].beat();
+    return unsub.isStable();
+  });
 
   // 2. Open-then-immediately-drop flap escalates backoff & reaches Offline instead of pinning at 600ms storm.
   sources[1].onerror(); // fail 1
-  await new Promise((r) => setTimeout(r, 25));
+  await waitUntil(() => sources.length >= 3);
   assert.equal(sources.length, 3);
   sources[2].onopen(); // opens briefly then drops before stableAfterMs
   sources[2].onerror(); // fail 2 -> reconnecting
-  await new Promise((r) => setTimeout(r, 45));
+  await waitUntil(() => sources.length >= 4);
   assert.equal(sources.length, 4);
   sources[3].onopen(); // opens briefly then drops before stableAfterMs
   sources[3].onerror(); // fail 3 -> offline!
@@ -375,8 +396,9 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
 
   // 3. Server stabilizes and retryNow() recovers cleanly with fresh ticket + reconnected=true.
   failTicketsWithStatus = null;
+  const countBeforeRetry = sources.length;
   unsub.retryNow();
-  await new Promise((r) => setTimeout(r, 15));
+  await waitUntil(() => sources.length > countBeforeRetry);
   const latest = sources.at(-1);
   assert.match(latest.url, /^\/api\/events\?ticket=tkt-\d+&heartbeat=true$/);
   latest.onopen();
@@ -387,7 +409,7 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
   failTicketsWithStatus = 401;
   const countBefore401 = sources.length;
   latest.onerror();
-  await new Promise((r) => setTimeout(r, 60));
+  await waitUntil(() => events.some((e) => e[0] === "auth"));
   assert.ok(events.some((e) => e[0] === "auth"), "401 on reconnect must emit authRequired");
   assert.equal(sources.length, countBefore401, "401 must stop opening new EventSource streams");
 
@@ -395,6 +417,14 @@ test("subscribeEvents self-heals with fresh tickets on drop, avoids false offlin
 });
 
 test("subscribeEvents replaces a stream that goes silent and reports it as a reconnect", async () => {
+  const waitUntil = async (pred, timeoutMs = 2_000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`condition not met in ${timeoutMs} ms`);
+  };
   const sources = [];
   class SilentEventSource {
     constructor(url) {
@@ -433,7 +463,7 @@ test("subscribeEvents replaces a stream that goes silent and reports it as a rec
     onReconnecting: () => status.push("reconnecting"),
     onOffline: () => status.push("offline"),
   });
-  await new Promise((r) => setTimeout(r, 10));
+  await waitUntil(() => sources.length >= 1);
   sources[0].onopen();
   // Heartbeats keep the stream alive without waking the app.
   for (let i = 0; i < 4; i++) {
