@@ -73,24 +73,64 @@ impl AppState {
 
 /// State of a hash. A complete blob gets a new grace period only when its disk file is
 /// verified present; an installed unindexed file is self-healed into SQLite under `hash_lock`.
+/// Never blocks on an active upload holding `hash_lock`: when contended, inspects the index
+/// and `.part` offset without stalling `/api/blobs/check` or `POST /api/artifacts`.
 pub(crate) async fn blob_state(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     sha256: &str,
 ) -> Result<BlobState, UploadError> {
-    let guard = lock_hash(blobs, sha256).await?;
-    blob_state_locked(state, blobs, sha256, &guard, true).await
+    inspect_blob_state(state, blobs, sha256, true).await
 }
 
 /// State of a hash for a reader. It does not renew an existing indexed blob's grace period,
-/// but still self-heals a verified unindexed blob left on disk after a crash.
+/// still self-heals a verified unindexed blob when uncontended, and never blocks on an active
+/// upload so `GET /api/blobs/{sha}` resume probes return immediately.
 pub(super) async fn peek_blob_state(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     sha256: &str,
 ) -> Result<BlobState, UploadError> {
-    let guard = lock_hash(blobs, sha256).await?;
-    blob_state_locked(state, blobs, sha256, &guard, false).await
+    inspect_blob_state(state, blobs, sha256, false).await
+}
+
+async fn inspect_blob_state(
+    state: &AppState,
+    blobs: &Arc<BlobStore>,
+    sha256: &str,
+    touch_if_present: bool,
+) -> Result<BlobState, UploadError> {
+    let lock = blobs.hash_lock(sha256);
+    if let Ok(guard) = lock.try_lock_owned() {
+        let guard = HashGuard { _guard: guard };
+        return blob_state_locked(state, blobs, sha256, &guard, touch_if_present).await;
+    }
+    // Contended (an active upload or GC holds `hash_lock`): probe disk and index without blocking.
+    let record = state.index_blob(|store| store.blob(sha256))?;
+    let blobs_c = Arc::clone(blobs);
+    let sha_c = sha256.to_string();
+    let probe = tokio::task::spawn_blocking(move || -> std::io::Result<BlobState> {
+        if let Some(record) = record
+            && file_len(&blobs_c.path(&sha_c))? == Some(record.size)
+        {
+            return Ok(BlobState::Complete { size: record.size });
+        }
+        Ok(match blobs_c.part_len(&sha_c)? {
+            Some(offset) => BlobState::Partial { offset },
+            None => BlobState::Missing,
+        })
+    })
+    .await??;
+    if let BlobState::Complete { .. } = probe
+        && touch_if_present
+    {
+        // Confirm the SQLite row still exists after renewing `last_used_at` (linearizes with GC).
+        return match state.index_blob(|store| store.touch_blob(sha256, now_secs()))? {
+            Some(touched) => Ok(BlobState::Complete { size: touched.size }),
+            None => Ok(BlobState::Missing),
+        };
+    }
+    Ok(probe)
 }
 
 async fn blob_state_locked(
@@ -134,7 +174,10 @@ async fn blob_state_locked(
     match probe {
         DiskProbe::Complete(size) => {
             if touch_if_present {
-                let _ = state.index_blob(|store| store.touch_blob(sha256, now_secs()))?;
+                return match state.index_blob(|store| store.touch_blob(sha256, now_secs()))? {
+                    Some(touched) => Ok(BlobState::Complete { size: touched.size }),
+                    None => Ok(BlobState::Missing),
+                };
             }
             Ok(BlobState::Complete { size })
         }

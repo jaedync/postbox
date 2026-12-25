@@ -395,3 +395,43 @@ test("P-05 property: randomized event-order wake ledger and cursor_reset invaria
   tick(30_000);
   await drain();
 });
+
+test("H-1 regression: crash/restart after cursor_reset recovers archived non-forum and Ready forum wakes", async (t) => {
+  const tick = enableClock(t);
+  const store = [];
+  const h1 = await openHarness(t, { store });
+
+  // 1. Hold a non-forum direct message and a Ready forum batch while the agent is running.
+  h1.start();
+  const direct = peerMsg(1, { text: "survive reset and crash" });
+  h1.receive(direct);
+  const forum = forumReply(2, { delivery_id: uuid(99), body: "picked up before reset" });
+  h1.receive(forum);
+  tick(5_000);
+  await drain();
+  assert.equal(h1.ledger().pending.get(2)?.forum?.phase, "Ready");
+
+  // 2. Hub resets to head=0 -> both wakes move from pending into archived.
+  h1.reset(0);
+  assert.equal(h1.ledger().pending.size, 0);
+  assert.equal(h1.ledger().archived.size, 2);
+
+  // 3. Simulate crash/restart by opening a second extension on the same persisted branch store.
+  await h1.stop();
+  const h2 = await openHarness(t, { store });
+  assert.ok(
+    h2.queue.some((m) => m.content.includes("survive reset and crash")),
+    `archived non-forum wake must be recovered on restart: ${JSON.stringify(h2.queue.map((m) => m.content))}`,
+  );
+  assert.ok(
+    h2.queue.some((m) => m.content.includes("picked up before reset")),
+    `archived Ready forum batch must be recovered on restart: ${JSON.stringify(h2.queue.map((m) => m.content))}`,
+  );
+
+  // 4. Completing a turn with the recovered messages must settle them out of archived cleanly.
+  h2.start();
+  h2.request(...h2.queue);
+  h2.end("completed");
+  h2.settled();
+  assert.equal(h2.ledger().archived.size, 0, "recovered archived wakes must settle on turn_end");
+});

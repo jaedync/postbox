@@ -715,9 +715,14 @@ impl AppState {
         if !self.event_journal.has_ask_watcher_or_grace(ask_id) {
             return false;
         }
-        if let Ok(store) = self.store.lock()
-            && matches!(store.is_ask_terminal(ask_id), Ok(true))
-        {
+        let is_terminal = match self.store.lock() {
+            Ok(store) => match store.is_ask_terminal(ask_id) {
+                Ok(t) => t,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        if is_terminal {
             self.event_journal.clear_ask_watcher_grace(ask_id);
             return false;
         }

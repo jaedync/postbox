@@ -986,6 +986,96 @@ async fn p07_intake_missing_disk_file_does_not_extend_dead_sqlite_row_grace() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_regression_active_upload_does_not_block_check_status_or_intake() {
+    let hub = Arc::new(BlobHub::new());
+    let data = vec![b'z'; 2048];
+    let sha = content_hash_hex(&data);
+
+    // Stream body via channel so PUT holds `hash_lock(&sha)` open while we probe.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let req = Request::builder()
+        .method("PUT")
+        .uri(part_uri(&sha, 0, data.len()))
+        .header("authorization", format!("Bearer {}", hub.agent))
+        .body(Body::from_stream(stream))
+        .unwrap();
+
+    let app_c = hub.app.clone();
+    let upload_task = tokio::spawn(async move { app_c.oneshot(req).await.unwrap() });
+
+    // Send first half and wait until `.part` file exists (proving `hash_lock` is held).
+    tx.send(Ok(axum::body::Bytes::from(data[..1024].to_vec())))
+        .await
+        .unwrap();
+    let part_path = hub.dir.path().join("blobs/tmp").join(format!("{sha}.part"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !part_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in-flight upload did not create .part file");
+
+    // All three probes MUST return immediately (< 1s, never stalling 20s on LOCK_WAIT).
+    let status = tokio::time::timeout(
+        Duration::from_secs(1),
+        hub.api("GET", &format!("/api/blobs/{sha}"), &hub.agent, ""),
+    )
+    .await
+    .expect("GET /api/blobs/{sha} must not block on active upload");
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.json()["complete"], false);
+
+    let check = tokio::time::timeout(
+        Duration::from_secs(1),
+        hub.api_json("POST", "/api/blobs/check", &hub.agent, json!({ "sha256": [sha] })),
+    )
+    .await
+    .expect("POST /api/blobs/check must not block on active upload");
+    assert_eq!(check.status, StatusCode::OK);
+    assert_eq!(check.json()["missing"], json!([sha]));
+
+    let publish = tokio::time::timeout(
+        Duration::from_secs(1),
+        hub.api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Mid-Upload",
+                "files": [{ "path": "a.bin", "sha256": sha }],
+                "create_thread": true,
+                "private": true,
+            }),
+        ),
+    )
+    .await
+    .expect("POST /api/artifacts must not block on active upload");
+    assert_ne!(
+        publish.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "intake must treat in-flight blob as missing, not HTTP 500: {}",
+        publish.json()
+    );
+
+    // Finish streaming the second half and verify completion.
+    tx.send(Ok(axum::body::Bytes::from(data[1024..].to_vec())))
+        .await
+        .unwrap();
+    drop(tx);
+    let upload_resp = upload_task.await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let done = hub
+        .api("GET", &format!("/api/blobs/{sha}"), &hub.agent, "")
+        .await;
+    assert_eq!(done.json()["complete"], true);
+}
+
 // =========================================================================
 // Randomized Event-Order State-Machine Property Tests (P-01, P-02, P-07)
 // =========================================================================

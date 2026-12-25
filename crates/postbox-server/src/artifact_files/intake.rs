@@ -104,7 +104,8 @@ async fn index_files(
                 verified_sizes.insert(sha256.clone(), size);
                 out.push(BundleFile { mime: mime_for(&path).into(), path, sha256, size });
             }
-            Ok(BlobState::Missing | BlobState::Partial { .. }) => {
+            Ok(BlobState::Missing | BlobState::Partial { .. })
+            | Err(crate::blobs::upload::UploadError::Busy { .. }) => {
                 missing.push(sha256);
             }
             Err(e) => {

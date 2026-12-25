@@ -1074,6 +1074,20 @@ export default function registerPostboxExtension(pi, options = {}) {
         }
       }
     }
+    // Recover archived Ready forum batches after a crash/restart without letting
+    // pre-reset batches block new-epoch windows in forumSchedule.
+    const archivedBatches = new Map();
+    for (const wake of ledger.archived.values()) {
+      const batch = wake.forum;
+      if (!batch || batch.phase !== "Ready") continue;
+      if (effectiveForumPhase(batch, volatile) === "Ready" && !archivedBatches.has(batch.id)) {
+        archivedBatches.set(batch.id, wake);
+      }
+    }
+    for (const wake of archivedBatches.values()) {
+      transitionVolatile(volatile, ledger, { op: "queue", batch: wake.forum });
+      ready.push(wake);
+    }
     if (next !== Infinity) {
       // A wall clock correction must not overflow Node's signed timer delay.
       forumTimer = setTimeout(flushForum, Math.min(next - now, FORUM_LIMIT_MS));
@@ -1459,7 +1473,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         spec.since ??= head;
         if (persist("add", spec)) attachToWatcher(spec);
       }
-      enqueue(...[...ledger.pending.values()].filter(wake => !wake.forum));
+      enqueue(...allLedgerWakes(ledger).filter(wake => !wake.forum));
       flushForum();
     }
     watcher.start();
