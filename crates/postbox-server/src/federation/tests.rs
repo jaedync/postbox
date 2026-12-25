@@ -363,7 +363,7 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
         CachedAuth(None),
         headers.clone(),
         Json(serde_json::from_value(serde_json::json!({
-            "peer": "worker-1@host",
+            "peer": "worker-1111@host",
             "cwd": "/work"
         })).unwrap()),
     )
@@ -376,7 +376,7 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
     //    (keeping `last_db_touch_at` fresh within HEARTBEAT_HANDLE_TOUCH_SECS).
     {
         let mut inner = state.federation.inner.lock().unwrap();
-        let rec = inner.peers.get_mut("worker-1@host").unwrap();
+        let rec = inner.peers.get_mut("worker-1111@host").unwrap();
         rec.last_seen_at = rec.last_seen_at.saturating_sub(PEER_OFFLINE_AFTER_SECS + 10);
         assert_eq!(rec.status, PeerStatus::Online);
     }
@@ -387,7 +387,7 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
         CachedAuth(None),
         headers.clone(),
         Json(serde_json::from_value(serde_json::json!({
-            "peer": "worker-2@host",
+            "peer": "worker-2222@host",
             "cwd": "/work"
         })).unwrap()),
     )
@@ -401,7 +401,7 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
         State(state.clone()),
         CachedAuth(None),
         headers,
-        Bytes::from_static(br#"{"peer":"worker-1@host"}"#),
+        Bytes::from_static(br#"{"peer":"worker-1111@host"}"#),
     )
     .await
     .unwrap()
@@ -414,7 +414,7 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
         .store
         .lock()
         .unwrap()
-        .lookup_handle("agent-server::worker-1@host")
+        .lookup_handle("agent-server::worker-1111@host")
         .unwrap();
     assert_eq!(persisted.as_deref(), Some("worker-2"));
 }
