@@ -305,7 +305,8 @@ fn h3_concurrent_store_open_migrates_legacy_db_without_duplicate_column_error() 
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE threads (
+            "PRAGMA journal_mode = WAL;
+            CREATE TABLE threads (
                 id TEXT PRIMARY KEY,
                 slug TEXT NOT NULL,
                 title TEXT NOT NULL,

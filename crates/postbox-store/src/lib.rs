@@ -54,9 +54,9 @@ pub use trash::{
 };
 
 const SCHEMA: &str = r#"
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS tokens (
     id TEXT PRIMARY KEY,
