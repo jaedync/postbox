@@ -17,6 +17,8 @@ fn hash_token_bytes(raw: &str) -> [u8; 32] {
 /// Generation-guarded in-memory cache of active bearer/cookie tokens keyed by SHA-256 digest.
 /// Any revocation increments `generation` under the write lock and clears all entries so a
 /// concurrent DB read started before revocation can never re-populate a revoked token.
+/// Cached entries authorize by `(id, scope, principal_id, revoked_at)`; callers needing a
+/// freshly renamed display handle query `Store::lookup_handle` directly.
 pub(crate) struct TokenAuthCache {
     generation: AtomicU64,
     entries: RwLock<HashMap<[u8; 32], StoredToken>>,

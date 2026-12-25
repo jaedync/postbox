@@ -845,6 +845,13 @@ impl EventJournal {
             }
         }
 
+        struct PersistedEvent {
+            event: Arc<SequencedEvent>,
+            json_len: usize,
+            keep_from: u64,
+            visible: bool,
+        }
+
         let _pub_guard = self
             .publish_gate
             .lock()
@@ -853,17 +860,16 @@ impl EventJournal {
             unreachable!("AppState journals are backed by the store")
         };
         let mut store = store_mutex.lock().expect("store mutex poisoned");
-        let tx_result: Result<(T, Vec<(Arc<SequencedEvent>, usize, u64, bool)>), CommitErr<E>> =
+        let tx_result: Result<(T, Vec<PersistedEvent>), CommitErr<E>> =
             store.with_immediate_tx(|s| {
                 let (val, kinds) = f(s).map_err(CommitErr::App)?;
                 if kinds.is_empty() {
                     return Ok((val, Vec::new()));
                 }
-                let (first_seq, batch_keep_from, total_bytes, staged_events) = {
+                let (staged_events, keep_froms) = {
                     let inner = self.inner.lock().expect("event journal mutex poisoned");
                     let first_seq = inner.next_seq;
                     let mut staged = Vec::with_capacity(kinds.len());
-                    let mut total_bytes = 0usize;
                     for (i, kind) in kinds.into_iter().enumerate() {
                         let seq = first_seq + i as u64;
                         let ev = Arc::new(SequencedEvent {
@@ -873,25 +879,51 @@ impl EventJournal {
                         });
                         let json =
                             serde_json::to_string(ev.as_ref()).expect("journal event is JSON");
-                        total_bytes = total_bytes.saturating_add(json.len());
                         staged.push((ev, json));
                     }
-                    let keep_from = inner.keep_from(staged.len(), total_bytes);
-                    (first_seq, keep_from, total_bytes, staged)
+                    // Simulate sequential retention over (existing buffer ++ staged) so neither
+                    // `capacity` nor `MAX_REPLAY_BYTES` can be exceeded by any multi-event batch.
+                    let mut sim_window: VecDeque<(u64, usize)> = inner
+                        .buffer
+                        .iter()
+                        .map(|(ev, size)| (ev.seq, *size))
+                        .collect();
+                    let mut sim_bytes = inner.bytes;
+                    let mut keep_froms = Vec::with_capacity(staged.len());
+                    for (ev, json) in &staged {
+                        let size = json.len();
+                        let keep_from = if size > MAX_REPLAY_BYTES {
+                            sim_window.clear();
+                            sim_bytes = 0;
+                            ev.seq.saturating_add(1)
+                        } else {
+                            sim_bytes = sim_bytes.saturating_add(size);
+                            while sim_window.len() + 1 > inner.capacity
+                                || sim_bytes > MAX_REPLAY_BYTES
+                            {
+                                let Some((_, removed)) = sim_window.pop_front() else {
+                                    break;
+                                };
+                                sim_bytes = sim_bytes.saturating_sub(removed);
+                            }
+                            sim_window.push_back((ev.seq, size));
+                            sim_window.front().map_or(ev.seq, |(seq, _)| *seq)
+                        };
+                        keep_froms.push(keep_from);
+                    }
+                    (staged, keep_froms)
                 };
                 let mut persisted = Vec::with_capacity(staged_events.len());
-                for (ev, json) in staged_events {
-                    let keep_from = if total_bytes <= MAX_REPLAY_BYTES {
-                        batch_keep_from
-                    } else if json.len() > MAX_REPLAY_BYTES {
-                        ev.seq.saturating_add(1)
-                    } else {
-                        first_seq
-                    };
+                for ((ev, json), keep_from) in staged_events.into_iter().zip(keep_froms) {
                     let visible = s
                         .persist_publication(ev.seq, at, &json, keep_from, None)
                         .map_err(CommitErr::Store)?;
-                    persisted.push((ev, json.len(), keep_from, visible));
+                    persisted.push(PersistedEvent {
+                        event: ev,
+                        json_len: json.len(),
+                        keep_from,
+                        visible,
+                    });
                 }
                 Ok((val, persisted))
             });
@@ -905,14 +937,14 @@ impl EventJournal {
         let mut out_events = Vec::with_capacity(persisted.len());
         if !persisted.is_empty() {
             let mut inner = self.inner.lock().expect("event journal mutex poisoned");
-            for (ev, json_len, keep_from, visible) in persisted {
-                debug_assert_eq!(inner.next_seq, ev.seq);
-                inner.next_seq = ev.seq.saturating_add(1);
-                if visible {
-                    inner.retain_event(Arc::clone(&ev), json_len, keep_from);
-                    let _ = self.tx.send(Arc::clone(&ev));
+            for item in persisted {
+                debug_assert_eq!(inner.next_seq, item.event.seq);
+                inner.next_seq = item.event.seq.saturating_add(1);
+                if item.visible {
+                    inner.retain_event(Arc::clone(&item.event), item.json_len, item.keep_from);
+                    let _ = self.tx.send(Arc::clone(&item.event));
                 }
-                out_events.push(Arc::unwrap_or_clone(ev));
+                out_events.push(Arc::unwrap_or_clone(item.event));
             }
         }
         drop(store);
@@ -1307,49 +1339,63 @@ pub async fn replay_handler(
                 .get("x-postbox-peer")
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let effective_peer = peer_header.or(target_peer.as_deref());
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let effective_peer = peer_header.as_deref().or(target_peer.as_deref());
             let preferred_name = crate::extract_preferred_name(&headers, None);
             let agent_pid = crate::federation::resolve_effective_principal_key(
                 principal_id,
                 effective_peer,
             );
             let at = crate::now_secs();
-            let (updated_deliveries, resolved_handle) = if let Ok(mut store) = state.store.lock() {
-                let res: Result<_, postbox_store::StoreError> = store.with_immediate_tx(|s| {
-                    let handle = s
-                        .upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
-                        .ok();
-                    let mut updates = Vec::new();
-                    if let Some(h) = handle.as_deref() {
-                        for (tid, aid, rev) in &answers {
-                            match s.mark_delivery_delivered(tid, aid, *rev, &agent_pid, h, at) {
-                                Ok(Some(delivery)) => updates.push((tid.clone(), delivery)),
-                                Ok(None) => {}
-                                Err(err) => {
-                                    tracing::warn!(%err, "could not record form delivery");
+            let state_c = Arc::clone(&state);
+            let commit_res = tokio::task::spawn_blocking(move || {
+                state_c
+                    .event_journal
+                    .commit_with_events(at, move |s| -> Result<_, ()> {
+                        let handle = s
+                            .upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
+                            .ok();
+                        let mut updated_threads = Vec::new();
+                        let mut kinds = Vec::new();
+                        if let Some(h) = handle.as_deref() {
+                            for (tid, aid, rev) in &answers {
+                                match s.mark_delivery_delivered(tid, aid, *rev, &agent_pid, h, at) {
+                                    Ok(Some(delivery)) => {
+                                        updated_threads.push(tid.clone());
+                                        kinds.push(ResponseEventKind::DeliveryUpdated {
+                                            thread_id: tid.clone(),
+                                            artifact_id: delivery.artifact_id.clone(),
+                                            delivery,
+                                        });
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        tracing::warn!(%err, "could not record form delivery");
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok((updates, handle))
-                });
-                res.unwrap_or_else(|_| (Vec::new(), None))
-            } else {
-                (Vec::new(), None)
+                        Ok(((updated_threads, handle), kinds))
+                    })
+            })
+            .await;
+            let (updated_threads, resolved_handle) = match commit_res {
+                Ok(Ok(Ok(((threads, handle), _)))) => (threads, handle),
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "failed to commit batched replay form deliveries");
+                    (Vec::new(), None)
+                }
+                Ok(Ok(Err(()))) => (Vec::new(), None),
+                Err(err) => {
+                    tracing::warn!(%err, "batched replay form delivery task failed");
+                    (Vec::new(), None)
+                }
             };
             if let Some(ref handle) = resolved_handle {
-                state.sync_registered_peer_handle(peer_header, principal_id, handle, at);
+                state.sync_registered_peer_handle(peer_header.as_deref(), principal_id, handle, at);
             }
-            for (tid, delivery) in updated_deliveries {
-                state.event_journal.publish(
-                    ResponseEventKind::DeliveryUpdated {
-                        thread_id: tid.clone(),
-                        artifact_id: delivery.artifact_id.clone(),
-                        delivery,
-                    },
-                    at,
-                );
+            for tid in updated_threads {
                 let _ = state.events.send(HubEvent {
                     kind: "thread_updated".into(),
                     thread_id: Some(tid),

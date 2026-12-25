@@ -312,7 +312,13 @@ impl Store {
         }
 
         let fetch_limit = query.limit.saturating_add(1) as i64;
-        let mut page: Vec<Entry> = match (query.library_type, query.before.as_ref()) {
+        // SQLite stores timestamps as signed 64-bit integers; a cursor above `i64::MAX`
+        // exceeds every stored timestamp and therefore acts as unbounded.
+        let bounded_before = query
+            .before
+            .as_ref()
+            .filter(|b| b.updated_at <= i64::MAX as u64);
+        let mut page: Vec<Entry> = match (query.library_type, bounded_before) {
             (None, None) => {
                 let mut stmt = self.conn.prepare_cached(PAGE_ALL_SQL)?;
                 stmt.query_map(rusqlite::params![fetch_limit], page_entry_row)?

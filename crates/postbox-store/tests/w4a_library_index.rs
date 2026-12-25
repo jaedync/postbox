@@ -385,4 +385,16 @@ fn b36_pushed_pagination_handles_ties_republishes_trashed_threads_and_search() {
         .unwrap();
     assert_eq!(search_page.all, 1);
     assert_eq!(search_page.items[0].library_type, LibraryType::Data);
+
+    // M2 regression: a cursor timestamp exceeding i64::MAX must not wrap to negative in SQLite.
+    let huge_cursor = postbox_store::artifacts::LibraryCursor::parse("18446744073709551615.a").unwrap();
+    let unbounded_page = store
+        .library(&LibraryQuery {
+            words: vec![],
+            library_type: None,
+            before: Some(huge_cursor),
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(unbounded_page.items.len(), 6);
 }

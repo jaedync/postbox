@@ -136,8 +136,9 @@ export async function readReplayPage(url, token, signal, backoff) {
       err.status = response.status;
       throw err;
     } catch (err) {
-      const permanent = response && response.status >= 400 && response.status < 500 &&
-        ![408, 429].includes(response.status);
+      const status = err?.status ?? response?.status;
+      const permanent = typeof status === "number" && status >= 400 && status < 500 &&
+        ![408, 429].includes(status);
       if (signal.aborted || permanent || attempt >= MAX_ATTEMPTS) throw err;
       await delay(computeBackoffDelay(attempt, backoff), undefined, { signal });
     }

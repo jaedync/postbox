@@ -1040,7 +1040,7 @@ export class PostboxWatcher extends EventEmitter {
         }
         if (
           result.has_more &&
-          (events.length === 0 || events[events.length - 1].seq <= entry.replay.after)
+          (events.length === 0 || (!result.cursor_reset && events[events.length - 1].seq <= entry.replay.after))
         ) {
           this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
           this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
