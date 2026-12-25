@@ -190,6 +190,34 @@ impl FederationInner {
             .retain(|_, route| now.saturating_sub(route.created_at) < REMOTE_REPLY_TTL_SECS);
         before.saturating_sub(self.pending_remote_replies.len())
     }
+
+    /// Canonicalize an unqualified short peer name to its registered `name@machine` address
+    /// when a single matching peer exists (or a single non-offline matching peer exists), so
+    /// wait-graph cycle detection matches qualified `from` addresses against short `to` names.
+    pub(crate) fn resolve_liveness_peer(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('@') || self.peers.contains_key(trimmed) {
+            return trimmed.to_string();
+        }
+        let mut all_matches = self.peers.values().filter(|p| p.name == trimmed);
+        let Some(first) = all_matches.next() else {
+            return trimmed.to_string();
+        };
+        if all_matches.next().is_none() {
+            return first.address.clone();
+        }
+        let mut live_matches = self
+            .peers
+            .values()
+            .filter(|p| p.name == trimmed && p.status != PeerStatus::Offline);
+        let Some(live_first) = live_matches.next() else {
+            return trimmed.to_string();
+        };
+        if live_matches.next().is_none() {
+            return live_first.address.clone();
+        }
+        trimmed.to_string()
+    }
 }
 
 /// Shared state for device-code auth, SSE tickets, and cross-machine federation.
@@ -219,6 +247,13 @@ impl FederationState {
 
     pub(crate) fn token_cache(&self) -> Arc<TokenAuthCache> {
         Arc::clone(&self.token_cache)
+    }
+
+    pub(crate) fn resolve_liveness_peer(&self, raw: &str) -> String {
+        self.inner
+            .lock()
+            .map(|inner| inner.resolve_liveness_peer(raw))
+            .unwrap_or_else(|_| raw.trim().to_string())
     }
 
     /// Convert a verified [`StoredToken`] into its [`AuthContext`].

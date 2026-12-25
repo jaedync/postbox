@@ -588,10 +588,12 @@ impl AppState {
                 let at = now_secs();
                 let clamped_ms = liveness::clamp_ask_timeout_ms(Some(timeout_ms));
 
+                let liveness_from = self.federation.resolve_liveness_peer(&from);
+                let liveness_to = self.federation.resolve_liveness_peer(&to);
                 let rx = match self.liveness.register_ask(
                     ask_id.clone(),
-                    from.clone(),
-                    to.clone(),
+                    liveness_from.clone(),
+                    liveness_to.clone(),
                     at,
                     clamped_ms,
                 ) {
@@ -600,8 +602,8 @@ impl AppState {
                         let reason = liveness::AskFailureReason::CycleDetected {
                             cycle: cycle.clone(),
                         };
-                        let message = reason.describe(&ask_id, &to);
-                        self.publish_ask_failed(ask_id, from, to, &reason, at);
+                        let message = reason.describe(&ask_id, &liveness_to);
+                        self.publish_ask_failed(ask_id, liveness_from, liveness_to, &reason, at);
                         return RpcResponse::Err {
                             code: "wait_cycle_detected".into(),
                             message,

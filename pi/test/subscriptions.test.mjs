@@ -777,7 +777,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
     () => alphaClient.ask({ to: "pi-alpha", text: "self deadlock", timeoutMs: 2000 }),
     (err) => {
       assert.equal(err.code, "wait_cycle_detected");
-      assert.deepEqual(err.cycle, ["pi-alpha", "pi-alpha"]);
+      assert.deepEqual(err.cycle, [alphaClient.peer, alphaClient.peer]);
       return true;
     },
   );

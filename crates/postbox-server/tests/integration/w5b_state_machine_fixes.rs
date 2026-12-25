@@ -1178,3 +1178,99 @@ fn p19_push_subscription_checks_token_liveness_inside_sqlite_transaction() {
         "expected Forbidden on delete with revoked token, got {del_err:?}"
     );
 }
+
+#[tokio::test]
+async fn w5b_p13_qualified_from_short_to_detects_wait_cycle() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let tok_a = store
+        .issue_token(&Principal::Agent { id: "alpha".into() }, "alpha", 1000)
+        .unwrap();
+    let tok_b = store
+        .issue_token(&Principal::Agent { id: "beta".into() }, "beta", 1000)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    let (st_reg_a, _, _) = api_req(
+        &app,
+        "POST",
+        "/api/peers/register",
+        &tok_a,
+        &[],
+        Some(json!({ "peer": "alpha@host1", "cwd": "." })),
+    )
+    .await;
+    assert_eq!(st_reg_a, StatusCode::OK);
+    let (st_reg_b, _, _) = api_req(
+        &app,
+        "POST",
+        "/api/peers/register",
+        &tok_b,
+        &[],
+        Some(json!({ "peer": "beta@host1", "cwd": "." })),
+    )
+    .await;
+    assert_eq!(st_reg_b, StatusCode::OK);
+
+    // 1. Direct self-deadlock with qualified `from` and unqualified short `to`.
+    let (st_self, _, body_self) = api_req(
+        &app,
+        "POST",
+        "/api/peers/ask",
+        &tok_a,
+        &[],
+        Some(json!({
+            "from": "alpha@host1",
+            "to": "alpha",
+            "text": "self cycle",
+            "correlation_id": "w5b-self-cycle",
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st_self, StatusCode::CONFLICT, "expected 409: {body_self}");
+    assert_eq!(body_self["code"], "wait_cycle_detected");
+    assert_eq!(body_self["cycle"], json!(["alpha@host1", "alpha@host1"]));
+
+    // 2. Two-hop cycle: alpha@host1 asks short "beta", then beta@host1 asks short "alpha".
+    let (st_ab, _, body_ab) = api_req(
+        &app,
+        "POST",
+        "/api/peers/ask",
+        &tok_a,
+        &[],
+        Some(json!({
+            "from": "alpha@host1",
+            "to": "beta",
+            "text": "first hop",
+            "correlation_id": "w5b-hop-ab",
+            "timeout_ms": 5000,
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(st_ab, StatusCode::ACCEPTED, "expected 202: {body_ab}");
+
+    let (st_ba, _, body_ba) = api_req(
+        &app,
+        "POST",
+        "/api/peers/ask",
+        &tok_b,
+        &[],
+        Some(json!({
+            "from": "beta@host1",
+            "to": "alpha",
+            "text": "cycle hop",
+            "correlation_id": "w5b-hop-ba",
+            "timeout_ms": 5000,
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(st_ba, StatusCode::CONFLICT, "expected 409: {body_ba}");
+    assert_eq!(body_ba["code"], "wait_cycle_detected");
+    assert_eq!(
+        body_ba["cycle"],
+        json!(["beta@host1", "alpha@host1", "beta@host1"])
+    );
+}

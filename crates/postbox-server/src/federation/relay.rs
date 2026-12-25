@@ -471,22 +471,25 @@ pub(super) async fn peer_ask(
     let event_seq = state.event_journal.head_seq();
     let at = now_secs();
 
-    let registered = {
+    let (liveness_from, liveness_to, registered) = {
         // An ask from another hub has its id in the reply routes. Hold them until this ask has its
         // own id, because `forward_peer_ask` looks at the asks of this hub under the same lock.
         let mut inner = lock_inner(&state).map_err(map_text_err)?;
         inner.sweep_stale_remote_replies(at);
-        if inner.pending_remote_replies.contains_key(&correlation_id) {
+        let liveness_from = inner.resolve_liveness_peer(&body.from);
+        let liveness_to = inner.resolve_liveness_peer(&body.to);
+        let reg = if inner.pending_remote_replies.contains_key(&correlation_id) {
             Err(RegisterAskError::DuplicateAskId)
         } else {
             state.liveness.register_ask(
                 correlation_id.clone(),
-                body.from.clone(),
-                body.to.clone(),
+                liveness_from.clone(),
+                liveness_to.clone(),
                 at,
                 timeout_ms,
             )
-        }
+        };
+        (liveness_from, liveness_to, reg)
     };
     let rx = match registered {
         Ok(rx) => rx,
@@ -503,11 +506,11 @@ pub(super) async fn peer_ask(
             let reason = AskFailureReason::CycleDetected {
                 cycle: cycle.clone(),
             };
-            let err_msg = reason.describe(&correlation_id, &body.to);
+            let err_msg = reason.describe(&correlation_id, &liveness_to);
             state.publish_ask_failed(
                 correlation_id.clone(),
-                body.from.clone(),
-                body.to.clone(),
+                liveness_from,
+                liveness_to,
                 &reason,
                 at,
             );
