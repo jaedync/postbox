@@ -350,18 +350,23 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
     use postbox_store::Store;
 
     let mut store = Store::open_in_memory(Default::default()).unwrap();
-    let (_, token) = store
-        .issue_scoped_token("agent", "agent-server", "host-tok", 1)
+    let (_, token_a) = store
+        .issue_scoped_token("agent", "agent-server-a", "host-a", 1)
+        .unwrap();
+    let (_, token_b) = store
+        .issue_scoped_token("agent", "agent-server-b", "host-b", 2)
         .unwrap();
     let state = AppState::new(store);
-    let mut headers = HeaderMap::new();
-    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let mut headers_a = HeaderMap::new();
+    headers_a.insert("authorization", format!("Bearer {token_a}").parse().unwrap());
+    let mut headers_b = HeaderMap::new();
+    headers_b.insert("authorization", format!("Bearer {token_b}").parse().unwrap());
 
     // 1. Register peer A -> gets `worker`.
     let reg_a = peers::register_peer(
         State(state.clone()),
         CachedAuth(None),
-        headers.clone(),
+        headers_a.clone(),
         Json(serde_json::from_value(serde_json::json!({
             "peer": "worker-1111@host",
             "cwd": "/work"
@@ -372,20 +377,18 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
     .0;
     assert_eq!(serde_json::to_value(&reg_a).unwrap()["handle"], "worker");
 
-    // 2. Age peer A's `last_seen_at` past PEER_OFFLINE_AFTER_SECS without ticking `rec.status`
-    //    (keeping `last_db_touch_at` fresh within HEARTBEAT_HANDLE_TOUCH_SECS).
+    // 2. Age peer A's `last_seen_at` past PEER_OFFLINE_AFTER_SECS while keeping `last_db_touch_at` fresh.
     {
         let mut inner = state.federation.inner.lock().unwrap();
         let rec = inner.peers.get_mut("worker-1111@host").unwrap();
         rec.last_seen_at = rec.last_seen_at.saturating_sub(PEER_OFFLINE_AFTER_SECS + 10);
-        assert_eq!(rec.status, PeerStatus::Online);
     }
 
-    // 3. Peer B registers -> reclaims `worker` and deletes peer A's handle row in SQLite.
+    // 3. Peer B (under a second token) registers -> reclaims `worker` and deletes peer A's handle row in SQLite.
     let reg_b = peers::register_peer(
         State(state.clone()),
         CachedAuth(None),
-        headers.clone(),
+        headers_b,
         Json(serde_json::from_value(serde_json::json!({
             "peer": "worker-2222@host",
             "cwd": "/work"
@@ -396,11 +399,19 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
     .0;
     assert_eq!(serde_json::to_value(&reg_b).unwrap()["handle"], "worker");
 
-    // 4. Peer A heartbeats -> must NOT take fast path; must re-sync SQLite and get `worker-2`.
+    // Simulate an unticked `rec.status = Online` alongside aged `last_seen_at` (matching H1).
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        let rec = inner.peers.get_mut("worker-1111@host").unwrap();
+        rec.status = PeerStatus::Online;
+    }
+
+    // 4. Peer A heartbeats -> must compute wall-clock `effective_status == Offline`, skip fast path,
+    //    re-sync SQLite, and allocate distinct handle `worker-2`.
     let hb_a = peers::heartbeat_peer(
         State(state.clone()),
         CachedAuth(None),
-        headers,
+        headers_a,
         Bytes::from_static(br#"{"peer":"worker-1111@host"}"#),
     )
     .await
@@ -414,7 +425,7 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
         .store
         .lock()
         .unwrap()
-        .lookup_handle("agent-server::worker-1111@host")
+        .lookup_handle("agent-server-a::worker-1111@host")
         .unwrap();
     assert_eq!(persisted.as_deref(), Some("worker-2"));
 }
