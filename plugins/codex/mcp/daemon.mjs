@@ -5,11 +5,13 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const DEFAULT_LOCAL_ADDR = "127.0.0.1:7740";
 const DEFAULT_HEALTH_TIMEOUT_MS = 1_500;
 const DEFAULT_START_TIMEOUT_MS = 10_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
+const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
 const KEEP_ALIVE_TIMEOUT_MS = 45_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const REUSED_SOCKET_RESET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED"]);
@@ -759,7 +761,11 @@ export function httpJsonRequest({
   const mod = isHttps ? https : http;
   const agent = isHttps ? sharedHttpsAgent : sharedHttpAgent;
   const payload = body === undefined ? null : JSON.stringify(body);
-  const headers = { ...identityHeaders({ token, peer, displayName, model, harness }), Accept: "application/json" };
+  const headers = {
+    ...identityHeaders({ token, peer, displayName, model, harness }),
+    Accept: "application/json",
+    "Accept-Encoding": "gzip",
+  };
   if (payload !== null) {
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
@@ -784,20 +790,48 @@ export function httpJsonRequest({
 
       const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
         responseStarted = true;
-        res.setEncoding("utf8");
-        let raw = "";
+        const enc = res.headers?.["content-encoding"];
+        const gzip =
+          typeof enc === "string" &&
+          enc.split(",").some((part) => {
+            const token = part.trim().toLowerCase();
+            return token === "gzip" || token === "x-gzip";
+          });
+        const stream = gzip ? zlib.createGunzip() : res;
         let ended = false;
-        res.on("data", (chunk) => {
-          raw += chunk;
-        });
-        res.on("error", finishReject);
+        let totalBytes = 0;
+        const chunks = [];
+        const failStream = (err) => {
+          if (gzip) {
+            res.unpipe(stream);
+            stream.destroy();
+          }
+          res.destroy();
+          finishReject(err);
+        };
+        res.on("error", failStream);
+        if (gzip) {
+          stream.on("error", failStream);
+        }
         res.on("close", () => {
           if (!ended && !res.complete) {
-            finishReject(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
+            failStream(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
           }
         });
-        res.on("end", () => {
+        stream.on("data", (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
+            failStream(
+              new Error(`HTTP ${method} ${routePath} response exceeded ${MAX_JSON_RESPONSE_BYTES} byte limit`),
+            );
+            return;
+          }
+          chunks.push(buf);
+        });
+        stream.on("end", () => {
           ended = true;
+          const raw = Buffer.concat(chunks, totalBytes).toString("utf8");
           const status = res.statusCode ?? 0;
           let parsed = null;
           if (raw.length > 0) {
@@ -825,6 +859,9 @@ export function httpJsonRequest({
           }
           finishResolve({ status, data: parsed ?? (raw.length > 0 ? raw : null) });
         });
+        if (gzip) {
+          res.pipe(stream);
+        }
       });
 
       req.on("timeout", () => {

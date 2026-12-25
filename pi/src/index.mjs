@@ -8,6 +8,7 @@ import {
   extractModelName,
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
+  sanitizeDisplayName,
 } from "./client.mjs";
 import { computeBackoffDelay } from "./connection.mjs";
 import {
@@ -672,9 +673,19 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** The terminal tab name, as of the last read that got an answer. */
   let tabLabel = null;
   let tabRead = null;
+  // Skip `rex window ls --json` spawns when POSTBOX_NAME or Pi sessionName already takes priority.
+  const isTabLabelOverridden = (ctx = lastCtx) => {
+    if (sanitizeDisplayName(process.env.POSTBOX_NAME)) return true;
+    const sessionName =
+      typeof ctx?.sessionManager?.getSessionName === "function"
+        ? ctx.sessionManager.getSessionName()
+        : undefined;
+    return Boolean(sanitizeDisplayName(sessionName));
+  };
   // A failed read keeps the last name, so one slow rex call does not rename the session.
   // One read at a time: a slow rex must not pile up processes.
-  const refreshTabLabel = () => {
+  const refreshTabLabel = (ctx = lastCtx) => {
+    if (isTabLabelOverridden(ctx)) return Promise.resolve();
     tabRead ??= (async () => {
       try {
         const next = await readTabLabel();
@@ -688,13 +699,14 @@ export default function registerPostboxExtension(pi, options = {}) {
     return tabRead;
   };
   // The first handle comes from the best name, so wait a short time for the tab name.
-  const refreshTabLabelBounded = () => {
+  const refreshTabLabelBounded = (ctx = lastCtx) => {
+    if (isTabLabelOverridden(ctx)) return Promise.resolve();
     let timer = null;
     const limit = new Promise((resolve) => {
       timer = setTimeout(resolve, REX_TIMEOUT_MS + 250);
       timer.unref?.();
     });
-    return Promise.race([refreshTabLabel(), limit]).finally(() => clearTimeout(timer));
+    return Promise.race([refreshTabLabel(ctx), limit]).finally(() => clearTimeout(timer));
   };
 
   const reportError = (err) => {
@@ -1327,7 +1339,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       client.setHarness("pi");
     }
     exportParentPeerEnv();
-    await refreshTabLabelBounded();
+    await refreshTabLabelBounded(ctx);
     if (closed) return;
     syncSessionDisplayName(ctx, { sendHeartbeat: false });
     syncSessionModel(ctx, { sendHeartbeat: false });
@@ -1490,12 +1502,14 @@ export default function registerPostboxExtension(pi, options = {}) {
         syncSessionDisplayName(lastCtx, { sendHeartbeat: false });
         syncSessionModel(lastCtx, { sendHeartbeat: false });
         sendPeerHeartbeat();
-        // The tab read runs beside the heartbeat. A rename sends one more heartbeat at once.
-        refreshTabLabel()
-          .then(() => {
-            if (!closed) syncSessionDisplayName(lastCtx, { sendHeartbeat: true });
-          })
-          .catch(reportError);
+        // The tab read runs beside the heartbeat unless POSTBOX_NAME or sessionName overrides it.
+        if (!isTabLabelOverridden(lastCtx)) {
+          refreshTabLabel(lastCtx)
+            .then(() => {
+              if (!closed) syncSessionDisplayName(lastCtx, { sendHeartbeat: true });
+            })
+            .catch(reportError);
+        }
       }, heartbeatIntervalMs);
       if (typeof heartbeatTimer.unref === "function") {
         heartbeatTimer.unref();

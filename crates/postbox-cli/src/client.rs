@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use flate2::read::GzDecoder;
 use postbox_server::federation::{HttpResponse, MAX_HTTP_RESPONSE_BYTES};
 use postbox_store::sanitize_agent_display_name;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -317,7 +319,11 @@ pub async fn http_or_https_request_typed(
         })?;
         builder = builder.header(reqwest::header::AUTHORIZATION, auth_val);
     }
+    let mut has_accept_encoding = false;
     for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            has_accept_encoding = true;
+        }
         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
             RequestError::InvalidRequest(format!("invalid header name `{k}`"))
         })?;
@@ -325,6 +331,9 @@ pub async fn http_or_https_request_typed(
             RequestError::InvalidRequest(format!("invalid header value for `{k}`"))
         })?;
         builder = builder.header(name, val);
+    }
+    if !has_accept_encoding {
+        builder = builder.header(reqwest::header::ACCEPT_ENCODING, "gzip");
     }
     if let Some(v) = body {
         let body_json = serde_json::to_string(&v)
@@ -369,7 +378,31 @@ pub async fn http_or_https_request_typed(
         raw.extend_from_slice(&chunk);
     }
 
-    let body_str = String::from_utf8_lossy(&raw).into_owned();
+    let is_gzip = headers.get("content-encoding").is_some_and(|v| {
+        v.split(',').any(|part| {
+            let token = part.trim();
+            token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip")
+        })
+    });
+    let decoded = if is_gzip && !raw.is_empty() {
+        let mut decoder = GzDecoder::new(raw.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(|e| {
+            RequestError::TransientTransport(format!(
+                "{method} {url} failed: invalid gzip response: {e}"
+            ))
+        })?;
+        if (out.len() as u64) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(RequestError::TransientTransport(format!(
+                "{method} {url} failed: decompressed response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        out
+    } else {
+        raw
+    };
+
+    let body_str = String::from_utf8_lossy(&decoded).into_owned();
     Ok(HttpResponse {
         status,
         headers,
@@ -748,6 +781,101 @@ mod tests {
         assert!(
             matches!(err, RequestError::TransientTransport(_)),
             "expected TransientTransport for TCP drop, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn w8_cli_client_sends_accept_encoding_gzip_and_decodes_safely() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let big_json = serde_json::json!(
+            (0..150)
+                .map(|i| serde_json::json!({
+                    "id": format!("thr-{i:04}"),
+                    "title": format!("Thread {i}: review deployment notes and verification metrics"),
+                    "phase": "Working"
+                }))
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(big_json.as_bytes()).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+        assert!(gz_bytes.len() * 10 < big_json.len());
+
+        // 1. Valid gzip response + verify Accept-Encoding: gzip header.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gz_clone = gz_bytes.clone();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                req_text.contains("accept-encoding: gzip"),
+                "CLI client must send Accept-Encoding: gzip, got:\n{req_text}"
+            );
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_clone.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&gz_clone).await.unwrap();
+        });
+        let resp = http_or_https_request_typed(
+            "GET",
+            &format!("http://{addr}/api/threads"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, big_json);
+
+        // 2. Gzip bomb (small compressed payload expanding past MAX_HTTP_RESPONSE_BYTES) must fail.
+        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::best());
+        bomb_enc
+            .write_all(&vec![b'A'; (MAX_HTTP_RESPONSE_BYTES as usize) + 4096])
+            .unwrap();
+        let bomb_bytes = bomb_enc.finish().unwrap();
+        assert!((bomb_bytes.len() as u64) < 64 * 1024);
+
+        let bomb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bomb_addr = bomb_listener.local_addr().unwrap();
+        let bomb_srv = tokio::spawn(async move {
+            let (mut sock, _) = bomb_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bomb_bytes.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(&bomb_bytes).await;
+        });
+        let bomb_err = http_or_https_request_typed(
+            "GET",
+            &format!("http://{bomb_addr}/bomb"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        bomb_srv.await.unwrap();
+        assert!(
+            matches!(bomb_err, RequestError::TransientTransport(_))
+                && bomb_err.to_string().contains("byte limit"),
+            "gzip bomb must fail with byte limit error, got: {bomb_err:?}"
         );
     }
 }

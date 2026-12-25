@@ -2399,3 +2399,103 @@ test("H2 regression: startHeartbeat reads latest session.conn after 401 token ro
   assert.equal(r4.result.isError, undefined);
   assert.equal(ensureCount, 2, "heartbeat must not thrash or clear refreshed session.conn");
 });
+
+test("W8: MCP daemon httpJsonRequest sends Accept-Encoding: gzip, decodes gzipped JSON, and rejects corrupt gzip", async (t) => {
+  const zlib = await import("node:zlib");
+  const seenAcceptEncoding = [];
+  const rawPayload = Buffer.from(
+    JSON.stringify(Array.from({ length: 120 }, (_, i) => ({ id: `t-${i}`, title: `Item ${i} with repeated summary text` }))),
+    "utf8",
+  );
+  const gzPayload = zlib.gzipSync(rawPayload);
+
+  const server = http.createServer((req, res) => {
+    seenAcceptEncoding.push(req.headers["accept-encoding"] ?? null);
+    if (req.url === "/api/gzip") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+      res.end(gzPayload);
+      return;
+    }
+    if (req.url === "/api/corrupt") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+      res.end(Buffer.from("corrupt-gzip-payload"));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+
+  const gzRes = await httpJsonRequest({ baseUrl, method: "GET", routePath: "/api/gzip" });
+  assert.equal(gzRes.data.length, 120);
+  assert.equal(gzRes.data[0].id, "t-0");
+
+  const plainRes = await httpJsonRequest({ baseUrl, method: "GET", routePath: "/api/plain" });
+  assert.deepEqual(plainRes.data, { ok: true });
+
+  await assert.rejects(() => httpJsonRequest({ baseUrl, method: "GET", routePath: "/api/corrupt" }));
+
+  assert.equal(seenAcceptEncoding.length, 3);
+  for (const ae of seenAcceptEncoding) {
+    assert.match(String(ae), /\bgzip\b/i, "MCP daemon must advertise Accept-Encoding: gzip");
+  }
+});
+
+test("W8: MCP ensureConn resets session.registered when cached conn fails with ECONNREFUSED after daemon restart", async (t) => {
+  let server1Registrations = 0;
+  let server2Registrations = 0;
+  let ensureCount = 0;
+
+  const makeMock = (onRegister) =>
+    http.createServer((req, res) => {
+      if (req.url === "/api/peers/register") {
+        onRegister();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ address: "reconn@host", handle: "reconn" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([]));
+    });
+
+  const server1 = makeMock(() => { server1Registrations += 1; });
+  await new Promise((resolve) => server1.listen(0, "127.0.0.1", resolve));
+  const url1 = `http://127.0.0.1:${server1.address().port}`;
+
+  const server2 = makeMock(() => { server2Registrations += 1; });
+  await new Promise((resolve) => server2.listen(0, "127.0.0.1", resolve));
+  const url2 = `http://127.0.0.1:${server2.address().port}`;
+  t.after(() => {
+    server1.close();
+    server2.close();
+  });
+
+  const handler = createMcpRequestHandler({
+    autoRegister: true,
+    peer: "reconn@host",
+    ensureConnection: () => {
+      ensureCount += 1;
+      return { serverUrl: ensureCount === 1 ? url1 : url2, token: `tok-${ensureCount}` };
+    },
+  });
+  t.after(() => handler.shutdown());
+
+  // 1. Register on daemon 1 and cache conn.
+  const r1 = await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r1.result.isError, undefined);
+  assert.equal(ensureCount, 1);
+  assert.equal(server1Registrations, 1);
+
+  // 2. Shut down daemon 1 -> next call hits ECONNREFUSED and must clear BOTH session.conn and session.registered.
+  await new Promise((resolve) => server1.close(resolve));
+  const r2 = await handler({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r2.result.isError, true);
+
+  // 3. Next call resolves daemon 2 via ensureConn and MUST re-register on daemon 2!
+  const r3 = await handler({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r3.result.isError, undefined, JSON.stringify(r3.result));
+  assert.equal(ensureCount, 2);
+  assert.equal(server2Registrations, 1, "reconnecting to restarted daemon must re-register peer");
+});

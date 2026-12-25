@@ -1920,6 +1920,7 @@ export function createMcpRequestHandler(options = {}) {
       }).catch((err) => {
         if (shouldInvalidateConn(err) && session.conn === activeConn) {
           session.conn = null;
+          session.registered = false;
         }
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
         if (err?.status === 403 && !session.closed && session.conn === activeConn) {
@@ -2170,6 +2171,7 @@ export function createMcpRequestHandler(options = {}) {
           } catch (err) {
             if (shouldInvalidateConn(err)) {
               session.conn = null;
+              session.registered = false;
             }
             // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
             const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);

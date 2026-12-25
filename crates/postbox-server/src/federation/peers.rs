@@ -847,6 +847,8 @@ pub(super) async fn heartbeat_peer(
         let mut out = Vec::new();
         let mut fast_map = HashMap::new();
         let mut all_fast = true;
+        let mut unticked_offline_checked = false;
+        let mut any_unticked_offline = false;
         let preferred_base = preferred_name
             .as_deref()
             .and_then(postbox_store::sanitize_agent_display_name);
@@ -875,12 +877,30 @@ pub(super) async fn heartbeat_peer(
                     },
                     now,
                 );
+                let is_numbered = is_numbered_variant_for_peer(&rec.handle, &desired_base);
+                if is_numbered && !unticked_offline_checked {
+                    unticked_offline_checked = true;
+                    any_unticked_offline = inner.peers.values().any(|other| {
+                        other.address != rec.address
+                            && other.status != PeerStatus::Offline
+                            && transition_peer_status(
+                                other.status,
+                                PeerEvent::Tick {
+                                    last_seen_at: other.last_seen_at,
+                                    stale_after: PEER_STALE_AFTER_SECS,
+                                    offline_after: PEER_OFFLINE_AFTER_SECS,
+                                },
+                                now,
+                            ) == PeerStatus::Offline
+                    });
+                }
                 let peer_fast_ok = !rec.handle.is_empty()
                     && effective_status != PeerStatus::Offline
                     && rec.last_preferred_name == preferred_name
                     && now.saturating_sub(rec.last_db_touch_at) < HEARTBEAT_HANDLE_TOUCH_SECS
-                    && (rec.last_handle_sync_epoch == inner.offline_epoch
-                        || !is_numbered_variant_for_peer(&rec.handle, &desired_base));
+                    && (!is_numbered
+                        || (rec.last_handle_sync_epoch == inner.offline_epoch
+                            && !any_unticked_offline));
                 if peer_fast_ok {
                     fast_map.insert(rec.address.clone(), rec.handle.clone());
                 } else {
@@ -916,6 +936,12 @@ pub(super) async fn heartbeat_peer(
         }
     };
 
+    let matched_addrs: HashSet<String> = snapshot
+        .matched_targets
+        .iter()
+        .map(|(addr, _)| addr.clone())
+        .collect();
+
     let (resolved_handles, precomputed_handle, did_db_sync): (
         HashMap<String, String>,
         String,
@@ -931,42 +957,54 @@ pub(super) async fn heartbeat_peer(
     } else {
         append_active_broker_principals(&state, &mut snapshot.active_principals, now).await;
 
-        // Upsert handle(s) in SQLite while `federation.inner` and `broker` are NOT held.
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let mut map = HashMap::new();
-        for (addr, owner) in &snapshot.matched_targets {
-            let key = resolve_effective_principal_key(owner, Some(addr));
-            let h = store
-                .upsert_agent_handle_reclaiming_with_offline(
-                    &key,
-                    preferred_name.as_deref(),
-                    &snapshot.active_principals,
-                    &snapshot.offline_principals,
-                    now,
-                )
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            map.insert(addr.clone(), h);
-        }
-        let fallback = if let Some(existing) = map.get(&insert_addr) {
-            existing.clone()
-        } else if snapshot.matched_targets.is_empty() {
-            store
-                .upsert_agent_handle_reclaiming_with_offline(
-                    &insert_handle_key,
-                    preferred_name.as_deref(),
-                    &snapshot.active_principals,
-                    &snapshot.offline_principals,
-                    now,
-                )
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        } else {
-            map.values().next().cloned().unwrap_or_else(|| {
-                postbox_store::candidate_agent_handle(&insert_handle_key, 0)
-            })
-        };
+        // Offload blocking SQLite handle upsert/reclaim (which may scan 13 tables and fsync WAL)
+        // off Tokio async worker threads while `federation.inner` and `broker` are NOT held.
+        let store_arc = Arc::clone(&state.store);
+        let matched_targets = snapshot.matched_targets;
+        let active_principals = snapshot.active_principals;
+        let offline_principals = snapshot.offline_principals;
+        let preferred_for_db = preferred_name.clone();
+        let insert_addr_for_db = insert_addr.clone();
+        let insert_key_for_db = insert_handle_key.clone();
+        let (map, fallback) = tokio::task::spawn_blocking(move || {
+            let store = store_arc
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+            let mut map = HashMap::new();
+            for (addr, owner) in &matched_targets {
+                let key = resolve_effective_principal_key(owner, Some(addr));
+                let h = store
+                    .upsert_agent_handle_reclaiming_with_offline(
+                        &key,
+                        preferred_for_db.as_deref(),
+                        &active_principals,
+                        &offline_principals,
+                        now,
+                    )
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                map.insert(addr.clone(), h);
+            }
+            let fallback = if let Some(existing) = map.get(&insert_addr_for_db) {
+                existing.clone()
+            } else if matched_targets.is_empty() {
+                store
+                    .upsert_agent_handle_reclaiming_with_offline(
+                        &insert_key_for_db,
+                        preferred_for_db.as_deref(),
+                        &active_principals,
+                        &offline_principals,
+                        now,
+                    )
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            } else {
+                map.values().next().cloned().unwrap_or_else(|| {
+                    postbox_store::candidate_agent_handle(&insert_key_for_db, 0)
+                })
+            };
+            Ok::<(HashMap<String, String>, String), (StatusCode, String)>((map, fallback))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("heartbeat sync task failed: {e}")))??;
         (map, fallback, true)
     };
 
@@ -982,6 +1020,20 @@ pub(super) async fn heartbeat_peer(
         let mut b = state.broker.lock().await;
         let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
+        if did_db_sync {
+            let mut newly_offline = false;
+            for rec in inner.peers.values_mut() {
+                if !matched_addrs.contains(&rec.address) && rec.status != PeerStatus::Offline {
+                    rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
+                    if rec.status == PeerStatus::Offline {
+                        newly_offline = true;
+                    }
+                }
+            }
+            if newly_offline {
+                inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
+            }
+        }
         let sync_epoch = inner.offline_epoch;
         let mut updated = false;
         let mut foreign_match = false;

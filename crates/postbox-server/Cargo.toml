@@ -8,6 +8,7 @@ license.workspace = true
 axum = { workspace = true }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 crc32fast = { workspace = true }
+flate2 = "1.1.11"
 futures = { workspace = true }
 png = "0.18.1"
 postbox-artifacts = { path = "../postbox-artifacts" }

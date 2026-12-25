@@ -6,6 +6,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 
 import { isDeliveryId, validDeliveryIds, validPickup } from "./forum.mjs";
 import { publishPaths } from "./publish_files.mjs";
@@ -28,6 +29,57 @@ const REUSED_SOCKET_RESET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CL
 const MAX_DISPLAY_NAME_LEN = 36;
 const MAX_MODEL_LEN = 128;
 const MAX_HARNESS_LEN = 32;
+const MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+function isGzipResponse(res) {
+  const enc = res.headers?.["content-encoding"];
+  if (typeof enc !== "string") return false;
+  return enc.split(",").some((part) => {
+    const token = part.trim().toLowerCase();
+    return token === "gzip" || token === "x-gzip";
+  });
+}
+
+function readHttpResponseText(res, { method, routePath, onComplete, onError }) {
+  const gzip = isGzipResponse(res);
+  const stream = gzip ? zlib.createGunzip() : res;
+  let ended = false;
+  let totalBytes = 0;
+  const chunks = [];
+  const fail = (err) => {
+    if (gzip) {
+      res.unpipe(stream);
+      stream.destroy();
+    }
+    res.destroy();
+    onError(err);
+  };
+  res.on("error", fail);
+  if (gzip) {
+    stream.on("error", fail);
+  }
+  res.on("close", () => {
+    if (!ended && !res.complete) {
+      fail(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
+    }
+  });
+  stream.on("data", (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > MAX_JSON_RESPONSE_BYTES) {
+      fail(new Error(`HTTP ${method} ${routePath} response exceeded ${MAX_JSON_RESPONSE_BYTES} byte limit`));
+      return;
+    }
+    chunks.push(buf);
+  });
+  stream.on("end", () => {
+    ended = true;
+    onComplete(Buffer.concat(chunks, totalBytes).toString("utf8"));
+  });
+  if (gzip) {
+    res.pipe(stream);
+  }
+}
 
 // Warm keep-alive agents (> 20s heartbeat, below reverse-proxy idle timeout)
 // so consecutive tool calls and heartbeats avoid cold TCP/TLS handshakes.
@@ -820,18 +872,17 @@ export class PostboxWatcher extends EventEmitter {
     const url = new URL(`/api/wait?${params.toString()}`, `${this.#baseUrl}/`);
     const mod = url.protocol === "https:" ? https : http;
     /** @type {Record<string, string>} */
-    const headers = { Accept: "application/json" };
+    const headers = { Accept: "application/json", "Accept-Encoding": "gzip" };
     if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
     try {
       const resp = await new Promise((resolve, reject) => {
         const req = mod.request(url, { method: "GET", headers, timeout: 3000 }, (res) => {
-          res.setEncoding("utf8");
-          res.on("error", reject);
-          let raw = "";
-          res.on("data", (c) => {
-            raw += c;
+          readHttpResponseText(res, {
+            method: "GET",
+            routePath: url.pathname,
+            onError: reject,
+            onComplete: (raw) => resolve({ status: res.statusCode ?? 0, raw }),
           });
-          res.on("end", () => resolve({ status: res.statusCode ?? 0, raw }));
         });
         req.on("timeout", () => req.destroy(new Error("head check timeout")));
         req.on("error", reject);
@@ -2124,26 +2175,26 @@ export class PostboxClient extends EventEmitter {
       headers["X-Postbox-Harness"] = cleanHarness;
     }
     const clientTimeout = Math.max(waitMs + 5_000, this.requestTimeoutMs);
+    headers["Accept-Encoding"] = "gzip";
 
     return new Promise((resolve, reject) => {
       const req = mod.request(url, { method: "GET", headers, timeout: clientTimeout }, (res) => {
-        res.setEncoding("utf8");
-        res.on("error", reject); // The connection can end inside the answer.
-        let raw = "";
-        res.on("data", (chunk) => {
-          raw += chunk;
-        });
-        res.on("end", () => {
-          const status = res.statusCode ?? 0;
-          if (status !== 200 && status !== 408) {
-            reject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
-            return;
-          }
-          try {
-            resolve(JSON.parse(raw));
-          } catch (err) {
-            reject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
-          }
+        readHttpResponseText(res, {
+          method: "GET",
+          routePath,
+          onError: reject,
+          onComplete: (raw) => {
+            const status = res.statusCode ?? 0;
+            if (status !== 200 && status !== 408) {
+              reject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
+              return;
+            }
+            try {
+              resolve(JSON.parse(raw));
+            } catch (err) {
+              reject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
+            }
+          },
         });
       });
       req.on("timeout", () => {
@@ -2220,6 +2271,7 @@ export class PostboxClient extends EventEmitter {
     const payload = body === undefined ? null : JSON.stringify(body);
     const headers = this.identityHeaders();
     headers.Accept = "application/json";
+    headers["Accept-Encoding"] = "gzip";
     if (payload !== null) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
@@ -2244,34 +2296,26 @@ export class PostboxClient extends EventEmitter {
 
         const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
           responseStarted = true;
-          let ended = false;
-          res.on("error", finishReject); // A truncated response must not strand a pending pickup.
-          res.on("close", () => {
-            if (!ended && !res.complete) {
-              finishReject(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
-            }
-          });
-          res.setEncoding("utf8");
-          let raw = "";
-          res.on("data", (chunk) => {
-            raw += chunk;
-          });
-          res.on("end", () => {
-            ended = true;
-            const status = res.statusCode ?? 0;
-            if (opts.expectedStatus === undefined ? status < 200 || status >= 300 : status !== opts.expectedStatus) {
-              finishReject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
-              return;
-            }
-            if (raw.length === 0) {
-              finishResolve(null);
-              return;
-            }
-            try {
-              finishResolve(JSON.parse(raw));
-            } catch (err) {
-              finishReject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
-            }
+          readHttpResponseText(res, {
+            method,
+            routePath,
+            onError: finishReject,
+            onComplete: (raw) => {
+              const status = res.statusCode ?? 0;
+              if (opts.expectedStatus === undefined ? status < 200 || status >= 300 : status !== opts.expectedStatus) {
+                finishReject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
+                return;
+              }
+              if (raw.length === 0) {
+                finishResolve(null);
+                return;
+              }
+              try {
+                finishResolve(JSON.parse(raw));
+              } catch (err) {
+                finishReject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
+              }
+            },
           });
         });
 

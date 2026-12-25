@@ -13,6 +13,7 @@ axum = { workspace = true }
 base64 = "0.22.1"
 clap = { workspace = true }
 command-fds = { version = "0.3.4", features = ["tokio"] }
+flate2 = "1.1.11"
 futures = { workspace = true }
 postbox-artifacts = { path = "../postbox-artifacts" }
 postbox-core = { path = "../postbox-core" }

@@ -1,8 +1,10 @@
 //! Minimal zero-dependency HTTP/1.1 client for federation forwarding and CLI requests.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::time::Duration;
 
+use flate2::read::GzDecoder;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -126,8 +128,15 @@ fn build_http_request(
     if let Some(tok) = bearer_token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
+    let mut has_accept_encoding = false;
     for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            has_accept_encoding = true;
+        }
         req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_accept_encoding {
+        req.push_str("Accept-Encoding: gzip\r\n");
     }
     if body_len > 0 {
         req.push_str("Content-Type: application/json\r\n");
@@ -165,13 +174,35 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
     }
 
     let raw_body = &raw_response[split_idx + 4..];
-    let decoded = if headers
+    let unchunked = if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
         decode_chunked_body(raw_body)?
     } else {
         raw_body.to_vec()
+    };
+
+    let is_gzip = headers.get("content-encoding").is_some_and(|v| {
+        v.split(',').any(|part| {
+            let token = part.trim();
+            token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip")
+        })
+    });
+    let decoded = if is_gzip && !unchunked.is_empty() {
+        let mut decoder = GzDecoder::new(unchunked.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(|e| {
+            HttpClientError::MalformedResponse(format!("invalid gzip body: {e}"))
+        })?;
+        if (out.len() as u64) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(HttpClientError::MalformedResponse(format!(
+                "decompressed response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        out
+    } else {
+        unchunked
     };
 
     Ok(HttpResponse {
@@ -262,4 +293,69 @@ pub async fn http_request_with_headers(
     }
 
     parse_http_response(&raw_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn w8_federation_http_client_sends_accept_encoding_gzip_and_guards_bombs() {
+        let payload = serde_json::json!({"ok": true, "items": vec!["postbox-federation"; 200]}).to_string();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gz_clone = gz.clone();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                req.contains("accept-encoding: gzip"),
+                "federation http_client must send Accept-Encoding: gzip, got:\n{req}"
+            );
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_clone.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&gz_clone).await.unwrap();
+        });
+
+        let resp = http_request("GET", &format!("http://{addr}/api/peers"), None, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        srv.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, payload);
+
+        // Gzip bomb exceeding MAX_HTTP_RESPONSE_BYTES must return MalformedResponse.
+        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::best());
+        bomb_enc
+            .write_all(&vec![b'Z'; (MAX_HTTP_RESPONSE_BYTES as usize) + 2048])
+            .unwrap();
+        let bomb = bomb_enc.finish().unwrap();
+        let raw_bomb_resp = [
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                bomb.len()
+            )
+            .into_bytes(),
+            bomb,
+        ]
+        .concat();
+        let err = parse_http_response(&raw_bomb_resp).unwrap_err();
+        assert!(
+            matches!(err, HttpClientError::MalformedResponse(_)),
+            "expected MalformedResponse for gzip bomb, got: {err:?}"
+        );
+    }
 }

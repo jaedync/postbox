@@ -473,3 +473,161 @@ async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fas
         .unwrap();
     assert_eq!(persisted.as_deref(), Some("worker-2"));
 }
+
+#[tokio::test]
+async fn w8_b20_numbered_peer_upgrades_when_holder_goes_unticked_offline() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
+    use postbox_store::Store;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, token_a) = store
+        .issue_scoped_token("agent", "agent-server-a", "host-a", 1)
+        .unwrap();
+    let (_, token_b) = store
+        .issue_scoped_token("agent", "agent-server-b", "host-b", 2)
+        .unwrap();
+    let state = AppState::new(store);
+    let mut headers_a = HeaderMap::new();
+    headers_a.insert("authorization", format!("Bearer {token_a}").parse().unwrap());
+    let mut headers_b = HeaderMap::new();
+    headers_b.insert("authorization", format!("Bearer {token_b}").parse().unwrap());
+
+    // 1. Peer A registers -> gets `worker`.
+    let reg_a = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_a,
+        Json(serde_json::from_value(serde_json::json!({
+            "peer": "worker-1111@host",
+            "cwd": "/work"
+        })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(serde_json::to_value(&reg_a).unwrap()["handle"], "worker");
+
+    // 2. Peer B registers -> gets `worker-2`.
+    let reg_b = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_b.clone(),
+        Json(serde_json::from_value(serde_json::json!({
+            "peer": "worker-2222@host",
+            "cwd": "/work"
+        })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(serde_json::to_value(&reg_b).unwrap()["handle"], "worker-2");
+
+    // 3. Peer A ages past PEER_OFFLINE_AFTER_SECS without any sweep ticking its status or offline_epoch.
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        let rec = inner.peers.get_mut("worker-1111@host").unwrap();
+        rec.last_seen_at = rec.last_seen_at.saturating_sub(PEER_OFFLINE_AFTER_SECS + 10);
+    }
+
+    // 4. Peer B heartbeats -> must detect Peer A's unticked wall-clock Offline state and upgrade to `worker`.
+    let hb_b = peers::heartbeat_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_b,
+        Bytes::from_static(br#"{"peer":"worker-2222@host"}"#),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        hb_b["handle"], "worker",
+        "numbered peer B must upgrade to `worker` when peer A goes unticked wall-clock offline"
+    );
+}
+
+#[tokio::test]
+async fn w8_b20_disk_full_sync_heartbeat_fast_path_skips_sqlite_writes() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
+    use postbox_store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("b20.db");
+    let mut store = Store::open(&db_path, Default::default()).unwrap();
+    let (sync_mode, _) = store.pragma_synchronous_and_temp_store().unwrap();
+    assert_eq!(sync_mode, 2, "PRAGMA synchronous must stay FULL (2)");
+    let (_, token_a) = store
+        .issue_scoped_token("agent", "agent-server-a", "host-a", 1)
+        .unwrap();
+    let (_, token_b) = store
+        .issue_scoped_token("agent", "agent-server-b", "host-b", 2)
+        .unwrap();
+    let state = AppState::new(store);
+    let mut headers_a = HeaderMap::new();
+    headers_a.insert("authorization", format!("Bearer {token_a}").parse().unwrap());
+    let mut headers_b = HeaderMap::new();
+    headers_b.insert("authorization", format!("Bearer {token_b}").parse().unwrap());
+
+    // Register peer A (`worker`) and peer B (`worker-2`).
+    let reg_a = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_a,
+        Json(serde_json::from_value(serde_json::json!({
+            "peer": "worker-1111@host",
+            "cwd": "/work"
+        })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(serde_json::to_value(&reg_a).unwrap()["handle"], "worker");
+
+    let reg_b = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_b.clone(),
+        Json(serde_json::from_value(serde_json::json!({
+            "peer": "worker-2222@host",
+            "cwd": "/work"
+        })).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(serde_json::to_value(&reg_b).unwrap()["handle"], "worker-2");
+
+    // Record Peer B's `last_db_touch_at` immediately after registration, then set it back by 10s
+    // (still well inside HEARTBEAT_HANDLE_TOUCH_SECS=300s).
+    let expected_touch = {
+        let mut inner = state.federation.inner.lock().unwrap();
+        let rec = inner.peers.get_mut("worker-2222@host").unwrap();
+        rec.last_db_touch_at = rec.last_db_touch_at.saturating_sub(10);
+        rec.last_db_touch_at
+    };
+
+    // Steady-state heartbeat for numbered peer B must stay on the 0-SQLite fast path (no DB touch).
+    let hb_b = peers::heartbeat_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        headers_b,
+        Bytes::from_static(br#"{"peer":"worker-2222@host"}"#),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(hb_b["handle"], "worker-2");
+
+    let after_touch = state
+        .federation
+        .inner
+        .lock()
+        .unwrap()
+        .peers
+        .get("worker-2222@host")
+        .unwrap()
+        .last_db_touch_at;
+    assert_eq!(
+        after_touch, expected_touch,
+        "steady-state heartbeat must skip SQLite touch and stay on memory fast path"
+    );
+}
