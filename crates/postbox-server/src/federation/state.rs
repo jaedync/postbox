@@ -145,7 +145,6 @@ pub const MAX_PENDING_REMOTE_REPLIES: usize = 2048;
 pub(super) struct FederationInner {
     pub(super) device_by_code: HashMap<String, DeviceAuthRecord>,
     pub(super) device_code_by_user: HashMap<String, String>,
-    pub(super) event_tickets: HashMap<String, EventTicketRecord>,
     pub(super) kept_threads: HashSet<String>,
     pub(super) peers: HashMap<String, FederatedPeerRecord>,
     pub(super) inboxes: HashMap<String, VecDeque<RelayMessage>>,
@@ -158,7 +157,6 @@ impl FederationInner {
         Self {
             device_by_code: HashMap::new(),
             device_code_by_user: HashMap::new(),
-            event_tickets: HashMap::new(),
             kept_threads: HashSet::new(),
             peers: HashMap::new(),
             inboxes: HashMap::new(),
@@ -234,6 +232,7 @@ impl FederationInner {
 pub struct FederationState {
     pub(super) inner: Mutex<FederationInner>,
     pub(super) sessions: Mutex<super::history::Tracker>,
+    event_tickets: Arc<Mutex<HashMap<String, EventTicketRecord>>>,
     allow_local_federation: AtomicBool,
     token_cache: Arc<TokenAuthCache>,
 }
@@ -249,6 +248,7 @@ impl FederationState {
         Self {
             inner: Mutex::new(FederationInner::new()),
             sessions: Mutex::default(),
+            event_tickets: Arc::new(Mutex::new(HashMap::new())),
             allow_local_federation: AtomicBool::new(false),
             token_cache: Arc::new(TokenAuthCache::new()),
         }
@@ -256,6 +256,12 @@ impl FederationState {
 
     pub(crate) fn token_cache(&self) -> Arc<TokenAuthCache> {
         Arc::clone(&self.token_cache)
+    }
+
+    pub(crate) fn event_tickets_handle(
+        &self,
+    ) -> Arc<Mutex<HashMap<String, EventTicketRecord>>> {
+        Arc::clone(&self.event_tickets)
     }
 
     pub(crate) fn resolve_liveness_peer(&self, raw: &str) -> String {
@@ -299,7 +305,9 @@ impl FederationState {
             return (Vec::new(), false, Vec::new());
         };
         let expired_remote_asks = inner.sweep_stale_remote_replies(now);
-        inner.event_tickets.retain(|_, rec| rec.expires_at > now);
+        if let Ok(mut tickets) = self.event_tickets.lock() {
+            tickets.retain(|_, rec| rec.expires_at > now);
+        }
         let mut out = Vec::with_capacity(inner.peers.len());
         let mut listener_expired = false;
         let mut any_went_offline = false;
@@ -504,26 +512,28 @@ impl FederationState {
         Ok(Some(tok))
     }
 
-    /// Mint a short-lived SSE / `/api/wait` ticket bound to an authenticated principal.
+    /// Mint a short-lived single-use SSE / `/api/wait` ticket bound to an authenticated token ID.
     pub fn mint_event_ticket(
         &self,
+        token_id: String,
         scope: TokenScope,
         principal_id: String,
         now: u64,
     ) -> Result<(String, u64), StatusCode> {
-        let mut inner = self
-            .inner
+        let mut tickets = self
+            .event_tickets
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        inner.event_tickets.retain(|_, rec| rec.expires_at > now);
-        if inner.event_tickets.len() >= MAX_ACTIVE_EVENT_TICKETS {
+        tickets.retain(|_, rec| rec.expires_at > now);
+        if tickets.len() >= MAX_ACTIVE_EVENT_TICKETS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let ticket = generate_event_ticket();
         let expires_at = now.saturating_add(EVENT_TICKET_TTL_SECS);
-        inner.event_tickets.insert(
+        tickets.insert(
             ticket.clone(),
             EventTicketRecord {
+                token_id,
                 scope,
                 principal_id,
                 expires_at,
@@ -532,32 +542,27 @@ impl FederationState {
         Ok((ticket, expires_at))
     }
 
-    /// Resolve a short-lived SSE / `/api/wait` ticket, failing closed if unknown or expired.
+    /// Resolve and atomically consume a single-use SSE / `/api/wait` ticket, failing closed if
+    /// unknown, already consumed, revoked, or expired.
     pub fn resolve_event_ticket(&self, ticket: &str, now: u64) -> Result<AuthContext, StatusCode> {
         let trimmed = ticket.trim();
         if trimmed.is_empty() {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        let mut inner = self
-            .inner
+        let mut tickets = self
+            .event_tickets
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let valid = inner.event_tickets.get(trimmed).and_then(|rec| {
-            if rec.expires_at > now {
-                Some(AuthContext::Scoped {
-                    scope: rec.scope,
-                    principal_id: rec.principal_id.clone(),
-                })
-            } else {
-                None
-            }
-        });
-        match valid {
-            Some(ctx) => Ok(ctx),
-            None => {
-                inner.event_tickets.remove(trimmed);
-                Err(StatusCode::UNAUTHORIZED)
-            }
+        let Some(rec) = tickets.remove(trimmed) else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        if rec.expires_at > now {
+            Ok(AuthContext::Scoped {
+                scope: rec.scope,
+                principal_id: rec.principal_id,
+            })
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
         }
     }
 

@@ -350,6 +350,7 @@ pub enum ReplayPurge<'a> {
 
 type ReplayPurgeHandler = Box<dyn Fn(ReplayPurge<'_>) + Send>;
 type TokenRevokedHandler = Arc<dyn Fn() + Send + Sync>;
+type TokenRevokedIdsHandler = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 /// Unified write handle that opens `BEGIN IMMEDIATE` when standalone or a `SAVEPOINT`
 /// when already executing inside [`Store::with_immediate_tx`].
@@ -398,6 +399,7 @@ pub struct Store {
     in_tx: bool,
     on_purge: Option<ReplayPurgeHandler>,
     on_token_revoked: Option<TokenRevokedHandler>,
+    on_token_revoked_ids: Option<TokenRevokedIdsHandler>,
     poster_link: Option<artifacts::PosterLink>,
 }
 
@@ -682,6 +684,7 @@ impl Store {
             in_tx: false,
             on_purge: None,
             on_token_revoked: None,
+            on_token_revoked_ids: None,
             poster_link: None,
         })
     }
@@ -702,6 +705,7 @@ impl Store {
             in_tx: false,
             on_purge: None,
             on_token_revoked: None,
+            on_token_revoked_ids: None,
             poster_link: None,
         })
     }
@@ -730,6 +734,7 @@ impl Store {
             in_tx: false,
             on_purge: None,
             on_token_revoked: None,
+            on_token_revoked_ids: None,
             poster_link: None,
         })
     }
@@ -760,9 +765,17 @@ impl Store {
         self.on_token_revoked = Some(Arc::new(handler));
     }
 
-    fn notify_token_revoked(&self) {
+    /// Register a callback receiving the revoked token IDs synchronously whenever tokens are revoked.
+    pub fn on_token_revoked_ids(&mut self, handler: impl Fn(&[String]) + Send + Sync + 'static) {
+        self.on_token_revoked_ids = Some(Arc::new(handler));
+    }
+
+    fn notify_token_revoked(&self, revoked_ids: &[String]) {
         if let Some(ref handler) = self.on_token_revoked {
             handler();
+        }
+        if let Some(ref handler) = self.on_token_revoked_ids {
+            handler(revoked_ids);
         }
     }
 
@@ -1154,7 +1167,7 @@ impl Store {
             params![now as i64, id],
         )?;
         tx.commit()?;
-        self.notify_token_revoked();
+        self.notify_token_revoked(&[id.to_string()]);
         tok.revoked_at = Some(now);
         Ok(tok)
     }
@@ -1167,8 +1180,38 @@ impl Store {
         now: u64,
     ) -> Result<usize, StoreError> {
         let keep_hash = keep_raw_token.map(hash_secret);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let revoked_ids: Vec<String> = match keep_hash {
+            Some(ref kh) => {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM tokens
+                     WHERE (scope = 'human' OR via = 'human')
+                       AND revoked_at IS NULL
+                       AND hash != ?1",
+                )?;
+                let res: Vec<String> = stmt
+                    .query_map(params![kh], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                res
+            }
+            None => {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM tokens
+                     WHERE (scope = 'human' OR via = 'human')
+                       AND revoked_at IS NULL",
+                )?;
+                let res: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                res
+            }
+        };
         let changed = match keep_hash {
-            Some(ref kh) => self.conn.execute(
+            Some(ref kh) => tx.execute(
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
@@ -1176,7 +1219,7 @@ impl Store {
                    AND hash != ?2",
                 params![now as i64, kh],
             )?,
-            None => self.conn.execute(
+            None => tx.execute(
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
@@ -1184,8 +1227,9 @@ impl Store {
                 params![now as i64],
             )?,
         };
+        tx.commit()?;
         if changed > 0 {
-            self.notify_token_revoked();
+            self.notify_token_revoked(&revoked_ids);
         }
         Ok(changed)
     }
@@ -1201,12 +1245,27 @@ impl Store {
             return Ok(false);
         }
         let hash = hash_secret(trimmed);
-        let changed = self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let revoked_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tokens WHERE hash = ?1 AND revoked_at IS NULL",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let changed = tx.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE hash = ?2 AND revoked_at IS NULL",
             params![now as i64, hash],
         )?;
+        tx.commit()?;
         if changed > 0 {
-            self.notify_token_revoked();
+            if let Some(id) = revoked_id {
+                self.notify_token_revoked(&[id]);
+            } else {
+                self.notify_token_revoked(&[]);
+            }
         }
         Ok(changed > 0)
     }

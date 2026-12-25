@@ -20,8 +20,10 @@ use crate::blobs::upload::blob_state;
 use crate::blobs::{BlobState, BlobStore};
 use crate::AppState;
 
-/// The scanner reads this much of each file, also of binary data.
-const SCAN_BYTES: u64 = 2 * 1024 * 1024;
+/// Chunk size for streaming file scans past 2 MiB with overlap (PB-B06).
+const SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Overlap retained across adjacent scan chunks so secrets spanning chunk boundaries are caught.
+const SCAN_OVERLAP_BYTES: usize = 4 * 1024;
 /// Search text of all files of one revision.
 const SEARCH_BYTES: usize = 1024 * 1024;
 /// More findings do not help the reader of a refusal.
@@ -124,10 +126,79 @@ async fn index_files(
     }
 }
 
-fn read_head(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(size.min(SCAN_BYTES) as usize);
-    std::fs::File::open(path)?.take(SCAN_BYTES).read_to_end(&mut bytes)?;
-    Ok(bytes)
+fn read_chunk(file: &mut std::fs::File, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; max_bytes];
+    let mut filled = 0;
+    while filled < max_bytes {
+        match file.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+fn scan_file_streaming(
+    path: &Path,
+    logical_path: &str,
+    scanner: &PublishScanner,
+) -> std::io::Result<FileScan> {
+    let mut file = std::fs::File::open(path)?;
+    let first = read_chunk(&mut file, SCAN_CHUNK_BYTES)?;
+    let initial = scanner.scan_file(logical_path, &first);
+    if first.len() < SCAN_CHUNK_BYTES {
+        return Ok(initial);
+    }
+
+    let mut findings = initial.findings;
+    let search_text = initial.text;
+    let mut seen: std::collections::HashSet<(usize, String, String)> = findings
+        .iter()
+        .map(|f| (f.line, f.rule.clone(), f.snippet.clone()))
+        .collect();
+
+    // Continue streaming in overlapping chunks so secrets placed past 2 MiB are always caught.
+    let mut line_offset = first.iter().filter(|&&b| b == b'\n').count();
+    let overlap_start = first.len().saturating_sub(SCAN_OVERLAP_BYTES);
+    // Keep overlap even-aligned in case of UTF-16 streams.
+    let overlap_start = overlap_start - (overlap_start % 2);
+    let mut carry = first[overlap_start..].to_vec();
+    let mut carry_lines = carry.iter().filter(|&&b| b == b'\n').count();
+
+    loop {
+        let next = read_chunk(&mut file, SCAN_CHUNK_BYTES)?;
+        if next.is_empty() {
+            break;
+        }
+        let mut window = Vec::with_capacity(carry.len() + next.len());
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&next);
+        let base_line = line_offset.saturating_sub(carry_lines);
+        let chunk_scan = scanner.scan_file(logical_path, &window);
+        for mut finding in chunk_scan.findings {
+            finding.line = finding.line.saturating_add(base_line);
+            let key = (finding.line, finding.rule.clone(), finding.snippet.clone());
+            if seen.insert(key) {
+                findings.push(finding);
+            }
+        }
+        line_offset = line_offset.saturating_add(next.iter().filter(|&&b| b == b'\n').count());
+        let next_overlap_start = window.len().saturating_sub(SCAN_OVERLAP_BYTES);
+        let next_overlap_start = next_overlap_start - (next_overlap_start % 2);
+        carry = window[next_overlap_start..].to_vec();
+        carry_lines = carry.iter().filter(|&&b| b == b'\n').count();
+        if findings.len() >= MAX_FINDINGS * 2
+            && findings.iter().any(|f| f.tier == FindingTier::Secret)
+        {
+            break;
+        }
+    }
+
+    Ok(FileScan {
+        findings,
+        text: search_text,
+    })
 }
 
 fn scan_files(
@@ -138,14 +209,14 @@ fn scan_files(
     let mut scan = Scan { findings: Vec::new(), search_text: String::new() };
     let mut seen = std::collections::HashSet::new();
     for file in files.iter().filter(|f| seen.insert(f.sha256.as_str())) {
-        let head = match read_head(&blobs.path(&file.sha256), file.size) {
-            Ok(head) => head,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ArtifactStoreError::MissingBlobs(vec![file.sha256.clone()]));
-            }
-            Err(e) => return Err(postbox_artifacts::ArtifactError::Io(e).into()),
-        };
-        let FileScan { findings: mut found, text } = scanner.scan_file(&file.path, &head);
+        let FileScan { findings: mut found, text } =
+            match scan_file_streaming(&blobs.path(&file.sha256), &file.path, scanner) {
+                Ok(res) => res,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ArtifactStoreError::MissingBlobs(vec![file.sha256.clone()]));
+                }
+                Err(e) => return Err(postbox_artifacts::ArtifactError::Io(e).into()),
+            };
         // A secret must stay in the list, also after many weaker findings.
         found.sort_by_key(|f| f.tier != FindingTier::Secret);
         found.truncate(MAX_FINDINGS.saturating_sub(scan.findings.len()).max(1));

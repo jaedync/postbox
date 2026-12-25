@@ -4,6 +4,17 @@
 postbox.example.com {
     encode zstd gzip
 
+    log {
+        format filter {
+            wrap json
+            fields {
+                request>uri query {
+                    delete ticket
+                }
+            }
+        }
+    }
+
     header {
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"

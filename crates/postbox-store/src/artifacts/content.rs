@@ -351,6 +351,37 @@ fn prepare_card(
     })
 }
 
+/// Recursively extract unescaped JSON keys, string values, and `key = "value"` pairs
+/// so escaped quotes/newlines in JSON payloads cannot evade `PublishScanner` (PB-B06).
+fn collect_json_scan_text(val: &serde_json::Value, out: &mut String) {
+    match val {
+        serde_json::Value::String(s) => {
+            out.push('\n');
+            out.push_str(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_scan_text(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push('\n');
+                out.push_str(k);
+                if let serde_json::Value::String(s) = v {
+                    out.push('\n');
+                    out.push_str(k);
+                    out.push_str(" = \"");
+                    out.push_str(s);
+                    out.push('"');
+                }
+                collect_json_scan_text(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn scan_publish_input(
     input: &PublishArtifactInput,
     bundle: &BundleInput,
@@ -364,7 +395,7 @@ pub(super) fn scan_publish_input(
         combined.push('\n');
     }
     if let Some(ref p) = input.payload {
-        combined.push_str(&serde_json::to_string(p)?);
+        collect_json_scan_text(p, &mut combined);
     }
     for file in &bundle.files {
         combined.push('\n');

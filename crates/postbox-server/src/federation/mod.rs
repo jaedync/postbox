@@ -30,7 +30,8 @@ use crate::AppState;
 pub use auth::{auth_scope_middleware, CachedAuth};
 pub use crypto::sha256_hex;
 pub use http_client::{
-    http_request, http_request_with_headers, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES,
+    http_request, http_request_pinned, http_request_with_headers, HttpClientError, HttpResponse,
+    MAX_HTTP_RESPONSE_BYTES,
 };
 pub(crate) use peers::{InboxTransport, drain_inboxes, require_forum_listener};
 pub use peers::{

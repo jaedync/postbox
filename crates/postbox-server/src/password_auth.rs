@@ -31,7 +31,7 @@ pub const MAX_LOGIN_FAILURES: usize = 5;
 pub const LOGIN_WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 1024;
 const MAX_CONCURRENT_PBKDF2: usize = 4;
-const TRUST_PROXY_ENV: &str = "POSTBOX_TRUST_PROXY";
+const TRUST_PROXY_CIDRS_ENV: &str = "POSTBOX_TRUST_PROXY_CIDRS";
 const SECURE_COOKIES_ENV: &str = "POSTBOX_SECURE_COOKIES";
 const DEFAULT_LOGIN_LABEL: &str = "web-password-login";
 
@@ -267,48 +267,82 @@ impl LoginRateLimiter {
     }
 }
 
-fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback();
+fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    };
+    if let Some((net_str, prefix_str)) = trimmed.split_once('/') {
+        let (Ok(net_ip), Ok(prefix)) = (net_str.trim().parse::<IpAddr>(), prefix_str.trim().parse::<u32>()) else {
+            return false;
+        };
+        match (normalized, net_ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+                let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+                (u32::from(a) & mask) == (u32::from(b) & mask)
             }
-            v6.is_loopback()
+            (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+                let mask = if prefix == 0 { 0u128 } else { !0u128 << (128 - prefix) };
+                (u128::from(a) & mask) == (u128::from(b) & mask)
+            }
+            _ => false,
         }
+    } else {
+        trimmed.parse::<IpAddr>().is_ok_and(|exact| exact == normalized)
     }
 }
 
-fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
-    if std::env::var(TRUST_PROXY_ENV).ok().as_deref() == Some("1") {
+fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    let is_loopback = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.is_loopback())
+            .unwrap_or_else(|| v6.is_loopback()),
+    };
+    if is_loopback {
         return true;
     }
+    if let Ok(cidrs) = std::env::var(TRUST_PROXY_CIDRS_ENV) {
+        return cidrs.split(',').any(|entry| ip_matches_cidr(ip, entry));
+    }
+    false
+}
+
+/// PB-B08: Fail closed when `peer_ip` is absent (`None => false`) and trust proxy headers only
+/// when the TCP peer is loopback or matches an explicit `POSTBOX_TRUST_PROXY_CIDRS` allowlist.
+fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
     match peer_ip {
         Some(ip) => is_trusted_proxy_peer(ip),
-        // In-memory `oneshot` tests have no TCP peer socket; allow header-based tests.
-        None => true,
+        None => false,
     }
 }
 
 fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
     if should_trust_proxy_headers(peer_ip) {
-        // Check rightmost proxy-appended `X-Forwarded-For` BEFORE `X-Real-IP` so proxies
-        // like Caddy/ALB that append `X-Forwarded-For` without stripping client `X-Real-IP`
-        // cannot be bypassed via spoofed `X-Real-IP`.
-        if let Some(xff_rightmost) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
-        {
-            return xff_rightmost.chars().take(64).collect();
+        // PB-B08: Scan ALL `X-Forwarded-For` header lines in reverse and pick the rightmost
+        // syntactically valid `IpAddr` so duplicate headers or non-IP values cannot bypass limits.
+        let xff_headers: Vec<&HeaderValue> = headers.get_all("x-forwarded-for").iter().collect();
+        for hv in xff_headers.into_iter().rev() {
+            if let Ok(raw) = hv.to_str() {
+                for candidate in raw.split(',').rev().map(str::trim) {
+                    if let Ok(ip) = candidate.parse::<IpAddr>() {
+                        return ip.to_string();
+                    }
+                }
+            }
         }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return real_ip.chars().take(64).collect();
+        let real_ip_headers: Vec<&HeaderValue> = headers.get_all("x-real-ip").iter().collect();
+        for hv in real_ip_headers.into_iter().rev() {
+            if let Ok(raw) = hv.to_str()
+                && let Ok(ip) = raw.trim().parse::<IpAddr>()
+            {
+                return ip.to_string();
+            }
         }
     }
     if let Some(ip) = peer_ip {

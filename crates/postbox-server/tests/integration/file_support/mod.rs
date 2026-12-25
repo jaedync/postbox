@@ -101,7 +101,11 @@ impl Hub {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        self.send(request.body(Body::empty()).unwrap()).await
+        let mut req = request.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+        ));
+        self.send(req).await
     }
 
     pub async fn upload(&self, bytes: &[u8]) -> String {

@@ -255,10 +255,11 @@ impl TokenMetadata {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct EventTicketRecord {
-    pub(super) scope: TokenScope,
-    pub(super) principal_id: String,
-    pub(super) expires_at: u64,
+pub(crate) struct EventTicketRecord {
+    pub(crate) token_id: String,
+    pub(crate) scope: TokenScope,
+    pub(crate) principal_id: String,
+    pub(crate) expires_at: u64,
 }
 
 #[derive(Debug, Clone)]

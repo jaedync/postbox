@@ -54,12 +54,16 @@ pub fn request_origin(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<St
 /// `'self'` never occurs here: WebKit compares it with the opaque origin of the sandbox,
 /// and then nothing matches. Each source names the folder of this one artifact.
 pub fn content_security_policy(origin: &str, cap: &str, mime: &str) -> String {
+    // PB-W01: PDF bytes are loaded via fetch() inside `/viewer/pdf.html`. Never strip `sandbox`
+    // or grant permissive script execution on `application/pdf` responses.
+    if mime == "application/pdf" {
+        return format!(
+            "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {origin}"
+        );
+    }
     let own = format!("{origin}/a/{cap}/");
-    // Browsers refuse to start their PDF reader in a sandboxed document. This policy is for
-    // frames and fetches: `serve` sends a PDF that opens in a tab to the sandboxed viewer.
-    let sandbox = if mime == "application/pdf" { String::new() } else { format!("{SANDBOX}; ") };
     format!(
-        "{sandbox}default-src {own} data: blob:; \
+        "{SANDBOX}; default-src {own} data: blob:; \
          script-src {own} 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: {CDN_HOSTS}; \
          style-src {own} 'unsafe-inline' data: blob: {CDN_HOSTS}; \
          img-src {own} data: blob:; \
@@ -140,7 +144,10 @@ mod tests {
             assert!(!directive.contains(" https://hub.example "), "{directive}");
         }
         let pdf = content_security_policy("https://hub.example", "CAP", "application/pdf");
-        assert!(pdf.starts_with("default-src "));
+        assert_eq!(
+            pdf,
+            "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https://hub.example"
+        );
     }
 
     #[test]

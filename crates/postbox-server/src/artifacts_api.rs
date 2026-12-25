@@ -663,6 +663,13 @@ async fn export_artifact(
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{filename}\""),
             ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::X_FRAME_OPTIONS, "DENY".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".to_string(),
+            ),
         ],
         doc,
     )
@@ -1221,17 +1228,40 @@ async fn get_card(
     match q.format.as_deref().unwrap_or("svg") {
         "svg" => Ok((
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+            ],
             render_card_svg(&meta),
         )
             .into_response()),
         "html" => Ok((
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                ),
+            ],
             render_card_html(&meta),
         )
             .into_response()),
-        "json" => Ok((StatusCode::OK, Json(meta)).into_response()),
+        "json" => Ok((
+            StatusCode::OK,
+            [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            Json(meta),
+        )
+            .into_response()),
         other => Err(err_json(
             StatusCode::BAD_REQUEST,
             format!("unsupported card format `{other}`"),

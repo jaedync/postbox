@@ -72,8 +72,6 @@ struct BuiltinPatterns {
     long_line_assignment: Regex,
     /// A call, an index or a member at the start of a value.
     code_expression: Regex,
-    /// A text in quotes that is long enough for a secret.
-    quoted_text: Regex,
     shell_assignment: Regex,
     ipv4: Regex,
     private_host: Regex,
@@ -133,7 +131,9 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
             private_key_data: rule(
                 r"-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----(?:\s|\\[rn])*(?:Proc-Type:[^\n]*\s+DEK-Info:[^\n]*\s+)?[A-Za-z0-9+/=]{16}",
             ),
-            secret_assignment: rule(&format!(r#"{ASSIGNMENT}["']?([^\s"']{{8,}})["']?"#)),
+            secret_assignment: rule(&format!(
+                r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']|([A-Za-z_$.]{{1,64}}\([^)\n]{{0,200}}\))|([^\s"']{{8,}}))"#
+            )),
             long_line_assignment: rule(&format!(
                 r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']?|([^\s"',;:(){{}}\[\]<>=&|?!+*]{{8,}}))"#
             )),
@@ -141,7 +141,6 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
                 r"^(?:[A-Za-z_$]+(?:\?\.|\.|::))*[A-Za-z_$]+(?:\((?:[^)]*\)|\s*$)|\[[^\]]*\])|^(?:[A-Za-z_$]+(?:\?\.|\.))+[A-Za-z_$]+\s*[;,)}]|^(?:self|this|settings|config|args|process|os|env|request|req|form|props|state|options)(?:\??\.[A-Za-z_$]+)+\s*$",
             ),
             shell_assignment: rule(r"(?:^|\s)(?:[A-Z][A-Z0-9_]*|export\s+[A-Za-z0-9_]+)=$"),
-            quoted_text: rule(r#"["'`]([^\s"'`]{10,})["'`]"#),
             ipv4: rule(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"),
             private_host: rule(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|internal|ts\.net)\b"),
             user_path: rule(r#"(?:/home/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?|/Users/[A-Za-z0-9._-]+(?:/[^\s"'<>]*)?)"#),
@@ -178,19 +177,105 @@ fn is_code_name(line: &str, word: regex::Match<'_>) -> bool {
     ends_at_code && !word.as_str().contains(|c: char| c.is_ascii_digit())
 }
 
+/// Slice a single assignment RHS expression up to the first top-level `,` or `;` (or unmatched
+/// closing delimiter) while preserving quotes and balanced `()[]{}` nesting.
+fn slice_single_expression(rest: &str) -> &str {
+    let mut depth = 0_i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in rest.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return &rest[..at + c.len_utf8()];
+                }
+                depth -= 1;
+            }
+            ',' | ';' if depth == 0 => return &rest[..at + c.len_utf8()],
+            _ => {}
+        }
+    }
+    rest
+}
+
+fn is_safe_lookup_literal(text: &str) -> bool {
+    let is_env_var = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && text.bytes().any(|b| b.is_ascii_uppercase());
+    is_env_var
+        || text.starts_with('/')
+        || text.starts_with("./")
+        || text.starts_with('#')
+        || text.starts_with('.')
+        || text.starts_with('[')
+        || text.contains(char::is_whitespace)
+}
+
+/// Detect quoted secret literals inside a code expression (including single-argument calls such
+/// as `decode("correct-horse-battery")` or `atob("SuperSecretAllLetters")` with no digits).
+fn has_suspicious_quoted_literal(expr: &str) -> bool {
+    let mixed = |text: &str| {
+        text.contains(|c: char| c.is_ascii_digit())
+            && text.contains(|c: char| c.is_ascii_alphabetic())
+    };
+    let mut brace_depth = 0_i32;
+    let mut quote: Option<(char, usize)> = None;
+    let mut escaped = false;
+    for (at, c) in expr.char_indices() {
+        if let Some((q, start)) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                let text = &expr[start..at];
+                if !is_placeholder_value(text) {
+                    if text.len() >= 10 && mixed(text) {
+                        return true;
+                    }
+                    if brace_depth == 0 && text.len() >= 8 && !is_safe_lookup_literal(text) {
+                        return true;
+                    }
+                }
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some((c, at + 1)),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = (brace_depth - 1).max(0),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `password = form.password.value;` and `token = os.environ["TOKEN"]` read a secret and do not
-/// hold it. A text in quotes with letters and digits can be the secret, so it still counts, and so
-/// does a default beside the name. `DB_PASSWORD=a.b;` in a shell or an .env file is never code.
+/// hold it. Quoted secret literals (including all-letter/base64 literals in calls) and default
+/// values still count as secrets. `DB_PASSWORD=a.b;` in a shell or .env file is never code.
 fn reads_a_value(patterns: &BuiltinPatterns, line: &str, value: regex::Match<'_>) -> bool {
     let (before, rest) = line.split_at(value.start());
-    let mixed = |text: &str| {
-        text.contains(|c: char| c.is_ascii_digit()) && text.contains(|c: char| c.is_ascii_alphabetic())
-    };
+    let expr = slice_single_expression(rest);
     !before.ends_with(['"', '\''])
         && !patterns.shell_assignment.is_match(before)
-        && patterns.code_expression.is_match(rest)
-        && !patterns.quoted_text.captures_iter(rest).any(|text| mixed(&text[1]))
-        && !has_default_text(rest)
+        && patterns.code_expression.is_match(expr)
+        && !has_suspicious_quoted_literal(expr)
+        && !has_default_text(expr)
 }
 
 /// `get("NAME", "text")` and `env.NAME || "text"`: a text that is not the first argument of a call
@@ -267,15 +352,17 @@ impl PublishScanner {
     }
 
     /// Scan the start of one file of a bundle. Each finding names the file.
+    /// Text-typed paths containing NUL bytes are scanned with NUL replacement instead of
+    /// downgrading to `Encoding::Binary` (PB-B06).
     pub fn scan_file(&self, path: &str, head: &[u8]) -> FileScan {
-        let mut scan = self.scan_bytes(head);
+        let mut scan = self.scan_bytes_for_path(path, head);
         for finding in &mut scan.findings {
             finding.file = Some(path.to_string());
         }
         scan
     }
 
-    fn scan_bytes(&self, head: &[u8]) -> FileScan {
+    fn scan_bytes_for_path(&self, path: &str, head: &[u8]) -> FileScan {
         let unit = match detect(head) {
             Encoding::Utf8 => {
                 let text = String::from_utf8_lossy(head).into_owned();
@@ -291,6 +378,17 @@ impl PublishScanner {
                 };
             }
             Encoding::Binary => {
+                if is_text_typed_path(path) {
+                    let sanitized: Vec<u8> = head
+                        .iter()
+                        .map(|&b| if b == 0 { b' ' } else { b })
+                        .collect();
+                    let text = String::from_utf8_lossy(&sanitized);
+                    return FileScan {
+                        findings: self.scan(&text),
+                        text: None,
+                    };
+                }
                 return FileScan {
                     findings: scan_tokens(&ascii_part(head)),
                     text: None,
@@ -304,6 +402,12 @@ impl PublishScanner {
         let (text, clean) = decode_utf16(head, unit);
         findings.extend(if clean {
             self.scan(&text)
+        } else if is_text_typed_path(path) {
+            let sanitized: Vec<u8> = head
+                .iter()
+                .map(|&b| if b == 0 { b' ' } else { b })
+                .collect();
+            self.scan(&String::from_utf8_lossy(&sanitized))
         } else {
             scan_tokens(&text)
         });
@@ -312,6 +416,77 @@ impl PublishScanner {
             text: clean.then_some(text),
         }
     }
+}
+
+/// True when `path` has a text, markup, script, or config filename/extension that must never
+/// downgrade to `Encoding::Binary` on stray NUL bytes (PB-B06).
+pub fn is_text_typed_path(path: &str) -> bool {
+    let file_name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if file_name == ".env" || file_name.starts_with(".env.") || file_name == "dockerfile" {
+        return true;
+    }
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "html"
+            | "htm"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "jsonl"
+            | "ndjson"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "css"
+            | "scss"
+            | "less"
+            | "svg"
+            | "xml"
+            | "xhtml"
+            | "csv"
+            | "tsv"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "env"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "py"
+            | "rs"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "hpp"
+            | "rb"
+            | "php"
+            | "sql"
+            | "conf"
+            | "cfg"
+            | "log"
+            | "diff"
+            | "patch"
+            | "tf"
+            | "tfvars"
+            | "properties"
+    )
 }
 
 /// Result of the scan of one file.
@@ -382,24 +557,36 @@ impl PublishScanner {
                 });
             }
         }
-        let assignment = if line_str.len() < LONG_LINE_BYTES {
-            &patterns.secret_assignment
+        if line_str.len() < LONG_LINE_BYTES {
+            for caps in patterns.secret_assignment.captures_iter(line_str) {
+                if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3))
+                    && !is_placeholder_value(val.as_str())
+                    && !reads_a_value(patterns, line_str, val)
+                {
+                    out.push(ScanFinding {
+                        tier: FindingTier::Secret,
+                        rule: "secret-assignment".to_string(),
+                        snippet: redact_secret(val.as_str()),
+                        line,
+                        file: None,
+                    });
+                }
+            }
         } else {
-            &patterns.long_line_assignment
-        };
-        for caps in assignment.captures_iter(line_str) {
-            let word = caps.get(2).filter(|word| !is_code_name(line_str, *word));
-            if let Some(val) = caps.get(1).or(word)
-                && !is_placeholder_value(val.as_str())
-                && !reads_a_value(patterns, line_str, val)
-            {
-                out.push(ScanFinding {
-                    tier: FindingTier::Secret,
-                    rule: "secret-assignment".to_string(),
-                    snippet: redact_secret(val.as_str()),
-                    line,
-                    file: None,
-                });
+            for caps in patterns.long_line_assignment.captures_iter(line_str) {
+                let word = caps.get(2).filter(|word| !is_code_name(line_str, *word));
+                if let Some(val) = caps.get(1).or(word)
+                    && !is_placeholder_value(val.as_str())
+                    && !reads_a_value(patterns, line_str, val)
+                {
+                    out.push(ScanFinding {
+                        tier: FindingTier::Secret,
+                        rule: "secret-assignment".to_string(),
+                        snippet: redact_secret(val.as_str()),
+                        line,
+                        file: None,
+                    });
+                }
             }
         }
     }

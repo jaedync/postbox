@@ -226,16 +226,16 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
 
     // 1. SSE tickets cap at 2,048 and expired tickets are swept on mint.
     for _ in 0..2048 {
-        fed.mint_event_ticket(TokenScope::Read, "r1".into(), 100)
+        fed.mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), 100)
             .expect("mint under cap");
     }
     assert_eq!(
-        fed.mint_event_ticket(TokenScope::Read, "r1".into(), 100),
+        fed.mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), 100),
         Err(axum::http::StatusCode::TOO_MANY_REQUESTS)
     );
     // After TTL (60s), minting sweeps expired tickets and succeeds.
     assert!(fed
-        .mint_event_ticket(TokenScope::Read, "r1".into(), 200)
+        .mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), 200)
         .is_ok());
 
     // 2. Expired device codes (including approved/pending past expires_at) are swept immediately.

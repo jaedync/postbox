@@ -976,10 +976,36 @@ pub fn bundle_relative_images(markdown: &str, base_dir: &Path) -> Result<String,
     Ok(out)
 }
 
+/// Strip an outer full-document HTML wrapper (`<!DOCTYPE html>...<body>...</body></html>`)
+/// so `export_offline_html` never emits nested `<!DOCTYPE html>` tags (PB-W04).
+fn unwrap_full_html_body(raw: &str) -> &str {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("<!doctype html") && !lower.contains("<html") {
+        return raw;
+    }
+    if let Some(body_open) = lower.find("<body")
+        && let Some(rel_end) = lower[body_open..].find('>')
+    {
+        let content_start = body_open + rel_end + 1;
+        if let Some(rel_close) = lower[content_start..].rfind("</body>") {
+            return raw[content_start..content_start + rel_close].trim();
+        }
+        return raw[content_start..].trim();
+    }
+    // Fallback: strip a leading `<!DOCTYPE ...>` declaration if no `<body>` wrapper exists.
+    if let Some(dt_start) = lower.find("<!doctype")
+        && let Some(rel_end) = lower[dt_start..].find('>')
+    {
+        return raw[dt_start + rel_end + 1..].trim();
+    }
+    raw
+}
+
 /// Wrap rendered HTML body into a standalone offline HTML5 file with strict CSP.
 pub fn export_offline_html(title: &str, kind: ArtifactKind, body_html: &str) -> String {
     let safe_title = escape_html(title);
     let kind_label = kind.as_str();
+    let inner_body = unwrap_full_html_body(body_html);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -1005,7 +1031,7 @@ blockquote {{ margin: 1rem 0; padding-left: 1rem; border-left: 3px solid #888; o
 <h1>{safe_title}</h1>
 </header>
 <main>
-{body_html}
+{inner_body}
 </main>
 </body>
 </html>

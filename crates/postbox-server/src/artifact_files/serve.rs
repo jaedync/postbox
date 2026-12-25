@@ -319,11 +319,23 @@ async fn file_response(
     Ok(response)
 }
 
-/// A browser that opens a PDF in a tab runs its own reader on the origin of the hub.
+/// A browser that opens a PDF in a tab, frame, object, or embed runs its own reader on the
+/// origin of the hub. Redirect all document/embedded contexts and HTML-accepting navigations
+/// without `Sec-Fetch-Dest` (plain HTTP) to the sandboxed viewer (PB-W01).
 fn opens_as_document(found: &Found, request: &HeaderMap) -> bool {
-    found.mime == PDF_MIME
-        && request.get(FETCH_DEST).is_some_and(|dest| dest.as_bytes() == b"document")
-        && !request.contains_key(header::RANGE)
+    if found.mime != PDF_MIME || request.contains_key(header::RANGE) {
+        return false;
+    }
+    if let Some(dest) = request.get(FETCH_DEST).and_then(|v| v.to_str().ok()) {
+        return matches!(
+            dest.trim().to_ascii_lowercase().as_str(),
+            "document" | "iframe" | "object" | "embed"
+        );
+    }
+    request
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"))
 }
 
 /// Send the reader to the PDF viewer, which has a sandbox.
@@ -401,7 +413,7 @@ async fn respond(
             };
             if is_pdf {
                 // The cache of the browser must not give the file of a fetch to a new tab.
-                set(response.headers_mut(), header::VARY, "Sec-Fetch-Dest");
+                set(response.headers_mut(), header::VARY, "Sec-Fetch-Dest, Accept");
             }
             Ok(response)
         }

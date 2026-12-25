@@ -18,7 +18,7 @@ use crate::liveness::{
 use crate::{now_secs, AppState, HubEvent};
 
 use super::auth::CachedAuth;
-use super::http_client::http_request;
+use super::http_client::http_request_pinned;
 use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
 use super::state::REMOTE_REPLY_TTL_SECS;
 use super::types::{
@@ -304,13 +304,17 @@ async fn post_forward_envelope(
     envelope: &ForwardEnvelope,
     action_label: &str,
 ) -> Result<(), ForwardFailure> {
-    ensure_outbound_host_allowed_with(endpoint, state.federation.allows_local_federation()).await?;
+    let pinned_addrs =
+        ensure_outbound_host_allowed_with(endpoint, state.federation.allows_local_federation())
+            .await?;
     let payload = serde_json::to_value(envelope)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let resp = http_request(
+    let resp = http_request_pinned(
         "POST",
         &format!("{endpoint}/api/federation/forward"),
+        &pinned_addrs,
         token,
+        &[],
         Some(payload),
         Duration::from_secs(5),
     )

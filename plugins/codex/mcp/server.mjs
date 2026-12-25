@@ -43,6 +43,11 @@ const MAX_WAIT_TIMEOUT_MS = 300_000;
 const MAX_SLICE_TIMEOUT_MS = 25_000;
 const MAX_ASK_TIMEOUT_MS = 300_000;
 const DEFAULT_WATCH_BACKOFF_BASE_MS = 500;
+const SAFE_WATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+function isSafeWatchId(value) {
+  return typeof value === "string" && SAFE_WATCH_ID_RE.test(value);
+}
 const DEFAULT_WATCH_BACKOFF_MAX_MS = 30_000;
 const TRANSIENT_WAIT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
 const TRANSIENT_WAIT_ERROR_CODES = new Set([
@@ -1402,6 +1407,11 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     }
 
     case "postbox_ask_human": {
+      if (validated.thread_id !== undefined && !isSafeWatchId(validated.thread_id)) {
+        throw new Error(
+          "thread_id must match /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/ (no whitespace or shell metacharacters)",
+        );
+      }
       let threadId = validated.thread_id;
       const publishBody = {
         title: validated.title,
@@ -1427,7 +1437,11 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       if (!threadId) {
         threadId = nonEmptyText(published.data?.artifact?.thread_id) ?? undefined;
       }
-      let eventSeq = typeof published.data?.event_seq === "number" ? published.data.event_seq : 0;
+      const rawEventSeq = published.data?.event_seq;
+      let eventSeqValid =
+        rawEventSeq === undefined || (Number.isSafeInteger(rawEventSeq) && rawEventSeq >= 0);
+      let eventSeq =
+        Number.isSafeInteger(rawEventSeq) && rawEventSeq >= 0 ? rawEventSeq : 0;
       let threadGateStatus = "not_requested";
 
       if (threadId) {
@@ -1442,8 +1456,12 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
             routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
             body: { action: "ask_human" },
           });
-          if (typeof asked.data?.event_seq === "number") {
-            eventSeq = Math.max(eventSeq, asked.data.event_seq);
+          if (asked.data?.event_seq !== undefined) {
+            if (Number.isSafeInteger(asked.data.event_seq) && asked.data.event_seq >= 0) {
+              eventSeq = Math.max(eventSeq, asked.data.event_seq);
+            } else {
+              eventSeqValid = false;
+            }
           }
           threadGateStatus = "pending_human_approval";
         } catch (err) {
@@ -1496,11 +1514,14 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         typeof peer === "string" && /^[a-zA-Z0-9._@:-]+$/.test(peer)
           ? ` --as-peer ${peer}`
           : "";
-      const watchCommand = artifactId
-        ? `postbox watch --artifact ${artifactId} --since ${eventSeq}${safeAsPeerFlag} --once`
-        : threadId
-          ? `postbox watch --thread ${threadId} --since ${eventSeq}${safeAsPeerFlag} --once`
-          : null;
+      const safeSeq = eventSeqValid && Number.isSafeInteger(eventSeq) && eventSeq >= 0;
+      const watchCommand = !safeSeq
+        ? null
+        : isSafeWatchId(artifactId)
+          ? `postbox watch --artifact ${artifactId} --since ${eventSeq}${safeAsPeerFlag} --once`
+          : isSafeWatchId(threadId)
+            ? `postbox watch --thread ${threadId} --since ${eventSeq}${safeAsPeerFlag} --once`
+            : null;
       return toolJson({
         ...baseResult,
         waited: false,

@@ -8,6 +8,8 @@ use crate::Store;
 
 use super::types::{principal_identity, AddCommentInput, ArtifactStoreError, StoredComment};
 
+const MAX_ANCHOR_TARGET_BYTES: usize = 512;
+
 impl Store {
     /// Add an anchored inline comment and index it into FTS5.
     pub fn add_artifact_comment(
@@ -30,6 +32,14 @@ impl Store {
             )
             .into());
         }
+        if anchor_target.len() > MAX_ANCHOR_TARGET_BYTES
+            || anchor_target.chars().any(|c| c.is_control())
+        {
+            return Err(ArtifactError::Validation(format!(
+                "anchor_target must be at most {MAX_ANCHOR_TARGET_BYTES} bytes with no control characters"
+            ))
+            .into());
+        }
 
         let tx = self
             .conn
@@ -49,7 +59,8 @@ impl Store {
             private: private_int != 0,
             allow_infra,
         };
-        if let ScanDecision::Refuse { findings } = scanner.evaluate(body, policy) {
+        let scan_text = format!("{anchor_target}\n{body}");
+        if let ScanDecision::Refuse { findings } = scanner.evaluate(&scan_text, policy) {
             let secret_blocked = findings.iter().any(|f| f.tier == FindingTier::Secret);
             return Err(ArtifactStoreError::ScanRefused {
                 secret_blocked,

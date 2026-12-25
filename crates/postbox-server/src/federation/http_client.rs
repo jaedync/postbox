@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
@@ -226,6 +227,102 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
         headers,
         body: String::from_utf8_lossy(&decoded).to_string(),
     })
+}
+
+/// Perform one HTTP/1.1 JSON request connecting directly to pre-verified `SocketAddr` entries
+/// (preventing DNS rebinding TOCTOU) while preserving the original `Host` header from `url`.
+pub async fn http_request_pinned(
+    method: &str,
+    url: &str,
+    pinned_addrs: &[SocketAddr],
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    json_body: Option<serde_json::Value>,
+    timeout: Duration,
+) -> Result<HttpResponse, HttpClientError> {
+    if pinned_addrs.is_empty() {
+        return Err(HttpClientError::InvalidUrl(
+            "pinned_addrs must contain at least one verified socket address".into(),
+        ));
+    }
+    let (host, port, path) = parse_http_url(url)?;
+    if let Some(tok) = bearer_token
+        && tok.chars().any(|c| c.is_control())
+    {
+        return Err(HttpClientError::InvalidUrl(
+            "bearer token must not contain control characters".into(),
+        ));
+    }
+    for (k, v) in extra_headers {
+        if k.is_empty()
+            || k.chars().any(|c| c.is_control() || c == ':' || c.is_whitespace())
+            || v.chars().any(|c| c.is_control())
+        {
+            return Err(HttpClientError::InvalidUrl(
+                "extra HTTP header contains disallowed characters".into(),
+            ));
+        }
+    }
+    let body_bytes = match json_body {
+        Some(v) => serde_json::to_vec(&v)
+            .map_err(|e| HttpClientError::MalformedResponse(e.to_string()))?,
+        None => Vec::new(),
+    };
+    let req = build_http_request(
+        method,
+        &host,
+        port,
+        &path,
+        bearer_token,
+        extra_headers,
+        body_bytes.len(),
+    );
+    let addrs = pinned_addrs.to_vec();
+
+    let raw_response = tokio::time::timeout(timeout, async move {
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = match connected {
+            Some(s) => s,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "no pinned address available",
+                    )
+                }));
+            }
+        };
+        stream.write_all(req.as_bytes()).await?;
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await?;
+        }
+        stream.flush().await?;
+
+        let mut buf = Vec::new();
+        let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES + 1);
+        limited.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    })
+    .await
+    .map_err(|_| HttpClientError::Timeout)??;
+
+    if raw_response.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+        return Err(HttpClientError::MalformedResponse(format!(
+            "response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+        )));
+    }
+
+    parse_http_response(&raw_response)
 }
 
 /// Perform one HTTP/1.1 JSON request over `tokio::net::TcpStream` with a timeout.

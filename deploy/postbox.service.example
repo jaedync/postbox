@@ -11,9 +11,11 @@ Type=simple
 User=postbox
 Group=postbox
 StateDirectory=postbox
+StateDirectoryMode=0700
+UMask=0077
 WorkingDirectory=/var/lib/postbox
 Environment=RUST_LOG=info
-ExecStart=/usr/local/bin/postbox serve --addr 127.0.0.1:7740 --data-dir /var/lib/postbox
+ExecStart=/usr/local/bin/postbox serve --mode hub --addr 127.0.0.1:7740 --data-dir /var/lib/postbox
 Restart=on-failure
 RestartSec=3
 

@@ -395,9 +395,16 @@ async fn c2_subscription_binding_keep_scope_sse_ticket_and_thread_artifact_id() 
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Ticket works on /api/events (returns 200 SSE stream).
+    // PB-B04: tickets are single-use, so mint a fresh ticket for /api/events.
+    let (st, ticket2_resp) = h
+        .req("POST", "/api/events/ticket", Some(&h.read), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ticket2_resp}");
+    let ticket2 = ticket2_resp["ticket"].as_str().unwrap().to_string();
+
+    // Fresh ticket works on /api/events (returns 200 SSE stream).
     let sse_req = Request::builder()
-        .uri(format!("/api/events?ticket={ticket}"))
+        .uri(format!("/api/events?ticket={ticket2}"))
         .body(Body::empty())
         .unwrap();
     let sse_resp = h.app.clone().oneshot(sse_req).await.unwrap();

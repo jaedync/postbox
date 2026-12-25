@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::MutexGuard;
 
 use axum::http::{HeaderMap, StatusCode};
@@ -368,7 +368,22 @@ pub(super) fn validate_endpoint_with(
                     "loopback, link-local, and private IP endpoints are blocked".into(),
                 ));
             }
-        } else if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+        } else {
+            let addrs: Vec<SocketAddr> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|_| {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "endpoint hostname could not be resolved".into(),
+                    )
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "endpoint hostname resolved to zero addresses".into(),
+                ));
+            }
             for addr in addrs {
                 if is_blocked_ip(addr.ip()) {
                     return Err((
@@ -385,28 +400,40 @@ pub(super) fn validate_endpoint_with(
 pub(super) async fn ensure_outbound_host_allowed_with(
     endpoint: &str,
     allow_local: bool,
-) -> Result<(), (StatusCode, String)> {
-    if allow_local {
-        return Ok(());
-    }
+) -> Result<Vec<SocketAddr>, (StatusCode, String)> {
     let (host, port) = parse_endpoint_host_port(endpoint)?;
-    if is_blocked_hostname(&host) {
+    if !allow_local && is_blocked_hostname(&host) {
         return Err((
             StatusCode::FORBIDDEN,
             "local or private federation endpoints are blocked".into(),
         ));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
+        if !allow_local && is_blocked_ip(ip) {
             return Err((
                 StatusCode::FORBIDDEN,
                 "loopback, link-local, and private IP endpoints are blocked".into(),
             ));
         }
-        return Ok(());
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-        for addr in addrs {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "remote federation host DNS lookup failed".into(),
+            )
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "remote federation host resolved to zero addresses".into(),
+        ));
+    }
+    if !allow_local {
+        for addr in &addrs {
             if is_blocked_ip(addr.ip()) {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -415,7 +442,7 @@ pub(super) async fn ensure_outbound_host_allowed_with(
             }
         }
     }
-    Ok(())
+    Ok(addrs)
 }
 
 pub(super) fn validate_text_body(text: &str, field: &str) -> Result<(), (StatusCode, String)> {

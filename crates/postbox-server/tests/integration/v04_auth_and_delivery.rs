@@ -23,7 +23,7 @@ async fn raw_request(
     for (k, v) in extra_headers {
         builder = builder.header(*k, *v);
     }
-    let req = if let Some(b) = body {
+    let mut req = if let Some(b) = body {
         builder
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(b.to_string()))
@@ -31,6 +31,10 @@ async fn raw_request(
     } else {
         builder.body(Body::empty()).unwrap()
     };
+    // Simulate a local reverse proxy peer so X-Forwarded-* header tests exercise trusted loopback proxy logic.
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+    ));
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();

@@ -637,3 +637,740 @@ async fn pb_bv01_activity_isolates_peer_traffic_by_scope_and_owner() {
         }
     }
 }
+
+#[tokio::test]
+async fn pb_b03_federation_dns_fail_closed_and_pinned_connect() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    // allow_local_federation defaults to false.
+    let app = router(Arc::clone(&state));
+
+    // Unresolvable hostname MUST fail closed instead of silently succeeding on DNS error.
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&human),
+        Some(json!({
+            "peer": "ghost@remote",
+            "endpoint": "http://nonexistent.invalid.postbox-test:7740",
+            "bearer_token": "pbx_x"
+        })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::FORBIDDEN || st == StatusCode::BAD_REQUEST,
+        "PB-B03: unresolvable federation endpoint must fail closed, got {st}: {v}"
+    );
+
+    // Verify pinned HTTP client connects to the pinned SocketAddr while keeping original Host header.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pinned_addr = listener.local_addr().unwrap();
+    let observed_host = Arc::new(std::sync::Mutex::new(String::new()));
+    let observed_c = Arc::clone(&observed_host);
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            for line in req.lines() {
+                if line.to_ascii_lowercase().starts_with("host:") {
+                    *observed_c.lock().unwrap() = line.to_string();
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+    let resp = postbox_server::federation::http_request_pinned(
+        "GET",
+        "http://rebind.example.test:7740/healthz",
+        &[pinned_addr],
+        None,
+        &[],
+        None,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    srv.await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        observed_host.lock().unwrap().to_ascii_lowercase(),
+        "host: rebind.example.test:7740"
+    );
+}
+
+#[tokio::test]
+async fn pb_b04_event_tickets_are_single_use_and_purged_on_revocation_logout_and_password_rotation() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    store.set_password("ticket-test-pw", 100).unwrap();
+    let (h1_meta, h1_tok) = store
+        .issue_scoped_token("human", "owner", "tab-1", 100)
+        .unwrap();
+    let (_, h2_tok) = store
+        .issue_scoped_token("human", "owner", "tab-2", 101)
+        .unwrap();
+    let (a1_meta, a1_tok) = store
+        .issue_scoped_token("agent", "worker-1", "w1", 102)
+        .unwrap();
+    let (_, a2_tok) = store
+        .issue_scoped_token("agent", "worker-2", "w2", 103)
+        .unwrap();
+
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+
+    // 1. Ticket is single-use: first use succeeds (200), second use fails (401).
+    let (st, t1) = req_json(&app, "POST", "/api/events/ticket", Some(&a1_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{t1}");
+    let ticket1 = t1["ticket"].as_str().unwrap().to_string();
+    let (st_use1, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_use1, StatusCode::OK);
+    let (st_use2, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_use2,
+        StatusCode::UNAUTHORIZED,
+        "PB-B04: event ticket must be single-use"
+    );
+
+    // 2. Revoking token a1 immediately purges a1's unused tickets without touching a2's ticket.
+    let (st, t_a1) = req_json(&app, "POST", "/api/events/ticket", Some(&a1_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_a1 = t_a1["ticket"].as_str().unwrap().to_string();
+    let (st, t_a2) = req_json(&app, "POST", "/api/events/ticket", Some(&a2_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_a2 = t_a2["ticket"].as_str().unwrap().to_string();
+
+    let (st, _) = req_json(
+        &app,
+        "DELETE",
+        &format!("/api/tokens/{}", a1_meta.id),
+        Some(&h1_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket_a1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "PB-B04: revoked token's event ticket must be purged immediately"
+    );
+    let (st, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket_a2}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unrelated token's ticket must stay valid");
+
+    // 3. Logout purges the logged-out token's unused tickets.
+    let (st, t_a2_logout) = req_json(&app, "POST", "/api/events/ticket", Some(&a2_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_a2_logout = t_a2_logout["ticket"].as_str().unwrap().to_string();
+    let (st, _) = req_json(&app, "POST", "/api/auth/logout", Some(&a2_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket_a2_logout}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "PB-B04: logged-out token's event ticket must be purged"
+    );
+
+    // 4. Password rotation revokes h1 and purges h1's unused ticket while keeping h2's ticket valid.
+    let _ = h1_meta;
+    let (st, t_h1) = req_json(&app, "POST", "/api/events/ticket", Some(&h1_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_h1 = t_h1["ticket"].as_str().unwrap().to_string();
+    let (st, t_h2) = req_json(&app, "POST", "/api/events/ticket", Some(&h2_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_h2 = t_h2["ticket"].as_str().unwrap().to_string();
+
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&h2_tok),
+        Some(json!({
+            "current_password": "ticket-test-pw",
+            "new_password": "rotated-ticket-pw-2"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket_h1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "PB-B04: password rotation must purge revoked human session's event tickets"
+    );
+    let (st, _) = req_json(
+        &app,
+        "GET",
+        &format!("/api/events/replay?since=0&ticket={ticket_h2}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn pb_b05_artifact_search_caps_query_maps_fts5_to_400_and_skips_private_for_public() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Create a private artifact only.
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&human),
+        Some(json!({
+            "title": "Private Notes",
+            "kind": "markdown",
+            "body": "secretzebra internal planning",
+            "private": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. Overlong query (> 256 bytes) returns 400 Bad Request.
+    let long_q = "a".repeat(300);
+    let (st, v) = req_json(
+        &app,
+        "GET",
+        &format!("/api/artifacts?q={long_q}"),
+        Some(&human),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "PB-B05: overlong q must return 400, got {st}: {v}"
+    );
+
+    // 2. Malformed FTS5 syntax returns 400 Bad Request (NEVER 500) for both public and auth callers.
+    for bad_q in ["%22unterminated", "AND%20OR%20NOT", "foo%3Abar%3Abaz", "((("] {
+        for tok in [None, Some(human.as_str())] {
+            let (st, v) = req_json(
+                &app,
+                "GET",
+                &format!("/api/artifacts?q={bad_q}"),
+                tok,
+                None,
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "PB-B05: malformed FTS5 query `{bad_q}` must return 400, got {st}: {v}"
+            );
+        }
+    }
+
+    // 3. Unauthenticated search returns empty hits when only private artifacts exist.
+    let (st, v) = req_json(&app, "GET", "/api/artifacts?q=secretzebra", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["hits"], json!([]));
+
+    // 4. Authenticated search still finds the private artifact.
+    let (st, v) = req_json(
+        &app,
+        "GET",
+        "/api/artifacts?q=secretzebra",
+        Some(&human),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["hits"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pb_b06_publish_scanner_blocks_all_five_evasions() {
+    use postbox_artifacts::scanner::{FindingTier, PublishPolicy, PublishScanner, ScanDecision};
+
+    let scanner = PublishScanner::new(&[]).unwrap();
+
+    // Evasion 2: NUL byte in first 8 KiB of text-typed file must NOT downgrade to Binary.
+    let nul_html = b"\x00<html><body>db_password = \"Sup3rS3cretValue99\" host 192.168.1.10</body></html>";
+    let scan_nul = scanner.scan_file("index.html", nul_html);
+    assert!(
+        scan_nul
+            .findings
+            .iter()
+            .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+        "PB-B06(2): NUL byte in text-typed file must not bypass secret-assignment: {:?}",
+        scan_nul.findings
+    );
+    assert!(
+        scan_nul
+            .findings
+            .iter()
+            .any(|f| f.tier == FindingTier::PrivateInfra && f.rule == "outside-reference"),
+        "PB-B06(2): NUL byte in text-typed file must not bypass PrivateInfra: {:?}",
+        scan_nul.findings
+    );
+
+    // Evasion 3: reads_a_value must NOT suppress literal secrets in function calls without digits.
+    for bypass in [
+        "password = decode(\"correct-horse-battery\")",
+        "api_key = atob(\"SuperSecretAllLetters\")",
+        "client_secret = Buffer.from(\"my-super-secret-passphrase\")",
+    ] {
+        let dec = scanner.evaluate(bypass, PublishPolicy::default());
+        assert!(
+            matches!(dec, ScanDecision::Refuse { ref findings } if findings.iter().any(|f| f.tier == FindingTier::Secret)),
+            "PB-B06(3): reads_a_value must not suppress `{bypass}`, got {dec:?}"
+        );
+    }
+
+    // Evasion 1, 4, 5 via full HTTP API with blob store on disk.
+    let hub = crate::file_support::Hub::new();
+    let app = hub.app.clone();
+    let human = hub.human.clone();
+
+    // Evasion 1: secret placed past 2 MiB in a text file must be caught and refused (422).
+    let mut big_text = vec![b'a'; 2 * 1024 * 1024 + 128];
+    big_text.extend_from_slice(b"\ndb_password = \"Sup3rS3cretPast2MiB\"\n");
+    let big_reply = hub.try_publish(&[("notes.txt", &big_text)], json!({})).await;
+    assert_eq!(
+        big_reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PB-B06(1): secret past 2 MiB must be refused (422), got {}: {}",
+        big_reply.status,
+        big_reply.json()
+    );
+
+    // Evasion 4: JSON payload with secret key/value or escaped quotes must be scanned unescaped.
+    let (st_json_kv, v_json_kv) = req_json(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&human),
+        Some(json!({
+            "title": "Dashboard config",
+            "kind": "dashboard",
+            "payload": {
+                "metrics": [
+                    { "label": "db_password", "value": "ok" }
+                ],
+                "db_password": "Sup3rS3cretValue99"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_json_kv,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PB-B06(4): JSON key/value secret must be refused (422), got {st_json_kv}: {v_json_kv}"
+    );
+
+    let (st_json_esc, v_json_esc) = req_json(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&human),
+        Some(json!({
+            "title": "Form with escaped quote secret",
+            "kind": "form",
+            "payload": {
+                "fields": [{
+                    "type": "text",
+                    "id": "note",
+                    "label": "api_key = \"Sup3rS3cretEscaped99\""
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_json_esc,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PB-B06(4): JSON escaped-quote secret must be refused (422), got {st_json_esc}: {v_json_esc}"
+    );
+
+    // Evasion 5: Comment anchor_target must be bounded and scanned for secrets/infra.
+    let (st_ok, created) = req_json(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&human),
+        Some(json!({
+            "title": "Clean Public Doc",
+            "kind": "markdown",
+            "body": "Hello world",
+            "private": false
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED);
+    let aid = created["artifact"]["id"].as_str().unwrap().to_string();
+
+    let synth_tok = format!("{}_{}", "pbx", "1a2b3c4d".repeat(4));
+    let (st_sec, v_sec) = req_json(
+        &app,
+        "POST",
+        &format!("/api/artifacts/{aid}/comments"),
+        Some(&human),
+        Some(json!({
+            "anchor_kind": "artifact",
+            "anchor_target": format!("sec:{synth_tok}"),
+            "body": "looks good"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_sec,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PB-B06(5): secret in anchor_target must be refused (422), got {st_sec}: {v_sec}"
+    );
+
+    let (st_long, v_long) = req_json(
+        &app,
+        "POST",
+        &format!("/api/artifacts/{aid}/comments"),
+        Some(&human),
+        Some(json!({
+            "anchor_kind": "artifact",
+            "anchor_target": "x".repeat(600),
+            "body": "looks good"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_long,
+        StatusCode::BAD_REQUEST,
+        "PB-B06(5): oversized anchor_target must be rejected (400), got {st_long}: {v_long}"
+    );
+}
+
+#[tokio::test]
+async fn pb_b07_unix_socket_enforces_0700_dir_0600_mode_and_hardened_service_unit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_dir = dir.path().join("run");
+    let sock_path = sock_dir.join("local.sock");
+    let store = Store::open_in_memory(Config::default()).unwrap();
+    let state = AppState::new(store);
+    let sp = sock_path.clone();
+    let srv = tokio::spawn(async move {
+        let _ = postbox_server::serve_unix_socket(state, sp).await;
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let resp = loop {
+        match postbox_server::unix_rpc_call(
+            &sock_path,
+            &postbox_core::rpc::RpcRequest::ListPeers,
+        )
+        .await
+        {
+            Ok(resp) => break resp,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::task::yield_now().await;
+            }
+            Err(err) => panic!("unix socket did not accept RPC in time: {err}"),
+        }
+    };
+    assert!(matches!(resp, postbox_core::rpc::RpcResponse::Ok { .. }));
+
+    let dir_mode = std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+    let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "PB-B07: socket dir must be 0700, got {:o}", dir_mode);
+    assert_eq!(sock_mode, 0o600, "PB-B07: local.sock must be 0600, got {:o}", sock_mode);
+    srv.abort();
+
+    // Verify hardened systemd service example.
+    let svc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/postbox.service.example");
+    let svc = std::fs::read_to_string(&svc_path).unwrap();
+    assert!(svc.contains("--mode hub"), "PB-B07: postbox.service.example must pass --mode hub");
+    assert!(svc.contains("StateDirectoryMode=0700"), "PB-B07: postbox.service.example must set StateDirectoryMode=0700");
+    assert!(svc.contains("UMask=0077"), "PB-B07: postbox.service.example must set UMask=0077");
+}
+
+#[tokio::test]
+async fn pb_w01_pdf_csp_keeps_sandbox_and_redirects_embed_iframe_and_html_accept() {
+    let hub = crate::file_support::Hub::new();
+    let app = hub.app.clone();
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF";
+    let created = hub.publish(&[("spec.pdf", pdf_bytes)], json!({})).await;
+    let url = format!("{}spec.pdf", crate::file_support::base(&created));
+
+    // 1. iframe, object, embed, document, and HTML-accepting plain HTTP navigations all redirect (303).
+    for (label, hdrs) in [
+        ("iframe", vec![("sec-fetch-dest", "iframe")]),
+        ("object", vec![("sec-fetch-dest", "object")]),
+        ("embed", vec![("sec-fetch-dest", "embed")]),
+        ("plain-http-html-accept", vec![("accept", "text/html,application/xhtml+xml")]),
+    ] {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(&url)
+            .header("host", "hub.example");
+        for (k, v) in hdrs {
+            req = req.header(k, v);
+        }
+        let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SEE_OTHER,
+            "PB-W01 ({label}): must redirect to sandboxed PDF viewer"
+        );
+    }
+
+    // 2. Direct fetch (`Sec-Fetch-Dest: empty`) and Range requests keep `sandbox; default-src 'none'` CSP.
+    for (label, hdrs) in [
+        ("fetch-empty", vec![("sec-fetch-dest", "empty")]),
+        ("range-fetch", vec![("range", "bytes=0-7")]),
+    ] {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri(&url)
+            .header("host", "hub.example");
+        for (k, v) in hdrs {
+            req = req.header(k, v);
+        }
+        let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert!(resp.status().is_success(), "{label}: {}", resp.status());
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            csp,
+            "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors http://hub.example",
+            "PB-W01 ({label}): PDF response must enforce strict sandbox CSP, got `{csp}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pb_b08_login_rate_limiter_fails_closed_without_peer_ip_and_uses_rightmost_valid_ip() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    store.set_password("rate-limit-pw", 100).unwrap();
+    let app = router(AppState::new_with_config(store, ServerMode::Hub, None));
+
+    // 1. When ConnectInfo (peer_ip) is absent (None), X-Forwarded-For MUST NOT be trusted.
+    for i in 1..=5 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .body(Body::from(json!({ "password": "wrong" }).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let req6 = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "198.51.100.99")
+        .body(Body::from(json!({ "password": "rate-limit-pw" }).to_string()))
+        .unwrap();
+    let resp6 = app.clone().oneshot(req6).await.unwrap();
+    assert_eq!(
+        resp6.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "PB-B08: None peer_ip must not trust rotating X-Forwarded-For"
+    );
+
+    // 2. With loopback peer_ip, multiple X-Forwarded-For headers + non-IP values use rightmost valid IpAddr.
+    let loopback = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678)));
+    for i in 1..=5 {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .header("x-forwarded-for", "203.0.113.77, not-an-ip")
+            .body(Body::from(json!({ "password": "wrong" }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(loopback);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let mut blocked = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "198.51.100.200")
+        .header("x-forwarded-for", "203.0.113.77, garbage-value")
+        .body(Body::from(json!({ "password": "rate-limit-pw" }).to_string()))
+        .unwrap();
+    blocked.extensions_mut().insert(loopback);
+    let resp_blocked = app.clone().oneshot(blocked).await.unwrap();
+    assert_eq!(
+        resp_blocked.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "PB-B08: rightmost valid IpAddr across get_all(x-forwarded-for) must be rate-limited"
+    );
+}
+
+#[tokio::test]
+async fn pb_w04_export_and_card_send_security_headers_and_no_nested_doctype() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    let (st, created) = req_json(
+        &app,
+        "POST",
+        "/api/artifacts",
+        Some(&human),
+        Some(json!({
+            "title": "Card Export Test",
+            "kind": "card",
+            "body": "Summary description",
+            "private": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let aid = created["artifact"]["id"].as_str().unwrap().to_string();
+
+    // 1. export_artifact sends nosniff, X-Frame-Options, Referrer-Policy, strict CSP, and single DOCTYPE.
+    let exp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/artifacts/{aid}/export"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+    assert_eq!(
+        exp_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        exp_resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        exp_resp.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert!(
+        exp_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("default-src 'none'")),
+        "PB-W04: export_artifact must send strict HTTP CSP"
+    );
+    let exp_bytes = axum::body::to_bytes(exp_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let exp_html = String::from_utf8_lossy(&exp_bytes);
+    assert_eq!(
+        exp_html.to_ascii_lowercase().matches("<!doctype html>").count(),
+        1,
+        "PB-W04: export_offline_html must never nest <!DOCTYPE html>: {exp_html}"
+    );
+
+    // 2. get_card (svg and html) sends nosniff, X-Frame-Options, Referrer-Policy, and strict CSP.
+    for fmt in ["svg", "html"] {
+        let card_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/artifacts/{aid}/card?format={fmt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(card_resp.status(), StatusCode::OK, "format={fmt}");
+        assert_eq!(
+            card_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "PB-W04: card format={fmt} missing nosniff"
+        );
+        assert_eq!(
+            card_resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "PB-W04: card format={fmt} missing X-Frame-Options"
+        );
+        assert_eq!(
+            card_resp.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "PB-W04: card format={fmt} missing Referrer-Policy"
+        );
+        assert!(
+            card_resp
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|c| c.contains("default-src 'none'") && c.contains("sandbox")),
+            "PB-W04: card format={fmt} missing strict sandbox CSP"
+        );
+    }
+}

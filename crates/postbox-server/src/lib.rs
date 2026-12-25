@@ -277,7 +277,17 @@ impl AppState {
         });
         let federation = federation::FederationState::new();
         let token_cache = federation.token_cache();
-        store.on_token_revoked(move || token_cache.invalidate_all());
+        let event_tickets = federation.event_tickets_handle();
+        store.on_token_revoked_ids(move |revoked_ids| {
+            token_cache.invalidate_all();
+            if let Ok(mut tickets) = event_tickets.lock() {
+                if revoked_ids.is_empty() {
+                    tickets.clear();
+                } else {
+                    tickets.retain(|_, rec| !revoked_ids.contains(&rec.token_id));
+                }
+            }
+        });
         let read_pool = match store.open_read_pool(postbox_store::DEFAULT_READ_POOL_SIZE) {
             Ok(Some(pool)) => Some(Arc::new(pool)),
             Ok(None) => None,
@@ -1699,19 +1709,50 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 /// Serve local line-delimited JSON RPC over a Unix domain socket (`<5 ms` IPC).
+/// Enforces `0o700` parent directory, `0o600` socket permissions, and `SO_PEERCRED` UID matching
+/// the daemon's own effective UID (PB-B07).
 pub async fn serve_unix_socket(
     state: Arc<AppState>,
     sock_path: PathBuf,
 ) -> std::io::Result<()> {
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
-    if let Some(parent) = sock_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let listener = UnixListener::bind(&sock_path)?;
+    #[cfg(unix)]
+    let expected_uid: u32 = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::metadata(&sock_path)?.uid()
+    };
     loop {
         let (stream, _) = listener.accept().await?;
+        #[cfg(unix)]
+        {
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == expected_uid => {}
+                Ok(cred) => {
+                    tracing::warn!(
+                        peer_uid = cred.uid(),
+                        expected_uid,
+                        "rejecting local.sock connection from foreign UID"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to read SO_PEERCRED on local.sock; rejecting");
+                    continue;
+                }
+            }
+        }
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             let _ = handle_unix_conn(st, stream).await;

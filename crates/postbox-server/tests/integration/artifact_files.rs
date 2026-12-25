@@ -208,7 +208,7 @@ async fn policy_uses_the_validated_host_of_the_request() {
     assert!(!reply.header("content-security-policy").contains("script-src *"));
     let pdf = hub.publish(&[("d.pdf", b"%PDF-1.7")], json!({})).await;
     let reply = hub.open(&format!("{}d.pdf", base(&pdf)), &[]).await;
-    assert!(reply.header("content-security-policy").starts_with("default-src "));
+    assert!(reply.header("content-security-policy").starts_with("sandbox; default-src 'none'; "));
     assert_eq!(reply.header("content-type"), "application/pdf");
 }
 
@@ -486,20 +486,27 @@ async fn a_pdf_opened_as_a_document_goes_to_the_sandboxed_viewer() {
         let reply = hub.open(uri, &[document]).await;
         assert_eq!((reply.status, reply.header("location")), (StatusCode::SEE_OTHER, target.as_str()), "{uri}");
         assert_eq!((reply.header("cache-control"), reply.bytes.len()), ("no-store", 0));
-        assert_eq!(reply.header("vary"), "Sec-Fetch-Dest");
+        assert_eq!(reply.header("vary"), "Sec-Fetch-Dest, Accept");
     }
     let viewer = hub.open(&target, &[document]).await;
     assert_eq!(viewer.status, StatusCode::OK);
     assert!(viewer.header("content-security-policy").starts_with("sandbox "));
 
+    // PB-W01: iframe, embed, and object also redirect to the sandboxed PDF viewer.
+    for dest in ["iframe", "embed", "object"] {
+        let reply = hub.open(&url, &[("sec-fetch-dest", dest)]).await;
+        assert_eq!((reply.status, reply.header("location")), (StatusCode::SEE_OTHER, target.as_str()), "{dest}");
+    }
+
     for headers in [
-        vec![], vec![("sec-fetch-dest", "empty")], vec![("sec-fetch-dest", "iframe")],
-        vec![("sec-fetch-dest", "embed")], vec![("sec-fetch-dest", "image")],
+        vec![], vec![("sec-fetch-dest", "empty")],
+        vec![("sec-fetch-dest", "image")],
         vec![document, ("range", "bytes=0-3")],
     ] {
         let reply = hub.open(&url, &headers).await;
         assert!(reply.status.is_success(), "{headers:?}");
-        assert_eq!((reply.header("content-type"), reply.header("vary")), ("application/pdf", "Sec-Fetch-Dest"));
+        assert_eq!((reply.header("content-type"), reply.header("vary")), ("application/pdf", "Sec-Fetch-Dest, Accept"));
+        assert!(reply.header("content-security-policy").starts_with("sandbox; default-src 'none'; "));
     }
     let saved = hub.open(&format!("{url}?download=1"), &[document]).await;
     assert_eq!((saved.status, saved.bytes.as_slice()), (StatusCode::OK, b"%PDF-1.7".as_slice()));

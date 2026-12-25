@@ -307,27 +307,29 @@ pub async fn auth_scope_middleware(
     Ok(resp)
 }
 
-/// `POST /api/events/ticket`: mint a short-lived ticket for browser `EventSource` on `/api/events` and `/api/wait`.
+/// `POST /api/events/ticket`: mint a short-lived single-use ticket for browser `EventSource` on `/api/events` and `/api/wait`.
 pub(super) async fn mint_event_ticket(
     State(state): State<Arc<AppState>>,
-    CachedAuth(cached): CachedAuth,
+    CachedAuth(_cached): CachedAuth,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let auth = state
+    let tok = state
         .federation
-        .resolve_auth_with(&state.store, &headers, cached.as_ref())
-        .map_err(|s| (s, "unauthorized".into()))?;
+        .resolve_token(&state.store, &headers)
+        .map_err(|s| (s, "unauthorized".into()))?
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "bearer token required".into()))?;
     let AuthContext::Scoped {
         scope,
         principal_id,
-    } = auth
+    } = super::state::FederationState::auth_context_from_token(tok.clone())
+        .map_err(|s| (s, "unauthorized".into()))?
     else {
         return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
     };
     let now = now_secs();
     let (ticket, expires_at) = state
         .federation
-        .mint_event_ticket(scope, principal_id, now)
+        .mint_event_ticket(tok.id, scope, principal_id, now)
         .map_err(|s| (s, "failed to mint event ticket".into()))?;
     Ok(Json(serde_json::json!({
         "ticket": ticket,

@@ -325,6 +325,59 @@ fn write_artifact_rows(
     Ok(())
 }
 
+fn validate_fts5_query_basic(query: &str) -> Result<(), ArtifactStoreError> {
+    let mut in_quotes = false;
+    let mut paren_depth: i32 = 0;
+    for ch in query.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => paren_depth += 1,
+            ')' if !in_quotes => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(ArtifactError::Validation("invalid search query".into()).into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || paren_depth != 0 {
+        return Err(ArtifactError::Validation("invalid search query".into()).into());
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let is_op = |t: &str| matches!(t, "AND" | "OR" | "NOT");
+    if tokens.first().is_some_and(|t| is_op(t)) || tokens.last().is_some_and(|t| is_op(t)) {
+        return Err(ArtifactError::Validation("invalid search query".into()).into());
+    }
+    if tokens.windows(2).any(|w| is_op(w[0]) && is_op(w[1])) {
+        return Err(ArtifactError::Validation("invalid search query".into()).into());
+    }
+    // Reject unknown FTS5 column prefixes (only `title` and `body` are valid unquoted prefixes).
+    for tok in &tokens {
+        if !tok.starts_with('"')
+            && let Some((col, rest)) = tok.split_once(':')
+            && (!matches!(col, "title" | "body") || rest.contains(':'))
+        {
+            return Err(ArtifactError::Validation("invalid search query".into()).into());
+        }
+    }
+    Ok(())
+}
+
+fn map_artifact_fts5_err(err: rusqlite::Error) -> ArtifactStoreError {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("fts5:")
+        || msg.contains("unterminated string")
+        || msg.contains("no such column")
+        || msg.contains("unknown special query")
+        || msg.contains("malformed match expression")
+    {
+        ArtifactError::Validation("invalid search query".into()).into()
+    } else {
+        ArtifactStoreError::Sql(err)
+    }
+}
+
 impl Store {
     /// Publish a new artifact (rev 1) or append an immutable revision (rev N+1).
     pub fn publish_artifact(
@@ -534,6 +587,47 @@ impl Store {
         include_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactSearchHit>, ArtifactStoreError> {
+        const MAX_QUERY_BYTES: usize = 256;
+        const MAX_QUERY_TOKENS: usize = 16;
+
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_QUERY_BYTES {
+            return Err(ArtifactError::Validation(format!(
+                "search query must be 1..={MAX_QUERY_BYTES} bytes"
+            ))
+            .into());
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() > MAX_QUERY_TOKENS {
+            return Err(ArtifactError::Validation(format!(
+                "search query may contain at most {MAX_QUERY_TOKENS} terms"
+            ))
+            .into());
+        }
+        if tokens.iter().any(|t| *t == "*" || t.starts_with('*')) {
+            return Err(
+                ArtifactError::Validation("leading or bare wildcard queries are not allowed".into())
+                    .into(),
+            );
+        }
+
+        // Validate FTS5 syntax strictly before any public-row short-circuit so malformed queries
+        // always return 400 (never 500 or silent empty 200) without scanning private rows.
+        validate_fts5_query_basic(trimmed)?;
+
+        // PB-B05: Short-circuit unauthenticated searches when zero public artifacts exist
+        // so anonymous callers cannot trigger full FTS5 scans across private rows.
+        if !include_private {
+            let has_public: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE trashed_at IS NULL AND private = 0 LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_public {
+                return Ok(Vec::new());
+            }
+        }
+
         let lim = limit.clamp(1, 100) as i64;
         let kind_sql = effective_kind_sql("a");
         let sql = if include_private {
@@ -559,8 +653,8 @@ impl Store {
              LIMIT ?2")
         };
         let mut stmt = self.conn.prepare(&sql)?;
-        let hits = stmt
-            .query_map(params![query, lim], |r| {
+        let rows = stmt
+            .query_map(params![trimmed, lim], |r| {
                 let kind_raw: String = r.get(2)?;
                 let kind =
                     ArtifactKind::parse(&kind_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -571,8 +665,12 @@ impl Store {
                     source_kind: r.get(3)?,
                     snippet: r.get(4)?,
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            })
+            .map_err(map_artifact_fts5_err)?;
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row.map_err(map_artifact_fts5_err)?);
+        }
         Ok(hits)
     }
 
