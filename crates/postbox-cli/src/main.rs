@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use postbox_core::rpc::RpcRequest;
-use postbox_core::{Config, Target, ThreadState};
+use postbox_core::{Config, Target};
 use postbox_server::events::ResponseEventKind;
 use postbox_server::federation::TokenScope;
 use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState, ServerMode};

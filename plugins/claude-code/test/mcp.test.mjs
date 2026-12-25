@@ -13,6 +13,7 @@ import {
   detectHarness,
   detectModel,
   ensurePostboxConnection,
+  httpJsonRequest,
   stopManagedDaemon,
   transitionDaemonState,
 } from "../mcp/daemon.mjs";
@@ -2247,4 +2248,93 @@ test("formatEventSummary names a peer by handle and quotes its live label", () =
   assert.match(formatEventSummary(base), /^Message from dev-33: hi/);
   const reply = { seq: 10, kind: "ask_replied", ask_id: "a1", from: "q@op", from_handle: "dev-5", from_label: "quant-scout", reply: "ok" };
   assert.match(formatEventSummary(reply), /^Ask a1 replied by dev-5 \(label "quant-scout"\)/);
+});
+
+test("T7: httpJsonRequest reuses keep-alive sockets, never retries 502/503 POST, and caches ensureConn/detectModel", async (t) => {
+  let tcpConnections = 0;
+  let post502Attempts = 0;
+  let authRejectOnce = false;
+  let ensureCalls = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/send-502") {
+      post502Attempts += 1;
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream bad gateway" }));
+      return;
+    }
+    if (req.url === "/api/threads") {
+      if (authRejectOnce) {
+        authRejectOnce = false;
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "token rotated" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  server.on("connection", () => {
+    tcpConnections += 1;
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(() => server.close());
+
+  // 1. Three sequential requests reuse a single keep-alive socket.
+  for (let i = 0; i < 3; i += 1) {
+    const resp = await httpJsonRequest({ baseUrl, method: "GET", routePath: "/healthz" });
+    assert.equal(resp.status, 200);
+  }
+  assert.equal(tcpConnections, 1, `expected 1 keep-alive TCP connection, saw ${tcpConnections}`);
+
+  // 2. Non-idempotent POST returning 502 must NEVER be retried.
+  await assert.rejects(
+    () =>
+      httpJsonRequest({
+        baseUrl,
+        method: "POST",
+        routePath: "/api/send-502",
+        body: { from: "a", to: "b", text: "once" },
+      }),
+    (err) => err?.status === 502,
+  );
+  assert.equal(post502Attempts, 1, "POST 502 must not retry");
+
+  // 3. ensureConn caches connection across tool calls and invalidates on 401.
+  const handler = createMcpRequestHandler({
+    autoRegister: false,
+    ensureConnection: () => {
+      ensureCalls += 1;
+      return { serverUrl: baseUrl, token: `tok-${ensureCalls}` };
+    },
+  });
+  const t1 = await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t1.result.isError, undefined);
+  const t2 = await handler({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t2.result.isError, undefined);
+  assert.equal(ensureCalls, 1, "ensureConnection must be cached across successful tool calls");
+
+  authRejectOnce = true;
+  const t3 = await handler({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t3.result.isError, true);
+  const t4 = await handler({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(t4.result.isError, undefined);
+  assert.equal(ensureCalls, 2, "401 error must invalidate cached ensureConn");
+
+  // 4. detectModel caches by mtime/size and refreshes when settings.json changes.
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-t7-model-"));
+  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
+  const claudeDir = path.join(tmpHome, ".claude");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const settingsPath = path.join(claudeDir, "settings.json");
+  fs.writeFileSync(settingsPath, JSON.stringify({ model: "claude-sonnet-4-6" }), "utf8");
+  assert.equal(detectModel({ env: {}, homedir: tmpHome, harness: "claude-code" }), "claude-sonnet-4-6");
+  assert.equal(detectModel({ env: {}, homedir: tmpHome, harness: "claude-code" }), "claude-sonnet-4-6");
+  fs.writeFileSync(settingsPath, JSON.stringify({ model: "claude-opus-4-7-updated" }), "utf8");
+  assert.equal(detectModel({ env: {}, homedir: tmpHome, harness: "claude-code" }), "claude-opus-4-7-updated");
 });

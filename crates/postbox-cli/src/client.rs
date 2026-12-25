@@ -1,19 +1,21 @@
 //! HTTP API client, duration parsing, URL encoding, and local auth storage for `postbox-cli`.
 
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use postbox_server::federation::{http_request_with_headers, HttpClientError, HttpResponse};
+use postbox_server::federation::{HttpResponse, MAX_HTTP_RESPONSE_BYTES};
 use postbox_store::sanitize_agent_display_name;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command as TokioCommand;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:7740";
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Closed error classification for CLI HTTP/HTTPS requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,52 +38,85 @@ impl fmt::Display for RequestError {
     }
 }
 
-/// Return true when a `curl` exit code represents a transient network/proxy/server error.
-pub fn curl_exit_code_is_transient(code: Option<i32>) -> bool {
-    matches!(code, Some(6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92))
+fn shared_http_client() -> Result<&'static reqwest::Client, RequestError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()
+                .map_err(|e| format!("failed to initialize HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| RequestError::InvalidRequest(e.clone()))
 }
 
-fn validate_https_url(url: &str) -> Result<(), String> {
-    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\') {
-        return Err("server URL contains disallowed characters for HTTPS transport".into());
+fn validate_http_or_https_url(url: &str) -> Result<reqwest::Url, String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("server URL contains disallowed whitespace or control characters".into());
     }
-    let Some(rest) = url.strip_prefix("https://") else {
-        return Ok(());
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("invalid HTTPS URL: empty host".into());
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("unsupported URL scheme `{}`", parsed.scheme()));
     }
-    if authority.starts_with('[') {
-        let Some(close) = authority.find(']') else {
-            return Err("invalid HTTPS URL: unclosed IPv6 host".into());
-        };
-        if close == 1 {
-            return Err("invalid HTTPS URL: empty IPv6 host".into());
-        }
-        let after = &authority[close + 1..];
-        if let Some(port_str) = after.strip_prefix(':') {
-            let port = port_str
-                .parse::<u16>()
-                .map_err(|_| "invalid HTTPS URL: invalid port".to_string())?;
-            if port == 0 {
-                return Err("invalid HTTPS URL: port must be greater than zero".into());
-            }
-        } else if !after.is_empty() {
-            return Err("invalid HTTPS URL: malformed authority".into());
-        }
-    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
-        if host.is_empty() {
-            return Err("invalid HTTPS URL: empty host".into());
-        }
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| "invalid HTTPS URL: invalid port".to_string())?;
-        if port == 0 {
-            return Err("invalid HTTPS URL: port must be greater than zero".into());
-        }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("invalid URL: empty host".into());
     }
-    Ok(())
+    if parsed.port() == Some(0) {
+        return Err("invalid URL: port must be greater than zero".into());
+    }
+    Ok(parsed)
+}
+
+fn is_permanent_tls_error(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = cur {
+        let lower = source.to_string().to_ascii_lowercase();
+        if lower.contains("invalid peer certificate")
+            || lower.contains("unknown issuer")
+            || lower.contains("unknownissuer")
+            || lower.contains("bad certificate")
+            || lower.contains("badcertificate")
+            || lower.contains("certificate verify failed")
+            || lower.contains("not valid for name")
+            || lower.contains("invalid dns name")
+            || lower.contains("expired certificate")
+            || lower.contains("self signed")
+            || lower.contains("self-signed")
+            || lower.contains("corruptmessage")
+            || lower.contains("corrupt message")
+            || lower.contains("invalid contenttype")
+            || lower.contains("invalid message")
+            || lower.contains("wrong version number")
+            || lower.contains("unsupported protocol")
+            || lower.contains("protocol version")
+            || lower.contains("received fatal alert")
+            || lower.contains("handshake failure")
+            || lower.contains("invalid record")
+            || lower.contains("received corrupt message")
+        {
+            return true;
+        }
+        cur = source.source();
+    }
+    false
+}
+
+fn classify_reqwest_error(method: &str, url: &str, err: reqwest::Error) -> RequestError {
+    let msg = format!("{method} {url} failed: {err}");
+    if err.is_builder() {
+        RequestError::InvalidRequest(msg)
+    } else if err.is_timeout() {
+        RequestError::TransientTransport(msg)
+    } else if is_permanent_tls_error(&err) {
+        RequestError::PermanentTransport(msg)
+    } else {
+        RequestError::TransientTransport(msg)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -209,71 +244,22 @@ pub fn parse_duration_secs(spec: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("duration `{spec}` overflows u64"))
 }
 
-fn validate_curl_header_value(val: &str, field: &str) -> Result<(), String> {
-    if val.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
-        return Err(format!("{field} contains disallowed characters for HTTPS transport"));
-    }
-    Ok(())
-}
-
-fn validate_http_method(method: &str) -> Result<(), String> {
+fn validate_http_method(method: &str) -> Result<reqwest::Method, String> {
     if method.is_empty()
         || method.len() > 16
         || !method.bytes().all(|b| b.is_ascii_uppercase())
     {
         return Err(format!("invalid HTTP method `{method}`"));
     }
-    Ok(())
+    reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| format!("invalid HTTP method `{method}`"))
 }
 
-fn escape_curl_config_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 8);
-    for ch in val.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn build_curl_stdin_config(
-    method: &str,
-    url: &str,
-    token: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    body_json: Option<&str>,
-) -> Result<String, String> {
-    validate_http_method(method)?;
-    validate_https_url(url)?;
-    validate_curl_header_value(url, "server URL")?;
-    if let Some(tok) = token {
-        validate_curl_header_value(tok, "bearer token")?;
-    }
-    let mut cfg = format!("url = \"{url}\"\nrequest = \"{method}\"\n");
-    if let Some(tok) = token {
-        cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
-    }
-    for (k, v) in extra_headers {
-        validate_curl_header_value(k, "header name")?;
-        validate_curl_header_value(v, "header value")?;
-        cfg.push_str(&format!("header = \"{k}: {v}\"\n"));
-    }
-    if let Some(payload) = body_json {
-        cfg.push_str("header = \"Content-Type: application/json\"\n");
-        let escaped = escape_curl_config_value(payload);
-        cfg.push_str(&format!("data-raw = \"{escaped}\"\n"));
-    }
-    Ok(cfg)
-}
-
-/// Perform an HTTP or HTTPS JSON request.
-/// Uses the built-in pure-Rust HTTP/1.1 client for `http://`, and invokes `curl` via stdin config
-/// (so bearer tokens and JSON request bodies never appear in process arguments) for `https://`.
+/// Perform an HTTP or HTTPS JSON request using a shared pooled `reqwest::Client`.
+///
+/// Uses TLS 1.2+ with `rustls-tls-native-roots` (honoring `SSL_CERT_FILE` / `SSL_CERT_DIR`
+/// instead of `CURL_CA_BUNDLE`), disables automatic redirects, reuses keep-alive connections
+/// across slices and acks, and caps response bodies at [`MAX_HTTP_RESPONSE_BYTES`].
 pub async fn http_or_https_request(
     method: &str,
     url: &str,
@@ -299,6 +285,9 @@ pub async fn http_or_https_request_with_headers(
 }
 
 /// Perform an HTTP or HTTPS JSON request returning a classified [`RequestError`].
+///
+/// TLS verification uses native system roots via `rustls-tls-native-roots` (`SSL_CERT_FILE` /
+/// `SSL_CERT_DIR`); `CURL_CA_BUNDLE` is not used because requests do not fork `curl`.
 pub async fn http_or_https_request_typed(
     method: &str,
     url: &str,
@@ -307,105 +296,74 @@ pub async fn http_or_https_request_typed(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<HttpResponse, RequestError> {
-    if !url.starts_with("https://") {
-        return http_request_with_headers(method, url, token, extra_headers, body, timeout)
-            .await
-            .map_err(|e| match e {
-                HttpClientError::InvalidUrl(msg) => {
-                    RequestError::InvalidRequest(format!("{method} {url} failed: invalid URL: {msg}"))
-                }
-                HttpClientError::Timeout => {
-                    RequestError::TransientTransport(format!("{method} {url} failed: request timed out"))
-                }
-                HttpClientError::Io(io_err) => {
-                    RequestError::TransientTransport(format!("{method} {url} failed: I/O error: {io_err}"))
-                }
-                HttpClientError::MalformedResponse(msg) => RequestError::TransientTransport(format!(
-                    "{method} {url} failed: malformed HTTP response: {msg}"
-                )),
-            });
+    let req_method = validate_http_method(method).map_err(RequestError::InvalidRequest)?;
+    let parsed_url = validate_http_or_https_url(url).map_err(RequestError::InvalidRequest)?;
+    let client = shared_http_client()?;
+
+    let mut builder = client.request(req_method, parsed_url).timeout(timeout);
+    if let Some(tok) = token {
+        let auth_val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+            RequestError::InvalidRequest("bearer token contains disallowed header characters".into())
+        })?;
+        builder = builder.header(reqwest::header::AUTHORIZATION, auth_val);
+    }
+    for (k, v) in extra_headers {
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+            RequestError::InvalidRequest(format!("invalid header name `{k}`"))
+        })?;
+        let val = HeaderValue::from_str(v).map_err(|_| {
+            RequestError::InvalidRequest(format!("invalid header value for `{k}`"))
+        })?;
+        builder = builder.header(name, val);
+    }
+    if let Some(v) = body {
+        let body_json = serde_json::to_string(&v)
+            .map_err(|e| RequestError::InvalidRequest(format!("failed to serialize JSON: {e}")))?;
+        builder = builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_json);
     }
 
-    let body_json = match body {
-        Some(v) => Some(
-            serde_json::to_string(&v)
-                .map_err(|e| RequestError::InvalidRequest(format!("failed to serialize JSON: {e}")))?,
-        ),
-        None => None,
-    };
-    let cfg = build_curl_stdin_config(method, url, token, extra_headers, body_json.as_deref())
-        .map_err(RequestError::InvalidRequest)?;
-
-    let max_time_secs = timeout.as_secs().max(1).to_string();
-    let mut cmd = TokioCommand::new("curl");
-    cmd.args([
-        "--proto",
-        "=https",
-        "--tlsv1.2",
-        "--silent",
-        "--show-error",
-        "--max-time",
-        &max_time_secs,
-        "--write-out",
-        "\n%{http_code}",
-        "--config",
-        "-",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RequestError::InvalidRequest(format!("HTTPS transport requires `curl` in PATH: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(cfg.as_bytes())
-            .await
-            .map_err(|e| RequestError::TransientTransport(format!("failed to send curl config: {e}")))?;
-        stdin
-            .shutdown()
-            .await
-            .map_err(|e| RequestError::TransientTransport(format!("failed to close curl stdin: {e}")))?;
-    }
-
-    let output = tokio::time::timeout(timeout + Duration::from_secs(2), child.wait_with_output())
+    let mut resp = builder
+        .send()
         .await
-        .map_err(|_| RequestError::TransientTransport(format!("{method} {url} timed out")))?
-        .map_err(|e| RequestError::TransientTransport(format!("failed waiting on curl: {e}")))?;
+        .map_err(|e| classify_reqwest_error(method, url, e))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = format!("{method} {url} failed: {}", stderr.trim());
-        let code = output.status.code();
-        return Err(if matches!(code, Some(2..=4)) {
-            RequestError::InvalidRequest(msg)
-        } else if curl_exit_code_is_transient(code) {
-            RequestError::TransientTransport(msg)
-        } else {
-            RequestError::PermanentTransport(msg)
-        });
+    let status = resp.status().as_u16();
+    let mut headers = HashMap::with_capacity(resp.headers().len());
+    for (k, v) in resp.headers() {
+        if let Ok(val) = v.to_str() {
+            headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let (resp_body, status_str) = stdout.rsplit_once('\n').ok_or_else(|| {
-        RequestError::TransientTransport("unexpected HTTPS response format from curl".to_string())
-    })?;
-    let status: u16 = status_str.trim().parse().map_err(|_| {
-        RequestError::TransientTransport(format!("invalid HTTP status `{status_str}` from curl"))
-    })?;
-    if status == 0 {
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_HTTP_RESPONSE_BYTES
+    {
         return Err(RequestError::TransientTransport(format!(
-            "{method} {url} failed: empty HTTP response (status 000)"
+            "{method} {url} failed: response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
         )));
     }
 
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| classify_reqwest_error(method, url, e))?
+    {
+        if (raw.len().saturating_add(chunk.len()) as u64) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(RequestError::TransientTransport(format!(
+                "{method} {url} failed: response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+
+    let body_str = String::from_utf8_lossy(&raw).into_owned();
     Ok(HttpResponse {
         status,
-        headers: HashMap::new(),
-        body: resp_body.to_string(),
+        headers,
+        body: body_str,
     })
 }
 
@@ -575,23 +533,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn curl_stdin_config_blocks_escape_injection_and_keeps_body_off_argv() {
-        assert!(build_curl_stdin_config("POST", "https://example.com\\x", None, &[], None).is_err());
-        assert!(build_curl_stdin_config("POST", "https://example.com", Some("tok\\bad"), &[], None).is_err());
-        assert!(build_curl_stdin_config("POST\nurl", "https://example.com", None, &[], None).is_err());
+    #[tokio::test]
+    async fn pooled_reqwest_reuses_keepalive_and_maps_tls_mismatch_to_permanent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let cfg = build_curl_stdin_config(
-            "POST",
-            "https://postbox.example.com/api/threads",
-            Some("pbx_token_123"),
-            &[("X-Postbox-Peer", "worker@host")],
-            Some(r#"{"title":"hello \"world\"","path":"a\\b"}"#),
+        // 1. Keep-alive connection pooling: 3 sequential requests reuse 1 TCP socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}";
+                                if sock.write_all(resp.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for _ in 0..3 {
+            let resp = http_or_https_request_typed(
+                "GET",
+                &format!("http://{addr}/healthz"),
+                None,
+                &[],
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, "{\"ok\":true}");
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "shared reqwest::Client must reuse keep-alive connection across requests"
+        );
+        server.abort();
+
+        // 2. Plaintext TCP response on https:// must map to PermanentTransport (never infinite watch retry).
+        let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let plain_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = tls_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+        let tls_err = http_or_https_request_typed(
+            "GET",
+            &format!("https://{tls_addr}/api/wait"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(2),
         )
-        .unwrap();
-        assert!(cfg.contains("header = \"Authorization: Bearer pbx_token_123\"\n"));
-        assert!(cfg.contains("header = \"X-Postbox-Peer: worker@host\"\n"));
-        assert!(cfg.contains("data-raw = \"{\\\"title\\\":\\\"hello \\\\\\\"world\\\\\\\"\\\",\\\"path\\\":\\\"a\\\\\\\\b\\\"}\"\n"));
+        .await
+        .unwrap_err();
+        plain_srv.await.unwrap();
+        assert!(
+            matches!(tls_err, RequestError::PermanentTransport(_)),
+            "plaintext-vs-HTTPS mismatch must classify as PermanentTransport, got: {tls_err:?}"
+        );
+
+        // 3. Oversized response body exceeding MAX_HTTP_RESPONSE_BYTES must fail cleanly.
+        let big_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = big_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let over = MAX_HTTP_RESPONSE_BYTES + 1;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+            }
+        });
+        let cap_err = http_or_https_request_typed(
+            "GET",
+            &format!("http://{big_addr}/big"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        big_srv.await.unwrap();
+        assert!(
+            cap_err.to_string().contains("byte limit"),
+            "oversized response must hit byte cap, got: {cap_err:?}"
+        );
     }
 
     #[test]
@@ -637,23 +687,6 @@ mod tests {
             resolve_cli_display_name_from(None, |_| None, Some(plugin), Some(home)),
             None
         );
-    }
-
-    #[test]
-    fn classifies_curl_exit_codes_transient_vs_permanent() {
-        for code in [6, 7, 16, 18, 28, 35, 52, 55, 56, 92] {
-            assert!(
-                curl_exit_code_is_transient(Some(code)),
-                "curl exit code {code} must be classified as transient"
-            );
-        }
-        for code in [1, 2, 3, 4, 22, 51, 58, 60, 77] {
-            assert!(
-                !curl_exit_code_is_transient(Some(code)),
-                "curl exit code {code} must not be classified as transient"
-            );
-        }
-        assert!(!curl_exit_code_is_transient(None));
     }
 
     #[tokio::test]

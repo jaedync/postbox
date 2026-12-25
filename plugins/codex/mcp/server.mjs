@@ -1716,11 +1716,19 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
 export function createMcpRequestHandler(options = {}) {
   const rawEnsureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
   let inflightConn = null;
+  const shouldInvalidateConn = (err) =>
+    err?.status === 401 ||
+    err?.code === "ECONNREFUSED" ||
+    err?.code === "ECONNRESET" ||
+    err?.code === "ENOENT";
   const ensureConn = async () => {
+    if (session.conn) return session.conn;
     if (inflightConn) return inflightConn;
     inflightConn = Promise.resolve().then(() => rawEnsureConn());
     try {
-      return await inflightConn;
+      const resolved = await inflightConn;
+      session.conn = resolved;
+      return resolved;
     } finally {
       inflightConn = null;
     }
@@ -1909,6 +1917,9 @@ export function createMcpRequestHandler(options = {}) {
         body,
         timeoutMs: 5_000,
       }).catch((err) => {
+        if (shouldInvalidateConn(err)) {
+          session.conn = null;
+        }
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
         if (err?.status === 403 && !session.closed) {
           session.registered = false;
@@ -2153,6 +2164,9 @@ export function createMcpRequestHandler(options = {}) {
             const result = await executeTool(toolName, validated, conn, session, effectiveCwd());
             return ok(result);
           } catch (err) {
+            if (shouldInvalidateConn(err)) {
+              session.conn = null;
+            }
             // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
             const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);
             if (err?.status === 403 && autoRegister && !session.deduplicated && !session.closed && peerOps.has(toolName)) {

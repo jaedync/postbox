@@ -21,11 +21,30 @@ import {
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:7740";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const KEEP_ALIVE_TIMEOUT_MS = 45_000;
 const MAX_IDLE_UNIX_SOCKETS = 4;
 const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
+const REUSED_SOCKET_RESET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED"]);
 const MAX_DISPLAY_NAME_LEN = 36;
 const MAX_MODEL_LEN = 128;
 const MAX_HARNESS_LEN = 32;
+
+// Warm keep-alive agents (> 20s heartbeat, below reverse-proxy idle timeout)
+// so consecutive tool calls and heartbeats avoid cold TCP/TLS handshakes.
+const sharedHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  timeout: KEEP_ALIVE_TIMEOUT_MS,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+});
+const sharedHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  timeout: KEEP_ALIVE_TIMEOUT_MS,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+});
 
 export class PostboxRpcError extends Error {
   /**
@@ -2123,7 +2142,9 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
-   * Perform an HTTP JSON request using Node built-in `http`/`https`.
+   * Perform an HTTP JSON request using Node built-in `http`/`https` with warm keep-alive pooling.
+   * Retries at most once ONLY on pre-response reused-socket resets (`req.reusedSocket === true`);
+   * never retries HTTP 502/503 so non-idempotent POSTs cannot duplicate.
    * @param {string} method
    * @param {string} routePath
    * @param {unknown} [body]
@@ -2135,7 +2156,9 @@ export class PostboxClient extends EventEmitter {
         ? opts.timeoutMs
         : this.requestTimeoutMs;
     const url = new URL(routePath, `${this.baseUrl}/`);
-    const mod = url.protocol === "https:" ? https : http;
+    const isHttps = url.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const agent = isHttps ? sharedHttpsAgent : sharedHttpAgent;
     const payload = body === undefined ? null : JSON.stringify(body);
     const headers = this.identityHeaders();
     headers.Accept = "application/json";
@@ -2144,40 +2167,78 @@ export class PostboxClient extends EventEmitter {
       headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
     }
 
-    return new Promise((resolve, reject) => {
-      const req = mod.request(url, { method, headers, timeout: timeoutMs }, (res) => {
-        res.on("error", reject); // A truncated response must not strand a pending pickup.
-        res.setEncoding("utf8");
-        let raw = "";
-        res.on("data", (chunk) => {
-          raw += chunk;
+    const runAttempt = (retried) =>
+      new Promise((resolve, reject) => {
+        let settled = false;
+        let responseStarted = false;
+        const finishResolve = (val) => {
+          if (!settled) {
+            settled = true;
+            resolve(val);
+          }
+        };
+        const finishReject = (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
+
+        const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
+          responseStarted = true;
+          let ended = false;
+          res.on("error", finishReject); // A truncated response must not strand a pending pickup.
+          res.on("close", () => {
+            if (!ended && !res.complete) {
+              finishReject(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
+            }
+          });
+          res.setEncoding("utf8");
+          let raw = "";
+          res.on("data", (chunk) => {
+            raw += chunk;
+          });
+          res.on("end", () => {
+            ended = true;
+            const status = res.statusCode ?? 0;
+            if (opts.expectedStatus === undefined ? status < 200 || status >= 300 : status !== opts.expectedStatus) {
+              finishReject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
+              return;
+            }
+            if (raw.length === 0) {
+              finishResolve(null);
+              return;
+            }
+            try {
+              finishResolve(JSON.parse(raw));
+            } catch (err) {
+              finishReject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
+            }
+          });
         });
-        res.on("end", () => {
-          const status = res.statusCode ?? 0;
-          if (opts.expectedStatus === undefined ? status < 200 || status >= 300 : status !== opts.expectedStatus) {
-            reject(new PostboxHttpError(status, raw.trim() || res.statusMessage || "request failed"));
+
+        req.on("timeout", () => {
+          req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
+        });
+        req.on("error", (err) => {
+          if (
+            !retried &&
+            !responseStarted &&
+            req.reusedSocket === true &&
+            REUSED_SOCKET_RESET_CODES.has(err?.code)
+          ) {
+            settled = true;
+            runAttempt(true).then(resolve, reject);
             return;
           }
-          if (raw.length === 0) {
-            resolve(null);
-            return;
-          }
-          try {
-            resolve(JSON.parse(raw));
-          } catch (err) {
-            reject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
-          }
+          finishReject(err);
         });
+        if (payload !== null) {
+          req.write(payload);
+        }
+        req.end();
       });
 
-      req.on("timeout", () => {
-        req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
-      });
-      req.on("error", reject);
-      if (payload !== null) {
-        req.write(payload);
-      }
-      req.end();
-    });
+    return runAttempt(false);
   }
 }

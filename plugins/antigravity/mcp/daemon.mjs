@@ -10,7 +10,27 @@ const DEFAULT_LOCAL_ADDR = "127.0.0.1:7740";
 const DEFAULT_HEALTH_TIMEOUT_MS = 1_500;
 const DEFAULT_START_TIMEOUT_MS = 10_000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
+const KEEP_ALIVE_TIMEOUT_MS = 45_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const REUSED_SOCKET_RESET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED"]);
+
+// Dedicated keep-alive agents (> 20s heartbeat, below reverse-proxy idle timeout)
+// so consecutive tool calls and heartbeats reuse warm TCP/TLS sockets instead of
+// Node's 5s globalAgent timeout.
+const sharedHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  timeout: KEEP_ALIVE_TIMEOUT_MS,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+});
+const sharedHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  timeout: KEEP_ALIVE_TIMEOUT_MS,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+});
 const MAX_DISPLAY_NAME_LEN = 36;
 const MAX_MODEL_LEN = 128;
 const MAX_HARNESS_LEN = 32;
@@ -449,15 +469,30 @@ export function detectHarness({ env = process.env, clientName = null } = {}) {
 }
 
 const MAX_MODEL_CONFIG_BYTES = 256 * 1024;
+const MAX_MODEL_CACHE_ENTRIES = 64;
+const modelConfigCache = new Map();
 
-function readBoundedConfigFile(filePath, maxBytes = MAX_MODEL_CONFIG_BYTES) {
+function readCachedModelConfig(filePath, parser, maxBytes = MAX_MODEL_CONFIG_BYTES) {
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > maxBytes) {
+      modelConfigCache.delete(filePath);
       return null;
     }
-    return fs.readFileSync(filePath, "utf8");
+    const cached = modelConfigCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.value;
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const value = parser(raw);
+    if (modelConfigCache.size >= MAX_MODEL_CACHE_ENTRIES) {
+      const oldestKey = modelConfigCache.keys().next().value;
+      if (oldestKey !== undefined) modelConfigCache.delete(oldestKey);
+    }
+    modelConfigCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, value });
+    return value;
   } catch {
+    modelConfigCache.delete(filePath);
     return null;
   }
 }
@@ -465,26 +500,24 @@ function readBoundedConfigFile(filePath, maxBytes = MAX_MODEL_CONFIG_BYTES) {
 function readClaudeSettingsModel(homedir) {
   if (!nonEmpty(homedir)) return null;
   const filePath = path.join(homedir, ".claude", "settings.json");
-  try {
-    const raw = readBoundedConfigFile(filePath);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
-      return sanitizeModelName(parsed.model);
+  return readCachedModelConfig(filePath, (raw) => {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
+        return sanitizeModelName(parsed.model);
+      }
+    } catch {
+      // Invalid JSON in settings file is ignored safely.
     }
-  } catch {
-    // Missing or unreadable settings file is ignored safely.
-  }
-  return null;
+    return null;
+  });
 }
 
 function readCodexConfigModel({ env, homedir }) {
   const codexHome = nonEmpty(env?.CODEX_HOME) ?? (nonEmpty(homedir) ? path.join(homedir, ".codex") : null);
   if (!codexHome) return null;
   const filePath = path.join(codexHome, "config.toml");
-  try {
-    const raw = readBoundedConfigFile(filePath);
-    if (!raw) return null;
+  return readCachedModelConfig(filePath, (raw) => {
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
@@ -494,10 +527,8 @@ function readCodexConfigModel({ env, homedir }) {
         return sanitizeModelName(match[1] ?? match[2]);
       }
     }
-  } catch {
-    // Missing or unreadable config.toml is ignored safely.
-  }
-  return null;
+    return null;
+  });
 }
 
 /**
@@ -705,7 +736,9 @@ export function identityHeaders({ token = null, peer = null, displayName = null,
 }
 
 /**
- * Perform an HTTP or HTTPS JSON request using Node built-in modules.
+ * Perform an HTTP or HTTPS JSON request using Node built-in modules with warm keep-alive pooling.
+ * Retries at most once ONLY on pre-response reused-socket resets (`req.reusedSocket === true`);
+ * never retries HTTP 502/503 or non-reused sockets so non-idempotent POSTs cannot duplicate.
  * Never logs bearer tokens.
  */
 export function httpJsonRequest({
@@ -722,7 +755,9 @@ export function httpJsonRequest({
   acceptStatuses = null,
 }) {
   const url = new URL(routePath, `${baseUrl.replace(/\/+$/, "")}/`);
-  const mod = url.protocol === "https:" ? https : http;
+  const isHttps = url.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const agent = isHttps ? sharedHttpsAgent : sharedHttpAgent;
   const payload = body === undefined ? null : JSON.stringify(body);
   const headers = { ...identityHeaders({ token, peer, displayName, model, harness }), Accept: "application/json" };
   if (payload !== null) {
@@ -730,52 +765,91 @@ export function httpJsonRequest({
     headers["Content-Length"] = String(Buffer.byteLength(payload, "utf8"));
   }
 
-  return new Promise((resolve, reject) => {
-    const req = mod.request(url, { method, headers, timeout: timeoutMs }, (res) => {
-      res.setEncoding("utf8");
-      let raw = "";
-      res.on("data", (chunk) => {
-        raw += chunk;
-      });
-      res.on("end", () => {
-        const status = res.statusCode ?? 0;
-        let parsed = null;
-        if (raw.length > 0) {
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            parsed = null;
-          }
+  const runAttempt = (retried) =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      let responseStarted = false;
+      const finishResolve = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
         }
-        const ok = acceptStatuses
-          ? acceptStatuses.includes(status)
-          : status >= 200 && status < 300;
-        if (!ok) {
-          const err = new Error(
-            (parsed && (parsed.error || parsed.message)) ||
-              raw.trim() ||
-              `HTTP ${status} on ${method} ${routePath}`,
-          );
-          err.status = status;
-          err.code = parsed?.code ?? `http_${status}`;
-          err.body = parsed ?? raw;
-          err.cycle = Array.isArray(parsed?.cycle) ? parsed.cycle : null;
+      };
+      const finishReject = (err) => {
+        if (!settled) {
+          settled = true;
           reject(err);
+        }
+      };
+
+      const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
+        responseStarted = true;
+        res.setEncoding("utf8");
+        let raw = "";
+        let ended = false;
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("error", finishReject);
+        res.on("close", () => {
+          if (!ended && !res.complete) {
+            finishReject(new Error(`HTTP ${method} ${routePath} response stream closed prematurely`));
+          }
+        });
+        res.on("end", () => {
+          ended = true;
+          const status = res.statusCode ?? 0;
+          let parsed = null;
+          if (raw.length > 0) {
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = null;
+            }
+          }
+          const ok = acceptStatuses
+            ? acceptStatuses.includes(status)
+            : status >= 200 && status < 300;
+          if (!ok) {
+            const err = new Error(
+              (parsed && (parsed.error || parsed.message)) ||
+                raw.trim() ||
+                `HTTP ${status} on ${method} ${routePath}`,
+            );
+            err.status = status;
+            err.code = parsed?.code ?? `http_${status}`;
+            err.body = parsed ?? raw;
+            err.cycle = Array.isArray(parsed?.cycle) ? parsed.cycle : null;
+            finishReject(err);
+            return;
+          }
+          finishResolve({ status, data: parsed ?? (raw.length > 0 ? raw : null) });
+        });
+      });
+
+      req.on("timeout", () => {
+        req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
+      });
+      req.on("error", (err) => {
+        if (
+          !retried &&
+          !responseStarted &&
+          req.reusedSocket === true &&
+          REUSED_SOCKET_RESET_CODES.has(err?.code)
+        ) {
+          settled = true;
+          runAttempt(true).then(resolve, reject);
           return;
         }
-        resolve({ status, data: parsed ?? (raw.length > 0 ? raw : null) });
+        finishReject(err);
       });
+      if (payload !== null) {
+        req.write(payload);
+      }
+      req.end();
     });
 
-    req.on("timeout", () => {
-      req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
-    });
-    req.on("error", reject);
-    if (payload !== null) {
-      req.write(payload);
-    }
-    req.end();
-  });
+  return runAttempt(false);
 }
 
 export async function checkHealthz(baseUrl, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS) {
