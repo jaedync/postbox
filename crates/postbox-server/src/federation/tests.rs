@@ -44,7 +44,10 @@ async fn forum_notification_checks_the_heartbeat_age_before_the_next_sweep() {
     let body = Bytes::from_static(
         br#"{"peer":"worker@one","forum_listening":true,"forum_receipts":true}"#,
     );
-    let reply = peers::heartbeat_peer(State(state.clone()), headers, body).await.unwrap().0;
+    let reply = peers::heartbeat_peer(State(state.clone()), CachedAuth(None), headers, body)
+        .await
+        .unwrap()
+        .0;
     let expires = reply["last_seen_at"].as_u64().unwrap() + PEER_STALE_AFTER_SECS;
     let mut updates = state.subscribe_events();
     assert!(require_forum_listener(&state, "worker@one", expires - 1).is_ok());

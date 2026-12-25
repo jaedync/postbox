@@ -123,9 +123,17 @@ pub(crate) fn map_view_err(err: ViewError) -> ApiError {
 }
 
 pub(crate) fn auth_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    auth_principal_with(state, headers, None)
+}
+
+pub(crate) fn auth_principal_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    cached: Option<&crate::federation::AuthContext>,
+) -> Result<Principal, ApiError> {
     let auth = state
         .federation
-        .resolve_auth(&state.store, headers)
+        .resolve_auth_with(&state.store, headers, cached)
         .map_err(|_| err_json(StatusCode::UNAUTHORIZED, "invalid or revoked token"))?;
     match auth {
         crate::federation::AuthContext::Public => Ok(Principal::Public),
@@ -879,13 +887,14 @@ async fn post_answers(
 
 async fn get_answers(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let store = lock_store(&state)?;
-    let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
-    check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
+    let meta = store.get_artifact_meta(&id).map_err(map_artifact_err)?;
+    check_private_access(meta.artifact.private || meta.revision_private, &principal)?;
     let include_private = !matches!(principal, Principal::Public);
     let env = store
         .list_form_answers(&id, include_private)
@@ -895,11 +904,12 @@ async fn get_answers(
 
 async fn post_comment(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<CreateCommentBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let at = now_secs();
     let (stored, thread_id) = {
         let mut store = lock_store(&state)?;
@@ -917,7 +927,7 @@ async fn post_comment(
             )
             .map_err(map_artifact_err)?;
         let thread_id = store
-            .get_artifact(&id, None)
+            .get_artifact_meta(&id)
             .ok()
             .and_then(|a| a.artifact.thread_id);
         (stored, thread_id)
@@ -941,14 +951,15 @@ async fn post_comment(
 
 async fn get_comments(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ListCommentsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let store = lock_store(&state)?;
-    let meta = store.get_artifact(&id, None).map_err(map_artifact_err)?;
-    check_private_access(meta.artifact.private || meta.revision.private, &principal)?;
+    let meta = store.get_artifact_meta(&id).map_err(map_artifact_err)?;
+    check_private_access(meta.artifact.private || meta.revision_private, &principal)?;
     let kind = match q.anchor_kind.as_deref() {
         Some(raw) => Some(AnchorKind::parse(raw).map_err(|e| map_artifact_err(e.into()))?),
         None => None,
@@ -965,11 +976,12 @@ async fn get_comments(
 
 async fn post_hunk_review(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath((id, hunk_id)): AxumPath<(String, String)>,
     Json(body): Json<HunkReviewBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let at = now_secs();
     let (res, thread_id) = {
         let mut store = lock_store(&state)?;
@@ -987,7 +999,7 @@ async fn post_hunk_review(
             )
             .map_err(map_artifact_err)?;
         let thread_id = store
-            .get_artifact(&id, None)
+            .get_artifact_meta(&id)
             .ok()
             .and_then(|a| a.artifact.thread_id);
         (res, thread_id)
@@ -1008,11 +1020,12 @@ async fn post_hunk_review(
 
 async fn post_gallery_decide(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath((id, item_id)): AxumPath<(String, String)>,
     Json(body): Json<GalleryDecideBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let at = now_secs();
     let (res, thread_id) = {
         let mut store = lock_store(&state)?;
@@ -1027,7 +1040,7 @@ async fn post_gallery_decide(
             )
             .map_err(map_artifact_err)?;
         let thread_id = store
-            .get_artifact(&id, None)
+            .get_artifact_meta(&id)
             .ok()
             .and_then(|a| a.artifact.thread_id);
         (res, thread_id)

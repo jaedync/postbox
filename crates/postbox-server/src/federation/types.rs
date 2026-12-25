@@ -286,6 +286,9 @@ pub(super) struct FederatedPeerRecord {
     pub(super) model: Option<String>,
     pub(super) harness: Option<String>,
     pub(super) last_seen_at: u64,
+    pub(super) last_handle_sync_epoch: u64,
+    pub(super) last_preferred_name: Option<String>,
+    pub(super) last_db_touch_at: u64,
 }
 
 impl FederatedPeerRecord {

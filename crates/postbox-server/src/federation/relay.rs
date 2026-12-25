@@ -17,12 +17,13 @@ use crate::liveness::{
 };
 use crate::{now_secs, AppState, HubEvent};
 
+use super::auth::CachedAuth;
 use super::http_client::http_request;
 use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
 use super::types::{FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
     allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
-    require_relay_principal, resolve_effective_principal_key, resolve_peer_effective_key,
+    require_relay_principal_with, resolve_effective_principal_key, resolve_peer_effective_key,
     validate_endpoint, validate_text_body,
 };
 
@@ -326,10 +327,11 @@ async fn post_forward_envelope(
 
 pub(super) async fn peer_send(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     Json(body): Json<PeerSendBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     enforce_agent_identity(&state, &principal, &body.from, "from")?;
     validate_text_body(&body.text, "text")?;
     let correlation_id = body
@@ -418,10 +420,12 @@ pub(super) async fn peer_send(
 
 pub(super) async fn peer_ask(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     Json(body): Json<PeerAskBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    let principal = require_relay_principal(&state, &headers).map_err(map_text_err)?;
+    let principal =
+        require_relay_principal_with(&state, &headers, cached.as_ref()).map_err(map_text_err)?;
     enforce_agent_identity(&state, &principal, &body.from, "from").map_err(map_text_err)?;
     validate_text_body(&body.text, "text").map_err(map_text_err)?;
     let reply_endpoint = match body.reply_endpoint.as_deref() {
@@ -713,10 +717,11 @@ async fn await_ask_reply(
 
 pub(super) async fn peer_reply(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     Json(body): Json<PeerReplyBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     enforce_agent_identity(&state, &principal, &body.from, "from")?;
     enforce_ask_target(&state, &principal, &body.correlation_id)?;
     validate_text_body(&body.text, "text")?;
@@ -840,10 +845,11 @@ fn take_remote_reply_route(
 
 pub(super) async fn peer_inbox(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     AxumPath(peer): AxumPath<String>,
 ) -> Result<Json<Vec<RelayMessage>>, (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     enforce_agent_identity(&state, &principal, &peer, "peer")?;
 
     let (mut messages, unix_msgs) = drain_inboxes(&state, &peer, InboxTransport::Http).await?;

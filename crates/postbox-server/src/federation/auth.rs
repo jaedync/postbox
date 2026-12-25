@@ -1,10 +1,25 @@
+use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{FromRequestParts, Path as AxumPath, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::Json;
+
+/// Optional [`AuthContext`] injected into request extensions by [`auth_scope_middleware`].
+/// Extracts `CachedAuth(None)` cleanly when a route is invoked directly in unit tests without middleware.
+#[derive(Debug, Clone)]
+pub struct CachedAuth(pub Option<AuthContext>);
+
+impl<S: Send + Sync> FromRequestParts<S> for CachedAuth {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<AuthContext>().cloned()))
+    }
+}
 use postbox_store::StoreError;
 use serde::Deserialize;
 
@@ -186,7 +201,7 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
 /// Fail-closed middleware enforcing authentication (`401`) and scope boundaries (`403`) across `/api/*`.
 pub async fn auth_scope_middleware(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, (StatusCode, String)> {
     let path = req.uri().path().to_string();
@@ -224,6 +239,7 @@ pub async fn auth_scope_middleware(
         if !is_public_api_route(&method, &path) {
             return Err((StatusCode::UNAUTHORIZED, "authentication required".into()));
         }
+        req.extensions_mut().insert(auth);
         let mut resp = next.run(req).await;
         crate::web_assets::attach_ui_version_header(&mut resp);
         return Ok(resp);
@@ -273,6 +289,7 @@ pub async fn auth_scope_middleware(
         }
     }
 
+    req.extensions_mut().insert(auth);
     let mut resp = next.run(req).await;
     crate::web_assets::attach_ui_version_header(&mut resp);
     Ok(resp)
@@ -281,11 +298,12 @@ pub async fn auth_scope_middleware(
 /// `POST /api/events/ticket`: mint a short-lived ticket for browser `EventSource` on `/api/events` and `/api/wait`.
 pub(super) async fn mint_event_ticket(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let auth = state
         .federation
-        .resolve_auth(&state.store, &headers)
+        .resolve_auth_with(&state.store, &headers, cached.as_ref())
         .map_err(|s| (s, "unauthorized".into()))?;
     let AuthContext::Scoped {
         scope,

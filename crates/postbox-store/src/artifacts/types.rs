@@ -152,6 +152,12 @@ pub struct ArtifactWithRevision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactMeta {
+    pub artifact: ArtifactRecord,
+    pub revision_private: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactSearchHit {
     pub artifact_id: String,
     pub title: String,

@@ -48,8 +48,8 @@ pub fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
 
 use super::crypto::generate_event_ticket;
 use super::types::{
-    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerView, RelayMessage,
-    RemoteReplyRoute, TokenScope,
+    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerStatus, PeerView,
+    RelayMessage, RemoteReplyRoute, TokenScope,
 };
 use crate::liveness::PeerPresenceSnapshot;
 
@@ -68,6 +68,7 @@ pub(super) struct FederationInner {
     pub(super) peers: HashMap<String, FederatedPeerRecord>,
     pub(super) inboxes: HashMap<String, VecDeque<RelayMessage>>,
     pub(super) pending_remote_replies: HashMap<String, RemoteReplyRoute>,
+    pub(super) offline_epoch: u64,
 }
 
 impl FederationInner {
@@ -80,6 +81,7 @@ impl FederationInner {
             peers: HashMap::new(),
             inboxes: HashMap::new(),
             pending_remote_replies: HashMap::new(),
+            offline_epoch: 0,
         }
     }
 
@@ -144,8 +146,13 @@ impl FederationState {
         inner.event_tickets.retain(|_, rec| rec.expires_at > now);
         let mut out = Vec::with_capacity(inner.peers.len());
         let mut listener_expired = false;
+        let mut any_went_offline = false;
         for rec in inner.peers.values_mut() {
+            let was_offline = rec.status == PeerStatus::Offline;
             rec.tick(now, stale_after, offline_after);
+            if !was_offline && rec.status == PeerStatus::Offline {
+                any_went_offline = true;
+            }
             // A list or a post may already have observed stale status. Consume
             // the opt-in only here so the sweep still notifies all browsers.
             if rec.forum_opt_in && !rec.forum_listening() {
@@ -157,6 +164,9 @@ impl FederationState {
                 name: rec.name.clone(),
                 status: rec.status,
             });
+        }
+        if any_went_offline {
+            inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
         }
         (out, listener_expired)
     }
@@ -414,13 +424,52 @@ impl FederationState {
         Ok(AuthContext::Public)
     }
 
+    /// Resolve an optional Bearer token or `postbox_session` cookie, reusing a middleware-cached
+    /// [`AuthContext`] when available (falling back to SQLite for direct handler unit tests).
+    pub fn resolve_auth_with(
+        &self,
+        store_mutex: &Mutex<Store>,
+        headers: &HeaderMap,
+        cached: Option<&AuthContext>,
+    ) -> Result<AuthContext, StatusCode> {
+        if let Some(ctx) = cached {
+            return Ok(ctx.clone());
+        }
+        self.resolve_auth(store_mutex, headers)
+    }
+
+    /// Resolve auth from middleware cache, or fall back to `resolve_auth_or_ticket`.
+    pub fn resolve_auth_or_ticket_with(
+        &self,
+        store_mutex: &Mutex<Store>,
+        headers: &HeaderMap,
+        ticket: Option<&str>,
+        now: u64,
+        cached: Option<&AuthContext>,
+    ) -> Result<AuthContext, StatusCode> {
+        if let Some(ctx) = cached {
+            return Ok(ctx.clone());
+        }
+        self.resolve_auth_or_ticket(store_mutex, headers, ticket, now)
+    }
+
     /// Resolve a `Principal` for thread/message write endpoints while enforcing scope boundaries.
     pub fn authenticate_write_principal(
         &self,
         store_mutex: &Mutex<Store>,
         headers: &HeaderMap,
     ) -> Result<Principal, StatusCode> {
-        match self.resolve_auth(store_mutex, headers)? {
+        self.authenticate_write_principal_with(store_mutex, headers, None)
+    }
+
+    /// Resolve a write `Principal`, reusing a middleware-cached [`AuthContext`] when present.
+    pub fn authenticate_write_principal_with(
+        &self,
+        store_mutex: &Mutex<Store>,
+        headers: &HeaderMap,
+        cached: Option<&AuthContext>,
+    ) -> Result<Principal, StatusCode> {
+        match self.resolve_auth_with(store_mutex, headers, cached)? {
             AuthContext::Public => Ok(Principal::Public),
             AuthContext::Scoped {
                 scope,

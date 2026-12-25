@@ -27,7 +27,7 @@ use axum::Router;
 
 use crate::AppState;
 
-pub use auth::auth_scope_middleware;
+pub use auth::{auth_scope_middleware, CachedAuth};
 pub use crypto::sha256_hex;
 pub use http_client::{
     http_request, http_request_with_headers, HttpClientError, HttpResponse, MAX_HTTP_RESPONSE_BYTES,
@@ -48,8 +48,9 @@ pub use types::{
 };
 pub use validation::{
     allow_local_federation, extract_peer_harness, extract_peer_model, principal_matches_peer,
-    principal_owns_peer, require_relay_principal, resolve_effective_principal_key,
-    resolve_peer_effective_key, sanitize_harness, sanitize_model, MAX_HARNESS_LEN, MAX_MODEL_LEN,
+    principal_owns_peer, require_relay_principal, require_relay_principal_with,
+    resolve_effective_principal_key, resolve_peer_effective_key, sanitize_harness, sanitize_model,
+    MAX_HARNESS_LEN, MAX_MODEL_LEN,
 };
 pub(crate) use relay::enforce_ask_target;
 pub(crate) use validation::require_human;

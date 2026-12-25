@@ -8,8 +8,9 @@ use crate::Store;
 use super::files::{effective_kind_sql, insert_files, legacy_kind};
 use super::content::{prepare_artifact_content, scan_publish_input, PreparedContent};
 use super::types::{
-    principal_identity, ArtifactRecord, ArtifactRevision, ArtifactSearchHit, ArtifactStoreError,
-    ArtifactWithRevision, BundleInput, InitialThreadPhase, PublishArtifactInput, PublishArtifactResult,
+    principal_identity, ArtifactMeta, ArtifactRecord, ArtifactRevision, ArtifactSearchHit,
+    ArtifactStoreError, ArtifactWithRevision, BundleInput, InitialThreadPhase,
+    PublishArtifactInput, PublishArtifactResult,
 };
 
 /// Columns of [`row_to_artifact`], from the table `artifacts` without an alias.
@@ -593,6 +594,34 @@ impl Store {
             })?;
 
         Ok(ArtifactWithRevision { artifact, revision })
+    }
+
+    /// Lightweight metadata lookup for a live artifact and its current revision's privacy flag,
+    /// avoiding `body_text` reads, payload JSON parsing, and HTML re-sanitization.
+    pub fn get_artifact_meta(
+        &self,
+        artifact_id: &str,
+    ) -> Result<ArtifactMeta, ArtifactStoreError> {
+        let sql = format!(
+            "SELECT {}, COALESCE((
+                 SELECT r.private FROM artifact_revisions r
+                 WHERE r.artifact_id = artifacts.id AND r.rev = artifacts.current_rev
+             ), 0)
+             FROM artifacts
+             WHERE artifacts.id = ?1 AND artifacts.trashed_at IS NULL",
+            artifact_columns()
+        );
+        self.conn
+            .query_row(&sql, params![artifact_id], |r| {
+                let artifact = row_to_artifact(r)?;
+                let revision_private = r.get::<_, i64>(14)? != 0;
+                Ok(ArtifactMeta {
+                    artifact,
+                    revision_private,
+                })
+            })
+            .optional()?
+            .ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))
     }
 
     pub fn list_artifact_revisions(

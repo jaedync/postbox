@@ -469,10 +469,7 @@ impl Store {
         let current = state_from_columns(t_at, p_at, t_by);
         let _ = transition_trash_state(&current, TrashCommand::Purge { force })?;
 
-        tx.execute(
-            "DELETE FROM fts_artifacts WHERE artifact_id = ?1",
-            params![artifact_id],
-        )?;
+        delete_artifact_fts(&tx, artifact_id)?;
         tx.execute("DELETE FROM artifacts WHERE id = ?1", params![artifact_id])?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'purge_artifact',?3)",
@@ -590,6 +587,23 @@ impl Store {
 
     /// Permanently purge all trashed threads and artifacts whose `purge_at <= now`.
     pub fn sweep_expired_trash(&mut self, now: u64) -> Result<TrashSweepReport, StoreError> {
+        // Fast read-only gate using the partial trash indexes: avoid a 1s `BEGIN IMMEDIATE`
+        // write lock when no trashed threads or artifacts are due for permanent purge.
+        let has_expired: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM threads
+                 WHERE trashed_at IS NOT NULL AND purge_at IS NOT NULL AND purge_at <= ?1
+             ) OR EXISTS(
+                 SELECT 1 FROM artifacts
+                 WHERE trashed_at IS NOT NULL AND purge_at IS NOT NULL AND purge_at <= ?1
+             )",
+            params![now as i64],
+            |r| r.get(0),
+        )?;
+        if !has_expired {
+            return Ok(TrashSweepReport::default());
+        }
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -631,10 +645,7 @@ impl Store {
         for (id, t_at, p_at, t_by) in expired_artifacts {
             let st = state_from_columns(Some(t_at), Some(p_at), t_by);
             if transition_trash_state(&st, TrashCommand::SweepExpired { now }).is_ok() {
-                tx.execute(
-                    "DELETE FROM fts_artifacts WHERE artifact_id = ?1",
-                    params![id],
-                )?;
+                delete_artifact_fts(&tx, &id)?;
                 tx.execute("DELETE FROM artifacts WHERE id = ?1", params![id])?;
                 purged_artifacts.push(id);
             }
@@ -656,10 +667,30 @@ impl Store {
     }
 }
 
+fn delete_artifact_fts(tx: &rusqlite::Transaction<'_>, artifact_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM fts_artifacts WHERE rowid IN (
+             SELECT fts_rowid FROM fts_artifact_revs WHERE artifact_id = ?1
+         )",
+        params![artifact_id],
+    )?;
+    Ok(())
+}
+
 // Artifacts outlive the thread. A stale link would suppress their next journal event.
 fn purge_thread_rows(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     tx.execute("UPDATE artifacts SET thread_id = NULL WHERE thread_id = ?1", params![id])?;
-    tx.execute("DELETE FROM fts_search WHERE thread_id = ?1", params![id])?;
+    tx.execute(
+        "DELETE FROM fts_search WHERE rowid IN (
+             SELECT sp.hit FROM search_posts sp
+             JOIN messages m ON m.id = sp.message_id
+             WHERE m.thread_id = ?1
+             UNION ALL
+             SELECT st.hit FROM search_threads st
+             WHERE st.thread_id = ?1
+         )",
+        params![id],
+    )?;
     tx.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
     Ok(())
 }

@@ -14,7 +14,7 @@ use postbox_core::Principal;
 use serde::{Deserialize, Serialize};
 
 use crate::events::ResponseEventKind;
-use crate::federation::{resolve_effective_principal_key, AuthContext, TokenScope};
+use crate::federation::{resolve_effective_principal_key, AuthContext, CachedAuth, TokenScope};
 use crate::{map_store_err, now_secs, AppState, HubEvent};
 
 #[derive(Debug, Serialize)]
@@ -46,13 +46,14 @@ struct ForumActor {
     peer: Option<String>,
 }
 
-fn require_forum_actor(
+fn require_forum_actor_with(
     state: &AppState,
     headers: &HeaderMap,
+    cached: Option<&AuthContext>,
 ) -> Result<ForumActor, (StatusCode, String)> {
     let ctx = state
         .federation
-        .resolve_auth(&state.store, headers)
+        .resolve_auth_with(&state.store, headers, cached)
         .map_err(|s| (s, "unauthorized".into()))?;
     match ctx {
         AuthContext::Scoped {
@@ -94,9 +95,10 @@ fn require_forum_actor(
 
 async fn get_me(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
 ) -> Result<Json<MeResponse>, (StatusCode, String)> {
-    let actor = require_forum_actor(&state, &headers)?;
+    let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
     let now = now_secs();
     let preferred_name = crate::extract_preferred_name(&headers, None);
     let handle = {
@@ -133,11 +135,12 @@ async fn get_me(
 
 async fn toggle_reaction(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     AxumPath((thread_id, message_id)): AxumPath<(String, String)>,
     Json(body): Json<ReactionBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let actor = require_forum_actor(&state, &headers)?;
+    let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
     if actor.scope == "read" {
         return Err((
             StatusCode::FORBIDDEN,
@@ -207,11 +210,12 @@ async fn toggle_reaction(
 
 async fn mark_thread_read(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     AxumPath(thread_id): AxumPath<String>,
     body: Option<Json<MarkReadBody>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let actor = require_forum_actor(&state, &headers)?;
+    let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
     let last_read_id = body.and_then(|Json(b)| b.last_read_message_id);
     let at = now_secs();
     let preferred_name = crate::extract_preferred_name(&headers, None);
@@ -299,10 +303,11 @@ async fn mark_thread_read(
 
 async fn get_thread_timeline(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     AxumPath(thread_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let viewer = require_forum_actor(&state, &headers).ok();
+    let viewer = require_forum_actor_with(&state, &headers, cached.as_ref()).ok();
     let viewer_pid = viewer.as_ref().map(|a| a.principal_key.as_str());
     let preferred_name = crate::extract_preferred_name(&headers, None);
     let now = now_secs();
@@ -377,11 +382,12 @@ struct FollowPreference {
 
 async fn set_follow(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<FollowPreference>,
 ) -> Result<Json<FollowPreference>, (StatusCode, String)> {
-    let actor = require_forum_actor(&state, &headers)?;
+    let actor = require_forum_actor_with(&state, &headers, cached.as_ref())?;
     if actor.scope != "human" {
         return Err((StatusCode::FORBIDDEN, "human account required".into()));
     }

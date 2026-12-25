@@ -603,9 +603,8 @@ fn sweep_thread_events(store: &mut Store, now: u64) -> Vec<ResponseEventKind> {
     }
     let mut events = Vec::with_capacity(report.changed.len());
     for thread_id in report.changed {
-        let phase = match store.get_thread(&thread_id).map(|t| t.record.state) {
-            Ok(ThreadState::WaitingAgent { .. }) => "waiting_agent",
-            Ok(ThreadState::Inbox) => "inbox",
+        let phase = match store.get_thread_phase(&thread_id) {
+            Ok(p) if p == "waiting_agent" || p == "inbox" => p,
             Ok(_) => {
                 tracing::error!(%thread_id, "unexpected phase after a clock transition");
                 continue;
@@ -617,7 +616,7 @@ fn sweep_thread_events(store: &mut Store, now: u64) -> Vec<ResponseEventKind> {
         };
         events.push(ResponseEventKind::ThreadStateChanged {
             thread_id,
-            phase: phase.into(),
+            phase,
             actor: Some("clock".into()),
             deliveries: Vec::new(),
         });

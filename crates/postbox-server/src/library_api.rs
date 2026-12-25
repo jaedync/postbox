@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::artifact_files::view::records_with_views;
 use crate::artifacts_api::{
-    auth_principal, err_json, lock_store, map_artifact_err, map_view_err, ApiError,
+    auth_principal_with, err_json, lock_store, map_artifact_err, map_view_err, ApiError,
 };
 use crate::blobs::BlobStore;
 use crate::AppState;
@@ -87,11 +87,15 @@ fn counts_json(page: &LibraryPage) -> Value {
 
 async fn library(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     params: Result<Query<LibraryParams>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     // The previews show the content of private artifacts, so the list is for signed-in callers.
-    if matches!(auth_principal(&state, &headers)?, Principal::Public) {
+    if matches!(
+        auth_principal_with(&state, &headers, cached.as_ref())?,
+        Principal::Public
+    ) {
         return Err(err_json(StatusCode::UNAUTHORIZED, "bearer token required"));
     }
     let Query(params) = params.map_err(|rejection| bad(&rejection.body_text()))?;

@@ -110,11 +110,13 @@ fn recipient_header(headers: &HeaderMap) -> Result<&str, ApiError> {
 
 async fn pickup(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<Pickup>,
 ) -> Result<Json<PickedUp>, ApiError> {
-    let Principal::Agent { id: principal } = federation::require_relay_principal(&state, &headers)?
+    let Principal::Agent { id: principal } =
+        federation::require_relay_principal_with(&state, &headers, cached.as_ref())?
     else {
         return Err((StatusCode::FORBIDDEN, "agent scope required".into()));
     };

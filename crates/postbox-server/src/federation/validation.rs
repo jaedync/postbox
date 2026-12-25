@@ -28,9 +28,17 @@ pub(crate) fn require_human(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, String)> {
+    require_human_with(state, headers, None)
+}
+
+pub(crate) fn require_human_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    cached: Option<&AuthContext>,
+) -> Result<String, (StatusCode, String)> {
     match state
         .federation
-        .resolve_auth(&state.store, headers)
+        .resolve_auth_with(&state.store, headers, cached)
         .map_err(|s| (s, "unauthorized".into()))?
     {
         AuthContext::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
@@ -49,9 +57,17 @@ pub fn require_relay_principal(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, (StatusCode, String)> {
+    require_relay_principal_with(state, headers, None)
+}
+
+pub fn require_relay_principal_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    cached: Option<&AuthContext>,
+) -> Result<Principal, (StatusCode, String)> {
     match state
         .federation
-        .resolve_auth(&state.store, headers)
+        .resolve_auth_with(&state.store, headers, cached)
         .map_err(|s| (s, "unauthorized".into()))?
     {
         AuthContext::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),

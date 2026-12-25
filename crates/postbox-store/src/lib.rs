@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS answers (
     data_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_answers_thread ON answers(thread_id);
 
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -139,6 +140,8 @@ CREATE TABLE IF NOT EXISTS event_replay (
     thread_id TEXT REFERENCES threads(id) ON DELETE CASCADE,
     artifact_id TEXT REFERENCES artifacts(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_event_replay_thread ON event_replay(thread_id);
+CREATE INDEX IF NOT EXISTS idx_event_replay_artifact ON event_replay(artifact_id);
 CREATE INDEX IF NOT EXISTS idx_audit_thread_deletion ON audit(thread_id)
     WHERE action IN ('trash_thread', 'purge_thread');
 "#;
@@ -360,6 +363,17 @@ pub fn phase_label(state: &ThreadState) -> &'static str {
     }
 }
 
+/// Next clock timestamp when a `Working` lease expires or a `Snoozed` thread wakes.
+fn next_due_at(state: &ThreadState) -> Option<i64> {
+    match state {
+        ThreadState::Working { lease_until, .. } => {
+            Some((*lease_until).min(i64::MAX as u64) as i64)
+        }
+        ThreadState::Snoozed { wake_at } => Some((*wake_at).min(i64::MAX as u64) as i64),
+        _ => None,
+    }
+}
+
 /// The current attachment in the web inbox and in push notifications.
 /// A pending gate prefers the newest live form, even after a newer report.
 fn current_artifact_id_sql() -> String {
@@ -393,14 +407,19 @@ pub(crate) fn insert_thread_on_tx(
     }
     let state_json = serde_json::to_string(&rec)?;
     let phase = phase_label(&rec.state);
+    let due_at = next_due_at(&rec.state);
 
     tx.execute(
-        "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![id, slug, title, state_json, phase, now as i64, now as i64],
+        "INSERT INTO threads(id, slug, title, state_json, phase, created_at, updated_at, next_due_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, slug, title, state_json, phase, now as i64, now as i64, due_at],
     )?;
     tx.execute(
         "INSERT INTO fts_search(thread_id, title, body) VALUES(?1, ?2, '')",
         params![id, title],
+    )?;
+    tx.execute(
+        "INSERT INTO search_threads(hit, thread_id) VALUES(last_insert_rowid(), ?1)",
+        params![id],
     )?;
     Ok((id, rec))
 }
@@ -488,6 +507,79 @@ fn migrate_search_posts(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Map thread title FTS5 rows by rowid so thread purge deletes FTS entries without a full scan.
+fn migrate_search_threads(conn: &Connection) -> Result<(), StoreError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_threads')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS search_threads (
+            hit INTEGER PRIMARY KEY,
+            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_search_threads_thread ON search_threads(thread_id);
+         INSERT OR IGNORE INTO search_threads(hit, thread_id)
+         SELECT f.rowid, f.thread_id
+         FROM fts_search f
+         JOIN threads t ON t.id = f.thread_id
+         WHERE NOT EXISTS (SELECT 1 FROM search_posts sp WHERE sp.hit = f.rowid);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Add indexed `next_due_at` column on `threads` so the 1s sweeper only visits due threads.
+fn migrate_threads_next_due_at(conn: &Connection) -> Result<(), StoreError> {
+    let has_col = {
+        let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "next_due_at")
+    };
+    let has_idx: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_threads_due')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_col && has_idx {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_col {
+        tx.execute("ALTER TABLE threads ADD COLUMN next_due_at INTEGER", [])?;
+        let due_rows: Vec<(String, String)> = {
+            let mut s = tx.prepare(
+                "SELECT id, state_json FROM threads WHERE phase IN ('working', 'snoozed')",
+            )?;
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut upd = tx.prepare("UPDATE threads SET next_due_at = ?1 WHERE id = ?2")?;
+        for (id, raw) in due_rows {
+            if let Ok(rec) = serde_json::from_str::<ThreadRecord>(&raw)
+                && let Some(due) = next_due_at(&rec.state)
+            {
+                upd.execute(params![due, id])?;
+            }
+        }
+    }
+    if !has_idx {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_threads_due ON threads(next_due_at)
+             WHERE trashed_at IS NULL AND phase IN ('working', 'snoozed');",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_tokens(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare("PRAGMA table_info(tokens)")?;
     let cols: Vec<String> = stmt
@@ -512,9 +604,11 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         session_history::init_schema(&conn)?;
         migrate_search_posts(&conn)?;
+        migrate_search_threads(&conn)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
+        migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
@@ -530,9 +624,11 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         session_history::init_schema(&conn)?;
         migrate_search_posts(&conn)?;
+        migrate_search_threads(&conn)?;
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
+        migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
@@ -1051,14 +1147,15 @@ impl Store {
         }
         let next_json = serde_json::to_string(&outcome.next)?;
         let next_phase = phase_label(&outcome.next.state);
+        let next_due = next_due_at(&outcome.next.state);
 
         // Advancing an unchanged lease is not a new conversation. Expiration
         // and snooze completion still move the topic when the state changes.
         let quiet_tick = matches!(cmd, Command::Tick { .. }) && current.state == outcome.next.state;
         tx.execute(
-            "UPDATE threads SET state_json = ?1, phase = ?2,
+            "UPDATE threads SET state_json = ?1, phase = ?2, next_due_at = ?6,
                  updated_at = CASE WHEN ?5 THEN updated_at ELSE ?3 END WHERE id = ?4",
-            params![next_json, next_phase, now as i64, thread_id, quiet_tick],
+            params![next_json, next_phase, now as i64, thread_id, quiet_tick, next_due],
         )?;
         let detail = serde_json::to_string(cmd)?;
         let actor_id = match actor {
@@ -1225,6 +1322,30 @@ impl Store {
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
         self.load_thread_summaries(SummaryScope::Thread(thread_id))?
             .pop()
+            .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))
+    }
+
+    /// Cheap primary-key lookup of a live thread's title without hydrating summaries or participants.
+    pub fn get_thread_title(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT title FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Cheap primary-key lookup of a live thread's phase without hydrating summaries or participants.
+    pub fn get_thread_phase(&self, thread_id: &str) -> Result<String, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT phase FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
             .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))
     }
 
@@ -1485,30 +1606,45 @@ impl Store {
         Ok(hits)
     }
 
-    /// Sweep all working/snoozed threads to expire stale leases and wake snoozed items,
-    /// isolating per-thread failures and clamping `now` against backward clock steps.
+    /// Sweep working/snoozed threads whose deadline has arrived (`next_due_at <= now`),
+    /// isolating per-thread failures and skipping non-due threads with zero writes or audit churn.
     pub fn sweep_due_detailed(&mut self, now: u64) -> Result<SweepReport, StoreError> {
-        let ids: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id FROM threads WHERE trashed_at IS NULL AND phase IN ('working', 'snoozed')",
+        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, state_json FROM threads
+                 WHERE trashed_at IS NULL
+                   AND phase IN ('working', 'snoozed')
+                   AND (next_due_at IS NULL OR next_due_at <= ?1)",
             )?;
-            stmt.query_map([], |r| r.get(0))?
+            stmt.query_map(params![now_i64], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut report = SweepReport::default();
+        if candidates.is_empty() {
+            return Ok(report);
+        }
         let sys = Principal::Human {
             id: "clock".to_string(),
         };
-        for id in ids {
-            let summary = match self.get_thread(&id) {
-                Ok(s) => s,
+        for (id, raw_state) in candidates {
+            let record: ThreadRecord = match serde_json::from_str(&raw_state) {
+                Ok(rec) => rec,
                 Err(err) => {
                     report.errors.push((id, err.to_string()));
                     continue;
                 }
             };
-            let before = summary.record.state;
-            let effective_now = now.max(summary.record.clock);
+            let is_due = match &record.state {
+                ThreadState::Working { lease_until, .. } => now >= *lease_until,
+                ThreadState::Snoozed { wake_at } => now >= *wake_at,
+                _ => false,
+            };
+            if !is_due {
+                continue;
+            }
+            let before = record.state;
+            let effective_now = now.max(record.clock);
             match self.apply_command(
                 &id,
                 &Command::Tick { now: effective_now },

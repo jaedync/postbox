@@ -1071,10 +1071,11 @@ fn check_target_access(
     headers: &HeaderMap,
     ticket: Option<&str>,
     target: &SubscriptionTarget,
+    cached: Option<&crate::federation::AuthContext>,
 ) -> Result<crate::federation::AuthContext, (StatusCode, Json<serde_json::Value>)> {
     let auth = state
         .federation
-        .resolve_auth_or_ticket(&state.store, headers, ticket, crate::now_secs())
+        .resolve_auth_or_ticket_with(&state.store, headers, ticket, crate::now_secs(), cached)
         .map_err(|s| {
             (
                 s,
@@ -1112,13 +1113,20 @@ fn check_target_access(
 /// `GET /api/wait`: blocks until the next matching event arrives (or replays immediately if `seq > since`).
 pub async fn wait_handler(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
 
-    let auth = check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
+    let auth = check_target_access(
+        &state,
+        &headers,
+        q.ticket.as_deref(),
+        &target,
+        cached.as_ref(),
+    )?;
 
     let since = resolve_since(q.since, &headers);
     let timeout_ms = q
@@ -1257,6 +1265,7 @@ fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
 /// `GET /api/events`: filtered SSE stream with monotonic `id: <seq>` and `since` / `Last-Event-ID` replay.
 pub async fn sse_events_handler(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Result<
@@ -1266,7 +1275,13 @@ pub async fn sse_events_handler(
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
 
-    check_target_access(&state, &headers, q.ticket.as_deref(), &target)?;
+    check_target_access(
+        &state,
+        &headers,
+        q.ticket.as_deref(),
+        &target,
+        cached.as_ref(),
+    )?;
 
     let since = resolve_since(q.since, &headers);
     let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only);

@@ -310,11 +310,19 @@ impl AppState {
             .authenticate_write_principal(&self.store, headers)
     }
 
+    fn authenticate_headers_with(
+        &self,
+        headers: &HeaderMap,
+        cached: Option<&federation::AuthContext>,
+    ) -> Result<Principal, StatusCode> {
+        self.federation
+            .authenticate_write_principal_with(&self.store, headers, cached)
+    }
+
     pub(crate) fn activity_thread_title(&self, id: &str) -> Option<String> {
         let store = self.store.lock().expect("store mutex poisoned");
-        match store.get_thread(id) {
-            Ok(thread) => Some(thread.title),
-            Err(StoreError::ThreadNotFound(_)) => None,
+        match store.get_thread_title(id) {
+            Ok(title) => title,
             Err(err) => {
                 tracing::warn!(error = %err, "cannot load peer activity title");
                 None
@@ -767,10 +775,13 @@ async fn healthz() -> axum::response::Response {
 
 async fn list_threads(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     Query(q): Query<ListQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ThreadSummary>>, (StatusCode, String)> {
-    let viewer = state.federation.resolve_auth(&state.store, &headers)
+    let viewer = state
+        .federation
+        .resolve_auth_with(&state.store, &headers, cached.as_ref())
         .map_err(|status| (status, "unauthorized".into()))?;
     let store = state
         .store
@@ -801,11 +812,12 @@ fn resolve_thread_target(state: &AppState, target: Target) -> Target {
 
 async fn create_thread(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
     Json(body): Json<CreateThreadBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let principal = state
-        .authenticate_headers(&headers)
+        .authenticate_headers_with(&headers, cached.as_ref())
         .map_err(|s| (s, "unauthorized".into()))?;
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
@@ -993,12 +1005,13 @@ fn record_thread_command_activity(
 
 async fn post_command(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ApiCommandBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = state
-        .authenticate_headers(&headers)
+        .authenticate_headers_with(&headers, cached.as_ref())
         .map_err(|s| (s, "unauthorized".into()))?;
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
@@ -1182,12 +1195,13 @@ async fn post_command(
 
 async fn post_message(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<MessageBody>,
 ) -> Result<(StatusCode, Json<PostedMessage>), (StatusCode, String)> {
     let principal = state
-        .authenticate_headers(&headers)
+        .authenticate_headers_with(&headers, cached.as_ref())
         .map_err(|s| (s, "unauthorized".into()))?;
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
@@ -1298,10 +1312,14 @@ async fn post_message(
 
 async fn list_messages(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Vec<postbox_store::StoredMessage>>, (StatusCode, String)> {
-    let auth = state.federation.resolve_auth(&state.store, &headers).ok();
+    let auth = state
+        .federation
+        .resolve_auth_with(&state.store, &headers, cached.as_ref())
+        .ok();
     let peer_header = headers
         .get("x-postbox-peer")
         .and_then(|v| v.to_str().ok())
@@ -1350,10 +1368,13 @@ async fn list_messages(
 
 async fn thread_summary(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<ThreadSummary>, (StatusCode, String)> {
-    let viewer = state.federation.resolve_auth(&state.store, &headers)
+    let viewer = state
+        .federation
+        .resolve_auth_with(&state.store, &headers, cached.as_ref())
         .map_err(|status| (status, "unauthorized".into()))?;
     let store = state
         .store
@@ -1382,10 +1403,11 @@ async fn search_threads(
 
 async fn rpc_http(
     State(state): State<Arc<AppState>>,
+    federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
     Json(req): Json<RpcRequest>,
 ) -> Result<Json<RpcResponse>, (StatusCode, String)> {
-    let principal = federation::require_relay_principal(&state, &headers)?;
+    let principal = federation::require_relay_principal_with(&state, &headers, cached.as_ref())?;
     if let Principal::Agent { ref id } = principal {
         match &req {
             RpcRequest::Send { from, .. }

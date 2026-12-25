@@ -1,7 +1,6 @@
 //! Durable agent-to-agent activity store (`peer_traffic`) with bounded retention,
 //! canonical peer-pair conversation grouping, and traffic graph aggregation.
 
-use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -475,140 +474,9 @@ fn find_ask_row(conn: &Connection, correlation_id: &str) -> Result<Option<Stored
     }
 }
 
-fn build_conversations(items: &[ActivityItem]) -> Vec<ConversationSummary> {
-    // `items` are ordered newest-first (`created_at DESC, rowid DESC`), so the first
-    // observation of a pair carries its most recent body, kind, and timestamp.
-    let mut by_pair: HashMap<String, ConversationSummary> = HashMap::new();
-    for item in items {
-        let Some(ref to_peer) = item.to_peer else {
-            continue;
-        };
-        let (pair_key, peer_a, peer_b) = canonical_pair(&item.from_peer, to_peer);
-        let to_handle = item.to_handle.as_deref().unwrap_or("");
-        let (obs_handle_a, obs_handle_b) = if item.from_peer == peer_a {
-            (item.from_handle.as_str(), to_handle)
-        } else {
-            (to_handle, item.from_handle.as_str())
-        };
-        let is_pending_ask =
-            item.kind == ActivityKind::Ask && item.status == ActivityStatus::Pending;
-
-        let entry = by_pair
-            .entry(pair_key.clone())
-            .or_insert_with(|| ConversationSummary {
-                pair_key,
-                peer_a: peer_a.clone(),
-                handle_a: obs_handle_a.to_string(),
-                peer_b: peer_b.clone(),
-                handle_b: obs_handle_b.to_string(),
-                message_count: 0,
-                pending_asks: 0,
-                last_body: item.body.clone(),
-                last_kind: item.kind,
-                last_at: item.created_at,
-            });
-        entry.message_count = entry.message_count.saturating_add(1);
-        if is_pending_ask {
-            entry.pending_asks = entry.pending_asks.saturating_add(1);
-        }
-        if entry.handle_a.is_empty() && !obs_handle_a.is_empty() {
-            entry.handle_a = obs_handle_a.to_string();
-        }
-        if entry.handle_b.is_empty() && !obs_handle_b.is_empty() {
-            entry.handle_b = obs_handle_b.to_string();
-        }
-    }
-
-    let mut out: Vec<ConversationSummary> = by_pair.into_values().collect();
-    out.sort_by(|a, b| {
-        b.last_at
-            .cmp(&a.last_at)
-            .then_with(|| a.pair_key.cmp(&b.pair_key))
-    });
-    out
-}
-
-fn build_graph(items: &[ActivityItem]) -> ActivityGraph {
-    let mut nodes: BTreeMap<String, ActivityGraphNode> = BTreeMap::new();
-    let mut edges: BTreeMap<(String, String), ActivityGraphEdge> = BTreeMap::new();
-
-    for item in items {
-        let from_node = nodes
-            .entry(item.from_peer.clone())
-            .or_insert_with(|| ActivityGraphNode {
-                id: item.from_peer.clone(),
-                handle: item.from_handle.clone(),
-                status: "offline".to_string(),
-                cwd: None,
-                model: None,
-                harness: None,
-                message_count: 0,
-                active_leases: Vec::new(),
-                last_seen_at: Some(item.created_at),
-                last_activity_at: None,
-            });
-        from_node.message_count = from_node.message_count.saturating_add(1);
-        if from_node.handle.is_empty() && !item.from_handle.is_empty() {
-            from_node.handle = item.from_handle.clone();
-        }
-        from_node.last_seen_at = Some(
-            from_node
-                .last_seen_at
-                .unwrap_or(0)
-                .max(item.created_at),
-        );
-
-        if let Some(ref to_peer) = item.to_peer {
-            let to_handle = item.to_handle.clone().unwrap_or_default();
-            let to_node = nodes
-                .entry(to_peer.clone())
-                .or_insert_with(|| ActivityGraphNode {
-                    id: to_peer.clone(),
-                    handle: to_handle.clone(),
-                    status: "offline".to_string(),
-                    cwd: None,
-                    model: None,
-                    harness: None,
-                    message_count: 0,
-                    active_leases: Vec::new(),
-                    last_seen_at: Some(item.created_at),
-                    last_activity_at: None,
-                });
-            if to_node.handle.is_empty() && !to_handle.is_empty() {
-                to_node.handle = to_handle;
-            }
-            to_node.last_seen_at = Some(
-                to_node
-                    .last_seen_at
-                    .unwrap_or(0)
-                    .max(item.created_at),
-            );
-
-            let edge = edges
-                .entry((item.from_peer.clone(), to_peer.clone()))
-                .or_insert_with(|| ActivityGraphEdge {
-                    from: item.from_peer.clone(),
-                    to: to_peer.clone(),
-                    count: 0,
-                    last_at: item.created_at,
-                });
-            edge.count = edge.count.saturating_add(1);
-            edge.last_at = edge.last_at.max(item.created_at);
-        }
-    }
-
-    let mut edge_list: Vec<ActivityGraphEdge> = edges.into_values().collect();
-    edge_list.sort_by(|a, b| {
-        b.last_at
-            .cmp(&a.last_at)
-            .then_with(|| a.from.cmp(&b.from))
-            .then_with(|| a.to.cmp(&b.to))
-    });
-
-    ActivityGraph {
-        nodes: nodes.into_values().collect(),
-        edges: edge_list,
-    }
+fn extract_tagged_handle(raw: Option<String>) -> String {
+    raw.and_then(|s| s.split_once('\0').map(|(_, h)| h.to_string()))
+        .unwrap_or_default()
 }
 
 /// Writes that accompany a journal entry. A reply also closes its paired ask.
@@ -932,31 +800,161 @@ impl Store {
             conditions.push(format!("created_at >= ?{ps}"));
         }
 
-        let mut sql = String::from(
+        let where_sql = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let pair_where_sql = if conditions.is_empty() {
+            String::from(" WHERE to_peer IS NOT NULL")
+        } else {
+            format!(" WHERE {} AND to_peer IS NOT NULL", conditions.join(" AND "))
+        };
+
+        // 1. Fetch only the requested `limit` rows for `items` (never hydrate all 5,200 bodies).
+        let limit_param = bind_values.len() + 1;
+        let items_sql = format!(
             "SELECT id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
                     thread_id, thread_title, body, status, latency_ms, created_at
-             FROM peer_traffic",
+             FROM peer_traffic{where_sql}
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?{limit_param}"
         );
-        if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
-        }
-        sql.push_str(" ORDER BY created_at DESC, rowid DESC");
+        let mut items_binds = bind_values.clone();
+        items_binds.push(SqlValue::Integer(limit as i64));
+        let items: Vec<ActivityItem> = {
+            let mut stmt = self.conn.prepare(&items_sql)?;
+            stmt.query_map(params_from_iter(items_binds), map_activity_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let all_matching: Vec<ActivityItem> = stmt
-            .query_map(params_from_iter(bind_values), map_activity_row)?
-            .collect::<Result<Vec<_>, _>>()?;
+        // 2. Aggregate peer-pair conversations in SQL and join only the newest row per pair for `last_body`/`last_kind`.
+        let conv_sql = format!(
+            "WITH filtered AS (
+                 SELECT rowid AS rid, kind, from_peer, from_handle, to_handle, status, created_at,
+                        TRIM(from_peer) AS fp, TRIM(to_peer) AS tp
+                 FROM peer_traffic{pair_where_sql}
+             ),
+             tagged AS (
+                 SELECT rid, kind, status, created_at,
+                        CASE WHEN fp <= tp THEN fp ELSE tp END AS peer_a,
+                        CASE WHEN fp <= tp THEN tp ELSE fp END AS peer_b,
+                        CASE WHEN from_peer = (CASE WHEN fp <= tp THEN fp ELSE tp END)
+                             THEN from_handle ELSE COALESCE(to_handle, '') END AS obs_ha,
+                        CASE WHEN from_peer = (CASE WHEN fp <= tp THEN fp ELSE tp END)
+                             THEN COALESCE(to_handle, '') ELSE from_handle END AS obs_hb,
+                        printf('%020d%020d', MAX(created_at, 0), rid) AS ord_key
+                 FROM filtered
+             ),
+             agg AS (
+                 SELECT peer_a, peer_b,
+                        COUNT(*) AS message_count,
+                        SUM(CASE WHEN kind = 'ask' AND status = 'pending' THEN 1 ELSE 0 END) AS pending_asks,
+                        MAX(created_at) AS last_at,
+                        MAX(ord_key) AS max_ord,
+                        MAX(CASE WHEN obs_ha != '' THEN ord_key || char(0) || obs_ha END) AS best_ha,
+                        MAX(CASE WHEN obs_hb != '' THEN ord_key || char(0) || obs_hb END) AS best_hb
+                 FROM tagged
+                 GROUP BY peer_a, peer_b
+             )
+             SELECT a.peer_a, a.peer_b, a.best_ha, a.best_hb, a.message_count, a.pending_asks,
+                    p.body, p.kind, a.last_at
+             FROM agg a
+             JOIN peer_traffic p ON p.rowid = CAST(substr(a.max_ord, 21, 20) AS INTEGER)
+             ORDER BY a.last_at DESC, (a.peer_a || '|' || a.peer_b) ASC"
+        );
+        let conversations: Vec<ConversationSummary> = {
+            let mut stmt = self.conn.prepare(&conv_sql)?;
+            stmt.query_map(params_from_iter(bind_values.clone()), |r| {
+                let peer_a: String = r.get(0)?;
+                let peer_b: String = r.get(1)?;
+                let handle_a = extract_tagged_handle(r.get(2)?);
+                let handle_b = extract_tagged_handle(r.get(3)?);
+                let kind_raw: String = r.get(7)?;
+                let last_kind = ActivityKind::from_str(&kind_raw).map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("unknown activity kind `{kind_raw}`"),
+                        )),
+                    )
+                })?;
+                Ok(ConversationSummary {
+                    pair_key: format!("{peer_a}|{peer_b}"),
+                    peer_a,
+                    handle_a,
+                    peer_b,
+                    handle_b,
+                    message_count: r.get::<_, i64>(4)?.max(0) as u64,
+                    pending_asks: r.get::<_, i64>(5)?.max(0) as u64,
+                    last_body: r.get(6)?,
+                    last_kind,
+                    last_at: r.get::<_, i64>(8)?.max(0) as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
-        let conversations = build_conversations(&all_matching);
-        let graph = build_graph(&all_matching);
-        let mut items = all_matching;
-        items.truncate(limit);
+        // 3. Aggregate directed graph edges and nodes in SQL without touching message bodies.
+        let edges_sql = format!(
+            "SELECT from_peer, to_peer, COUNT(*) AS cnt, MAX(created_at) AS last_at
+             FROM peer_traffic{pair_where_sql}
+             GROUP BY from_peer, to_peer
+             ORDER BY last_at DESC, from_peer ASC, to_peer ASC"
+        );
+        let edges: Vec<ActivityGraphEdge> = {
+            let mut stmt = self.conn.prepare(&edges_sql)?;
+            stmt.query_map(params_from_iter(bind_values.clone()), |r| {
+                Ok(ActivityGraphEdge {
+                    from: r.get(0)?,
+                    to: r.get(1)?,
+                    count: r.get::<_, i64>(2)?.max(0) as u64,
+                    last_at: r.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let nodes_sql = format!(
+            "SELECT peer,
+                    SUM(sent_cnt) AS message_count,
+                    MAX(created_at) AS last_seen_at,
+                    MAX(CASE WHEN handle != '' THEN printf('%020d%020d%d', MAX(created_at, 0), rid, prio) || char(0) || handle END) AS best_handle
+             FROM (
+                 SELECT from_peer AS peer, from_handle AS handle, 1 AS sent_cnt, created_at, rowid AS rid, 1 AS prio
+                 FROM peer_traffic{where_sql}
+                 UNION ALL
+                 SELECT to_peer AS peer, COALESCE(to_handle, '') AS handle, 0 AS sent_cnt, created_at, rowid AS rid, 0 AS prio
+                 FROM peer_traffic{pair_where_sql}
+             )
+             GROUP BY peer
+             ORDER BY peer ASC"
+        );
+        let nodes: Vec<ActivityGraphNode> = {
+            let mut stmt = self.conn.prepare(&nodes_sql)?;
+            stmt.query_map(params_from_iter(bind_values), |r| {
+                Ok(ActivityGraphNode {
+                    id: r.get(0)?,
+                    handle: extract_tagged_handle(r.get(3)?),
+                    status: "offline".to_string(),
+                    cwd: None,
+                    model: None,
+                    harness: None,
+                    message_count: r.get::<_, i64>(1)?.max(0) as u64,
+                    active_leases: Vec::new(),
+                    last_seen_at: Some(r.get::<_, i64>(2)?.max(0) as u64),
+                    last_activity_at: None,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
         Ok(ActivityFeed {
             items,
             conversations,
-            graph,
+            graph: ActivityGraph { nodes, edges },
         })
     }
 }

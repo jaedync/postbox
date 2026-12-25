@@ -105,10 +105,16 @@ fn republish_and_answers_advance_revs_and_stale_answer_changes_nothing() {
 fn automatic_ticks_are_not_human_participation_or_new_discussion() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let agent = Principal::Agent { id: "survey".into() };
+    let clock = Principal::Human { id: "clock".into() };
     let thread = store.create_thread("work", "Survey", Store::target_any(), [], 1).unwrap();
     let id = &thread.id;
     store.apply_command(id, &Command::AgentClaim { agent: "survey".into() }, &agent, 2).unwrap();
+    // Non-due sweep skips quiet ticks completely (zero clock audit rows).
     store.sweep_due(3).unwrap();
+    let quiet_events = store.list_thread_audit(id).unwrap();
+    assert!(!quiet_events.iter().any(|event| event.actor == "clock"));
+    // Explicit/due clock tick audit entries still stay excluded from human participation.
+    store.apply_command(id, &Command::Tick { now: 3 }, &clock, 3).unwrap();
     let events = store.list_thread_audit(id).unwrap();
     assert!(events.iter().any(|event| event.actor == "clock"));
     let summary = store.get_thread(id).unwrap();

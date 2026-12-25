@@ -1014,6 +1014,61 @@ fn load_reactions_for_message(
         .collect())
 }
 
+fn load_reactions_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+    viewer_principal_id: Option<&str>,
+) -> Result<HashMap<String, Vec<ReactionSummary>>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.message_id, r.emoji, r.principal_id, r.handle
+         FROM message_reactions r
+         JOIN messages m ON m.id = r.message_id
+         WHERE m.thread_id = ?1
+         ORDER BY r.created_at ASC, r.rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![thread_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+
+    #[allow(clippy::type_complexity)]
+    let mut per_msg: HashMap<String, (Vec<String>, HashMap<String, (Vec<String>, bool)>)> =
+        HashMap::new();
+    for row in rows {
+        let (msg_id, emoji, pid, handle) = row?;
+        let (order, grouped) = per_msg.entry(msg_id).or_default();
+        let entry = grouped.entry(emoji.clone()).or_insert_with(|| {
+            order.push(emoji);
+            (Vec::new(), false)
+        });
+        entry.0.push(handle);
+        if viewer_principal_id == Some(pid.as_str()) {
+            entry.1 = true;
+        }
+    }
+
+    let mut out = HashMap::with_capacity(per_msg.len());
+    for (msg_id, (order, mut grouped)) in per_msg {
+        let summaries = order
+            .into_iter()
+            .filter_map(|emoji| {
+                grouped.remove(&emoji).map(|(handles, reacted_by_me)| ReactionSummary {
+                    emoji,
+                    count: handles.len(),
+                    handles,
+                    reacted_by_me,
+                })
+            })
+            .collect();
+        out.insert(msg_id, summaries);
+    }
+    Ok(out)
+}
+
 pub(crate) fn record_activity_on_conn(
     conn: &Connection,
     principal_id: &str,
@@ -1466,26 +1521,30 @@ impl Store {
             }
         }
 
-        // Load handle map for authors present in this thread.
-        let mut handle_cache: HashMap<String, String> = HashMap::new();
+        // Batch-load all reactions and unique author handles for the thread (zero N+1 queries).
+        let mut reactions_by_msg =
+            load_reactions_for_thread(&self.conn, thread_id, viewer_principal_id)?;
+        let mut unique_authors: Vec<String> = Vec::new();
+        let mut seen_authors: HashSet<&str> = HashSet::new();
+        for msg in &messages {
+            if seen_authors.insert(msg.author.as_str()) {
+                unique_authors.push(msg.author.clone());
+            }
+        }
+        let author_handles = self.lookup_handles(&unique_authors)?;
+
         for msg in &mut messages {
-            let handle = if let Some(cached) = handle_cache.get(&msg.author) {
-                cached.clone()
-            } else {
-                let resolved = self
-                    .lookup_handle(&msg.author)?
-                    .unwrap_or_else(|| {
-                        if msg.via == "agent" {
-                            candidate_agent_handle(&msg.author, 0)
-                        } else {
-                            sanitize_human_handle(&msg.author)
-                        }
-                    });
-                handle_cache.insert(msg.author.clone(), resolved.clone());
-                resolved
-            };
-            msg.author_handle = handle;
-            msg.reactions = load_reactions_for_message(&self.conn, &msg.id, viewer_principal_id)?;
+            msg.author_handle = author_handles
+                .get(&msg.author)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if msg.via == "agent" {
+                        candidate_agent_handle(&msg.author, 0)
+                    } else {
+                        sanitize_human_handle(&msg.author)
+                    }
+                });
+            msg.reactions = reactions_by_msg.remove(&msg.id).unwrap_or_default();
             msg.read_by = read_by_msg.remove(&msg.id).unwrap_or_default();
         }
         Ok(messages)

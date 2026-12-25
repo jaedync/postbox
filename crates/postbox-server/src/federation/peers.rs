@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::events::ResponseEventKind;
 use crate::{now_secs, AppState};
 
+use super::auth::CachedAuth;
 use super::history::{self, Observation};
 use super::state::MAX_TOTAL_PEERS;
 use super::types::{
@@ -20,7 +21,7 @@ use super::types::{
 };
 use super::validation::{
     extract_peer_harness, extract_peer_model, lock_inner, parse_peer_identity,
-    principal_matches_peer, principal_owns_peer, require_relay_principal,
+    principal_matches_peer, principal_owns_peer, require_relay_principal_with,
     resolve_effective_principal_key, validate_endpoint, validate_identifier,
 };
 
@@ -28,6 +29,15 @@ pub const PEER_STALE_AFTER_SECS: u64 = 60;
 pub const PEER_OFFLINE_AFTER_SECS: u64 = 180;
 /// Offline peers older than this TTL are pruned automatically so transient sessions never exhaust MAX_TOTAL_PEERS.
 pub const PEER_PRUNE_AFTER_SECS: u64 = 300;
+/// Steady-state heartbeats skip SQLite handle touches within this interval when registration and display name are unchanged.
+const HEARTBEAT_HANDLE_TOUCH_SECS: u64 = 300;
+
+fn is_numbered_variant_for_peer(handle: &str, base: &str) -> bool {
+    handle
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v >= 2))
+}
 
 /// Snapshot the owner and listening capability under the same registry lock.
 pub(crate) fn require_forum_listener(
@@ -60,8 +70,13 @@ pub(super) fn prune_expired_offline_peers(
     now: u64,
 ) -> Vec<String> {
     let mut expired = Vec::new();
+    let mut any_went_offline = false;
     for rec in inner.peers.values_mut() {
+        let was_offline = rec.status == PeerStatus::Offline;
         rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
+        if !was_offline && rec.status == PeerStatus::Offline {
+            any_went_offline = true;
+        }
         if rec.status == PeerStatus::Offline
             && now.saturating_sub(rec.last_seen_at) >= PEER_PRUNE_AFTER_SECS
         {
@@ -73,6 +88,9 @@ pub(super) fn prune_expired_offline_peers(
         if inner.inboxes.get(addr).is_some_and(|q| q.is_empty()) {
             inner.inboxes.remove(addr);
         }
+    }
+    if any_went_offline || !expired.is_empty() {
+        inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
     }
     expired
 }
@@ -137,6 +155,7 @@ fn evict_oldest_offline_peer(inner: &mut super::state::FederationInner) -> Optio
     if inner.inboxes.get(&victim).is_some_and(|q| q.is_empty()) {
         inner.inboxes.remove(&victim);
     }
+    inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
     Some(victim)
 }
 
@@ -332,10 +351,11 @@ pub(super) struct RegisteredPeer {
 
 pub(super) async fn register_peer(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     Json(body): Json<PeerRegisterBody>,
 ) -> Result<Json<RegisteredPeer>, (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     let (is_human, caller_id) = match principal {
         Principal::Human { id } => (true, id),
         Principal::Agent { id } => (false, id),
@@ -468,6 +488,7 @@ pub(super) async fn register_peer(
             .map(|p| transition_peer_status(p.status, PeerEvent::Heartbeat { now }, now))
             .unwrap_or(PeerStatus::Online);
         let owner_for_evict = caller_id.clone();
+        let sync_epoch = inner.offline_epoch;
         let rec = FederatedPeerRecord {
             address: address.clone(),
             name: name.clone(),
@@ -484,6 +505,9 @@ pub(super) async fn register_peer(
             model: next_model,
             harness: next_harness,
             last_seen_at: now,
+            last_handle_sync_epoch: sync_epoch,
+            last_preferred_name: preferred_name.clone(),
+            last_db_touch_at: now,
         };
         let view = rec.view(existing_last_activity);
         inner.peers.insert(address.clone(), rec);
@@ -500,6 +524,9 @@ pub(super) async fn register_peer(
             })
             .map(|(addr, _)| addr.clone())
             .collect();
+        if !duplicate_offline_addrs.is_empty() {
+            inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
+        }
         for ghost_addr in duplicate_offline_addrs {
             inner.peers.remove(&ghost_addr);
             if inner.inboxes.get(&ghost_addr).is_some_and(|q| q.is_empty()) {
@@ -746,10 +773,11 @@ fn resolve_liveness_peer(
 /// `POST /api/peers/heartbeat` (authenticated): refreshes `last_seen_at` and marks peer `Online`.
 pub(super) async fn heartbeat_peer(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     let parsed = parse_optional_liveness_body(&body)?;
     let (resolved, short_name, machine) = resolve_liveness_peer(&state, &principal, &parsed)?;
     let (is_human, caller_id) = match &principal {
@@ -778,18 +806,25 @@ pub(super) async fn heartbeat_peer(
         ));
     }
 
-    // Collect matching registered peers, active principals, and offline principals first, then drop `federation.inner` before locking `broker`/`store`.
+    struct HeartbeatSnapshot {
+        can_fast_path: bool,
+        fast_handles: HashMap<String, String>,
+        matched_targets: Vec<(String, String)>,
+        active_principals: HashSet<String>,
+        offline_principals: HashSet<String>,
+    }
+
+    // Fast-path steady-state heartbeats in memory when registration, display name, and offline
+    // reclamation epoch are unchanged (skips broker lock, SQLite lock, WAL fsync, and 13 table scans).
     let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
-    let (matched_targets, mut active_principals, offline_principals): (
-        Vec<(String, String)>,
-        HashSet<String>,
-        HashSet<String>,
-    ) = {
+    let mut snapshot: HeartbeatSnapshot = {
         let inner = lock_inner(&state)?;
-        let (mut active, mut offline) = collect_active_and_offline_principals(&inner, now);
-        active.insert(insert_handle_key.clone());
-        offline.remove(&insert_handle_key);
         let mut out = Vec::new();
+        let mut fast_map = HashMap::new();
+        let mut all_fast = true;
+        let preferred_base = preferred_name
+            .as_deref()
+            .and_then(postbox_store::sanitize_agent_display_name);
         for rec in inner.peers.values() {
             let matches = if exact_qualified {
                 rec.address == resolved
@@ -803,30 +838,79 @@ pub(super) async fn heartbeat_peer(
                     &rec.owner_principal_id,
                     Some(&rec.address),
                 );
-                offline.remove(&eff);
-                active.insert(eff);
+                let desired_base = preferred_base
+                    .clone()
+                    .unwrap_or_else(|| postbox_store::candidate_agent_handle(&eff, 0));
+                let peer_fast_ok = !rec.handle.is_empty()
+                    && rec.status != PeerStatus::Offline
+                    && rec.last_preferred_name == preferred_name
+                    && now.saturating_sub(rec.last_db_touch_at) < HEARTBEAT_HANDLE_TOUCH_SECS
+                    && (rec.last_handle_sync_epoch == inner.offline_epoch
+                        || !is_numbered_variant_for_peer(&rec.handle, &desired_base));
+                if peer_fast_ok {
+                    fast_map.insert(rec.address.clone(), rec.handle.clone());
+                } else {
+                    all_fast = false;
+                }
                 out.push((rec.address.clone(), rec.owner_principal_id.clone()));
             }
         }
-        (out, active, offline)
+        if all_fast && !out.is_empty() {
+            HeartbeatSnapshot {
+                can_fast_path: true,
+                fast_handles: fast_map,
+                matched_targets: out,
+                active_principals: HashSet::new(),
+                offline_principals: HashSet::new(),
+            }
+        } else {
+            let (mut active, mut offline) = collect_active_and_offline_principals(&inner, now);
+            active.insert(insert_handle_key.clone());
+            offline.remove(&insert_handle_key);
+            for (addr, owner) in &out {
+                let eff = resolve_effective_principal_key(owner, Some(addr));
+                offline.remove(&eff);
+                active.insert(eff);
+            }
+            HeartbeatSnapshot {
+                can_fast_path: false,
+                fast_handles: HashMap::new(),
+                matched_targets: out,
+                active_principals: active,
+                offline_principals: offline,
+            }
+        }
     };
-    append_active_broker_principals(&state, &mut active_principals).await;
 
-    // Upsert handle(s) in SQLite while `federation.inner` and `broker` are NOT held.
-    let (resolved_handles, precomputed_handle): (HashMap<String, String>, String) = {
+    let (resolved_handles, precomputed_handle, did_db_sync): (
+        HashMap<String, String>,
+        String,
+        bool,
+    ) = if snapshot.can_fast_path {
+        let fallback = snapshot
+            .fast_handles
+            .get(&insert_addr)
+            .or_else(|| snapshot.fast_handles.values().next())
+            .cloned()
+            .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
+        (snapshot.fast_handles, fallback, false)
+    } else {
+        append_active_broker_principals(&state, &mut snapshot.active_principals).await;
+
+        // Upsert handle(s) in SQLite while `federation.inner` and `broker` are NOT held.
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         let mut map = HashMap::new();
-        for (addr, owner) in &matched_targets {
+        for (addr, owner) in &snapshot.matched_targets {
             let key = resolve_effective_principal_key(owner, Some(addr));
             let h = store
                 .upsert_agent_handle_reclaiming_with_offline(
                     &key,
                     preferred_name.as_deref(),
-                    &active_principals,
-                    &offline_principals,
+                    &snapshot.active_principals,
+                    &snapshot.offline_principals,
                     now,
                 )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -834,13 +918,13 @@ pub(super) async fn heartbeat_peer(
         }
         let fallback = if let Some(existing) = map.get(&insert_addr) {
             existing.clone()
-        } else if matched_targets.is_empty() {
+        } else if snapshot.matched_targets.is_empty() {
             store
                 .upsert_agent_handle_reclaiming_with_offline(
                     &insert_handle_key,
                     preferred_name.as_deref(),
-                    &active_principals,
-                    &offline_principals,
+                    &snapshot.active_principals,
+                    &snapshot.offline_principals,
                     now,
                 )
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -849,7 +933,7 @@ pub(super) async fn heartbeat_peer(
                 postbox_store::candidate_agent_handle(&insert_handle_key, 0)
             })
         };
-        (map, fallback)
+        (map, fallback, true)
     };
 
     let mut updated_addrs: Vec<String> = Vec::new();
@@ -862,6 +946,7 @@ pub(super) async fn heartbeat_peer(
     {
         let mut history = history::lock(&state)?;
         let mut inner = lock_inner(&state)?;
+        let sync_epoch = inner.offline_epoch;
         let mut updated = false;
         let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
@@ -920,6 +1005,11 @@ pub(super) async fn heartbeat_peer(
                 } else {
                     response_handle = rec.handle.clone();
                 }
+                if did_db_sync {
+                    rec.last_handle_sync_epoch = sync_epoch;
+                    rec.last_preferred_name = preferred_name.clone();
+                    rec.last_db_touch_at = now;
+                }
                 updated_addrs.push(rec.address.clone());
                 updated = true;
             }
@@ -972,6 +1062,9 @@ pub(super) async fn heartbeat_peer(
                     model: incoming_model,
                     harness: incoming_harness,
                     last_seen_at: now,
+                    last_handle_sync_epoch: sync_epoch,
+                    last_preferred_name: preferred_name.clone(),
+                    last_db_touch_at: now,
                 },
             );
         }
@@ -1019,10 +1112,11 @@ pub(super) async fn heartbeat_peer(
 /// and sweeps liveness so every agent waiting on this peer wakes up with `peer_offline`.
 pub(super) async fn disconnect_peer(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     let parsed = parse_optional_liveness_body(&body)?;
     let (resolved, short_name, machine) = resolve_liveness_peer(&state, &principal, &parsed)?;
     let (is_human, caller_id) = match &principal {
@@ -1104,9 +1198,13 @@ pub(super) async fn disconnect_peer(
                     model: None,
                     harness: None,
                     last_seen_at: now,
+                    last_handle_sync_epoch: 0,
+                    last_preferred_name: None,
+                    last_db_touch_at: 0,
                 },
             );
         }
+        inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
         let targets = history::targets(&inner, &updated_addrs);
         drop(inner);
         history.observe(&state, &targets, Observation::Disconnect, now);
