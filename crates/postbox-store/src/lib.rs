@@ -581,8 +581,8 @@ fn migrate_threads_next_due_at(conn: &Connection) -> Result<(), StoreError> {
     }
     if !has_idx(&tx)? {
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_threads_due ON threads(next_due_at)
-             WHERE trashed_at IS NULL AND phase IN ('working', 'snoozed');",
+            "CREATE INDEX IF NOT EXISTS idx_threads_due ON threads(phase, next_due_at)
+             WHERE trashed_at IS NULL AND next_due_at IS NOT NULL;",
         )?;
     }
     tx.commit()?;

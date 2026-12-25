@@ -127,6 +127,7 @@ fn b02_cascade_fk_indexes_exist_and_rowid_fts_purge_cleans_all_entries() {
             .unwrap()
     };
     for expected in [
+        "idx_threads_due",
         "idx_answers_thread",
         "idx_event_replay_thread",
         "idx_event_replay_artifact",
@@ -138,6 +139,29 @@ fn b02_cascade_fk_indexes_exist_and_rowid_fts_purge_cleans_all_entries() {
             "missing required FK index `{expected}`; found: {indexes:?}"
         );
     }
+
+    // Verify B01 sweeper query uses idx_threads_due (not idx_threads_phase) without needing ANALYZE.
+    let plan: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM threads
+                  WHERE trashed_at IS NULL AND phase = 'working' AND next_due_at IS NOT NULL AND next_due_at <= 500
+                 UNION ALL
+                 SELECT id FROM threads
+                  WHERE trashed_at IS NULL AND phase = 'snoozed' AND next_due_at IS NOT NULL AND next_due_at <= 500",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let due_hits = plan.iter().filter(|line| line.contains("idx_threads_due")).count();
+    assert_eq!(
+        due_hits, 2,
+        "B01 sweeper query must seek idx_threads_due for both working and snoozed phases: {plan:?}"
+    );
 
     assert!(!store.search("PurgeTitleToken", 10).unwrap().is_empty());
     assert_eq!(store.search("PurgeBodyToken", 10).unwrap().len(), 1);
