@@ -42,10 +42,10 @@ pub use state::{
     extract_raw_auth_token, extract_session_cookie, FederationState, SESSION_COOKIE_NAME,
 };
 pub use types::{
-    transition_device_auth, transition_peer_status, transition_token, AuthContext,
-    DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerEvent, PeerStatus,
-    PeerTransport, PeerView, RelayMessage, TokenCommand, TokenMetadata, TokenScope, TokenStatus,
-    TokenTransitionError,
+    transition_device_auth, transition_peer_status, transition_remote_reply, transition_token,
+    AuthContext, DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerEvent,
+    PeerStatus, PeerTransport, PeerView, RelayMessage, RemoteReplyEvent, RemoteReplyPhase,
+    TokenCommand, TokenMetadata, TokenScope, TokenStatus, TokenTransitionError,
 };
 pub use validation::{
     allow_local_federation, extract_peer_harness, extract_peer_model, principal_matches_peer,

@@ -497,9 +497,14 @@ impl JournalInner {
     }
 }
 
+/// Grace window preserving `/api/wait?ask_id=...` eligibility across a poll timeout reconnect.
+const ASK_WATCHER_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+const MAX_ASK_WATCHER_GRACE: usize = 2048;
+
 struct AskWatcherGuard {
     ask_id: String,
     registry: Arc<Mutex<HashMap<String, usize>>>,
+    grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Drop for AskWatcherGuard {
@@ -646,6 +651,7 @@ pub struct EventJournal {
     inner: Arc<Mutex<JournalInner>>,
     tx: broadcast::Sender<Arc<SequencedEvent>>,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
+    ask_watcher_grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     storage: JournalStorage,
 }
 
@@ -784,6 +790,7 @@ impl EventJournal {
             inner: Arc::new(Mutex::new(inner)),
             tx,
             ask_watchers: Arc::new(Mutex::new(HashMap::new())),
+            ask_watcher_grace: Arc::new(Mutex::new(HashMap::new())),
             storage,
         }
     }
@@ -819,6 +826,33 @@ impl EventJournal {
             .lock()
             .map(|map| map.get(ask_id).copied().unwrap_or(0) > 0)
             .unwrap_or(false)
+    }
+
+    /// Return true if `ask_id` has an active live subscriber OR a `/api/wait` watcher that
+    /// recently timed out and is within its reconnect grace window.
+    pub fn has_ask_watcher_or_grace(&self, ask_id: &str) -> bool {
+        if self.has_ask_watcher(ask_id) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let Ok(mut grace) = self.ask_watcher_grace.lock() else {
+            return false;
+        };
+        match grace.get(ask_id).copied() {
+            Some(until) if until > now => true,
+            Some(_) => {
+                grace.remove(ask_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Consume any reconnect grace entry for `ask_id` once it reaches a terminal outcome.
+    pub(crate) fn clear_ask_watcher_grace(&self, ask_id: &str) {
+        if let Ok(mut grace) = self.ask_watcher_grace.lock() {
+            grace.remove(ask_id);
+        }
     }
 
     /// Assign the next monotonic `seq`, persist the counter durably when configured,
@@ -1051,6 +1085,7 @@ impl EventJournal {
             Some(AskWatcherGuard {
                 ask_id: ask_id.clone(),
                 registry: Arc::clone(&self.ask_watchers),
+                grace: Arc::clone(&self.ask_watcher_grace),
             })
         } else {
             None
@@ -1197,10 +1232,23 @@ impl JournalSubscription {
 
         match tokio::time::timeout(timeout, self.next_event()).await {
             Ok(Some(ev)) => WaitOutcome::Matched(ev),
-            Ok(None) | Err(_) => WaitOutcome::TimedOut {
-                last_seq: self.last_seq(),
-                cursor_reset,
-            },
+            Ok(None) | Err(_) => {
+                if let Some(ref guard) = self._ask_guard
+                    && let Ok(mut grace) = guard.grace.lock()
+                {
+                    let now = std::time::Instant::now();
+                    if grace.len() >= MAX_ASK_WATCHER_GRACE {
+                        grace.retain(|_, until| *until > now);
+                    }
+                    if grace.len() < MAX_ASK_WATCHER_GRACE || grace.contains_key(&guard.ask_id) {
+                        grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
+                    }
+                }
+                WaitOutcome::TimedOut {
+                    last_seq: self.last_seq(),
+                    cursor_reset,
+                }
+            }
         }
     }
 }

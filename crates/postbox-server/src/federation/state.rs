@@ -131,7 +131,7 @@ pub fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
 use super::crypto::generate_event_ticket;
 use super::types::{
     AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerStatus, PeerView,
-    RelayMessage, RemoteReplyRoute, TokenScope,
+    RelayMessage, RemoteReplyPhase, RemoteReplyRoute, TokenScope,
 };
 use crate::liveness::PeerPresenceSnapshot;
 
@@ -184,11 +184,20 @@ impl FederationInner {
         }
     }
 
-    pub(super) fn sweep_stale_remote_replies(&mut self, now: u64) -> usize {
-        let before = self.pending_remote_replies.len();
-        self.pending_remote_replies
-            .retain(|_, route| now.saturating_sub(route.created_at) < REMOTE_REPLY_TTL_SECS);
-        before.saturating_sub(self.pending_remote_replies.len())
+    pub(super) fn sweep_stale_remote_replies(&mut self, now: u64) -> Vec<String> {
+        let expired: Vec<String> = self
+            .pending_remote_replies
+            .iter()
+            .filter(|(_, route)| {
+                route.phase == RemoteReplyPhase::Pending
+                    && now.saturating_sub(route.created_at) >= REMOTE_REPLY_TTL_SECS
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            self.pending_remote_replies.remove(id);
+        }
+        expired
     }
 
     /// Canonicalize an unqualified short peer name to its registered `name@machine` address
@@ -279,17 +288,17 @@ impl FederationState {
     }
 
     /// Tick federated peer heartbeat TTLs against `now`, sweep stale remote reply routes and expired
-    /// event tickets, and report whether a forum listener expired.
+    /// event tickets, and report whether a forum listener expired plus any expired remote ask IDs.
     pub(crate) fn tick_and_snapshot_peers(
         &self,
         now: u64,
         stale_after: u64,
         offline_after: u64,
-    ) -> (Vec<PeerPresenceSnapshot>, bool) {
+    ) -> (Vec<PeerPresenceSnapshot>, bool, Vec<String>) {
         let Ok(mut inner) = self.inner.lock() else {
-            return (Vec::new(), false);
+            return (Vec::new(), false, Vec::new());
         };
-        inner.sweep_stale_remote_replies(now);
+        let expired_remote_asks = inner.sweep_stale_remote_replies(now);
         inner.event_tickets.retain(|_, rec| rec.expires_at > now);
         let mut out = Vec::with_capacity(inner.peers.len());
         let mut listener_expired = false;
@@ -315,7 +324,7 @@ impl FederationState {
         if any_went_offline {
             inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
         }
-        (out, listener_expired)
+        (out, listener_expired, expired_remote_asks)
     }
 
     /// Prune expired offline peers and return `(evicted_addresses, active_non_offline_principals)`,

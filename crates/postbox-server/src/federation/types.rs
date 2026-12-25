@@ -372,6 +372,36 @@ pub struct RelayMessage {
     pub at: u64,
 }
 
+/// Closed lifecycle phase for an inbound cross-hub ask reply route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteReplyPhase {
+    Pending,
+    InFlight,
+}
+
+/// Closed event set accepted by [`transition_remote_reply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteReplyEvent {
+    BeginForward,
+    RetryForward,
+}
+
+/// Single pure transition function for [`RemoteReplyPhase`].
+pub fn transition_remote_reply(
+    current: RemoteReplyPhase,
+    event: RemoteReplyEvent,
+) -> Option<RemoteReplyPhase> {
+    match (current, event) {
+        (RemoteReplyPhase::Pending, RemoteReplyEvent::BeginForward) => {
+            Some(RemoteReplyPhase::InFlight)
+        }
+        (RemoteReplyPhase::InFlight, RemoteReplyEvent::RetryForward) => {
+            Some(RemoteReplyPhase::Pending)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct RemoteReplyRoute {
     pub(super) reply_to_peer: String,
@@ -379,6 +409,7 @@ pub(super) struct RemoteReplyRoute {
     pub(super) reply_endpoint: Option<String>,
     pub(super) reply_token: Option<String>,
     pub(super) created_at: u64,
+    pub(super) phase: RemoteReplyPhase,
 }
 
 /// Authenticated caller context resolved from `Authorization: Bearer ...`.

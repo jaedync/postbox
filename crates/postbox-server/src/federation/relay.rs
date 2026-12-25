@@ -20,7 +20,11 @@ use crate::{now_secs, AppState, HubEvent};
 use super::auth::CachedAuth;
 use super::http_client::http_request;
 use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
-use super::types::{FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyRoute};
+use super::state::REMOTE_REPLY_TTL_SECS;
+use super::types::{
+    transition_remote_reply, FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyEvent,
+    RemoteReplyPhase,
+};
 use super::validation::{
     ensure_outbound_host_allowed_with, lock_inner, principal_owns_peer,
     require_relay_principal_with, resolve_effective_principal_key, resolve_peer_effective_key,
@@ -471,11 +475,11 @@ pub(super) async fn peer_ask(
     let event_seq = state.event_journal.head_seq();
     let at = now_secs();
 
-    let (liveness_from, liveness_to, registered) = {
+    let (liveness_from, liveness_to, registered, expired_remote) = {
         // An ask from another hub has its id in the reply routes. Hold them until this ask has its
         // own id, because `forward_peer_ask` looks at the asks of this hub under the same lock.
         let mut inner = lock_inner(&state).map_err(map_text_err)?;
-        inner.sweep_stale_remote_replies(at);
+        let expired = inner.sweep_stale_remote_replies(at);
         let liveness_from = inner.resolve_liveness_peer(&body.from);
         let liveness_to = inner.resolve_liveness_peer(&body.to);
         let reg = if inner.pending_remote_replies.contains_key(&correlation_id) {
@@ -489,8 +493,9 @@ pub(super) async fn peer_ask(
                 timeout_ms,
             )
         };
-        (liveness_from, liveness_to, reg)
+        (liveness_from, liveness_to, reg, expired)
     };
+    state.liveness.record_remote_expired(&expired_remote, at);
     let rx = match registered {
         Ok(rx) => rx,
         Err(RegisterAskError::DuplicateAskId) => {
@@ -765,52 +770,90 @@ pub(super) async fn peer_reply(
     }
 
     // 2. Check remote ask reply routes (originated from another daemon).
-    if let Some((target, route)) = take_remote_reply_route(&state, &body.correlation_id)? {
-        let envelope = ForwardEnvelope::PeerReply {
-            correlation_id: body.correlation_id.clone(),
-            from: body.from.clone(),
-            text: body.text.clone(),
-        };
-        if let Err(err) = post_forward_envelope(
-            &state,
-            &target.endpoint,
-            target.bearer_token.as_deref(),
-            &envelope,
-            "reply",
-        )
-        .await
-        {
-            if !err.refused {
-                // The answer did not arrive, so the peer can send it again.
-                lock_inner(&state)?
-                    .pending_remote_replies
-                    .entry(body.correlation_id)
-                    .or_insert(route);
+    match begin_remote_reply_forward(&state, &body.correlation_id, at)? {
+        RemoteReplyStart::Started { target, created_at } => {
+            let mut guard = InFlightReplyGuard {
+                state: Arc::clone(&state),
+                correlation_id: body.correlation_id.clone(),
+                completed: false,
+            };
+            let envelope = ForwardEnvelope::PeerReply {
+                correlation_id: body.correlation_id.clone(),
+                from: body.from.clone(),
+                text: body.text.clone(),
+            };
+            if let Err(err) = post_forward_envelope(
+                &state,
+                &target.endpoint,
+                target.bearer_token.as_deref(),
+                &envelope,
+                "reply",
+            )
+            .await
+            {
+                guard.completed = true;
+                if err.refused {
+                    lock_inner(&state)?
+                        .pending_remote_replies
+                        .remove(&body.correlation_id);
+                    state.liveness.record_immediate_failure(
+                        body.correlation_id,
+                        AskFailureReason::Cancelled,
+                        at,
+                    );
+                } else {
+                    // The answer did not arrive; transition InFlight -> Pending so the peer can retry.
+                    if let Some(route) = lock_inner(&state)?
+                        .pending_remote_replies
+                        .get_mut(&body.correlation_id)
+                        && let Some(next) =
+                            transition_remote_reply(route.phase, RemoteReplyEvent::RetryForward)
+                    {
+                        route.phase = next;
+                    }
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
+            guard.completed = true;
+            lock_inner(&state)?
+                .pending_remote_replies
+                .remove(&body.correlation_id);
+            state
+                .liveness
+                .record_remote_replied(&body.correlation_id, &body.text, at);
+            let latency_ms = at.saturating_sub(created_at).saturating_mul(1000);
+            record_reply_activity(
+                &state,
+                &principal,
+                &body.correlation_id,
+                &body.from,
+                &body.text,
+                latency_ms,
+                at,
+            );
+            return Ok(Json(serde_json::json!({
+                "status": "forwarded",
+                "correlation_id": body.correlation_id,
+            })));
         }
-        let latency_ms = at.saturating_sub(route.created_at).saturating_mul(1000);
-        record_reply_activity(
-            &state,
-            &principal,
-            &body.correlation_id,
-            &body.from,
-            &body.text,
-            latency_ms,
-            at,
-        );
-        return Ok(Json(serde_json::json!({
-            "status": "forwarded",
-            "correlation_id": body.correlation_id,
-        })));
+        RemoteReplyStart::InFlight => {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("reply for correlation_id `{}` is already in flight", body.correlation_id),
+            ));
+        }
+        RemoteReplyStart::MissingEndpoint { reply_to_peer } => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("no reachable reply endpoint for peer `{reply_to_peer}`"),
+            ));
+        }
+        RemoteReplyStart::NotFound => {}
     }
 
-    // 3. Deliver directly if a live `postbox watch --ask` / `/api/wait` subscriber is waiting.
-    if state.event_journal.has_ask_watcher(&body.correlation_id)
-        && state
-            .liveness
-            .claim_watched_reply(&body.correlation_id, &body.text, at)
-    {
+    // 3. Deliver directly if a live `postbox watch --ask` / `/api/wait` subscriber (or recent
+    // `/api/wait` timeout within reconnect grace) is waiting and SQLite confirms non-terminal.
+    if state.try_claim_watched_reply(&body.correlation_id, &body.text, at) {
         let sender = resolve_sender_activity_key(&state, &principal, &body.from);
         state.record_local_reply(
             &sender,
@@ -832,23 +875,80 @@ pub(super) async fn peer_reply(
     ))
 }
 
-/// Takes the route, so that only one answer is on its way to the other hub at a time.
-fn take_remote_reply_route(
+enum RemoteReplyStart {
+    NotFound,
+    InFlight,
+    MissingEndpoint { reply_to_peer: String },
+    Started { target: RemoteTarget, created_at: u64 },
+}
+
+/// Revert an `InFlight` remote reply route back to `Pending` if the reply handler is cancelled
+/// mid-forward (for example when the caller closes the HTTP connection).
+struct InFlightReplyGuard {
+    state: Arc<AppState>,
+    correlation_id: String,
+    completed: bool,
+}
+
+impl Drop for InFlightReplyGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut inner) = self.state.federation.inner.lock()
+            && let Some(route) = inner.pending_remote_replies.get_mut(&self.correlation_id)
+            && let Some(next) = transition_remote_reply(route.phase, RemoteReplyEvent::RetryForward)
+        {
+            route.phase = next;
+        }
+    }
+}
+
+/// Reserve the remote reply route in place (`Pending -> InFlight`) so `correlation_id` remains
+/// protected against concurrent ask reuse and `enforce_ask_target` bypasses while forwarding.
+/// Never deletes the route if the target endpoint is temporarily unresolved.
+fn begin_remote_reply_forward(
     state: &AppState,
     correlation_id: &str,
-) -> Result<Option<(RemoteTarget, RemoteReplyRoute)>, (StatusCode, String)> {
+    now: u64,
+) -> Result<RemoteReplyStart, (StatusCode, String)> {
     let mut inner = lock_inner(state)?;
-    let Some(route) = inner.pending_remote_replies.remove(correlation_id) else {
-        return Ok(None);
+    let Some(route_phase_and_created) = inner
+        .pending_remote_replies
+        .get(correlation_id)
+        .map(|r| (r.phase, r.created_at, r.reply_to_peer.clone(), r.reply_endpoint.clone(), r.reply_token.clone()))
+    else {
+        return Ok(RemoteReplyStart::NotFound);
     };
-    let target = match &route.reply_endpoint {
+    let (phase, created_at, reply_to_peer, reply_endpoint, reply_token) = route_phase_and_created;
+    if phase == RemoteReplyPhase::Pending && now.saturating_sub(created_at) >= REMOTE_REPLY_TTL_SECS
+    {
+        inner.pending_remote_replies.remove(correlation_id);
+        drop(inner);
+        state
+            .liveness
+            .record_remote_expired(&[correlation_id.to_string()], now);
+        return Ok(RemoteReplyStart::NotFound);
+    }
+    if phase == RemoteReplyPhase::InFlight {
+        return Ok(RemoteReplyStart::InFlight);
+    }
+    let target = match reply_endpoint {
         Some(endpoint) => Some(RemoteTarget {
-            endpoint: endpoint.clone(),
-            bearer_token: route.reply_token.clone(),
+            endpoint,
+            bearer_token: reply_token,
         }),
-        None => inner.peers.get(&route.reply_to_peer).and_then(remote_target),
+        None => inner.peers.get(&reply_to_peer).and_then(remote_target),
     };
-    Ok(target.map(|target| (target, route)))
+    let Some(target) = target else {
+        return Ok(RemoteReplyStart::MissingEndpoint { reply_to_peer });
+    };
+    if let Some(route) = inner.pending_remote_replies.get_mut(correlation_id)
+        && let Some(next) = transition_remote_reply(route.phase, RemoteReplyEvent::BeginForward)
+    {
+        route.phase = next;
+    }
+    Ok(RemoteReplyStart::Started { target, created_at })
 }
 
 pub(super) async fn peer_inbox(

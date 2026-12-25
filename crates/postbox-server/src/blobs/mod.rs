@@ -14,7 +14,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 
 pub mod api;
 pub mod gc;
-mod upload;
+pub(crate) mod upload;
 
 pub const MAX_FILE_BYTES_ENV: &str = "POSTBOX_MAX_FILE_BYTES";
 const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -171,6 +171,21 @@ impl BlobStore {
 
     fn part_len(&self, sha256: &str) -> io::Result<Option<u64>> {
         file_len(&self.part_path(sha256))
+    }
+
+    /// Verify an installed disk file whose SQLite index row is missing (`InstalledUnindexed`).
+    /// Returns `Some(record)` only when the file exists and its SHA-256 matches `sha256`.
+    pub(crate) fn verify_installed_file(&self, sha256: &str) -> io::Result<Option<BlobRecord>> {
+        let path = self.path(sha256);
+        if file_len(&path)?.is_none() {
+            return Ok(None);
+        }
+        let (actual, record) = hash_file(&path)?;
+        if actual == sha256 {
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Hash the temporary file, then move it to its final name. The caller holds the hash lock.

@@ -27,7 +27,7 @@ const DRAIN_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const SPACE_CHECK_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum UploadError {
+pub(crate) enum UploadError {
     #[error(transparent)]
     Blob(#[from] BlobError),
     #[error("blob index failed: {0}")]
@@ -71,46 +71,82 @@ impl AppState {
     }
 }
 
-/// State of a hash. A complete blob gets a new grace period: the caller plans to use it.
-pub(super) async fn blob_state(
+/// State of a hash. A complete blob gets a new grace period only when its disk file is
+/// verified present; an installed unindexed file is self-healed into SQLite under `hash_lock`.
+pub(crate) async fn blob_state(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     sha256: &str,
 ) -> Result<BlobState, UploadError> {
-    let record = state.index_blob(|store| store.touch_blob(sha256, now_secs()))?;
-    state_on_disk(record, blobs, sha256).await
+    let guard = lock_hash(blobs, sha256).await?;
+    blob_state_locked(state, blobs, sha256, &guard, true).await
 }
 
-/// State of a hash for a reader. It does not keep an unused blob alive.
+/// State of a hash for a reader. It does not renew an existing indexed blob's grace period,
+/// but still self-heals a verified unindexed blob left on disk after a crash.
 pub(super) async fn peek_blob_state(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     sha256: &str,
 ) -> Result<BlobState, UploadError> {
-    let record = state.index_blob(|store| store.blob(sha256))?;
-    state_on_disk(record, blobs, sha256).await
+    let guard = lock_hash(blobs, sha256).await?;
+    blob_state_locked(state, blobs, sha256, &guard, false).await
 }
 
-async fn state_on_disk(
-    record: Option<BlobRecord>,
+async fn blob_state_locked(
+    state: &AppState,
     blobs: &Arc<BlobStore>,
     sha256: &str,
+    _guard: &HashGuard,
+    touch_if_present: bool,
 ) -> Result<BlobState, UploadError> {
-    let blobs = Arc::clone(blobs);
-    let sha256 = sha256.to_string();
-    let found = tokio::task::spawn_blocking(move || -> std::io::Result<BlobState> {
-        if let Some(record) = record
-            && file_len(&blobs.path(&sha256))? == Some(record.size)
-        {
-            return Ok(BlobState::Complete { size: record.size });
+    let record = state.index_blob(|store| store.blob(sha256))?;
+    let blobs_c = Arc::clone(blobs);
+    let sha_c = sha256.to_string();
+    enum DiskProbe {
+        Complete(u64),
+        SelfHeal(BlobRecord),
+        Partial(u64),
+        Missing,
+    }
+    let probe = tokio::task::spawn_blocking(move || -> std::io::Result<DiskProbe> {
+        if let Some(record) = record {
+            if file_len(&blobs_c.path(&sha_c))? == Some(record.size) {
+                return Ok(DiskProbe::Complete(record.size));
+            }
+            // IndexedMissingFile: do not touch the dead SQLite row.
+            return Ok(match blobs_c.part_len(&sha_c)? {
+                Some(offset) => DiskProbe::Partial(offset),
+                None => DiskProbe::Missing,
+            });
         }
-        Ok(match blobs.part_len(&sha256)? {
-            Some(offset) => BlobState::Partial { offset },
-            None => BlobState::Missing,
+        // InstalledUnindexed: verify disk bytes against sha256 and self-heal if valid.
+        if let Some(verified) = blobs_c.verify_installed_file(&sha_c)? {
+            return Ok(DiskProbe::SelfHeal(verified));
+        }
+        Ok(match blobs_c.part_len(&sha_c)? {
+            Some(offset) => DiskProbe::Partial(offset),
+            None => DiskProbe::Missing,
         })
     })
     .await??;
-    Ok(found)
+
+    match probe {
+        DiskProbe::Complete(size) => {
+            if touch_if_present {
+                let _ = state.index_blob(|store| store.touch_blob(sha256, now_secs()))?;
+            }
+            Ok(BlobState::Complete { size })
+        }
+        DiskProbe::SelfHeal(verified) => {
+            state.index_blob(|store| store.record_blob(sha256, verified, now_secs()))?;
+            Ok(BlobState::Complete {
+                size: verified.size,
+            })
+        }
+        DiskProbe::Partial(offset) => Ok(BlobState::Partial { offset }),
+        DiskProbe::Missing => Ok(BlobState::Missing),
+    }
 }
 
 async fn lock_hash(blobs: &Arc<BlobStore>, sha256: &str) -> Result<HashGuard, UploadError> {
@@ -121,28 +157,41 @@ async fn lock_hash(blobs: &Arc<BlobStore>, sha256: &str) -> Result<HashGuard, Up
     }
 }
 
-/// Check a part before its first byte. `Some` means that the blob is already complete.
+enum AdmitDecision {
+    AlreadyComplete(BlobState),
+    AppendAtPart,
+    /// Existing `.part` is longer than `part.size`. Never delete `.part` unless the incoming
+    /// body at offset 0 cryptographically proves it is the complete preimage for `part.sha256`.
+    VerifySmallerCandidate { existing_offset: u64 },
+}
+
+/// Check a part before its first byte while holding the per-hash lock.
 async fn admit_part(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     part: &Part,
-) -> Result<Option<BlobState>, UploadError> {
+    guard: &HashGuard,
+) -> Result<AdmitDecision, UploadError> {
     blobs.ensure_size(part.size)?;
-    let offset = match blob_state(state, blobs, &part.sha256).await? {
-        done @ BlobState::Complete { .. } => return Ok(Some(done)),
+    let offset = match blob_state_locked(state, blobs, &part.sha256, guard, true).await? {
+        done @ BlobState::Complete { .. } => return Ok(AdmitDecision::AlreadyComplete(done)),
         BlobState::Partial { offset } => offset,
         BlobState::Missing => 0,
     };
-    // A longer temporary file belongs to a wrong upload under this hash.
     if offset > part.size {
-        remove_if_present(&blobs.part_path(&part.sha256))?;
-        return Err(UploadError::OffsetMismatch { offset: 0 });
+        if part.offset == 0 {
+            blobs.ensure_space(part.size)?;
+            return Ok(AdmitDecision::VerifySmallerCandidate {
+                existing_offset: offset,
+            });
+        }
+        return Err(UploadError::OffsetMismatch { offset });
     }
     if offset != part.offset {
         return Err(UploadError::OffsetMismatch { offset });
     }
     blobs.ensure_space(part.size - offset)?;
-    Ok(None)
+    Ok(AdmitDecision::AppendAtPart)
 }
 
 async fn drain(body: Body) {
@@ -156,6 +205,63 @@ async fn drain(body: Body) {
     }
 }
 
+/// Stream a smaller-size candidate at offset 0 into a private temp file and install it only if
+/// its SHA-256 proves it is the true preimage of `part.sha256`, leaving any valid `.part` intact.
+async fn verify_smaller_candidate(
+    state: &AppState,
+    blobs: &Arc<BlobStore>,
+    part: &Part,
+    existing_offset: u64,
+    body: Body,
+) -> Result<BlobState, UploadError> {
+    create_private_dir(&blobs.tmp_dir())?;
+    let tmp = TempFile(blobs.tmp_dir().join(format!("{}.whole", Uuid::now_v7())));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp.0)
+        .await?;
+    let mut stream = body.into_data_stream();
+    let mut sha = Sha256::new();
+    let mut crc = crc32fast::Hasher::new();
+    let mut written = 0u64;
+    while let Some(chunk) = next_chunk(&mut stream).await? {
+        if chunk.len() as u64 > part.size - written {
+            return Err(UploadError::PastEnd { size: part.size });
+        }
+        sha.update(&chunk);
+        crc.update(&chunk);
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+    }
+    file.flush().await?;
+    drop(file);
+    if written < part.size {
+        return Err(UploadError::OffsetMismatch {
+            offset: existing_offset,
+        });
+    }
+    let actual = format!("{:x}", sha.finalize());
+    if actual != part.sha256 {
+        return Err(UploadError::Blob(BlobError::HashMismatch {
+            expected: part.sha256.clone(),
+        }));
+    }
+    let record = BlobRecord {
+        size: written,
+        crc32: crc.finalize(),
+    };
+    let (blobs_c, sha_c, tmp_path) = (Arc::clone(blobs), part.sha256.clone(), tmp.0.clone());
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        blobs_c.install(&tmp_path, &sha_c)?;
+        remove_if_present(&blobs_c.part_path(&sha_c))
+    })
+    .await??;
+    state.index_blob(|store| store.record_blob(&part.sha256, record, now_secs()))?;
+    Ok(BlobState::Complete { size: record.size })
+}
+
 /// Append one part of a file. Returns the new state of the hash.
 pub(super) async fn put_part(
     state: Arc<AppState>,
@@ -165,19 +271,29 @@ pub(super) async fn put_part(
 ) -> Result<BlobState, UploadError> {
     tokio::spawn(async move {
         let admitted = match lock_hash(&blobs, &part.sha256).await {
-            Ok(guard) => admit_part(&state, &blobs, &part).await.map(|done| (guard, done)),
+            Ok(guard) => admit_part(&state, &blobs, &part, &guard)
+                .await
+                .map(|decision| (guard, decision)),
             Err(e) => Err(e),
         };
-        let _guard = match admitted {
-            Ok((guard, None)) => guard,
-            early => {
-                let answer = early.map(|(_, done)| done);
+        let (_guard, decision) = match admitted {
+            Ok((_guard, AdmitDecision::AlreadyComplete(done))) => {
                 if !part.waits_for_continue {
                     drain(body).await;
                 }
-                return answer?.ok_or(UploadError::Interrupted);
+                return Ok(done);
+            }
+            Ok((guard, decision)) => (guard, decision),
+            Err(e) => {
+                if !part.waits_for_continue {
+                    drain(body).await;
+                }
+                return Err(e);
             }
         };
+        if let AdmitDecision::VerifySmallerCandidate { existing_offset } = decision {
+            return verify_smaller_candidate(&state, &blobs, &part, existing_offset, body).await;
+        }
         let end = append(&blobs, &part, body).await?;
         if end < part.size {
             return Ok(BlobState::Partial { offset: end });
@@ -284,8 +400,8 @@ pub(super) async fn ingest(
         drop(file);
         let sha256 = format!("{:x}", sha.finalize());
         let record = BlobRecord { size, crc32: crc.finalize() };
-        let _guard = lock_hash(&blobs, &sha256).await?;
-        if !matches!(blob_state(&state, &blobs, &sha256).await?, BlobState::Complete { .. }) {
+        let guard = lock_hash(&blobs, &sha256).await?;
+        if !matches!(blob_state_locked(&state, &blobs, &sha256, &guard, true).await?, BlobState::Complete { .. }) {
             let (blobs, name) = (Arc::clone(&blobs), sha256.clone());
             tokio::task::spawn_blocking(move || blobs.install(&tmp.0, &name)).await??;
         }

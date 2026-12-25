@@ -11,7 +11,7 @@ use crate::{now_secs, AppState, HubEvent};
 use super::peers::{deliver_local_message, enqueue_local_message};
 use super::relay::{ask_target, enforce_ask_target, lookup_remote_target, recorded_ask};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
-use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
+use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute};
 use super::validation::{
     lock_inner, require_relay_principal, resolve_peer_effective_key, validate_endpoint_with,
     validate_identifier, validate_text_body,
@@ -198,25 +198,31 @@ async fn forward_peer_ask(
     // The inbox and the reply check know an ask by its id, so an id of this hub is not free.
     let recorded = recorded_ask(state, &correlation_id)?.is_some();
     let now = now_secs();
-    {
+    let expired_remote = {
         let mut inner = lock_inner(state)?;
+        let expired = inner.sweep_stale_remote_replies(now);
         if recorded
             || state.liveness.pending_target(&correlation_id).is_some()
             || state.liveness.has_ended(&correlation_id)
         {
+            drop(inner);
+            state.liveness.record_remote_expired(&expired, now);
             return Err((
                 StatusCode::CONFLICT,
                 format!("correlation_id `{correlation_id}` belongs to an ask of this hub"),
             ));
         }
-        inner.sweep_stale_remote_replies(now);
         if inner.pending_remote_replies.contains_key(&correlation_id) {
+            drop(inner);
+            state.liveness.record_remote_expired(&expired, now);
             return Err((
                 StatusCode::CONFLICT,
                 format!("correlation_id `{correlation_id}` is already active"),
             ));
         }
         if inner.pending_remote_replies.len() >= MAX_PENDING_REMOTE_REPLIES {
+            drop(inner);
+            state.liveness.record_remote_expired(&expired, now);
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many pending remote replies".into(),
@@ -231,6 +237,8 @@ async fn forward_peer_ask(
                 Some(peer) => (Some(ep), peer.bearer_token.clone()),
                 None if state.federation.allows_local_federation() => (Some(ep), reply_token),
                 None => {
+                    drop(inner);
+                    state.liveness.record_remote_expired(&expired, now);
                     return Err((
                         StatusCode::FORBIDDEN,
                         "reply_endpoint must match a registered peer endpoint".into(),
@@ -248,9 +256,12 @@ async fn forward_peer_ask(
                 reply_endpoint: safe_endpoint,
                 reply_token: safe_token,
                 created_at: now,
+                phase: RemoteReplyPhase::Pending,
             },
         );
-    }
+        expired
+    };
+    state.liveness.record_remote_expired(&expired_remote, now);
     let msg = RelayMessage {
         id: Uuid::now_v7().to_string(),
         correlation_id: correlation_id.clone(),

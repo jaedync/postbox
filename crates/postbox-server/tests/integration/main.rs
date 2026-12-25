@@ -35,3 +35,4 @@ mod w3_server_perf;
 mod w4a_batched_replay;
 mod w4a_server_perf;
 mod w5b_state_machine_fixes;
+mod w7_state_machines_p2;

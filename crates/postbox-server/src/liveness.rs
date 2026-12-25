@@ -14,8 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::events::ResponseEventKind;
 use crate::federation::{
-    transition_peer_status, PeerEvent, PeerStatus, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS,
-    PEER_STALE_AFTER_SECS,
+    PeerStatus, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS, PEER_STALE_AFTER_SECS,
 };
 use crate::AppState;
 
@@ -404,6 +403,48 @@ impl LivenessEngine {
         Ok(rx)
     }
 
+    /// Record a terminal `Replied` outcome for an inbound remote ask whose reply was forwarded.
+    pub(crate) fn record_remote_replied(&self, ask_id: &str, reply: &str, at: u64) {
+        let mut inner = self.inner.lock().expect("liveness mutex poisoned");
+        inner.asks.insert(
+            ask_id.to_owned(),
+            AskRecord {
+                lifecycle: AskLifecycle::Replied {
+                    reply: reply.to_owned(),
+                    at,
+                },
+                responder: None,
+                started_at: Instant::now(),
+            },
+        );
+        inner.record_terminal(ask_id);
+    }
+
+    /// Mark expired inbound remote asks as terminal `Timeout` so `has_ended` suppresses
+    /// stale inbox delivery and prevents accidental ID reuse.
+    pub(crate) fn record_remote_expired(&self, expired_ids: &[String], at: u64) {
+        if expired_ids.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("liveness mutex poisoned");
+        for ask_id in expired_ids {
+            if !inner.asks.contains_key(ask_id) {
+                inner.asks.insert(
+                    ask_id.clone(),
+                    AskRecord {
+                        lifecycle: AskLifecycle::Failed {
+                            reason: AskFailureReason::Timeout,
+                            at,
+                        },
+                        responder: None,
+                        started_at: Instant::now(),
+                    },
+                );
+                inner.record_terminal(ask_id);
+            }
+        }
+    }
+
     /// Record a terminal failure for an ask that was rejected before becoming `Pending`
     /// (e.g., target already offline/stale at submission time).
     pub fn record_immediate_failure(
@@ -668,47 +709,75 @@ pub fn resolve_peer_status(target: &str, peers: &[PeerPresenceSnapshot]) -> Opti
 }
 
 impl AppState {
+    /// Claim a watcher-only reply (including within a `/api/wait` reconnect grace window)
+    /// while consulting SQLite `peer_traffic` so evicted terminal asks can never reopen.
+    pub(crate) fn try_claim_watched_reply(&self, ask_id: &str, reply: &str, at: u64) -> bool {
+        if !self.event_journal.has_ask_watcher_or_grace(ask_id) {
+            return false;
+        }
+        if let Ok(store) = self.store.lock()
+            && matches!(store.is_ask_terminal(ask_id), Ok(true))
+        {
+            self.event_journal.clear_ask_watcher_grace(ask_id);
+            return false;
+        }
+        if self.liveness.claim_watched_reply(ask_id, reply, at) {
+            self.event_journal.clear_ask_watcher_grace(ask_id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Snapshot peer presence across federated HTTP peers and local Unix-socket peers,
-    /// ticking heartbeat TTLs against `now` (Unix seconds).
+    /// ticking heartbeat TTLs against `now` (Unix seconds) and writing back TTL transitions
+    /// to `LocalBroker.peers` so federation and broker views stay synchronized.
     pub async fn snapshot_peer_presence(&self, now: u64) -> Vec<PeerPresenceSnapshot> {
-        let (mut snapshots, listener_expired) = self.federation.tick_and_snapshot_peers(
-            now,
-            PEER_STALE_AFTER_SECS,
-            PEER_OFFLINE_AFTER_SECS,
-        );
+        let (snapshots, listener_expired, expired_remote_asks) = {
+            // Keep canonical lock order `broker -> federation.inner` with no `.await` while `inner` is held.
+            let mut b = self.broker.lock().await;
+            let (mut snaps, listener_expired, expired_remote_asks) =
+                self.federation.tick_and_snapshot_peers(
+                    now,
+                    PEER_STALE_AFTER_SECS,
+                    PEER_OFFLINE_AFTER_SECS,
+                );
+            b.tick_peers(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
+            for fed_snap in &snaps {
+                if let Some(bp) = b.peers.get_mut(&fed_snap.address) {
+                    bp.status = match fed_snap.status {
+                        PeerStatus::Offline => "offline".into(),
+                        PeerStatus::Stale => "stale".into(),
+                        PeerStatus::Online => {
+                            if bp.status == "idle" {
+                                "idle".into()
+                            } else {
+                                "online".into()
+                            }
+                        }
+                    };
+                }
+            }
+            for p in b.peers.values() {
+                let address = if p.name.contains('@') {
+                    p.name.clone()
+                } else {
+                    format!("{}@{}", p.name, p.machine)
+                };
+                let status = crate::broker_peer_status(&p.status);
+                snaps.push(PeerPresenceSnapshot {
+                    address,
+                    name: p.name.clone(),
+                    status,
+                });
+            }
+            (snaps, listener_expired, expired_remote_asks)
+        };
+        self.liveness
+            .record_remote_expired(&expired_remote_asks, now);
         crate::federation::history::sweep(self, now);
         if listener_expired {
             self.broadcast_peer_updated(now);
-        }
-        let broker_peers = {
-            let b = self.broker.lock().await;
-            b.peers.values().cloned().collect::<Vec<_>>()
-        };
-        for p in broker_peers {
-            let address = if p.name.contains('@') {
-                p.name.clone()
-            } else {
-                format!("{}@{}", p.name, p.machine)
-            };
-            let current = if p.status == "offline" {
-                PeerStatus::Offline
-            } else {
-                PeerStatus::Online
-            };
-            let status = transition_peer_status(
-                current,
-                PeerEvent::Tick {
-                    last_seen_at: p.last_seen_at,
-                    stale_after: PEER_STALE_AFTER_SECS,
-                    offline_after: PEER_OFFLINE_AFTER_SECS,
-                },
-                now,
-            );
-            snapshots.push(PeerPresenceSnapshot {
-                address,
-                name: p.name,
-                status,
-            });
         }
         snapshots
     }
@@ -764,33 +833,35 @@ impl AppState {
     /// Prune expired offline peers and sweep stale unreferenced ephemeral agent handles.
     /// Runs on every eviction or once per [`HANDLE_SWEEP_INTERVAL_SECS`] without nesting locks.
     pub async fn sweep_ephemeral_handles(&self, now: u64) -> usize {
-        let (expired, mut active_principals) =
-            self.federation.prune_expired_peers_and_snapshot_active(now);
-        let last_sweep = self.last_handle_sweep_at.load(Ordering::Relaxed);
-        let interval_due = now.saturating_sub(last_sweep) >= HANDLE_SWEEP_INTERVAL_SECS;
-        if expired.is_empty() && !interval_due {
-            return 0;
-        }
-
-        {
+        let (expired_any, active_principals) = {
             let mut b = self.broker.lock().await;
-            for addr in &expired {
+            let (expired_fed, mut active) =
+                self.federation.prune_expired_peers_and_snapshot_active(now);
+            for addr in &expired_fed {
                 b.peers.remove(addr);
             }
-            b.peers.retain(|_, p| {
-                !(p.status == "offline"
-                    && now.saturating_sub(p.last_seen_at) >= PEER_PRUNE_AFTER_SECS)
-            });
+            let expired_broker = b.tick_and_prune_peers(
+                now,
+                PEER_STALE_AFTER_SECS,
+                PEER_OFFLINE_AFTER_SECS,
+                PEER_PRUNE_AFTER_SECS,
+            );
             for p in b.peers.values() {
-                if p.status != "offline" {
+                if crate::broker_peer_status(&p.status) != PeerStatus::Offline {
                     let addr = if p.name.contains('@') {
                         p.name.clone()
                     } else {
                         format!("{}@{}", p.name, p.machine)
                     };
-                    active_principals.insert(addr);
+                    active.insert(addr);
                 }
             }
+            (!expired_fed.is_empty() || !expired_broker.is_empty(), active)
+        };
+        let last_sweep = self.last_handle_sweep_at.load(Ordering::Relaxed);
+        let interval_due = now.saturating_sub(last_sweep) >= HANDLE_SWEEP_INTERVAL_SECS;
+        if !expired_any && !interval_due {
+            return 0;
         }
 
         self.last_handle_sweep_at.fetch_max(now, Ordering::Relaxed);

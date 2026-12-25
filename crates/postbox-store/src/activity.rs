@@ -510,6 +510,15 @@ impl PeerActivity<'_> {
     }
 }
 
+fn has_terminal_activity_row(conn: &Connection, correlation_id: &str) -> Result<bool, StoreError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM peer_traffic WHERE correlation_id = ?1 AND kind IN ('reply', 'ask_failed'))",
+        params![correlation_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 fn insert_reply(
     conn: &Connection,
     correlation_id: &str,
@@ -519,6 +528,9 @@ fn insert_reply(
     latency_ms: Option<u64>,
     now: u64,
 ) -> Result<(), StoreError> {
+    if has_terminal_activity_row(conn, correlation_id)? {
+        return Ok(());
+    }
     let ask = find_ask_row(conn, correlation_id)?;
     let latency_ms = latency_ms.unwrap_or_else(|| {
         ask.as_ref().map_or(0, |row| {
@@ -526,14 +538,16 @@ fn insert_reply(
         })
     });
     let (to_peer, to_handle, thread_id, thread_title) = if let Some(ask_row) = ask {
-        if let Some(next_status) =
+        let Some(next_status) =
             transition_activity_status(ask_row.status, ActivityStatus::Replied)
-        {
-            conn.execute(
-                "UPDATE peer_traffic SET status = ?1, latency_ms = ?2 WHERE id = ?3",
-                params![next_status.as_str(), latency_ms as i64, ask_row.id],
-            )?;
-        }
+        else {
+            // Ask is already terminal (replied or failed); never insert a contradictory reply row.
+            return Ok(());
+        };
+        conn.execute(
+            "UPDATE peer_traffic SET status = ?1, latency_ms = ?2 WHERE id = ?3",
+            params![next_status.as_str(), latency_ms as i64, ask_row.id],
+        )?;
         (
             Some(ask_row.from_peer),
             Some(ask_row.from_handle),
@@ -631,12 +645,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.begin_write()?;
 
-        let already_recorded: i64 = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_traffic WHERE correlation_id = ?1 AND kind = 'ask_failed')",
-            params![correlation_id],
-            |r| r.get(0),
-        )?;
-        if already_recorded != 0 {
+        if has_terminal_activity_row(&tx, correlation_id)? {
             tx.commit()?;
             return Ok(());
         }
@@ -644,14 +653,17 @@ impl Store {
         let ask = find_ask_row(&tx, correlation_id)?;
         let (from_peer, from_handle, to_peer, to_handle, thread_id, thread_title) =
             if let Some(ask_row) = ask {
-                if let Some(next_status) =
+                let Some(next_status) =
                     transition_activity_status(ask_row.status, ActivityStatus::Failed)
-                {
-                    tx.execute(
-                        "UPDATE peer_traffic SET status = ?1 WHERE id = ?2",
-                        params![next_status.as_str(), ask_row.id],
-                    )?;
-                }
+                else {
+                    // Ask is already terminal (replied or failed); never insert a contradictory failure row.
+                    tx.commit()?;
+                    return Ok(());
+                };
+                tx.execute(
+                    "UPDATE peer_traffic SET status = ?1 WHERE id = ?2",
+                    params![next_status.as_str(), ask_row.id],
+                )?;
                 (
                     ask_row.from_peer,
                     ask_row.from_handle,
@@ -702,6 +714,16 @@ impl Store {
     /// Look up the `created_at` timestamp (Unix seconds) of a pending/recorded ask by `correlation_id`.
     pub fn lookup_ask_created_at(&self, correlation_id: &str) -> Result<Option<u64>, StoreError> {
         Ok(find_ask_row(&self.conn, correlation_id)?.map(|row| row.created_at))
+    }
+
+    /// Return true when `correlation_id` already reached a terminal state (`replied` or `failed`)
+    /// in `peer_traffic`, even if its in-memory liveness record was evicted.
+    pub fn is_ask_terminal(&self, correlation_id: &str) -> Result<bool, StoreError> {
+        if has_terminal_activity_row(&self.conn, correlation_id)? {
+            return Ok(true);
+        }
+        Ok(find_ask_row(&self.conn, correlation_id)?
+            .is_some_and(|row| row.status != ActivityStatus::Pending))
     }
 
     /// Look up the asker of a recorded ask and the peer that it was sent to.

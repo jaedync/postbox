@@ -325,6 +325,7 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
                 reply_endpoint: None,
                 reply_token: None,
                 created_at: 100,
+                phase: RemoteReplyPhase::Pending,
             },
         );
         inner.pending_remote_replies.insert(
@@ -335,6 +336,7 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
                 reply_endpoint: None,
                 reply_token: None,
                 created_at: 350,
+                phase: RemoteReplyPhase::Pending,
             },
         );
     }

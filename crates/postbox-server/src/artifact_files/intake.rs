@@ -14,10 +14,11 @@ use postbox_artifacts::scanner::{
 use postbox_store::artifacts::{ArtifactStoreError, BundleInput};
 use serde::Deserialize;
 
-use crate::artifacts_api::{err_json, lock_store, map_artifact_err, ApiError};
+use crate::artifacts_api::{err_json, map_artifact_err, ApiError};
 use crate::blobs::api::blob_store;
-use crate::blobs::BlobStore;
-use crate::{now_secs, AppState};
+use crate::blobs::upload::blob_state;
+use crate::blobs::{BlobState, BlobStore};
+use crate::AppState;
 
 /// The scanner reads this much of each file, also of binary data.
 const SCAN_BYTES: u64 = 2 * 1024 * 1024;
@@ -57,7 +58,7 @@ pub async fn prepare(
         ));
     }
     let blobs = Arc::clone(blob_store(state)?);
-    let bundle = index_files(state, files)?;
+    let bundle = index_files(state, &blobs, files).await?;
     let scanner = PublishScanner::new(custom_infra_patterns).map_err(|e| map_artifact_err(e.into()))?;
     let (bundle, scan) = tokio::task::spawn_blocking(move || {
         let scan = scan_files(&blobs, &scanner, &bundle);
@@ -80,19 +81,39 @@ pub async fn prepare(
     }
 }
 
-/// Look up the sizes. The touch also protects the blobs from collection until the publish.
-fn index_files(state: &AppState, files: Vec<FileRef>) -> Result<Vec<BundleFile>, ApiError> {
-    let store = lock_store(state)?;
-    let now = now_secs();
+/// Verify disk presence, self-heal any unindexed installed blob, and renew grace periods
+/// only for blobs actually present on disk.
+async fn index_files(
+    state: &AppState,
+    blobs: &Arc<BlobStore>,
+    files: Vec<FileRef>,
+) -> Result<Vec<BundleFile>, ApiError> {
     let mut out = Vec::with_capacity(files.len());
     let mut missing: Vec<String> = Vec::new();
+    let mut verified_sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for FileRef { path, sha256 } in files {
-        match store.touch_blob(&sha256, now).map_err(map_artifact_err)? {
-            Some(blob) => {
-                out.push(BundleFile { mime: mime_for(&path).into(), path, sha256, size: blob.size });
+        if let Some(&size) = verified_sizes.get(&sha256) {
+            out.push(BundleFile { mime: mime_for(&path).into(), path, sha256, size });
+            continue;
+        }
+        if missing.contains(&sha256) {
+            continue;
+        }
+        match blob_state(state, blobs, &sha256).await {
+            Ok(BlobState::Complete { size }) => {
+                verified_sizes.insert(sha256.clone(), size);
+                out.push(BundleFile { mime: mime_for(&path).into(), path, sha256, size });
             }
-            None if missing.contains(&sha256) => {}
-            None => missing.push(sha256),
+            Ok(BlobState::Missing | BlobState::Partial { .. }) => {
+                missing.push(sha256);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "blob verification failed during publish intake");
+                return Err(err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the hub cannot verify the uploaded files; see its log",
+                ));
+            }
         }
     }
     if missing.is_empty() {

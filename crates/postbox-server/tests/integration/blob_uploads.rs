@@ -77,11 +77,13 @@ async fn wrong_bytes_are_removed_and_the_upload_can_start_again() {
     assert_eq!((reply.status, &reply.json()["code"]), (StatusCode::BAD_REQUEST, &json!("past_end")));
     hub.upload(b"12345").await;
 
-    // A client that declared a larger size left more bytes than the real file has.
+    // A client that declared a larger size left more bytes than the real file has;
+    // a valid smaller preimage proves ownership and replaces the bogus .part without wiping valid uploads.
     let sha = content_hash_hex(b"ab");
     hub.api("PUT", &part_uri(&sha, 0, 100), &hub.agent, "abcdef").await;
     let reply = hub.api("PUT", &part_uri(&sha, 0, 2), &hub.agent, "ab").await;
-    assert_eq!(reply.json()["offset"], 0);
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!((&reply.json()["complete"], &reply.json()["offset"]), (&json!(true), &json!(2)));
     hub.upload(b"ab").await;
     hub.upload(b"").await;
 }

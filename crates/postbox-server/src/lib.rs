@@ -88,6 +88,14 @@ pub struct HubEvent {
 pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 256;
 pub const MAX_TOTAL_PEERS: usize = 1024;
 
+pub(crate) fn broker_peer_status(raw: &str) -> federation::PeerStatus {
+    match raw {
+        "offline" => federation::PeerStatus::Offline,
+        "stale" => federation::PeerStatus::Stale,
+        _ => federation::PeerStatus::Online,
+    }
+}
+
 pub(crate) struct LocalBroker {
     pub(crate) peers: HashMap<String, PeerInfo>,
     pub(crate) inboxes: HashMap<String, VecDeque<PeerMessage>>,
@@ -99,6 +107,58 @@ impl LocalBroker {
             peers: HashMap::new(),
             inboxes: HashMap::new(),
         }
+    }
+
+    /// Persist heartbeat TTL transitions back into `LocalBroker.peers` using the single
+    /// `transition_peer_status` function. Preserves `"idle"` while still `Online`.
+    pub(crate) fn tick_peers(&mut self, now: u64, stale_after: u64, offline_after: u64) {
+        for p in self.peers.values_mut() {
+            let current = broker_peer_status(&p.status);
+            let next = federation::transition_peer_status(
+                current,
+                federation::PeerEvent::Tick {
+                    last_seen_at: p.last_seen_at,
+                    stale_after,
+                    offline_after,
+                },
+                now,
+            );
+            p.status = match next {
+                federation::PeerStatus::Offline => "offline".into(),
+                federation::PeerStatus::Stale => "stale".into(),
+                federation::PeerStatus::Online => {
+                    if p.status == "idle" {
+                        "idle".into()
+                    } else {
+                        "online".into()
+                    }
+                }
+            };
+        }
+    }
+
+    /// Tick all local broker peers and prune any that have remained `Offline` past `prune_after`.
+    pub(crate) fn tick_and_prune_peers(
+        &mut self,
+        now: u64,
+        stale_after: u64,
+        offline_after: u64,
+        prune_after: u64,
+    ) -> Vec<String> {
+        self.tick_peers(now, stale_after, offline_after);
+        let expired: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                broker_peer_status(&p.status) == federation::PeerStatus::Offline
+                    && now.saturating_sub(p.last_seen_at) >= prune_after
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &expired {
+            self.peers.remove(key);
+        }
+        expired
     }
 
     pub(crate) fn push_inbox(&mut self, peer: String, msg: PeerMessage) {
@@ -477,7 +537,13 @@ impl AppState {
                 }
             }
             RpcRequest::ListPeers => {
-                let b = self.broker.lock().await;
+                let mut b = self.broker.lock().await;
+                b.tick_and_prune_peers(
+                    now_secs(),
+                    federation::PEER_STALE_AFTER_SECS,
+                    federation::PEER_OFFLINE_AFTER_SECS,
+                    federation::PEER_PRUNE_AFTER_SECS,
+                );
                 let mut peers: Vec<PeerInfo> = b.peers.values().cloned().collect();
                 peers.sort_by(|a, b| a.name.cmp(&b.name));
                 RpcResponse::Ok {
@@ -739,10 +805,7 @@ impl AppState {
                 let maybe_latency = self
                     .liveness
                     .complete_reply_with_latency(&ask_id, from.clone(), text.clone(), at);
-                if maybe_latency.is_some()
-                    || (self.event_journal.has_ask_watcher(&ask_id)
-                        && self.liveness.claim_watched_reply(&ask_id, &text, at))
-                {
+                if maybe_latency.is_some() || self.try_claim_watched_reply(&ask_id, &text, at) {
                     let activity_key = federation::resolve_peer_effective_key(self, &from)
                         .unwrap_or_else(|| from.clone());
                     self.record_local_reply(

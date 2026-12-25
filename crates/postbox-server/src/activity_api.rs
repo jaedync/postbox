@@ -214,17 +214,21 @@ async fn get_activity(
 
     let now = now_secs();
 
-    // 1. Snapshot live peer metadata from `federation.inner` and drop the lock before touching `Store`.
-    let live_peers_with_owners = state.federation.snapshot_peer_views_with_owners(
-        now,
-        PEER_STALE_AFTER_SECS,
-        PEER_OFFLINE_AFTER_SECS,
-    );
-
-    // 2. Snapshot local Unix-socket broker peers and drop the broker lock before touching `Store`.
-    let broker_peers = {
-        let broker = state.broker.lock().await;
-        broker.peers.values().cloned().collect::<Vec<_>>()
+    // 1. Snapshot live peer metadata and local Unix-socket broker peers in canonical `broker -> federation.inner` order.
+    let (live_peers_with_owners, broker_peers) = {
+        let mut broker = state.broker.lock().await;
+        let live = state.federation.snapshot_peer_views_with_owners(
+            now,
+            PEER_STALE_AFTER_SECS,
+            PEER_OFFLINE_AFTER_SECS,
+        );
+        broker.tick_and_prune_peers(
+            now,
+            PEER_STALE_AFTER_SECS,
+            PEER_OFFLINE_AFTER_SECS,
+            crate::federation::PEER_PRUNE_AFTER_SECS,
+        );
+        (live, broker.peers.values().cloned().collect::<Vec<_>>())
     };
 
     // 3. Query durable activity + active thread leases + `handles.last_activity_at` on the RO pool.
@@ -251,11 +255,7 @@ async fn get_activity(
                     if live_addrs.contains(&addr) {
                         continue;
                     }
-                    let base = if p.status == "offline" {
-                        PeerStatus::Offline
-                    } else {
-                        PeerStatus::Online
-                    };
+                    let base = crate::broker_peer_status(&p.status);
                     let status = transition_peer_status(
                         base,
                         PeerEvent::Tick {
