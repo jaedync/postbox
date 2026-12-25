@@ -230,10 +230,11 @@ fn write_artifact_rows(
     now: u64,
 ) -> Result<(), ArtifactStoreError> {
     let private_int: i64 = if input.policy.private { 1 } else { 0 };
+    let library_type = super::library::LibraryType::of(input.kind, prepared.entry.as_deref()).as_str();
     if target.next_rev == 1 {
         tx.execute(
-            "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,1,0,?6,?7,?8,?9,?10)",
+            "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at, library_type)
+             VALUES(?1,?2,?3,?4,?5,1,0,?6,?7,?8,?9,?10,?11)",
             params![
                 target.artifact_id,
                 input.slug,
@@ -244,30 +245,33 @@ fn write_artifact_rows(
                 author,
                 via,
                 now as i64,
-                now as i64
+                now as i64,
+                library_type
             ],
         )?;
     } else if input.kind == ArtifactKind::Form {
         tx.execute(
-            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, server_rev = server_rev + 1, updated_at = ?4 WHERE id = ?5",
-            params![
-                input.title,
-                private_int,
-                target.next_rev as i64,
-                now as i64,
-                target.artifact_id
-            ],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, updated_at = ?4, kind = ?6 WHERE id = ?5",
+            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, server_rev = server_rev + 1, updated_at = ?4, library_type = ?6 WHERE id = ?5",
             params![
                 input.title,
                 private_int,
                 target.next_rev as i64,
                 now as i64,
                 target.artifact_id,
-                legacy_kind(input.kind).as_str()
+                library_type
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE artifacts SET title = ?1, private = ?2, current_rev = ?3, updated_at = ?4, kind = ?6, library_type = ?7 WHERE id = ?5",
+            params![
+                input.title,
+                private_int,
+                target.next_rev as i64,
+                now as i64,
+                target.artifact_id,
+                legacy_kind(input.kind).as_str(),
+                library_type
             ],
         )?;
     }

@@ -292,3 +292,72 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     super::files::migrate(conn)?;
     Ok(())
 }
+
+/// Denormalize `library_type` on `artifacts` and add partial covering indexes for `GET /api/library`.
+/// Runs after `trash::migrate` so `artifacts.trashed_at` is already present.
+pub(crate) fn migrate_library_index(conn: &Connection) -> Result<(), StoreError> {
+    let has_index = |c: &Connection, name: &str| -> Result<bool, StoreError> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?1)",
+            [name],
+            |r| r.get(0),
+        )?)
+    };
+    let has_col = table_has_column(conn, "artifacts", "library_type")?;
+    let has_live_idx = has_index(conn, "idx_artifacts_live_updated")?;
+    let has_type_idx = has_index(conn, "idx_artifacts_live_type_updated")?;
+    let has_nulls = if has_col {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM artifacts WHERE library_type IS NULL)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    } else {
+        true
+    };
+    if has_col && has_live_idx && has_type_idx && !has_nulls {
+        return Ok(());
+    }
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !table_has_column(&tx, "artifacts", "library_type")? {
+        tx.execute("ALTER TABLE artifacts ADD COLUMN library_type TEXT", [])?;
+    }
+
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT a.id, COALESCE(r.kind, a.kind), r.entry
+             FROM artifacts a
+             LEFT JOIN artifact_revisions r ON r.artifact_id = a.id AND r.rev = a.current_rev
+             WHERE a.library_type IS NULL",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if !rows.is_empty() {
+        let mut upd = tx.prepare("UPDATE artifacts SET library_type = ?1 WHERE id = ?2")?;
+        for (id, kind_raw, entry) in rows {
+            let lib_type = postbox_artifacts::ArtifactKind::parse(&kind_raw)
+                .map(|k| super::library::LibraryType::of(k, entry.as_deref()))
+                .unwrap_or(super::library::LibraryType::Other);
+            upd.execute(rusqlite::params![lib_type.as_str(), id])?;
+        }
+    }
+
+    if !has_index(&tx, "idx_artifacts_live_updated")? {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_live_updated
+             ON artifacts(updated_at DESC, id DESC, library_type, thread_id, trashed_at)
+             WHERE trashed_at IS NULL;",
+        )?;
+    }
+    if !has_index(&tx, "idx_artifacts_live_type_updated")? {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_live_type_updated
+             ON artifacts(library_type, updated_at DESC, id DESC, thread_id, trashed_at)
+             WHERE trashed_at IS NULL;",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

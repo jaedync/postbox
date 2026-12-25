@@ -1609,6 +1609,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(search_threads))
         .route("/api/rpc", post(rpc_http))
         .route("/api/events", get(events::sse_events_handler))
+        .route("/api/events/replay", get(events::replay_handler))
         .route("/api/wait", get(events::wait_handler))
         .merge(activity_api::router())
         .merge(calm_api::router())

@@ -183,7 +183,7 @@ fn is_exact_keep_route(method: &Method, path: &str) -> bool {
 }
 
 fn is_event_stream_route(method: &Method, path: &str) -> bool {
-    *method == Method::GET && matches!(path, "/api/events" | "/api/wait")
+    *method == Method::GET && matches!(path, "/api/events" | "/api/wait" | "/api/events/replay")
 }
 
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {

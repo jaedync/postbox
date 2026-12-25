@@ -783,6 +783,7 @@ export class PostboxWatcher extends EventEmitter {
   #idleTimeoutMs;
   #idleTimer = null;
   #subscriptionCursor = null;
+  #batchedReplay = true;
 
   /**
    * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, filter?: Record<string, unknown> | null, since?: number | null }} options
@@ -992,22 +993,67 @@ export class PostboxWatcher extends EventEmitter {
     const { signal } = entry.controller;
     // A reset replaces the signal. Ignore any result from the old journal.
     while (entry.replay.phase === "Replaying" && entry.state.phase === "Active") {
-      const params = buildFilterSearchParams(entry.target, entry.replay.after, 1);
+      const useBatched = this.#batchedReplay;
+      const params = useBatched
+        ? buildFilterSearchParams(entry.target, entry.replay.after)
+        : buildFilterSearchParams(entry.target, entry.replay.after, 1);
+      if (useBatched) params.set("limit", "100");
       // The hub excludes handoffs from replies_only. The peer filter itself
       // limits inbox replay to direct messages, failed asks and addressed wakes.
       if (entry.target.kind !== "peer" || !entry.target.wake_agent) params.set("replies_only", "true");
-      const url = new URL("/api/wait?" + params, this.#baseUrl);
+      const url = new URL((useBatched ? "/api/events/replay?" : "/api/wait?") + params, this.#baseUrl);
       let result;
       try {
         result = await readReplayPage(url, this.#token, signal, this.#backoff);
       } catch (err) {
         if (signal.aborted) return;
+        if (useBatched && (err?.status === 404 || err?.status === 405)) {
+          this.#batchedReplay = false;
+          continue;
+        }
         this.emit("replay_error", err, entry.id);
         this.#mergeReply(entry, { type: "DRAIN" });
         return;
       }
       if (signal.aborted) return;
       if (result.missed > 0) this.emit("replay_error", new Error("Replay window expired"), entry.id);
+      if (Array.isArray(result.events)) {
+        const events = result.events;
+        let ordered = true;
+        for (let i = 1; i < events.length; i++) {
+          if (events[i].seq <= events[i - 1].seq) {
+            ordered = false;
+            break;
+          }
+        }
+        if (!ordered) {
+          this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
+          this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
+          return;
+        }
+        if (result.cursor_reset) {
+          this.#rebaseEntry(entry, events.length > 0 ? events[0].seq - 1 : result.last_seq);
+        } else if (events.length > 0 && events[0].seq <= entry.replay.after) {
+          this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
+          this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
+          return;
+        }
+        if (
+          result.has_more &&
+          (events.length === 0 || events[events.length - 1].seq <= entry.replay.after)
+        ) {
+          this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
+          this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
+          return;
+        }
+        this.#mergeReply(entry, {
+          type: "BATCH",
+          events,
+          lastSeq: result.last_seq,
+          hasMore: result.has_more,
+        });
+        continue;
+      }
       if (result.timeout) {
         if (result.cursor_reset) this.#rebaseEntry(entry, result.last_seq);
         this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });

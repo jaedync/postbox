@@ -19,7 +19,7 @@ mod types;
 mod tests;
 
 pub(crate) use files::effective_kind_sql;
-pub(crate) use schema::migrate;
+pub(crate) use schema::{migrate, migrate_library_index};
 pub(crate) use publish::author_name;
 pub use answer_events::{AnswerEvent, AnswerTarget, GateDecision};
 pub(crate) use files::PosterLink;

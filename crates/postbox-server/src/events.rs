@@ -1076,6 +1076,84 @@ impl EventJournal {
     }
 }
 
+/// Default and maximum batch sizes for `GET /api/events/replay`.
+pub const DEFAULT_REPLAY_BATCH_LIMIT: usize = 100;
+pub const MAX_REPLAY_BATCH_LIMIT: usize = 200;
+
+/// Result of one non-blocking batched replay snapshot (`EventJournal::replay_batch`).
+#[derive(Debug, Clone)]
+pub struct ReplayBatch {
+    pub events: Vec<SequencedEvent>,
+    pub last_seq: u64,
+    pub has_more: bool,
+    pub cursor_reset: bool,
+    pub missed: u64,
+}
+
+impl EventJournal {
+    /// Snapshot up to `limit` matching events strictly after `since` without blocking or subscribing.
+    fn replay_batch(
+        &self,
+        filter: impl Into<JournalFilter>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> ReplayBatch {
+        let filter = filter.into();
+        let limit = limit.clamp(1, MAX_REPLAY_BATCH_LIMIT);
+        let probe_limit = limit.saturating_add(1);
+
+        let (head, through, cursor_reset, missed, mut replayed) = {
+            let inner = self.inner.lock().expect("event journal mutex poisoned");
+            let head = inner.next_seq.saturating_sub(1);
+            let through = inner
+                .buffer
+                .front()
+                .map_or(head, |(ev, _)| ev.seq.saturating_sub(1));
+            let cursor = since.unwrap_or(head);
+            let cursor_reset = cursor > head;
+            let missed = inner.missed_after(cursor);
+            let replayed = inner.replay_after(cursor, &filter, probe_limit);
+            (head, through, cursor_reset, missed, replayed)
+        };
+
+        if let (Some(cursor), JournalStorage::Wal(store)) = (since, &self.storage)
+            && cursor < through
+        {
+            match earlier_answers(store, &filter.target, cursor, through, probe_limit) {
+                Ok(earlier) if !earlier.is_empty() => {
+                    for event in earlier.into_iter().rev() {
+                        replayed.push_front(Arc::new(event));
+                    }
+                    replayed.truncate(probe_limit);
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!(error = %err, "failed to recover form answer history"),
+            }
+        }
+
+        let has_more = replayed.len() > limit;
+        if has_more {
+            replayed.truncate(limit);
+        }
+        let events: Vec<SequencedEvent> = replayed
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect();
+        let last_seq = if has_more {
+            events.last().map_or(head, |ev| ev.seq)
+        } else {
+            head
+        };
+        ReplayBatch {
+            events,
+            last_seq,
+            has_more,
+            cursor_reset,
+            missed,
+        }
+    }
+}
+
 impl JournalSubscription {
     async fn wait(&mut self, timeout: Duration) -> WaitOutcome {
         let cursor_reset = self.cursor_reset();
@@ -1109,6 +1187,7 @@ pub struct EventsQuery {
     pub peer: Option<String>,
     pub since: Option<u64>,
     pub timeout_ms: Option<u64>,
+    pub limit: Option<usize>,
     pub ticket: Option<String>,
     /// Browser opt-in: send a named `heartbeat` event so the page can detect a silent stream.
     #[serde(default)]
@@ -1170,6 +1249,131 @@ fn check_target_access(
         crate::federation::AuthContext::Scoped { .. } => {}
     }
     Ok(auth)
+}
+
+/// `GET /api/events/replay`: non-blocking batched reconnect replay returning up to `limit`
+/// matching events after `since` in one HTTP RTT without per-event global `peer_activity` chatter.
+pub async fn replay_handler(
+    State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
+
+    let auth = check_target_access(
+        &state,
+        &headers,
+        q.ticket.as_deref(),
+        &target,
+        cached.as_ref(),
+    )?;
+
+    let since = resolve_since(q.since, &headers);
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_REPLAY_BATCH_LIMIT)
+        .clamp(1, MAX_REPLAY_BATCH_LIMIT);
+    let target_peer = match &target {
+        SubscriptionTarget::Peer { peer } => Some(peer.clone()),
+        _ => None,
+    };
+    let filter = JournalFilter::for_request(&state, target, q.replies_only);
+    let batch = state.event_journal.replay_batch(filter, since, limit);
+
+    // Mark any replayed form answers delivered for an agent caller in one coalesced pass,
+    // without emitting global `peer_activity` SSE broadcasts.
+    if let crate::federation::AuthContext::Scoped {
+        scope: crate::federation::TokenScope::Agent,
+        ref principal_id,
+    } = auth
+    {
+        let answers: Vec<(String, String, u64)> = batch
+            .events
+            .iter()
+            .filter_map(|ev| match &ev.event {
+                ResponseEventKind::FormAnswered {
+                    thread_id: Some(tid),
+                    artifact_id,
+                    server_rev,
+                    ..
+                } => Some((tid.clone(), artifact_id.clone(), *server_rev)),
+                _ => None,
+            })
+            .collect();
+        if !answers.is_empty() {
+            let peer_header = headers
+                .get("x-postbox-peer")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let effective_peer = peer_header.or(target_peer.as_deref());
+            let preferred_name = crate::extract_preferred_name(&headers, None);
+            let agent_pid = crate::federation::resolve_effective_principal_key(
+                principal_id,
+                effective_peer,
+            );
+            let at = crate::now_secs();
+            let (updated_deliveries, resolved_handle) = if let Ok(mut store) = state.store.lock() {
+                let res: Result<_, postbox_store::StoreError> = store.with_immediate_tx(|s| {
+                    let handle = s
+                        .upsert_agent_handle(&agent_pid, preferred_name.as_deref(), at)
+                        .ok();
+                    let mut updates = Vec::new();
+                    if let Some(h) = handle.as_deref() {
+                        for (tid, aid, rev) in &answers {
+                            match s.mark_delivery_delivered(tid, aid, *rev, &agent_pid, h, at) {
+                                Ok(Some(delivery)) => updates.push((tid.clone(), delivery)),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!(%err, "could not record form delivery");
+                                }
+                            }
+                        }
+                    }
+                    Ok((updates, handle))
+                });
+                res.unwrap_or_else(|_| (Vec::new(), None))
+            } else {
+                (Vec::new(), None)
+            };
+            if let Some(ref handle) = resolved_handle {
+                state.sync_registered_peer_handle(peer_header, principal_id, handle, at);
+            }
+            for (tid, delivery) in updated_deliveries {
+                state.event_journal.publish(
+                    ResponseEventKind::DeliveryUpdated {
+                        thread_id: tid.clone(),
+                        artifact_id: delivery.artifact_id.clone(),
+                        delivery,
+                    },
+                    at,
+                );
+                let _ = state.events.send(HubEvent {
+                    kind: "thread_updated".into(),
+                    thread_id: Some(tid),
+                    phase: None,
+                    actor_handle: None,
+                    deliveries: Vec::new(),
+                    at,
+                });
+            }
+        }
+    }
+
+    let mut body = serde_json::json!({
+        "events": batch.events,
+        "last_seq": batch.last_seq,
+        "has_more": batch.has_more,
+    });
+    if batch.cursor_reset {
+        body["cursor_reset"] = true.into();
+    }
+    if batch.missed > 0 {
+        body["missed"] = batch.missed.into();
+    }
+    Ok((StatusCode::OK, Json(body)))
 }
 
 /// `GET /api/wait`: blocks until the next matching event arrives (or replays immediately if `seq > since`).

@@ -157,19 +157,52 @@ struct Entry {
     library_type: LibraryType,
 }
 
-/// Columns of the scan, for `artifacts a`. The kind and entry of a revision sit after its body,
-/// and SQLite walks every overflow page of a long body to reach them. So the scan reads the
-/// revision only for an artifact with files: `artifacts.kind` holds a files bundle as Markdown.
-/// Any other artifact has the kind of its current revision there. "~poster" is `POSTER_PATH`.
-const SCAN_SQL: &str = "SELECT a.id, a.updated_at,
-        CASE WHEN bundle THEN (SELECT COALESCE(r.kind, a.kind) FROM artifact_revisions r
-                               WHERE r.artifact_id = a.id AND r.rev = a.current_rev) ELSE a.kind END,
-        CASE WHEN bundle THEN (SELECT r.entry FROM artifact_revisions r
-                               WHERE r.artifact_id = a.id AND r.rev = a.current_rev) END,
+/// Indexed page queries for the default (non-`words`) path. Each uses either
+/// `idx_artifacts_live_updated` or `idx_artifacts_live_type_updated` with zero temp B-tree sorts.
+const PAGE_ALL_SQL: &str = "SELECT a.id, a.updated_at, a.library_type
+     FROM artifacts a
+     LEFT JOIN threads t ON t.id = a.thread_id
+     WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
+     ORDER BY a.updated_at DESC, a.id DESC
+     LIMIT ?1";
+
+const PAGE_ALL_BEFORE_SQL: &str = "SELECT a.id, a.updated_at, a.library_type
+     FROM artifacts a
+     LEFT JOIN threads t ON t.id = a.thread_id
+     WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
+       AND (a.updated_at, a.id) < (?1, ?2)
+     ORDER BY a.updated_at DESC, a.id DESC
+     LIMIT ?3";
+
+const PAGE_TYPE_SQL: &str = "SELECT a.id, a.updated_at, a.library_type
+     FROM artifacts a
+     LEFT JOIN threads t ON t.id = a.thread_id
+     WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
+       AND a.library_type = ?1
+     ORDER BY a.updated_at DESC, a.id DESC
+     LIMIT ?2";
+
+const PAGE_TYPE_BEFORE_SQL: &str = "SELECT a.id, a.updated_at, a.library_type
+     FROM artifacts a
+     LEFT JOIN threads t ON t.id = a.thread_id
+     WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
+       AND a.library_type = ?1
+       AND (a.updated_at, a.id) < (?2, ?3)
+     ORDER BY a.updated_at DESC, a.id DESC
+     LIMIT ?4";
+
+/// Per-type counts across live artifacts using covering index `idx_artifacts_live_type_updated`.
+const COUNTS_SQL: &str = "SELECT a.library_type, COUNT(*)
+     FROM artifacts a
+     LEFT JOIN threads t ON t.id = a.thread_id
+     WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
+     GROUP BY a.library_type";
+
+/// Search scan used only when `words` is non-empty. Reads denormalized `a.library_type`
+/// directly without correlated `artifact_files` / `artifact_revisions` subqueries.
+const SEARCH_SCAN_SQL: &str = "SELECT a.id, a.updated_at, a.library_type, a.kind,
         a.title, a.via, COALESCE(a.session, a.author), h.handle
-     FROM (SELECT *, kind = 'markdown' AND EXISTS (SELECT 1 FROM artifact_files f
-                WHERE f.artifact_id = artifacts.id AND f.rev = artifacts.current_rev AND f.path != '~poster') AS bundle
-           FROM artifacts) a
+     FROM artifacts a
      LEFT JOIN handles h ON h.principal_id = COALESCE(a.session, a.author)
      LEFT JOIN threads t ON t.id = a.thread_id
      WHERE a.trashed_at IS NULL AND t.trashed_at IS NULL
@@ -181,10 +214,34 @@ fn matches(query: &LibraryQuery, title: &str, author: &str) -> bool {
     query.words.iter().all(|word| title.contains(word.as_str()) || author.contains(word.as_str()))
 }
 
+fn decode_library_type(raw: Option<String>, fallback_kind: Option<String>) -> rusqlite::Result<LibraryType> {
+    if let Some(ref s) = raw
+        && let Some(t) = LibraryType::parse(s)
+    {
+        return Ok(t);
+    }
+    if let Some(ref k) = fallback_kind
+        && let Ok(kind) = ArtifactKind::parse(k)
+    {
+        return Ok(LibraryType::of(kind, None));
+    }
+    Ok(LibraryType::Other)
+}
+
+fn page_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    let library_type = decode_library_type(r.get::<_, Option<String>>(2)?, None)?;
+    let cursor = LibraryCursor {
+        updated_at: r.get(1)?,
+        id: r.get(0)?,
+    };
+    Ok(Entry { cursor, library_type })
+}
+
 fn scan_row(query: &LibraryQuery, r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Entry>> {
-    let kind: String = r.get(2)?;
-    let kind = ArtifactKind::parse(&kind).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    let library_type = LibraryType::of(kind, r.get::<_, Option<String>>(3)?.as_deref());
+    let library_type = decode_library_type(
+        r.get::<_, Option<String>>(2)?,
+        r.get::<_, Option<String>>(3)?,
+    )?;
     if !query.words.is_empty() {
         let author = author_name(r.get(7)?, &r.get::<_, String>(6)?, &r.get::<_, String>(5)?);
         if !matches(query, &r.get::<_, String>(4)?, &author) {
@@ -199,7 +256,10 @@ impl Store {
     /// One page of the library, and the count of each type. It has the private items too,
     /// and not the artifact of a thread in the trash.
     pub fn library(&self, query: &LibraryQuery) -> Result<LibraryPage, ArtifactStoreError> {
-        let mut stmt = self.conn.prepare_cached(SCAN_SQL)?;
+        if query.words.is_empty() {
+            return self.library_indexed(query);
+        }
+        let mut stmt = self.conn.prepare_cached(SEARCH_SCAN_SQL)?;
         let mut rows = stmt.query([])?;
         let (mut all, mut counts) = (0, BTreeMap::new());
         let (mut page, mut next) = (Vec::new(), None);
@@ -218,6 +278,83 @@ impl Store {
             }
             page.push(entry);
         }
+        let items = self.library_items(page)?;
+        Ok(LibraryPage { items, all, counts, next })
+    }
+
+    fn library_indexed(&self, query: &LibraryQuery) -> Result<LibraryPage, ArtifactStoreError> {
+        let mut counts = BTreeMap::new();
+        let mut all = 0u64;
+        {
+            let mut stmt = self.conn.prepare_cached(COUNTS_SQL)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (raw_type, cnt) = row?;
+                let count = cnt.max(0) as u64;
+                if count == 0 {
+                    continue;
+                }
+                let lib_type = decode_library_type(raw_type, None)?;
+                *counts.entry(lib_type).or_insert(0) += count;
+                all += count;
+            }
+        }
+
+        if query.limit == 0 {
+            return Ok(LibraryPage {
+                items: Vec::new(),
+                all,
+                counts,
+                next: None,
+            });
+        }
+
+        let fetch_limit = query.limit.saturating_add(1) as i64;
+        let mut page: Vec<Entry> = match (query.library_type, query.before.as_ref()) {
+            (None, None) => {
+                let mut stmt = self.conn.prepare_cached(PAGE_ALL_SQL)?;
+                stmt.query_map(rusqlite::params![fetch_limit], page_entry_row)?
+                    .collect::<Result<_, _>>()?
+            }
+            (None, Some(before)) => {
+                let mut stmt = self.conn.prepare_cached(PAGE_ALL_BEFORE_SQL)?;
+                stmt.query_map(
+                    rusqlite::params![before.updated_at as i64, before.id.as_str(), fetch_limit],
+                    page_entry_row,
+                )?
+                .collect::<Result<_, _>>()?
+            }
+            (Some(lib_type), None) => {
+                let mut stmt = self.conn.prepare_cached(PAGE_TYPE_SQL)?;
+                stmt.query_map(
+                    rusqlite::params![lib_type.as_str(), fetch_limit],
+                    page_entry_row,
+                )?
+                .collect::<Result<_, _>>()?
+            }
+            (Some(lib_type), Some(before)) => {
+                let mut stmt = self.conn.prepare_cached(PAGE_TYPE_BEFORE_SQL)?;
+                stmt.query_map(
+                    rusqlite::params![
+                        lib_type.as_str(),
+                        before.updated_at as i64,
+                        before.id.as_str(),
+                        fetch_limit
+                    ],
+                    page_entry_row,
+                )?
+                .collect::<Result<_, _>>()?
+            }
+        };
+
+        let next = if page.len() > query.limit {
+            page.truncate(query.limit);
+            page.last().map(|last| last.cursor.clone())
+        } else {
+            None
+        };
         let items = self.library_items(page)?;
         Ok(LibraryPage { items, all, counts, next })
     }

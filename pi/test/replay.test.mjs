@@ -310,7 +310,7 @@ test("a reset header and its control frame denote one journal change", { timeout
   const requests = [];
   let stream;
   const watcher = await fixture(t, (req, res) => {
-    if (req.url.startsWith("/api/events")) {
+    if (new URL(req.url, "http://localhost").pathname === "/api/events") {
       stream = res;
       return sse(res, 0);
     }

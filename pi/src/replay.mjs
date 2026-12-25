@@ -7,6 +7,18 @@ const MAX_ATTEMPTS = 3;
 const TIMEOUT_MS = 3000;
 const live = Object.freeze({ phase: "Live" });
 
+function mergeOrderedUnique(first, second) {
+  const combined = [...first, ...second].sort((a, b) => a.seq - b.seq);
+  const out = [];
+  let lastSeq = -1;
+  for (const item of combined) {
+    if (item.seq === lastSeq) continue;
+    lastSeq = item.seq;
+    out.push(item);
+  }
+  return out;
+}
+
 export function initialReplay(since) {
   return since === null ? live : { phase: "Waiting", after: since };
 }
@@ -56,10 +68,27 @@ export function transitionReplay(state, event) {
     const reached = (state.through !== null && after >= state.through) ||
       (state.pending.length > 0 && after >= state.pending[0].seq);
     if (reached) {
-      const ready = [...state.pending, event.payload].sort((a, b) => a.seq - b.seq);
+      const ready = mergeOrderedUnique(state.pending, [event.payload]);
       return { state: live, ready };
     }
     return { state: { ...state, after }, ready: [event.payload] };
+  }
+  if (event.type === "BATCH") {
+    const events = Array.isArray(event.events) ? event.events : [];
+    const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : null;
+    if (event.hasMore) {
+      const after = lastEventSeq ?? event.lastSeq;
+      const reached = (state.through !== null && after >= state.through) ||
+        (state.pending.length > 0 && after >= state.pending[0].seq);
+      if (reached) {
+        return { state: live, ready: mergeOrderedUnique(events, state.pending) };
+      }
+      return { state: { ...state, after }, ready: events };
+    }
+    if (state.spilled && event.lastSeq < state.through) {
+      return { state: { ...state, after: event.lastSeq, spilled: false }, ready: events };
+    }
+    return { state: live, ready: mergeOrderedUnique(events, state.pending) };
   }
   return { state, ready: [] };
 }
@@ -76,8 +105,25 @@ export async function readReplayPage(url, token, signal, backoff) {
         headers, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
       });
       if (response.status === 200 || response.status === 408) {
+        const contentType = (response.headers.get("content-type") || "").toLowerCase();
+        if (contentType.includes("text/event-stream")) {
+          await response.body?.cancel();
+          const err = new Error("Replay endpoint returned event-stream");
+          err.status = 404;
+          throw err;
+        }
         const result = await response.json();
         if (response.status === 408 && result?.timeout === true && Number.isSafeInteger(result.last_seq) && result.last_seq >= 0) {
+          return result;
+        }
+        if (
+          response.status === 200 &&
+          Array.isArray(result?.events) &&
+          Number.isSafeInteger(result.last_seq) &&
+          result.last_seq >= 0 &&
+          typeof result.has_more === "boolean" &&
+          result.events.every((ev) => Number.isSafeInteger(ev?.seq) && ev.seq > 0)
+        ) {
           return result;
         }
         if (response.status === 200 && result?.matched === true && Number.isSafeInteger(result.event?.seq) && result.event.seq > 0) {
@@ -86,7 +132,9 @@ export async function readReplayPage(url, token, signal, backoff) {
         throw new Error("Invalid replay response");
       }
       await response.body?.cancel();
-      throw new Error("Replay HTTP " + response.status);
+      const err = new Error("Replay HTTP " + response.status);
+      err.status = response.status;
+      throw err;
     } catch (err) {
       const permanent = response && response.status >= 400 && response.status < 500 &&
         ![408, 429].includes(response.status);

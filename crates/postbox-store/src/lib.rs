@@ -666,6 +666,7 @@ impl Store {
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
+        artifacts::migrate_library_index(&conn)?;
         migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
@@ -713,6 +714,7 @@ impl Store {
         migrate_tokens(&conn)?;
         artifacts::migrate(&conn)?;
         trash::migrate(&conn)?;
+        artifacts::migrate_library_index(&conn)?;
         migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
