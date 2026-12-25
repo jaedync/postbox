@@ -980,55 +980,25 @@ impl EventJournal {
         since: Option<u64>,
         timeout: Duration,
     ) -> WaitOutcome {
-        self.subscribe_with_limit(target, since, 1).wait(since, timeout).await
+        self.subscribe_with_limit(target, since, 1).wait(timeout).await
     }
 }
 
 impl JournalSubscription {
-    async fn wait(&mut self, since: Option<u64>, timeout: Duration) -> WaitOutcome {
-        let sub = self;
-        let mut sub_state = WaitSubscriptionState::Subscribing {
-            target: sub.filter.target.clone(),
-            since,
-        };
-        let cursor_reset = sub.cursor_reset();
-        sub_state = transition_wait_subscription(
-            sub_state,
-            WaitSubscriptionEvent::Subscribed {
-                initial_cursor: sub.last_seq(),
-            },
-        );
+    async fn wait(&mut self, timeout: Duration) -> WaitOutcome {
+        let cursor_reset = self.cursor_reset();
 
-        if let Some(ev) = sub.replayed.pop_front() {
-            sub.last_seq = ev.seq;
-            let _ = transition_wait_subscription(
-                sub_state,
-                WaitSubscriptionEvent::EventMatched { seq: ev.seq },
-            );
+        if let Some(ev) = self.replayed.pop_front() {
+            self.last_seq = ev.seq;
             return WaitOutcome::Matched(Arc::unwrap_or_clone(ev));
         }
 
-        sub_state = transition_wait_subscription(sub_state, WaitSubscriptionEvent::ReplayDrained);
-
-        match tokio::time::timeout(timeout, sub.next_event()).await {
-            Ok(Some(ev)) => {
-                let _ = transition_wait_subscription(
-                    sub_state,
-                    WaitSubscriptionEvent::EventMatched { seq: ev.seq },
-                );
-                WaitOutcome::Matched(ev)
-            }
-            Ok(None) | Err(_) => {
-                let last_seq = sub.last_seq();
-                let _ = transition_wait_subscription(
-                    sub_state,
-                    WaitSubscriptionEvent::TimeoutElapsed { last_seq },
-                );
-                WaitOutcome::TimedOut {
-                    last_seq,
-                    cursor_reset,
-                }
-            }
+        match tokio::time::timeout(timeout, self.next_event()).await {
+            Ok(Some(ev)) => WaitOutcome::Matched(ev),
+            Ok(None) | Err(_) => WaitOutcome::TimedOut {
+                last_seq: self.last_seq(),
+                cursor_reset,
+            },
         }
     }
 }
@@ -1140,7 +1110,7 @@ pub async fn wait_handler(
     };
     let filter = JournalFilter::for_request(&state, target, q.replies_only);
     let mut sub = state.event_journal.subscribe_with_limit(filter, since, 1);
-    let outcome = sub.wait(since, Duration::from_millis(timeout_ms)).await;
+    let outcome = sub.wait(Duration::from_millis(timeout_ms)).await;
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
     drop(sub);

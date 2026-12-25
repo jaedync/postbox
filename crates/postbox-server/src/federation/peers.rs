@@ -22,7 +22,7 @@ use super::types::{
 use super::validation::{
     extract_peer_harness, extract_peer_model, lock_inner, parse_peer_identity,
     principal_matches_peer, principal_owns_peer, require_relay_principal_with,
-    resolve_effective_principal_key, validate_endpoint, validate_identifier,
+    resolve_effective_principal_key, validate_endpoint_with, validate_identifier,
 };
 
 pub const PEER_STALE_AFTER_SECS: u64 = 60;
@@ -378,7 +378,10 @@ pub(super) async fn register_peer(
                     "only human tokens may register remote peer endpoints".into(),
                 ));
             }
-            Some(validate_endpoint(ep)?)
+            Some(validate_endpoint_with(
+                ep,
+                state.federation.allows_local_federation(),
+            )?)
         }
         _ => None,
     };

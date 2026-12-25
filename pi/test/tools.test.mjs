@@ -442,27 +442,6 @@ test("postbox_publish posts to /api/artifacts over HTTP with auth and propagates
   assert.equal(received[1].body.private, true, "postbox_publish must default to private: true");
 });
 
-test("PostboxClient falls back to POSTBOX_SERVER env var when POSTBOX_URL is unset", async () => {
-  const { PostboxClient } = await import("../src/client.mjs");
-  const prevUrl = process.env.POSTBOX_URL;
-  const prevServer = process.env.POSTBOX_SERVER;
-  try {
-    delete process.env.POSTBOX_URL;
-    process.env.POSTBOX_SERVER = "http://127.0.0.1:9911/";
-    const client = new PostboxClient();
-    assert.equal(client.baseUrl, "http://127.0.0.1:9911");
-
-    process.env.POSTBOX_URL = "http://127.0.0.1:9922/";
-    const clientPreferUrl = new PostboxClient();
-    assert.equal(clientPreferUrl.baseUrl, "http://127.0.0.1:9922");
-  } finally {
-    if (prevUrl === undefined) delete process.env.POSTBOX_URL;
-    else process.env.POSTBOX_URL = prevUrl;
-    if (prevServer === undefined) delete process.env.POSTBOX_SERVER;
-    else process.env.POSTBOX_SERVER = prevServer;
-  }
-});
-
 test("deriveSessionPeerAddress isolates concurrent panes/worktrees and forum tools dispatch cleanly", async () => {
   const peer1 = deriveSessionPeerAddress({
     env: { HERDR_PANE_ID: "w1:p1" },

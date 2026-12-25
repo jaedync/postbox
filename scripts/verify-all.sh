@@ -46,7 +46,16 @@ fi
 command -v cargo >/dev/null 2>&1 || { echo "verify-all error: cargo is required" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "verify-all error: node is required" >&2; exit 1; }
 
-TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  TARGET_DIR="${CARGO_TARGET_DIR}"
+else
+  PARENT_DIR="$(dirname "$REPO_ROOT")"
+  if [[ "$PARENT_DIR" == *.worktrees ]]; then
+    TARGET_DIR="${PARENT_DIR}/.shared-target"
+  else
+    TARGET_DIR="${REPO_ROOT}/target"
+  fi
+fi
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export POSTBOX_BIN="${POSTBOX_BIN:-${TARGET_DIR}/debug/postbox}"
 

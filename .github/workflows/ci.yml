@@ -5,13 +5,48 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  fast-checks:
+    name: Web Unit Tests, Plugin Parity & Shell Syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run web tests
+        run: node --test web/test/*.test.mjs
+
+      - name: Verify MCP plugin byte-identity
+        run: |
+          for plugin in antigravity codex; do
+            for file in server.mjs daemon.mjs publish_files.mjs; do
+              cmp -s "plugins/claude-code/mcp/${file}" "plugins/${plugin}/mcp/${file}"
+            done
+          done
+          cmp -s pi/src/publish_files.mjs plugins/claude-code/mcp/publish_files.mjs
+
+      - name: Validate shell script syntax
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/verify-all.sh scripts/install-local.sh deploy/postbox-backup.sh plugins/codex/install.sh
+
   rust:
     name: Rust Lint, Test & Formal Conformance
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,11 +62,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
+      - name: Run workspace and formal conformance tests
         run: cargo test --workspace
-
-      - name: Run formal verification conformance replay
-        run: cargo test -p postbox-core --test formal_conformance
 
       - name: Build postbox binary for integration tests
         run: cargo build --bin postbox
@@ -44,9 +76,10 @@ jobs:
           retention-days: 1
 
   node:
-    name: Web, Pi & Claude Code Plugin Tests
+    name: Pi, Claude Code & Codex Integration Tests
     needs: rust
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,28 +98,32 @@ jobs:
       - name: Mark postbox binary executable
         run: chmod +x target/debug/postbox
 
-      - name: Run web tests
-        run: node --test web/test/*.test.mjs
-
       - name: Run Pi package tests
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           POSTBOX_BIN: ${{ github.workspace }}/target/debug/postbox
-        run: node --test pi/test/*.test.mjs
+        run: |
+          pi_tests=()
+          for file in pi/test/*.test.mjs; do
+            [[ "$file" == "pi/test/live_daemon.test.mjs" ]] || pi_tests+=("$file")
+          done
+          node --test "${pi_tests[@]}"
+          node --test pi/test/live_daemon.test.mjs
 
       - name: Run Claude Code plugin tests
         env:
           POSTBOX_BIN: ${{ github.workspace }}/target/debug/postbox
         run: node --test plugins/claude-code/test/*.test.mjs
 
-      - name: Validate shell script syntax
-        run: |
-          sh -n scripts/install.sh
-          bash -n scripts/verify-all.sh deploy/postbox-backup.sh
+      - name: Run Codex plugin tests
+        env:
+          POSTBOX_BIN: ${{ github.workspace }}/target/debug/postbox
+        run: node --test plugins/codex/test/*.test.mjs
 
   gitleaks:
     name: Secret Scan (gitleaks)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

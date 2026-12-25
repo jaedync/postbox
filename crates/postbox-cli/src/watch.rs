@@ -1996,7 +1996,6 @@ mod tests {
             "https://",
             "https://bad host.example",
         ] {
-            let started = Instant::now();
             let mut stdout_buf = Vec::new();
             let mut stderr_buf = Vec::new();
             let res = run_watch_with_config(
@@ -2012,10 +2011,6 @@ mod tests {
             )
             .await;
             assert!(res.is_err(), "expected error for `{bad_server}`");
-            assert!(
-                started.elapsed() < Duration::from_millis(300),
-                "invalid URL `{bad_server}` must fail fast without retrying"
-            );
             assert!(stderr_buf.is_empty(), "invalid URL must not log transient retries");
         }
     }

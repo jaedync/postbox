@@ -241,8 +241,9 @@ test('an older list does not hide that the newest one failed', async (t) => {
   await topic('after-failure', 'Private topic of the failed list');
   await failed.held;
   const badge = page.locator('#sync-status');
-  await page.waitForFunction(() => document.querySelector('#sync-status').dataset.sync !== 'Live');
+  await page.waitForFunction(() => document.querySelector('#sync-status').dataset.sync === 'error');
   const shown = await badge.getAttribute('data-sync');
+  assert.equal(shown, 'error');
   await older.answer();
   assert.equal(await badge.getAttribute('data-sync'), shown);
   await page.unrouteAll({ behavior: 'ignoreErrors' });

@@ -296,7 +296,10 @@ pub(super) fn parse_peer_identity(
     Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m))
 }
 
-pub(super) fn validate_endpoint(endpoint: &str) -> Result<String, (StatusCode, String)> {
+pub(super) fn validate_endpoint_with(
+    endpoint: &str,
+    allow_local: bool,
+) -> Result<String, (StatusCode, String)> {
     let trimmed = endpoint.trim().trim_end_matches('/');
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err((
@@ -312,7 +315,7 @@ pub(super) fn validate_endpoint(endpoint: &str) -> Result<String, (StatusCode, S
         return Err((StatusCode::BAD_REQUEST, "endpoint URL is invalid".into()));
     }
     let (host, port) = parse_endpoint_host_port(trimmed)?;
-    if !allow_local_federation() {
+    if !allow_local {
         if is_blocked_hostname(&host) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -340,8 +343,11 @@ pub(super) fn validate_endpoint(endpoint: &str) -> Result<String, (StatusCode, S
     Ok(trimmed.to_string())
 }
 
-pub(super) async fn ensure_outbound_host_allowed(endpoint: &str) -> Result<(), (StatusCode, String)> {
-    if allow_local_federation() {
+pub(super) async fn ensure_outbound_host_allowed_with(
+    endpoint: &str,
+    allow_local: bool,
+) -> Result<(), (StatusCode, String)> {
+    if allow_local {
         return Ok(());
     }
     let (host, port) = parse_endpoint_host_port(endpoint)?;

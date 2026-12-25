@@ -7,7 +7,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 INSTALL_DIR="${POSTBOX_INSTALL_DIR:-${HOME}/.local/bin}"
-TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  TARGET_DIR="${CARGO_TARGET_DIR}"
+else
+  PARENT_DIR="$(dirname "$REPO_ROOT")"
+  if [[ "$PARENT_DIR" == *.worktrees ]]; then
+    TARGET_DIR="${PARENT_DIR}/.shared-target"
+  else
+    TARGET_DIR="${REPO_ROOT}/target"
+  fi
+fi
 
 if ! command -v cargo >/dev/null 2>&1; then
   if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then

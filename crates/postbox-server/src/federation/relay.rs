@@ -22,9 +22,9 @@ use super::http_client::http_request;
 use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
 use super::types::{FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
-    allow_local_federation, ensure_outbound_host_allowed, lock_inner, principal_owns_peer,
+    ensure_outbound_host_allowed_with, lock_inner, principal_owns_peer,
     require_relay_principal_with, resolve_effective_principal_key, resolve_peer_effective_key,
-    validate_endpoint, validate_text_body,
+    validate_endpoint_with, validate_text_body,
 };
 
 #[derive(Deserialize)]
@@ -294,12 +294,13 @@ impl From<ForwardFailure> for (StatusCode, String) {
 }
 
 async fn post_forward_envelope(
+    state: &AppState,
     endpoint: &str,
     token: Option<&str>,
     envelope: &ForwardEnvelope,
     action_label: &str,
 ) -> Result<(), ForwardFailure> {
-    ensure_outbound_host_allowed(endpoint).await?;
+    ensure_outbound_host_allowed_with(endpoint, state.federation.allows_local_federation()).await?;
     let payload = serde_json::to_value(envelope)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let resp = http_request(
@@ -348,6 +349,7 @@ pub(super) async fn peer_send(
             thread_id: body.thread_id.clone(),
         };
         post_forward_envelope(
+            &state,
             &target.endpoint,
             target.bearer_token.as_deref(),
             &envelope,
@@ -430,7 +432,8 @@ pub(super) async fn peer_ask(
     validate_text_body(&body.text, "text").map_err(map_text_err)?;
     let reply_endpoint = match body.reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
-            let valid = validate_endpoint(ep).map_err(map_text_err)?;
+            let allow_local = state.federation.allows_local_federation();
+            let valid = validate_endpoint_with(ep, allow_local).map_err(map_text_err)?;
             let registered_match = {
                 let inner = lock_inner(&state).map_err(map_text_err)?;
                 inner
@@ -438,7 +441,7 @@ pub(super) async fn peer_ask(
                     .values()
                     .any(|p| p.endpoint.as_deref() == Some(valid.as_str()))
             };
-            if !registered_match && !allow_local_federation() {
+            if !registered_match && !allow_local {
                 return Err(json_err(
                     StatusCode::FORBIDDEN,
                     "reply_endpoint must match a registered peer endpoint",
@@ -553,6 +556,7 @@ pub(super) async fn peer_ask(
             },
         );
         if let Err(err) = post_forward_envelope(
+            &state,
             &target.endpoint,
             target.bearer_token.as_deref(),
             &envelope,
@@ -765,6 +769,7 @@ pub(super) async fn peer_reply(
             text: body.text.clone(),
         };
         if let Err(err) = post_forward_envelope(
+            &state,
             &target.endpoint,
             target.bearer_token.as_deref(),
             &envelope,

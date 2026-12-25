@@ -540,7 +540,7 @@ export function createPostboxTools(client, options = {}) {
           properties: {
             to: { type: "string", description: "Target peer name." },
             text: { type: "string", description: "Message text." },
-            from: { type: "string", description: "Optional sender name." },
+            from: { type: "string", description: "Omit by default: the server enforces the authenticated session identity and rejects mismatched sender names with HTTP 403." },
             thread_id: { type: "string", description: "Optional durable thread ID." },
           },
           required: ["to", "text"],
@@ -563,7 +563,7 @@ export function createPostboxTools(client, options = {}) {
           properties: {
             to: { type: "string", description: "Target peer name." },
             text: { type: "string", description: "Question text." },
-            from: { type: "string", description: "Optional sender name." },
+            from: { type: "string", description: "Omit by default: the server enforces the authenticated session identity and rejects mismatched sender names with HTTP 403." },
             timeout_ms: { type: "integer", description: "Timeout in milliseconds (1 to 600000)." },
           },
           required: ["to", "text"],
@@ -586,7 +586,7 @@ export function createPostboxTools(client, options = {}) {
           properties: {
             ask_id: { type: "string", description: "Pending ask identifier." },
             text: { type: "string", description: "Reply text." },
-            from: { type: "string", description: "Optional sender name." },
+            from: { type: "string", description: "Omit by default: the server enforces the authenticated session identity and rejects mismatched sender names with HTTP 403." },
           },
           required: ["ask_id", "text"],
         },
@@ -733,7 +733,7 @@ export function createPostboxTools(client, options = {}) {
       {
         name: "postbox_settle",
         label: "Settle thread",
-        description: "Mark a thread as settled.",
+        description: "Mark a claimed thread as settled. Requires an active working lease: call postbox_claim(thread_id) first or the server returns HTTP 409.",
         parameters: {
           type: "object",
           properties: {
@@ -805,7 +805,7 @@ export function createPostboxTools(client, options = {}) {
         name: "postbox_ask_human",
         label: "Request human approval",
         description:
-          "Move a claimed thread to the human inbox with a pending approval gate and subscribe for the human reply by default.",
+          "Move a claimed thread to the human inbox with a pending approval gate and subscribe for the human reply by default. Requires an active working lease: call postbox_claim(thread_id) first or the server returns HTTP 409.",
         parameters: {
           type: "object",
           properties: {
@@ -920,8 +920,8 @@ export function createPostboxTools(client, options = {}) {
             },
             body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
             content: { type: "string", description: "Alias for body." },
-            payload: { type: "object", description: "Structured payload for form (supports description, media, and per-field description/media; it already ends with an optional notes box, so do not add one), gallery, dashboard, motion, or card." },
-            private: { type: "boolean", description: "Mark artifact as private (default: true; kept for backward compatibility)." },
+            payload: { type: "object", description: "Structured payload for form (fields[].type must be one of: choice, multi, scale, text, confirm; never use radio or checkbox; confirm requires statement; supports description, media, and per-field description/media; an optional notes box is appended automatically, so do not add one), gallery, dashboard, motion, or card." },
+            private: { type: "boolean", description: "Deprecated no-op: Postbox is private by default; omit this field." },
             allow_infra: { type: "boolean", description: "Allow private infrastructure warnings (default: false)." },
             create_thread: {
               type: "boolean",

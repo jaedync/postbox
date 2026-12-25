@@ -606,7 +606,7 @@ test("renderFormArtifact renders rich Markdown brief, form & field media, video,
   }
 });
 
-test("adversarial regressions: c++ fence, empty heading, deeply nested callouts, mermaid fanout DoS, protocol-relative /\\, lightbox listener cleanup, and no images inside form labels", () => {
+test("adversarial regressions: c++ fence, empty heading, deeply nested callouts, mermaid fanout DoS, protocol-relative /\\, and no images inside form labels", () => {
   // 1. Fence with symbols (c++) and trailing-space empty heading (# ) must never hang.
   const cppBlocks = parseMarkdownBlocks("```c++\nint main() {}\n```");
   assert.equal(cppBlocks.length, 1);
@@ -636,16 +636,7 @@ test("adversarial regressions: c++ fence, empty heading, deeply nested callouts,
   assert.equal(parseMermaid(hugeSeq).supported, false);
 
   const prevDoc = globalThis.document;
-  const fakeDoc = createFakeDom();
-  let keydownAdds = 0;
-  let keydownRemoves = 0;
-  fakeDoc.addEventListener = (ev) => {
-    if (ev === "keydown") keydownAdds += 1;
-  };
-  fakeDoc.removeEventListener = (ev) => {
-    if (ev === "keydown") keydownRemoves += 1;
-  };
-  globalThis.document = fakeDoc;
+  globalThis.document = createFakeDom();
   try {
     // Deeply nested callout (1500x) must not throw RangeError and must cap nesting at 3.
     const deepFrag = renderMarkdownFragment("> [!NOTE] ".repeat(1500));

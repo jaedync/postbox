@@ -246,7 +246,7 @@ test("the overlay is framed, loads messages and attachments, reads one, and refr
     custom(factory, opts) {
       assert.equal(opts.overlay, true);
       assert.deepEqual(opts.overlayOptions, { width: "90%", minWidth: 40, maxHeight: "85%", anchor: "center" });
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         const tui = { terminal: { rows: 30 }, requestRender() { renders += 1; } };
         const comp = factory(tui, undefined, {}, () => resolve());
         void (async () => {
@@ -275,7 +275,7 @@ test("the overlay is framed, loads messages and attachments, reads one, and refr
           assert.ok(calls.filter((c) => c[0] === "messages").length > before);
           comp.handleInput("\x1b");
           comp.handleInput("q");
-        })().catch((err) => { resolve(); queueMicrotask(() => { throw err; }); });
+        })().catch(reject);
       });
     },
   }, fakeClient(calls, { failDetail: FORM }), {
@@ -295,7 +295,7 @@ test("a failed refresh after an event is reported, not dropped", async () => {
   let frame = "";
   await openInboxOverlay({
     custom(factory) {
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         const comp = factory({ terminal: { rows: 20 }, requestRender() {} }, undefined, {}, () => resolve());
         void (async () => {
           client.listThreads = async () => { throw new Error("hub offline"); };
@@ -303,7 +303,7 @@ test("a failed refresh after an event is reported, not dropped", async () => {
           await settle();
           frame = plain(comp.render(90));
           comp.handleInput("q");
-        })().catch((err) => { resolve(); queueMicrotask(() => { throw err; }); });
+        })().catch(reject);
       });
     },
   }, client, { onEvent(fn) { listener = fn; return () => {}; } });
@@ -342,7 +342,7 @@ test("opening a long thread on a short screen shows its first new message; the o
   const frames = [];
   await openInboxOverlay({
     custom(factory) {
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         const comp = factory({ terminal: { rows: 14 }, requestRender() {} }, undefined, {}, () => resolve());
         void (async () => {
           comp.handleInput("\r");
@@ -357,7 +357,7 @@ test("opening a long thread on a short screen shows its first new message; the o
           frames.push(plain(comp.render(90)));
           comp.handleInput("q");
           comp.handleInput("q");
-        })().catch((err) => { resolve(); queueMicrotask(() => { throw err; }); });
+        })().catch(reject);
       });
     },
   }, fakeClient(calls), { seen: new Map([[THREAD, T0 + 600]]), lookup, attachmentsDir: `${process.cwd()}/target/test-tmp/inbox-attachments` });

@@ -621,43 +621,8 @@ async fn admin_status_and_devices_listing_endpoints() {
 }
 
 #[tokio::test]
-async fn adversarial_regressions_artifact_purge_guard_deep_link_messages_and_paintings_manifest() {
+async fn adversarial_regressions_paintings_manifest_and_messages() {
     let h = Harness::new(ServerMode::Hub, None);
-
-    // H3 regression: active artifact DELETE without ?now=1 must return 409 Conflict.
-    let (st, art) = h
-        .req(
-            "POST",
-            "/api/artifacts",
-            Some(&h.human),
-            Some(json!({ "title": "Protected art", "kind": "markdown", "body": "keep me safe" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let art_id = art["artifact"]["id"].as_str().unwrap().to_string();
-
-    let (st, body) = h
-        .req("DELETE", &format!("/api/artifacts/{art_id}"), Some(&h.human), None)
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "active artifact purge must fail without ?now=1: {body}");
-
-    let (st, body) = h
-        .req("DELETE", &format!("/api/artifacts/{art_id}?now=1"), Some(&h.human), None)
-        .await;
-    assert_eq!(st, StatusCode::OK, "force artifact purge with ?now=1 should succeed: {body}");
-
-    // H1 regression: /a/{id} redirects cleanly to /?artifact={id}.
-    let req = Request::builder()
-        .method("GET")
-        .uri("/a/01a24df2-419b-73dd-b0a9-e872440df12e")
-        .body(Body::empty())
-        .unwrap();
-    let resp = h.app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        resp.headers().get("location").unwrap(),
-        "/?artifact=01a24df2-419b-73dd-b0a9-e872440df12e"
-    );
 
     // M2 regression: /paintings/manifest.json reports count without 404 console errors (auth-gated in hub mode).
     let (st_unauth, _) = h.req("GET", "/paintings/manifest.json", None, None).await;

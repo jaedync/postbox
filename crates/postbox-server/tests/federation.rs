@@ -601,12 +601,6 @@ async fn scoped_token_enforcement_and_revocation() {
 
 #[tokio::test]
 async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
-    // SAFETY: Isolated to this loopback two-daemon integration test binary; SSRF rejection
-    // without this env var is verified in the separate `security_regressions` test binary.
-    unsafe {
-        std::env::set_var("POSTBOX_ALLOW_LOCAL_FEDERATION", "1");
-    }
-
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
 
@@ -618,6 +612,7 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
         .issue_token(&Principal::Agent { id: "alpha@machine-a".into() }, "fed-a", 1)
         .unwrap();
     let state_a = AppState::new(store_a);
+    state_a.federation.set_allow_local_federation(true);
     let origin = Arc::clone(&state_a);
 
     let mut store_b = Store::open(dir_b.path().join("b.db"), Config::default()).unwrap();
@@ -628,6 +623,7 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
         .issue_token(&Principal::Agent { id: "beta@machine-b".into() }, "fed-b", 1)
         .unwrap();
     let state_b = AppState::new(store_b);
+    state_b.federation.set_allow_local_federation(true);
 
     let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_a = listener_a.local_addr().unwrap();
@@ -957,10 +953,6 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
 /// A hub with the agents `worker`, `claude` and `relay`, and another hub behind `far@m9` and
 /// `claude@m9` that answers each forwarded message with the next status of `answers`.
 async fn hub_with_a_remote(answers: &'static [u16]) -> (axum::Router, Arc<AppState>, [String; 3]) {
-    // SAFETY: Isolated to this test binary, like in the two-daemon test above.
-    unsafe {
-        std::env::set_var("POSTBOX_ALLOW_LOCAL_FEDERATION", "1");
-    }
     let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let remote = axum::Router::new().fallback(move || {
         let status = answers[turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(answers.len() - 1)];
@@ -977,6 +969,7 @@ async fn hub_with_a_remote(answers: &'static [u16]) -> (axum::Router, Arc<AppSta
     let tokens = ["worker", "claude", "relay"]
         .map(|id| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap());
     let state = AppState::new(store);
+    state.federation.set_allow_local_federation(true);
     let app = router(Arc::clone(&state));
     for (token, body) in [
         (&tokens[0], serde_json::json!({"peer":"worker@m1"})),

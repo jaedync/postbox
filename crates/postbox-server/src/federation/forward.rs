@@ -13,8 +13,8 @@ use super::relay::{ask_target, enforce_ask_target, lookup_remote_target, recorde
 use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyRoute};
 use super::validation::{
-    allow_local_federation, lock_inner, require_relay_principal, resolve_peer_effective_key,
-    validate_endpoint, validate_identifier, validate_text_body,
+    lock_inner, require_relay_principal, resolve_peer_effective_key, validate_endpoint_with,
+    validate_identifier, validate_text_body,
 };
 
 pub(super) async fn federation_forward(
@@ -190,7 +190,9 @@ async fn forward_peer_ask(
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     validate_text_body(&text, "text")?;
     let validated_reply_endpoint = match reply_endpoint.as_deref() {
-        Some(ep) if !ep.trim().is_empty() => Some(validate_endpoint(ep)?),
+        Some(ep) if !ep.trim().is_empty() => {
+            Some(validate_endpoint_with(ep, state.federation.allows_local_federation())?)
+        }
         _ => None,
     };
     // The inbox and the reply check know an ask by its id, so an id of this hub is not free.
@@ -227,7 +229,7 @@ async fn forward_peer_ask(
                 .find(|p| p.endpoint.as_deref() == Some(ep.as_str()));
             match registered {
                 Some(peer) => (Some(ep), peer.bearer_token.clone()),
-                None if allow_local_federation() => (Some(ep), reply_token),
+                None if state.federation.allows_local_federation() => (Some(ep), reply_token),
                 None => {
                     return Err((
                         StatusCode::FORBIDDEN,

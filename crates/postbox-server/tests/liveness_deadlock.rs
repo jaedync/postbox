@@ -155,8 +155,6 @@ async fn test_1_direct_and_three_way_wait_cycle_detection_returns_409_and_emits_
     let app_bc = app.clone();
     let tok_b_clone = tok_b.clone();
     let ask_bc = tokio::spawn(async move {
-        // Brief yield so edge ordering is established cleanly.
-        tokio::time::sleep(Duration::from_millis(20)).await;
         post_json(
             &app_bc,
             "/api/peers/ask",

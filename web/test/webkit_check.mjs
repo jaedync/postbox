@@ -1542,6 +1542,8 @@ async function runFormSubmitPauseSuite(browser) {
         assert.equal(await page.locator(".thread-detail-title").textContent(), "Form pause check 1");
 
         // 1. Submit form 1 (moves out of inbox + SSE arrives immediately)
+        // Install fake clock BEFORE submit so any implicit auto-advance timer is captured.
+        await page.clock.install();
         await press(page.locator(".confirm-item"));
         await press(page.locator('.postbox-form button[type="submit"]'));
 
@@ -1558,7 +1560,6 @@ async function runFormSubmitPauseSuite(browser) {
         });
         await receipt.getByText('Delivered to release-bot').waitFor();
         // Advance beyond the old implicit timeout without pressing any control.
-        await page.clock.install();
         await page.clock.fastForward(3000);
         assert.equal(await page.locator('.thread-detail-title').textContent(), 'Form pause check 1');
         await press(receipt.locator('.form-next'));

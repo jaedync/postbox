@@ -829,7 +829,6 @@ async fn test_5_watch_exec_claude_hook_artifact_reviews_and_private_auth() {
         .spawn()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let msg_resp = http_request(
         "POST",
         &format!("{server}/api/threads/{tid}/messages"),

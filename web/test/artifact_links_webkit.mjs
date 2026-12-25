@@ -42,7 +42,7 @@ async function fixture(t, { bin = binary } = {}) {
     }
     rmSync(dir, { recursive: true, force: true });
   });
-  const boot = spawnSync(binary, ['--data-dir', dir, 'token', 'bootstrap', '--principal', 'owner', '--label', 'live-test'], { env, encoding: 'utf8' });
+  const boot = spawnSync(bin, ['--data-dir', dir, 'token', 'bootstrap', '--principal', 'owner', '--label', 'live-test'], { env, encoding: 'utf8' });
   assert.equal(boot.status, 0, 'Failed to bootstrap the isolated hub');
   const human = JSON.parse(boot.stdout).token;
   const local = Object.values(networkInterfaces()).flat().find(net => net.internal && net.family === 'IPv4');

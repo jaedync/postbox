@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use axum::http::{header, HeaderMap, StatusCode};
@@ -115,6 +116,7 @@ impl FederationInner {
 pub struct FederationState {
     pub(super) inner: Mutex<FederationInner>,
     pub(super) sessions: Mutex<super::history::Tracker>,
+    allow_local_federation: AtomicBool,
 }
 
 impl Default for FederationState {
@@ -128,7 +130,21 @@ impl FederationState {
         Self {
             inner: Mutex::new(FederationInner::new()),
             sessions: Mutex::default(),
+            allow_local_federation: AtomicBool::new(false),
         }
+    }
+
+    /// Enable or disable loopback/private federation targets on this instance without mutating
+    /// process-global environment variables.
+    pub fn set_allow_local_federation(&self, allow: bool) {
+        self.allow_local_federation.store(allow, Ordering::Relaxed);
+    }
+
+    /// Return true when loopback/private federation targets are allowed on this instance
+    /// (via per-instance configuration or `POSTBOX_ALLOW_LOCAL_FEDERATION`).
+    pub fn allows_local_federation(&self) -> bool {
+        self.allow_local_federation.load(Ordering::Relaxed)
+            || super::validation::allow_local_federation()
     }
 
     /// Tick federated peer heartbeat TTLs against `now`, sweep stale remote reply routes and expired
