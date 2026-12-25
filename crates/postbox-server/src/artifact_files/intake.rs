@@ -146,10 +146,17 @@ fn scan_file_streaming(
 ) -> std::io::Result<FileScan> {
     let mut file = std::fs::File::open(path)?;
     let first = read_chunk(&mut file, SCAN_CHUNK_BYTES)?;
+    let initial_encoding = postbox_artifacts::encoding::detect(&first);
     let initial = scanner.scan_file(logical_path, &first);
     if first.len() < SCAN_CHUNK_BYTES {
         return Ok(initial);
     }
+
+    let utf16_bom: Option<[u8; 2]> = match initial_encoding {
+        postbox_artifacts::encoding::Encoding::Utf16Le => Some([0xFF, 0xFE]),
+        postbox_artifacts::encoding::Encoding::Utf16Be => Some([0xFE, 0xFF]),
+        _ => None,
+    };
 
     let mut findings = initial.findings;
     let search_text = initial.text;
@@ -171,7 +178,13 @@ fn scan_file_streaming(
         if next.is_empty() {
             break;
         }
-        let mut window = Vec::with_capacity(carry.len() + next.len());
+        let mut window = Vec::with_capacity(
+            utf16_bom.map_or(0, |b| b.len()) + carry.len() + next.len(),
+        );
+        // M1: Preserve UTF-16 endianness across chunk boundaries when chunk 2+ has no BOM.
+        if let Some(bom) = utf16_bom {
+            window.extend_from_slice(&bom);
+        }
         window.extend_from_slice(&carry);
         window.extend_from_slice(&next);
         let base_line = line_offset.saturating_sub(carry_lines);
@@ -184,9 +197,11 @@ fn scan_file_streaming(
             }
         }
         line_offset = line_offset.saturating_add(next.iter().filter(|&&b| b == b'\n').count());
-        let next_overlap_start = window.len().saturating_sub(SCAN_OVERLAP_BYTES);
+        let data_len = carry.len() + next.len();
+        let next_overlap_start = data_len.saturating_sub(SCAN_OVERLAP_BYTES);
         let next_overlap_start = next_overlap_start - (next_overlap_start % 2);
-        carry = window[next_overlap_start..].to_vec();
+        let bom_len = utf16_bom.map_or(0, |b| b.len());
+        carry = window[bom_len + next_overlap_start..].to_vec();
         carry_lines = carry.iter().filter(|&&b| b == b'\n').count();
         if findings.len() >= MAX_FINDINGS * 2
             && findings.iter().any(|f| f.tier == FindingTier::Secret)

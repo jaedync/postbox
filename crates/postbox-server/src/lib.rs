@@ -1715,7 +1715,7 @@ pub async fn serve_unix_socket(
     state: Arc<AppState>,
     sock_path: PathBuf,
 ) -> std::io::Result<()> {
-    if let Some(parent) = sock_path.parent() {
+    if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {

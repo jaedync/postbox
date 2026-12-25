@@ -267,19 +267,24 @@ impl LoginRateLimiter {
     }
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
     let trimmed = cidr.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let normalized = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        IpAddr::V4(_) => ip,
-    };
+    let normalized = normalize_ip(ip);
     if let Some((net_str, prefix_str)) = trimmed.split_once('/') {
-        let (Ok(net_ip), Ok(prefix)) = (net_str.trim().parse::<IpAddr>(), prefix_str.trim().parse::<u32>()) else {
+        let (Ok(raw_net), Ok(prefix)) = (net_str.trim().parse::<IpAddr>(), prefix_str.trim().parse::<u32>()) else {
             return false;
         };
+        let net_ip = normalize_ip(raw_net);
         match (normalized, net_ip) {
             (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
                 let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
@@ -292,7 +297,9 @@ fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
             _ => false,
         }
     } else {
-        trimmed.parse::<IpAddr>().is_ok_and(|exact| exact == normalized)
+        trimmed
+            .parse::<IpAddr>()
+            .is_ok_and(|exact| normalize_ip(exact) == normalized)
     }
 }
 

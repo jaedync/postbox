@@ -42,8 +42,13 @@ pub(super) async fn federation_forward(
             reply_endpoint,
             reply_token,
         } => {
+            let relay_machine = match &caller {
+                ForwardCaller::Relay { machine } => Some(machine.as_str()),
+                ForwardCaller::Human(_) => None,
+            };
             forward_peer_ask(
                 &state,
+                relay_machine,
                 correlation_id,
                 from,
                 to,
@@ -232,8 +237,10 @@ async fn forward_peer_send(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_peer_ask(
     state: &AppState,
+    relay_machine: Option<&str>,
     correlation_id: String,
     from: String,
     to: String,
@@ -282,13 +289,17 @@ async fn forward_peer_ask(
             ));
         }
         let (safe_endpoint, safe_token) = if let Some(ep) = validated_reply_endpoint {
-            let registered = inner
-                .peers
-                .values()
-                .find(|p| p.endpoint.as_deref() == Some(ep.as_str()));
+            // L1: For a Relay caller, reply_endpoint must match a registered peer belonging to
+            // THAT relay's bound machine so one hub cannot redirect replies to another hub's credentials.
+            let registered = inner.peers.values().find(|p| {
+                p.endpoint.as_deref() == Some(ep.as_str())
+                    && relay_machine.is_none_or(|m| p.machine == m)
+            });
             match registered {
                 Some(peer) => (Some(ep), peer.bearer_token.clone()),
-                None if state.federation.allows_local_federation() => (Some(ep), reply_token),
+                None if relay_machine.is_none() && state.federation.allows_local_federation() => {
+                    (Some(ep), reply_token)
+                }
                 None => {
                     drop(inner);
                     state.liveness.record_remote_expired(&expired, now);

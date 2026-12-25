@@ -444,6 +444,25 @@ impl FederationState {
             .collect()
     }
 
+    /// Return `(reply_to_peer, asked_peer)` for an inbound federated ask, if present.
+    pub(crate) fn pending_remote_reply_peers(&self, ask_id: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().ok()?;
+        let route = inner.pending_remote_replies.get(ask_id)?;
+        Some((route.reply_to_peer.clone(), route.asked_peer.clone()))
+    }
+
+    /// Snapshot all inbound federated `(ask_id -> (reply_to_peer, asked_peer))` routes.
+    pub(crate) fn snapshot_pending_remote_reply_peers(&self) -> HashMap<String, (String, String)> {
+        let Ok(inner) = self.inner.lock() else {
+            return HashMap::new();
+        };
+        inner
+            .pending_remote_replies
+            .iter()
+            .map(|(id, route)| (id.clone(), (route.reply_to_peer.clone(), route.asked_peer.clone())))
+            .collect()
+    }
+
     /// Tick peer presence TTLs and snapshot `(PeerView, owner_principal_id)` pairs, dropping `inner` before returning.
     pub(crate) fn snapshot_peer_views_with_owners(
         &self,

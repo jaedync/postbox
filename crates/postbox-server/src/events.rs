@@ -179,6 +179,9 @@ fn snapshot_all_ask_peers(state: &AppState) -> HashMap<String, (String, String)>
     for (id, pair) in state.liveness.snapshot_ask_peers() {
         map.entry(id).or_insert(pair);
     }
+    for (id, pair) in state.federation.snapshot_pending_remote_reply_peers() {
+        map.entry(id).or_insert(pair);
+    }
     map
 }
 
@@ -250,7 +253,8 @@ impl JournalFilter {
         }
     }
 
-    /// Refresh peer-ownership and ask-participant snapshots outside `EventJournal::inner` lock.
+    /// Refresh peer-ownership and ask-participant snapshots outside `EventJournal::inner` lock
+    /// (used only on broadcast lag recovery).
     fn refresh_snapshot(&mut self) {
         if let PeerVisibility::Agent {
             peer_owners,
@@ -261,6 +265,51 @@ impl JournalFilter {
         {
             *peer_owners = st.federation.snapshot_peer_owners();
             *ask_peers = snapshot_all_ask_peers(st);
+        }
+    }
+
+    /// M3: Lightweight per-event live refresh avoiding full `peer_traffic` scans on Tokio workers.
+    fn refresh_live_for_event(&mut self, ev: &SequencedEvent) {
+        let PeerVisibility::Agent {
+            peer_owners,
+            ask_peers,
+            state: Some(st),
+            ..
+        } = &mut self.visibility
+        else {
+            return;
+        };
+        match &ev.event {
+            ResponseEventKind::PeerMessage { .. } | ResponseEventKind::AskFailed { .. } => {
+                *peer_owners = st.federation.snapshot_peer_owners();
+            }
+            ResponseEventKind::AskReplied { ask_id, .. } => {
+                *peer_owners = st.federation.snapshot_peer_owners();
+                if !ask_peers.contains_key(ask_id) {
+                    if let Some(pair) = st
+                        .liveness
+                        .ask_peers(ask_id)
+                        .or_else(|| st.federation.pending_remote_reply_peers(ask_id))
+                    {
+                        ask_peers.insert(ask_id.clone(), pair);
+                    } else if let Some(ref pool) = st.read_pool {
+                        if let Ok(Some(peers)) = pool.checkout().lookup_ask_peers(ask_id) {
+                            ask_peers.insert(
+                                ask_id.clone(),
+                                (peers.asker, peers.target.unwrap_or_default()),
+                            );
+                        }
+                    } else if let Ok(store) = st.store.lock()
+                        && let Ok(Some(peers)) = store.lookup_ask_peers(ask_id)
+                    {
+                        ask_peers.insert(
+                            ask_id.clone(),
+                            (peers.asker, peers.target.unwrap_or_default()),
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -277,7 +326,7 @@ impl JournalFilter {
                 peer_owners,
                 ask_peers,
                 explicit_ask_id,
-                ..
+                state,
             } => match &ev.event {
                 PeerMessage { from, to, .. } => {
                     agent_owns_peer_snapshot(principal_id, peer_owners, from)
@@ -295,7 +344,12 @@ impl JournalFilter {
                         return agent_owns_peer_snapshot(principal_id, peer_owners, asker)
                             || agent_owns_peer_snapshot(principal_id, peer_owners, target);
                     }
+                    // H2: For watcher-only asks with no recorded participants, verify that this
+                    // principal is the recorded watcher owner rather than trusting explicit_ask_id blindly.
                     explicit_ask_id.as_deref() == Some(ask_id.as_str())
+                        && state.as_ref().is_none_or(|st| {
+                            st.event_journal.is_ask_watcher_owner(ask_id, principal_id)
+                        })
                 }
                 _ => true,
             },
@@ -331,18 +385,9 @@ impl JournalFilter {
     }
 
     /// Match a live broadcast event (called outside `EventJournal::inner` lock), refreshing
-    /// ownership snapshots when evaluating peer-scoped events for an `Agent` caller.
+    /// only lightweight in-memory / single-row lookups for peer-scoped events (M3).
     fn matches_live(&mut self, ev: &SequencedEvent) -> bool {
-        if matches!(self.visibility, PeerVisibility::Agent { .. })
-            && matches!(
-                ev.event,
-                ResponseEventKind::PeerMessage { .. }
-                    | ResponseEventKind::AskReplied { .. }
-                    | ResponseEventKind::AskFailed { .. }
-            )
-        {
-            self.refresh_snapshot();
-        }
+        self.refresh_live_for_event(ev);
         self.matches(ev)
     }
 }
@@ -1005,15 +1050,43 @@ impl EventJournal {
         }
     }
 
-    /// True if `principal_id` holds an unexpired watcher ownership entry for `ask_id`.
-    pub(crate) fn is_ask_watcher_owner(&self, ask_id: &str, principal_id: &str) -> bool {
+    /// Return the unexpired watcher owner principal for `ask_id`, if any (H2).
+    pub(crate) fn active_ask_watcher_owner(&self, ask_id: &str) -> Option<String> {
         let now = std::time::Instant::now();
-        let Ok(owners) = self.ask_watcher_owners.lock() else {
-            return false;
-        };
+        let owners = self.ask_watcher_owners.lock().ok()?;
         owners
             .get(ask_id)
-            .is_some_and(|(until, owner)| *until > now && owner == principal_id)
+            .filter(|(until, _)| *until > now)
+            .map(|(_, owner)| owner.clone())
+    }
+
+    /// True if `principal_id` holds an unexpired watcher ownership entry for `ask_id`.
+    pub(crate) fn is_ask_watcher_owner(&self, ask_id: &str, principal_id: &str) -> bool {
+        self.active_ask_watcher_owner(ask_id).as_deref() == Some(principal_id)
+    }
+
+    /// Claim or refresh watcher ownership for `ask_id` without overwriting an unexpired foreign owner.
+    fn claim_or_refresh_watcher_owner(
+        owners_lock: &Mutex<HashMap<String, (std::time::Instant, String)>>,
+        ask_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) {
+        let now = std::time::Instant::now();
+        let Ok(mut owners) = owners_lock.lock() else {
+            return;
+        };
+        if owners.len() >= MAX_ASK_WATCHER_GRACE {
+            owners.retain(|_, (until, _)| *until > now);
+        }
+        if let Some((until, existing)) = owners.get_mut(ask_id) {
+            if *until <= now || existing == owner {
+                *until = now + ttl;
+                *existing = owner.to_string();
+            }
+        } else if owners.len() < MAX_ASK_WATCHER_GRACE {
+            owners.insert(ask_id.to_string(), (now + ttl, owner.to_string()));
+        }
     }
 
     /// Look up `(asker, target)` from a buffered `AskFailed` event for `ask_id`, if present.
@@ -1275,6 +1348,16 @@ impl EventJournal {
             if let Ok(mut map) = self.ask_watchers.lock() {
                 *map.entry(ask_id.clone()).or_insert(0) += 1;
             }
+            // H2: Claim watcher ownership immediately at subscribe time (never overwriting an
+            // unexpired foreign owner) so concurrent streams cannot hijack watcher-only asks.
+            if let Some(ref owner) = filter.watcher_principal {
+                Self::claim_or_refresh_watcher_owner(
+                    &self.ask_watcher_owners,
+                    ask_id,
+                    owner,
+                    ASK_WATCHER_RECONNECT_GRACE * 2,
+                );
+            }
             Some(AskWatcherGuard {
                 ask_id: ask_id.clone(),
                 owner_principal: filter.watcher_principal.clone(),
@@ -1439,20 +1522,13 @@ impl JournalSubscription {
                             grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
                         }
                     }
-                    if let Some(ref owner) = guard.owner_principal
-                        && let Ok(mut owners) = guard.owners.lock()
-                    {
-                        if owners.len() >= MAX_ASK_WATCHER_GRACE {
-                            owners.retain(|_, (until, _)| *until > now);
-                        }
-                        if owners.len() < MAX_ASK_WATCHER_GRACE
-                            || owners.contains_key(&guard.ask_id)
-                        {
-                            owners.insert(
-                                guard.ask_id.clone(),
-                                (now + ASK_WATCHER_RECONNECT_GRACE * 2, owner.clone()),
-                            );
-                        }
+                    if let Some(ref owner) = guard.owner_principal {
+                        EventJournal::claim_or_refresh_watcher_owner(
+                            &guard.owners,
+                            &guard.ask_id,
+                            owner,
+                            ASK_WATCHER_RECONNECT_GRACE * 2,
+                        );
                     }
                 }
                 WaitOutcome::TimedOut {
@@ -1505,6 +1581,10 @@ fn lookup_ask_participants(
     ask_id: &str,
 ) -> Result<Option<(String, String)>, EventJsonError> {
     if let Some(pair) = state.liveness.ask_peers(ask_id) {
+        return Ok(Some(pair));
+    }
+    // H2: Also check inbound federated asks held in `pending_remote_replies`.
+    if let Some(pair) = state.federation.pending_remote_reply_peers(ask_id) {
         return Ok(Some(pair));
     }
     let from_store = {
@@ -1583,16 +1663,28 @@ fn check_target_access(
                             Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
                         ));
                     }
-                } else if let Some(from) = state.event_journal.find_ask_replied_sender(ask_id) {
-                    let owns_from =
-                        crate::federation::principal_owns_peer(state, principal_id, &from)
-                            .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
-                    if !owns_from && !state.event_journal.is_ask_watcher_owner(ask_id, principal_id)
+                } else {
+                    // H2: Block foreign agents from hijacking an active/grace watcher-only ask.
+                    if let Some(owner) = state.event_journal.active_ask_watcher_owner(ask_id)
+                        && owner != *principal_id
                     {
                         return Err((
                             StatusCode::FORBIDDEN,
                             Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
                         ));
+                    }
+                    if let Some(from) = state.event_journal.find_ask_replied_sender(ask_id) {
+                        let owns_from =
+                            crate::federation::principal_owns_peer(state, principal_id, &from)
+                                .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                        if !owns_from
+                            && !state.event_journal.is_ask_watcher_owner(ask_id, principal_id)
+                        {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
+                            ));
+                        }
                     }
                 }
             }

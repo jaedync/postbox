@@ -369,11 +369,14 @@ fn collect_json_scan_text(val: &serde_json::Value, out: &mut String) {
                 out.push('\n');
                 out.push_str(k);
                 if let serde_json::Value::String(s) = v {
-                    out.push('\n');
-                    out.push_str(k);
-                    out.push_str(" = \"");
-                    out.push_str(s);
-                    out.push('"');
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push('\n');
+                        out.push_str(k);
+                        out.push_str(" = \"");
+                        out.push_str(trimmed);
+                        out.push('"');
+                    }
                 }
                 collect_json_scan_text(v, out);
             }

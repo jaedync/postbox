@@ -135,7 +135,7 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
                 r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']|([A-Za-z_$.]{{1,64}}\([^)\n]{{0,200}}\))|([^\s"']{{8,}}))"#
             )),
             long_line_assignment: rule(&format!(
-                r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']?|([^\s"',;:(){{}}\[\]<>=&|?!+*]{{8,}}))"#
+                r#"{ASSIGNMENT}(?:["']([^\s"']{{8,}})["']?|([A-Za-z_$.]{{1,64}}\([^)\n]{{0,200}}\))|([^\s"',;:(){{}}\[\]<>=&|?!+*]{{8,}}))"#
             )),
             code_expression: rule(
                 r"^(?:[A-Za-z_$]+(?:\?\.|\.|::))*[A-Za-z_$]+(?:\((?:[^)]*\)|\s*$)|\[[^\]]*\])|^(?:[A-Za-z_$]+(?:\?\.|\.))+[A-Za-z_$]+\s*[;,)}]|^(?:self|this|settings|config|args|process|os|env|request|req|form|props|state|options)(?:\??\.[A-Za-z_$]+)+\s*$",
@@ -403,11 +403,19 @@ impl PublishScanner {
         findings.extend(if clean {
             self.scan(&text)
         } else if is_text_typed_path(path) {
-            let sanitized: Vec<u8> = head
-                .iter()
-                .map(|&b| if b == 0 { b' ' } else { b })
+            // H1: Scan the already-decoded UTF-16 text (replacing non-whitespace ASCII control
+            // chars with spaces) instead of NUL-replacing raw UTF-16 bytes.
+            let sanitized: String = text
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .collect();
-            self.scan(&String::from_utf8_lossy(&sanitized))
+            self.scan(&sanitized)
         } else {
             scan_tokens(&text)
         });
@@ -574,8 +582,8 @@ impl PublishScanner {
             }
         } else {
             for caps in patterns.long_line_assignment.captures_iter(line_str) {
-                let word = caps.get(2).filter(|word| !is_code_name(line_str, *word));
-                if let Some(val) = caps.get(1).or(word)
+                let word = caps.get(3).filter(|word| !is_code_name(line_str, *word));
+                if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or(word)
                     && !is_placeholder_value(val.as_str())
                     && !reads_a_value(patterns, line_str, val)
                 {

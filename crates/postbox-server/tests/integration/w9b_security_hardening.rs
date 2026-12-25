@@ -1374,3 +1374,268 @@ async fn pb_w04_export_and_card_send_security_headers_and_no_nested_doctype() {
         );
     }
 }
+
+#[tokio::test]
+async fn w9b_review_regressions_h1_h2_m1_m2_l1_l2() {
+    use postbox_artifacts::scanner::{FindingTier, PublishPolicy, PublishScanner, ScanDecision};
+
+    let scanner = PublishScanner::new(&[]).unwrap();
+
+    // H1: Malformed UTF-16LE text file (BOM + control unit + UTF-16LE secrets & private IP)
+    // must scan the decoded UTF-16 text instead of NUL-replacing raw UTF-16 bytes.
+    let mut utf16_bad = vec![0xFFu8, 0xFE, 0x01, 0x00];
+    let payload_str = format!(
+        "db_password = \"Sup3rS3cretUtf16\"\n{}_{}\n192.168.1.10\n",
+        "ghp", "1234567890abcdefghijklmnopqrstuvwxyz"
+    );
+    for unit in payload_str.encode_utf16() {
+        utf16_bad.extend_from_slice(&unit.to_le_bytes());
+    }
+    let scan_h1 = scanner.scan_file("secrets.txt", &utf16_bad);
+    assert!(
+        scan_h1.findings.iter().any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+        "H1: malformed UTF-16 text must still catch secret-assignment: {:?}",
+        scan_h1.findings
+    );
+    assert!(
+        scan_h1.findings.iter().any(|f| f.tier == FindingTier::Secret && f.rule == "github-token"),
+        "H1: malformed UTF-16 text must still catch github-token: {:?}",
+        scan_h1.findings
+    );
+    assert!(
+        scan_h1.findings.iter().any(|f| f.tier == FindingTier::PrivateInfra),
+        "H1: malformed UTF-16 text must still catch PrivateInfra: {:?}",
+        scan_h1.findings
+    );
+
+    // L2: Long minified line (>= 1000 bytes) with call-expression literal secret must be refused.
+    let long_line = format!(
+        "{};api_key = atob(\"SuperSecretAllLetters\")",
+        "function f(x){return x}".repeat(55)
+    );
+    let dec_l2 = scanner.evaluate(&long_line, PublishPolicy::default());
+    assert!(
+        matches!(dec_l2, ScanDecision::Refuse { ref findings } if findings.iter().any(|f| f.tier == FindingTier::Secret)),
+        "L2: long-line call-expression literal must be refused, got {dec_l2:?}"
+    );
+
+    // M1: UTF-16LE file > 2 MiB where chunk 2 begins with > 8 KiB of non-Latin UTF-16LE chars
+    // followed by a UTF-16LE secret must preserve UTF-16LE endianness across chunks and refuse (422).
+    let hub = crate::file_support::Hub::new();
+    let mut big_utf16 = vec![0xFFu8, 0xFE];
+    // Fill chunk 1 past 2 MiB with UTF-16LE ASCII 'a'.
+    let chunk1_units = (2 * 1024 * 1024) / 2;
+    for _ in 0..chunk1_units {
+        big_utf16.extend_from_slice(&('a' as u16).to_le_bytes());
+    }
+    // Start chunk 2 with 10 KiB of CJK '中' (0x4E2D -> zero 0x00 bytes!) so BOM-less sniffing would fail.
+    for _ in 0..6000 {
+        big_utf16.extend_from_slice(&0x4E2Du16.to_le_bytes());
+    }
+    for unit in "\ndb_password = \"Sup3rS3cretChunk2Utf16\"\n".encode_utf16() {
+        big_utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    let m1_reply = hub.try_publish(&[("notes.txt", &big_utf16)], json!({})).await;
+    assert_eq!(
+        m1_reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "M1: UTF-16LE secret past 2 MiB after CJK probe window must be refused (422), got {}: {}",
+        m1_reply.status,
+        m1_reply.json()
+    );
+
+    // L2 (JSON): JSON string value starting with `\n` must still trigger secret-assignment.
+    let (st_l2_json, v_l2_json) = req_json(
+        &hub.app,
+        "POST",
+        "/api/artifacts",
+        Some(&hub.human),
+        Some(json!({
+            "title": "Newline JSON value",
+            "kind": "dashboard",
+            "payload": {
+                "metrics": [{ "label": "x", "value": "1" }],
+                "db_password": "\nSup3rS3cretLeadingNewline99"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_l2_json,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "L2: JSON value with leading newline must be refused (422), got {st_l2_json}: {v_l2_json}"
+    );
+
+    // M2: Valid quoted FTS5 search phrases containing colons, leading '*', or operator words succeed (200).
+    let (st_pub, _) = req_json(
+        &hub.app,
+        "POST",
+        "/api/artifacts",
+        Some(&hub.human),
+        Some(json!({
+            "title": "Quoted Search Test",
+            "kind": "markdown",
+            "body": "hello world: ok and foo bar AND OR",
+            "private": false
+        })),
+    )
+    .await;
+    assert_eq!(st_pub, StatusCode::CREATED);
+    for valid_q in ["%22hello%20world%3A%20ok%22", "%22foo%20*bar%22", "%22AND%20OR%22"] {
+        let (st, v) = req_json(
+            &hub.app,
+            "GET",
+            &format!("/api/artifacts?q={valid_q}"),
+            Some(&hub.human),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "M2: valid quoted FTS5 phrase `{valid_q}` must return 200, got {st}: {v}"
+        );
+    }
+
+    // H2 & L1: Watcher-only ask hijack defense, inbound federated ask authorization, and relay reply_endpoint binding.
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent1 = store
+        .issue_token(&Principal::Agent { id: "worker-1".into() }, "w1", 1)
+        .unwrap();
+    let agent2 = store
+        .issue_token(&Principal::Agent { id: "worker-2".into() }, "w2", 1)
+        .unwrap();
+    let bob = store
+        .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+        .unwrap();
+    let (_, relay_m9) = store
+        .issue_scoped_token("relay", "m9", "relay-m9", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    state.federation.set_allow_local_federation(true);
+    let app = router(Arc::clone(&state));
+
+    for (tok, body) in [
+        (&agent1, json!({ "peer": "worker-1@m1" })),
+        (&agent2, json!({ "peer": "worker-2@m1" })),
+        (&bob, json!({ "peer": "bob@m1" })),
+        (&human, json!({ "peer": "far@m9", "endpoint": "http://127.0.0.1:19999", "bearer_token": "pbx_m9" })),
+        (&human, json!({ "peer": "other@m8", "endpoint": "http://127.0.0.1:19998", "bearer_token": "pbx_m8" })),
+    ] {
+        let (st, v) = req_json(&app, "POST", "/api/peers/register", Some(tok), Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    // H2 part 1: agent1 claims watcher-only ask `watch-only-1`; agent2 MUST get 403 and NOT steal ownership.
+    let (st, timed) = req_json(
+        &app,
+        "GET",
+        "/api/wait?ask_id=watch-only-1&since=0&timeout_ms=20",
+        Some(&agent1),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::REQUEST_TIMEOUT);
+    let last_seq = timed["last_seq"].as_u64().unwrap();
+
+    let (st_hijack, v_hijack) = req_json(
+        &app,
+        "GET",
+        "/api/wait?ask_id=watch-only-1&since=0&timeout_ms=20",
+        Some(&agent2),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_hijack,
+        StatusCode::FORBIDDEN,
+        "H2: agent2 must not hijack agent1's watcher-only ask: {v_hijack}"
+    );
+
+    let (st_rep, _) = req_json(
+        &app,
+        "POST",
+        "/api/peers/reply",
+        Some(&bob),
+        Some(json!({ "correlation_id": "watch-only-1", "from": "bob@m1", "text": "only-for-agent1" })),
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK);
+
+    let (st_a1, matched) = req_json(
+        &app,
+        "GET",
+        &format!("/api/wait?ask_id=watch-only-1&since={last_seq}&timeout_ms=50"),
+        Some(&agent1),
+        None,
+    )
+    .await;
+    assert_eq!(st_a1, StatusCode::OK, "H2: legitimate owner agent1 must still receive reply: {matched}");
+    assert_eq!(matched["event"]["reply"], "only-for-agent1");
+
+    let (st_a2_after, _) = req_json(
+        &app,
+        "GET",
+        "/api/events/replay?ask_id=watch-only-1&since=0",
+        Some(&agent2),
+        None,
+    )
+    .await;
+    assert_eq!(st_a2_after, StatusCode::FORBIDDEN);
+
+    // H2 part 2: inbound federated ask targeting bob@m1 rejects unrelated agent2 on ?ask_id=.
+    let (st_fwd, v_fwd) = req_json(
+        &app,
+        "POST",
+        "/api/federation/forward",
+        Some(&relay_m9),
+        Some(json!({
+            "kind": "peer_ask",
+            "correlation_id": "fed-inbound-1",
+            "from": "far@m9",
+            "to": "bob@m1",
+            "text": "status?"
+        })),
+    )
+    .await;
+    assert_eq!(st_fwd, StatusCode::OK, "{v_fwd}");
+
+    let (st_fed_a2, v_fed_a2) = req_json(
+        &app,
+        "GET",
+        "/api/wait?ask_id=fed-inbound-1&since=0&timeout_ms=20",
+        Some(&agent2),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_fed_a2,
+        StatusCode::FORBIDDEN,
+        "H2: unrelated agent2 must get 403 on inbound federated ask: {v_fed_a2}"
+    );
+
+    // L1: relay bound to m9 cannot specify m8's reply_endpoint in peer_ask.
+    let (st_l1, v_l1) = req_json(
+        &app,
+        "POST",
+        "/api/federation/forward",
+        Some(&relay_m9),
+        Some(json!({
+            "kind": "peer_ask",
+            "correlation_id": "fed-cross-ep-1",
+            "from": "far@m9",
+            "to": "bob@m1",
+            "text": "redirect?",
+            "reply_endpoint": "http://127.0.0.1:19998"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_l1,
+        StatusCode::FORBIDDEN,
+        "L1: relay bound to m9 must not use m8's reply_endpoint: {v_l1}"
+    );
+}
