@@ -830,11 +830,14 @@ export function httpJsonRequest({
       req.on("timeout", () => {
         req.destroy(new Error(`HTTP ${method} ${routePath} timed out after ${timeoutMs} ms`));
       });
+      const isSafeRetryMethod = method === "GET" || method === "HEAD" || method === "OPTIONS";
       req.on("error", (err) => {
         if (
+          !settled &&
           !retried &&
           !responseStarted &&
           req.reusedSocket === true &&
+          (isSafeRetryMethod || !req.writableFinished) &&
           REUSED_SOCKET_RESET_CODES.has(err?.code)
         ) {
           settled = true;

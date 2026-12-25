@@ -37,6 +37,7 @@ jobs:
             done
           done
           cmp -s pi/src/publish_files.mjs plugins/claude-code/mcp/publish_files.mjs
+          cmp -s skill/postbox/SKILL.md plugins/antigravity/skills/postbox/SKILL.md
 
       - name: Validate shell script syntax
         run: |

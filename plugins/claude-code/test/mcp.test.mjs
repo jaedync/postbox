@@ -2332,3 +2332,70 @@ test("T7: httpJsonRequest reuses keep-alive sockets, never retries 502/503 POST,
   fs.writeFileSync(settingsPath, JSON.stringify({ model: "claude-opus-4-7-updated" }), "utf8");
   assert.equal(detectModel({ env: {}, homedir: tmpHome, harness: "claude-code" }), "claude-opus-4-7-updated");
 });
+
+test("H2 regression: startHeartbeat reads latest session.conn after 401 token rotation instead of thrashing stale conn", async (t) => {
+  let validToken = "tok-1";
+  const heartbeatTokens = [];
+  let ensureCount = 0;
+
+  const server = http.createServer((req, res) => {
+    const auth = req.headers.authorization || "";
+    const tok = auth.replace(/^Bearer\s+/i, "");
+    if (tok !== validToken) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "token rotated" }));
+      return;
+    }
+    if (req.url === "/api/peers/register") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ address: "hb-rot@host", handle: "hb-rot" }));
+      return;
+    }
+    if (req.url === "/api/peers/heartbeat") {
+      heartbeatTokens.push(tok);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "online", handle: "hb-rot" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify([]));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+
+  const handler = createMcpRequestHandler({
+    autoRegister: true,
+    peer: "hb-rot@host",
+    heartbeatIntervalMs: 40,
+    ensureConnection: () => {
+      ensureCount += 1;
+      return { serverUrl: baseUrl, token: `tok-${ensureCount}` };
+    },
+  });
+  t.after(() => handler.shutdown());
+
+  // 1. Register with tok-1 and start heartbeat timer.
+  const r1 = await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r1.result.isError, undefined);
+  assert.equal(ensureCount, 1);
+
+  // 2. Rotate server token to tok-2; first call fails with 401 and clears session.conn; second acquires tok-2.
+  validToken = "tok-2";
+  const r2 = await handler({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r2.result.isError, true);
+  const r3 = await handler({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r3.result.isError, undefined);
+  assert.equal(ensureCount, 2);
+
+  // 3. Wait for a heartbeat tick and verify it uses tok-2 without clearing session.conn.
+  const deadline = Date.now() + 1_000;
+  while (heartbeatTokens.length === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(heartbeatTokens.length >= 1, "expected at least one heartbeat after rotation");
+  assert.equal(heartbeatTokens.at(-1), "tok-2", "heartbeat must use refreshed session.conn token");
+  const r4 = await handler({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "postbox_threads", arguments: {} } });
+  assert.equal(r4.result.isError, undefined);
+  assert.equal(ensureCount, 2, "heartbeat must not thrash or clear refreshed session.conn");
+});

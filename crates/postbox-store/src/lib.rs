@@ -518,41 +518,50 @@ fn migrate_search_threads(conn: &Connection) -> Result<(), StoreError> {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS search_threads (
-            hit INTEGER PRIMARY KEY,
-            thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE
-         );
-         CREATE INDEX IF NOT EXISTS idx_search_threads_thread ON search_threads(thread_id);
-         INSERT OR IGNORE INTO search_threads(hit, thread_id)
-         SELECT f.rowid, f.thread_id
-         FROM fts_search f
-         JOIN threads t ON t.id = f.thread_id
-         WHERE NOT EXISTS (SELECT 1 FROM search_posts sp WHERE sp.hit = f.rowid);",
+    let exists_in_tx: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_threads')",
+        [],
+        |row| row.get(0),
     )?;
+    if !exists_in_tx {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS search_threads (
+                hit INTEGER PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE
+             );
+             CREATE INDEX IF NOT EXISTS idx_search_threads_thread ON search_threads(thread_id);
+             INSERT OR IGNORE INTO search_threads(hit, thread_id)
+             SELECT f.rowid, f.thread_id
+             FROM fts_search f
+             JOIN threads t ON t.id = f.thread_id
+             WHERE NOT EXISTS (SELECT 1 FROM search_posts sp WHERE sp.hit = f.rowid);",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
 
 /// Add indexed `next_due_at` column on `threads` so the 1s sweeper only visits due threads.
 fn migrate_threads_next_due_at(conn: &Connection) -> Result<(), StoreError> {
-    let has_col = {
-        let mut stmt = conn.prepare("PRAGMA table_info(threads)")?;
+    let table_has_next_due = |c: &Connection| -> Result<bool, StoreError> {
+        let mut stmt = c.prepare("PRAGMA table_info(threads)")?;
         let cols: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(1))?
             .collect::<Result<Vec<_>, _>>()?;
-        cols.iter().any(|c| c == "next_due_at")
+        Ok(cols.iter().any(|c| c == "next_due_at"))
     };
-    let has_idx: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_threads_due')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_col && has_idx {
+    let has_idx = |c: &Connection| -> Result<bool, StoreError> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_threads_due')",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    if table_has_next_due(conn)? && has_idx(conn)? {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !has_col {
+    if !table_has_next_due(&tx)? {
         tx.execute("ALTER TABLE threads ADD COLUMN next_due_at INTEGER", [])?;
         let due_rows: Vec<(String, String)> = {
             let mut s = tx.prepare(
@@ -570,7 +579,7 @@ fn migrate_threads_next_due_at(conn: &Connection) -> Result<(), StoreError> {
             }
         }
     }
-    if !has_idx {
+    if !has_idx(&tx)? {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_threads_due ON threads(next_due_at)
              WHERE trashed_at IS NULL AND phase IN ('working', 'snoozed');",
@@ -1615,7 +1624,12 @@ impl Store {
                 "SELECT id, state_json FROM threads
                  WHERE trashed_at IS NULL
                    AND phase IN ('working', 'snoozed')
-                   AND (next_due_at IS NULL OR next_due_at <= ?1)",
+                   AND next_due_at IS NULL
+                 UNION ALL
+                 SELECT id, state_json FROM threads
+                 WHERE trashed_at IS NULL
+                   AND phase IN ('working', 'snoozed')
+                   AND next_due_at <= ?1",
             )?;
             stmt.query_map(params![now_i64], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?

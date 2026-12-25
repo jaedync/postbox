@@ -603,25 +603,34 @@ impl Store {
         artifact_id: &str,
     ) -> Result<ArtifactMeta, ArtifactStoreError> {
         let sql = format!(
-            "SELECT {}, COALESCE((
+            "SELECT {}, (
                  SELECT r.private FROM artifact_revisions r
                  WHERE r.artifact_id = artifacts.id AND r.rev = artifacts.current_rev
-             ), 0)
+             )
              FROM artifacts
              WHERE artifacts.id = ?1 AND artifacts.trashed_at IS NULL",
             artifact_columns()
         );
-        self.conn
+        let row: Option<(ArtifactRecord, Option<i64>)> = self
+            .conn
             .query_row(&sql, params![artifact_id], |r| {
                 let artifact = row_to_artifact(r)?;
-                let revision_private = r.get::<_, i64>(14)? != 0;
-                Ok(ArtifactMeta {
-                    artifact,
-                    revision_private,
-                })
+                let rev_private: Option<i64> = r.get(14)?;
+                Ok((artifact, rev_private))
             })
-            .optional()?
-            .ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))
+            .optional()?;
+        let (artifact, rev_private) =
+            row.ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))?;
+        let rev_private = rev_private.ok_or_else(|| {
+            ArtifactStoreError::TargetNotFound(
+                format!("rev {}", artifact.current_rev),
+                artifact_id.into(),
+            )
+        })?;
+        Ok(ArtifactMeta {
+            artifact,
+            revision_private: rev_private != 0,
+        })
     }
 
     pub fn list_artifact_revisions(

@@ -59,6 +59,16 @@ fn validate_http_or_https_url(url: &str) -> Result<reqwest::Url, String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("server URL contains disallowed whitespace or control characters".into());
     }
+    // Require an explicit `http://` or `https://` prefix with a non-empty authority so
+    // WHATWG URL parsing never turns `https:/api/wait` into host `api`.
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "URL must start with http:// or https://".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("invalid URL: empty host".into());
+    }
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!("unsupported URL scheme `{}`", parsed.scheme()));

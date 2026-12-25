@@ -1691,9 +1691,10 @@ mod tests {
         .await;
 
         let raw_req = server_task.await.unwrap();
+        let raw_lower = raw_req.to_ascii_lowercase();
         assert!(raw_req.starts_with("POST /api/threads/thr-ack-9/delivery/ack HTTP/1.1"));
-        assert!(raw_req.contains("X-Postbox-Peer: worker@host\r\n"));
-        assert!(raw_req.contains("X-Postbox-Name: crucible\r\n"));
+        assert!(raw_lower.contains("x-postbox-peer: worker@host\r\n"));
+        assert!(raw_lower.contains("x-postbox-name: crucible\r\n"));
         assert!(raw_req.contains("\"stage\":\"delivered\""));
         assert!(raw_req.contains("\"artifact_id\":\"art-ack-9\""));
         assert!(raw_req.contains("\"server_rev\":17"));

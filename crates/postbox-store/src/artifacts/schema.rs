@@ -240,29 +240,30 @@ fn migrate_gallery_decisions_rev_pk(conn: &Connection) -> Result<(), StoreError>
 /// The empty principal is reserved for the pre-upgrade baseline, not an identity.
 /// Check and create in one write transaction: a second opener must not mark new reports read.
 fn migrate_report_reads(conn: &Connection) -> Result<(), StoreError> {
-    let has_table = table_has_column(conn, "artifact_reads", "artifact_rev")?;
-    let has_idx: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_artifact_reads_artifact')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_table && has_idx {
+    let has_idx = |c: &Connection| -> Result<bool, StoreError> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_artifact_reads_artifact')",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    if table_has_column(conn, "artifact_reads", "artifact_rev")? && has_idx(conn)? {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !has_table {
+    if !table_has_column(&tx, "artifact_reads", "artifact_rev")? {
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS artifact_reads (
+            "CREATE TABLE artifact_reads (
                  principal_id TEXT NOT NULL,
                  artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
                  artifact_rev INTEGER NOT NULL CHECK (artifact_rev > 0),
                  PRIMARY KEY (principal_id, artifact_id)
              );
-             INSERT OR IGNORE INTO artifact_reads(principal_id, artifact_id, artifact_rev)
+             INSERT INTO artifact_reads(principal_id, artifact_id, artifact_rev)
              SELECT '', id, current_rev FROM artifacts WHERE kind != 'form';",
         )?;
     }
-    if !has_idx {
+    if !has_idx(&tx)? {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_artifact_reads_artifact ON artifact_reads(artifact_id);",
         )?;

@@ -1889,10 +1889,11 @@ export function createMcpRequestHandler(options = {}) {
     }
   }
 
-  function startHeartbeat(conn) {
+  function startHeartbeat() {
     if (session.heartbeatTimer || !autoRegister || session.deduplicated || session.closed) return;
     session.heartbeatTimer = setInterval(() => {
-      if (session.closed || session.deduplicated || !session.registered || !session.peer) return;
+      const activeConn = session.conn;
+      if (session.closed || session.deduplicated || !session.registered || !session.peer || !activeConn) return;
       const displayName = resolveSessionDisplayName();
       const { harness, model } = resolveSessionMetadata();
       const body = { peer: session.peer };
@@ -1906,8 +1907,8 @@ export function createMcpRequestHandler(options = {}) {
         body.harness = harness;
       }
       void httpJsonRequest({
-        baseUrl: conn.serverUrl,
-        token: conn.token,
+        baseUrl: activeConn.serverUrl,
+        token: activeConn.token,
         peer: session.peer,
         displayName,
         model,
@@ -1917,13 +1918,13 @@ export function createMcpRequestHandler(options = {}) {
         body,
         timeoutMs: 5_000,
       }).catch((err) => {
-        if (shouldInvalidateConn(err)) {
+        if (shouldInvalidateConn(err) && session.conn === activeConn) {
           session.conn = null;
         }
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
-        if (err?.status === 403 && !session.closed) {
+        if (err?.status === 403 && !session.closed && session.conn === activeConn) {
           session.registered = false;
-          void ensureRegistered(conn).catch(() => {});
+          void ensureRegistered(activeConn).catch(() => {});
         }
       });
     }, heartbeatIntervalMs);
@@ -1988,8 +1989,11 @@ export function createMcpRequestHandler(options = {}) {
           session.handle = resp.data.handle;
         }
         session.registered = true;
-        startHeartbeat(conn);
-      } catch {
+        startHeartbeat();
+      } catch (err) {
+        if (shouldInvalidateConn(err) && session.conn === conn) {
+          session.conn = null;
+        }
         // Keep tool calls usable even when hub is temporarily unreachable or read-scoped.
       } finally {
         session.registerPromise = null;

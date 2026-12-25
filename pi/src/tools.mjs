@@ -920,7 +920,7 @@ export function createPostboxTools(client, options = {}) {
             },
             body: { type: "string", description: "Artifact body text (Markdown, HTML, or unified diff)." },
             content: { type: "string", description: "Alias for body." },
-            payload: { type: "object", description: "Structured payload for form (fields[].type must be one of: choice, multi, scale, text, confirm; never use radio or checkbox; confirm requires statement; supports description, media, and per-field description/media; an optional notes box is appended automatically, so do not add one), gallery, dashboard, motion, or card." },
+            payload: { type: "object", description: "Structured payload for form (fields[].type must be one of: choice, multi, scale, text, confirm; never use radio or checkbox; every field requires id and label, and confirm also accepts optional statement; supports description, media, and per-field description/media; an optional notes box is appended automatically, so do not add one), gallery, dashboard, motion, or card." },
             private: { type: "boolean", description: "Deprecated no-op: Postbox is private by default; omit this field." },
             allow_infra: { type: "boolean", description: "Allow private infrastructure warnings (default: false)." },
             create_thread: {

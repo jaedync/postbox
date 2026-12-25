@@ -587,6 +587,7 @@ impl Store {
 
     /// Permanently purge all trashed threads and artifacts whose `purge_at <= now`.
     pub fn sweep_expired_trash(&mut self, now: u64) -> Result<TrashSweepReport, StoreError> {
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         // Fast read-only gate using the partial trash indexes: avoid a 1s `BEGIN IMMEDIATE`
         // write lock when no trashed threads or artifacts are due for permanent purge.
         let has_expired: bool = self.conn.query_row(
@@ -597,7 +598,7 @@ impl Store {
                  SELECT 1 FROM artifacts
                  WHERE trashed_at IS NOT NULL AND purge_at IS NOT NULL AND purge_at <= ?1
              )",
-            params![now as i64],
+            params![now_i64],
             |r| r.get(0),
         )?;
         if !has_expired {

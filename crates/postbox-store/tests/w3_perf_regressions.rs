@@ -297,3 +297,53 @@ fn b35_and_t9_meta_thread_title_batched_reactions_and_sql_activity_parity() {
     store.trash_thread(&t.id, "owner", 300, 60).unwrap();
     assert_eq!(store.get_thread_title(&t.id).unwrap(), None);
 }
+
+#[test]
+fn h3_concurrent_store_open_migrates_legacy_db_without_duplicate_column_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-concurrent.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE artifacts (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                private INTEGER NOT NULL DEFAULT 0,
+                current_rev INTEGER NOT NULL DEFAULT 1,
+                server_rev INTEGER NOT NULL DEFAULT 0,
+                thread_id TEXT,
+                author TEXT NOT NULL,
+                via TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let p = db_path.clone();
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            Store::open(&p, Config::default()).expect("concurrent Store::open must migrate cleanly")
+        }));
+    }
+    for h in handles {
+        let s = h.join().unwrap();
+        assert_eq!(s.list_threads(None).unwrap().len(), 0);
+    }
+}

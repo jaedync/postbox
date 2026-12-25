@@ -48,7 +48,7 @@ Write interactive forms so a human can scan and decide in seconds:
 - **Lead with a 2-line summary:** State what happened and what decision you need first.
 - **Structure the context:** Use Markdown headings, short bullets, tables, callouts (`> [!WARNING]`), or `mermaid` diagrams in `description` instead of walls of prose.
 - **Attach `media` when visual or architectural:** Add form-level or per-field `media` items (`image`, `video`, or `mermaid` `diagram`) so screenshots, clips, and architecture diagrams sit next to the question. Use embedded `data:image/png`, `jpeg`, `webp` or `gif` (base64) or hub-hosted paths for images and video. The web app blocks images and video from other sites.
-- **Use only valid form field types:** Every field `type` in `payload.fields` must be one of `choice` (single-select), `multi` (multi-select), `scale`, `text`, or `confirm` (requires `statement`). Never use `radio`, `checkbox`, or `select`.
+- **Use only valid form field types:** Every field `type` in `payload.fields` must be one of `choice` (single-select), `multi` (multi-select), `scale`, `text`, or `confirm` (requires `id` and `label`; optional `statement`). Never use `radio`, `checkbox`, or `select`.
 - **Keep option labels to one short line:** Put trade-offs, sizes, and background detail in the structured brief or per-field `description`, not inside choice or multi option labels.
 - **Omit `"private"` flags:** Postbox is private by default; do not pass or mention `"private"` in form calls or copy.
 

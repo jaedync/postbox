@@ -175,3 +175,63 @@ async fn t9_cached_auth_middleware_preserves_ticket_auth_and_b20_heartbeat_fast_
     assert_eq!(st, StatusCode::OK, "get comments failed: {comments}");
     assert_eq!(comments["comments"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn h1_regression_b20_heartbeat_fast_path_rechecks_wall_clock_offline_status() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, agent_tok) = store
+        .issue_scoped_token("agent", "agent-server", "host-tok", 1000)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // 1. Register peer A -> gets `worker`.
+    let (st, reg_a) = json_req(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&agent_tok),
+        Some(json!({ "peer": "worker-1111@host-a", "cwd": "/work" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reg_a failed: {reg_a}");
+    assert_eq!(reg_a["handle"], "worker");
+
+    // 2. Peer B registers -> gets `worker-2`.
+    let (st, reg_b) = json_req(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&agent_tok),
+        Some(json!({ "peer": "worker-2222@host-a", "cwd": "/work" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reg_b failed: {reg_b}");
+    assert_eq!(reg_b["handle"], "worker-2");
+
+    // 3. Peer A renames online to `builder` -> M1 bumps offline_epoch so Peer B immediately upgrades to `worker`.
+    let (st, ren_a) = json_req(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&agent_tok),
+        Some(json!({ "peer": "worker-1111@host-a", "display_name": "builder" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ren_a failed: {ren_a}");
+    assert_eq!(ren_a["handle"], "builder");
+
+    let (st, hb_b) = json_req(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&agent_tok),
+        Some(json!({ "peer": "worker-2222@host-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "hb_b failed: {hb_b}");
+    assert_eq!(
+        hb_b["handle"], "worker",
+        "Peer B must immediately upgrade to `worker` after Peer A renames online"
+    );
+}

@@ -527,7 +527,7 @@ pub(super) async fn register_peer(
             })
             .map(|(addr, _)| addr.clone())
             .collect();
-        if !duplicate_offline_addrs.is_empty() {
+        if !duplicate_offline_addrs.is_empty() || handle_changed {
             inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
         }
         for ghost_addr in duplicate_offline_addrs {
@@ -844,8 +844,17 @@ pub(super) async fn heartbeat_peer(
                 let desired_base = preferred_base
                     .clone()
                     .unwrap_or_else(|| postbox_store::candidate_agent_handle(&eff, 0));
+                let effective_status = transition_peer_status(
+                    rec.status,
+                    PeerEvent::Tick {
+                        last_seen_at: rec.last_seen_at,
+                        stale_after: PEER_STALE_AFTER_SECS,
+                        offline_after: PEER_OFFLINE_AFTER_SECS,
+                    },
+                    now,
+                );
                 let peer_fast_ok = !rec.handle.is_empty()
-                    && rec.status != PeerStatus::Offline
+                    && effective_status != PeerStatus::Offline
                     && rec.last_preferred_name == preferred_name
                     && now.saturating_sub(rec.last_db_touch_at) < HEARTBEAT_HANDLE_TOUCH_SECS
                     && (rec.last_handle_sync_epoch == inner.offline_epoch
@@ -1016,6 +1025,9 @@ pub(super) async fn heartbeat_peer(
                 updated_addrs.push(rec.address.clone());
                 updated = true;
             }
+        }
+        if handle_changed {
+            inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
         }
         if !updated && foreign_match {
             return Err((

@@ -342,4 +342,79 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
         assert_eq!(q.len(), MAX_INBOX_MESSAGES_PER_PEER);
         assert_eq!(q.front().unwrap().text, "body-20");
     }
+
+    #[tokio::test]
+    async fn h1_unticked_offline_peer_reclaimed_by_register_cannot_use_heartbeat_fast_path() {
+        use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
+        use postbox_store::Store;
+
+        let mut store = Store::open_in_memory(Default::default()).unwrap();
+        let (_, token) = store
+            .issue_scoped_token("agent", "agent-server", "host-tok", 1)
+            .unwrap();
+        let state = AppState::new(store);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+        // 1. Register peer A -> gets `worker`.
+        let reg_a = peers::register_peer(
+            State(state.clone()),
+            CachedAuth(None),
+            headers.clone(),
+            Json(serde_json::from_value(serde_json::json!({
+                "peer": "worker-1@host",
+                "cwd": "/work"
+            })).unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(serde_json::to_value(&reg_a).unwrap()["handle"], "worker");
+
+        // 2. Age peer A's `last_seen_at` past PEER_OFFLINE_AFTER_SECS without ticking `rec.status`
+        //    (keeping `last_db_touch_at` fresh within HEARTBEAT_HANDLE_TOUCH_SECS).
+        {
+            let mut inner = state.federation.inner.lock().unwrap();
+            let rec = inner.peers.get_mut("worker-1@host").unwrap();
+            rec.last_seen_at = rec.last_seen_at.saturating_sub(PEER_OFFLINE_AFTER_SECS + 10);
+            assert_eq!(rec.status, PeerStatus::Online);
+        }
+
+        // 3. Peer B registers -> reclaims `worker` and deletes peer A's handle row in SQLite.
+        let reg_b = peers::register_peer(
+            State(state.clone()),
+            CachedAuth(None),
+            headers.clone(),
+            Json(serde_json::from_value(serde_json::json!({
+                "peer": "worker-2@host",
+                "cwd": "/work"
+            })).unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(serde_json::to_value(&reg_b).unwrap()["handle"], "worker");
+
+        // 4. Peer A heartbeats -> must NOT take fast path; must re-sync SQLite and get `worker-2`.
+        let hb_a = peers::heartbeat_peer(
+            State(state.clone()),
+            CachedAuth(None),
+            headers,
+            Bytes::from_static(br#"{"peer":"worker-1@host"}"#),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            hb_a["handle"], "worker-2",
+            "peer A must take slow path and allocate distinct handle"
+        );
+        let persisted = state
+            .store
+            .lock()
+            .unwrap()
+            .lookup_handle("agent-server::worker-1@host")
+            .unwrap();
+        assert_eq!(persisted.as_deref(), Some("worker-2"));
+    }
 }
