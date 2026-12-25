@@ -645,13 +645,14 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
     .await;
     assert_eq!(st, StatusCode::OK, "form answer failed: {ans}");
 
-    // /api/wait with X-Postbox-Name updates handle and stamps delivered_to_handle.
+    // /api/wait with X-Postbox-Name assigns handle for a fresh session and stamps delivered_to_handle.
+    let wait_peer = "pi-wait-1111@host";
     let (st, waited) = json_request(
         &app,
         "GET",
         &format!("/api/wait?thread_id={tid}&since={pre_seq}&timeout_ms=500"),
         Some(&agent_tok),
-        Some(peer),
+        Some(wait_peer),
         Some("wait-watcher"),
         None,
     )
@@ -673,13 +674,14 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
     assert_eq!(tl1["delivery"]["stage"], "delivered");
     assert_eq!(tl1["delivery"]["delivered_to_handle"], "wait-watcher");
 
-    // Claim + handoff honors X-Postbox-Name and updates owner_handle & delivery picked_up_by_handle.
+    // Claim + handoff honors X-Postbox-Name for a fresh session and updates delivery picked_up_by_handle.
+    let claim_peer = "pi-claim-2222@host";
     let (st, claimed) = json_request(
         &app,
         "POST",
         &format!("/api/threads/{tid}/command"),
         Some(&agent_tok),
-        Some(peer),
+        Some(claim_peer),
         Some("claim-worker"),
         Some(serde_json::json!({ "action": "claim" })),
     )
@@ -700,13 +702,14 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
     assert_eq!(tl2["delivery"]["stage"], "picked_up");
     assert_eq!(tl2["delivery"]["picked_up_by_handle"], "claim-worker");
 
-    // Post message with X-Postbox-Name stamps the new handle.
+    // Post message with X-Postbox-Name stamps the handle for a fresh session.
+    let msg_peer = "pi-msg-3333@host";
     let (st, msg) = json_request(
         &app,
         "POST",
         &format!("/api/threads/{tid}/messages"),
         Some(&agent_tok),
-        Some(peer),
+        Some(msg_peer),
         Some("msg-author"),
         Some(serde_json::json!({ "kind": "comment", "body": "Working on it." })),
     )
@@ -715,13 +718,14 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
     assert_eq!(msg["author_handle"], "msg-author");
     let mid = msg["id"].as_str().unwrap();
 
-    // React with X-Postbox-Name stamps the new handle.
+    // React with X-Postbox-Name stamps the handle for a fresh session.
+    let react_peer = "pi-react-4444@host";
     let (st, react) = json_request(
         &app,
         "POST",
         &format!("/api/threads/{tid}/messages/{mid}/reactions"),
         Some(&agent_tok),
-        Some(peer),
+        Some(react_peer),
         Some("react-author"),
         Some(serde_json::json!({ "emoji": "🚀" })),
     )
@@ -729,13 +733,14 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
     assert_eq!(st, StatusCode::OK);
     assert_eq!(react["handle"], "react-author");
 
-    // Mark read with X-Postbox-Name stamps the new handle.
+    // Mark read with X-Postbox-Name stamps the handle for a fresh session.
+    let read_peer = "pi-read-5555@host";
     let (st, read_res) = json_request(
         &app,
         "POST",
         &format!("/api/threads/{tid}/read"),
         Some(&agent_tok),
-        Some(peer),
+        Some(read_peer),
         Some("read-author"),
         Some(serde_json::json!({ "last_read_message_id": mid })),
     )
@@ -743,13 +748,14 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
     assert_eq!(st, StatusCode::OK);
     assert_eq!(read_res["handle"], "read-author");
 
-    // Delivery ack honors X-Postbox-Name (and updates handle in store).
+    // Delivery ack honors X-Postbox-Name for a fresh session (and stores its handle).
+    let ack_peer = "pi-ack-6666@host";
     let (st, ack_res) = json_request(
         &app,
         "POST",
         &format!("/api/threads/{tid}/delivery/ack"),
         Some(&agent_tok),
-        Some(peer),
+        Some(ack_peer),
         Some("ack-author"),
         Some(serde_json::json!({ "stage": "picked_up" })),
     )
@@ -761,11 +767,25 @@ async fn x_postbox_name_header_honored_across_forum_commands_wait_and_delivery_a
         "GET",
         "/api/me",
         Some(&agent_tok),
-        Some(peer),
+        Some(ack_peer),
         None,
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(me_after["handle"], "ack-author");
+
+    // Original referenced publisher session remains immutable even if a new X-Postbox-Name is sent.
+    let (st, me_orig) = json_request(
+        &app,
+        "GET",
+        "/api/me",
+        Some(&agent_tok),
+        Some(peer),
+        Some("attempt-rename"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_orig["handle"], "release-bot");
 }

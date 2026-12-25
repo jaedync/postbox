@@ -199,6 +199,7 @@ async fn b18_ro_pool_endpoints_and_b19_coalesced_writes_preserve_full_sync() {
         .method("POST")
         .uri(format!("/api/threads/{tid}/messages"))
         .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+        .header("x-postbox-peer", "builder-sess@box")
         .header("x-postbox-name", "builder")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(

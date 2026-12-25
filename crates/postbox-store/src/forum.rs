@@ -566,7 +566,9 @@ fn try_claim_candidate(
         .optional()?;
     if let Some((other, other_via, other_created_at, other_touched_at)) = owner {
         if other == principal_id {
-            touch_agent_handle(conn, principal_id, now)?;
+            if matches!(policy, ReclaimPolicy::Reclaim { .. }) {
+                touch_agent_handle(conn, principal_id, now)?;
+            }
             return Ok(Some(candidate.to_string()));
         }
         match policy {
@@ -644,15 +646,22 @@ fn ensure_agent_handle_on_conn(
     }
     let existing_handle = existing.map(|(h, _)| h);
 
+    let touch_if_reclaiming = || -> Result<(), StoreError> {
+        if matches!(policy, ReclaimPolicy::Reclaim { .. }) {
+            touch_agent_handle(conn, principal_id, now)?;
+        }
+        Ok(())
+    };
+
     let try_upgrade_numbered =
         |cur: &str, base: &str, use_candidate_fn: bool| -> Result<String, StoreError> {
             let Some(cur_num) = numbered_variant_index(cur, base) else {
-                touch_agent_handle(conn, principal_id, now)?;
+                touch_if_reclaiming()?;
                 return Ok(cur.to_string());
             };
             // Preserve historical handle immutability once this principal has durable activity.
             if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
-                touch_agent_handle(conn, principal_id, now)?;
+                touch_if_reclaiming()?;
                 return Ok(cur.to_string());
             }
             if matches!(policy, ReclaimPolicy::None) {
@@ -664,7 +673,6 @@ fn ensure_agent_handle_on_conn(
                     )
                     .optional()?;
                 if base_owner.as_deref().is_some_and(|o| o != principal_id) {
-                    touch_agent_handle(conn, principal_id, now)?;
                     return Ok(cur.to_string());
                 }
             }
@@ -683,13 +691,13 @@ fn ensure_agent_handle_on_conn(
                     return Ok(claimed);
                 }
             }
-            touch_agent_handle(conn, principal_id, now)?;
+            touch_if_reclaiming()?;
             Ok(cur.to_string())
         };
 
     if let Some(base) = preferred_name.and_then(sanitize_agent_display_name) {
         if existing_handle.as_deref() == Some(base.as_str()) {
-            touch_agent_handle(conn, principal_id, now)?;
+            touch_if_reclaiming()?;
             return Ok(base);
         }
         if let Some(ref cur) = existing_handle {
@@ -698,7 +706,7 @@ fn ensure_agent_handle_on_conn(
             }
             // Preserve historical handle immutability once this principal has durable activity.
             if !is_handle_unreferenced_on_conn(conn, principal_id, cur)? {
-                touch_agent_handle(conn, principal_id, now)?;
+                touch_if_reclaiming()?;
                 return Ok(cur.clone());
             }
         }
@@ -727,8 +735,8 @@ fn ensure_agent_handle_on_conn(
             if is_numbered_variant(cur, &derived_base) {
                 return try_upgrade_numbered(cur, &derived_base, true);
             }
+            touch_agent_handle(conn, principal_id, now)?;
         }
-        touch_agent_handle(conn, principal_id, now)?;
         return Ok(cur.clone());
     }
 
