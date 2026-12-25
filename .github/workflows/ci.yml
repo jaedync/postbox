@@ -82,14 +82,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
           cache-on-failure: false
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Build postbox binary for integration tests
         run: cargo build --bin postbox
@@ -123,14 +123,14 @@ jobs:
         with:
           components: clippy
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
           cache-on-failure: false
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -155,14 +155,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
           cache-on-failure: false
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest

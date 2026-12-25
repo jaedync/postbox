@@ -177,9 +177,11 @@ async fn a_publish_from_the_shell_of_a_session_has_the_name_of_the_session() {
     let session = "pi-bracket-1a2b@host";
     assert_eq!(publish(&[("POSTBOX_PEER", session), ("POSTBOX_NAME", "bracket-work")]), "bracket-work");
     assert_eq!(publish(&[("POSTBOX_PARENT_PEER", session)]), "bracket-work");
-    // An address of the command itself comes first, and a given name still counts.
+    // An address of the command itself comes first, and a given name still counts for a new session,
+    // while an already-referenced session keeps its immutable handle.
     assert_eq!(publish(&[("POSTBOX_PEER", "render@host"), ("POSTBOX_PARENT_PEER", session)]), "bracket-parts");
-    assert_eq!(publish(&[("POSTBOX_PARENT_PEER", session), ("POSTBOX_NAME", "bracket-2")]), "bracket-2");
+    assert_eq!(publish(&[("POSTBOX_PARENT_PEER", "pi-fresh-2c3d@host"), ("POSTBOX_NAME", "bracket-2")]), "bracket-2");
+    assert_eq!(publish(&[("POSTBOX_PARENT_PEER", session), ("POSTBOX_NAME", "bracket-3")]), "bracket-work");
 }
 
 /// Many sessions share one token. A command without a session address must not give the token the name
@@ -203,8 +205,9 @@ async fn a_command_without_a_session_does_not_name_the_token_after_its_folder() 
     };
     create("one", &[("HERDR_TAB_NAME", "tab-7")]);
     assert_eq!(hub.artifact(id).await["artifact"]["author_handle"], "writer");
+    // Once a token principal has durable references, POSTBOX_NAME must not rewrite its historical handle.
     create("two", &[("POSTBOX_NAME", "bracket-bot")]);
-    assert_eq!(hub.artifact(id).await["artifact"]["author_handle"], "bracket-bot");
+    assert_eq!(hub.artifact(id).await["artifact"]["author_handle"], "writer");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

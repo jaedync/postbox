@@ -312,4 +312,38 @@ test("P-16: /inbox News marks already-seen thread unread even without updated_at
   assert.equal(feed.news.has("thr-1"), true);
   feed.markSeen("thr-1", 1000);
   assert.equal(feed.news.has("thr-1"), false);
+
+  // Regression (review MEDIUM-1): stale ThreadLoaded during LoadingAgain must not clear live News
+  // before the follow-up reload completes.
+  let raceState = createInboxTuiState([thread], { seen: { "thr-1": 1000 } });
+  const open1 = reduceInboxTui(raceState, { type: "Key", key: "Enter" });
+  raceState = open1.state;
+  const tok1 = open1.effects.find((e) => e.type === "LoadThread").token;
+  raceState = reduceInboxTui(raceState, { type: "News", threadId: "thr-1", at: 1001 }).state;
+  raceState = reduceInboxTui(raceState, { type: "ReloadThread", threadId: "thr-1" }).state;
+  const staleLanded = reduceInboxTui(raceState, {
+    type: "ThreadLoaded",
+    threadId: "thr-1",
+    token: tok1,
+    messages: [],
+    attachments: [],
+  });
+  raceState = staleLanded.state;
+  assert.equal(isNewThread(raceState, thread), true, "News must stay unread until follow-up reload finishes");
+  assert.equal(staleLanded.effects.some((e) => e.type === "MarkSeen"), false);
+  const tok2 = staleLanded.effects.find((e) => e.type === "LoadThread")?.token;
+  assert.ok(tok2, "follow-up reload must be scheduled");
+  // Leaving before tok2 lands keeps unread indicator intact.
+  const leftEarly = reduceInboxTui(raceState, { type: "Key", key: "Escape" }).state;
+  assert.equal(isNewThread(leftEarly, thread), true);
+  // Staying until tok2 lands clears News and emits MarkSeen.
+  const freshLanded = reduceInboxTui(raceState, {
+    type: "ThreadLoaded",
+    threadId: "thr-1",
+    token: tok2,
+    messages: [],
+    attachments: [],
+  });
+  assert.equal(isNewThread(freshLanded.state, thread), false);
+  assert.equal(freshLanded.effects.some((e) => e.type === "MarkSeen"), true);
 });

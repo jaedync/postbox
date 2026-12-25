@@ -14,7 +14,7 @@
   --postbox-styles: 1;
   color-scheme: light;
   /* These are the Airmail colors. themes.js replaces them with the chosen theme. */
-  --signal: #cf3418; --signal-ink: #a52913; --rail: #dee3ea; --stock: #f1f3f6; --raised: #ffffff; --field: #ffffff; --keyline: #7d8a9c; --bg: #ffffff; --bg-subtle: #f7f7f8; --bg-hover: #eff0f1; --bg-active: #e7e8ea; --fg: #141f30; --fg-2: #515966; --fg-3: #5f666f; --line: #e5e6e8; --line-strong: #ced0d4; --accent: #1e49c2; --accent-ink: #1e49c2; --accent-fill: #1e49c2; --accent-on-fill: #faf8f5; --accent-tint: #e4ecff; --agent-tint: #eaf0f0; --agent-fg: #2b6b66; --ok-bg: #e6efe9; --ok-fg: #1f6b3a; --err-bg: #f7e7e6; --err-fg: #b42318; --add-bg: #e4ede7; --del-bg: #f6e5e3; --mark-bg: #e5d2af; --mark-fg: #141f30; --code-bg: #f4f5f6; --code-border: #dee0e2; --code-fg: #141f30;
+  --signal: #cf3418; --signal-ink: #a42913; --rail: #dee3ea; --stock: #f1f3f6; --raised: #ffffff; --field: #ffffff; --keyline: #7d8a9c; --bg: #ffffff; --bg-subtle: #f7f7f8; --bg-hover: #eff0f1; --bg-active: #e7e8ea; --fg: #141f30; --fg-2: #515966; --fg-3: #5f666f; --line: #e5e6e8; --line-strong: #ced0d4; --accent: #1e49c2; --accent-ink: #1e49c2; --accent-fill: #1e49c2; --accent-on-fill: #faf8f5; --accent-tint: #e4ecff; --agent-tint: #eaf0f0; --agent-fg: #2b6b66; --ok-bg: #e6efe9; --ok-fg: #1f6b3a; --err-bg: #f7e7e6; --err-fg: #b42318; --add-bg: #e4ede7; --del-bg: #f6e5e3; --mark-bg: #e5d2af; --mark-fg: #141f30; --code-bg: #f4f5f6; --code-border: #dee0e2; --code-fg: #141f30;
 
   --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-serif: var(--font-sans);
@@ -336,7 +336,7 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
 @media (max-width: 360px) { :root { --gutter: 12px; } .mail-filter-bar .mail-filter-pill { padding: 0 11px; } }
 
 /* Postmark keeps its navy desk in both modes. */
-:root[data-theme-id^="postmark-"] :is(.sidebar, .mobile-tab-bar) { --bg: #222440; --rail: #222440; --fg: #fffdf8; --fg-2: #d5d6ea; --fg-3: #c4c6e2; --accent: #ffbf46; --accent-ink: #ffca64; --signal: #ffbf46; }
+:root[data-theme-id^="postmark-"] :is(.sidebar, .mobile-tab-bar) { --bg: #222440; --rail: #222440; --fg: #fffdf8; --fg-2: #d5d6ea; --fg-3: #c4c6e2; --accent: #ffbf46; --accent-ink: #ffca64; --signal: #ffbf46; --signal-ink: #ffbf46; }
 :root[data-theme-id="postmark-dark"] :is(.sidebar, .mobile-tab-bar) { --bg: #0e0f1a; --rail: #0e0f1a; }
 :root[data-theme-id="postmark-light"] .app-shell { background: #222440; }
 :root[data-theme-id="postmark-dark"] .app-shell { background: #0e0f1a; }

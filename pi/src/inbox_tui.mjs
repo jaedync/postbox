@@ -662,14 +662,16 @@ export function reduceInboxTui(state, action) {
       const effects = [];
       const viewed = shownThreadId(next.viewState) === action.threadId;
       const at = Number(entry.at) || 0;
+      const needsReload = entry.phase === "LoadingAgain" || updatedAtOf(next, action.threadId) > at;
       const prevSeen = next.seen?.[action.threadId];
       const hasNews = next.news.includes(action.threadId) || Object.hasOwn(next.newsAt, action.threadId);
-      if (viewed && (at > (prevSeen ?? -Infinity) || hasNews)) {
+      const clearNews = hasNews && !needsReload;
+      if (viewed && (at > (prevSeen ?? -Infinity) || clearNews)) {
         const nextSeenAt = prevSeen === undefined ? at : Math.max(prevSeen, at);
         const nextSeen = Object.freeze({ ...next.seen, [action.threadId]: nextSeenAt });
         let nextNews = next.news;
         let nextNewsAt = next.newsAt;
-        if (hasNews) {
+        if (clearNews) {
           nextNews = Object.freeze(next.news.filter((id) => id !== action.threadId));
           const copy = { ...next.newsAt };
           delete copy[action.threadId];
@@ -679,7 +681,7 @@ export function reduceInboxTui(state, action) {
         effects.push({ type: "MarkSeen", threadId: action.threadId, updatedAt: nextSeenAt });
       }
       // News came while it loaded: load it again.
-      if (viewed && (entry.phase === "LoadingAgain" || updatedAtOf(next, action.threadId) > at)) {
+      if (viewed && needsReload) {
         const reloaded = reloadThread(next, action.threadId);
         next = reloaded.state;
         effects.push(...reloaded.effects);

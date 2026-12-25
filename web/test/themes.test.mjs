@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -134,6 +135,19 @@ test("Postmark separates the warm primary action from selected text in both mode
     assert.notEqual(tokens["--accent-ink"], tokens["--accent-fill"]);
     assert.ok(contrastRatio(tokens["--fg-2"], tokens["--accent-tint"]) >= 4.5);
   }
+  // Regression for Postmark dark navy sidebar and static Airmail fallback in styles.css.
+  const css = fs.readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const rootSigInk = css.match(/:root\s*\{[\s\S]*?--signal-ink:\s*(#[0-9a-f]{6})/i)?.[1];
+  assert.ok(rootSigInk, "styles.css :root must define --signal-ink");
+  const airmailRailPress = mixHex("#dee3ea", "#141f30", 0.11);
+  assert.ok(contrastRatio(rootSigInk, airmailRailPress) >= 4.5, `static --signal-ink ${rootSigInk} on rail press`);
+  const postmarkRule = css.match(/:root\[data-theme-id\^="postmark-"\] :is\(\.sidebar, \.mobile-tab-bar\)\s*\{([^}]*)\}/)?.[1];
+  assert.ok(postmarkRule, "styles.css must define Postmark sidebar override");
+  const postmarkSigInk = postmarkRule.match(/--signal-ink:\s*(#[0-9a-f]{6})/i)?.[1];
+  assert.ok(postmarkSigInk, "Postmark sidebar override must define --signal-ink");
+  const postmarkPress = mixHex("#222440", "#fffdf8", 0.11);
+  assert.ok(contrastRatio(postmarkSigInk, "#222440") >= 4.5, "Postmark sidebar --signal-ink on navy rail");
+  assert.ok(contrastRatio(postmarkSigInk, postmarkPress) >= 4.5, "Postmark sidebar --signal-ink on active press");
 });
 
 test("all curated built-in terminal themes exist, have valid 16-color palettes, and pass strict WCAG contrast", () => {
