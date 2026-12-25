@@ -737,6 +737,30 @@ impl Store {
         }))
     }
 
+    /// List all recorded `(correlation_id -> (asker, target))` ask pairs in the bounded activity log.
+    pub fn list_ask_peers(&self) -> Result<std::collections::HashMap<String, (String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT correlation_id, from_peer, to_peer
+             FROM peer_traffic
+             WHERE kind = 'ask' AND correlation_id IS NOT NULL AND to_peer IS NOT NULL
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for (cid, asker, target) in rows {
+            out.entry(cid).or_insert((asker, target));
+        }
+        Ok(out)
+    }
+
     /// Return all active thread leases (`owner`, `ActiveLeaseSummary`) for non-trashed working threads.
     pub fn list_active_thread_leases(&self) -> Result<Vec<(String, ActiveLeaseSummary)>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -775,6 +799,15 @@ impl Store {
 
     /// Query activity items, grouped peer-pair conversations, and the directed traffic graph.
     pub fn query_activity(&self, filter: ActivityFilter) -> Result<ActivityFeed, StoreError> {
+        self.query_activity_scoped(filter, false)
+    }
+
+    /// Query activity feed, optionally excluding private peer traffic (`send`, `ask`, `reply`, `ask_failed`) at SQL level.
+    pub fn query_activity_scoped(
+        &self,
+        filter: ActivityFilter,
+        exclude_private_peer_traffic: bool,
+    ) -> Result<ActivityFeed, StoreError> {
         let limit = filter
             .limit
             .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
@@ -812,6 +845,12 @@ impl Store {
             let ps = bind_values.len() + 1;
             bind_values.push(SqlValue::Integer(since as i64));
             conditions.push(format!("created_at >= ?{ps}"));
+        }
+
+        if exclude_private_peer_traffic {
+            conditions.push(
+                "kind NOT IN ('send', 'ask', 'reply', 'ask_failed')".to_string(),
+            );
         }
 
         let where_sql = if conditions.is_empty() {

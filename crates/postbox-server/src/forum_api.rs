@@ -60,6 +60,7 @@ impl ForumActor {
             TokenScope::Agent => "agent",
             TokenScope::Read => "read",
             TokenScope::Keep => "keep",
+            TokenScope::Relay => "relay",
         }
     }
 
@@ -130,7 +131,7 @@ async fn get_me(
                 .ensure_handle(&actor.principal_key, "human", now)
                 .map_err(map_store_err)?
         }
-        TokenScope::Read | TokenScope::Keep => {
+        TokenScope::Read | TokenScope::Keep | TokenScope::Relay => {
             let principal_key = actor.principal_key.clone();
             state
                 .run_read(

@@ -424,6 +424,18 @@ impl FederationState {
         false
     }
 
+    /// Snapshot `peer_address -> owner_principal_id` without ticking TTLs or nesting locks.
+    pub(crate) fn snapshot_peer_owners(&self) -> HashMap<String, String> {
+        let Ok(inner) = self.inner.lock() else {
+            return HashMap::new();
+        };
+        inner
+            .peers
+            .iter()
+            .map(|(addr, rec)| (addr.clone(), rec.owner_principal_id.clone()))
+            .collect()
+    }
+
     /// Tick peer presence TTLs and snapshot `(PeerView, owner_principal_id)` pairs, dropping `inner` before returning.
     pub(crate) fn snapshot_peer_views_with_owners(
         &self,
@@ -631,7 +643,9 @@ impl FederationState {
             } => match scope {
                 TokenScope::Human => Ok(Principal::Human { id: principal_id }),
                 TokenScope::Agent => Ok(Principal::Agent { id: principal_id }),
-                TokenScope::Read | TokenScope::Keep => Err(StatusCode::FORBIDDEN),
+                TokenScope::Read | TokenScope::Keep | TokenScope::Relay => {
+                    Err(StatusCode::FORBIDDEN)
+                }
             },
         }
     }

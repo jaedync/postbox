@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_store::auth_settings::{
-    hash_password, validate_new_password, verify_password_against,
+    env_admin_password, hash_password, validate_new_password, verify_password_against,
 };
 use postbox_store::{DeliveryStage, DeliveryTarget};
 use serde::Deserialize;
@@ -455,15 +455,30 @@ async fn login(
         return json_err(StatusCode::BAD_REQUEST, "label must be 1..=128 chars");
     }
 
-    let stored_hash = {
+    let (stored_hash, has_human_token) = {
         let Ok(store) = state.store.lock() else {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned");
         };
-        match store.get_admin_password_hash() {
+        let hash = match store.get_admin_password_hash() {
             Ok(row) => row.map(|(h, _)| h),
             Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        }
+        };
+        let has_human = match store.has_any_human_token() {
+            Ok(v) => v,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        (hash, has_human)
     };
+
+    // PB-BV02: Never allow the legacy `"postbox"` fallback in Hub mode or once any human token
+    // exists. Fail closed unless `POSTBOX_ADMIN_PASSWORD` or a stored password hash is configured.
+    let allow_default = state.mode == crate::ServerMode::Local && !has_human_token;
+    if stored_hash.is_none() && env_admin_password().is_none() && !allow_default {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admin password is not configured; set POSTBOX_ADMIN_PASSWORD or configure a password",
+        );
+    }
 
     let Some(_permit) = state.password_limiter.acquire_hash_permit().await else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "auth verifier busy");
@@ -471,7 +486,7 @@ async fn login(
 
     let candidate = body.password;
     let verified = tokio::task::spawn_blocking(move || {
-        verify_password_against(stored_hash.as_deref(), &candidate)
+        verify_password_against(stored_hash.as_deref(), &candidate, allow_default)
     })
     .await
     .unwrap_or(false);
@@ -608,6 +623,15 @@ async fn change_password(
             .map(|(h, _)| h)
     };
 
+    let allow_default = state.mode == crate::ServerMode::Local;
+    if stored_hash.is_none() && env_admin_password().is_none() && !allow_default {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admin password is not configured; set POSTBOX_ADMIN_PASSWORD or configure a password"
+                .into(),
+        ));
+    }
+
     let _permit = state
         .password_limiter
         .acquire_hash_permit()
@@ -621,7 +645,7 @@ async fn change_password(
 
     let current = body.current_password;
     let current_ok = tokio::task::spawn_blocking(move || {
-        verify_password_against(stored_hash.as_deref(), &current)
+        verify_password_against(stored_hash.as_deref(), &current, allow_default)
     })
     .await
     .map_err(|_| {

@@ -812,6 +812,7 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
         .issue_scoped_token("keep", "keeper-1", "keeper-1", 1002)
         .unwrap();
 
+    store.set_password("initial-pass-01", 999).unwrap();
     let app = router(AppState::new(store));
 
     // H2: Authenticated sessions (e.g. agent tokens) cannot call `/api/auth/login`.
@@ -821,7 +822,7 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
         "/api/auth/login",
         Some(&agent_tok),
         None,
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "initial-pass-01" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -885,7 +886,7 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
         "/api/auth/login",
         None,
         &[("x-forwarded-for", "203.0.113.10")],
-        Some(json!({ "password": "postbox", "label": "attacker-tab" })),
+        Some(json!({ "password": "initial-pass-01", "label": "attacker-tab" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -897,7 +898,7 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
         "/api/auth/login",
         None,
         &[("x-forwarded-for", "203.0.113.11")],
-        Some(json!({ "password": "postbox", "label": "owner-ipad" })),
+        Some(json!({ "password": "initial-pass-01", "label": "owner-ipad" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -910,7 +911,7 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
         Some(&human_b),
         None,
         Some(json!({
-            "current_password": "postbox",
+            "current_password": "initial-pass-01",
             "new_password": "fresh-pass-99"
         })),
     )

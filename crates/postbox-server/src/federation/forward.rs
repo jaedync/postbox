@@ -9,12 +9,12 @@ use uuid::Uuid;
 use crate::{now_secs, AppState, HubEvent};
 
 use super::peers::{deliver_local_message, enqueue_local_message};
-use super::relay::{ask_target, enforce_ask_target, lookup_remote_target, recorded_ask};
+use super::relay::{ask_target, lookup_remote_target, recorded_ask};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
 use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute};
 use super::validation::{
-    lock_inner, require_relay_principal, resolve_peer_effective_key, validate_endpoint_with,
-    validate_identifier, validate_text_body,
+    lock_inner, require_federation_forward_caller, resolve_peer_effective_key,
+    validate_endpoint_with, validate_identifier, validate_text_body, ForwardCaller,
 };
 
 pub(super) async fn federation_forward(
@@ -22,9 +22,9 @@ pub(super) async fn federation_forward(
     headers: HeaderMap,
     Json(envelope): Json<ForwardEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    let principal = require_relay_principal(&state, &headers)?;
+    let caller = require_federation_forward_caller(&state, &headers)?;
     if let ForwardEnvelope::PeerSend { from, .. } | ForwardEnvelope::PeerAsk { from, .. } = &envelope {
-        enforce_foreign_sender(&state, &principal, from)?;
+        enforce_forward_sender(&state, &caller, from)?;
     }
     match envelope {
         ForwardEnvelope::PeerSend {
@@ -58,7 +58,7 @@ pub(super) async fn federation_forward(
             from,
             text,
         } => {
-            let from = relayed_answer_sender(&state, &principal, &correlation_id, from)?;
+            let from = relayed_answer_sender(&state, &caller, &correlation_id, from)?;
             forward_peer_reply(&state, correlation_id, from, text).await
         }
         ForwardEnvelope::ThreadHandoff {
@@ -69,6 +69,22 @@ pub(super) async fn federation_forward(
             body,
             subscribers,
         } => {
+            let principal = match &caller {
+                ForwardCaller::Human(id) => Principal::Human { id: id.clone() },
+                ForwardCaller::Relay { machine } => {
+                    if source_machine.trim() != machine.as_str() {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            format!(
+                                "relay for `{machine}` cannot hand off threads as `{source_machine}`"
+                            ),
+                        ));
+                    }
+                    Principal::Agent {
+                        id: format!("relay@{machine}"),
+                    }
+                }
+            };
             forward_thread_handoff(
                 &state,
                 &principal,
@@ -83,42 +99,53 @@ pub(super) async fn federation_forward(
     }
 }
 
-/// Another hub speaks for its own peers. A peer that a different token registered on this hub
-/// speaks for itself.
-fn enforce_foreign_sender(
+/// PB-B01: Enforce that a `Relay` token can only forward messages from peers registered as
+/// remote endpoints (`endpoint.is_some()`) on that relay's bound machine, and never local peers
+/// or arbitrary unregistered strings.
+fn enforce_forward_sender(
     state: &AppState,
-    principal: &Principal,
+    caller: &ForwardCaller,
     from: &str,
 ) -> Result<(), (StatusCode, String)> {
-    let Principal::Agent { id } = principal else {
+    let ForwardCaller::Relay { machine } = caller else {
         return Ok(());
     };
     let from = from.trim();
+    if from.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "from must not be empty".into()));
+    }
     let inner = lock_inner(state)?;
-    let mut owners = inner
-        .peers
-        .values()
-        .filter(|peer| {
-            peer.endpoint.is_none()
-                && (peer.address == from || (!from.contains('@') && peer.name == from))
-        })
-        .map(|peer| peer.owner_principal_id == *id)
-        .peekable();
-    if owners.peek().is_some() && !owners.any(|own| own) {
+    // Reject if `from` matches any local peer on this hub.
+    if inner.peers.values().any(|peer| {
+        peer.endpoint.is_none()
+            && (peer.address == from || (!from.contains('@') && peer.name == from))
+    }) {
         return Err((
             StatusCode::FORBIDDEN,
-            format!("agent `{id}` cannot relay a message from `{from}`"),
+            format!("relay `{machine}` cannot spoof local peer `{from}`"),
+        ));
+    }
+    // Require `from` to be a registered remote peer belonging to `machine`.
+    let authorized = inner
+        .peers
+        .get(from)
+        .is_some_and(|peer| peer.endpoint.is_some() && peer.machine == *machine);
+    if !authorized {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "relay `{machine}` is not authorized to forward messages from `{from}`"
+            ),
         ));
     }
     Ok(())
 }
 
-/// Another hub answers only an ask that this hub sent to it. All other asks belong to a peer here.
-/// Returns the full name of the sender: the other hub can name its peer without the machine, and a
-/// peer of this hub can have the same short name.
+/// Another hub answers only an ask that this hub sent to a remote peer belonging to that relay's
+/// bound machine. Returns the full name of the sender.
 fn relayed_answer_sender(
     state: &AppState,
-    principal: &Principal,
+    caller: &ForwardCaller,
     correlation_id: &str,
     from: String,
 ) -> Result<String, (StatusCode, String)> {
@@ -126,16 +153,42 @@ fn relayed_answer_sender(
         Some(target) if lookup_remote_target(state, &target)?.is_some() => Some(target),
         _ => None,
     };
-    if let Some(asked) = remote.as_ref()
-        && asked.split_once('@').is_some_and(|(name, _)| name == from.trim())
-    {
-        return Ok(asked.clone());
+    match caller {
+        ForwardCaller::Human(_) => {
+            if let Some(asked) = remote.as_ref()
+                && asked.split_once('@').is_some_and(|(name, _)| name == from.trim())
+            {
+                return Ok(asked.clone());
+            }
+            Ok(from)
+        }
+        ForwardCaller::Relay { machine } => {
+            let Some(asked) = remote else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("relay `{machine}` cannot answer local or unknown ask `{correlation_id}`"),
+                ));
+            };
+            let trimmed = from.trim();
+            let matches_bound_remote = {
+                let inner = lock_inner(state)?;
+                inner.peers.get(&asked).is_some_and(|peer| {
+                    peer.endpoint.is_some()
+                        && peer.machine == *machine
+                        && (trimmed == peer.address || trimmed == peer.name)
+                })
+            };
+            if !matches_bound_remote {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "relay `{machine}` cannot answer ask `{correlation_id}` as `{trimmed}`"
+                    ),
+                ));
+            }
+            Ok(asked)
+        }
     }
-    enforce_foreign_sender(state, principal, &from)?;
-    if remote.is_none() {
-        enforce_ask_target(state, principal, correlation_id)?;
-    }
-    Ok(from)
 }
 
 async fn forward_peer_send(

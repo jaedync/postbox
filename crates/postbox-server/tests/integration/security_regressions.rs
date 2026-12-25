@@ -790,6 +790,9 @@ async fn an_agent_cannot_reuse_the_id_of_an_ask_from_another_agent() {
     let path = dir.path().join("postbox.db");
     let open = || Store::open(&path, Config::default()).unwrap();
     let mut store = open();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "owner", 1)
+        .unwrap();
     let mut issue = |id: &str| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap();
     let (asker, other, bob) = (issue("worker-1"), issue("worker-2"), issue("bob"));
     let (app, state) = build_app(store);
@@ -801,10 +804,14 @@ async fn an_agent_cannot_reuse_the_id_of_an_ask_from_another_agent() {
     let (app, _state) = build_app(open());
     let mut relayed = ask("far@m9", "worker-2@m2");
     relayed["kind"] = json!("peer_ask");
-    for (uri, body) in [("/api/peers/ask", ask("worker-2@m1", "worker-2@m2")), ("/api/federation/forward", relayed)] {
-        let (st, v) = call(&app, "POST", uri, Some(&other), Some(body)).await;
-        assert_eq!(st, StatusCode::CONFLICT, "{uri}: {v}");
-    }
+    let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&other), Some(ask("worker-2@m1", "worker-2@m2"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "/api/peers/ask: {v}");
+    // PB-B01: Ordinary agent cannot call /api/federation/forward at all (403); even a Human
+    // relay cannot reuse the correlation_id of an existing ask (409).
+    let (st, v) = call(&app, "POST", "/api/federation/forward", Some(&other), Some(relayed.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "/api/federation/forward by agent: {v}");
+    let (st, v) = call(&app, "POST", "/api/federation/forward", Some(&human), Some(relayed)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "/api/federation/forward by human: {v}");
     let (st, v) = call(&app, "POST", "/api/peers/ask", Some(&asker), Some(ask("worker-1@m1", "bob@m1"))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "the first asker can ask again: {v}");
     let answer = json!({"correlation_id":"c1","from":"bob@m1","text":"yes"});
@@ -847,7 +854,7 @@ async fn an_ask_from_another_hub_is_refused_or_delivered_but_never_lost() {
     assert_eq!(inbox[0]["text"], "other");
 }
 
-/// The relay between hubs must not let an agent speak for a peer that another token registered here.
+/// The relay between hubs must not let an ordinary agent speak for local OR remote peers.
 #[tokio::test]
 async fn an_agent_cannot_speak_for_a_local_peer_through_the_relay() {
     let h = Harness::new();
@@ -857,12 +864,10 @@ async fn an_agent_cannot_speak_for_a_local_peer_through_the_relay() {
         let message = |from: &str| {
             Some(json!({"kind":kind,"correlation_id":from,"from":from,"to":"worker-1@m1","text":"hi"}))
         };
-        for forged in ["bob@m1", "bob"] {
+        for forged in ["bob@m1", "bob", "far@m9"] {
             let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message(forged)).await;
             assert_eq!(st, StatusCode::FORBIDDEN, "{kind} from {forged}: {v}");
         }
-        let (st, v) = h.req("POST", "/api/federation/forward", Some(&h.agent2), message("far@m9")).await;
-        assert_eq!(st, StatusCode::OK, "{kind}: {v}");
     }
 }
 

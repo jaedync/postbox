@@ -53,6 +53,45 @@ pub(crate) fn require_human_with(
     }
 }
 
+pub(super) enum ForwardCaller {
+    Human(String),
+    Relay { machine: String },
+}
+
+pub(super) fn require_federation_forward_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ForwardCaller, (StatusCode, String)> {
+    match state
+        .federation
+        .resolve_auth(&state.store, headers)
+        .map_err(|s| (s, "unauthorized".into()))?
+    {
+        AuthContext::Public => Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
+        AuthContext::Scoped {
+            scope: TokenScope::Human,
+            principal_id,
+        } => Ok(ForwardCaller::Human(principal_id)),
+        AuthContext::Scoped {
+            scope: TokenScope::Relay,
+            principal_id,
+        } => {
+            let machine = principal_id.trim().to_string();
+            if machine.is_empty() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "relay token is not bound to a remote machine".into(),
+                ));
+            }
+            Ok(ForwardCaller::Relay { machine })
+        }
+        AuthContext::Scoped { scope, .. } => Err((
+            StatusCode::FORBIDDEN,
+            format!("scope `{scope}` cannot call federation forward; human or relay scope required"),
+        )),
+    }
+}
+
 pub fn require_relay_principal(
     state: &AppState,
     headers: &HeaderMap,

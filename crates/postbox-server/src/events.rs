@@ -137,12 +137,59 @@ impl SubscriptionTarget {
 }
 
 pub use postbox_store::artifacts::GateDecision;
+
+#[derive(Clone)]
+enum PeerVisibility {
+    /// Human callers (and internal journal unit tests) see all events.
+    All,
+    /// `Read`, `Keep`, and `Relay` callers never see private peer-scoped events.
+    None,
+    /// `Agent` callers see peer-scoped events only for peers/asks they own.
+    Agent {
+        principal_id: String,
+        peer_owners: HashMap<String, String>,
+        ask_peers: HashMap<String, (String, String)>,
+        explicit_ask_id: Option<String>,
+        state: Option<Arc<AppState>>,
+    },
+}
+
+fn agent_owns_peer_snapshot(
+    principal_id: &str,
+    peer_owners: &HashMap<String, String>,
+    peer_or_addr: &str,
+) -> bool {
+    let target = peer_or_addr.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if let Some(owner) = peer_owners.get(target) {
+        return owner == principal_id;
+    }
+    crate::federation::principal_matches_peer(principal_id, target)
+}
+
+fn snapshot_all_ask_peers(state: &AppState) -> HashMap<String, (String, String)> {
+    let mut map = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.list_ask_peers().ok())
+        .unwrap_or_default();
+    for (id, pair) in state.liveness.snapshot_ask_peers() {
+        map.entry(id).or_insert(pair);
+    }
+    map
+}
+
 // Resolve the routing key once, before taking the journal lock. Stored
 // deliveries use that key, while peer messages use the wire address.
 struct JournalFilter {
     target: SubscriptionTarget,
     delivery_key: Option<String>,
     replies_only: bool,
+    visibility: PeerVisibility,
+    watcher_principal: Option<String>,
 }
 
 impl From<SubscriptionTarget> for JournalFilter {
@@ -151,27 +198,115 @@ impl From<SubscriptionTarget> for JournalFilter {
             target,
             delivery_key: None,
             replies_only: false,
+            visibility: PeerVisibility::All,
+            watcher_principal: None,
         }
     }
 }
 
 impl JournalFilter {
-    fn for_request(state: &AppState, target: SubscriptionTarget, replies_only: bool) -> Self {
+    fn for_request(
+        state: &Arc<AppState>,
+        target: SubscriptionTarget,
+        replies_only: bool,
+        auth: &crate::federation::AuthContext,
+    ) -> Self {
         let delivery_key = match &target {
             SubscriptionTarget::Peer { peer } => {
                 crate::federation::resolve_peer_effective_key(state, peer)
             }
             _ => None,
         };
+        let explicit_ask_id = match &target {
+            SubscriptionTarget::Ask { ask_id } => Some(ask_id.clone()),
+            _ => None,
+        };
+        let (visibility, watcher_principal) = match auth {
+            crate::federation::AuthContext::Scoped {
+                scope: crate::federation::TokenScope::Human,
+                principal_id,
+            } => (PeerVisibility::All, Some(principal_id.clone())),
+            crate::federation::AuthContext::Scoped {
+                scope: crate::federation::TokenScope::Agent,
+                principal_id,
+            } => (
+                PeerVisibility::Agent {
+                    principal_id: principal_id.clone(),
+                    peer_owners: state.federation.snapshot_peer_owners(),
+                    ask_peers: snapshot_all_ask_peers(state),
+                    explicit_ask_id,
+                    state: Some(Arc::clone(state)),
+                },
+                Some(principal_id.clone()),
+            ),
+            _ => (PeerVisibility::None, None),
+        };
         Self {
             target,
             delivery_key,
             replies_only,
+            visibility,
+            watcher_principal,
+        }
+    }
+
+    /// Refresh peer-ownership and ask-participant snapshots outside `EventJournal::inner` lock.
+    fn refresh_snapshot(&mut self) {
+        if let PeerVisibility::Agent {
+            peer_owners,
+            ask_peers,
+            state: Some(st),
+            ..
+        } = &mut self.visibility
+        {
+            *peer_owners = st.federation.snapshot_peer_owners();
+            *ask_peers = snapshot_all_ask_peers(st);
+        }
+    }
+
+    fn allows_visibility(&self, ev: &SequencedEvent) -> bool {
+        use ResponseEventKind::*;
+        match &self.visibility {
+            PeerVisibility::All => true,
+            PeerVisibility::None => !matches!(
+                ev.event,
+                PeerMessage { .. } | AskReplied { .. } | AskFailed { .. }
+            ),
+            PeerVisibility::Agent {
+                principal_id,
+                peer_owners,
+                ask_peers,
+                explicit_ask_id,
+                ..
+            } => match &ev.event {
+                PeerMessage { from, to, .. } => {
+                    agent_owns_peer_snapshot(principal_id, peer_owners, from)
+                        || agent_owns_peer_snapshot(principal_id, peer_owners, to)
+                }
+                AskFailed { asker, target, .. } => {
+                    agent_owns_peer_snapshot(principal_id, peer_owners, asker)
+                        || agent_owns_peer_snapshot(principal_id, peer_owners, target)
+                }
+                AskReplied { ask_id, from, .. } => {
+                    if agent_owns_peer_snapshot(principal_id, peer_owners, from) {
+                        return true;
+                    }
+                    if let Some((asker, target)) = ask_peers.get(ask_id) {
+                        return agent_owns_peer_snapshot(principal_id, peer_owners, asker)
+                            || agent_owns_peer_snapshot(principal_id, peer_owners, target);
+                    }
+                    explicit_ask_id.as_deref() == Some(ask_id.as_str())
+                }
+                _ => true,
+            },
         }
     }
 
     fn matches(&self, ev: &SequencedEvent) -> bool {
         use ResponseEventKind::*;
+        if !self.allows_visibility(ev) {
+            return false;
+        }
         if self.replies_only
             && !matches!(
                 ev.event,
@@ -193,6 +328,22 @@ impl JournalFilter {
             return true;
         }
         self.target.matches(ev)
+    }
+
+    /// Match a live broadcast event (called outside `EventJournal::inner` lock), refreshing
+    /// ownership snapshots when evaluating peer-scoped events for an `Agent` caller.
+    fn matches_live(&mut self, ev: &SequencedEvent) -> bool {
+        if matches!(self.visibility, PeerVisibility::Agent { .. })
+            && matches!(
+                ev.event,
+                ResponseEventKind::PeerMessage { .. }
+                    | ResponseEventKind::AskReplied { .. }
+                    | ResponseEventKind::AskFailed { .. }
+            )
+        {
+            self.refresh_snapshot();
+        }
+        self.matches(ev)
     }
 }
 
@@ -503,8 +654,10 @@ const MAX_ASK_WATCHER_GRACE: usize = 2048;
 
 struct AskWatcherGuard {
     ask_id: String,
+    owner_principal: Option<String>,
     registry: Arc<Mutex<HashMap<String, usize>>>,
     grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    owners: Arc<Mutex<HashMap<String, (std::time::Instant, String)>>>,
 }
 
 impl Drop for AskWatcherGuard {
@@ -604,11 +757,13 @@ impl JournalSubscription {
                         continue;
                     }
                     self.last_seq = ev.seq;
-                    if self.filter.matches(&ev) {
+                    if self.filter.matches_live(&ev) {
                         return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Refresh ownership snapshot BEFORE taking `self.inner` lock.
+                    self.filter.refresh_snapshot();
                     // Rejoin at the snapshot boundary. Only signal actual history
                     // loss, not a slow receiver that can still catch up in full.
                     let inner = self.inner.lock().expect("event journal mutex poisoned");
@@ -652,6 +807,7 @@ pub struct EventJournal {
     tx: broadcast::Sender<Arc<SequencedEvent>>,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
     ask_watcher_grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    ask_watcher_owners: Arc<Mutex<HashMap<String, (std::time::Instant, String)>>>,
     storage: JournalStorage,
 }
 
@@ -791,6 +947,7 @@ impl EventJournal {
             tx,
             ask_watchers: Arc::new(Mutex::new(HashMap::new())),
             ask_watcher_grace: Arc::new(Mutex::new(HashMap::new())),
+            ask_watcher_owners: Arc::new(Mutex::new(HashMap::new())),
             storage,
         }
     }
@@ -846,6 +1003,42 @@ impl EventJournal {
             }
             None => false,
         }
+    }
+
+    /// True if `principal_id` holds an unexpired watcher ownership entry for `ask_id`.
+    pub(crate) fn is_ask_watcher_owner(&self, ask_id: &str, principal_id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let Ok(owners) = self.ask_watcher_owners.lock() else {
+            return false;
+        };
+        owners
+            .get(ask_id)
+            .is_some_and(|(until, owner)| *until > now && owner == principal_id)
+    }
+
+    /// Look up `(asker, target)` from a buffered `AskFailed` event for `ask_id`, if present.
+    pub(crate) fn find_ask_failed_peers(&self, ask_id: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().ok()?;
+        inner.buffer.iter().rev().find_map(|(ev, _)| match &ev.event {
+            ResponseEventKind::AskFailed {
+                ask_id: aid,
+                asker,
+                target,
+                ..
+            } if aid == ask_id => Some((asker.clone(), target.clone())),
+            _ => None,
+        })
+    }
+
+    /// Look up the `from` peer of a buffered `AskReplied` event for `ask_id`, if present.
+    pub(crate) fn find_ask_replied_sender(&self, ask_id: &str) -> Option<String> {
+        let inner = self.inner.lock().ok()?;
+        inner.buffer.iter().rev().find_map(|(ev, _)| match &ev.event {
+            ResponseEventKind::AskReplied {
+                ask_id: aid, from, ..
+            } if aid == ask_id => Some(from.clone()),
+            _ => None,
+        })
     }
 
     /// Consume any reconnect grace entry for `ask_id` once it reaches a terminal outcome.
@@ -1084,8 +1277,10 @@ impl EventJournal {
             }
             Some(AskWatcherGuard {
                 ask_id: ask_id.clone(),
+                owner_principal: filter.watcher_principal.clone(),
                 registry: Arc::clone(&self.ask_watchers),
                 grace: Arc::clone(&self.ask_watcher_grace),
+                owners: Arc::clone(&self.ask_watcher_owners),
             })
         } else {
             None
@@ -1233,15 +1428,31 @@ impl JournalSubscription {
         match tokio::time::timeout(timeout, self.next_event()).await {
             Ok(Some(ev)) => WaitOutcome::Matched(ev),
             Ok(None) | Err(_) => {
-                if let Some(ref guard) = self._ask_guard
-                    && let Ok(mut grace) = guard.grace.lock()
-                {
+                if let Some(ref guard) = self._ask_guard {
                     let now = std::time::Instant::now();
-                    if grace.len() >= MAX_ASK_WATCHER_GRACE {
-                        grace.retain(|_, until| *until > now);
+                    if let Ok(mut grace) = guard.grace.lock() {
+                        if grace.len() >= MAX_ASK_WATCHER_GRACE {
+                            grace.retain(|_, until| *until > now);
+                        }
+                        if grace.len() < MAX_ASK_WATCHER_GRACE || grace.contains_key(&guard.ask_id)
+                        {
+                            grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
+                        }
                     }
-                    if grace.len() < MAX_ASK_WATCHER_GRACE || grace.contains_key(&guard.ask_id) {
-                        grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
+                    if let Some(ref owner) = guard.owner_principal
+                        && let Ok(mut owners) = guard.owners.lock()
+                    {
+                        if owners.len() >= MAX_ASK_WATCHER_GRACE {
+                            owners.retain(|_, (until, _)| *until > now);
+                        }
+                        if owners.len() < MAX_ASK_WATCHER_GRACE
+                            || owners.contains_key(&guard.ask_id)
+                        {
+                            owners.insert(
+                                guard.ask_id.clone(),
+                                (now + ASK_WATCHER_RECONNECT_GRACE * 2, owner.clone()),
+                            );
+                        }
                     }
                 }
                 WaitOutcome::TimedOut {
@@ -1287,6 +1498,35 @@ fn resolve_since(query_since: Option<u64>, headers: &HeaderMap) -> Option<u64> {
         .or(query_since)
 }
 
+type EventJsonError = (StatusCode, Json<serde_json::Value>);
+
+fn lookup_ask_participants(
+    state: &AppState,
+    ask_id: &str,
+) -> Result<Option<(String, String)>, EventJsonError> {
+    if let Some(pair) = state.liveness.ask_peers(ask_id) {
+        return Ok(Some(pair));
+    }
+    let from_store = {
+        let store = state.store.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "lock poisoned" })),
+            )
+        })?;
+        store.lookup_ask_peers(ask_id).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+    };
+    if let Some(peers) = from_store {
+        return Ok(Some((peers.asker, peers.target.unwrap_or_default())));
+    }
+    Ok(state.event_journal.find_ask_failed_peers(ask_id))
+}
+
 fn check_target_access(
     state: &AppState,
     headers: &HeaderMap,
@@ -1312,10 +1552,14 @@ fn check_target_access(
             ));
         }
         crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Human,
+            ..
+        } => {}
+        crate::federation::AuthContext::Scoped {
             scope: crate::federation::TokenScope::Agent,
             principal_id,
-        } => {
-            if let SubscriptionTarget::Peer { peer } = target {
+        } => match target {
+            SubscriptionTarget::Peer { peer } => {
                 let allowed = crate::federation::principal_owns_peer(state, principal_id, peer)
                     .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
                 if !allowed {
@@ -1325,8 +1569,54 @@ fn check_target_access(
                     ));
                 }
             }
+            SubscriptionTarget::Ask { ask_id } => {
+                if let Some((asker, ask_target)) = lookup_ask_participants(state, ask_id)? {
+                    let owns_asker =
+                        crate::federation::principal_owns_peer(state, principal_id, &asker)
+                            .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                    let owns_target =
+                        crate::federation::principal_owns_peer(state, principal_id, &ask_target)
+                            .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                    if !owns_asker && !owns_target {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
+                        ));
+                    }
+                } else if let Some(from) = state.event_journal.find_ask_replied_sender(ask_id) {
+                    let owns_from =
+                        crate::federation::principal_owns_peer(state, principal_id, &from)
+                            .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                    if !owns_from && !state.event_journal.is_ask_watcher_owner(ask_id, principal_id)
+                    {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
+                        ));
+                    }
+                }
+            }
+            SubscriptionTarget::Thread { .. }
+            | SubscriptionTarget::Artifact { .. }
+            | SubscriptionTarget::All => {}
+        },
+        crate::federation::AuthContext::Scoped {
+            scope:
+                crate::federation::TokenScope::Read
+                | crate::federation::TokenScope::Keep
+                | crate::federation::TokenScope::Relay,
+            ..
+        } => {
+            if matches!(
+                target,
+                SubscriptionTarget::Peer { .. } | SubscriptionTarget::Ask { .. }
+            ) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "insufficient scope to subscribe to peer or ask events" })),
+                ));
+            }
         }
-        crate::federation::AuthContext::Scoped { .. } => {}
     }
     Ok(auth)
 }
@@ -1355,19 +1645,24 @@ pub async fn replay_handler(
         .limit
         .unwrap_or(DEFAULT_REPLAY_BATCH_LIMIT)
         .clamp(1, MAX_REPLAY_BATCH_LIMIT);
+    let explicit_form_target = matches!(
+        target,
+        SubscriptionTarget::Thread { .. } | SubscriptionTarget::Artifact { .. }
+    );
     let target_peer = match &target {
         SubscriptionTarget::Peer { peer } => Some(peer.clone()),
         _ => None,
     };
-    let filter = JournalFilter::for_request(&state, target, q.replies_only);
+    let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth);
     let batch = state.event_journal.replay_batch(filter, since, limit);
 
-    // Mark any replayed form answers delivered for an agent caller in one coalesced pass,
-    // without emitting global `peer_activity` SSE broadcasts.
-    if let crate::federation::AuthContext::Scoped {
-        scope: crate::federation::TokenScope::Agent,
-        ref principal_id,
-    } = auth
+    // Mark any replayed form answers delivered for an agent caller ONLY on explicit
+    // Thread or Artifact targets (PB-B02: never mutate delivery state on `All`).
+    if explicit_form_target
+        && let crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Agent,
+            ref principal_id,
+        } = auth
     {
         let answers: Vec<(String, String, u64)> = batch
             .events
@@ -1494,11 +1789,15 @@ pub async fn wait_handler(
         .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
         .clamp(1, MAX_WAIT_TIMEOUT_MS);
 
+    let explicit_form_target = matches!(
+        target,
+        SubscriptionTarget::Thread { .. } | SubscriptionTarget::Artifact { .. }
+    );
     let target_peer = match &target {
         SubscriptionTarget::Peer { peer } => Some(peer.clone()),
         _ => None,
     };
-    let filter = JournalFilter::for_request(&state, target, q.replies_only);
+    let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth);
     let mut sub = state.event_journal.subscribe_with_limit(filter, since, 1);
     let outcome = sub.wait(Duration::from_millis(timeout_ms)).await;
     let cursor_reset = sub.cursor_reset();
@@ -1523,14 +1822,18 @@ pub async fn wait_handler(
                     effective_peer,
                 );
                 let at = crate::now_secs();
-                let answer = match &event.event {
-                    ResponseEventKind::FormAnswered {
-                        thread_id: Some(tid),
-                        artifact_id,
-                        server_rev,
-                        ..
-                    } => Some((tid, artifact_id, *server_rev)),
-                    _ => None,
+                let answer = if explicit_form_target {
+                    match &event.event {
+                        ResponseEventKind::FormAnswered {
+                            thread_id: Some(tid),
+                            artifact_id,
+                            server_rev,
+                            ..
+                        } => Some((tid, artifact_id, *server_rev)),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
                 let event_tid = event.event.thread_id().map(str::to_owned);
 
@@ -1635,7 +1938,7 @@ pub async fn sse_events_handler(
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
 
-    check_target_access(
+    let auth = check_target_access(
         &state,
         &headers,
         q.ticket.as_deref(),
@@ -1643,8 +1946,15 @@ pub async fn sse_events_handler(
         cached.as_ref(),
     )?;
 
+    let is_human = matches!(
+        auth,
+        crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Human,
+            ..
+        }
+    );
     let since = resolve_since(q.since, &headers);
-    let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only);
+    let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only, &auth);
     let mut journal_sub = state
         .event_journal
         .subscribe_with_limit(filter, since, usize::MAX);
@@ -1713,7 +2023,18 @@ pub async fn sse_events_handler(
                 hub_res = hub_rx.recv() => {
                     match hub_res {
                         Ok(hub_ev) => {
-                            if !q.replies_only && is_forwarded_hub_event(&hub_ev)
+                            let peer_private_hub_ev = matches!(
+                                hub_ev.kind.as_str(),
+                                "peer_send"
+                                    | "peer_ask"
+                                    | "peer_reply"
+                                    | "federation_peer_send"
+                                    | "federation_peer_ask"
+                                    | "federation_peer_reply"
+                            );
+                            if !q.replies_only
+                                && (is_human || !peer_private_hub_ev)
+                                && is_forwarded_hub_event(&hub_ev)
                                 && target.matches_federation_hub_event(&hub_ev)
                             {
                                 let data = serde_json::to_string(&hub_ev).unwrap_or_default();

@@ -266,6 +266,18 @@ pub async fn auth_scope_middleware(
         }
     }
 
+    if let AuthContext::Scoped {
+        scope: TokenScope::Relay,
+        ..
+    } = auth
+        && !(is_logout_route || (method == Method::POST && path == "/api/federation/forward"))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "relay-scoped tokens can only call POST /api/federation/forward".into(),
+        ));
+    }
+
     if is_write
         && !is_public_auth_route
         && !is_event_ticket_route
@@ -404,11 +416,11 @@ pub(super) async fn device_start(
     let now = now_secs();
     let expires_at = now.saturating_add(ttl);
 
-    // Anti-phishing guard (H5): unauthenticated requesters cannot request `human` scope
+    // Anti-phishing guard (H5): unauthenticated requesters cannot request `human` or `relay` scope
     // or choose `principal_id`. Cap requested scope at `agent`; only a human approver
-    // may explicitly escalate to `human` on `/api/auth/device/approve`.
+    // may explicitly escalate to `human` or `relay` on `/api/auth/device/approve`.
     let requested_scope = match body.scope {
-        TokenScope::Human => TokenScope::Agent,
+        TokenScope::Human | TokenScope::Relay => TokenScope::Agent,
         other => other,
     };
 
@@ -571,11 +583,11 @@ pub(super) async fn device_approve(
         };
         ensure_pending_not_expired(&mut inner, &device_code, &current_state, now)?;
 
-        // Anti-phishing guard (H5): only issue `human` scope when approver explicitly sends `scope: human`.
+        // Anti-phishing guard (H5): only issue `human` or `relay` scope when approver explicitly sends it.
         let effective_scope = match body.scope {
             Some(sc) => sc,
             None => match req_scope {
-                TokenScope::Human => TokenScope::Agent,
+                TokenScope::Human | TokenScope::Relay => TokenScope::Agent,
                 other => other,
             },
         };

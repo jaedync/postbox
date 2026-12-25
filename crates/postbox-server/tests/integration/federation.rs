@@ -611,6 +611,9 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
     let tok_a = store_a
         .issue_token(&Principal::Agent { id: "alpha@machine-a".into() }, "fed-a", 1)
         .unwrap();
+    let (_, relay_a_from_b) = store_a
+        .issue_scoped_token("relay", "machine-b", "relay-from-b", 1)
+        .unwrap();
     let state_a = AppState::new(store_a);
     state_a.federation.set_allow_local_federation(true);
     let origin = Arc::clone(&state_a);
@@ -621,6 +624,9 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
         .unwrap();
     let tok_b = store_b
         .issue_token(&Principal::Agent { id: "beta@machine-b".into() }, "fed-b", 1)
+        .unwrap();
+    let (_, relay_b_from_a) = store_b
+        .issue_scoped_token("relay", "machine-a", "relay-from-a", 1)
         .unwrap();
     let state_b = AppState::new(store_b);
     state_b.federation.set_allow_local_federation(true);
@@ -663,7 +669,7 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
             "name": "beta",
             "machine": "machine-b",
             "endpoint": base_b,
-            "bearer_token": tok_b,
+            "bearer_token": relay_b_from_a,
             "cwd": "/work/b"
         })),
         Duration::from_secs(3),
@@ -695,7 +701,7 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
             "name": "alpha",
             "machine": "machine-a",
             "endpoint": base_a,
-            "bearer_token": tok_a,
+            "bearer_token": relay_a_from_b,
             "cwd": "/work/a"
         })),
         Duration::from_secs(3),
@@ -826,11 +832,11 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
     .unwrap();
     assert_eq!(unauth_fwd.status, 401);
 
-    // 3. Authenticated durable thread handoff from machine-a -> machine-b.
+    // 3. Authenticated durable thread handoff from machine-a -> machine-b using bound relay token.
     let fwd_resp = http_request(
         "POST",
         &format!("{base_b}/api/federation/forward"),
-        Some(&tok_b),
+        Some(&relay_b_from_a),
         Some(serde_json::json!({
             "kind": "thread_handoff",
             "source_machine": "machine-a",
@@ -966,8 +972,10 @@ async fn hub_with_a_remote(answers: &'static [u16]) -> (axum::Router, Arc<AppSta
 
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human = store.issue_token(&Principal::Human { id: "owner".into() }, "web", 1).unwrap();
-    let tokens = ["worker", "claude", "relay"]
-        .map(|id| store.issue_token(&Principal::Agent { id: id.into() }, id, 1).unwrap());
+    let worker = store.issue_token(&Principal::Agent { id: "worker".into() }, "worker", 1).unwrap();
+    let claude = store.issue_token(&Principal::Agent { id: "claude".into() }, "claude", 1).unwrap();
+    let (_, relay) = store.issue_scoped_token("relay", "m9", "relay", 1).unwrap();
+    let tokens = [worker, claude, relay];
     let state = AppState::new(store);
     state.federation.set_allow_local_federation(true);
     let app = router(Arc::clone(&state));

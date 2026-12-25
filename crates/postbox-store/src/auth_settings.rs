@@ -227,15 +227,22 @@ fn ct_eq_secret(a: &str, b: &str) -> bool {
     ct_eq(&da, &db)
 }
 
-/// Verify a candidate password against either a persisted PBKDF2 hash or the active fallback password.
-pub fn verify_password_against(stored_hash: Option<&str>, candidate: &str) -> bool {
+/// Verify a candidate password against either a persisted PBKDF2 hash, `POSTBOX_ADMIN_PASSWORD`,
+/// or (only when `allow_default` is explicitly true) the legacy local-only default `"postbox"`.
+pub fn verify_password_against(
+    stored_hash: Option<&str>,
+    candidate: &str,
+    allow_default: bool,
+) -> bool {
     match stored_hash {
         Some(hash) => verify_stored_hash(hash, candidate),
         None => {
             if let Some(env_pw) = env_admin_password() {
                 ct_eq_secret(candidate, &env_pw)
-            } else {
+            } else if allow_default {
                 ct_eq_secret(candidate, DEFAULT_ADMIN_PASSWORD)
+            } else {
+                false
             }
         }
     }
@@ -272,10 +279,16 @@ impl Store {
         })
     }
 
-    /// Verify a candidate admin password against SQLite hash, `POSTBOX_ADMIN_PASSWORD`, or `"postbox"`.
+    /// Verify a candidate admin password against SQLite hash, `POSTBOX_ADMIN_PASSWORD`,
+    /// or (only before any human token has been issued) the local default `"postbox"`.
     pub fn verify_admin_password(&self, candidate: &str) -> Result<bool, StoreError> {
         let stored = self.get_admin_password_hash()?.map(|(h, _)| h);
-        Ok(verify_password_against(stored.as_deref(), candidate))
+        let allow_default = !self.has_any_human_token()?;
+        Ok(verify_password_against(
+            stored.as_deref(),
+            candidate,
+            allow_default,
+        ))
     }
 
     /// Validate, hash (PBKDF2-HMAC-SHA256, 210,000 iters, 16-byte random salt), and persist a new password.

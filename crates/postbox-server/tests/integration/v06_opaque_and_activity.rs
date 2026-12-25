@@ -196,7 +196,8 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
     let webp_stub = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00";
     std::fs::write(paintings_dir.join("aic-113100.webp"), webp_stub).unwrap();
 
-    let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    store.set_password("test-hub-pass", 100).unwrap();
     let state = AppState::new_with_config(store, ServerMode::Hub, Some(paintings_dir));
     let app = router(state);
 
@@ -206,7 +207,7 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
         "POST",
         "/api/auth/login",
         &[("x-forwarded-for", "198.51.100.21")],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "test-hub-pass" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "login failed: {login_body}");
@@ -236,7 +237,7 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
             ("x-forwarded-for", "198.51.100.22"),
             ("x-forwarded-proto", "https"),
         ],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "test-hub-pass" })),
     )
     .await;
     assert_eq!(st_tls, StatusCode::OK);
@@ -372,7 +373,7 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
             ("cookie", &cookie_header),
             ("x-forwarded-for", "198.51.100.23"),
         ],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "test-hub-pass" })),
     )
     .await;
     assert_eq!(
@@ -719,7 +720,8 @@ async fn real_agent_activity_ignores_heartbeats_and_tracks_reads_and_writes() {
 #[tokio::test]
 async fn cookie_csrf_protection_destructive_get_block_raw_logout_and_rightmost_proto() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    store.set_password("test-csrf-pass", 100).unwrap();
     let state = AppState::new_with_config(store, ServerMode::Hub, None);
     let app = router(Arc::clone(&state));
 
@@ -732,7 +734,7 @@ async fn cookie_csrf_protection_destructive_get_block_raw_logout_and_rightmost_p
             ("x-forwarded-for", "198.51.100.41"),
             ("x-forwarded-proto", "https, http"),
         ],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "test-csrf-pass" })),
     )
     .await;
     assert_eq!(st_http_last, StatusCode::OK);
@@ -753,7 +755,7 @@ async fn cookie_csrf_protection_destructive_get_block_raw_logout_and_rightmost_p
             ("x-forwarded-for", "198.51.100.42"),
             ("x-forwarded-proto", "http, https"),
         ],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "test-csrf-pass" })),
     )
     .await;
     assert_eq!(st_https_last, StatusCode::OK);

@@ -13,6 +13,7 @@ pub enum TokenScope {
     Agent,
     Read,
     Keep,
+    Relay,
 }
 
 impl TokenScope {
@@ -37,7 +38,7 @@ impl TokenScope {
     }
 
     pub fn can_federate(self) -> bool {
-        matches!(self, TokenScope::Human | TokenScope::Agent)
+        matches!(self, TokenScope::Human | TokenScope::Relay)
     }
 }
 
@@ -48,6 +49,7 @@ impl fmt::Display for TokenScope {
             TokenScope::Agent => write!(f, "agent"),
             TokenScope::Read => write!(f, "read"),
             TokenScope::Keep => write!(f, "keep"),
+            TokenScope::Relay => write!(f, "relay"),
         }
     }
 }
@@ -61,8 +63,9 @@ impl FromStr for TokenScope {
             "agent" => Ok(TokenScope::Agent),
             "read" => Ok(TokenScope::Read),
             "keep" => Ok(TokenScope::Keep),
+            "relay" => Ok(TokenScope::Relay),
             other => Err(format!(
-                "invalid scope `{other}`: expected one of human, agent, read, keep"
+                "invalid scope `{other}`: expected one of human, agent, read, keep, relay"
             )),
         }
     }

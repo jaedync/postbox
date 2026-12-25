@@ -284,6 +284,8 @@ pub struct PeerPresenceSnapshot {
 
 struct AskRecord {
     lifecycle: AskLifecycle,
+    asker: Option<String>,
+    target: Option<String>,
     responder: Option<oneshot::Sender<AskResolution>>,
     started_at: Instant,
 }
@@ -376,6 +378,8 @@ impl LivenessEngine {
                         },
                         at: created_at,
                     },
+                    asker: Some(asker),
+                    target: Some(target),
                     responder: None,
                     started_at: Instant::now(),
                 },
@@ -389,6 +393,8 @@ impl LivenessEngine {
         inner.asks.insert(
             ask_id.clone(),
             AskRecord {
+                asker: Some(asker.clone()),
+                target: Some(target.clone()),
                 lifecycle: AskLifecycle::Pending {
                     ask_id,
                     asker,
@@ -406,6 +412,10 @@ impl LivenessEngine {
     /// Record a terminal `Replied` outcome for an inbound remote ask whose reply was forwarded.
     pub(crate) fn record_remote_replied(&self, ask_id: &str, reply: &str, at: u64) {
         let mut inner = self.inner.lock().expect("liveness mutex poisoned");
+        let existing_peers = inner
+            .asks
+            .get(ask_id)
+            .and_then(|r| Some((r.asker.clone()?, r.target.clone()?)));
         inner.asks.insert(
             ask_id.to_owned(),
             AskRecord {
@@ -413,6 +423,8 @@ impl LivenessEngine {
                     reply: reply.to_owned(),
                     at,
                 },
+                asker: existing_peers.as_ref().map(|(a, _)| a.clone()),
+                target: existing_peers.map(|(_, t)| t),
                 responder: None,
                 started_at: Instant::now(),
             },
@@ -436,6 +448,8 @@ impl LivenessEngine {
                             reason: AskFailureReason::Timeout,
                             at,
                         },
+                        asker: None,
+                        target: None,
                         responder: None,
                         started_at: Instant::now(),
                     },
@@ -458,11 +472,42 @@ impl LivenessEngine {
             ask_id.clone(),
             AskRecord {
                 lifecycle: AskLifecycle::Failed { reason, at },
+                asker: None,
+                target: None,
                 responder: None,
                 started_at: Instant::now(),
             },
         );
         inner.record_terminal(&ask_id);
+    }
+
+    /// Return `(asker, target)` for a tracked ask (pending or recently terminal), if known.
+    pub(crate) fn ask_peers(&self, ask_id: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().expect("liveness mutex poisoned");
+        let rec = inner.asks.get(ask_id)?;
+        match (&rec.asker, &rec.target) {
+            (Some(a), Some(t)) => Some((a.clone(), t.clone())),
+            _ => match &rec.lifecycle {
+                AskLifecycle::Pending { asker, target, .. } => {
+                    Some((asker.clone(), target.clone()))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Snapshot all known `(ask_id -> (asker, target))` mappings without nested locking.
+    pub(crate) fn snapshot_ask_peers(&self) -> HashMap<String, (String, String)> {
+        let inner = self.inner.lock().expect("liveness mutex poisoned");
+        let mut out = HashMap::new();
+        for (ask_id, rec) in &inner.asks {
+            if let (Some(a), Some(t)) = (&rec.asker, &rec.target) {
+                out.insert(ask_id.clone(), (a.clone(), t.clone()));
+            } else if let AskLifecycle::Pending { asker, target, .. } = &rec.lifecycle {
+                out.insert(ask_id.clone(), (asker.clone(), target.clone()));
+            }
+        }
+        out
     }
 
     /// The peer that a pending ask waits for.
@@ -530,6 +575,8 @@ impl LivenessEngine {
             ask_id.to_owned(),
             AskRecord {
                 lifecycle: AskLifecycle::Replied { reply: reply.to_owned(), at },
+                asker: None,
+                target: None,
                 responder: None,
                 started_at: Instant::now(),
             },

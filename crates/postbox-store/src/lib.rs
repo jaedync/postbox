@@ -517,6 +517,7 @@ fn normalize_scope(scope: &str) -> Result<(&'static str, &'static str), StoreErr
         "agent" => Ok(("agent", "agent")),
         "read" => Ok(("read", "agent")),
         "keep" => Ok(("keep", "agent")),
+        "relay" => Ok(("relay", "agent")),
         other => Err(StoreError::InvalidScope(other.to_string())),
     }
 }
