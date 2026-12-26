@@ -1464,3 +1464,282 @@ async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
         "503 retry loop must not hang past --timeout deadline"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_password_set_remote_http_hub_bootstrap_and_owner_credentials() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, human_tok) = store
+        .issue_scoped_token("human", "owner", "owner-primary", 100)
+        .unwrap();
+    let (_, other_human_tok) = store
+        .issue_scoped_token("human", "owner", "owner-secondary", 100)
+        .unwrap();
+    let (_, agent_tok) = store
+        .issue_scoped_token("agent", "agent-1", "worker", 100)
+        .unwrap();
+
+    let state = AppState::new_with_config(store, postbox_server::ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let run_with_stdin = |args: &[&str], token: Option<&str>, stdin_data: &str| {
+        let mut cmd = Command::new(bin);
+        cmd.env_clear()
+            .args(["--server", &url])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(tok) = token {
+            cmd.env("POSTBOX_TOKEN", tok);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_data.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Agent token is rejected (403).
+    let agent_out = run_with_stdin(
+        &["password", "set", "--password-stdin"],
+        Some(&agent_tok),
+        "agent-try-secret\n",
+    );
+    assert!(
+        !agent_out.status.success(),
+        "agent token must fail password set"
+    );
+
+    // 2. Status reports configured=false before bootstrap.
+    let st_before_out = Command::new(bin)
+        .env_clear()
+        .env("POSTBOX_TOKEN", &human_tok)
+        .args(["--server", &url, "password", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        st_before_out.status.success(),
+        "password status failed: {}",
+        String::from_utf8_lossy(&st_before_out.stderr)
+    );
+    let st_before: serde_json::Value = serde_json::from_slice(&st_before_out.stdout).unwrap();
+    assert_eq!(st_before["configured"], false);
+
+    // 3. Too-short password is rejected before reaching server.
+    let short_out = run_with_stdin(
+        &["password", "set", "--password-stdin"],
+        Some(&human_tok),
+        "12345\n",
+    );
+    assert!(!short_out.status.success());
+
+    // 4. Non-TTY without --password-stdin fails cleanly.
+    let no_tty_out = run_with_stdin(&["password", "set"], Some(&human_tok), "some-secret\n");
+    assert!(!no_tty_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_tty_out.stderr).contains("--password-stdin"),
+        "stderr should point to --password-stdin: {}",
+        String::from_utf8_lossy(&no_tty_out.stderr)
+    );
+
+    // 5. Human token resolves from owner-credentials.json when credentials.json holds an agent token.
+    let cred_dir = TempDir::new("postbox-pw-creds");
+    std::fs::write(
+        cred_dir.path().join("credentials.json"),
+        serde_json::json!({
+            "server": url,
+            "token": agent_tok,
+            "scope": "agent"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cred_dir.path().join("owner-credentials.json"),
+        serde_json::json!({
+            "server": url,
+            "token": human_tok,
+            "scope": "human"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let pw = "hub-cli-bootstrap-secret-42";
+    let mut child = Command::new(bin)
+        .env_clear()
+        .args([
+            "--data-dir",
+            cred_dir.path().to_str().unwrap(),
+            "password",
+            "set",
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{pw}\r\n").as_bytes())
+        .unwrap();
+    let set_out = child.wait_with_output().unwrap();
+    let stdout_str = String::from_utf8_lossy(&set_out.stdout);
+    let stderr_str = String::from_utf8_lossy(&set_out.stderr);
+    assert!(
+        set_out.status.success(),
+        "password set via owner-credentials failed: stdout={stdout_str} stderr={stderr_str}"
+    );
+    assert!(!stdout_str.contains(pw), "stdout must never echo password");
+    assert!(!stderr_str.contains(pw), "stderr must never echo password");
+    let set_json: serde_json::Value = serde_json::from_str(&stdout_str).unwrap();
+    assert_eq!(set_json["ok"], true);
+    assert_eq!(set_json["configured"], true);
+    assert_eq!(set_json["revoked_sessions"], 1);
+
+    // 6. Other human session is revoked, and password login now succeeds over HTTP.
+    let other_status = Command::new(bin)
+        .env_clear()
+        .env("POSTBOX_TOKEN", &other_human_tok)
+        .args(["--server", &url, "password", "status"])
+        .output()
+        .unwrap();
+    assert!(!other_status.status.success());
+
+    let client = reqwest::Client::new();
+    let login_resp = client
+        .post(format!("{url}/api/auth/login"))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "password": pw }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), 200);
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cookie.contains("postbox_session="));
+
+    // 7. Second --password-stdin call against now-configured remote server fails cleanly.
+    let second_out = run_with_stdin(
+        &["password", "set", "--password-stdin"],
+        Some(&human_tok),
+        "another-secret-99\n",
+    );
+    assert!(
+        !second_out.status.success(),
+        "second --password-stdin on configured remote server must fail"
+    );
+
+    server.abort();
+}
+
+#[test]
+fn cli_password_set_local_db_and_revoke_sessions() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = TempDir::new("postbox-pw-local");
+    let db_path = dir.path().join("postbox.db");
+    let (h1_tok, h2_tok, agent_tok) = {
+        let mut store = Store::open(&db_path, Config::default()).unwrap();
+        let (_, h1) = store
+            .issue_scoped_token("human", "owner", "h1", 100)
+            .unwrap();
+        let (_, h2) = store
+            .issue_scoped_token("human", "owner", "h2", 100)
+            .unwrap();
+        let (_, ag) = store
+            .issue_scoped_token("agent", "worker", "ag", 100)
+            .unwrap();
+        (h1, h2, ag)
+    };
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let run_local = |extra: &[&str], stdin_data: &str| {
+        let mut child = Command::new(bin)
+            .env_clear()
+            .args([
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "password",
+                "set",
+                "--local-db",
+                "--password-stdin",
+            ])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_data.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Set password without --revoke-sessions.
+    let out1 = run_local(&[], "local-db-secret-99\n");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        out1.status.success(),
+        "local-db password set failed: stdout={stdout1} stderr={stderr1}"
+    );
+    assert!(!stdout1.contains("local-db-secret-99"));
+    assert!(!stderr1.contains("local-db-secret-99"));
+    let json1: serde_json::Value = serde_json::from_str(&stdout1).unwrap();
+    assert_eq!(json1["ok"], true);
+    assert_eq!(json1["mode"], "local_db");
+    assert_eq!(json1["configured"], true);
+    assert_eq!(json1["revoked_sessions"], 0);
+
+    {
+        let store = Store::open(&db_path, Config::default()).unwrap();
+        assert!(store.verify_admin_password("local-db-secret-99").unwrap());
+        assert!(!store.verify_admin_password("postbox").unwrap());
+        assert!(store.authenticate_scoped(&h1_tok).is_ok());
+        assert!(store.authenticate_scoped(&h2_tok).is_ok());
+        assert!(store.authenticate_scoped(&agent_tok).is_ok());
+    }
+
+    // 2. Update password with --revoke-sessions: revokes all human tokens, keeps agent token.
+    let out2 = run_local(&["--revoke-sessions"], "local-db-secret-100\n");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        out2.status.success(),
+        "local-db password set --revoke-sessions failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let json2: serde_json::Value = serde_json::from_str(&stdout2).unwrap();
+    assert_eq!(json2["ok"], true);
+    assert_eq!(json2["revoked_sessions"], 2);
+
+    {
+        let store = Store::open(&db_path, Config::default()).unwrap();
+        assert!(store.verify_admin_password("local-db-secret-100").unwrap());
+        assert!(!store.verify_admin_password("local-db-secret-99").unwrap());
+        assert!(store.authenticate_scoped(&h1_tok).is_err());
+        assert!(store.authenticate_scoped(&h2_tok).is_err());
+        assert!(store.authenticate_scoped(&agent_tok).is_ok());
+    }
+}

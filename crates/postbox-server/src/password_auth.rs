@@ -423,8 +423,30 @@ struct LoginBody {
 
 #[derive(Deserialize)]
 struct ChangePasswordBody {
-    current_password: String,
+    #[serde(default)]
+    current_password: Option<String>,
     new_password: String,
+}
+
+/// Closed password update mode for `POST /api/auth/password`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordChangeMode {
+    /// Hub mode with neither a stored PBKDF2 hash nor `POSTBOX_ADMIN_PASSWORD`.
+    InitialSetup,
+    /// Configured password (stored PBKDF2 hash, `POSTBOX_ADMIN_PASSWORD`, or Local-mode default).
+    Rotate,
+}
+
+fn resolve_password_change_mode(
+    mode: crate::ServerMode,
+    has_stored_hash: bool,
+    has_env_password: bool,
+) -> PasswordChangeMode {
+    if mode == crate::ServerMode::Hub && !has_stored_hash && !has_env_password {
+        PasswordChangeMode::InitialSetup
+    } else {
+        PasswordChangeMode::Rotate
+    }
 }
 
 #[derive(Deserialize)]
@@ -657,7 +679,8 @@ async fn logout(
     resp
 }
 
-/// `GET /api/auth/password/status` (human-only): report whether the default password is still active.
+/// `GET /api/auth/password/status` (human-only): report whether an admin password is configured
+/// and whether the legacy default password is still active.
 async fn password_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -672,14 +695,18 @@ async fn password_status(
             .admin_password_status()
             .map_err(map_store_err)?
     };
+    let allow_default = state.mode == crate::ServerMode::Local;
+    let configured = !status.is_default_password || allow_default;
     Ok(Json(serde_json::json!({
+        "configured": configured,
         "is_default_password": status.is_default_password,
         "updated_at": status.updated_at,
     })))
 }
 
-/// `POST /api/auth/password` (human-only): verify current password, persist a new salted PBKDF2 hash,
-/// and revoke all other active human sessions for this principal.
+/// `POST /api/auth/password` (human-only): set the initial admin password in unconfigured Hub mode
+/// or rotate an existing password, persist a new salted PBKDF2 hash, and revoke all other active
+/// human sessions for this principal.
 async fn change_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -698,46 +725,74 @@ async fn change_password(
     };
 
     let allow_default = state.mode == crate::ServerMode::Local;
-    if stored_row.is_none() && env_admin_password().is_none() && !allow_default {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "admin password is not configured; set POSTBOX_ADMIN_PASSWORD or configure a password"
-                .into(),
-        ));
-    }
+    let change_mode = resolve_password_change_mode(
+        state.mode,
+        stored_row.is_some(),
+        env_admin_password().is_some(),
+    );
 
-    let _permit = state
-        .password_limiter
-        .acquire_hash_permit()
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "password verifier unavailable".into(),
-            )
-        })?;
+    let _permit = match change_mode {
+        PasswordChangeMode::InitialSetup => {
+            // Reject non-empty current_password so callers cannot confuse initial setup with rotation.
+            if body.current_password.as_deref().is_some_and(|s| !s.is_empty()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "no admin password is configured yet; omit current_password for initial setup"
+                        .into(),
+                ));
+            }
+            validate_new_password(&body.new_password).map_err(map_store_err)?;
+            state
+                .password_limiter
+                .acquire_hash_permit()
+                .await
+                .ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "password verifier unavailable".into(),
+                    )
+                })?
+        }
+        PasswordChangeMode::Rotate => {
+            let current = body
+                .current_password
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "current password is required".into()))?;
 
-    let current = body.current_password;
-    let verified_hash = stored_row.as_ref().map(|(h, _)| h.clone());
-    let current_ok = tokio::task::spawn_blocking(move || {
-        verify_password_against(verified_hash.as_deref(), &current, allow_default)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "password verification failed".into(),
-        )
-    })?;
+            let permit = state
+                .password_limiter
+                .acquire_hash_permit()
+                .await
+                .ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "password verifier unavailable".into(),
+                    )
+                })?;
 
-    if !current_ok {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "current password is incorrect".into(),
-        ));
-    }
+            let verified_hash = stored_row.as_ref().map(|(h, _)| h.clone());
+            let current_ok = tokio::task::spawn_blocking(move || {
+                verify_password_against(verified_hash.as_deref(), &current, allow_default)
+            })
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "password verification failed".into(),
+                )
+            })?;
 
-    validate_new_password(&body.new_password).map_err(map_store_err)?;
+            if !current_ok {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "current password is incorrect".into(),
+                ));
+            }
+
+            validate_new_password(&body.new_password).map_err(map_store_err)?;
+            permit
+        }
+    };
 
     let new_pw = body.new_password;
     let encoded_hash = tokio::task::spawn_blocking(move || hash_password(&new_pw))
@@ -780,6 +835,7 @@ async fn change_password(
 
     Ok(Json(serde_json::json!({
         "ok": true,
+        "configured": true,
         "is_default_password": false,
         "updated_at": updated_at,
         "revoked_sessions": revoked_sessions,

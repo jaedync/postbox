@@ -195,13 +195,12 @@
     .status-msg {
       margin: 0;
       min-height: 20px;
-      height: 20px;
       font-size: 13px;
       line-height: 20px;
       color: var(--danger);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: normal;
+      overflow-wrap: break-word;
+      text-wrap: balance;
       opacity: 1;
       transition: opacity 120ms ease;
     }
@@ -301,6 +300,14 @@
               setError("Invalid password.");
               input.select();
               input.focus();
+            } else if (res.status === 503) {
+              var serverErr =
+                res.data && typeof res.data.error === "string" ? res.data.error : "";
+              if (serverErr.indexOf("not configured") !== -1) {
+                setError("Admin password is not set. Run postbox password set.");
+              } else {
+                setError(serverErr || "Sign in is temporarily unavailable. Try again.");
+              }
             } else {
               setError((res.data && res.data.error) || "Sign in failed.");
             }

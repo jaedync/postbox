@@ -3,6 +3,7 @@
 mod client;
 mod commands;
 mod doctor;
+mod password;
 mod publish;
 mod watch;
 
@@ -22,6 +23,7 @@ use crate::client::{
     api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
+use crate::password::{PasswordCmd, run_password_cmd};
 use crate::publish::{PublishArgs, PublishKind, PublishOutput, run_check, run_publish};
 
 #[derive(Parser)]
@@ -134,6 +136,11 @@ enum Cmd {
     Token {
         #[command(subcommand)]
         action: TokenCmd,
+    },
+    /// Manage the admin password over HTTP (human-only) or directly in local SQLite.
+    Password {
+        #[command(subcommand)]
+        action: PasswordCmd,
     },
     /// List threads as JSON or run a thread command.
     ///
@@ -379,6 +386,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let explicit_data_dir = cli.data_dir.is_some();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     let sock_path = data_dir.join("local.sock");
     let server_url = resolve_server(cli.server.as_deref(), &data_dir);
@@ -481,6 +489,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Token { action } => {
             run_token_cmd(action, &data_dir, &server_url, bearer.as_deref()).await?;
+        }
+        Cmd::Password { action } => {
+            run_password_cmd(
+                action,
+                cli.server.as_deref(),
+                cli.token.as_deref(),
+                &data_dir,
+                explicit_data_dir,
+            )
+            .await?;
         }
         Cmd::Thread { list, action } => {
             // A blanket conflict with subcommands would also reject global flags here.

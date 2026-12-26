@@ -135,19 +135,25 @@ fn classify_reqwest_error(method: &str, url: &str, err: reqwest::Error) -> Reque
 pub struct SavedCredentials {
     pub server: String,
     pub token: String,
+    pub scope: Option<String>,
 }
 
 pub fn credentials_path(data_dir: &Path) -> PathBuf {
     data_dir.join("credentials.json")
 }
 
-pub fn load_credentials(data_dir: &Path) -> Option<SavedCredentials> {
-    let raw = std::fs::read_to_string(credentials_path(data_dir)).ok()?;
+pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
+    let raw = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     Some(SavedCredentials {
         server: val.get("server")?.as_str()?.to_string(),
         token: val.get("token")?.as_str()?.to_string(),
+        scope: val.get("scope").and_then(|v| v.as_str()).map(str::to_string),
     })
+}
+
+pub fn load_credentials(data_dir: &Path) -> Option<SavedCredentials> {
+    load_credentials_file(&credentials_path(data_dir))
 }
 
 pub fn save_credentials(

@@ -649,3 +649,446 @@ async fn pb_fv03_concurrent_password_rotations_cas_rejects_stale_second() {
     .await;
     assert_eq!(stale_st, StatusCode::UNAUTHORIZED);
 }
+
+/// Hub initial password bootstrap:
+/// - `POST /api/auth/login` stays fail-closed (503) in Hub mode until configured (PB-BV02).
+/// - Only `Principal::Human` may set the initial password via `POST /api/auth/password`.
+/// - Once configured, `POST /api/auth/password` requires `current_password` (401 when missing).
+#[tokio::test]
+async fn hub_unconfigured_initial_password_setup_and_security_boundaries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("hub-bootstrap.db");
+    let mut store = Store::open(&db_path, Config::default()).expect("open store");
+    let now = now_secs();
+
+    let (_h1_rec, h1_tok) = store
+        .issue_scoped_token("human", "owner", "owner-primary", now)
+        .expect("issue h1");
+    let (_h2_rec, h2_tok) = store
+        .issue_scoped_token("human", "owner", "owner-secondary", now)
+        .expect("issue h2");
+    let (_a_rec, agent_tok) = store
+        .issue_scoped_token("agent", "agent-1", "agent", now)
+        .expect("issue agent");
+    let (_r_rec, read_tok) = store
+        .issue_scoped_token("read", "reader-1", "read", now)
+        .expect("issue read");
+    let (_k_rec, keep_tok) = store
+        .issue_scoped_token("keep", "keeper-1", "keep", now)
+        .expect("issue keep");
+    let (_rel_rec, relay_tok) = store
+        .issue_scoped_token("relay", "m2", "relay", now)
+        .expect("issue relay");
+
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(state);
+
+    // 1. PB-BV02 stays intact: unconfigured Hub rejects password login with 503.
+    let (login_503, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "password": "postbox" })),
+    )
+    .await;
+    assert_eq!(login_503, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 2. Status reports configured=false in unconfigured Hub mode.
+    let (st_status, status_before) = send_json(
+        &app,
+        "GET",
+        "/api/auth/password/status",
+        Some(&h1_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(status_before["configured"], false);
+    assert_eq!(status_before["is_default_password"], true);
+    assert!(status_before["updated_at"].is_null());
+
+    // 3. Unauthenticated and non-human tokens cannot bootstrap the password.
+    let (st_unauth, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        None,
+        Some(serde_json::json!({ "new_password": "unauth-attempt-pw" })),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    for (label, tok) in [
+        ("agent", &agent_tok),
+        ("read", &read_tok),
+        ("keep", &keep_tok),
+        ("relay", &relay_tok),
+    ] {
+        let (st, body) = send_json(
+            &app,
+            "POST",
+            "/api/auth/password",
+            Some(tok),
+            Some(serde_json::json!({ "new_password": "non-human-attempt-pw" })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} token must receive 403 on initial password setup, got {st}: {body}"
+        );
+    }
+
+    // 4. Supplying a non-empty current_password before any password exists returns 400.
+    let (st_confused, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&h1_tok),
+        Some(serde_json::json!({
+            "current_password": "postbox",
+            "new_password": "hub-initial-secret-1",
+        })),
+    )
+    .await;
+    assert_eq!(st_confused, StatusCode::BAD_REQUEST);
+
+    // 5. Short new_password is rejected with 400.
+    let (st_short, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&h1_tok),
+        Some(serde_json::json!({ "new_password": "12345" })),
+    )
+    .await;
+    assert_eq!(st_short, StatusCode::BAD_REQUEST);
+
+    // 6. Authenticated human sets initial password without current_password.
+    let (st_set, set_body) = send_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&h1_tok),
+        Some(serde_json::json!({ "new_password": "hub-initial-secret-1" })),
+    )
+    .await;
+    assert_eq!(
+        st_set,
+        StatusCode::OK,
+        "human initial password setup must succeed: {set_body}"
+    );
+    assert_eq!(set_body["ok"], true);
+    assert_eq!(set_body["configured"], true);
+    assert_eq!(set_body["is_default_password"], false);
+    assert_eq!(set_body["revoked_sessions"], 1);
+    assert!(set_body["updated_at"].as_u64().is_some());
+
+    // 7. Other human session is revoked; caller human and agent stay active.
+    let (st_h2, _) = send_json(
+        &app,
+        "GET",
+        "/api/auth/password/status",
+        Some(&h2_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_h2, StatusCode::UNAUTHORIZED);
+
+    let (st_status_after, status_after) = send_json(
+        &app,
+        "GET",
+        "/api/auth/password/status",
+        Some(&h1_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_status_after, StatusCode::OK);
+    assert_eq!(status_after["configured"], true);
+    assert_eq!(status_after["is_default_password"], false);
+    assert!(status_after["updated_at"].as_u64().is_some());
+
+    let (st_agent_ok, _) = send_json(&app, "GET", "/api/threads", Some(&agent_tok), None).await;
+    assert_eq!(st_agent_ok, StatusCode::OK);
+
+    // 8. Browser password login now succeeds and sets postbox_session HttpOnly cookie.
+    let login_req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({ "password": "hub-initial-secret-1" }).to_string(),
+        ))
+        .expect("build login request");
+    let login_resp = app.clone().oneshot(login_req).await.expect("login oneshot");
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let set_cookie = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("login must set postbox_session cookie");
+    assert!(set_cookie.contains("postbox_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+
+    // Legacy "postbox" password still fails (401).
+    let (st_legacy, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(serde_json::json!({ "password": "postbox" })),
+    )
+    .await;
+    assert_eq!(st_legacy, StatusCode::UNAUTHORIZED);
+
+    // 9. Subsequent POST /api/auth/password without current_password fails closed (401).
+    let (st_missing_cur, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&h1_tok),
+        Some(serde_json::json!({ "new_password": "bypass-attempt-pw" })),
+    )
+    .await;
+    assert_eq!(st_missing_cur, StatusCode::UNAUTHORIZED);
+
+    // Rotation with current_password succeeds.
+    let (st_rot, _) = send_json(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(&h1_tok),
+        Some(serde_json::json!({
+            "current_password": "hub-initial-secret-1",
+            "new_password": "hub-rotated-secret-2",
+        })),
+    )
+    .await;
+    assert_eq!(st_rot, StatusCode::OK);
+
+    // 10. Local mode remains configured via default "postbox" and rejects missing current_password.
+    let mut local_store = Store::open_in_memory(Config::default()).expect("open local store");
+    let (_, local_human) = local_store
+        .issue_scoped_token("human", "owner", "local-owner", now)
+        .expect("issue local human");
+    let local_app = router(AppState::new_with_config(
+        local_store,
+        ServerMode::Local,
+        None,
+    ));
+    let (st_local_status, local_status) = send_json(
+        &local_app,
+        "GET",
+        "/api/auth/password/status",
+        Some(&local_human),
+        None,
+    )
+    .await;
+    assert_eq!(st_local_status, StatusCode::OK);
+    assert_eq!(local_status["configured"], true);
+    assert_eq!(local_status["is_default_password"], true);
+
+    let (st_local_no_cur, _) = send_json(
+        &local_app,
+        "POST",
+        "/api/auth/password",
+        Some(&local_human),
+        Some(serde_json::json!({ "new_password": "local-new-secret" })),
+    )
+    .await;
+    assert_eq!(st_local_no_cur, StatusCode::UNAUTHORIZED);
+}
+
+/// PB-FV03 on initial Hub setup:
+/// - Two concurrent initial setups from the same human token race via CAS: winner gets 200,
+///   loser gets 409 Conflict without overwriting the winning hash.
+/// - A human token revoked while initial setup PBKDF2 runs is rejected with 401 and leaves
+///   the Hub unconfigured.
+#[tokio::test]
+async fn pb_fv03_concurrent_initial_password_setup_cas_and_revocation() {
+    // Part A: Concurrent initial setup CAS race on same human token.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("fv03-init-cas.db");
+        let mut store = Store::open(&db_path, Config::default()).expect("open store");
+        let now = now_secs();
+        let (_th1_rec, th1_tok) = store
+            .issue_scoped_token("human", "owner", "owner-primary", now)
+            .expect("issue th1");
+
+        let state = AppState::new_with_config(store, ServerMode::Hub, None);
+        let app = router(state.clone());
+
+        let (warm_st, _) = send_json(
+            &app,
+            "GET",
+            "/api/auth/password/status",
+            Some(&th1_tok),
+            None,
+        )
+        .await;
+        assert_eq!(warm_st, StatusCode::OK);
+
+        let total_permits = state.password_limiter.available_hash_permits();
+        let held_permits = acquire_n_hash_permits(&state, total_permits - 1).await;
+
+        let app_1 = app.clone();
+        let tok_1 = th1_tok.clone();
+        let setup1 = tokio::spawn(async move {
+            send_json(
+                &app_1,
+                "POST",
+                "/api/auth/password",
+                Some(&tok_1),
+                Some(serde_json::json!({ "new_password": "winner-initial-pw" })),
+            )
+            .await
+        });
+
+        while state.password_limiter.available_hash_permits() > 0 && !setup1.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !setup1.is_finished(),
+            "setup1 must acquire the PBKDF2 permit instead of exiting early"
+        );
+
+        let app_2 = app.clone();
+        let tok_2 = th1_tok.clone();
+        let setup2 = tokio::spawn(async move {
+            send_json(
+                &app_2,
+                "POST",
+                "/api/auth/password",
+                Some(&tok_2),
+                Some(serde_json::json!({ "new_password": "loser-initial-pw" })),
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(!setup1.is_finished());
+        assert!(!setup2.is_finished());
+
+        let (st1, body1) = setup1.await.expect("join setup1");
+        assert_eq!(st1, StatusCode::OK, "setup1 failed: {body1}");
+
+        drop(held_permits);
+
+        let (st2, body2) = setup2.await.expect("join setup2");
+        assert_eq!(
+            st2,
+            StatusCode::CONFLICT,
+            "PB-FV03: concurrent initial setup loser must get 409 Conflict, got {st2}: {body2}"
+        );
+
+        let (win_st, _) = send_json(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(serde_json::json!({ "password": "winner-initial-pw" })),
+        )
+        .await;
+        assert_eq!(win_st, StatusCode::OK);
+
+        let (lose_st, _) = send_json(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(serde_json::json!({ "password": "loser-initial-pw" })),
+        )
+        .await;
+        assert_eq!(lose_st, StatusCode::UNAUTHORIZED);
+    }
+
+    // Part B: Revoked human token during initial setup PBKDF2 fails with 401.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("fv03-init-revoke.db");
+        let mut store = Store::open(&db_path, Config::default()).expect("open store");
+        let now = now_secs();
+        let (_th1_rec, th1_tok) = store
+            .issue_scoped_token("human", "owner", "owner-primary", now)
+            .expect("issue th1");
+        let (th2_rec, th2_tok) = store
+            .issue_scoped_token("human", "owner", "revoked-session", now)
+            .expect("issue th2");
+
+        let state = AppState::new_with_config(store, ServerMode::Hub, None);
+        let app = router(state.clone());
+
+        let (warm_st, _) = send_json(
+            &app,
+            "GET",
+            "/api/auth/password/status",
+            Some(&th2_tok),
+            None,
+        )
+        .await;
+        assert_eq!(warm_st, StatusCode::OK);
+
+        let total_permits = state.password_limiter.available_hash_permits();
+        let held_permits = acquire_n_hash_permits(&state, total_permits).await;
+
+        let app_setup = app.clone();
+        let th2_c = th2_tok.clone();
+        let setup_task = tokio::spawn(async move {
+            send_json(
+                &app_setup,
+                "POST",
+                "/api/auth/password",
+                Some(&th2_c),
+                Some(serde_json::json!({ "new_password": "revoked-initial-pw" })),
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(!setup_task.is_finished());
+
+        let (rev_st, _) = send_json(
+            &app,
+            "DELETE",
+            &format!("/api/tokens/{}", th2_rec.id),
+            Some(&th1_tok),
+            None,
+        )
+        .await;
+        assert_eq!(rev_st, StatusCode::OK);
+
+        drop(held_permits);
+
+        let (setup_st, setup_body) = setup_task.await.expect("join revoked setup");
+        assert_eq!(
+            setup_st,
+            StatusCode::UNAUTHORIZED,
+            "PB-FV03: revoked human token must not set initial password: {setup_body}"
+        );
+
+        let (status_st, status_body) = send_json(
+            &app,
+            "GET",
+            "/api/auth/password/status",
+            Some(&th1_tok),
+            None,
+        )
+        .await;
+        assert_eq!(status_st, StatusCode::OK);
+        assert_eq!(status_body["configured"], false);
+
+        let (login_st, _) = send_json(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(serde_json::json!({ "password": "revoked-initial-pw" })),
+        )
+        .await;
+        assert_eq!(login_st, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
