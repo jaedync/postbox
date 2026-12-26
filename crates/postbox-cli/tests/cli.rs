@@ -1712,6 +1712,7 @@ fn cli_password_set_local_db_and_revoke_sessions() {
     assert_eq!(json1["mode"], "local_db");
     assert_eq!(json1["configured"], true);
     assert_eq!(json1["revoked_sessions"], 0);
+    assert_eq!(json1["restart_required"], false);
 
     {
         let store = Store::open(&db_path, Config::default()).unwrap();
@@ -1722,17 +1723,22 @@ fn cli_password_set_local_db_and_revoke_sessions() {
         assert!(store.authenticate_scoped(&agent_tok).is_ok());
     }
 
-    // 2. Update password with --revoke-sessions: revokes all human tokens, keeps agent token.
+    // 2. Update password with --revoke-sessions: atomically revokes human tokens, emits restart_required and warning.
     let out2 = run_local(&["--revoke-sessions"], "local-db-secret-100\n");
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(
         out2.status.success(),
-        "local-db password set --revoke-sessions failed: {}",
-        String::from_utf8_lossy(&out2.stderr)
+        "local-db password set --revoke-sessions failed: {stderr2}"
+    );
+    assert!(
+        stderr2.contains("Restart the Postbox server"),
+        "expected restart warning on stderr, got: {stderr2}"
     );
     let json2: serde_json::Value = serde_json::from_str(&stdout2).unwrap();
     assert_eq!(json2["ok"], true);
     assert_eq!(json2["revoked_sessions"], 2);
+    assert_eq!(json2["restart_required"], true);
 
     {
         let store = Store::open(&db_path, Config::default()).unwrap();
@@ -1741,5 +1747,157 @@ fn cli_password_set_local_db_and_revoke_sessions() {
         assert!(store.authenticate_scoped(&h1_tok).is_err());
         assert!(store.authenticate_scoped(&h2_tok).is_err());
         assert!(store.authenticate_scoped(&agent_tok).is_ok());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_password_set_tty_sigint_and_eof_restore_terminal_echo() {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    use std::process::Stdio;
+
+    use rustix::process::{kill_process, Pid, Signal};
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    use rustix::termios::{tcgetattr, LocalModes};
+
+    let open_pty_pair = || {
+        let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .expect("openpt");
+        grantpt(&master_fd).expect("grantpt");
+        unlockpt(&master_fd).expect("unlockpt");
+        let slave_name = ptsname(&master_fd, Vec::new()).expect("ptsname");
+        let slave_path = std::ffi::OsStr::from_bytes(slave_name.as_bytes());
+        let slave_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_path)
+            .expect("open pty slave");
+        let master_file = std::fs::File::from(master_fd);
+        (master_file, slave_file)
+    };
+
+    use std::os::unix::ffi::OsStrExt;
+
+    let read_until_prompt = |master: &mut std::fs::File, needle: &str| {
+        let mut collected = String::new();
+        let mut buf = [0u8; 256];
+        while !collected.contains(needle) {
+            let n = master.read(&mut buf).expect("read pty master");
+            assert!(n > 0, "PTY closed before `{needle}`, got: {collected:?}");
+            collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        collected
+    };
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-pw-tty");
+
+    // 1. SIGINT during interactive hidden prompt must restore ECHO and exit 130.
+    {
+        let (mut master, slave) = open_pty_pair();
+        assert!(
+            tcgetattr(master.as_fd())
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO),
+            "PTY must start with ECHO enabled"
+        );
+        let slave_out = slave.try_clone().unwrap();
+        let slave_err = slave.try_clone().unwrap();
+        let mut child = Command::new(bin)
+            .env_clear()
+            .args([
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "password",
+                "set",
+                "--local-db",
+            ])
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err))
+            .spawn()
+            .unwrap();
+
+        read_until_prompt(&mut master, "New password: ");
+        assert!(
+            !tcgetattr(master.as_fd())
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO),
+            "ECHO must be disabled while prompt is active"
+        );
+
+        let child_pid = Pid::from_raw(child.id() as i32).expect("valid child pid");
+        kill_process(child_pid, Signal::INT).expect("send SIGINT");
+        let status = child.wait().expect("wait child");
+        assert_eq!(status.code(), Some(130), "SIGINT must exit with code 130");
+        assert!(
+            tcgetattr(master.as_fd())
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO),
+            "H1 regression: ECHO must be restored on TTY after SIGINT"
+        );
+    }
+
+    // 2. Ctrl-D (EOF) during interactive hidden prompt must abort cleanly and restore ECHO.
+    {
+        let (mut master, slave) = open_pty_pair();
+        let slave_out = slave.try_clone().unwrap();
+        let slave_err = slave.try_clone().unwrap();
+        let mut child = Command::new(bin)
+            .env_clear()
+            .args([
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "password",
+                "set",
+                "--local-db",
+            ])
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err))
+            .spawn()
+            .unwrap();
+
+        read_until_prompt(&mut master, "New password: ");
+        assert!(
+            !tcgetattr(master.as_fd())
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO),
+            "ECHO must be disabled while prompt is active"
+        );
+
+        master.write_all(&[0x04]).expect("send Ctrl-D");
+        master.flush().expect("flush Ctrl-D");
+        let status = child.wait().expect("wait child");
+        assert!(!status.success(), "Ctrl-D EOF must exit non-zero");
+
+        let mut tail = String::new();
+        let mut buf = [0u8; 512];
+        while let Ok(n) = master.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if tail.contains("EOF") {
+                break;
+            }
+        }
+        assert!(
+            tail.contains("aborted (EOF)"),
+            "expected explicit EOF abort message, got: {tail:?}"
+        );
+        assert!(
+            tcgetattr(master.as_fd())
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO),
+            "ECHO must be restored on TTY after Ctrl-D EOF"
+        );
     }
 }

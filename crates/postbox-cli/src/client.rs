@@ -145,10 +145,20 @@ pub fn credentials_path(data_dir: &Path) -> PathBuf {
 pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
+    let server = val.get("server")?.as_str()?.trim();
+    let token = val.get("token")?.as_str()?.trim();
+    if server.is_empty() || token.is_empty() {
+        return None;
+    }
     Some(SavedCredentials {
-        server: val.get("server")?.as_str()?.to_string(),
-        token: val.get("token")?.as_str()?.to_string(),
-        scope: val.get("scope").and_then(|v| v.as_str()).map(str::to_string),
+        server: server.to_string(),
+        token: token.to_string(),
+        scope: val
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     })
 }
 

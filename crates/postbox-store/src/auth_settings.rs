@@ -341,6 +341,53 @@ impl Store {
         Ok(now)
     }
 
+    /// Atomically store `admin_password_hash` and optionally revoke all active human tokens
+    /// inside one `IMMEDIATE` SQLite transaction (used by `postbox password set --local-db`).
+    pub fn store_password_hash_local_atomic(
+        &mut self,
+        encoded_hash: &str,
+        revoke_human_sessions: bool,
+        now: u64,
+    ) -> Result<(u64, usize), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO auth_settings(key, value, updated_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value,
+               updated_at = excluded.updated_at",
+            params![ADMIN_PASSWORD_HASH_KEY, encoded_hash, now as i64],
+        )?;
+        let (changed, revoked_ids) = if revoke_human_sessions {
+            let revoked_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM tokens
+                     WHERE (scope = 'human' OR via = 'human')
+                       AND revoked_at IS NULL",
+                )?;
+                let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            };
+            let changed = tx.execute(
+                "UPDATE tokens
+                 SET revoked_at = ?1
+                 WHERE (scope = 'human' OR via = 'human')
+                   AND revoked_at IS NULL",
+                params![now as i64],
+            )?;
+            (changed, revoked_ids)
+        } else {
+            (0, Vec::new())
+        };
+        tx.commit()?;
+        if changed > 0 {
+            self.notify_token_revoked(&revoked_ids);
+        }
+        Ok((now, changed))
+    }
+
     /// Atomically re-verify caller human token non-revocation and expected `admin_password_hash`
     /// CAS inside a single `IMMEDIATE` SQLite transaction, store the new password hash, and revoke
     /// all other active human tokens.
@@ -596,5 +643,41 @@ mod tests {
         assert!(store.authenticate_scoped(&h3_tok).is_err());
         assert!(store.authenticate_scoped(&a1_tok).is_ok());
         let _ = h1_rec;
+    }
+
+    #[test]
+    fn store_password_hash_local_atomic_updates_hash_and_revokes_in_one_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("local_atomic.db");
+        let mut store = Store::open(&db, Config::default()).unwrap();
+
+        let (_, h1_tok) = store
+            .issue_scoped_token("human", "owner", "h1", 100)
+            .unwrap();
+        let (_, h2_tok) = store
+            .issue_scoped_token("human", "owner", "h2", 100)
+            .unwrap();
+        let (_, a1_tok) = store
+            .issue_scoped_token("agent", "agent-1", "agent", 100)
+            .unwrap();
+
+        let h1 = hash_password("local-first-pw").unwrap();
+        let (ts1, rev1) = store
+            .store_password_hash_local_atomic(&h1, false, 200)
+            .unwrap();
+        assert_eq!((ts1, rev1), (200, 0));
+        assert!(store.verify_admin_password("local-first-pw").unwrap());
+        assert!(store.authenticate_scoped(&h1_tok).is_ok());
+        assert!(store.authenticate_scoped(&h2_tok).is_ok());
+
+        let h2 = hash_password("local-second-pw").unwrap();
+        let (ts2, rev2) = store
+            .store_password_hash_local_atomic(&h2, true, 201)
+            .unwrap();
+        assert_eq!((ts2, rev2), (201, 2));
+        assert!(store.verify_admin_password("local-second-pw").unwrap());
+        assert!(store.authenticate_scoped(&h1_tok).is_err());
+        assert!(store.authenticate_scoped(&h2_tok).is_err());
+        assert!(store.authenticate_scoped(&a1_tok).is_ok());
     }
 }

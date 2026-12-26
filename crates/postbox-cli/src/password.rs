@@ -1,21 +1,26 @@
 //! CLI admin password management: `postbox password set` and `postbox password status`.
 //!
 //! Passwords are never accepted as command-line arguments. Input is read either from an
-//! interactive terminal with echo disabled (via `rustix::termios`) or from a single line
-//! on standard input with `--password-stdin`.
+//! interactive Unix terminal with echo disabled (via `rustix::termios` and signal-safe
+//! restoration) or from a bounded single line on standard input with `--password-stdin`.
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use postbox_core::Config;
 use postbox_server::now_secs;
-use postbox_store::auth_settings::{hash_password, validate_new_password};
+use postbox_store::auth_settings::{
+    hash_password, validate_new_password, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
+};
 use postbox_store::Store;
 
 use crate::client::{
     api_json, load_credentials, load_credentials_file, SavedCredentials, DEFAULT_SERVER_URL,
 };
+
+/// Upper bound for `--password-stdin` reads so an unbounded stream cannot exhaust memory.
+const MAX_STDIN_PASSWORD_BYTES: u64 = (MAX_PASSWORD_LEN as u64) + 64;
 
 #[derive(Subcommand)]
 pub enum PasswordCmd {
@@ -75,16 +80,34 @@ fn xdg_config_postbox_dir(env_lookup: &impl Fn(&str) -> Option<String>) -> Optio
 }
 
 fn is_human_creds(creds: &SavedCredentials) -> bool {
-    creds
-        .scope
-        .as_deref()
-        .is_none_or(|scope| scope.eq_ignore_ascii_case("human"))
+    !creds.token.trim().is_empty()
+        && creds
+            .scope
+            .as_deref()
+            .is_none_or(|scope| scope.eq_ignore_ascii_case("human"))
+}
+
+/// Compare two server URLs after scheme/host/default-port/trailing-slash normalization.
+fn servers_match(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| -> Option<(String, String, Option<u16>, String)> {
+        let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let port = parsed.port_or_known_default();
+        let path = parsed.path().trim_end_matches('/').to_string();
+        Some((scheme, host, port, path))
+    };
+    match (norm(a), norm(b)) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    }
 }
 
 /// Resolve the server URL and bearer token for human-only password commands.
 ///
-/// Explicit `--token` and `POSTBOX_TOKEN` always take precedence. Otherwise, a human-scoped
-/// `credentials.json` or `owner-credentials.json` is preferred over an agent `credentials.json`.
+/// Explicit `--token` and `POSTBOX_TOKEN` always take precedence. When an explicit server URL is
+/// configured without an explicit token, saved credentials are auto-loaded only if their saved
+/// server URL matches that target server so tokens never leak across servers.
 pub fn resolve_human_credentials(
     server_flag: Option<&str>,
     token_flag: Option<&str>,
@@ -133,14 +156,22 @@ fn resolve_human_credentials_from(
         return (server.trim_end_matches('/').to_string(), Some(tok));
     }
 
+    let matches_target = |creds: &SavedCredentials| -> bool {
+        explicit_server
+            .as_deref()
+            .is_none_or(|target| servers_match(&creds.server, target))
+    };
+
     let mut chosen: Option<SavedCredentials> = None;
     if let Some(ref creds) = primary_creds
+        && matches_target(creds)
         && is_human_creds(creds)
     {
         chosen = Some(creds.clone());
     }
     if chosen.is_none()
         && let Some(owner) = data_dir_owner
+        && matches_target(&owner)
         && is_human_creds(&owner)
     {
         chosen = Some(owner);
@@ -151,6 +182,7 @@ fn resolve_human_credentials_from(
     {
         for name in ["owner-credentials.json", "credentials.json"] {
             if let Some(candidate) = load_credentials_file(&cfg_dir.join(name))
+                && matches_target(&candidate)
                 && is_human_creds(&candidate)
             {
                 chosen = Some(candidate);
@@ -158,9 +190,12 @@ fn resolve_human_credentials_from(
             }
         }
     }
-    // Keep non-human credentials as last resort so the server returns a clear 403 error.
-    if chosen.is_none() {
-        chosen = primary_creds;
+    // Keep non-human credentials for the matching server so the server returns a clear 403 error.
+    if chosen.is_none()
+        && let Some(creds) = primary_creds
+        && matches_target(&creds)
+    {
+        chosen = Some(creds);
     }
 
     let server = explicit_server
@@ -170,110 +205,185 @@ fn resolve_human_credentials_from(
     (server.trim_end_matches('/').to_string(), token)
 }
 
-/// Strip a single trailing `\r\n` or `\n` from one password line without altering spaces.
-fn parse_single_password_line(mut reader: impl BufRead) -> Result<String, String> {
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
+/// Read one bounded password line from stdin, stripping only a single trailing `\r\n` or `\n`.
+fn parse_single_password_line(reader: impl Read) -> Result<String, String> {
+    let mut raw = Vec::new();
+    reader
+        .take(MAX_STDIN_PASSWORD_BYTES)
+        .read_to_end(&mut raw)
         .map_err(|e| format!("failed to read password from stdin: {e}"))?;
-    if n == 0 {
+    if raw.is_empty() {
         return Err("password input is empty".into());
     }
-    if line.ends_with('\n') {
-        line.pop();
-        if line.ends_with('\r') {
-            line.pop();
-        }
+    let (first_line, rest) = match raw.iter().position(|&b| b == b'\n') {
+        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+        None => (raw.as_slice(), &[][..]),
+    };
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    if first_line.len() > MAX_PASSWORD_LEN {
+        return Err(format!(
+            "password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} bytes"
+        ));
     }
-    let mut extra = String::new();
-    while reader
-        .read_line(&mut extra)
-        .map_err(|e| format!("failed to read password from stdin: {e}"))?
-        > 0
-    {
-        if !extra.trim().is_empty() {
-            return Err("expected a single password line on stdin".into());
-        }
-        extra.clear();
+    if rest.iter().any(|b| !b.is_ascii_whitespace()) {
+        return Err("expected a single password line on stdin".into());
     }
+    let line = std::str::from_utf8(first_line)
+        .map_err(|_| "password input must be valid UTF-8".to_string())?
+        .to_string();
     validate_new_password(&line).map_err(|e| e.to_string())?;
     Ok(line)
 }
 
+/// Read one line from a TTY stream with bounded memory; returns `Ok(None)` on immediate EOF (Ctrl-D).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_bounded_tty_line(mut reader: impl BufRead) -> Result<Option<String>, String> {
+    let mut buf = Vec::with_capacity(64);
+    let mut total_line_bytes = 0usize;
+    let cap = MAX_PASSWORD_LEN + 4;
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("failed to read password: {e}"))?;
+        if available.is_empty() {
+            if total_line_bytes == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let (consume, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let chunk = &available[..consume];
+        total_line_bytes = total_line_bytes.saturating_add(chunk.len());
+        if buf.len() < cap {
+            let take_n = (cap - buf.len()).min(chunk.len());
+            buf.extend_from_slice(&chunk[..take_n]);
+        }
+        reader.consume(consume);
+        if found_nl {
+            break;
+        }
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    let text =
+        String::from_utf8(buf).map_err(|_| "password input must be valid UTF-8".to_string())?;
+    Ok(Some(text))
+}
+
 #[cfg(unix)]
-struct TerminalEchoGuard<'a> {
-    fd: std::os::fd::BorrowedFd<'a>,
+struct TerminalEchoGuard {
     original: rustix::termios::Termios,
 }
 
 #[cfg(unix)]
-impl<'a> TerminalEchoGuard<'a> {
-    fn disable(stdin: &'a io::Stdin) -> Result<Self, String> {
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, String> {
         use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
         use std::os::fd::AsFd;
 
+        let stdin = io::stdin();
         let fd = stdin.as_fd();
         let original = tcgetattr(fd).map_err(|e| format!("failed to read terminal mode: {e}"))?;
         let mut hidden = original.clone();
         hidden.local_modes.remove(LocalModes::ECHO);
         tcsetattr(fd, OptionalActions::Now, &hidden)
             .map_err(|e| format!("failed to disable terminal echo: {e}"))?;
-        Ok(Self { fd, original })
+        Ok(Self { original })
     }
 }
 
 #[cfg(unix)]
-impl Drop for TerminalEchoGuard<'_> {
+impl Drop for TerminalEchoGuard {
     fn drop(&mut self) {
+        use std::os::fd::AsFd;
+        let stdin = io::stdin();
         let _ = rustix::termios::tcsetattr(
-            self.fd,
+            stdin.as_fd(),
             rustix::termios::OptionalActions::Now,
             &self.original,
         );
     }
 }
 
-fn prompt_secret_tty(prompt: &str) -> Result<String, String> {
-    let stdin = io::stdin();
-    if !stdin.is_terminal() {
+#[cfg(unix)]
+async fn prompt_secret_tty(prompt: &str) -> Result<String, String> {
+    use std::io::{IsTerminal, Write};
+    use tokio::signal::unix::{signal, SignalKind};
+
+    if !io::stdin().is_terminal() {
         return Err(
             "interactive terminal required; pipe a single-line password with --password-stdin"
                 .into(),
         );
     }
 
-    let mut stderr = io::stderr();
-    write!(stderr, "{prompt}").map_err(|e| format!("failed to write prompt: {e}"))?;
-    stderr
-        .flush()
-        .map_err(|e| format!("failed to flush prompt: {e}"))?;
+    // Install SIGINT and SIGTERM handlers before turning off ECHO so Ctrl-C always restores
+    // terminal modes instead of terminating the process with `-echo` left stuck on the TTY.
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|e| format!("failed to register SIGINT handler: {e}"))?;
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|e| format!("failed to register SIGTERM handler: {e}"))?;
 
-    let mut line = String::new();
+    let guard = TerminalEchoGuard::disable()?;
     {
-        #[cfg(unix)]
-        let _guard = TerminalEchoGuard::disable(&stdin)?;
-        stdin
-            .read_line(&mut line)
-            .map_err(|e| format!("failed to read password: {e}"))?;
+        let mut stderr = io::stderr();
+        write!(stderr, "{prompt}").map_err(|e| format!("failed to write prompt: {e}"))?;
+        stderr
+            .flush()
+            .map_err(|e| format!("failed to flush prompt: {e}"))?;
     }
-    let _ = writeln!(stderr);
 
-    if line.ends_with('\n') {
-        line.pop();
-        if line.ends_with('\r') {
-            line.pop();
+    let read_task = tokio::task::spawn_blocking(|| {
+        let stdin = io::stdin();
+        read_bounded_tty_line(stdin.lock())
+    });
+
+    tokio::select! {
+        res = read_task => {
+            drop(guard);
+            let _ = writeln!(io::stderr());
+            let maybe_line = res.map_err(|_| "password input task failed".to_string())??;
+            maybe_line.ok_or_else(|| "password input aborted (EOF)".to_string())
+        }
+        _ = sigint.recv() => {
+            drop(guard);
+            let mut stderr = io::stderr();
+            let _ = writeln!(stderr, "\npassword input cancelled");
+            let _ = stderr.flush();
+            std::process::exit(130);
+        }
+        _ = sigterm.recv() => {
+            drop(guard);
+            let mut stderr = io::stderr();
+            let _ = writeln!(stderr, "\npassword input cancelled");
+            let _ = stderr.flush();
+            std::process::exit(143);
         }
     }
-    Ok(line)
 }
 
-fn read_confirmed_new_password(source: PasswordInputSource) -> Result<String, String> {
+#[cfg(not(unix))]
+async fn prompt_secret_tty(_prompt: &str) -> Result<String, String> {
+    Err(
+        "interactive hidden password prompts require Unix termios; pipe a single-line password with --password-stdin"
+            .into(),
+    )
+}
+
+async fn read_confirmed_new_password(source: PasswordInputSource) -> Result<String, String> {
     match source {
         PasswordInputSource::Stdin => parse_single_password_line(io::stdin().lock()),
         PasswordInputSource::InteractiveTty => {
-            let first = prompt_secret_tty("New password: ")?;
+            let first = prompt_secret_tty("New password: ").await?;
             validate_new_password(&first).map_err(|e| e.to_string())?;
-            let confirm = prompt_secret_tty("Confirm new password: ")?;
+            let confirm = prompt_secret_tty("Confirm new password: ").await?;
             if first != confirm {
                 return Err("passwords do not match".into());
             }
@@ -294,7 +404,7 @@ pub async fn run_password_cmd(
             let (server, bearer) =
                 resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir);
             let token = bearer.ok_or(
-                "human bearer token required; pass --token, set POSTBOX_TOKEN, or save human credentials",
+                "human bearer token required; pass --token, set POSTBOX_TOKEN, or save matching human credentials",
             )?;
             let out = api_json(
                 "GET",
@@ -339,7 +449,7 @@ pub async fn run_password_cmd(
                 PasswordSetTarget::LocalDb {
                     data_dir,
                     revoke_sessions,
-                } => run_password_set_local(&data_dir, revoke_sessions, source),
+                } => run_password_set_local(&data_dir, revoke_sessions, source).await,
                 PasswordSetTarget::RemoteHttp { server, token } => {
                     run_password_set_remote(&server, &token, source).await
                 }
@@ -348,23 +458,24 @@ pub async fn run_password_cmd(
     }
 }
 
-fn run_password_set_local(
+async fn run_password_set_local(
     data_dir: &Path,
     revoke_sessions: bool,
     source: PasswordInputSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let new_password = read_confirmed_new_password(source)?;
+    let new_password = read_confirmed_new_password(source).await?;
     let encoded_hash = hash_password(&new_password)?;
     std::fs::create_dir_all(data_dir)?;
     let db_path = data_dir.join("postbox.db");
     let now = now_secs();
     let mut store = Store::open(&db_path, Config::default())?;
-    let updated_at = store.store_password_hash(&encoded_hash, now)?;
-    let revoked_sessions = if revoke_sessions {
-        store.revoke_other_human_tokens("owner", None, now)?
-    } else {
-        0
-    };
+    let (updated_at, revoked_sessions) =
+        store.store_password_hash_local_atomic(&encoded_hash, revoke_sessions, now)?;
+    if revoke_sessions {
+        eprintln!(
+            "Warning: a running Postbox server caches tokens and event tickets in memory. Restart the Postbox server to clear revoked sessions."
+        );
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -375,6 +486,7 @@ fn run_password_set_local(
             "is_default_password": false,
             "updated_at": updated_at,
             "revoked_sessions": revoked_sessions,
+            "restart_required": revoke_sessions,
         }))?
     );
     Ok(())
@@ -406,7 +518,7 @@ async fn run_password_set_remote(
                 );
             }
             PasswordInputSource::InteractiveTty => {
-                let current = prompt_secret_tty("Current password: ")?;
+                let current = prompt_secret_tty("Current password: ").await?;
                 if current.is_empty() {
                     return Err("current password must not be empty".into());
                 }
@@ -417,7 +529,7 @@ async fn run_password_set_remote(
         None
     };
 
-    let new_password = read_confirmed_new_password(source)?;
+    let new_password = read_confirmed_new_password(source).await?;
     let mut payload = serde_json::json!({ "new_password": new_password });
     if let Some(current) = current_password {
         payload["current_password"] = serde_json::json!(current);
@@ -441,7 +553,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn parse_single_password_line_handles_newlines_spaces_and_bounds() {
+    fn parse_single_password_line_handles_newlines_spaces_bounds_and_unbounded_streams() {
         assert_eq!(
             parse_single_password_line(Cursor::new("secret-pass\n")).unwrap(),
             "secret-pass"
@@ -459,6 +571,27 @@ mod tests {
         assert!(parse_single_password_line(Cursor::new("line1-valid\nline2-extra\n")).is_err());
         let too_long = format!("{}\n", "x".repeat(257));
         assert!(parse_single_password_line(Cursor::new(too_long)).is_err());
+
+        // Infinite stream must terminate immediately under Read::take bound.
+        let unbounded_err = parse_single_password_line(std::io::repeat(b'a')).unwrap_err();
+        assert!(unbounded_err.contains("between 6 and 256 bytes"));
+    }
+
+    #[test]
+    fn read_bounded_tty_line_handles_eof_and_bounds() {
+        assert_eq!(read_bounded_tty_line(Cursor::new("")).unwrap(), None);
+        assert_eq!(
+            read_bounded_tty_line(Cursor::new("secret-1\r\n")).unwrap().as_deref(),
+            Some("secret-1")
+        );
+        let overlong = format!("{}\nnext-line\n", "a".repeat(1024));
+        let mut cursor = Cursor::new(overlong);
+        let line = read_bounded_tty_line(&mut cursor).unwrap().unwrap();
+        assert!(line.len() > MAX_PASSWORD_LEN);
+        assert!(line.len() <= MAX_PASSWORD_LEN + 4);
+        // Remainder of overlong line was drained cleanly up to `\n`.
+        let next = read_bounded_tty_line(&mut cursor).unwrap().unwrap();
+        assert_eq!(next, "next-line");
     }
 
     #[test]
@@ -485,8 +618,7 @@ mod tests {
         )
         .unwrap();
 
-        let (srv, tok) =
-            resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
+        let (srv, tok) = resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
         assert_eq!(srv, "https://hub.example.test");
         assert_eq!(tok.as_deref(), Some("pbx_human_tok"));
 
@@ -503,6 +635,82 @@ mod tests {
     }
 
     #[test]
+    fn resolve_human_credentials_blocks_cross_server_token_leak_and_empty_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("credentials.json"),
+            serde_json::json!({
+                "server": "http://127.0.0.1:7740",
+                "token": "pbx_local_agent",
+                "scope": "agent"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("owner-credentials.json"),
+            serde_json::json!({
+                "server": "https://hub.example.test",
+                "token": "pbx_hub_human",
+                "scope": "human"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Explicit --server for a different host MUST NOT auto-load any saved token.
+        let (srv_other, tok_other) = resolve_human_credentials_from(
+            Some("https://other.example.test"),
+            None,
+            dir.path(),
+            true,
+            |_| None,
+        );
+        assert_eq!(srv_other, "https://other.example.test");
+        assert_eq!(tok_other, None);
+
+        // POSTBOX_SERVER for a different host MUST NOT auto-load any saved token.
+        let (srv_env_other, tok_env_other) =
+            resolve_human_credentials_from(None, None, dir.path(), true, |k| {
+                (k == "POSTBOX_SERVER").then(|| "http://127.0.0.1:9999".into())
+            });
+        assert_eq!(srv_env_other, "http://127.0.0.1:9999");
+        assert_eq!(tok_env_other, None);
+
+        // Normalized matching server (case + default port + trailing slash) loads the human token.
+        let (srv_same, tok_same) = resolve_human_credentials_from(
+            Some("https://HUB.EXAMPLE.TEST:443/"),
+            None,
+            dir.path(),
+            true,
+            |_| None,
+        );
+        assert_eq!(srv_same, "https://HUB.EXAMPLE.TEST:443");
+        assert_eq!(tok_same.as_deref(), Some("pbx_hub_human"));
+
+        // Empty saved token is rejected by both loader and is_human_creds.
+        let empty_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            empty_dir.path().join("owner-credentials.json"),
+            serde_json::json!({
+                "server": "https://hub.example.test",
+                "token": "   ",
+                "scope": "human"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (_, empty_tok) =
+            resolve_human_credentials_from(None, None, empty_dir.path(), true, |_| None);
+        assert_eq!(empty_tok, None);
+        assert!(!is_human_creds(&SavedCredentials {
+            server: "https://hub.example.test".into(),
+            token: "   ".into(),
+            scope: Some("human".into()),
+        }));
+    }
+
+    #[test]
     fn resolve_human_credentials_falls_back_to_agent_when_no_owner_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -516,8 +724,7 @@ mod tests {
         )
         .unwrap();
 
-        let (srv, tok) =
-            resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
+        let (srv, tok) = resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
         assert_eq!(srv, "http://127.0.0.1:7740");
         assert_eq!(tok.as_deref(), Some("pbx_agent_only"));
     }

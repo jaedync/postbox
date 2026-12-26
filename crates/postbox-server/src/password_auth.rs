@@ -967,3 +967,38 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/auth/password", post(change_password))
         .route("/api/threads/{id}/delivery/ack", post(ack_delivery))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_password_change_mode, PasswordChangeMode};
+    use crate::ServerMode;
+
+    #[test]
+    fn resolve_password_change_mode_covers_hub_env_and_local_cases() {
+        assert_eq!(
+            resolve_password_change_mode(ServerMode::Hub, false, false),
+            PasswordChangeMode::InitialSetup
+        );
+        // Env-configured Hub must require current_password rotation, not initial setup.
+        assert_eq!(
+            resolve_password_change_mode(ServerMode::Hub, false, true),
+            PasswordChangeMode::Rotate
+        );
+        assert_eq!(
+            resolve_password_change_mode(ServerMode::Hub, true, false),
+            PasswordChangeMode::Rotate
+        );
+        assert_eq!(
+            resolve_password_change_mode(ServerMode::Hub, true, true),
+            PasswordChangeMode::Rotate
+        );
+        assert_eq!(
+            resolve_password_change_mode(ServerMode::Local, false, false),
+            PasswordChangeMode::Rotate
+        );
+        assert_eq!(
+            resolve_password_change_mode(ServerMode::Local, false, true),
+            PasswordChangeMode::Rotate
+        );
+    }
+}
