@@ -1,11 +1,11 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 321862b2db2681e3061087c56588d12721299489 (crates/{postbox-server,postbox-store}).
+// Sync commit: 4837c38b1083a57790c72a26cf143cb8b06b67e0 (crates/{postbox-server,postbox-store}).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
   // Bounds (named constants at top).
-  pure val HUB_MODE = true              // ServerMode::Hub (password_auth.rs:521)
+  pure val HUB_MODE = true              // ServerMode::Hub (password_auth.rs:544)
   pure val MAX_TICKETS = 2
   pure val MAX_LOGIN_OPS = 1
   pure val MAX_REPLAY_OPS = 2
@@ -27,14 +27,14 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // Live 321862b TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
+  // Live 4837c38 TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
   // - PB-FV01 (federation/auth.rs:312-350, federation/state.rs:262-264,540-578):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
-  // - PB-FV02 (password_auth.rs:523-610):
+  // - PB-FV02 (password_auth.rs:525-612):
   //     re-check admin_password_hash and local-default eligibility under state.store.lock() after PBKDF2
-  // - PB-FV03 (password_auth.rs:707-840, auth_settings.rs:344-415):
+  // - PB-FV03 (password_auth.rs:710-842, auth_settings.rs:394-474):
   //     re-verify caller human token liveness and admin_password_hash CAS inside one IMMEDIATE transaction
-  // - Human-only initial password setup (password_auth.rs:716, auth_settings.rs:375):
+  // - Human-only initial password setup (password_auth.rs:715, auth_settings.rs:422):
   //     only Principal::Human may call POST /api/auth/password (including initial Hub setup)
   pure val FIX_PB_FV01_MINT_GEN = true
   pure val FIX_PB_FV02_LOGIN_CAS = true
@@ -68,14 +68,14 @@ module postbox_protocol {
     gen_seen: int
   }
 
-  // Pending in-flight POST /api/auth/login across spawn_blocking PBKDF2 (password_auth.rs:502-589)
+  // Pending in-flight POST /api/auth/login across spawn_blocking PBKDF2 (password_auth.rs:525-612)
   type PendingLogin = {
     in_flight: bool,
     pw_epoch_seen: int,
     holder: str
   }
 
-  // Pending in-flight POST /api/auth/password across PBKDF2 awaits (password_auth.rs:707-840)
+  // Pending in-flight POST /api/auth/password across PBKDF2 awaits (password_auth.rs:710-842)
   type PendingRotate = {
     in_flight: bool,
     caller_tok: str,
@@ -84,7 +84,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Auth & password state (auth_settings.rs:255-415, password_auth.rs:450-780, postbox-store/src/lib.rs:1137-1290)
+  // Auth & password state (auth_settings.rs:255-474, password_auth.rs:473-842, postbox-store/src/lib.rs:1137-1290)
   var hasConfiguredPassword: bool // SQLite admin_password_hash or POSTBOX_ADMIN_PASSWORD configured
   var pwEpoch: int                // increments each time admin_password_hash is rotated
   var hasAnyHumanToken: bool      // store.has_any_human_token() (postbox-store/src/lib.rs:1284-1290)
@@ -213,7 +213,7 @@ module postbox_protocol {
   }
 
   // Action 1: Unauthenticated caller (or agent omitting Authorization) attempts POST /api/auth/login
-  // with default password "postbox" (password_auth.rs:450-613, allow_default at :521; auth_settings.rs:255-272).
+  // with default password "postbox" (password_auth.rs:473-634, allow_default at :544; auth_settings.rs:255-272).
   // Hardened PB-BV02 guard: allow_default = !HUB_MODE and !hasAnyHumanToken.
   action attackerDefaultPasswordLogin(attacker: str): bool = all {
     attacker == "public" or attacker == "agent2",
@@ -268,7 +268,7 @@ module postbox_protocol {
   }
 
   // Action 2a: POST /api/auth/login with configured password — Segment 1: read stored_row & enter PBKDF2
-  // (password_auth.rs:502-543). Drops store lock across spawn_blocking PBKDF2.
+  // (password_auth.rs:525-566). Drops store lock across spawn_blocking PBKDF2.
   action loginBeginVerify = all {
     not(pendingLogin.in_flight),
     loginOps < MAX_LOGIN_OPS,
@@ -293,7 +293,7 @@ module postbox_protocol {
   }
 
   // Action 2b: POST /api/auth/login — Segment 2: re-lock store, verify admin_password_hash CAS (PB-FV02),
-  // and issue human token (password_auth.rs:553-589).
+  // and issue human token (password_auth.rs:575-612).
   action loginFinishIssue = all {
     pendingLogin.in_flight,
     val hashStillMatches = (not(FIX_PB_FV02_LOGIN_CAS) or (pendingLogin.pw_epoch_seen == pwEpoch))
@@ -346,7 +346,7 @@ module postbox_protocol {
   }
 
   // Action 3a: POST /api/auth/password (initial Hub setup or rotation) - Segment 1:
-  // require_human + read stored_row, then drop locks across PBKDF2 awaits (password_auth.rs:707-805).
+  // require_human + read stored_row, then drop locks across PBKDF2 awaits (password_auth.rs:710-807).
   // In unconfigured Hub mode, Principal::Human may start initial setup (hasConfiguredPassword stays false
   // until atomic commit); non-human callers are blocked by require_human and rotate_password_hash_atomic.
   action pwRotateBegin(callerTok: str): bool = all {
@@ -385,7 +385,7 @@ module postbox_protocol {
   // Action 3b: POST /api/auth/password (initial Hub setup or rotation) - Segment 2:
   // re-lock store and run rotate_password_hash_atomic inside one IMMEDIATE SQLite transaction
   // verifying caller human liveness + expected password hash CAS (PB-FV03)
-  // (password_auth.rs:806-840; auth_settings.rs:344-415; lib.rs:281-290).
+  // (password_auth.rs:808-842; auth_settings.rs:394-474; lib.rs:281-290).
   // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly; concurrent dual-setup and
   // dual-rotation hash CAS are tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
   action pwRotateCommit = all {
@@ -407,7 +407,7 @@ module postbox_protocol {
       hasConfiguredPassword' = true,
       pwEpoch' = pwEpoch + 1,
       hasAnyHumanToken' = hasAnyHumanToken,
-      // auth_settings.rs:411-413 notifies only when changed > 0
+      // auth_settings.rs:470-472 notifies only when changed > 0
       tokenCacheGen' = if (revokedSet.size() > 0) tokenCacheGen + 1 else tokenCacheGen,
       tokens' = TOKENS.mapBy(id =>
         if (revokedSet.contains(id)) { ...tokens.get(id), revoked: true } else tokens.get(id)
@@ -454,7 +454,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:850-874) OR POST /api/auth/logout (password_auth.rs:616-660).
+  // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:850-874) OR POST /api/auth/logout (password_auth.rs:636-680).
   // Fires store.on_token_revoked_ids (lib.rs:281-290): increments tokenCacheGen and purges matching tickets.
   action revokeOrLogoutToken(tid: str): bool = all {
     TOKENS.contains(tid),
@@ -653,7 +653,7 @@ module postbox_protocol {
   }
 
   // Action 9: Explicit delivery ack via POST /api/threads/{id}/delivery/ack
-  // (password_auth.rs:799-913, delivery.rs:224-255).
+  // (password_auth.rs:846-960, delivery.rs:224-255).
   action explicitDeliveryAck(tid: str, reqStage: int): bool = all {
     TOKENS.contains(tid),
     Set(STAGE_DELIVERED, STAGE_PICKED_UP).contains(reqStage),

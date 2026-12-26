@@ -4,7 +4,7 @@ Only a valid human token can satisfy a `via: human` gate. Token revocation, logo
 
 Async lock boundaries in `postbox-server` and `postbox-store` can introduce time-of-check to time-of-use (TOCTOU) races when a handler yields across PBKDF2 hashing or drops a mutex before committing state.
 
-[Quint](postbox_protocol.qnt) models each lock segment and async boundary at commit `321862b`. TLC explores every interleaving within the bounds below and verifies that 12 deliberate security mutants each break their declared safety invariant.
+[Quint](postbox_protocol.qnt) models each lock segment and async boundary at commit `4837c38`. TLC explores every interleaving within the bounds below and verifies that 12 deliberate security mutants each break their declared safety invariant.
 
 ## Five safety invariants
 
@@ -16,11 +16,11 @@ Async lock boundaries in `postbox-server` and `postbox-store` can introduce time
 | `DeliveryStageMonotonic` | Form delivery stages advance monotonically (`WaitingHuman -> Sent -> Delivered -> PickedUp`). `SubscriptionTarget::All` replays never advance form deliveries (`PB-B02`). |
 | `NoForeignPeerLeak` | Non-owner `Agent` and `Read` tokens never observe foreign private peer events (`PB-B02`). Neither `Agent` nor a `Relay` bound to another machine can forge `POST /api/federation/forward` (`PB-B01`). |
 
-## Modeled TOCTOU and bootstrap defenses (`321862b`)
+## Modeled TOCTOU and bootstrap defenses (`4837c38`)
 
 1. **`PB-FV01` (`crates/postbox-server/src/federation/auth.rs:312-350`, `crates/postbox-server/src/federation/state.rs:262-264,540-578`):** `POST /api/events/ticket` snapshots `token_cache_generation()` before resolving the caller token and checks that the generation is unchanged under `event_tickets.lock()`.
-2. **`PB-FV02` (`crates/postbox-server/src/password_auth.rs:523-610`):** `POST /api/auth/login` re-checks `admin_password_hash` and local-default eligibility under `state.store.lock()` after off-thread PBKDF2 completes.
-3. **`PB-FV03` (`crates/postbox-server/src/password_auth.rs:707-840`, `crates/postbox-store/src/auth_settings.rs:344-415`):** `POST /api/auth/password` allows initial Hub setup or password rotation for `Principal::Human` only, and calls `rotate_password_hash_atomic` inside one `IMMEDIATE` SQLite transaction that verifies caller liveness and expected password hash before updating the hash and revoking other human tokens.
+2. **`PB-FV02` (`crates/postbox-server/src/password_auth.rs:525-612`):** `POST /api/auth/login` re-checks `admin_password_hash` and local-default eligibility under `state.store.lock()` after off-thread PBKDF2 completes.
+3. **`PB-FV03` (`crates/postbox-server/src/password_auth.rs:710-842`, `crates/postbox-store/src/auth_settings.rs:394-474`):** `POST /api/auth/password` allows initial Hub setup or password rotation for `Principal::Human` only, and calls `rotate_password_hash_atomic` inside one `IMMEDIATE` SQLite transaction that verifies caller liveness and expected password hash before updating the hash and revoking other human tokens.
 
 ## Scope and bounds
 
@@ -57,7 +57,7 @@ Run from the repository root:
 # Fast manifest, drift, and Quint typecheck (wired into scripts/verify-all.sh)
 ./scripts/verify-formal-auth.sh --drift-only
 
-# Full exhaustive TLC check on faithful model and all 11 mutants
+# Full exhaustive TLC check on faithful model and all 12 mutants
 ./scripts/verify-formal-auth.sh
 
 # Run a single named check

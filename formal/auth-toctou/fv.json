@@ -8,15 +8,15 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "321862b2db2681e3061087c56588d12721299489",
+  "syncCommit": "4837c38b1083a57790c72a26cf143cb8b06b67e0",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
-      "what": "login PB-BV02 and PB-FV02 CAS (:471-634), logout (:637-681), password_status (:685-705), change_password initial setup and PB-FV03 (:707-840), ack_delivery (:842-969)"
+      "what": "login PB-BV02 and PB-FV02 CAS (:473-634), logout (:636-680), password_status (:684-705), change_password initial setup and PB-FV03 (:710-842), ack_delivery (:846-960)"
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
-      "what": "verify_password_against (:255-272), rotate_password_hash_atomic IMMEDIATE transaction (:344-415)"
+      "what": "verify_password_against (:255-272), store_password_hash_local_atomic (:346-389), rotate_password_hash_atomic IMMEDIATE transaction (:394-474)"
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
@@ -62,13 +62,13 @@
   "checks": [
     {
       "name": "faithful",
-      "why": "Exhaustive TLC verification of live 321862b with Hub initial password setup and PB-FV01, PB-FV02, and PB-FV03 fixes enabled across all 5 safety invariants.",
+      "why": "Exhaustive TLC verification of live 4837c38 with Hub initial password setup and PB-FV01, PB-FV02, and PB-FV03 fixes enabled across all 5 safety invariants.",
       "expect": "pass"
     },
     {
       "name": "mutant-pw-initial-setup-non-human",
       "base": "faithful",
-      "mirrors": "password_auth.rs:716 and auth_settings.rs:375 allowing an agent token to call POST /api/auth/password during unconfigured Hub bootstrap",
+      "mirrors": "password_auth.rs:715 and auth_settings.rs:422 allowing an agent token to call POST /api/auth/password during unconfigured Hub bootstrap",
       "replace": [
         {
           "from": "pure val FIX_PW_REQUIRE_HUMAN = true",
@@ -96,7 +96,7 @@
     {
       "name": "mutant-pb-fv02-login-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV02: password_auth.rs:553-589 omitting post-PBKDF2 admin_password_hash CAS under state.store.lock()",
+      "mirrors": "PB-FV02: password_auth.rs:575-612 omitting post-PBKDF2 admin_password_hash CAS under state.store.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV02_LOGIN_CAS = true",
@@ -110,7 +110,7 @@
     {
       "name": "mutant-pb-fv03-rotate-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV03: auth_settings.rs:344-415 omitting caller token non-revocation and password hash CAS inside IMMEDIATE transaction",
+      "mirrors": "PB-FV03: auth_settings.rs:394-474 omitting caller token non-revocation and password hash CAS inside IMMEDIATE transaction",
       "replace": [
         {
           "from": "pure val FIX_PB_FV03_ROTATE_CAS = true",
@@ -124,7 +124,7 @@
     {
       "name": "mutant-pb-bv02-default-password",
       "base": "faithful",
-      "mirrors": "PB-BV02: password_auth.rs:521 and auth_settings.rs:255 allowing default \"postbox\" password in Hub mode or after a human token exists",
+      "mirrors": "PB-BV02: password_auth.rs:544 and auth_settings.rs:255 allowing default \"postbox\" password in Hub mode or after a human token exists",
       "replace": [
         {
           "from": "val allowDefault = (not(HUB_MODE) and not(hasAnyHumanToken))",
