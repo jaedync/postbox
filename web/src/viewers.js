@@ -412,7 +412,12 @@ function textViewer(href, file, context) {
     const { text, size } = await readText(href, file.size > TEXT_LIMIT ? TEXT_LIMIT : 0, stop.signal);
     source = text;
     if (extension === 'json' && !text.trimEnd().includes('\n')) {
-      try { source = JSON.stringify(JSON.parse(text), null, 2); } catch { /* A broken JSON file still shows as its text. */ }
+      try {
+        source = JSON.stringify(JSON.parse(text), null, 2);
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        source = text;
+      }
     }
     const lines = source.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n');
     node.style.setProperty('--digits', String(String(lines.length).length));

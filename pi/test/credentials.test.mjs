@@ -66,16 +66,20 @@ function getFreePort() {
 
 async function waitForHealthz(baseUrl, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/healthz`);
       if (res.ok) return;
-    } catch {
-      // Retry until ready.
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
     }
     await new Promise((r) => setTimeout(r, 30));
   }
-  throw new Error(`postbox daemon did not respond on ${baseUrl}/healthz within ${timeoutMs} ms`);
+  throw new Error(
+    `postbox daemon did not respond on ${baseUrl}/healthz within ${timeoutMs} ms (${lastErr?.message ?? "no response"})`,
+  );
 }
 
 function writeCreds(filePath, obj, mode = 0o600) {

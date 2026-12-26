@@ -75,8 +75,8 @@ export function createCalmController({
             return { slotKey: `${data.date}|${data.period}|${data.season}`, painting: null, url: null };
           }
         }
-      } catch {
-        // Fall through to deterministic catalog fallback when offline/static.
+      } catch (err) {
+        console.warn("Could not load daily painting from server; using local catalog.", err?.name || err);
       }
     }
 

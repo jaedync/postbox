@@ -157,6 +157,7 @@ test("Codex MCP stdio handshake with codex-cli and CODEX_MODEL=gpt-5.4 broadcast
 
   const deadline = Date.now() + 10_000;
   let healthy = false;
+  let lastHealthErr = null;
   while (Date.now() < deadline) {
     try {
       const r = await fetch(`${serverUrl}/healthz`);
@@ -164,12 +165,13 @@ test("Codex MCP stdio handshake with codex-cli and CODEX_MODEL=gpt-5.4 broadcast
         healthy = true;
         break;
       }
-    } catch {
-      // retry
+      lastHealthErr = new Error(`HTTP ${r.status}`);
+    } catch (err) {
+      lastHealthErr = err;
     }
     await new Promise((r) => setTimeout(r, 40));
   }
-  assert.equal(healthy, true, "postbox hub did not become healthy");
+  assert.equal(healthy, true, `postbox hub did not become healthy (${lastHealthErr?.message ?? "timeout"})`);
 
   const tokRes = await fetch(`${serverUrl}/api/tokens`, {
     method: "POST",

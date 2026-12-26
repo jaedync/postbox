@@ -987,18 +987,28 @@ export function createPostboxTools(client, options = {}) {
       client,
       async () => {
         const health = typeof client.healthz === "function" ? await client.healthz() : { status: "ok" };
+        const formatStatusError = (err) => {
+          if (typeof err?.status === "number") return `HTTP ${err.status}`;
+          if (typeof err?.code === "string" && err.code) return err.code;
+          if (err instanceof Error && err.name) return err.name;
+          return "unexpected_error";
+        };
         let peers = [];
+        let peersError = null;
         try {
           peers = await client.listPeers();
-        } catch {
-          // Keep status informative if peer list fails.
+        } catch (err) {
+          peersError = formatStatusError(err);
         }
         let me = null;
+        let whoamiError = null;
         if (typeof client.whoami === "function") {
           try {
             me = await client.whoami();
-          } catch {
-            // Older servers without /api/me remain supported.
+          } catch (err) {
+            if (err?.status !== 404) {
+              whoamiError = formatStatusError(err);
+            }
           }
         }
         const details = {
@@ -1009,6 +1019,8 @@ export function createPostboxTools(client, options = {}) {
           health,
           peer_count: peers.length,
           peers,
+          ...(peersError ? { peers_error: peersError } : {}),
+          ...(whoamiError ? { whoami_error: whoamiError } : {}),
         };
         const handleLabel = details.handle ? ` as ${details.handle}` : "";
         return okResult(`Postbox connected${handleLabel} (${peers.length} peers).`, details);

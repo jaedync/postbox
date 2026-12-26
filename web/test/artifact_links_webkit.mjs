@@ -26,6 +26,17 @@ const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAMAAACqqpYoA
 const webp = 'data:image/webp;base64,UklGRjgAAABXRUJQVlA4ICwAAACQAQCdASoDAAIAAgA0JaACdLoAA5gA/vmTb/+QH/+QH/+QH/8gP+IXeyAwAA==';
 const sources = [webp, png, webp, png, webp, png];
 
+const settleRoute = async (op) => {
+  try {
+    await op();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/closed|already handled|intercepted|aborted/i.test(msg)) {
+      throw err;
+    }
+  }
+};
+
 // POSTBOX_PREVIOUS_BIN: the binary of the release in production, for the upgrade test.
 const previousBinary = process.env.POSTBOX_PREVIOUS_BIN ? resolve(process.env.POSTBOX_PREVIOUS_BIN) : null;
 
@@ -614,7 +625,7 @@ for (const delay of [0, 16000]) test(`a notification click during the sign-in re
     held.resolve();
     await gate.promise;
     // The page can start the reload again; the first request is then gone.
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await page.getByRole('button', { name: 'Sign in' }).click();
   await held.promise;
@@ -640,7 +651,7 @@ test('Back during the sign-in reload opens the older link, not a later click', a
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await page.getByRole('button', { name: 'Sign in' }).click();
   await held.promise;
@@ -664,7 +675,7 @@ test('a held link stops an automatic UI reload instead of losing the hold', asyn
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   });
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
   await held.promise;
@@ -710,7 +721,7 @@ test('an automatic UI update waits at an opened link; a filter click during a la
     documents.push(route.request().url());
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
   await page.waitForTimeout(2500);
@@ -772,7 +783,7 @@ async function holdUpdate(page, { times = 1 } = {}) {
     documents.push(route.request().url());
     held.resolve();
     const action = await gate.promise;
-    await (action === 'abort' ? route.abort() : route.continue()).catch(() => {});
+    await settleRoute(() => (action === 'abort' ? route.abort() : route.continue()));
   }, { times });
   return { held: held.promise, release: () => gate.resolve('continue'), abort: () => gate.resolve('abort'), documents };
 }
@@ -852,7 +863,7 @@ test('Retry after the router started keeps a notification that arrives during it
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await page.evaluate(() => document.getElementById('startup-reload').click());
   await held.promise;
@@ -934,7 +945,7 @@ test('a notification for the open address replaces an earlier navigation in the 
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await page.evaluate(href => { location.assign(href); }, '/a/' + form.id);
   await held.promise;
@@ -1010,7 +1021,7 @@ test('an automatic update from the previous release keeps a notification that ar
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await upgrade();
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
@@ -1584,7 +1595,7 @@ test('a history move during an automatic UI reload opens the newer address', asy
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
-    await route.continue().catch(() => {});
+    await settleRoute(() => route.continue());
   }, { times: 1 });
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
   await held.promise;

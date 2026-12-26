@@ -1204,10 +1204,22 @@ async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
         routePath: `/api/threads/${encodeURIComponent(threadId)}/read`,
         body: {},
         timeoutMs: 3_000,
-      }).catch(() => {});
+      }).catch((fallbackErr) => logMcpWarning("delivery fallback /read failed", fallbackErr));
+    } else {
+      logMcpWarning("delivery ack failed", err);
     }
-    // Best-effort delivery acknowledgement; never fail a matched watch result.
   }
+}
+
+function formatSanitizedError(err) {
+  if (typeof err?.status === "number") return `HTTP ${err.status}`;
+  if (typeof err?.code === "string" && err.code) return err.code;
+  if (err instanceof Error && err.name) return err.name;
+  return "unexpected_error";
+}
+
+function logMcpWarning(context, err) {
+  process.stderr.write(`[postbox-mcp] ${context}: ${formatSanitizedError(err)}\n`);
 }
 
 function buildWebUiUrl(baseUrl, { thread_id, artifact_id } = {}) {
@@ -1280,6 +1292,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     case "postbox_status": {
       const health = await checkHealthz(conn.serverUrl, 3_000);
       let peers = [];
+      let peersError = null;
       try {
         const peerResp = await req({
           method: "GET",
@@ -1289,10 +1302,11 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         if (Array.isArray(peerResp.data)) {
           peers = peerResp.data;
         }
-      } catch {
-        // Keep status informative even if /api/peers is unreachable.
+      } catch (err) {
+        peersError = formatSanitizedError(err);
       }
       let me = null;
+      let whoamiError = null;
       try {
         const meResp = await req({
           method: "GET",
@@ -1300,8 +1314,10 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           timeoutMs: 5_000,
         });
         me = meResp.data ?? null;
-      } catch {
-        // Older servers without /api/me still work cleanly.
+      } catch (err) {
+        if (err?.status !== 404) {
+          whoamiError = formatSanitizedError(err);
+        }
       }
       return toolJson({
         server_url: conn.serverUrl,
@@ -1312,6 +1328,8 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         display_name: displayName,
         model,
         harness,
+        ...(peersError ? { peers_error: peersError } : {}),
+        ...(whoamiError ? { whoami_error: whoamiError } : {}),
         ...(session?.deduplicated
           ? {
               deduplicated: true,
@@ -1663,7 +1681,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           method: "POST",
           routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
           body: { kind: "handoff", body: validated.note },
-        }).catch(() => {});
+        }).catch((err) => logMcpWarning("handoff note post failed", err));
       }
       return toolJson(resp.data);
     }
@@ -1876,7 +1894,13 @@ export function createMcpRequestHandler(options = {}) {
         session.workspaceCwd = rootPath;
         const nextName = resolveSessionDisplayName();
         const { harness, model } = resolveSessionMetadata();
+        if (!session.deduplicated && !session.registered && session.registerPromise) {
+          await session.registerPromise.catch((err) =>
+            logMcpWarning("in-flight registration failed before root heartbeat", err),
+          );
+        }
         if (
+          !session.closed &&
           !session.deduplicated &&
           session.registered &&
           session.conn &&
@@ -1901,12 +1925,12 @@ export function createMcpRequestHandler(options = {}) {
             routePath: "/api/peers/heartbeat",
             body: hbBody,
             timeoutMs: 5_000,
-          }).catch(() => {});
+          }).catch((err) => logMcpWarning("workspace root heartbeat failed", err));
         }
         return;
       }
-    } catch {
-      // Best-effort workspace root discovery; clients without roots remain unaffected.
+    } catch (err) {
+      logMcpWarning("workspace root discovery failed", err);
     }
   }
 
@@ -1946,7 +1970,7 @@ export function createMcpRequestHandler(options = {}) {
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
         if (err?.status === 403 && !session.closed && session.conn === activeConn) {
           session.registered = false;
-          void ensureRegistered(activeConn).catch(() => {});
+          void ensureRegistered(activeConn).catch((regErr) => logMcpWarning("heartbeat re-register failed", regErr));
         }
       });
     }, heartbeatIntervalMs);
@@ -2001,7 +2025,7 @@ export function createMcpRequestHandler(options = {}) {
             routePath: "/api/peers/disconnect",
             body: { peer: registeredAddr },
             timeoutMs: 1_500,
-          }).catch(() => {});
+          }).catch((err) => logMcpWarning("post-close disconnect failed", err));
           return;
         }
         if (resp?.data?.address) {
@@ -2031,7 +2055,7 @@ export function createMcpRequestHandler(options = {}) {
       session.heartbeatTimer = null;
     }
     if (session.registerPromise) {
-      await session.registerPromise.catch(() => {});
+      await session.registerPromise.catch((err) => logMcpWarning("in-flight registration failed during shutdown", err));
     }
     if (!session.deduplicated && session.registered && session.conn && session.peer) {
       session.registered = false;
@@ -2048,8 +2072,8 @@ export function createMcpRequestHandler(options = {}) {
           body: { peer: session.peer },
           timeoutMs: 1_500,
         });
-      } catch {
-        // Best-effort disconnect on exit.
+      } catch (err) {
+        logMcpWarning("shutdown disconnect failed", err);
       }
     }
   }
@@ -2110,11 +2134,11 @@ export function createMcpRequestHandler(options = {}) {
                 ...(harness ? { harness } : {}),
               },
               timeoutMs: 5_000,
-            }).catch(() => {});
+            }).catch((err) => logMcpWarning("initialize heartbeat failed", err));
           } else {
             void ensureConn()
               .then((conn) => ensureRegistered(conn))
-              .catch(() => {});
+              .catch((err) => logMcpWarning("background registration failed", err));
           }
         }
         return ok({
@@ -2184,7 +2208,7 @@ export function createMcpRequestHandler(options = {}) {
                 ...(nextHarness ? { harness: nextHarness } : {}),
               },
               timeoutMs: 5_000,
-            }).catch(() => {});
+            }).catch((err) => logMcpWarning("metadata update heartbeat failed", err));
           }
           try {
             const result = await executeTool(toolName, validated, conn, session, effectiveCwd());

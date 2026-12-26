@@ -146,18 +146,62 @@ test("the tool and the CLI publish the same artifact on a real hub", async (t) =
   if (!fs.existsSync(bin)) return t.skip(`no postbox binary at ${bin}`);
   const dir = folder(t, SITE);
   const data = folder(t, {});
-  const server = http.createServer().listen(0, "127.0.0.1");
-  await new Promise((resolve) => server.once("listening", resolve));
-  const addr = `127.0.0.1:${server.address().port}`;
-  await new Promise((resolve) => server.close(resolve));
-  const env = { PATH: "", HOME: data, POSTBOX_SERVER: `http://${addr}` };
+  const baseEnv = { PATH: "", HOME: data };
+  const token = JSON.parse(
+    execFileSync(bin, ["--data-dir", data, "token", "bootstrap", "--force"], {
+      cwd: dir,
+      env: baseEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }),
+  ).token;
+
+  let addr = null;
+  let daemon = null;
+  let client = null;
+  let lastHealthErr = null;
+  for (let attempt = 0; attempt < 5 && !addr; attempt += 1) {
+    const server = http.createServer().listen(0, "127.0.0.1");
+    await new Promise((resolve) => server.once("listening", resolve));
+    const candidateAddr = `127.0.0.1:${server.address().port}`;
+    await new Promise((resolve) => server.close(resolve));
+    const proc = spawn(bin, ["--data-dir", data, "serve", "--local", "--addr", candidateAddr], {
+      env: { ...baseEnv, POSTBOX_SERVER: `http://${candidateAddr}` },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let procStderr = "";
+    proc.stderr.on("data", (chunk) => {
+      procStderr += chunk.toString();
+    });
+    const candidateClient = new PostboxClient({ baseUrl: `http://${candidateAddr}`, token, transport: "http" });
+    let healthy = false;
+    for (let i = 0; i < 100 && !healthy; i += 1) {
+      if (proc.exitCode !== null) {
+        lastHealthErr = new Error(`daemon exited early with code ${proc.exitCode}: ${procStderr.trim()}`);
+        break;
+      }
+      try {
+        await candidateClient.healthz();
+        healthy = true;
+      } catch (err) {
+        lastHealthErr = err;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    if (healthy) {
+      addr = candidateAddr;
+      daemon = proc;
+      client = candidateClient;
+      break;
+    }
+    candidateClient.close?.();
+    if (proc.exitCode === null) proc.kill();
+  }
+  t.after(() => daemon?.kill());
+  t.after(() => client?.close?.());
+  assert.ok(addr && client, `daemon did not become healthy: ${lastHealthErr?.message ?? "timeout"}`);
+  const env = { ...baseEnv, POSTBOX_SERVER: `http://${addr}` };
   const cli = (...args) => execFileSync(bin, ["--data-dir", data, ...args], { cwd: dir, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const token = JSON.parse(cli("token", "bootstrap", "--force")).token;
-  const daemon = spawn(bin, ["--data-dir", data, "serve", "--local", "--addr", addr], { env, stdio: "ignore" });
-  t.after(() => daemon.kill());
-  const client = new PostboxClient({ baseUrl: `http://${addr}`, token, transport: "http" });
-  t.after(() => client.close?.());
-  for (let i = 0; i < 100 && !(await client.healthz().then(() => true, () => false)); i += 1) await new Promise((r) => setTimeout(r, 50));
 
   const tool = createPostboxTools(client).find((item) => item.name === "postbox_publish");
   const made = await tool.execute("1", { path: "site/page.html" }, undefined, undefined, { cwd: dir });

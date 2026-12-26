@@ -61,11 +61,12 @@ export function writeReloadGuard(storage, targetVersion, nowMs = Date.now()) {
 }
 
 export function clearReloadGuard(storage) {
-  if (!storage || typeof storage.removeItem !== "function") return;
+  if (!storage || typeof storage.removeItem !== "function") return false;
   try {
     storage.removeItem(RELOAD_GUARD_STORAGE_KEY);
+    return true;
   } catch {
-    // Ignore storage restrictions.
+    return false;
   }
 }
 
@@ -229,13 +230,19 @@ export function createUiVersionController({
         observeServerVersion(headerVer);
         return headerVer.trim();
       }
-      const data = await resp.json().catch(() => null);
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        data = null;
+      }
       if (isValidUiVersion(data?.ui_version)) {
         observeServerVersion(data.ui_version);
         return data.ui_version.trim();
       }
     } catch {
-      // Offline or transient network error; stay quiet.
+      return null;
     }
     return null;
   }
@@ -265,7 +272,7 @@ export function createUiVersionController({
       try {
         storage.removeItem?.(RELOAD_TARGET_STORAGE_KEY);
       } catch {
-        // Storage is unavailable; first-paint.js then finds nothing to apply.
+        return false;
       }
       return false;
     }

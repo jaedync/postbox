@@ -301,8 +301,8 @@ export function parseAuditCommand(ev) {
       if (parsed && typeof parsed.cmd === "string") {
         return parsed.cmd.trim().toLowerCase();
       }
-    } catch {
-      // Ignore malformed JSON audit details.
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
     }
   }
   return String(ev.kind || ev.type || ev.action || "").trim().toLowerCase();
@@ -1494,8 +1494,9 @@ export function formatAuditSummary(ev, fallbackKind) {
         default:
           return "updated thread";
       }
-    } catch {
-      // Fall through to plain fallback label.
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+      return String(raw || ev?.body || fallbackKind.replace(/_/g, " "));
     }
   }
   return String(raw || ev?.body || fallbackKind.replace(/_/g, " "));

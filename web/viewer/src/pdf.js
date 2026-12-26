@@ -32,12 +32,18 @@ async function startWorker() {
   if (!response.ok) throw new Error('The PDF reader did not load. Try again.');
   const script = URL.createObjectURL(new Blob([await response.text()], { type: 'text/javascript' }));
   let worker;
-  const started = await new Promise((done) => {
-    worker = new Worker(script);
-    worker.addEventListener('message', () => done(true), { once: true });
-    worker.addEventListener('error', () => done(false), { once: true });
-    setTimeout(done, WORKER_LIMIT_MS, false);
-  }).catch(() => false);
+  let started = false;
+  try {
+    started = await new Promise((done) => {
+      worker = new Worker(script);
+      worker.addEventListener('message', () => done(true), { once: true });
+      worker.addEventListener('error', () => done(false), { once: true });
+      setTimeout(done, WORKER_LIMIT_MS, false);
+    });
+  } catch (err) {
+    console.warn('PDF worker startup failed; falling back to main thread:', err?.name || err);
+    started = false;
+  }
   if (started) pdfjsLib.GlobalWorkerOptions.workerPort = worker;
   else { worker?.terminate(); await import(script); }
 }

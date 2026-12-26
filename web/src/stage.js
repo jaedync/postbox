@@ -85,7 +85,14 @@ export function createStage(artifact, { fresh, onKey } = {}) {
   const linksEnd = (early) => Boolean(view.expires_at) && view.expires_at * 1000 < Date.now() + early;
   async function renewLinks() {
     const { artifact_rev: rev } = shown;
-    const renewed = await fresh?.(rev).catch(() => null);
+    if (!fresh) return false;
+    let renewed = null;
+    try {
+      renewed = await fresh(rev);
+    } catch (err) {
+      console.warn('Could not renew artifact links:', err?.status || err?.name || err);
+      return false;
+    }
     if (!renewed || disposed || rev !== shown.artifact_rev) return false;
     view = renewed;
     return true;

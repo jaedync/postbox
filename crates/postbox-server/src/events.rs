@@ -694,7 +694,12 @@ impl JournalInner {
 }
 
 /// Grace window preserving `/api/wait?ask_id=...` eligibility across a poll timeout reconnect.
-const ASK_WATCHER_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+const ASK_WATCHER_RECONNECT_GRACE_MS: u64 = 30_000;
+const ASK_WATCHER_RECONNECT_GRACE: Duration = Duration::from_millis(ASK_WATCHER_RECONNECT_GRACE_MS);
+/// Ownership TTL for `ask_watcher_owners`, aligned with `MAX_WAIT_TIMEOUT_MS` (300 s) plus
+/// reconnect grace so a watcher-only ask waiting past 60 s never loses ownership early.
+const ASK_WATCHER_OWNER_TTL: Duration =
+    Duration::from_millis(MAX_WAIT_TIMEOUT_MS + ASK_WATCHER_RECONNECT_GRACE_MS);
 const MAX_ASK_WATCHER_GRACE: usize = 2048;
 
 struct AskWatcherGuard {
@@ -1030,6 +1035,11 @@ impl EventJournal {
             .unwrap_or(false)
     }
 
+    /// Return the current number of active broadcast subscribers on this journal.
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
     /// Return true if `ask_id` has an active live subscriber OR a `/api/wait` watcher that
     /// recently timed out and is within its reconnect grace window.
     pub fn has_ask_watcher_or_grace(&self, ask_id: &str) -> bool {
@@ -1355,7 +1365,7 @@ impl EventJournal {
                     &self.ask_watcher_owners,
                     ask_id,
                     owner,
-                    ASK_WATCHER_RECONNECT_GRACE * 2,
+                    ASK_WATCHER_OWNER_TTL,
                 );
             }
             Some(AskWatcherGuard {
@@ -1527,7 +1537,7 @@ impl JournalSubscription {
                             &guard.owners,
                             &guard.ask_id,
                             owner,
-                            ASK_WATCHER_RECONNECT_GRACE * 2,
+                            ASK_WATCHER_OWNER_TTL,
                         );
                     }
                 }
@@ -2857,6 +2867,68 @@ mod tests {
         assert_eq!(
             received, expected,
             "wait_next timeout must never skip a concurrently published matching event"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_watcher_owner_ttl_covers_full_max_wait_window() {
+        let journal = EventJournal::with_capacity(16);
+        let ask_id = "ask-watcher-300s-ttl";
+        let owner = "principal-owner";
+        let filter = JournalFilter {
+            target: SubscriptionTarget::Ask {
+                ask_id: ask_id.to_string(),
+            },
+            replies_only: false,
+            delivery_key: None,
+            visibility: PeerVisibility::All,
+            watcher_principal: Some(owner.to_string()),
+        };
+
+        let before_sub = std::time::Instant::now();
+        let mut sub = journal.subscribe_with_limit(filter, None, 1);
+        let (until_at_sub, recorded_owner) = journal
+            .ask_watcher_owners
+            .lock()
+            .expect("owners mutex")
+            .get(ask_id)
+            .cloned()
+            .expect("subscribe must record watcher ownership");
+        assert_eq!(recorded_owner, owner);
+        let ttl_at_sub = until_at_sub.saturating_duration_since(before_sub);
+        assert!(
+            ttl_at_sub >= Duration::from_millis(MAX_WAIT_TIMEOUT_MS),
+            "watcher ownership TTL at subscribe ({ttl_at_sub:?}) must cover MAX_WAIT_TIMEOUT_MS ({MAX_WAIT_TIMEOUT_MS} ms)"
+        );
+
+        // Foreign principal must not overwrite an active owner during the 300 s window.
+        EventJournal::claim_or_refresh_watcher_owner(
+            &journal.ask_watcher_owners,
+            ask_id,
+            "principal-attacker",
+            Duration::from_secs(600),
+        );
+        assert_eq!(
+            journal.active_ask_watcher_owner(ask_id).as_deref(),
+            Some(owner)
+        );
+
+        // After a wait timeout, the refreshed ownership deadline must also cover the full window.
+        let before_timeout = std::time::Instant::now();
+        let outcome = sub.wait(Duration::from_millis(1)).await;
+        assert!(matches!(outcome, WaitOutcome::TimedOut { .. }));
+        let (until_at_timeout, refreshed_owner) = journal
+            .ask_watcher_owners
+            .lock()
+            .expect("owners mutex")
+            .get(ask_id)
+            .cloned()
+            .expect("timeout must refresh watcher ownership");
+        assert_eq!(refreshed_owner, owner);
+        let ttl_at_timeout = until_at_timeout.saturating_duration_since(before_timeout);
+        assert!(
+            ttl_at_timeout >= Duration::from_millis(MAX_WAIT_TIMEOUT_MS),
+            "refreshed watcher ownership TTL ({ttl_at_timeout:?}) must cover MAX_WAIT_TIMEOUT_MS ({MAX_WAIT_TIMEOUT_MS} ms)"
         );
     }
 }

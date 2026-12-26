@@ -106,6 +106,17 @@ async function background(page, ms) {
   });
 }
 
+async function abortHeldRoute(route) {
+  try {
+    await route.abort();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/closed|already handled|intercepted|aborted/i.test(msg)) {
+      throw err;
+    }
+  }
+}
+
 async function open(t, h, profile, silent) {
   const context = await browser.newContext({ ...pw.devices[profile], serviceWorkers: "block" });
   t.after(() => context.close());
@@ -115,7 +126,7 @@ async function open(t, h, profile, silent) {
   // A held stream request never opens and never errors, like a stream on a suspended phone.
   const held = [];
   await page.route("**/api/events?**", route => silent ? held.push(route) : route.fallback());
-  t.after(async () => { for (const route of held.splice(0)) await route.abort().catch(() => {}); });
+  t.after(async () => { for (const route of held.splice(0)) await abortHeldRoute(route); });
   if (process.env.ATTN_DEBUG) {
     page.on("console", m => { if (/^(LIST|VIS)/.test(m.text())) console.log("CONSOLE", m.text().slice(0, 900)); });
     await page.addInitScript(() => {
@@ -371,7 +382,7 @@ test("iPhone 15: a stream that never answers is replaced without any reader acti
   await page.route(url => url.origin !== h.origin, route => route.abort());
   const held = [];
   await page.route("**/api/events?**", route => silent ? held.push(route) : route.fallback());
-  t.after(async () => { for (const route of held.splice(0)) await route.abort().catch(() => {}); });
+  t.after(async () => { for (const route of held.splice(0)) await abortHeldRoute(route); });
   await signIn(page, h.origin, h.password);
   await page.reload();
   await page.locator('html[data-startup="ready"]').waitFor();

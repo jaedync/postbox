@@ -80,20 +80,25 @@ function seedToken(dbPath, via, principalId, label) {
   return raw;
 }
 
-async function waitForDaemonReady(baseUrl, socketPath, timeoutMs = 10_000) {
+async function waitForDaemonReady(baseUrl, socketPath, child = null, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
   while (Date.now() < deadline) {
+    if (child && child.exitCode !== null) {
+      throw new Error(`postbox daemon exited early with code ${child.exitCode}`);
+    }
     if (fs.existsSync(socketPath)) {
       try {
         const res = await fetch(`${baseUrl}/healthz`);
         if (res.ok) return;
-      } catch {
-        // Retry until ready.
+        lastErr = new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        lastErr = err;
       }
     }
     await new Promise((r) => setTimeout(r, 30));
   }
-  throw new Error(`postbox daemon did not become ready within ${timeoutMs} ms`);
+  throw new Error(`postbox daemon did not become ready within ${timeoutMs} ms (${lastErr?.message ?? "no response"})`);
 }
 
 function percentile(values, p) {
@@ -107,19 +112,41 @@ test("live postbox daemon: Unix RPC <10 ms, durable HTTP workflow, SSE delivery,
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-live-"));
   const socketPath = path.join(tempDir, "local.sock");
   const dbPath = path.join(tempDir, "postbox.db");
-  const port = await getFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
 
-  const child = spawn(binPath, ["--data-dir", tempDir, "serve", "--local", "--addr", `127.0.0.1:${port}`], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  let child = null;
+  let baseUrl = null;
   let stderr = "";
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk.toString();
-  });
+  let startErr = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const port = await getFreePort();
+    const candidateUrl = `http://127.0.0.1:${port}`;
+    const proc = spawn(binPath, ["--data-dir", tempDir, "serve", "--local", "--addr", `127.0.0.1:${port}`], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let procStderr = "";
+    proc.stderr.on("data", (chunk) => {
+      procStderr += chunk.toString();
+    });
+    try {
+      await waitForDaemonReady(candidateUrl, socketPath, proc);
+      child = proc;
+      baseUrl = candidateUrl;
+      stderr = procStderr;
+      startErr = null;
+      break;
+    } catch (err) {
+      startErr = new Error(`${err.message}\nstderr: ${procStderr}`);
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL");
+      }
+      if (!/exited early|AddrInUse|Address already in use/i.test(startErr.message)) {
+        break;
+      }
+    }
+  }
 
   t.after(async () => {
-    if (!child.killed) {
+    if (child && !child.killed) {
       child.kill("SIGTERM");
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
@@ -135,10 +162,8 @@ test("live postbox daemon: Unix RPC <10 ms, durable HTTP workflow, SSE delivery,
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  try {
-    await waitForDaemonReady(baseUrl, socketPath);
-  } catch (err) {
-    throw new Error(`${err.message}\nstderr: ${stderr}`);
+  if (startErr || !baseUrl) {
+    throw startErr ?? new Error(`postbox daemon failed to start\nstderr: ${stderr}`);
   }
 
   const tokenA = seedToken(dbPath, "agent", "agent-a", "worker-a");

@@ -148,7 +148,15 @@ function join(folder, target) {
 }
 
 const inside = (root, file) => file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
-const realOrNull = (file) => fsp.realpath(file).catch(() => null);
+const UNRESOLVABLE_REALPATH_CODES = new Set(["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM", "ENAMETOOLONG"]);
+async function realOrNull(file) {
+  try {
+    return await fsp.realpath(file);
+  } catch (err) {
+    if (UNRESOLVABLE_REALPATH_CODES.has(err?.code)) return null;
+    throw err;
+  }
+}
 
 /** `{ name, file }` of a target, null for a folder without an index page, or a problem text. */
 async function locate(root, folder, target) {
@@ -380,8 +388,9 @@ class Hub {
           let body = null;
           try {
             body = JSON.parse(raw);
-          } catch {
-            // An error page of a proxy is not JSON. The caller reports its text.
+          } catch (err) {
+            if (!(err instanceof SyntaxError)) throw err;
+            body = null;
           }
           resolve({ status: res.statusCode ?? 0, body, raw });
         });

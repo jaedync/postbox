@@ -322,8 +322,9 @@ async fn test_2_live_postbox_watch_artifact_once_exits_fast_on_human_answer() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = format!("http://{addr}");
+    let srv_state = Arc::clone(&state);
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+        let _ = axum::serve(listener, router(srv_state)).await;
     });
 
     // Publish form artifact over HTTP.
@@ -362,8 +363,15 @@ async fn test_2_live_postbox_watch_artifact_once_exits_fast_on_human_answer() {
         .spawn()
         .unwrap();
 
-    // Wait 50 ms, then submit human form answer and measure exit latency.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait until `postbox watch` has subscribed to the event journal before measuring exit latency.
+    let sub_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if state.event_journal.subscriber_count() > 0 {
+            break;
+        }
+        assert!(Instant::now() < sub_deadline, "postbox watch did not subscribe in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let submit_started = Instant::now();
     let ans_resp = http_request(
         "POST",
@@ -441,8 +449,8 @@ async fn test_3_live_postbox_watch_ask_once_exits_with_exact_reply() {
     });
 
     // Poll worker-1 inbox to obtain the ask_id.
-    let mut ask_id = None;
-    for _ in 0..50 {
+    let poll_deadline = Instant::now() + Duration::from_secs(2);
+    let ask_id = loop {
         if let postbox_core::rpc::RpcResponse::Ok {
             messages: Some(msgs),
             ..
@@ -453,12 +461,11 @@ async fn test_3_live_postbox_watch_ask_once_exits_with_exact_reply() {
             .await
             && let Some(m) = msgs.into_iter().find_map(|m| m.ask_id)
         {
-            ask_id = Some(m);
-            break;
+            break m;
         }
+        assert!(Instant::now() < poll_deadline, "worker-1 must receive ask_id");
         tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let ask_id = ask_id.expect("worker-1 must receive ask_id");
+    };
     let pre_seq = state.event_journal.head_seq();
 
     // Spawn `postbox watch --ask <id> --since <seq> --once`.
@@ -482,7 +489,14 @@ async fn test_3_live_postbox_watch_ask_once_exits_with_exact_reply() {
         .spawn()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let watch_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if state.event_journal.has_ask_watcher(&ask_id) {
+            break;
+        }
+        assert!(Instant::now() < watch_deadline, "postbox watch --ask did not connect in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Peer sends RpcRequest::Reply over HTTP /api/rpc using worker-1's bound token.
     let reply_resp = http_request(
@@ -562,8 +576,9 @@ async fn test_4_filtered_sse_delivers_only_matching_artifact_events() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = format!("http://{addr}");
+    let srv_state = Arc::clone(&state);
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+        let _ = axum::serve(listener, router(srv_state)).await;
     });
 
     // Publish two distinct form artifacts X and Y plus an unrelated thread.
@@ -717,8 +732,9 @@ async fn test_5_watch_exec_claude_hook_artifact_reviews_and_private_auth() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = format!("http://{addr}");
+    let srv_state = Arc::clone(&state);
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+        let _ = axum::serve(listener, router(srv_state)).await;
     });
 
     // 1. Private artifact wait rejects unauthenticated callers with 403.
@@ -874,8 +890,9 @@ async fn test_6_sse_flushes_initial_connected_comment_under_200ms_on_empty_journ
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let srv_state = Arc::clone(&state);
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+        let _ = axum::serve(listener, router(srv_state)).await;
     });
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -1177,8 +1194,9 @@ async fn test_8_ahead_since_cursor_heals_on_wait_and_sse() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = format!("http://{addr}");
+    let srv_state = Arc::clone(&state);
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(Arc::clone(&state))).await;
+        let _ = axum::serve(listener, router(srv_state)).await;
     });
 
     // Connect SSE with stale `since=999`.

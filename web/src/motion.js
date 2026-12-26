@@ -564,8 +564,10 @@ function runWaapiTransition(el, { keyframes, durationMs, fill, signal }) {
     const onAbort = () => {
       try {
         anim?.cancel?.();
-      } catch {
-        // Animation may already be finished.
+      } catch (err) {
+        if (err?.name !== "InvalidStateError") {
+          console.warn("Animation cancel failed:", err?.name || err);
+        }
       }
       done(true);
     };

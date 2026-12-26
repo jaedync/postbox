@@ -3,8 +3,8 @@
 // For an offline build, point ESBUILD_MODULE at an installed esbuild 0.28.2 module.
 // The resulting index.html needs no server, browser storage or network access.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, join, resolve } from "node:path";
 
@@ -159,7 +159,15 @@ async function buildPreview(out) {
       /\b(?:localStorage|sessionStorage|EventSource|indexedDB)\b|\.serviceWorker\.register\(|\/api\/|pb_demo_|\bhttps?:\/\/(?!www\.w3\.org\/2000\/svg)/i.test(html)) {
     throw new Error("The bundle still contains a network, storage or script reference. Check the preview adapters.");
   }
-  writeFileSync(join(out, "index.html"), html, { flag: "wx" });
+  const targetPath = join(out, "index.html");
+  const tmpPath = join(out, `.index.html.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpPath, html, { flag: "wx" });
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 const [out, ...extra] = process.argv.slice(2);

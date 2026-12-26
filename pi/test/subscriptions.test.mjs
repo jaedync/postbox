@@ -84,6 +84,7 @@ function seedToken(dbPath, via, principalId, label) {
 
 async function waitForDaemonReady(baseUrl, socketPath, child = null, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
   while (Date.now() < deadline) {
     if (child && child.exitCode !== null) {
       throw new Error(`postbox daemon exited early with code ${child.exitCode}`);
@@ -92,13 +93,14 @@ async function waitForDaemonReady(baseUrl, socketPath, child = null, timeoutMs =
       try {
         const res = await fetch(`${baseUrl}/healthz`);
         if (res.ok) return;
-      } catch {
-        // Retry until ready.
+        lastErr = new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        lastErr = err;
       }
     }
     await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error(`postbox daemon did not become ready within ${timeoutMs} ms`);
+  throw new Error(`postbox daemon did not become ready within ${timeoutMs} ms (${lastErr?.message ?? "no response"})`);
 }
 
 async function spawnPostboxDaemon(t, binPath, tempDir, extraArgs, { socketPath = null } = {}) {

@@ -157,12 +157,18 @@ function readStoredTheme() {
   }
 }
 
-function writeStoredTheme(theme) {
+function tryStorageWrite(key, value) {
   try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  } catch {
-    // Ignore storage errors.
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch (err) {
+    console.warn(`Could not save ${key} preference:`, err?.name || err);
+    return false;
   }
+}
+
+function writeStoredTheme(theme) {
+  tryStorageWrite(THEME_STORAGE_KEY, theme);
 }
 
 function readStoredThemePreset() {
@@ -175,11 +181,7 @@ function readStoredThemePreset() {
 }
 
 function writeStoredThemePreset(presetId) {
-  try {
-    window.localStorage.setItem(THEME_PRESET_STORAGE_KEY, presetId);
-  } catch {
-    // Ignore storage errors.
-  }
+  tryStorageWrite(THEME_PRESET_STORAGE_KEY, presetId);
 }
 
 function readStoredListWidth() {
@@ -192,11 +194,7 @@ function readStoredListWidth() {
 }
 
 function writeStoredListWidth(width) {
-  try {
-    window.localStorage.setItem(LIST_WIDTH_STORAGE_KEY, String(clampListWidth(width)));
-  } catch {
-    // Ignore storage errors.
-  }
+  tryStorageWrite(LIST_WIDTH_STORAGE_KEY, String(clampListWidth(width)));
 }
 
 function isWideViewport() {
@@ -1548,13 +1546,21 @@ async function hydrateNormalizedArtifact(raw) {
   // The stage loads an older revision only when the reader picks one, so the list of revisions
   // is not needed here.
   if (!demoMode && artifactId && kind !== 'html' && kind !== 'files') {
+    const loadOptional = (promise, label) =>
+      promise.catch((err) => {
+        console.warn(`Could not load ${label}:`, err?.status || err?.name || err);
+        return null;
+      });
     const revPromise =
       kind === "markdown" || kind === "diff" || (raw.artifact?.current_rev || 1) > 1
-        ? api.getArtifactRevisions(artifactId).catch(() => null)
+        ? loadOptional(api.getArtifactRevisions(artifactId), "artifact revisions")
         : Promise.resolve(null);
 
     if (kind === "markdown") {
-      const [cRes, rRes] = await Promise.all([api.getArtifactComments(artifactId).catch(() => null), revPromise]);
+      const [cRes, rRes] = await Promise.all([
+        loadOptional(api.getArtifactComments(artifactId), "artifact comments"),
+        revPromise,
+      ]);
       comments = Array.isArray(cRes?.comments) ? cRes.comments : [];
       if (Array.isArray(rRes?.revisions) && rRes.revisions.length > 0) revisions = rRes.revisions;
     } else if (kind === "form") {
@@ -2132,8 +2138,10 @@ async function refreshPeers() {
     const peers = await api.listPeers();
     if (state.sync.tag === 'AuthRequired' || !read.show()) return;
     dispatch({ type: "PEERS_LOADED", peers });
-  } catch {
-    // Non-fatal if peers endpoint is unavailable.
+  } catch (error) {
+    if (read.isNewest() && error?.status !== 401 && error?.status !== 403) {
+      console.warn("Could not refresh peers.");
+    }
   }
 }
 
@@ -2159,8 +2167,10 @@ async function refreshPasswordStatus() {
     if (status && typeof status.is_default_password === "boolean" && read.show()) {
       dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: status.is_default_password });
     }
-  } catch {
-    // Non-fatal on older servers lacking password auth.
+  } catch (error) {
+    if (read.isNewest() && error?.status !== 404 && error?.status !== 401 && error?.status !== 403) {
+      console.warn("Could not refresh password status.");
+    }
   }
 }
 
@@ -2175,8 +2185,10 @@ async function refreshActivity() {
       dispatch({ type: "PEERS_LOADED", peers: normalized.peers });
     }
     dispatch({ type: "ACTIVITY_LOADED", activity: normalized.items });
-  } catch {
-    // Non-fatal if activity endpoint is unavailable.
+  } catch (error) {
+    if (read.isNewest() && error?.status !== 401 && error?.status !== 403) {
+      console.warn("Could not refresh activity.");
+    }
   }
 }
 
@@ -3771,7 +3783,7 @@ function buildAuditEventNodes(ev) {
   let verb = `${ev.action || "updated thread"}`;
   try {
     const parsed = JSON.parse(ev.detail || "{}");
-    switch (parsed.cmd) {
+    switch (parsed?.cmd) {
       case "agent_claim":
         verb = "claimed this thread";
         break;
@@ -3801,8 +3813,9 @@ function buildAuditEventNodes(ev) {
       default:
         verb = "updated thread";
     }
-  } catch {
-    // Keep fallback verb.
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    verb = "updated thread";
   }
   return [actorNode, document.createTextNode(` ${verb}`)];
 }
@@ -5208,8 +5221,8 @@ function renderSessionToken() {
     viewerReads.discard();
     try {
       await api.logout();
-    } catch {
-      // Clear local session even if server logout fails.
+    } catch (err) {
+      console.warn("Server logout failed; clearing local session.", err?.status || err?.name || err);
     }
     saveStoredToken("");
     dispatch({ type: "SYNC_AUTH_REQUIRED" });

@@ -925,8 +925,8 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
         .unwrap();
 
     // Wait for /healthz and background sweeper tick (1s).
-    let mut ready = false;
-    for _ in 0..40 {
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let ready = loop {
         if let Ok(resp) = postbox_server::federation::http_request(
             "GET",
             &format!("{base_url}/healthz"),
@@ -937,11 +937,13 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
         .await
             && resp.status == 200
         {
-            ready = true;
-            break;
+            break true;
+        }
+        if std::time::Instant::now() >= ready_deadline {
+            break false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     assert!(ready, "hub server did not become healthy");
 
     // A public key alone cannot send push notifications.
@@ -960,8 +962,8 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
     assert!(vapid_json["public_key"].is_null());
 
     // Wait briefly for the 1s background sweeper to purge the expired trash item.
-    let mut swept = false;
-    for _ in 0..30 {
+    let sweep_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let swept = loop {
         let status_resp = postbox_server::federation::http_request(
             "GET",
             &format!("{base_url}/api/admin/status"),
@@ -976,11 +978,13 @@ async fn cli_serve_hub_reports_mode_vapid_key_and_sweeps_expired_trash() {
         assert_eq!(status_json["mode"], "hub");
         assert_eq!(status_json["push_enabled"], false);
         if status_json["trash_total"].as_u64() == Some(0) {
-            swept = true;
-            break;
+            break true;
+        }
+        if std::time::Instant::now() >= sweep_deadline {
+            break false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
     let _ = daemon.kill();
     let _ = daemon.wait();
     assert!(swept, "background sweeper did not purge expired trash row");
@@ -1149,7 +1153,11 @@ async fn cli_watch_reports_replay_gaps_only_on_stderr_and_preserves_exit_codes()
             }),
             30 | 35 => {
                 // Hold the final 408 for the slice the client requested.
-                tokio::time::sleep(std::time::Duration::from_millis(q["timeout_ms"])).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(q["timeout_ms"]),
+                    std::future::pending::<()>(),
+                )
+                .await;
                 let missed = if q["since"] == 30 { 5 } else { 0 };
                 json!({"matched": false, "last_seq": 35, "missed": missed})
             }

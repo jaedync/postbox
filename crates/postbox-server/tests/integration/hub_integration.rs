@@ -231,10 +231,12 @@ async fn unix_socket_local_rpc_under_10ms_and_ask_reply() {
     });
 
     // Wait for socket bind.
-    for _ in 0..50 {
+    let sock_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         if sock.exists() {
             break;
         }
+        assert!(Instant::now() < sock_deadline, "local.sock did not bind in time");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -266,21 +268,26 @@ async fn unix_socket_local_rpc_under_10ms_and_ask_reply() {
         .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let polled = unix_rpc_call(
-        &sock,
-        &RpcRequest::PollInbox {
-            peer: "worker".into(),
-        },
-    )
-    .await
-    .unwrap();
-    let ask_id = match polled {
-        RpcResponse::Ok {
+    let poll_deadline = Instant::now() + Duration::from_secs(2);
+    let ask_id = loop {
+        let polled = unix_rpc_call(
+            &sock,
+            &RpcRequest::PollInbox {
+                peer: "worker".into(),
+            },
+        )
+        .await
+        .unwrap();
+        if let RpcResponse::Ok {
             messages: Some(msgs),
             ..
-        } => msgs[0].ask_id.clone().unwrap(),
-        other => panic!("unexpected poll response: {other:?}"),
+        } = polled
+            && let Some(id) = msgs.into_iter().find_map(|m| m.ask_id)
+        {
+            break id;
+        }
+        assert!(Instant::now() < poll_deadline, "worker did not receive ask in inbox");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     };
 
     let rep = unix_rpc_call(

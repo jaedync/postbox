@@ -1465,8 +1465,8 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
           const resolved = typeof result === "string" ? result : nextDecision;
           decisions = applyDiffDecision(decisions, hunk.id, resolved);
           drawHunks();
-        } catch {
-          // Error is reported by caller; keep server-confirmed state.
+        } catch (err) {
+          console.warn("Diff hunk decision failed:", err?.message || err);
         } finally {
           acceptBtn.disabled = false;
           rejectBtn.disabled = false;
@@ -1633,8 +1633,8 @@ export function renderGalleryArtifact(artifact, { onGalleryUpdate, onGalleryDeci
         Object.assign(item, change);
         onGalleryUpdate?.(items);
         sync();
-      } catch {
-        // The caller shows the error. The card keeps the state that the server confirmed.
+      } catch (err) {
+        console.warn("Gallery decision failed:", err?.message || err);
       } finally {
         pick.disabled = remove.disabled = false;
       }

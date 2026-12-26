@@ -2,7 +2,8 @@
 // Builds the two file viewers into web/viewer/dist. The output is committed, so the server builds without npm.
 //   npm --prefix web/viewer ci && node web/viewer/build.mjs
 import { build } from 'esbuild';
-import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -46,5 +47,13 @@ for (const [folder, wanted] of pick) {
 }
 const head = Buffer.from(JSON.stringify(index));
 const size = Buffer.alloc(4); size.writeUInt32LE(head.length);
-await writeFile(join(out, 'pdf.data'), Buffer.concat([size, head, ...parts]));
+const pdfDataPath = join(out, 'pdf.data');
+const pdfDataTmp = join(out, `.pdf.data.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+try {
+  await writeFile(pdfDataTmp, Buffer.concat([size, head, ...parts]));
+  await rename(pdfDataTmp, pdfDataPath);
+} catch (err) {
+  await rm(pdfDataTmp, { force: true });
+  throw err;
+}
 console.log((await readdir(out, { recursive: true })).sort().join('\n'));

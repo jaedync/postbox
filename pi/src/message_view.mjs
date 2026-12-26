@@ -495,7 +495,7 @@ export function createReplyRenderer(deps = {}) {
     try {
       hint = options?.keyHint?.("app.tools.expand", "to expand") || hint;
     } catch {
-      // Keep the default words.
+      hint = "ctrl+o to expand";
     }
     hint = flatText(hint.replace(/\x1b\[[0-9;]*m/g, "")) || "ctrl+o to expand";
     const lookup = () => deps.lookup?.() ?? emptyLookup();

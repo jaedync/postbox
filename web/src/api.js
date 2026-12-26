@@ -36,8 +36,10 @@ export function saveStoredToken(token) {
   try {
     if (token) window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
     else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
-  } catch {
-    // Ignore storage quota or private-mode restrictions.
+    return true;
+  } catch (err) {
+    console.warn("Could not update stored Postbox token:", err?.name || err);
+    return false;
   }
 }
 
@@ -1006,13 +1008,25 @@ async function parseErrorResponse(res) {
         code = parsed.code;
       }
     }
-  } catch {
-    // Plain-text error body.
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    message = raw || `HTTP ${res.status}`;
   }
   const err = new Error(message);
   err.status = res.status;
   if (code) err.code = code;
   return err;
+}
+
+async function readJsonOrEmpty(res) {
+  try {
+    return await res.json();
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) {
+      console.warn("Could not parse JSON response body:", err?.name || err);
+    }
+    return {};
+  }
 }
 
 export function createApiClient({
@@ -2007,7 +2021,7 @@ export function createApiClient({
         body: JSON.stringify(body),
       });
       if (res.status === 409) {
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonOrEmpty(res);
         return {
           conflict: true,
           server_rev: data.server_rev ?? data.current_rev ?? null,
@@ -2016,7 +2030,7 @@ export function createApiClient({
       if (!res.ok) {
         throw await parseErrorResponse(res);
       }
-      const data = await res.json().catch(() => ({}));
+      const data = await readJsonOrEmpty(res);
       return {
         conflict: false,
         server_rev: data.server_rev ?? data.current_rev ?? expectedRev + 1,

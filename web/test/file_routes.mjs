@@ -52,6 +52,15 @@ function send(req, res, bytes, headers) {
 }
 
 /** Answers a file request and returns true, or returns false for every other path. */
+async function readFileOrNull(filePath) {
+  try {
+    return await readFile(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'EISDIR' || err?.code === 'ENOTDIR') return null;
+    throw err;
+  }
+}
+
 export async function serveFiles(req, res, { bundles = {}, webRoot }) {
   const url = new URL(req.url, 'http://mock');
   const host = `http://${req.headers.host}`;
@@ -64,7 +73,7 @@ export async function serveFiles(req, res, { bundles = {}, webRoot }) {
     const name = normalize(viewer[1]);
     if (name.startsWith('..')) return missing();
     const folder = name.endsWith('.html') ? 'viewer' : 'viewer/dist';
-    const bytes = await readFile(join(webRoot, folder, name)).catch(() => null);
+    const bytes = await readFileOrNull(join(webRoot, folder, name));
     if (!bytes) return missing();
     const policy = `sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; default-src 'none'; script-src ${host} blob: 'unsafe-eval' 'wasm-unsafe-eval'; style-src ${host} 'unsafe-inline'; img-src ${host} data: blob:; connect-src ${host} data: blob:; font-src ${host} data: blob:; worker-src blob:; frame-ancestors ${host}`;
     send(req, res, bytes, { 'Content-Type': name.endsWith('.data') ? 'application/octet-stream' : mimeOf(name), 'Content-Security-Policy': policy, 'Cache-Control': 'no-cache' });
@@ -75,7 +84,7 @@ export async function serveFiles(req, res, { bundles = {}, webRoot }) {
   let path = decodeURIComponent(file[2]) || 'index.html';
   const special = path === '~download' || path === '~poster';
   if (special) path = path === '~poster' ? 'poster.png' : [...(source.files || source).keys()][0];
-  const bytes = source instanceof Map ? source.get(path) : await readFile(join(source, normalize(path))).catch(() => null);
+  const bytes = source instanceof Map ? source.get(path) : await readFileOrNull(join(source, normalize(path)));
   if (!bytes) return missing();
   const policy = `sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads allow-pointer-lock; default-src ${host} ${CDN} data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors ${host}`;
   const name = path.split('/').pop();

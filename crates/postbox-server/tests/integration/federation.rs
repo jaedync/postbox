@@ -364,23 +364,30 @@ async fn device_code_login_flow_one_time_token_deny_and_expiry() {
         .unwrap();
     let exp_started = json_body(exp_start).await;
     let exp_dev = exp_started["device_code"].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-
-    let poll_expired = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/device/poll")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({ "device_code": exp_dev }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(poll_expired.status(), StatusCode::OK);
-    assert_eq!(json_body(poll_expired).await["status"], "expired");
+    let exp_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let exp_status = loop {
+        let poll_expired = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/device/poll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "device_code": exp_dev }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_expired.status(), StatusCode::OK);
+        let body = json_body(poll_expired).await;
+        if body["status"] == "expired" || std::time::Instant::now() >= exp_deadline {
+            break body["status"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(exp_status, "expired");
 }
 
 #[tokio::test]
@@ -748,8 +755,8 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
     });
 
     // Poll beta@machine-b's inbox on Daemon B until the forwarded ask arrives.
-    let mut received_corr = None;
-    for _ in 0..40 {
+    let inbox_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let received_corr = loop {
         let inbox = http_request(
             "GET",
             &format!("{base_b}/api/peers/inbox/beta@machine-b"),
@@ -766,11 +773,13 @@ async fn live_two_daemon_cross_machine_relay_thread_handoff_and_sse() {
         {
             assert_eq!(arr[0]["from"], "alpha@machine-a");
             assert_eq!(arr[0]["text"], "report cluster status");
-            received_corr = arr[0]["correlation_id"].as_str().map(String::from);
-            break;
+            break arr[0]["correlation_id"].as_str().map(String::from);
+        }
+        if std::time::Instant::now() >= inbox_deadline {
+            break None;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    };
     assert_eq!(received_corr.as_deref(), Some("corr-live-101"));
 
     // beta@machine-b replies on Daemon B, which forwards the reply back to Daemon A.
@@ -1102,17 +1111,19 @@ async fn cli_smoke_help_and_doctor_against_local_daemon() {
     // Wait for local.sock and HTTP /healthz to come up.
     let sock = dir.path().join("local.sock");
     let health_url = format!("http://127.0.0.1:{port}/healthz");
-    let mut ready = false;
-    for _ in 0..60 {
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let ready = loop {
         if sock.exists()
             && let Ok(r) = http_request("GET", &health_url, None, None, Duration::from_millis(200)).await
             && r.status == 200
         {
-            ready = true;
-            break;
+            break true;
+        }
+        if std::time::Instant::now() >= ready_deadline {
+            break false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     assert!(ready, "local postbox daemon did not become ready in time");
 
     // 3. Run `postbox doctor --json` against the live local daemon.

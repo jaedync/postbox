@@ -903,6 +903,7 @@ test("two concurrent MCP sessions sharing one agent token get distinct handles, 
   });
   const deadline = Date.now() + 10_000;
   let healthy = false;
+  let lastHealthErr = null;
   while (Date.now() < deadline) {
     try {
       const r = await fetch(`${serverUrl}/healthz`);
@@ -910,12 +911,13 @@ test("two concurrent MCP sessions sharing one agent token get distinct handles, 
         healthy = true;
         break;
       }
-    } catch {
-      // retry
+      lastHealthErr = new Error(`HTTP ${r.status}`);
+    } catch (err) {
+      lastHealthErr = err;
     }
     await new Promise((r) => setTimeout(r, 40));
   }
-  assert.equal(healthy, true, "test hub did not become healthy");
+  assert.equal(healthy, true, `test hub did not become healthy (${lastHealthErr?.message ?? "timeout"})`);
 
   const tokRes = await fetch(`${serverUrl}/api/tokens`, {
     method: "POST",
@@ -1741,6 +1743,7 @@ test("ACP deduplication suppresses duplicate peer registration and attributes ou
 
   const deadline = Date.now() + 10_000;
   let healthy = false;
+  let lastHealthErr = null;
   while (Date.now() < deadline) {
     try {
       const r = await fetch(`${serverUrl}/healthz`);
@@ -1748,12 +1751,13 @@ test("ACP deduplication suppresses duplicate peer registration and attributes ou
         healthy = true;
         break;
       }
-    } catch {
-      // retry
+      lastHealthErr = new Error(`HTTP ${r.status}`);
+    } catch (err) {
+      lastHealthErr = err;
     }
     await new Promise((r) => setTimeout(r, 40));
   }
-  assert.equal(healthy, true, "test hub did not become healthy");
+  assert.equal(healthy, true, `test hub did not become healthy (${lastHealthErr?.message ?? "timeout"})`);
 
   // Register the parent Pi peer first.
   const parentPeer = "pi-parent@local";

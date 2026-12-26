@@ -23,6 +23,7 @@ use tower::ServiceExt;
 
 struct Harness {
     app: axum::Router,
+    state: Arc<AppState>,
     human: String,
     agent1: String,
     agent2: String,
@@ -85,9 +86,10 @@ impl Harness {
         let (_, keep) = store
             .issue_scoped_token("keep", "keeper-1", "keeper", 1)
             .unwrap();
-        let (app, _) = build_app(store);
+        let (app, state) = build_app(store);
         Self {
             app,
+            state,
             human,
             agent1,
             agent2,
@@ -702,7 +704,17 @@ async fn m1_duplicate_correlation_id_returns_409_and_preserves_first_waiter() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let active_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if h.state.liveness.active_wait_edges() >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < active_deadline,
+            "first ask did not register active wait edge"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Second concurrent ask with the same correlation_id MUST fail with 409 Conflict.
     let (st2, _) = h

@@ -171,10 +171,12 @@ async fn test_1_direct_and_three_way_wait_cycle_detection_returns_409_and_emits_
     });
 
     // Wait until both `a -> b` and `b -> c` edges are active in WaitGraph.
-    for _ in 0..50 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         if state.liveness.active_wait_edges() == 2 {
             break;
         }
+        assert!(Instant::now() < deadline, "wait edges did not reach 2");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(state.liveness.active_wait_edges(), 2);
@@ -329,10 +331,12 @@ async fn test_2_peer_disconnect_fast_fails_watch_under_300ms_with_exit_125() {
         .await
     });
 
-    for _ in 0..50 {
+    let edge_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         if state.liveness.active_wait_edges() == 1 {
             break;
         }
+        assert!(Instant::now() < edge_deadline, "wait edge did not become active");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(state.liveness.active_wait_edges(), 1);
@@ -355,10 +359,15 @@ async fn test_2_peer_disconnect_fast_fails_watch_under_300ms_with_exit_125() {
         .expect("spawn postbox watch");
 
     // Wait until the watcher has subscribed to `ask-disconnect-1` on the server.
-    for _ in 0..100 {
+    let watch_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
         if state.event_journal.has_ask_watcher("ask-disconnect-1") {
             break;
         }
+        assert!(
+            Instant::now() < watch_deadline,
+            "postbox watch did not connect in time"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
@@ -455,10 +464,12 @@ async fn test_3_peer_stale_heartbeat_fast_fails_via_sweep_liveness() {
         .await
     });
 
-    for _ in 0..50 {
+    let stale_edge_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         if state.liveness.active_wait_edges() == 1 {
             break;
         }
+        assert!(Instant::now() < stale_edge_deadline, "stale ask wait edge did not become active");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(state.liveness.active_wait_edges(), 1);
@@ -515,10 +526,12 @@ async fn test_4_hard_deadline_expiry_transitions_to_failed_timeout_via_sweep_liv
         .await
     });
 
-    for _ in 0..50 {
+    let timeout_edge_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         if state.liveness.active_wait_edges() == 1 {
             break;
         }
+        assert!(Instant::now() < timeout_edge_deadline, "deadline ask wait edge did not become active");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(state.liveness.active_wait_edges(), 1);
@@ -611,8 +624,8 @@ async fn test_5_central_hub_mode_and_remote_doctor_pass_with_zero_unix_socket() 
         .spawn()
         .expect("spawn postbox serve --mode hub");
 
-    let mut ready = false;
-    for _ in 0..100 {
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let ready = loop {
         if let Ok(resp) = http_request(
             "GET",
             &format!("{server_url}/healthz"),
@@ -623,11 +636,13 @@ async fn test_5_central_hub_mode_and_remote_doctor_pass_with_zero_unix_socket() 
         .await
             && resp.status == 200
         {
-            ready = true;
-            break;
+            break true;
+        }
+        if Instant::now() >= ready_deadline {
+            break false;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    };
     assert!(ready, "hub daemon did not become healthy in time");
 
     // Hub mode MUST NOT create `local.sock` unless `--unix-socket` is explicitly requested.

@@ -1,7 +1,7 @@
 // PLAYWRIGHT_MODULE=/path/to/playwright-core/index.mjs node --test scripts/build-preview.test.mjs
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from 'node:url';
 import { after, before, test } from "node:test";
@@ -67,7 +67,9 @@ test("fixture data: 8 requests and 32 reports, plus one answer in All", () => {
 
 test("the CLI refuses a missing destination or a nonempty directory", () => {
   const marker = join(root, "index.html");
-  writeFileSync(marker, "keep");
+  const markerTmp = join(root, `.index.html.${process.pid}.tmp`);
+  writeFileSync(markerTmp, "keep");
+  renameSync(markerTmp, marker);
   for (const [args, error] of [[[], /usage:/i], [[root], /empty/i]]) {
     const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
     assert.notEqual(result.status, 0);

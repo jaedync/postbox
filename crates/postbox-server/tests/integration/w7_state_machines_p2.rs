@@ -1013,7 +1013,10 @@ async fn h2_regression_active_upload_does_not_block_check_status_or_intake() {
         .unwrap();
     let part_path = hub.dir.path().join("blobs/tmp").join(format!("{sha}.part"));
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !part_path.exists() {
+        loop {
+            if part_path.exists() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

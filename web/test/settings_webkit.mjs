@@ -17,6 +17,16 @@ await topic('two', 'Private topic two');
 const row = (page) => page.locator('.thread-row');
 const notice = (page, text) => page.locator('#notice-bar').getByText(text);
 const release = () => { let go; const held = new Promise((done) => { go = done; }); return { held, go }; };
+const settleRoute = async (op) => {
+  try {
+    await op();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/closed|already handled|intercepted|aborted/i.test(msg)) {
+      throw err;
+    }
+  }
+};
 /** The hub refuses the next request of the page, because its session ended. */
 const endSession = async (page) => {
   await page.context().clearCookies();
@@ -29,13 +39,60 @@ const signIn = async (page) => {
 };
 /** Agents write all the time, and the hub needs longer for its list than the time between two posts. */
 const busyHub = async (t, page) => {
+  let writes = 0;
+  let stopped = false;
+  let inFlight = false;
+  let writeErr = null;
+  const waiters = new Set();
+  const notifyWaiters = () => {
+    for (const check of [...waiters]) check();
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    notifyWaiters();
+  };
+  const waitForMoreWrites = (needed) => {
+    const target = writes + needed;
+    if (stopped || writes >= target) return Promise.resolve();
+    return new Promise((done) => {
+      const check = () => {
+        if (stopped || writes >= target) {
+          waiters.delete(check);
+          done();
+        }
+      };
+      waiters.add(check);
+    });
+  };
   await page.route('**/api/threads', async (route) => {
-    await new Promise((done) => setTimeout(done, 700));
-    await route.continue().catch(() => {});
+    await waitForMoreWrites(2);
+    await settleRoute(() => route.continue());
   });
   let writing = Promise.resolve();
-  const timer = setInterval(() => { writing = post(first, 'News'); }, 250);
-  t.after(async () => { clearInterval(timer); await writing; });
+  const timer = setInterval(() => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    writing = post(first, 'News')
+      .then(() => {
+        writes += 1;
+        notifyWaiters();
+      })
+      .catch((err) => {
+        writeErr = err;
+        stop();
+      })
+      .finally(() => {
+        inFlight = false;
+      });
+  }, 150);
+  page.once('close', stop);
+  t.after(async () => {
+    stop();
+    await writing;
+    if (writeErr) throw writeErr;
+  });
 };
 const settings = async (page) => {
   await page.evaluate(() => { location.hash = '#/settings'; });
@@ -111,7 +168,7 @@ const olderList = async (page, later = (route) => route.continue()) => {
     const answer = await route.fetch();
     made.go();
     await slow.held;
-    return route.fulfill({ response: answer }).catch(() => {});
+    return settleRoute(() => route.fulfill({ response: answer }));
   });
   await post(first, 'News');
   await made.held;
@@ -213,7 +270,7 @@ test('a topic that the reader trashed stays in Trash when an older Trash list an
     const answer = await route.fetch();
     made.go();
     await slow.held;
-    await route.fulfill({ response: answer }).catch(() => {});
+    await settleRoute(() => route.fulfill({ response: answer }));
   }, { times: 1 });
   await post(first, 'News');
   await made.held;
@@ -291,7 +348,7 @@ test('an answer on its way does not hold the sign-in screen', async (t) => {
   await page.route('**/api/artifacts/*/answers', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     await slow.held;
-    await route.abort().catch(() => {});
+    await settleRoute(() => route.abort());
   });
   await page.getByText('Yes', { exact: true }).tap();
   const sent = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/answers'));

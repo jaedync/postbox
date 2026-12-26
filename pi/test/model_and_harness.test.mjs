@@ -225,10 +225,6 @@ test("live postbox hub reflects Pi model_select updates in /api/peers and /api/a
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-model-live-"));
   const dataDir = path.join(root, "data");
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const port = await getFreePort();
-  const addr = `127.0.0.1:${port}`;
-  const baseUrl = `http://${addr}`;
-
   const boot = spawnSync(
     binPath,
     ["--data-dir", dataDir, "token", "bootstrap", "--principal", "owner", "--label", "pi-model-live"],
@@ -237,29 +233,53 @@ test("live postbox hub reflects Pi model_select updates in /api/peers and /api/a
   assert.equal(boot.status, 0, boot.stderr);
   const token = JSON.parse(boot.stdout).token;
 
-  const daemon = spawn(binPath, ["serve", "--mode", "hub", "--addr", addr, "--data-dir", dataDir], {
-    stdio: "ignore",
-  });
-  t.after(() => {
-    daemon.kill("SIGTERM");
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  const deadline = Date.now() + 10_000;
-  let healthy = false;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${baseUrl}/healthz`);
-      if (r.ok) {
-        healthy = true;
+  let daemon = null;
+  let baseUrl = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5 && !baseUrl; attempt += 1) {
+    const port = await getFreePort();
+    const addr = `127.0.0.1:${port}`;
+    const candidateUrl = `http://${addr}`;
+    const proc = spawn(binPath, ["serve", "--mode", "hub", "--addr", addr, "--data-dir", dataDir], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let procStderr = "";
+    proc.stderr.on("data", (chunk) => {
+      procStderr += chunk.toString();
+    });
+    const deadline = Date.now() + 10_000;
+    let healthy = false;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        lastErr = new Error(`daemon exited early with code ${proc.exitCode}: ${procStderr.trim()}`);
         break;
       }
-    } catch {
-      // retry
+      try {
+        const r = await fetch(`${candidateUrl}/healthz`);
+        if (r.ok) {
+          healthy = true;
+          break;
+        }
+        lastErr = new Error(`HTTP ${r.status}`);
+      } catch (err) {
+        lastErr = err;
+      }
+      await new Promise((r) => setTimeout(r, 40));
     }
-    await new Promise((r) => setTimeout(r, 40));
+    if (healthy) {
+      daemon = proc;
+      baseUrl = candidateUrl;
+      break;
+    }
+    if (proc.exitCode === null) {
+      proc.kill("SIGKILL");
+    }
   }
-  assert.equal(healthy, true, "live hub did not become healthy");
+  t.after(() => {
+    daemon?.kill("SIGTERM");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  assert.ok(baseUrl, `live hub did not become healthy (${lastErr?.message ?? "timeout"})`);
 
   const prevParentPeer = process.env.POSTBOX_PARENT_PEER;
   const prevParentHarness = process.env.POSTBOX_PARENT_HARNESS;

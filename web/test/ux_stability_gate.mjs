@@ -1092,9 +1092,21 @@ async function runProfile(browser, mock, profile) {
       return window.__filterChurn;
     });
 
+    const isLocatorVisible = async (locator) => {
+      try {
+        return await locator.isVisible();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/closed|detached/i.test(msg)) {
+          throw err;
+        }
+        return false;
+      }
+    };
+
     // Switch to Agents & Settings and check workspace-pane top shift
     const hasBottomTabs = (await page.locator("#mobile-tab-bar").count()) > 0 &&
-      (await page.locator("#mobile-tab-bar").isVisible().catch(() => false));
+      (await isLocatorVisible(page.locator("#mobile-tab-bar")));
 
     let navTapsToAgents = 1;
     if (profile.isMobile) {
@@ -1109,7 +1121,7 @@ async function runProfile(browser, mock, profile) {
       }
     } else if (profile.viewport.width < 1240) {
       // iPad slide-over or visible nav
-      const sidebarNavVisible = await page.locator("#nav-agents-btn").isVisible().catch(() => false);
+      const sidebarNavVisible = await isLocatorVisible(page.locator("#nav-agents-btn"));
       if (sidebarNavVisible && (await page.evaluate(() => {
         const r = document.getElementById("nav-agents-btn")?.getBoundingClientRect();
         return r && r.left >= 0 && r.right <= window.innerWidth;
@@ -1412,7 +1424,7 @@ async function runProfile(browser, mock, profile) {
     };
 
     // --- Scenario 6: Delayed Media / Image + Mermaid Load VGS ---
-    if (profile.isMobile && (await page.locator("#mobile-back-btn").isVisible().catch(() => false))) {
+    if (profile.isMobile && (await isLocatorVisible(page.locator("#mobile-back-btn")))) {
       await press(page.locator("#mobile-back-btn"));
       await page.waitForSelector('[data-mail-filter="inbox"]');
     }

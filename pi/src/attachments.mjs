@@ -11,6 +11,7 @@
  * bytes of a PNG, JPEG, GIF or WebP file. Text for the model has size caps:
  * a peer cannot fill the agent's context.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -146,6 +147,25 @@ export function artifactFileText(fetched) {
   return `${JSON.stringify(rev.payload ?? null, null, 2)}\n`;
 }
 
+function writeFileAtomicSync(filePath, data, { mode = 0o600 } = {}) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, data, { mode, flag: "wx" });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (cleanupErr) {
+      if (cleanupErr?.code !== "ENOENT") {
+        console.error(`[postbox] failed to remove temp attachment file ${tmpPath}: ${cleanupErr?.message ?? cleanupErr}`);
+      }
+    }
+    throw err;
+  }
+}
+
 /** Save the attachment under `dir`, private to this user. Returns the file path. */
 export function saveArtifact(fetched, dir) {
   const art = fetched.artifact;
@@ -157,7 +177,7 @@ export function saveArtifact(fetched, dir) {
     throw new Error("refusing to save an attachment outside the attachments folder");
   }
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, artifactFileText(fetched), { mode: 0o600 });
+  writeFileAtomicSync(file, artifactFileText(fetched), { mode: 0o600 });
   return file;
 }
 
@@ -247,7 +267,7 @@ export async function readArtifact(client, artifactId, opts = {}) {
       }
       const ext = loaded.mimeType.split("/")[1].replace("jpeg", "jpg");
       const file = path.join(path.dirname(savedPath), `${safeName(item.id || item.title, `image-${images.length + 1}`)}.${ext}`);
-      fs.writeFileSync(file, loaded.bytes, { mode: 0o600 });
+      writeFileAtomicSync(file, loaded.bytes, { mode: 0o600 });
       images.push({ item: index, title: item.title || item.id, src: shortSrc(item.src), mimeType: loaded.mimeType, path: file, data: loaded.bytes.toString("base64") });
     }
   }

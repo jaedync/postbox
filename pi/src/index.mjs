@@ -1524,8 +1524,10 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
       syncSessionModel(event?.model ?? ctx?.model ?? event, { sendHeartbeat: true });
     });
-  } catch {
-    // Guard safely for minimal Pi hosts that do not expose model_select.
+  } catch (err) {
+    if (process.env.POSTBOX_DEBUG === "1") {
+      process.stderr.write(`[postbox] model_select hook unavailable: ${err instanceof Error ? err.name : String(err)}\n`);
+    }
   }
 
   for (const hookName of ["before_agent_start", "turn_start"]) {
@@ -1541,8 +1543,10 @@ export default function registerPostboxExtension(pi, options = {}) {
           }
         }
       });
-    } catch {
-      // Guard safely for minimal Pi hosts that only expose session_start/session_shutdown.
+    } catch (err) {
+      if (process.env.POSTBOX_DEBUG === "1") {
+        process.stderr.write(`[postbox] ${hookName} hook unavailable: ${err instanceof Error ? err.name : String(err)}\n`);
+      }
     }
   }
 
@@ -1577,8 +1581,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (isHttpHub && typeof client.disconnect === "function") {
       try {
         await client.disconnect({ peer: client.peer ?? client.principal });
-      } catch {
-        // Best-effort disconnect when shutting down or when daemon is already stopped.
+      } catch (err) {
+        if (process.env.POSTBOX_DEBUG === "1") {
+          process.stderr.write(`[postbox] shutdown disconnect failed: ${err?.code ?? err?.status ?? (err instanceof Error ? err.name : "error")}\n`);
+        }
       }
     }
     client.close();

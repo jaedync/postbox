@@ -177,7 +177,13 @@ async fn activity_records_send_ask_reply_disconnect_fail_claim_handoff_and_filte
         .await;
     assert_eq!(st, StatusCode::ACCEPTED);
 
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    let reply_ready_at = std::time::Instant::now() + Duration::from_millis(15);
+    loop {
+        if std::time::Instant::now() >= reply_ready_at {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let (st, _) = h
         .req(

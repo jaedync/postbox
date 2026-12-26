@@ -7,6 +7,13 @@ import { checkHealthz, httpJsonRequest, loadSavedCredentials } from "../mcp/daem
 
 const EVENT = process.argv[2] ?? "session-start";
 
+function formatSanitizedError(err) {
+  if (typeof err?.status === "number") return `HTTP ${err.status}`;
+  if (typeof err?.code === "string" && err.code) return err.code;
+  if (err instanceof Error && err.name) return err.name;
+  return "unexpected_error";
+}
+
 function resolveConfiguredTarget() {
   const envUrl = (process.env.POSTBOX_URL || process.env.POSTBOX_SERVER || "").trim();
   const envToken = (process.env.POSTBOX_TOKEN || "").trim();
@@ -46,8 +53,11 @@ async function main() {
     if (Array.isArray(resp.data)) {
       inboxCount = resp.data.length;
     }
-  } catch {
-    // Non-blocking: ignore auth or network errors in lifecycle hooks.
+  } catch (err) {
+    inboxCount = 0;
+    if (process.env.POSTBOX_DEBUG === "1") {
+      process.stderr.write(`[postbox-hook] inbox check skipped: ${formatSanitizedError(err)}\n`);
+    }
   }
 
   if (EVENT === "session-start") {
@@ -70,8 +80,8 @@ async function main() {
 }
 
 main()
-  .catch(() => {
-    // Hooks must remain non-blocking and exit 0.
+  .catch((err) => {
+    process.stderr.write(`[postbox-hook] ${EVENT} hook failed: ${formatSanitizedError(err)}\n`);
   })
   .finally(() => {
     process.exit(0);

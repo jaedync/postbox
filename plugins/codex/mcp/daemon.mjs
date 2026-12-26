@@ -508,8 +508,10 @@ function readClaudeSettingsModel(homedir) {
       if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
         return sanitizeModelName(parsed.model);
       }
-    } catch {
-      // Invalid JSON in settings file is ignored safely.
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) {
+        process.stderr.write(`[postbox] failed to read Claude settings model: ${err?.message ?? err}\n`);
+      }
     }
     return null;
   });
@@ -1016,8 +1018,11 @@ function isProcessAlive(pid) {
       if (closeParen !== -1 && stat.slice(closeParen + 2, closeParen + 3) === "Z") {
         return false;
       }
-    } catch {
-      // Ignore /proc read errors.
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ESRCH") {
+        return false;
+      }
+      return true;
     }
   }
   return true;
@@ -1200,11 +1205,21 @@ export async function ensurePostboxConnection(options = {}) {
   });
 
   if (child.pid) {
-    fs.writeFileSync(
-      pidFile,
-      `${JSON.stringify({ pid: child.pid, addr: localAddr, started_at: Math.floor(Date.now() / 1000) })}\n`,
-      { mode: 0o600 },
-    );
+    const pidTmp = `${pidFile}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    const pidPayload = `${JSON.stringify({ pid: child.pid, addr: localAddr, started_at: Math.floor(Date.now() / 1000) })}\n`;
+    try {
+      fs.writeFileSync(pidTmp, pidPayload, { mode: 0o600, flag: "wx" });
+      fs.renameSync(pidTmp, pidFile);
+    } catch (err) {
+      try {
+        fs.unlinkSync(pidTmp);
+      } catch (cleanupErr) {
+        if (cleanupErr?.code !== "ENOENT") {
+          process.stderr.write(`[postbox] failed to remove temp pid file ${pidTmp}: ${cleanupErr?.message ?? cleanupErr}\n`);
+        }
+      }
+      throw err;
+    }
   }
 
   const startTimeoutMs =
@@ -1250,8 +1265,10 @@ export async function stopManagedDaemon(dataDir, timeoutMs = 3_000) {
   if (isProcessAlive(pid)) {
     try {
       process.kill(pid, "SIGTERM");
-    } catch {
-      // Process may have exited between check and signal.
+    } catch (err) {
+      if (err?.code !== "ESRCH") {
+        throw err;
+      }
     }
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline && isProcessAlive(pid)) {
@@ -1260,16 +1277,20 @@ export async function stopManagedDaemon(dataDir, timeoutMs = 3_000) {
     if (isProcessAlive(pid)) {
       try {
         process.kill(pid, "SIGKILL");
-      } catch {
-        // Ignore ESRCH.
+      } catch (err) {
+        if (err?.code !== "ESRCH") {
+          throw err;
+        }
       }
     }
   }
 
   try {
     fs.unlinkSync(pidFile);
-  } catch {
-    // Ignore ENOENT.
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
   }
   return true;
 }
