@@ -313,29 +313,41 @@ pub(super) async fn mint_event_ticket(
     CachedAuth(_cached): CachedAuth,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let tok = state
-        .federation
-        .resolve_token(&state.store, &headers)
-        .map_err(|s| (s, "unauthorized".into()))?
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "bearer token required".into()))?;
-    let AuthContext::Scoped {
-        scope,
-        principal_id,
-    } = super::state::FederationState::auth_context_from_token(tok.clone())
-        .map_err(|s| (s, "unauthorized".into()))?
-    else {
-        return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
-    };
-    let now = now_secs();
-    let (ticket, expires_at) = state
-        .federation
-        .mint_event_ticket(tok.id, scope, principal_id, now)
-        .map_err(|s| (s, "failed to mint event ticket".into()))?;
-    Ok(Json(serde_json::json!({
-        "ticket": ticket,
-        "expires_in": EVENT_TICKET_TTL_SECS,
-        "expires_at": expires_at,
-    })))
+    // PB-FV01: Snapshot token_cache generation before resolving the token and verify it under
+    // `event_tickets.lock()`. Retry once in case an unrelated token was revoked concurrently;
+    // a revoked caller fails `resolve_token` with 401 on retry.
+    for attempt in 0..2 {
+        let gen_before = state.federation.token_cache_generation();
+        let tok = state
+            .federation
+            .resolve_token(&state.store, &headers)
+            .map_err(|s| (s, "unauthorized".into()))?
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "bearer token required".into()))?;
+        let AuthContext::Scoped {
+            scope,
+            principal_id,
+        } = super::state::FederationState::auth_context_from_token(tok.clone())
+            .map_err(|s| (s, "unauthorized".into()))?
+        else {
+            return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+        };
+        let now = now_secs();
+        match state
+            .federation
+            .mint_event_ticket(tok.id, scope, principal_id, now, gen_before)
+        {
+            Ok((ticket, expires_at)) => {
+                return Ok(Json(serde_json::json!({
+                    "ticket": ticket,
+                    "expires_in": EVENT_TICKET_TTL_SECS,
+                    "expires_at": expires_at,
+                })));
+            }
+            Err(StatusCode::UNAUTHORIZED) if attempt == 0 => continue,
+            Err(s) => return Err((s, "failed to mint event ticket".into())),
+        }
+    }
+    Err((StatusCode::UNAUTHORIZED, "unauthorized".into()))
 }
 
 #[derive(Deserialize)]

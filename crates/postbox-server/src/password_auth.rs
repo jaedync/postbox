@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_store::auth_settings::{
     env_admin_password, hash_password, validate_new_password, verify_password_against,
+    PasswordRotateError,
 };
 use postbox_store::{DeliveryStage, DeliveryTarget};
 use serde::Deserialize;
@@ -168,6 +169,11 @@ impl LoginRateLimiter {
     /// Acquire a bounded permit before running CPU-intensive PBKDF2 hashing.
     pub async fn acquire_hash_permit(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.pbkdf2_permits).acquire_owned().await.ok()
+    }
+
+    /// Report how many concurrent PBKDF2 permits are currently available.
+    pub fn available_hash_permits(&self) -> usize {
+        self.pbkdf2_permits.available_permits()
     }
 
     fn release_in_flight(&self, key: &str) {
@@ -496,25 +502,25 @@ async fn login(
         return json_err(StatusCode::BAD_REQUEST, "label must be 1..=128 chars");
     }
 
-    let (stored_hash, has_human_token) = {
+    let (stored_row, has_human_token) = {
         let Ok(store) = state.store.lock() else {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned");
         };
-        let hash = match store.get_admin_password_hash() {
-            Ok(row) => row.map(|(h, _)| h),
+        let row = match store.get_admin_password_hash() {
+            Ok(row) => row,
             Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
         let has_human = match store.has_any_human_token() {
             Ok(v) => v,
             Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
-        (hash, has_human)
+        (row, has_human)
     };
 
     // PB-BV02: Never allow the legacy `"postbox"` fallback in Hub mode or once any human token
     // exists. Fail closed unless `POSTBOX_ADMIN_PASSWORD` or a stored password hash is configured.
     let allow_default = state.mode == crate::ServerMode::Local && !has_human_token;
-    if stored_hash.is_none() && env_admin_password().is_none() && !allow_default {
+    if stored_row.is_none() && env_admin_password().is_none() && !allow_default {
         return json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "admin password is not configured; set POSTBOX_ADMIN_PASSWORD or configure a password",
@@ -526,8 +532,9 @@ async fn login(
     };
 
     let candidate = body.password;
+    let verified_hash = stored_row.as_ref().map(|(h, _)| h.clone());
     let verified = tokio::task::spawn_blocking(move || {
-        verify_password_against(stored_hash.as_deref(), &candidate, allow_default)
+        verify_password_against(verified_hash.as_deref(), &candidate, allow_default)
     })
     .await
     .unwrap_or(false);
@@ -537,20 +544,44 @@ async fn login(
         return json_err(StatusCode::UNAUTHORIZED, "invalid password");
     }
 
-    attempt.mark_success();
+    enum LoginIssueError {
+        StalePassword,
+        Store(postbox_store::StoreError),
+    }
 
-    let issued = {
+    let issued: Result<(String, bool), LoginIssueError> = {
         let Ok(mut store) = state.store.lock() else {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned");
         };
-        let tok_res = store.issue_scoped_token("human", "owner", &label, now);
-        let default_res = store.is_default_password();
-        tok_res.and_then(|(_, raw)| default_res.map(|is_default| (raw, is_default)))
+        // PB-FV02: Re-verify under the store lock that `admin_password_hash` (and local-default
+        // eligibility) did not change while PBKDF2 ran off-thread.
+        let current_row = match store.get_admin_password_hash() {
+            Ok(row) => row,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        let default_now_disallowed = if stored_row.is_none() && env_admin_password().is_none() {
+            match store.has_any_human_token() {
+                Ok(v) => v,
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        } else {
+            false
+        };
+        if current_row != stored_row || default_now_disallowed {
+            Err(LoginIssueError::StalePassword)
+        } else {
+            let tok_res = store.issue_scoped_token("human", "owner", &label, now_secs());
+            let default_res = store.is_default_password();
+            tok_res
+                .and_then(|(_, raw)| default_res.map(|is_default| (raw, is_default)))
+                .map_err(LoginIssueError::Store)
+        }
     };
 
     let secure_cookie = should_set_secure_cookie(&headers, peer_ip);
     match issued {
         Ok((raw_token, is_default_password)) => {
+            attempt.mark_success();
             let cookie_val = build_session_cookie(&raw_token, secure_cookie);
             let mut resp = (
                 StatusCode::OK,
@@ -570,7 +601,12 @@ async fn login(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp
         }
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(LoginIssueError::StalePassword) => {
+            json_err(StatusCode::UNAUTHORIZED, "password changed during login")
+        }
+        Err(LoginIssueError::Store(e)) => {
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     }
 }
 
@@ -650,22 +686,19 @@ async fn change_password(
     Json(body): Json<ChangePasswordBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let caller = require_human(&state, &headers)?;
-    let caller_token = extract_raw_auth_token(&headers);
-    let now = now_secs();
+    let caller_token = extract_raw_auth_token(&headers)
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "bearer token required".into()))?;
 
-    let stored_hash = {
+    let stored_row = {
         let store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store
-            .get_admin_password_hash()
-            .map_err(map_store_err)?
-            .map(|(h, _)| h)
+        store.get_admin_password_hash().map_err(map_store_err)?
     };
 
     let allow_default = state.mode == crate::ServerMode::Local;
-    if stored_hash.is_none() && env_admin_password().is_none() && !allow_default {
+    if stored_row.is_none() && env_admin_password().is_none() && !allow_default {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "admin password is not configured; set POSTBOX_ADMIN_PASSWORD or configure a password"
@@ -685,8 +718,9 @@ async fn change_password(
         })?;
 
     let current = body.current_password;
+    let verified_hash = stored_row.as_ref().map(|(h, _)| h.clone());
     let current_ok = tokio::task::spawn_blocking(move || {
-        verify_password_against(stored_hash.as_deref(), &current, allow_default)
+        verify_password_against(verified_hash.as_deref(), &current, allow_default)
     })
     .await
     .map_err(|_| {
@@ -716,18 +750,32 @@ async fn change_password(
         })?
         .map_err(map_store_err)?;
 
+    // PB-FV03: Re-verify caller human token non-revocation and expected admin_password_hash CAS
+    // atomically inside one IMMEDIATE SQLite transaction before updating hash and revoking peers.
+    let expected_ref = stored_row.as_ref().map(|(h, ts)| (h.as_str(), *ts));
     let (updated_at, revoked_sessions) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let updated_at = store
-            .store_password_hash(&encoded_hash, now)
-            .map_err(map_store_err)?;
-        let revoked_sessions = store
-            .revoke_other_human_tokens(&caller, caller_token.as_deref(), now)
-            .map_err(map_store_err)?;
-        (updated_at, revoked_sessions)
+        store
+            .rotate_password_hash_atomic(
+                &caller_token,
+                &caller,
+                expected_ref,
+                &encoded_hash,
+                now_secs(),
+            )
+            .map_err(|err| match err {
+                PasswordRotateError::CallerRevoked => {
+                    (StatusCode::UNAUTHORIZED, "caller session was revoked".into())
+                }
+                PasswordRotateError::HashMismatch => (
+                    StatusCode::CONFLICT,
+                    "password was changed concurrently; retry".into(),
+                ),
+                PasswordRotateError::Store(e) => map_store_err(e),
+            })?
     };
 
     Ok(Json(serde_json::json!({

@@ -38,6 +38,29 @@ pub struct PasswordStatus {
     pub updated_at: Option<u64>,
 }
 
+/// Error returned by [`Store::rotate_password_hash_atomic`].
+#[derive(Debug)]
+pub enum PasswordRotateError {
+    /// Caller's human token was revoked or no longer matches an active human session.
+    CallerRevoked,
+    /// `admin_password_hash` changed concurrently between verification and commit.
+    HashMismatch,
+    /// Underlying SQLite or store error.
+    Store(StoreError),
+}
+
+impl From<StoreError> for PasswordRotateError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<rusqlite::Error> for PasswordRotateError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Sql(err))
+    }
+}
+
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(AUTH_SETTINGS_SCHEMA)?;
     Ok(())
@@ -317,6 +340,91 @@ impl Store {
         )?;
         Ok(now)
     }
+
+    /// Atomically re-verify caller human token non-revocation and expected `admin_password_hash`
+    /// CAS inside a single `IMMEDIATE` SQLite transaction, store the new password hash, and revoke
+    /// all other active human tokens.
+    pub fn rotate_password_hash_atomic(
+        &mut self,
+        caller_raw_token: &str,
+        expected_principal_id: &str,
+        expected_hash: Option<(&str, u64)>,
+        new_encoded_hash: &str,
+        now: u64,
+    ) -> Result<(u64, usize), PasswordRotateError> {
+        let caller_hash = crate::hash_secret(caller_raw_token);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // PB-FV03: Re-verify the caller's human token is still unrevoked inside the write tx.
+        let caller_row: Option<(String, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END,
+                        principal_id,
+                        revoked_at
+                 FROM tokens
+                 WHERE hash = ?1",
+                params![caller_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((scope, principal_id, revoked_at)) = caller_row else {
+            return Err(PasswordRotateError::CallerRevoked);
+        };
+        if revoked_at.is_some() || scope != "human" || principal_id != expected_principal_id {
+            return Err(PasswordRotateError::CallerRevoked);
+        }
+
+        // PB-FV03: Compare-and-swap against the password hash verified before PBKDF2 ran.
+        let current_row: Option<(String, u64)> = tx
+            .query_row(
+                "SELECT value, updated_at FROM auth_settings WHERE key = ?1",
+                params![ADMIN_PASSWORD_HASH_KEY],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+            )
+            .optional()?;
+        let current_ref = current_row
+            .as_ref()
+            .map(|(h, ts)| (h.as_str(), *ts));
+        if current_ref != expected_hash {
+            return Err(PasswordRotateError::HashMismatch);
+        }
+
+        tx.execute(
+            "INSERT INTO auth_settings(key, value, updated_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value,
+               updated_at = excluded.updated_at",
+            params![ADMIN_PASSWORD_HASH_KEY, new_encoded_hash, now as i64],
+        )?;
+
+        let revoked_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM tokens
+                 WHERE (scope = 'human' OR via = 'human')
+                   AND revoked_at IS NULL
+                   AND hash != ?1",
+            )?;
+            let mapped = stmt.query_map(params![caller_hash], |r| r.get::<_, String>(0))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let changed = tx.execute(
+            "UPDATE tokens
+             SET revoked_at = ?1
+             WHERE (scope = 'human' OR via = 'human')
+               AND revoked_at IS NULL
+               AND hash != ?2",
+            params![now as i64, caller_hash],
+        )?;
+
+        tx.commit()?;
+        if changed > 0 {
+            self.notify_token_revoked(&revoked_ids);
+        }
+        Ok((now, changed))
+    }
 }
 
 #[cfg(test)]
@@ -405,5 +513,88 @@ mod tests {
             .verify_admin_password("correct-horse-battery")
             .unwrap());
         assert!(!reopened.verify_admin_password("postbox").unwrap());
+    }
+
+    #[test]
+    fn rotate_password_hash_atomic_enforces_caller_liveness_and_hash_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rotate_atomic.db");
+        let mut store = Store::open(&db, Config::default()).unwrap();
+
+        let (h1_rec, h1_tok) = store
+            .issue_scoped_token("human", "owner", "primary", 100)
+            .unwrap();
+        let (h2_rec, h2_tok) = store
+            .issue_scoped_token("human", "owner", "secondary", 100)
+            .unwrap();
+        let (_a1_rec, a1_tok) = store
+            .issue_scoped_token("agent", "agent-1", "agent", 100)
+            .unwrap();
+
+        store.set_password("initial-secret", 100).unwrap();
+        let initial_row = store.get_admin_password_hash().unwrap().unwrap();
+        let new_hash = hash_password("rotated-secret").unwrap();
+
+        // 1. Agent token cannot rotate password.
+        assert!(matches!(
+            store.rotate_password_hash_atomic(
+                &a1_tok,
+                "agent-1",
+                Some((initial_row.0.as_str(), initial_row.1)),
+                &new_hash,
+                101,
+            ),
+            Err(PasswordRotateError::CallerRevoked)
+        ));
+
+        // 2. Stale expected hash fails CAS without mutating password or revoking tokens.
+        assert!(matches!(
+            store.rotate_password_hash_atomic(
+                &h1_tok,
+                "owner",
+                Some(("stale-hash", 99)),
+                &new_hash,
+                101,
+            ),
+            Err(PasswordRotateError::HashMismatch)
+        ));
+        assert!(store.authenticate_scoped(&h2_tok).is_ok());
+        assert_eq!(store.get_admin_password_hash().unwrap(), Some(initial_row.clone()));
+
+        // 3. Revoked human token fails with CallerRevoked without mutating password or revoking h1.
+        store.revoke_token(&h2_rec.id, 102).unwrap();
+        assert!(matches!(
+            store.rotate_password_hash_atomic(
+                &h2_tok,
+                "owner",
+                Some((initial_row.0.as_str(), initial_row.1)),
+                &new_hash,
+                103,
+            ),
+            Err(PasswordRotateError::CallerRevoked)
+        ));
+        assert!(store.authenticate_scoped(&h1_tok).is_ok());
+        assert_eq!(store.get_admin_password_hash().unwrap(), Some(initial_row.clone()));
+
+        // 4. Valid active human token + matching CAS atomically updates hash and revokes other human tokens.
+        let (_h3_rec, h3_tok) = store
+            .issue_scoped_token("human", "owner", "other-active", 104)
+            .unwrap();
+        let (updated_at, revoked) = store
+            .rotate_password_hash_atomic(
+                &h1_tok,
+                "owner",
+                Some((initial_row.0.as_str(), initial_row.1)),
+                &new_hash,
+                105,
+            )
+            .unwrap();
+        assert_eq!(updated_at, 105);
+        assert_eq!(revoked, 1);
+        assert_eq!(store.get_admin_password_hash().unwrap(), Some((new_hash, 105)));
+        assert!(store.authenticate_scoped(&h1_tok).is_ok());
+        assert!(store.authenticate_scoped(&h3_tok).is_err());
+        assert!(store.authenticate_scoped(&a1_tok).is_ok());
+        let _ = h1_rec;
     }
 }

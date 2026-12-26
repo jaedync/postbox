@@ -258,6 +258,11 @@ impl FederationState {
         Arc::clone(&self.token_cache)
     }
 
+    /// Current monotonic token-revocation generation of `token_cache`.
+    pub fn token_cache_generation(&self) -> u64 {
+        self.token_cache.generation()
+    }
+
     pub(crate) fn event_tickets_handle(
         &self,
     ) -> Arc<Mutex<HashMap<String, EventTicketRecord>>> {
@@ -532,17 +537,23 @@ impl FederationState {
     }
 
     /// Mint a short-lived single-use SSE / `/api/wait` ticket bound to an authenticated token ID.
+    /// Verifies under the `event_tickets` lock that no token revocation occurred since
+    /// `expected_gen` was snapshotted before authenticating the caller (PB-FV01).
     pub fn mint_event_ticket(
         &self,
         token_id: String,
         scope: TokenScope,
         principal_id: String,
         now: u64,
+        expected_gen: u64,
     ) -> Result<(String, u64), StatusCode> {
         let mut tickets = self
             .event_tickets
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if self.token_cache.generation() != expected_gen {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
         tickets.retain(|_, rec| rec.expires_at > now);
         if tickets.len() >= MAX_ACTIVE_EVENT_TICKETS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
