@@ -69,7 +69,7 @@ cargo clippy "${OFFLINE_FLAG[@]}" --workspace --all-targets -- -D warnings
 step "2/8 Rust workspace and formal conformance tests"
 cargo test "${OFFLINE_FLAG[@]}" --workspace
 
-step "3/8 Formal verification drift check (formal/thread-engine)"
+step "3/8 Formal verification drift check (formal/thread-engine and formal/auth-toctou)"
 FV_SCRIPT="${FV_MJS:-}"
 if [[ -z "$FV_SCRIPT" ]] && command -v fv.mjs >/dev/null 2>&1; then
   FV_SCRIPT="$(command -v fv.mjs)"
@@ -91,6 +91,7 @@ else
     console.log("in sync: no covered file changed after " + manifest.syncCommit);
   '
 fi
+./scripts/verify-formal-auth.sh --drift-only
 
 step "4/8 Build postbox binary for Node integration tests"
 cargo build "${OFFLINE_FLAG[@]}" --bin postbox
@@ -143,7 +144,7 @@ fi
 
 step "8/8 Shell syntax and gitleaks secret scan"
 sh -n scripts/install.sh
-bash -n scripts/verify-all.sh deploy/postbox-backup.sh plugins/codex/install.sh .githooks/pre-push
+bash -n scripts/verify-all.sh scripts/verify-formal-auth.sh scripts/verify-chaos-sigkill.sh deploy/postbox-backup.sh plugins/codex/install.sh .githooks/pre-push
 
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks detect --no-git --source . --redact

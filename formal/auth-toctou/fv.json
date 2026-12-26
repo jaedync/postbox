@@ -1,0 +1,223 @@
+{
+  "spec": "postbox_protocol.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "AgentCannotSatisfyHumanGate",
+    "PasswordRotationAtomic",
+    "RevokedTokenCannotOpenNewStream",
+    "DeliveryStageMonotonic",
+    "NoForeignPeerLeak"
+  ],
+  "syncCommit": "93db5479d6f490b5e102e2b5cef33d1940dd8171",
+  "covers": [
+    {
+      "path": "crates/postbox-server/src/password_auth.rs",
+      "what": "login PB-BV02 and PB-FV02 CAS (:450-613), logout (:616-660), change_password PB-FV03 (:682-795), ack_delivery (:797-904)"
+    },
+    {
+      "path": "crates/postbox-store/src/auth_settings.rs",
+      "what": "verify_password_against (:255-272), rotate_password_hash_atomic IMMEDIATE transaction (:344-415)"
+    },
+    {
+      "path": "crates/postbox-store/src/lib.rs",
+      "what": "has_any_human_token, revoke_token, revoke_token_by_secret, notify_token_revoked"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/auth.rs",
+      "what": "auth_scope_middleware (:206-308), mint_event_ticket PB-FV01 generation check (:312-350), revoke_token (:850-874)"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/state.rs",
+      "what": "TokenAuthCache (:23-66), token_cache_generation (:262-264), mint_event_ticket (:540-578), resolve_event_ticket (:582-601)"
+    },
+    {
+      "path": "crates/postbox-server/src/lib.rs",
+      "what": "on_token_revoked_ids wiring (:281-290), resolve_auth_or_ticket_async (:391-413)"
+    },
+    {
+      "path": "crates/postbox-server/src/events.rs",
+      "what": "JournalFilter::allows_visibility (:316-352), check_target_access (:1621-1720), replay_handler (:1719-1858)"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/forward.rs",
+      "what": "federation_forward (:20-104), enforce_forward_sender (:110-147), relayed_answer_sender (:151-191)"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/validation.rs",
+      "what": "require_federation_forward_caller (:61-90)"
+    },
+    {
+      "path": "crates/postbox-server/src/artifacts_api.rs",
+      "what": "post_answers human gate (:745-895)"
+    },
+    {
+      "path": "crates/postbox-store/src/artifacts/forms.rs",
+      "what": "submit_form_response require_human_principal (:69-162)"
+    },
+    {
+      "path": "crates/postbox-store/src/delivery.rs",
+      "what": "DeliveryStage::rank (:90-97), transition_delivery (:200-275), mark_delivery_delivered (:801-822)"
+    }
+  ],
+  "checks": [
+    {
+      "name": "faithful",
+      "why": "Exhaustive TLC verification of live 93db547 with PB-FV01, PB-FV02, and PB-FV03 fixes enabled across all 5 safety invariants.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-pb-fv01-mint-toctou",
+      "base": "faithful",
+      "mirrors": "PB-FV01: federation/auth.rs:319-348 and federation/state.rs:553 omitting token_cache.generation() check under event_tickets.lock()",
+      "replace": [
+        {
+          "from": "pure val FIX_PB_FV01_MINT_GEN = true",
+          "to": "pure val FIX_PB_FV01_MINT_GEN = false"
+        }
+      ],
+      "expect": {
+        "violates": "RevokedTokenCannotOpenNewStream"
+      }
+    },
+    {
+      "name": "mutant-pb-fv02-login-toctou",
+      "base": "faithful",
+      "mirrors": "PB-FV02: password_auth.rs:553-589 omitting post-PBKDF2 admin_password_hash CAS under state.store.lock()",
+      "replace": [
+        {
+          "from": "pure val FIX_PB_FV02_LOGIN_CAS = true",
+          "to": "pure val FIX_PB_FV02_LOGIN_CAS = false"
+        }
+      ],
+      "expect": {
+        "violates": "PasswordRotationAtomic"
+      }
+    },
+    {
+      "name": "mutant-pb-fv03-rotate-toctou",
+      "base": "faithful",
+      "mirrors": "PB-FV03: auth_settings.rs:344-415 omitting caller token non-revocation and password hash CAS inside IMMEDIATE transaction",
+      "replace": [
+        {
+          "from": "pure val FIX_PB_FV03_ROTATE_CAS = true",
+          "to": "pure val FIX_PB_FV03_ROTATE_CAS = false"
+        }
+      ],
+      "expect": {
+        "violates": "PasswordRotationAtomic"
+      }
+    },
+    {
+      "name": "mutant-pb-bv02-default-password",
+      "base": "faithful",
+      "mirrors": "PB-BV02: password_auth.rs:521 and auth_settings.rs:255 allowing default \"postbox\" password in Hub mode or after a human token exists",
+      "replace": [
+        {
+          "from": "val allowDefault = (not(HUB_MODE) and not(hasAnyHumanToken))",
+          "to": "val allowDefault = true"
+        }
+      ],
+      "expect": {
+        "violates": "AgentCannotSatisfyHumanGate"
+      }
+    },
+    {
+      "name": "mutant-pb-b02-all-stream-leak",
+      "base": "faithful",
+      "mirrors": "PB-B02: events.rs:316-352 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
+      "replace": [
+        {
+          "from": "val filterIsolatesAll = true",
+          "to": "val filterIsolatesAll = false"
+        }
+      ],
+      "expect": {
+        "violates": "NoForeignPeerLeak"
+      }
+    },
+    {
+      "name": "mutant-pb-b02-all-mutates-delivery",
+      "base": "faithful",
+      "mirrors": "PB-B02: events.rs:1750 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "replace": [
+        {
+          "from": "val requireExplicitTargetForDelivery = true",
+          "to": "val requireExplicitTargetForDelivery = false"
+        }
+      ],
+      "expect": {
+        "violates": "DeliveryStageMonotonic"
+      }
+    },
+    {
+      "name": "mutant-pb-b04-revocation-keeps-tickets",
+      "base": "faithful",
+      "mirrors": "PB-B04: lib.rs:281-290 omitting event_tickets purge on token revocation",
+      "replace": [
+        {
+          "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",
+          "to": "    val purgeTicketsOnRevoke = false\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,"
+        }
+      ],
+      "expect": {
+        "violates": "RevokedTokenCannotOpenNewStream"
+      }
+    },
+    {
+      "name": "mutant-pb-b04-ticket-reusable",
+      "base": "faithful",
+      "mirrors": "PB-B04: federation/state.rs:591 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "replace": [
+        {
+          "from": "val consumeSingleUse = true",
+          "to": "val consumeSingleUse = false"
+        }
+      ],
+      "expect": {
+        "violates": "RevokedTokenCannotOpenNewStream"
+      }
+    },
+    {
+      "name": "mutant-delivery-regression",
+      "base": "faithful",
+      "mirrors": "postbox-store/src/delivery.rs:224-255 allowing Delivered ack to regress PickedUp back to Delivered",
+      "replace": [
+        {
+          "from": "(reqStage == STAGE_DELIVERED and deliveryStage == STAGE_SENT) or",
+          "to": "(reqStage == STAGE_DELIVERED and deliveryStage >= STAGE_SENT) or"
+        }
+      ],
+      "expect": {
+        "violates": "DeliveryStageMonotonic"
+      }
+    },
+    {
+      "name": "mutant-pb-b01-agent-forward-spoof",
+      "base": "faithful",
+      "mirrors": "PB-B01: federation/validation.rs:61-90 allowing TokenScope::Agent to call POST /api/federation/forward",
+      "replace": [
+        {
+          "from": "val allowAgentRelay = false",
+          "to": "val allowAgentRelay = true"
+        }
+      ],
+      "expect": {
+        "violates": "NoForeignPeerLeak"
+      }
+    },
+    {
+      "name": "mutant-pb-b01-cross-machine-relay-spoof",
+      "base": "faithful",
+      "mirrors": "PB-B01: federation/forward.rs:110-147 omitting relay bound-machine check (m2 relay spoofing m1)",
+      "replace": [
+        {
+          "from": "val checkRelayMachineBinding = true",
+          "to": "val checkRelayMachineBinding = false"
+        }
+      ],
+      "expect": {
+        "violates": "NoForeignPeerLeak"
+      }
+    }
+  ]
+}
