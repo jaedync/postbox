@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 93db5479d6f490b5e102e2b5cef33d1940dd8171 (crates/{postbox-server,postbox-store}).
+// Sync commit: 321862b2db2681e3061087c56588d12721299489 (crates/{postbox-server,postbox-store}).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -27,16 +27,19 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // Live 93db547 TOCTOU defenses (enabled by default; each mutant flips one to false):
+  // Live 321862b TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
   // - PB-FV01 (federation/auth.rs:312-350, federation/state.rs:262-264,540-578):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
-  // - PB-FV02 (password_auth.rs:502-589):
+  // - PB-FV02 (password_auth.rs:523-610):
   //     re-check admin_password_hash and local-default eligibility under state.store.lock() after PBKDF2
-  // - PB-FV03 (password_auth.rs:682-780, auth_settings.rs:344-415):
+  // - PB-FV03 (password_auth.rs:707-840, auth_settings.rs:344-415):
   //     re-verify caller human token liveness and admin_password_hash CAS inside one IMMEDIATE transaction
+  // - Human-only initial password setup (password_auth.rs:716, auth_settings.rs:375):
+  //     only Principal::Human may call POST /api/auth/password (including initial Hub setup)
   pure val FIX_PB_FV01_MINT_GEN = true
   pure val FIX_PB_FV02_LOGIN_CAS = true
   pure val FIX_PB_FV03_ROTATE_CAS = true
+  pure val FIX_PW_REQUIRE_HUMAN = true
 
   type TokenInfo = {
     exists: bool,
@@ -72,11 +75,12 @@ module postbox_protocol {
     holder: str
   }
 
-  // Pending in-flight POST /api/auth/password across 3 awaits (password_auth.rs:682-780)
+  // Pending in-flight POST /api/auth/password across PBKDF2 awaits (password_auth.rs:707-840)
   type PendingRotate = {
     in_flight: bool,
     caller_tok: str,
     pw_epoch_seen: int,
+    configured_seen: bool,
     holder: str
   }
 
@@ -129,7 +133,7 @@ module postbox_protocol {
   }
 
   pure val NO_ROTATE: PendingRotate = {
-    in_flight: false, caller_tok: "", pw_epoch_seen: 0, holder: ""
+    in_flight: false, caller_tok: "", pw_epoch_seen: 0, configured_seen: false, holder: ""
   }
 
   action keepAuth = all {
@@ -341,18 +345,19 @@ module postbox_protocol {
     }
   }
 
-  // Action 3a: POST /api/auth/password — Segment 1: require_human + read stored_row, then drop locks
-  // across 3 awaits (acquire_hash_permit, verify PBKDF2, hash PBKDF2) (password_auth.rs:682-751).
-  // In Hub mode requires configured password (password_auth.rs:699-706).
+  // Action 3a: POST /api/auth/password (initial Hub setup or rotation) - Segment 1:
+  // require_human + read stored_row, then drop locks across PBKDF2 awaits (password_auth.rs:707-805).
+  // In unconfigured Hub mode, Principal::Human may start initial setup (hasConfiguredPassword stays false
+  // until atomic commit); non-human callers are blocked by require_human and rotate_password_hash_atomic.
   action pwRotateBegin(callerTok: str): bool = all {
-    Set("th1", "th2").contains(callerTok),
+    Set("th1", "th2", "ta2").contains(callerTok),
     not(pendingRotate.in_flight),
     pwOps < MAX_PW_OPS,
     tokens.get(callerTok).exists,
     not(tokens.get(callerTok).revoked),
-    tokens.get(callerTok).scope == "human",
+    (not(FIX_PW_REQUIRE_HUMAN) or tokens.get(callerTok).scope == "human"),
     all {
-      hasConfiguredPassword' = true,
+      hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
       hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
@@ -365,6 +370,7 @@ module postbox_protocol {
         in_flight: true,
         caller_tok: callerTok,
         pw_epoch_seen: pwEpoch,
+        configured_seen: hasConfiguredPassword,
         holder: tokens.get(callerTok).holder
       },
       loginOps' = loginOps,
@@ -376,17 +382,23 @@ module postbox_protocol {
     }
   }
 
-  // Action 3b: POST /api/auth/password — Segment 2: re-lock store and run rotate_password_hash_atomic
-  // inside one IMMEDIATE SQLite transaction verifying caller non-revocation + password hash CAS (PB-FV03)
-  // (password_auth.rs:753-795; auth_settings.rs:344-415; lib.rs:281-290).
-  // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly within 3.93M states; concurrent
-  // dual-rotation hash CAS is tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
+  // Action 3b: POST /api/auth/password (initial Hub setup or rotation) - Segment 2:
+  // re-lock store and run rotate_password_hash_atomic inside one IMMEDIATE SQLite transaction
+  // verifying caller human liveness + expected password hash CAS (PB-FV03)
+  // (password_auth.rs:806-840; auth_settings.rs:344-415; lib.rs:281-290).
+  // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly; concurrent dual-setup and
+  // dual-rotation hash CAS are tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
   action pwRotateCommit = all {
     pendingRotate.in_flight,
     val callerTok = pendingRotate.caller_tok
+    val callerNotHuman = (tokens.get(callerTok).scope != "human")
     val callerWasRevoked = tokens.get(callerTok).revoked
     val epochChanged = (pendingRotate.pw_epoch_seen != pwEpoch)
-    val allowedToCommit = (not(FIX_PB_FV03_ROTATE_CAS) or (not(callerWasRevoked) and not(epochChanged)))
+    val configuredChanged = (pendingRotate.configured_seen != hasConfiguredPassword)
+    val allowedToCommit = (
+      not(FIX_PB_FV03_ROTATE_CAS) or
+      (not(callerWasRevoked) and not(epochChanged) and not(configuredChanged) and (not(FIX_PW_REQUIRE_HUMAN) or not(callerNotHuman)))
+    )
     val revokedSet = TOKENS.filter(id =>
       id != callerTok and tokens.get(id).exists and not(tokens.get(id).revoked) and tokens.get(id).scope == "human"
     )
@@ -413,7 +425,7 @@ module postbox_protocol {
       keepForm,
       p1PrivateEventExists' = p1PrivateEventExists,
       replayOps' = replayOps,
-      humanTokenTakenOver' = humanTokenTakenOver,
+      humanTokenTakenOver' = (humanTokenTakenOver or callerNotHuman),
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
@@ -772,7 +784,7 @@ module postbox_protocol {
     attackerDefaultPasswordLogin(att),
     loginBeginVerify,
     loginFinishIssue,
-    nondet pt = Set("th1", "th2").oneOf()
+    nondet pt = Set("th1", "th2", "ta2").oneOf()
     pwRotateBegin(pt),
     pwRotateCommit,
     nondet rt = TOKENS.oneOf()

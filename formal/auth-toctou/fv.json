@@ -8,11 +8,11 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "93db5479d6f490b5e102e2b5cef33d1940dd8171",
+  "syncCommit": "321862b2db2681e3061087c56588d12721299489",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
-      "what": "login PB-BV02 and PB-FV02 CAS (:450-613), logout (:616-660), change_password PB-FV03 (:682-795), ack_delivery (:797-904)"
+      "what": "login PB-BV02 and PB-FV02 CAS (:471-634), logout (:637-681), password_status (:685-705), change_password initial setup and PB-FV03 (:707-840), ack_delivery (:842-969)"
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
@@ -62,8 +62,22 @@
   "checks": [
     {
       "name": "faithful",
-      "why": "Exhaustive TLC verification of live 93db547 with PB-FV01, PB-FV02, and PB-FV03 fixes enabled across all 5 safety invariants.",
+      "why": "Exhaustive TLC verification of live 321862b with Hub initial password setup and PB-FV01, PB-FV02, and PB-FV03 fixes enabled across all 5 safety invariants.",
       "expect": "pass"
+    },
+    {
+      "name": "mutant-pw-initial-setup-non-human",
+      "base": "faithful",
+      "mirrors": "password_auth.rs:716 and auth_settings.rs:375 allowing an agent token to call POST /api/auth/password during unconfigured Hub bootstrap",
+      "replace": [
+        {
+          "from": "pure val FIX_PW_REQUIRE_HUMAN = true",
+          "to": "pure val FIX_PW_REQUIRE_HUMAN = false"
+        }
+      ],
+      "expect": {
+        "violates": "AgentCannotSatisfyHumanGate"
+      }
     },
     {
       "name": "mutant-pb-fv01-mint-toctou",
