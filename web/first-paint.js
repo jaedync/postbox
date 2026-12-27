@@ -150,8 +150,8 @@
   // again. A new fetch of the same address replaces it.
   function refetchAssets() {
     const hints = document.querySelectorAll('link[rel="modulepreload"],link[rel="preload"][as="style"]');
-    const signal = AbortSignal.timeout(5000);
-    return Promise.allSettled(Array.from(hints, ({href}) => fetch(href, {cache:'reload', signal})));
+    const files = Array.from(hints, async ({href}) => (await fetch(href, {cache:'reload'})).arrayBuffer());
+    return Promise.race([Promise.allSettled(files), new Promise(done => setTimeout(done, 5000))]);
   }
   document.addEventListener('click', async ({target}) => {
     if (target.id !== 'startup-reload') return;

@@ -102,6 +102,8 @@ async function retry(options, path) {
   const page = await browser.newPage({...options,serviceWorkers:'block'});
   page.setDefaultTimeout(6000);
   try {
+    // The recovery must also work in a Safari that has no AbortSignal.timeout.
+    await page.addInitScript(() => { delete AbortSignal.timeout; });
     // WebKit can retry a failed speculative preload during the same navigation.
     await page.route('**/'+path, route=>route.abort());
     const requests = [];
