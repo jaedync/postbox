@@ -17,7 +17,7 @@ if (shots) mkdirSync(shots, { recursive: true });
 
 const { webkit, devices } = await loadPlaywright();
 export const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
-export const home = mkdtempSync(join(target, 'stage-live-'));
+export const home = mkdtempSync(join(process.env.TMPDIR || target, 'stage-live-'));
 export const password = randomBytes(24).toString('hex');
 export const hub = await startHub();
 after(async () => {

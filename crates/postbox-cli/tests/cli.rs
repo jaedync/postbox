@@ -1675,6 +1675,75 @@ async fn spawn_server(data_dir: &std::path::Path, flags: &[&str], envs: &[(&str,
 }
 
 #[tokio::test]
+async fn cli_proxy_lan_requires_separate_trust_and_host_options() {
+    let flags = ["--mode", "hub", "--passwordless-lan"];
+    let proxy = ("POSTBOX_PASSWORDLESS_LAN_TRUST_PROXY_CIDRS", "127.0.0.1");
+    let hosts = ("POSTBOX_PASSWORDLESS_LAN_HOSTS", "other.example.com,postbox.example.com");
+    let rate_limit = ("POSTBOX_TRUST_PROXY_CIDRS", "127.0.0.1");
+    for (args, envs, expected) in [
+        (flags.to_vec(), vec![hosts, rate_limit], 403),
+        (flags.to_vec(), vec![proxy], 403),
+        (vec!["--mode", "hub"], vec![proxy, hosts], 403),
+        (flags.to_vec(), vec![proxy, hosts], 200),
+        (vec!["--mode", "hub", "--passwordless-lan", "--passwordless-lan-hosts", hosts.1,
+              "--passwordless-lan-trust-proxy-cidrs", "172.21.0.2,127.0.0.1/32"], vec![], 200),
+    ] {
+        let dir = TempDir::new("postbox-lan-proxy");
+        let (_daemon, url) = spawn_server(dir.path(), &args, &envs).await;
+        let response = reqwest::Client::new().post(format!("{url}/api/auth/lan-session"))
+            .header("host", "postbox.example.com")
+            .header("origin", "https://postbox.example.com")
+            .header("x-forwarded-for", "100.64.0.10")
+            .header("x-forwarded-proto", "https")
+            .send().await.unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{args:?} {envs:?}");
+    }
+}
+
+#[tokio::test]
+async fn cli_proxy_lan_keeps_a_stored_password_with_an_environment_password() {
+    let dir = TempDir::new("postbox-lan-env");
+    let path = dir.path().join("postbox.db");
+    let mut store = Store::open(&path, Config::default()).unwrap();
+    let (_, owner) = store.bootstrap_human_token("owner", "cli", false, 1).unwrap();
+    store.set_password("test-original", 2).unwrap();
+    let env = ("POSTBOX_ADMIN_PASSWORD", "test-environment");
+    let (_daemon, url) = spawn_server(dir.path(), &["--mode", "hub", "--passwordless-lan"], &[env]).await;
+    let client = reqwest::Client::new();
+    let status = client.get(format!("{url}/api/auth/password/status")).bearer_auth(&owner)
+        .send().await.unwrap().text().await.unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["password_source"], "stored");
+    assert_eq!(status["can_remove_password"], false);
+    let remove = client.post(format!("{url}/api/auth/password/remove")).bearer_auth(&owner)
+        .header("content-type", "application/json").body(r#"{"current_password":"test-original"}"#)
+        .send().await.unwrap();
+    assert_eq!(remove.status().as_u16(), 409);
+    let local = Command::new(env!("CARGO_BIN_EXE_postbox")).env_clear().env(env.0, env.1)
+        .args(["password", "remove", "--local-db"]).arg(path).output().unwrap();
+    assert!(!local.status.success());
+    assert!(store.get_admin_password_hash().unwrap().is_some());
+}
+
+#[test]
+fn cli_proxy_lan_rejects_invalid_settings_before_opening_the_database() {
+    let dir = TempDir::new("postbox-invalid-lan");
+    for (key, value, expected) in [
+        ("POSTBOX_PASSWORDLESS_LAN_TRUST_PROXY_CIDRS", "127.0.0.1,192.0.2.1/33", "CIDR"),
+        ("POSTBOX_PASSWORDLESS_LAN_HOSTS", "https://postbox.example.com", "hostname"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .env_clear().env(key, value)
+            .arg("--data-dir").arg(dir.path())
+            .args(["serve", "--mode", "hub", "--addr", "invalid"])
+            .output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(expected), "{key}");
+        assert!(!dir.path().join("postbox.db").exists());
+    }
+}
+
+#[tokio::test]
 async fn cli_serve_opens_the_lan_by_mode_and_flag_until_a_password_exists() {
     let client = reqwest::Client::new();
     let lan_session = |url: String| {
@@ -1693,14 +1762,23 @@ async fn cli_serve_opens_the_lan_by_mode_and_flag_until_a_password_exists() {
         assert_eq!(lan_session(url).await, expected, "{flags:?} {envs:?}");
     }
 
-    // `password set` closes the LAN access of a running local server.
+    check_cli_password_lifecycle(&["--mode", "local"]).await;
+    check_cli_password_lifecycle(&["--mode", "hub", "--passwordless-lan"]).await;
+}
+
+async fn check_cli_password_lifecycle(flags: &[&str]) {
+    let client = reqwest::Client::new();
     let dir = TempDir::new("postbox-lan-cli");
     let owner = {
         let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
         store.bootstrap_human_token("owner", "owner", false, 1).unwrap().1
     };
-    let (_daemon, url) = spawn_server(dir.path(), &["--mode", "local"], &[]).await;
-    let password = |args: &'static [&'static str], stdin: &'static str| {
+    let (_daemon, url) = spawn_server(dir.path(), flags, &[]).await;
+    let lan_session = || async {
+        client.post(format!("{url}/api/auth/lan-session")).header("origin", &url)
+            .send().await.unwrap().status().as_u16()
+    };
+    let password = |args: &[&str], stdin: &str| {
         use std::io::Write;
         use std::process::Stdio;
         let mut child = Command::new(env!("CARGO_BIN_EXE_postbox"))
@@ -1720,12 +1798,29 @@ async fn cli_serve_opens_the_lan_by_mode_and_flag_until_a_password_exists() {
     let before = password(&["status"], "");
     assert_eq!(before["configured"], false);
     assert_eq!(before["passwordless_lan"], true);
-    assert_eq!(lan_session(url.clone()).await, 200);
+    assert_eq!(lan_session().await, 200);
     assert_eq!(password(&["set", "--password-stdin"], "local-cli-secret-7\n")["configured"], true);
     let after = password(&["status"], "");
     assert_eq!(after["password_source"], "stored");
     assert_eq!(after["passwordless_lan"], false);
-    assert_eq!(lan_session(url.clone()).await, 403);
+    assert_eq!(lan_session().await, 403);
+    assert_eq!(password(&["remove", "--password-stdin"], "local-cli-secret-7\n")["configured"], false);
+    assert_eq!(lan_session().await, 200);
+
+    assert_eq!(password(&["set", "--password-stdin"], "local-cli-secret-8\n")["configured"], true);
+    assert_eq!(lan_session().await, 403);
+    let remove = |path: &Path| Command::new(env!("CARGO_BIN_EXE_postbox"))
+        .env_clear().args(["password", "remove", "--local-db"]).arg(path).output().unwrap();
+    let missing = dir.path().join("missing.db");
+    assert!(!remove(&missing).status.success());
+    assert!(!missing.exists());
+    let db = dir.path().join("postbox.db");
+    let out = remove(&db);
+    assert!(out.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["configured"], false);
+    assert_eq!(lan_session().await, 200);
+    assert!(!remove(&db).status.success());
 }
 
 #[test]

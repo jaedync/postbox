@@ -50,9 +50,12 @@ export function createPasswordSettings({ api, onChanged, onRefused }) {
   const remove = make("button", "btn btn-danger", "Remove password");
   remove.id = "pw-remove-btn";
   remove.type = "button";
+  const consequence = make("p", "password-status", "If you remove the password, anyone on the LAN can open the workspace.");
+  consequence.id = "pw-remove-effect";
+  remove.setAttribute("aria-describedby", consequence.id);
   const actions = make("div", "password-change-actions");
   actions.append(save, remove);
-  form.append(current.field, next.field, confirm.field, actions);
+  form.append(current.field, next.field, confirm.field, actions, consequence);
   section.append(make("h3", "section-heading", "Password"), status, error, done, form);
 
   let configured = true;
@@ -126,6 +129,7 @@ export function createPasswordSettings({ api, onChanged, onRefused }) {
       current.input.disabled = !passwordConfigured;
       save.textContent = passwordConfigured ? "Update password" : "Set password";
       remove.hidden = !canRemovePassword;
+      consequence.hidden = !canRemovePassword;
     },
   };
 }

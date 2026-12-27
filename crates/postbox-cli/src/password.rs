@@ -1,4 +1,4 @@
-//! CLI admin password management: `postbox password set` and `postbox password status`.
+//! CLI admin password management: set, remove and status.
 //!
 //! Passwords are never accepted as command-line arguments. Input is read either from an
 //! interactive Unix terminal with echo disabled (via `rustix::termios` and signal-safe
@@ -35,6 +35,15 @@ pub enum PasswordCmd {
         /// With `--local-db`, revoke all active human sessions after writing the password.
         #[arg(long, requires = "local_db")]
         revoke_sessions: bool,
+    },
+    /// Remove the stored password. Remote removal requires a human token and the current password.
+    Remove {
+        /// Remove the password directly from this existing SQLite database as its file owner.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["password_stdin", "server", "token"])]
+        local_db: Option<PathBuf>,
+        /// Read the current password from one line of standard input.
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Show whether an admin password is configured on the server (human-only).
     Status,
@@ -400,6 +409,17 @@ pub async fn run_password_cmd(
     explicit_data_dir: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
+        PasswordCmd::Remove { local_db, password_stdin } => {
+            if let Some(path) = local_db {
+                postbox_store::auth_settings::clear_password_hash_local(&path)?;
+                println!("{}", serde_json::json!({ "ok": true, "mode": "local_db", "configured": false }));
+                return Ok(());
+            }
+            let (server, bearer) =
+                resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir);
+            let token = bearer.ok_or("Password removal requires a human token. Set POSTBOX_TOKEN or save human credentials.")?;
+            run_password_remove_remote(&server, &token, password_stdin).await
+        }
         PasswordCmd::Status => {
             let (server, bearer) =
                 resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir);
@@ -456,6 +476,31 @@ pub async fn run_password_cmd(
             }
         }
     }
+}
+
+async fn run_password_remove_remote(
+    server: &str,
+    token: &str,
+    password_stdin: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = api_json("GET", server, "/api/auth/password/status", Some(token), None).await?;
+    if status["can_remove_password"] != true {
+        return Err("This server does not permit password removal. Check the password source and LAN settings.".into());
+    }
+    let current = if password_stdin {
+        parse_single_password_line(io::stdin().lock())?
+    } else {
+        prompt_secret_tty("Current password: ").await?
+    };
+    let out = api_json(
+        "POST",
+        server,
+        "/api/auth/password/remove",
+        Some(token),
+        Some(serde_json::json!({ "current_password": current })),
+    ).await?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
 }
 
 async fn run_password_set_local(

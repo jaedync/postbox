@@ -2,7 +2,7 @@
 //! - `POST /api/auth/login` (public, brute-force rate limited)
 //! - `GET /api/auth/password/status` (human-only)
 //! - `POST /api/auth/password` (human-only)
-//! - `POST /api/auth/password/remove` (human-only, `--mode local`)
+//! - `POST /api/auth/password/remove` (human-only, passwordless LAN enabled)
 //! - `POST /api/threads/{id}/delivery/ack` (agent or authenticated principal with `X-Postbox-Peer`)
 
 use std::collections::{HashMap, VecDeque};
@@ -27,7 +27,7 @@ use crate::federation::{
     extract_raw_auth_token, extract_session_cookie, require_human, resolve_effective_principal_key,
     AuthContext, TokenScope, SESSION_COOKIE_NAME,
 };
-use crate::{map_store_err, now_secs, AppState, HubEvent, ServerMode};
+use crate::{map_store_err, now_secs, AppState, HubEvent};
 
 pub const MAX_LOGIN_FAILURES: usize = 5;
 pub const LOGIN_WINDOW_SECS: u64 = 60;
@@ -335,19 +335,17 @@ fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
     }
 }
 
+/// PB-B08: Read every line from the right. A proxy can append to an existing field.
+pub(crate) fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    headers.get_all("x-forwarded-for").iter().rev()
+        .flat_map(|value| value.as_bytes().rsplit(|b| *b == b','))
+        .find_map(|part| std::str::from_utf8(part).ok()?.trim().parse().ok())
+}
+
 fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
     if should_trust_proxy_headers(peer_ip) {
-        // PB-B08: Scan ALL `X-Forwarded-For` header lines in reverse and pick the rightmost
-        // syntactically valid `IpAddr` so duplicate headers or non-IP values cannot bypass limits.
-        let xff_headers: Vec<&HeaderValue> = headers.get_all("x-forwarded-for").iter().collect();
-        for hv in xff_headers.into_iter().rev() {
-            if let Ok(raw) = hv.to_str() {
-                for candidate in raw.split(',').rev().map(str::trim) {
-                    if let Ok(ip) = candidate.parse::<IpAddr>() {
-                        return ip.to_string();
-                    }
-                }
-            }
+        if let Some(ip) = forwarded_client_ip(headers) {
+            return ip.to_string();
         }
         let real_ip_headers: Vec<&HeaderValue> = headers.get_all("x-real-ip").iter().collect();
         for hv in real_ip_headers.into_iter().rev() {
@@ -378,24 +376,26 @@ fn extract_auth_header_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-pub(crate) fn should_set_secure_cookie(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> bool {
-    if std::env::var(SECURE_COOKIES_ENV).ok().as_deref() == Some("1") {
-        return true;
-    }
-    forwarded_https(headers, peer_ip)
+pub(crate) fn should_set_secure_cookie(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    std::env::var(SECURE_COOKIES_ENV).ok().as_deref() == Some("1")
+        || ((should_trust_proxy_headers(peer_ip) || peer_ip.is_some_and(|ip| state.lan_policy.trusts(ip)))
+            && forwarded_proto_is_https(headers))
 }
 
 /// True when a trusted proxy received this request over HTTPS.
 pub(crate) fn forwarded_https(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> bool {
-    if !should_trust_proxy_headers(peer_ip) {
-        return false;
-    }
-    headers
-        .get("x-forwarded-proto")
+    should_trust_proxy_headers(peer_ip) && forwarded_proto_is_https(headers)
+}
+
+fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
+    headers.get_all("x-forwarded-proto").iter().next_back()
         .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
-        .map(|proto| proto.eq_ignore_ascii_case("https"))
-        .unwrap_or(false)
+        .and_then(|raw| raw.rsplit(',').map(str::trim).find(|s| !s.is_empty()))
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
 pub(crate) fn build_session_cookie(raw_token: &str, secure: bool) -> String {
@@ -588,7 +588,7 @@ async fn login(
         }
     };
 
-    let secure_cookie = should_set_secure_cookie(&headers, peer_ip);
+    let secure_cookie = should_set_secure_cookie(&state, &headers, peer_ip);
     match issued {
         Ok(raw_token) => {
             attempt.mark_success();
@@ -657,7 +657,7 @@ async fn logout(
     let peer_ip = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    let clear_cookie = build_clear_session_cookie(should_set_secure_cookie(&headers, peer_ip));
+    let clear_cookie = build_clear_session_cookie(should_set_secure_cookie(&state, &headers, peer_ip));
     let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -676,9 +676,7 @@ async fn password_status(
     let _caller = require_human(&state, &headers)?;
     let status = lock_store(&state)?.admin_password_status().map_err(map_store_err)?;
     let configured = status.source != PasswordSource::None;
-    let can_remove = state.mode == ServerMode::Local
-        && status.source == PasswordSource::Stored
-        && env_admin_password().is_none();
+    let can_remove = status.source == PasswordSource::Stored && check_removal_policy(&state).is_ok();
     Ok(Json(serde_json::json!({
         "configured": configured,
         "is_default_password": false,
@@ -818,20 +816,12 @@ async fn change_password(
     })))
 }
 
-/// `POST /api/auth/password/remove` (human-only, `--mode local`): delete the stored password hash.
-/// A Hub keeps its password, because it can be on the internet.
-async fn remove_password(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<RemovePasswordBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let caller = require_human(&state, &headers)?;
-    let caller_token = extract_raw_auth_token(&headers)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "bearer token required".into()))?;
-    if state.mode != ServerMode::Local {
+/// A stored password may be removed only if the server can return to passwordless LAN access.
+fn check_removal_policy(state: &AppState) -> Result<(), ApiError> {
+    if !state.passwordless_lan {
         return Err((
             StatusCode::FORBIDDEN,
-            "the password can be removed only in --mode local".into(),
+            "Enable passwordless LAN access before you remove the password.".into(),
         ));
     }
     if env_admin_password().is_some() {
@@ -840,6 +830,19 @@ async fn remove_password(
             "the password is set by POSTBOX_ADMIN_PASSWORD".into(),
         ));
     }
+    Ok(())
+}
+
+/// `POST /api/auth/password/remove` (human-only): delete the stored password hash.
+async fn remove_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<RemovePasswordBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = require_human(&state, &headers)?;
+    let caller_token = extract_raw_auth_token(&headers)
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "bearer token required".into()))?;
+    check_removal_policy(&state)?;
     let stored_row = lock_store(&state)?
         .get_admin_password_hash()
         .map_err(map_store_err)?

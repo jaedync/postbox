@@ -1,7 +1,9 @@
 // Passwordless LAN access and the password lifecycle on real servers, with touch on a phone and a tablet.
 //   cargo build -p postbox-cli && node --test web/test/lan_passwordless_webkit.mjs
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createServer as createHttpServer, request } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -28,7 +30,7 @@ const SECOND = 'second-secret-22';
 
 /** Starts a server with its own data, no password and one topic that an agent posted. */
 async function startServer(t, ...flags) {
-  const home = mkdtempSync(join(target, 'lan-passwordless-'));
+  const home = mkdtempSync(join(process.env.TMPDIR || target, 'lan-passwordless-'));
   const data = ['--data-dir', join(home, 'data')];
   const env = { HOME: home };
   const boot = spawnSync(binary, [...data, 'token', 'bootstrap', '--principal', 'owner', '--label', 'seed'], { env, encoding: 'utf8' });
@@ -60,6 +62,42 @@ async function startServer(t, ...flags) {
   };
   await topic('Release gate');
   return { origin, topic };
+}
+
+// Keep the example origin in WebKit. Only this test server receives the TLS connection.
+async function proxyHub(t, upstream) {
+  const host = 'postbox.example.com';
+  const pem = execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+    '-nodes', '-days', '1', '-subj', `/CN=${host}`, '-keyout', '-', '-out', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const tls = createHttpsServer({ key: pem, cert: pem }, (req, res) => {
+    const headers = { ...req.headers, host, 'x-forwarded-host': host,
+      'x-forwarded-for': '100.64.0.10', 'x-forwarded-proto': 'https', via: '1.1 testproxy' };
+    const relay = request(upstream, { path: req.url, method: req.method, headers }, (answer) => {
+      res.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(res);
+    });
+    relay.on('error', (err) => res.destroy(err));
+    res.on('close', () => relay.destroy());
+    req.pipe(relay);
+  });
+  const tunnel = createHttpServer();
+  const sockets = new Set();
+  tunnel.on('connect', (req, socket, head) => {
+    if (req.url !== `${host}:443`) return socket.destroy();
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head.length) socket.unshift(head);
+    tls.emit('connection', socket);
+  });
+  tunnel.listen(0, '127.0.0.1');
+  await once(tunnel, 'listening');
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    tunnel.close();
+  });
+  const proxy = { server: `http://127.0.0.1:${tunnel.address().port}` };
+  return { origin: `https://${host}`, options: { proxy, ignoreHTTPSErrors: true } };
 }
 
 /** Opens the server in a new browser that has no cookie. The page records each sign-in screen that it draws. */
@@ -235,6 +273,37 @@ for (const profile of Object.keys(profiles)) {
     assert.equal(await page.getByLabel('Bearer token').inputValue(), '');
   });
 
+  test(`${profile}: an HTTPS proxy opens the hub until the owner sets a password`, async (t) => {
+    const hub = await startServer(t, '--mode', 'hub', '--passwordless-lan',
+      '--passwordless-lan-trust-proxy-cidrs', '127.0.0.1', '--passwordless-lan-hosts', 'postbox.example.com');
+    const { origin, options } = await proxyHub(t, hub.origin);
+    const open = () => freshBrowser(t, { origin }, profile, options);
+    const owner = await open();
+    await inWorkspace(owner.page);
+    assert.deepEqual(await signInScreens(owner.page), []);
+    assert.deepEqual(owner.lanSessions, [200]);
+    const cookie = (await owner.context.cookies(origin)).find((item) => item.name === 'postbox_session');
+    assert.ok(cookie?.secure && cookie.httpOnly);
+    await settings(owner.page);
+    const card = passwordCard(owner.page);
+    await card.status.getByText('No password set (open on LAN)').waitFor();
+    await card.next.fill(FIRST);
+    await card.confirm.fill(FIRST);
+    await card.set.tap();
+    await card.remove.waitFor();
+    await owner.page.getByText('If you remove the password, anyone on the LAN can open the workspace.').waitFor();
+    const locked = await open();
+    await landingPassword(locked.page).waitFor();
+    assert.equal(await postStatus(locked.page, '/api/auth/lan-session', {}), 403);
+    await card.current.fill(FIRST);
+    await card.remove.tap();
+    await card.done.getByText('Password removed.').waitFor();
+    const reopened = await open();
+    await inWorkspace(reopened.page);
+    assert.deepEqual(reopened.lanSessions, [200]);
+    assert.deepEqual(await signInScreens(reopened.page), []);
+  });
+
   test(`${profile}: --mode hub without a password refuses every sign-in`, async (t) => {
     const server = await startServer(t, '--mode', 'hub');
     const { page, html } = await freshBrowser(t, server, profile);
@@ -265,9 +334,11 @@ for (const profile of Object.keys(profiles)) {
     await card.done.getByText('Password set.').waitFor();
     const status = await page.evaluate(async () => (await fetch('/api/auth/password/status')).json());
     assert.equal(status.configured, true);
-    assert.equal(status.can_remove_password, false);
-    assert.equal(await card.remove.isVisible(), false);
-    assert.equal(await postStatus(page, '/api/auth/password/remove', { current_password: FIRST }), 403);
+    assert.equal(status.can_remove_password, true);
     await assertLockedTo(t, server, profile, FIRST, SECOND);
+    await card.current.fill(FIRST);
+    await card.remove.tap();
+    await card.done.getByText('Password removed.').waitFor();
+    await inWorkspace((await freshBrowser(t, server, profile)).page);
   });
 }

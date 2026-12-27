@@ -1,7 +1,4 @@
-//! Passwordless LAN access and Settings password assignment, rotation and removal:
-//! - `POST /api/auth/lan-session` mints a scoped human session only for direct LAN peers
-//! - `GET /` serves the workspace to direct LAN peers while no password is configured
-//! - `POST /api/auth/password/remove` works only in `--mode local` and is atomic
+//! Passwordless LAN access and atomic password changes on local servers and hubs.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -253,7 +250,7 @@ async fn hub_mode_stays_closed_unless_the_operator_opts_in() {
     let login = Client::lan().send(&app, "POST", "/api/auth/login", Some(json!({ "password": "postbox" }))).await;
     assert_eq!(login.status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Opt-in Hub: open for direct LAN peers, closed behind a proxy, and no password removal.
+    // The hub flag enables LAN access but does not grant proxy trust.
     let store = Store::open_in_memory(Config::default()).unwrap();
     let app = router(AppState::new_with_lan_access(store, ServerMode::Hub, None, true));
     assert!(is_workspace(&Client::lan().send(&app, "GET", "/", None).await));
@@ -268,12 +265,148 @@ async fn hub_mode_stays_closed_unless_the_operator_opts_in() {
     let set = owner.send(&app, "POST", "/api/auth/password", Some(json!({ "new_password": "hub-secret-1" }))).await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.text);
     let status = owner.send(&app, "GET", "/api/auth/password/status", None).await.json();
-    assert_eq!(status["can_remove_password"], false);
+    assert_eq!(status["can_remove_password"], true);
+    assert_eq!(Client::lan().lan_session(&app).await.status, StatusCode::FORBIDDEN);
     let removed = owner
         .send(&app, "POST", "/api/auth/password/remove", Some(json!({ "current_password": "hub-secret-1" })))
         .await;
+    assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(Client::lan().lan_session(&app).await.status, StatusCode::OK);
+}
+
+fn proxy_hub() -> axum::Router {
+    let policy = postbox_server::lan_access::LanPolicy::parse(
+        Some("172.21.0.0/24,2001:db8::2"), Some("postbox.example.com"),
+    ).unwrap();
+    let store = Store::open_in_memory(Config::default()).unwrap();
+    router(AppState::new_with_lan_policy(store, ServerMode::Hub, None, true, policy))
+}
+
+fn proxied(peer: Option<&str>) -> Client {
+    Client::from_peer(peer)
+        .with("host", "postbox.example.com")
+        .with("origin", "https://postbox.example.com")
+        .with("via", "1.1 testproxy")
+        .with("x-forwarded-for", "100.64.0.10")
+        .with("x-forwarded-proto", "https")
+}
+
+#[tokio::test]
+async fn trusted_proxy_uses_the_last_client_and_sets_secure_cookies() {
+    let app = proxy_hub();
+    for peer in ["172.21.0.2", "::ffff:172.21.0.2", "2001:db8::2"] {
+        for ip in ["100.64.0.10", "fd7a:115c:a1e0::1", "203.0.113.5, 100.64.0.10, unknown"] {
+            let client = proxied(Some(peer)).with("x-forwarded-for", ip)
+                .with("x-forwarded-host", "POSTBOX.Example.com.:443");
+            assert!(is_workspace(&client.send(&app, "GET", "/", None).await));
+            let reply = client.lan_session(&app).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            assert!(reply.headers[header::SET_COOKIE].to_str().unwrap().contains("; Secure"));
+        }
+    }
+    let client = proxied(Some("172.21.0.2"));
+    let owner = client.signed_in(&app).await;
+    let set = owner.send(&app, "POST", "/api/auth/password", Some(json!({"new_password": "hub-secret-2"}))).await;
+    assert_eq!(set.status, StatusCode::OK);
+    assert_eq!(client.lan_session(&app).await.status, StatusCode::FORBIDDEN);
+    let login = client.send(&app, "POST", "/api/auth/login", Some(json!({"password": "hub-secret-2"}))).await;
+    assert_eq!(login.status, StatusCode::OK);
+    assert!(login.headers[header::SET_COOKIE].to_str().unwrap().contains("; Secure"));
+    let logout = owner.send(&app, "POST", "/api/auth/logout", None).await;
+    assert_eq!(logout.status, StatusCode::OK);
+    assert!(logout.headers[header::SET_COOKIE].to_str().unwrap().contains("; Secure"));
+}
+
+#[tokio::test]
+async fn ordinary_proxy_trust_secures_login_but_does_not_grant_lan_access() {
+    // Isolate process-wide configuration from the other integration tests.
+    let peer = "172.21.0.2";
+    if std::env::var("POSTBOX_TRUST_PROXY_CIDRS").as_deref() != Ok(peer) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear().env("POSTBOX_TRUST_PROXY_CIDRS", peer)
+            .arg("ordinary_proxy_trust_secures_login_but_does_not_grant_lan_access")
+            .output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let state = state_of(ServerMode::Local);
+    let app = router(state.clone());
+    let client = proxied(Some(peer)).with("host", HOST).with("origin", ORIGIN);
+    assert_eq!(client.lan_session(&app).await.status, StatusCode::FORBIDDEN);
+    state.store.lock().unwrap().set_password("test-login", 1).unwrap();
+    let login = client.send(&app, "POST", "/api/auth/login", Some(json!({"password": "test-login"}))).await;
+    assert_eq!(login.status, StatusCode::OK);
+    assert!(login.headers[header::SET_COOKIE].to_str().unwrap().contains("; Secure"));
+}
+
+#[tokio::test]
+async fn proxy_checks_apply_to_both_workspace_and_lan_session() {
+    let app = proxy_hub();
+    let client = proxied(Some("172.21.0.2"));
+    let mut split = client.clone();
+    split.headers.push(("x-forwarded-for".into(), "198.51.100.9, unknown".into()));
+    let mut duplicate = client.with("x-forwarded-host", "postbox.example.com");
+    duplicate.headers.push(("x-forwarded-host".into(), "other.example.com".into()));
+    for refused in [
+        proxied(None), proxied(Some("172.21.1.2")), proxied(Some("127.0.0.1")),
+        client.without("x-forwarded-for").with("x-real-ip", LAN_IP),
+        client.with("x-forwarded-for", "unknown"),
+        client.with("x-forwarded-for", "203.0.113.5"),
+        client.with("x-forwarded-for", "100.64.0.10, 198.51.100.9"), split,
+        client.with("host", "other.example.com").with("origin", "https://other.example.com"),
+        client.with("x-forwarded-host", "other.example.com"), duplicate,
+        client.with("x-forwarded-host", "postbox.example.com:bad"),
+        client.with("x-forwarded-host", "other.example.com, postbox.example.com"),
+    ] {
+        let reply = refused.lan_session(&app).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", refused.headers);
+        assert!(reply.session_cookie().is_none());
+        assert!(is_landing(&refused.send(&app, "GET", "/", None).await));
+    }
+    let cross_origin = client.with("origin", "https://other.example.com");
+    assert_eq!(cross_origin.lan_session(&app).await.status, StatusCode::FORBIDDEN);
+}
+
+/// Each bit selects one input to Quint's lanAllowed. The checker regenerates the expected set.
+#[tokio::test]
+async fn quint_lan_policy_matches_http_sessions() {
+    let grants: Vec<u8> = serde_json::from_str(include_str!(
+        "../../../../formal/auth-toctou/lan-grants.json"
+    )).unwrap();
+    for mode in [0, 1, 8, 9] {
+        let trusted = (mode & 8 != 0).then_some("172.21.0.2,192.0.2.2");
+        let policy = postbox_server::lan_access::LanPolicy::parse(trusted, Some("postbox.example.com")).unwrap();
+        let store = Store::open_in_memory(Config::default()).unwrap();
+        let app = router(AppState::new_with_lan_policy(store, ServerMode::Hub, None, mode & 1 != 0, policy));
+        for mask in (0..128u8).filter(|m| m & 9 == mode) {
+            let peer = if mask & 2 != 0 { "172.21.0.2" } else { "192.0.2.2" };
+            let host = if mask & 32 != 0 { "postbox.example.com" } else { "other.example.com" };
+            let mut client = Client::from_peer(Some(peer)).with("host", host)
+                .with("origin", &format!("https://{host}"));
+            if mask & 4 != 0 {
+                let ip = if mask & 16 != 0 { "100.64.0.10" } else { "198.51.100.9" };
+                let forwarded = if mask < 64 { host } else { "mismatch.example.com" };
+                client = client.with("x-forwarded-for", ip).with("x-forwarded-host", forwarded);
+            }
+            let expected = if grants.contains(&mask) { StatusCode::OK } else { StatusCode::FORBIDDEN };
+            assert_eq!(client.lan_session(&app).await.status, expected, "LAN mask {mask}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn standard_hub_keeps_its_password() {
+    let state = state_of(ServerMode::Hub);
+    let (_, token) = state.store.lock().unwrap().bootstrap_human_token("owner", "cli", false, 1).unwrap();
+    let owner = Client::lan().with("authorization", &format!("Bearer {token}"));
+    let app = router(state);
+    let set = owner.send(&app, "POST", "/api/auth/password", Some(json!({ "new_password": "hub-secret-1" }))).await;
+    assert_eq!(set.status, StatusCode::OK);
+    let status = owner.send(&app, "GET", "/api/auth/password/status", None).await.json();
+    assert_eq!(status["can_remove_password"], false);
+    let removed = owner.send(&app, "POST", "/api/auth/password/remove", Some(json!({ "current_password": "hub-secret-1" }))).await;
     assert_eq!(removed.status, StatusCode::FORBIDDEN);
-    assert_eq!(Client::lan().lan_session(&app).await.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

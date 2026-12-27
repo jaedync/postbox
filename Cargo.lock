@@ -1785,6 +1785,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "futures",
+ "ipnet",
  "png",
  "postbox-artifacts",
  "postbox-core",

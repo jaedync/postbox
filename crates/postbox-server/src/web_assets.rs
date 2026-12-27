@@ -186,7 +186,7 @@ pub fn is_valid_painting_filename(filename: &str) -> bool {
 
 const LANDING_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-/// Every client needs a session, except a direct LAN browser while passwordless LAN access is active.
+/// Every client needs a session, except an eligible LAN browser while passwordless LAN access is active.
 fn may_open_workspace(state: &AppState, headers: &HeaderMap, extensions: &Extensions) -> bool {
     is_web_authenticated(state, headers)
         || is_passwordless_lan_request(state, headers, peer_ip(extensions))

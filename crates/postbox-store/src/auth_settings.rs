@@ -326,6 +326,22 @@ fn stored_password_hash(conn: &Connection) -> Result<Option<(String, u64)>, rusq
     .optional()
 }
 
+/// The operator must name an existing database. Do not create or migrate a file on a path error.
+pub fn clear_password_hash_local(path: &std::path::Path) -> Result<(), StoreError> {
+    if env_admin_password().is_some() {
+        return Err(StoreError::InvalidInput("Unset POSTBOX_ADMIN_PASSWORD before you remove the password.".into()));
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let changed = conn.execute(
+        "DELETE FROM auth_settings WHERE key = ?1",
+        params![ADMIN_PASSWORD_HASH_KEY],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::InvalidInput("This database has no stored password.".into()));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Return the stored `(hash, updated_at)` tuple for the admin password, if custom password is set.
     pub fn get_admin_password_hash(&self) -> Result<Option<(String, u64)>, StoreError> {

@@ -192,8 +192,9 @@ pub struct AppState {
     pub password_limiter: password_auth::LoginRateLimiter,
     pub paintings_dir: Option<std::path::PathBuf>,
     pub mode: ServerMode,
-    /// Direct LAN browsers need no sign-in while no password is configured.
+    /// LAN browsers need no sign-in while no password is configured.
     pub passwordless_lan: bool,
+    pub(crate) lan_policy: lan_access::LanPolicy,
     /// The stored password hash that the token cache belongs to.
     pub(crate) followed_password: Mutex<Option<(String, u64)>>,
     pub started_at: u64,
@@ -232,12 +233,22 @@ impl AppState {
         paintings_dir: Option<std::path::PathBuf>,
         passwordless_lan: bool,
     ) -> Arc<Self> {
-        Self::build_with(store, mode, paintings_dir, blobs::BlobConfig::from_env(), passwordless_lan)
+        Self::new_with_lan_policy(store, mode, paintings_dir, passwordless_lan, Default::default())
+    }
+
+    pub fn new_with_lan_policy(
+        store: Store,
+        mode: ServerMode,
+        paintings_dir: Option<std::path::PathBuf>,
+        passwordless_lan: bool,
+        policy: lan_access::LanPolicy,
+    ) -> Arc<Self> {
+        Self::build_with(store, mode, paintings_dir, blobs::BlobConfig::from_env(), passwordless_lan, policy)
     }
 
     /// Set the limits and the disk probe of the blob store.
     pub fn new_with_blob_config(store: Store, blob_config: blobs::BlobConfig) -> Arc<Self> {
-        Self::build_with(store, ServerMode::Local, None, blob_config, true)
+        Self::build_with(store, ServerMode::Local, None, blob_config, true, Default::default())
     }
 
     fn build(
@@ -254,6 +265,7 @@ impl AppState {
         paintings_dir: Option<std::path::PathBuf>,
         blob_config: blobs::BlobConfig,
         passwordless_lan: bool,
+        lan_policy: lan_access::LanPolicy,
     ) -> Arc<Self> {
         let data_dir = store.data_dir();
         let now = now_secs();
@@ -333,6 +345,7 @@ impl AppState {
             paintings_dir,
             mode,
             passwordless_lan,
+            lan_policy,
             followed_password,
             started_at: now,
             last_handle_sweep_at: AtomicU64::new(now),

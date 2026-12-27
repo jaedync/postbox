@@ -16,6 +16,7 @@ use postbox_core::rpc::RpcRequest;
 use postbox_core::{Config, Target};
 use postbox_server::events::ResponseEventKind;
 use postbox_server::federation::TokenScope;
+use postbox_server::lan_access::LanPolicy;
 use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState, ServerMode};
 use postbox_store::Store;
 
@@ -70,10 +71,15 @@ enum Cmd {
         /// Optional Unix domain socket path (enabled by default in `--mode local`; disabled in `--mode hub` unless set).
         #[arg(long)]
         unix_socket: Option<PathBuf>,
-        /// Let browsers on the LAN open the workspace of a `--mode hub` server without a sign-in until
-        /// a password is set (always on in `--mode local`). Never use it behind a reverse proxy.
+        /// Let LAN browsers open a hub without a password until you set one. Local mode enables this by default.
         #[arg(long)]
         passwordless_lan: bool,
+        /// Trust only these proxy peers for LAN access. Separate IP addresses or networks with commas.
+        #[arg(long, env = "POSTBOX_PASSWORDLESS_LAN_TRUST_PROXY_CIDRS", value_name = "CIDR,...", hide_env_values = true)]
+        passwordless_lan_trust_proxy_cidrs: Option<String>,
+        /// Allow these additional lowercase hostnames for LAN access. Omit ports and separate names with commas.
+        #[arg(long, env = "POSTBOX_PASSWORDLESS_LAN_HOSTS", value_name = "HOST,...", hide_env_values = true)]
+        passwordless_lan_hosts: Option<String>,
     },
     /// Send a fast local RPC message over the Unix socket.
     Send {
@@ -403,20 +409,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             addr,
             unix_socket,
             passwordless_lan,
+            passwordless_lan_trust_proxy_cidrs,
+            passwordless_lan_hosts,
         } => {
             if local && mode == Some(ServeMode::Hub) {
                 return Err("cannot combine `--local` with `--mode hub`".into());
             }
             let effective_mode = mode.unwrap_or(ServeMode::Local);
             let passwordless_lan = passwordless_lan || effective_mode == ServeMode::Local;
+            let policy = LanPolicy::parse(
+                passwordless_lan_trust_proxy_cidrs.as_deref(),
+                passwordless_lan_hosts.as_deref(),
+            )?;
             run_serve(
                 &data_dir,
-                &sock_path,
                 effective_mode,
                 local,
                 addr,
                 unix_socket,
                 passwordless_lan,
+                policy,
             )
             .await?;
         }
@@ -659,12 +671,12 @@ fn sweep_thread_events(store: &mut Store, now: u64) -> Vec<ResponseEventKind> {
 
 async fn run_serve(
     data_dir: &Path,
-    default_sock_path: &Path,
     mode: ServeMode,
     force_loopback: bool,
     addr: String,
     explicit_unix_socket: Option<PathBuf>,
     passwordless_lan: bool,
+    policy: LanPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(data_dir)?;
     let bind_addr = if force_loopback && mode == ServeMode::Local {
@@ -683,7 +695,7 @@ async fn run_serve(
         ServeMode::Hub => ServerMode::Hub,
     };
     let state =
-        AppState::new_with_lan_access(store, server_mode, Some(paintings_dir), passwordless_lan);
+        AppState::new_with_lan_policy(store, server_mode, Some(paintings_dir), passwordless_lan, policy);
 
     postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);
@@ -731,7 +743,7 @@ async fn run_serve(
     });
 
     let active_unix_socket = match mode {
-        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| default_sock_path.to_path_buf())),
+        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| data_dir.join("local.sock"))),
         ServeMode::Hub => explicit_unix_socket,
     };
 

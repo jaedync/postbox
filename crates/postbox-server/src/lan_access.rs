@@ -4,6 +4,10 @@
 //! gets a real human session cookie from `POST /api/auth/lan-session`, so every other route keeps its
 //! normal checks. Any process on the LAN can ask for that session: a password is the way to close it.
 
+mod policy;
+
+pub use policy::LanPolicy;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, PoisonError};
 
@@ -77,13 +81,7 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 /// True only for a peer that connects from loopback or a private network without a proxy between.
 /// Fails closed without a peer address, for example on a request that did not arrive over TCP.
 pub fn is_direct_lan_peer(peer_ip: Option<IpAddr>, headers: &HeaderMap) -> bool {
-    let proxied = headers
-        .keys()
-        .any(|name| name.as_str().starts_with("x-forwarded") || PROXY_HEADERS.contains(&name.as_str()));
-    if proxied {
-        return false;
-    }
-    peer_ip.is_some_and(is_lan_ip)
+    !policy::has_proxy_headers(headers) && peer_ip.is_some_and(is_lan_ip)
 }
 
 /// True when `Host` is an address or a name of the LAN. This stops DNS rebinding: a public name
@@ -91,27 +89,7 @@ pub fn is_direct_lan_peer(peer_ip: Option<IpAddr>, headers: &HeaderMap) -> bool 
 /// alone would let any internet page ask for a session. A public address means that a router or a
 /// container network can hide where the request came from.
 pub fn is_lan_host(headers: &HeaderMap) -> bool {
-    let mut hosts = headers.get_all(header::HOST).iter();
-    let (Some(host), None) = (hosts.next(), hosts.next()) else {
-        return false;
-    };
-    let Some(authority) = host
-        .to_str()
-        .ok()
-        .and_then(|raw| raw.trim().parse::<axum::http::uri::Authority>().ok())
-    else {
-        return false;
-    };
-    let name = authority.host().to_ascii_lowercase();
-    let name = name.strip_suffix('.').unwrap_or(&name);
-    if name.is_empty() {
-        return false;
-    }
-    let address = name.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = address.parse::<IpAddr>() {
-        return is_lan_ip(ip);
-    }
-    !name.contains('.') || LAN_HOST_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+    LanPolicy::default().allows_host(headers)
 }
 
 /// True while passwordless LAN access is on and no password is configured. Tokens and sessions do
@@ -172,7 +150,7 @@ pub(crate) fn is_passwordless_lan_request(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> bool {
-    is_direct_lan_peer(peer_ip, headers) && is_lan_host(headers) && is_passwordless_lan_active(state)
+    state.lan_policy.allows(peer_ip, headers) && is_passwordless_lan_active(state)
 }
 
 fn lan_session_response(new_session: Option<(String, bool)>) -> Response {
@@ -217,8 +195,8 @@ async fn lan_session(
         return json_err(status, message);
     }
     let peer_ip = peer_ip(&extensions);
-    if !is_direct_lan_peer(peer_ip, &headers) || !is_lan_host(&headers) {
-        return json_err(StatusCode::FORBIDDEN, "LAN sessions need a direct connection on the LAN");
+    if !state.lan_policy.allows(peer_ip, &headers) {
+        return json_err(StatusCode::FORBIDDEN, "This connection does not permit LAN access.");
     }
 
     let closed = || json_err(StatusCode::FORBIDDEN, "sign in with the password");
@@ -239,7 +217,7 @@ async fn lan_session(
     }
     match store.issue_lan_session(OWNER_PRINCIPAL, now_secs()) {
         Ok(Some(raw)) => {
-            lan_session_response(Some((raw, should_set_secure_cookie(&headers, peer_ip))))
+            lan_session_response(Some((raw, should_set_secure_cookie(&state, &headers, peer_ip))))
         }
         Ok(None) => closed(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
