@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "e06ba422ba3aa82bb4862f7e59b33106c29f0819",
+  "syncCommit": "3d15f85cfb88ec71743e149237dc77463b85619a",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -16,7 +16,7 @@
     },
     {
       "path": "crates/postbox-server/src/lan_access.rs",
-      "what": "is_direct_lan_peer (:79-87), is_lan_host (:93-115), end_lan_sessions_unless_open (:130-142), lan_session (:175-222)"
+      "what": "is_direct_lan_peer (:79-87), is_lan_host (:93-115), end_lan_sessions_unless_open (:130-142), lan_session (:200-247)"
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:296-305), resolve_auth_or_ticket_async (:407-429)"
+      "what": "on_token_revoked_ids wiring (:302-311), resolve_auth_or_ticket_async (:414-436)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
@@ -198,7 +198,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:296-305 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:302-311 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",
@@ -268,7 +268,7 @@
     {
       "name": "mutant-lan-session-hub-default",
       "base": "faithful",
-      "mirrors": "lan_access.rs:205 omitting the passwordless_lan check, so a hub without --passwordless-lan mints a LAN session",
+      "mirrors": "lan_access.rs:230 omitting the passwordless_lan check, so a hub without --passwordless-lan mints a LAN session",
       "replace": [
         {
           "from": "val lanAccessOn = LAN_PASSWORDLESS",
@@ -296,7 +296,7 @@
     {
       "name": "mutant-lan-session-toctou",
       "base": "faithful-local",
-      "mirrors": "lan_access.rs:200-222 and auth_settings.rs:355-398 omitting the password check under the store lock and in the insert transaction",
+      "mirrors": "lan_access.rs:225-247 and auth_settings.rs:355-398 omitting the password check under the store lock and in the insert transaction",
       "replace": [
         {
           "from": "pure val FIX_LAN_SESSION_CAS = true",

@@ -4,7 +4,7 @@ Only a valid human token can satisfy a `via: human` gate. Token revocation, logo
 
 Async lock boundaries in `postbox-server` and `postbox-store` can introduce time-of-check to time-of-use (TOCTOU) races when a handler yields across PBKDF2 hashing or drops a mutex before committing state.
 
-[Quint](postbox_protocol.qnt) models each lock segment and async boundary at commit `e06ba42`. TLC explores every interleaving within the bounds below and verifies that 17 deliberate security mutants each break their declared safety invariant.
+[Quint](postbox_protocol.qnt) models each lock segment and async boundary at commit `3d15f85`. TLC explores every interleaving within the bounds below and verifies that 17 deliberate security mutants each break their declared safety invariant.
 
 ## Five safety invariants
 
@@ -16,12 +16,12 @@ Async lock boundaries in `postbox-server` and `postbox-store` can introduce time
 | `DeliveryStageMonotonic` | Form delivery stages advance monotonically (`WaitingHuman -> Sent -> Delivered -> PickedUp`). `SubscriptionTarget::All` replays never advance form deliveries (`PB-B02`). |
 | `NoForeignPeerLeak` | Non-owner `Agent` and `Read` tokens never observe foreign private peer events (`PB-B02`). Neither `Agent` nor a `Relay` bound to another machine can forge `POST /api/federation/forward` (`PB-B01`). |
 
-## Modeled TOCTOU and bootstrap defenses (`e06ba42`)
+## Modeled TOCTOU and bootstrap defenses (`3d15f85`)
 
 1. **`PB-FV01` (`crates/postbox-server/src/federation/auth.rs:317-355`, `crates/postbox-server/src/federation/state.rs:262-264,540-578`):** `POST /api/events/ticket` snapshots `token_cache_generation()` before resolving the caller token and checks that the generation is unchanged under `event_tickets.lock()`.
 2. **`PB-FV02` (`crates/postbox-server/src/password_auth.rs:530-587`):** `POST /api/auth/login` re-checks `admin_password_hash` under `state.store.lock()` after off-thread PBKDF2 completes.
 3. **`PB-FV03` (`crates/postbox-server/src/password_auth.rs:754-819`, `crates/postbox-store/src/auth_settings.rs:507-560`):** `POST /api/auth/password` allows initial Hub setup or password rotation for `Principal::Human` only, and calls `rotate_password_hash_atomic` inside one `IMMEDIATE` SQLite transaction that verifies caller liveness and expected password hash before updating the hash and revoking other human tokens.
-4. **LAN session (`crates/postbox-server/src/lan_access.rs:175-222`, `crates/postbox-store/src/auth_settings.rs:355-398`):** `POST /api/auth/lan-session` accepts only a direct LAN peer, then checks the password under `state.store.lock()` and again inside the `IMMEDIATE` transaction that inserts the token.
+4. **LAN session (`crates/postbox-server/src/lan_access.rs:200-247`, `crates/postbox-store/src/auth_settings.rs:355-398`):** `POST /api/auth/lan-session` accepts only a direct LAN peer, then checks the password under `state.store.lock()` and again inside the `IMMEDIATE` transaction that inserts the token.
 5. **Password removal (`crates/postbox-server/src/password_auth.rs:823-860`, `crates/postbox-store/src/auth_settings.rs:419-436`):** `POST /api/auth/password/remove` works in `--mode local` only. It verifies the caller and the expected password hash again inside the transaction that deletes the hash.
 
 ## Scope and bounds
@@ -32,6 +32,7 @@ Async lock boundaries in `postbox-server` and `postbox-store` can introduce time
 - Covered server and store files are listed in [fv.json](fv.json). `scripts/verify-all.sh` checks manifest integrity and git drift against `syncCommit`.
 - Live Rust integration tests for `PB-FV01`, `PB-FV02`, and `PB-FV03` run in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
 - Passwordless access trusts every direct LAN peer: the model does not separate the owner from another program on the LAN. A password is the control for that. `crates/postbox-server/tests/integration/lan_passwordless.rs` tests the peer, `Host` and proxy-header rules.
+- Out of model scope: a password that `postbox password set --local-db` writes from another process, the token cache of the server, and a human token that a LAN session makes. `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs` test the first two, and `docs/DEPLOYMENT.md` gives the procedure for the third.
 - Out of model scope: broadcast lag channels in `/api/wait` and `/api/events`, expired-ticket cookie fallback, human `X-Postbox-Peer` delivery acks, and form consent withdrawal (covered in `formal/thread-engine/`).
 
 ## Mutant checks

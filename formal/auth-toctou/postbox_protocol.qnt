@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: e06ba422ba3aa82bb4862f7e59b33106c29f0819 (crates/{postbox-server,postbox-store}).
+// Sync commit: 3d15f85cfb88ec71743e149237dc77463b85619a (crates/{postbox-server,postbox-store}).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -28,7 +28,7 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // Live e06ba42 TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
+  // Live 3d15f85 TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
   // - PB-FV01 (federation/auth.rs:317-355, federation/state.rs:262-264,540-578):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:530-587):
@@ -40,7 +40,7 @@ module postbox_protocol {
   pure val FIX_PB_FV01_MINT_GEN = true
   pure val FIX_PB_FV02_LOGIN_CAS = true
   pure val FIX_PB_FV03_ROTATE_CAS = true
-  // - LAN session (lan_access.rs:175-222, auth_settings.rs:355-398):
+  // - LAN session (lan_access.rs:200-247, auth_settings.rs:355-398):
   //     re-check admin_password_hash under state.store.lock() and in the transaction that inserts the token
   pure val FIX_PW_REQUIRE_HUMAN = true
   pure val FIX_LAN_SESSION_CAS = true
@@ -73,7 +73,7 @@ module postbox_protocol {
   }
 
   // Pending in-flight POST /api/auth/login across spawn_blocking PBKDF2 (password_auth.rs:530-587)
-  // or, with `lan`, POST /api/auth/lan-session between its request checks and the store lock (lan_access.rs:175-222)
+  // or, with `lan`, POST /api/auth/lan-session between its request checks and the store lock (lan_access.rs:200-247)
   type PendingLogin = {
     in_flight: bool,
     lan: bool,
@@ -346,7 +346,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 2c: POST /api/auth/lan-session - Segment 1: request checks before the store lock (lan_access.rs:175-197).
+  // Action 2c: POST /api/auth/lan-session - Segment 1: request checks before the store lock (lan_access.rs:200-222).
   // "stale_human" is a browser that connects from the LAN. "public" comes from the internet, or through a proxy
   // that adds a forwarding header. The model does not separate the owner from other LAN peers: passwordless mode
   // trusts every direct LAN peer, and a password is the control for that. A request that starts while a password
@@ -380,7 +380,7 @@ module postbox_protocol {
   }
 
   // Action 2d: POST /api/auth/lan-session - Segment 2: under state.store.lock(), refuse when a password hash is
-  // stored, then insert the human token in one IMMEDIATE transaction (lan_access.rs:200-222, auth_settings.rs:355-398).
+  // stored, then insert the human token in one IMMEDIATE transaction (lan_access.rs:225-247, auth_settings.rs:355-398).
   action lanSessionFinish = all {
     pendingLogin.in_flight,
     pendingLogin.lan,
@@ -471,7 +471,7 @@ module postbox_protocol {
   // Action 3b: POST /api/auth/password (initial Hub setup or rotation) - Segment 2:
   // re-lock store and run rotate_password_hash_atomic inside one IMMEDIATE SQLite transaction
   // verifying caller human liveness + expected password hash CAS (PB-FV03)
-  // (password_auth.rs:799-819; auth_settings.rs:507-560; lib.rs:296-305).
+  // (password_auth.rs:799-819; auth_settings.rs:507-560; lib.rs:302-311).
   // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly; concurrent dual-setup and
   // dual-rotation hash CAS are tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
   action pwRotateCommit = all {
@@ -631,7 +631,7 @@ module postbox_protocol {
   }
 
   // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:855-879) OR POST /api/auth/logout (password_auth.rs:624-668).
-  // Fires store.on_token_revoked_ids (lib.rs:296-305): increments tokenCacheGen and purges matching tickets.
+  // Fires store.on_token_revoked_ids (lib.rs:302-311): increments tokenCacheGen and purges matching tickets.
   action revokeOrLogoutToken(tid: str): bool = all {
     TOKENS.contains(tid),
     tokens.get(tid).exists,
