@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, header, uri::Authority};
 use ipnet::IpNet;
 
 use super::{LAN_HOST_SUFFIXES, PROXY_HEADERS, is_lan_ip};
-use crate::password_auth::{forwarded_client_ip, normalize_ip};
+use crate::password_auth::normalize_ip;
 
 #[derive(Default)]
 pub struct LanPolicy {
@@ -42,12 +42,13 @@ impl LanPolicy {
 
     pub(super) fn allows(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
         let Some(ip) = peer else { return false };
-        if !has_proxy_headers(headers) {
-            return is_lan_ip(ip) && self.allows_host(headers);
-        }
-        self.trusts(ip)
-            && forwarded_client_ip(headers).is_some_and(is_lan_ip)
-            && self.allows_host(headers)
+        // A declared proxy must identify its client, even if the proxy itself is on the LAN.
+        let client_on_lan = if self.trusts(ip) {
+            final_forwarded_ip(headers).is_some_and(is_lan_ip)
+        } else {
+            !has_proxy_headers(headers) && is_lan_ip(ip)
+        };
+        client_on_lan && self.allows_host(headers)
     }
 
     pub(super) fn allows_host(&self, headers: &HeaderMap) -> bool {
@@ -71,6 +72,12 @@ impl LanPolicy {
                 .any(|suffix| name.ends_with(suffix))
             || self.hosts.contains(&name)
     }
+}
+
+/// Only the proxy's final field can establish LAN access. Earlier fields may come from the client.
+fn final_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+    last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
 }
 
 fn entries(list: Option<&str>) -> impl Iterator<Item = &str> {
@@ -108,12 +115,18 @@ fn valid_hostname(name: &str) -> bool {
 
 fn host_name(value: &HeaderValue) -> Option<String> {
     let raw = value.to_str().ok()?.trim();
+    // Authority also accepts user information and nonnumeric ports. Host permits neither.
+    if raw.contains('@') {
+        return None;
+    }
     let authority = raw.parse::<Authority>().ok()?;
     let name = authority.host();
-    // Authority accepts user info and nonnumeric ports. Neither belongs in a Host field.
     let rest = raw.strip_prefix(name)?;
-    if !rest.is_empty() && authority.port_u16().is_none() {
-        return None;
+    if !rest.is_empty() {
+        let port = rest.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
     }
     let name = name.strip_suffix('.').unwrap_or(name);
     (!name.is_empty() && !name.contains(',')).then(|| name.to_ascii_lowercase())
@@ -176,15 +189,15 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_order_depends_only_on_the_last_valid_address() {
+    fn forwarding_order_depends_only_on_the_final_field() {
         let policy = LanPolicy::parse(Some("172.21.0.2"), None).unwrap();
         let peer = Some("172.21.0.2".parse().unwrap());
         // Every sequence of four fields, split across one to four header lines.
         let fields = [
-            ("100.64.0.10", Some(true)),
-            ("198.51.100.9", Some(false)),
-            ("unknown", None),
-            ("", None),
+            ("100.64.0.10", true),
+            ("198.51.100.9", false),
+            ("unknown", false),
+            ("", false),
         ];
         for mut sequence in 0..fields.len().pow(4) {
             let values: [_; 4] = std::array::from_fn(|_| {
@@ -192,11 +205,7 @@ mod tests {
                 sequence /= fields.len();
                 field
             });
-            let expected = values
-                .iter()
-                .filter_map(|(_, lan)| *lan)
-                .next_back()
-                .unwrap_or(false);
+            let expected = values[3].1;
             for breaks in 0..8 {
                 let mut headers = HeaderMap::new();
                 headers.insert(header::HOST, HeaderValue::from_static("hub.local"));

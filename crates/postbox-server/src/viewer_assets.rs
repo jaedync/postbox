@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
-use axum::extract::{ConnectInfo, Path as AxumPath};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -59,6 +59,7 @@ fn content_security_policy(origin: &str) -> String {
 }
 
 async fn viewer_file(
+    State(state): State<Arc<AppState>>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(name): AxumPath<String>,
     request: HeaderMap,
@@ -67,7 +68,7 @@ async fn viewer_file(
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let peer_ip = peer.map(|Extension(ConnectInfo(address))| address.ip());
-    let Some(origin) = request_origin(&request, peer_ip) else {
+    let Some(origin) = request_origin(&state, &request, peer_ip) else {
         return (StatusCode::BAD_REQUEST, "invalid host").into_response();
     };
     let (_, media_type, bytes) = FILES[index];

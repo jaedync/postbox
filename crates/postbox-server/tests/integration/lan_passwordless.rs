@@ -295,7 +295,7 @@ fn proxied(peer: Option<&str>) -> Client {
 async fn trusted_proxy_uses_the_last_client_and_sets_secure_cookies() {
     let app = proxy_hub();
     for peer in ["172.21.0.2", "::ffff:172.21.0.2", "2001:db8::2"] {
-        for ip in ["100.64.0.10", "fd7a:115c:a1e0::1", "203.0.113.5, 100.64.0.10, unknown"] {
+        for ip in ["100.64.0.10", "fd7a:115c:a1e0::1", "unknown, 203.0.113.5, 100.64.0.10"] {
             let client = proxied(Some(peer)).with("x-forwarded-for", ip)
                 .with("x-forwarded-host", "POSTBOX.Example.com.:443");
             assert!(is_workspace(&client.send(&app, "GET", "/", None).await));
@@ -357,6 +357,53 @@ async fn proxy_https_default_port_matches_the_browser_origin() {
     assert_eq!(untrusted.lan_session(&app).await.status, StatusCode::FORBIDDEN);
 }
 
+async fn assert_proxy_refused(app: &axum::Router, client: &Client) {
+    let reply = client.lan_session(app).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", client.headers);
+    assert!(reply.session_cookie().is_none());
+    assert!(is_landing(&client.send(app, "GET", "/", None).await));
+}
+
+#[tokio::test]
+async fn proxy_requires_a_bare_address_in_the_final_field() {
+    let app = proxy_hub();
+    let client = proxied(Some("172.21.0.2"));
+    for last in ["unknown", "198.51.100.9:54321", "", " "] {
+        let single = client.with("x-forwarded-for", &format!("100.64.0.10, {last}"));
+        assert_proxy_refused(&app, &single).await;
+        let mut split = client.clone();
+        split.headers.push(("x-forwarded-for".into(), last.into()));
+        assert_proxy_refused(&app, &split).await;
+    }
+    let mut accepted = client.with("x-forwarded-for", "unknown");
+    accepted.headers.push(("x-forwarded-for".into(), " 100.64.0.10 ".into()));
+    assert_eq!(accepted.lan_session(&app).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn proxy_rejects_user_info_and_invalid_ports_in_either_host() {
+    let app = proxy_hub();
+    let client = proxied(Some("172.21.0.2"));
+    for raw in [
+        "postbox.example.com.evil@postbox.example.com:443",
+        "postbox.example.com:", "postbox.example.com:0", "postbox.example.com:+443",
+        "postbox.example.com:65536", "postbox.example.com:443:443",
+    ] {
+        assert_proxy_refused(&app, &client.with("x-forwarded-host", raw)).await;
+        let original = client.with("host", raw).without("origin").with("sec-fetch-site", "same-origin");
+        assert_proxy_refused(&app, &original).await;
+    }
+}
+
+#[tokio::test]
+async fn proxy_cannot_fall_back_to_direct_lan_access() {
+    let app = proxy_hub();
+    for ip in ["172.21.0.2", "::ffff:172.21.0.2"] {
+        assert_proxy_refused(&app, &Client::from_peer(Some(ip))).await;
+    }
+    assert_eq!(Client::lan().lan_session(&app).await.status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn proxy_checks_apply_to_both_workspace_and_lan_session() {
     let app = proxy_hub();
@@ -376,10 +423,7 @@ async fn proxy_checks_apply_to_both_workspace_and_lan_session() {
         client.with("x-forwarded-host", "postbox.example.com:bad"),
         client.with("x-forwarded-host", "other.example.com, postbox.example.com"),
     ] {
-        let reply = refused.lan_session(&app).await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", refused.headers);
-        assert!(reply.session_cookie().is_none());
-        assert!(is_landing(&refused.send(&app, "GET", "/", None).await));
+        assert_proxy_refused(&app, &refused).await;
     }
     let cross_origin = client.with("origin", "https://other.example.com");
     assert_eq!(cross_origin.lan_session(&app).await.status, StatusCode::FORBIDDEN);

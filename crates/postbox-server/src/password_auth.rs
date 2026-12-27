@@ -336,7 +336,7 @@ fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
 }
 
 /// PB-B08: Read every line from the right. A proxy can append to an existing field.
-pub(crate) fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     headers.get_all("x-forwarded-for").iter().rev()
         .flat_map(|value| value.as_bytes().rsplit(|b| *b == b','))
         .find_map(|part| std::str::from_utf8(part).ok()?.trim().parse().ok())
@@ -382,13 +382,13 @@ pub(crate) fn should_set_secure_cookie(
     peer_ip: Option<IpAddr>,
 ) -> bool {
     std::env::var(SECURE_COOKIES_ENV).ok().as_deref() == Some("1")
-        || ((should_trust_proxy_headers(peer_ip) || peer_ip.is_some_and(|ip| state.lan_policy.trusts(ip)))
-            && forwarded_proto_is_https(headers))
+        || forwarded_https(state, headers, peer_ip)
 }
 
 /// True when a trusted proxy received this request over HTTPS.
-pub(crate) fn forwarded_https(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> bool {
-    should_trust_proxy_headers(peer_ip) && forwarded_proto_is_https(headers)
+pub(crate) fn forwarded_https(state: &AppState, headers: &HeaderMap, peer_ip: Option<IpAddr>) -> bool {
+    (should_trust_proxy_headers(peer_ip) || peer_ip.is_some_and(|ip| state.lan_policy.trusts(ip)))
+        && forwarded_proto_is_https(headers)
 }
 
 pub(crate) fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {

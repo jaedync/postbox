@@ -12,7 +12,7 @@
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
-      "what": "forwarded_client_ip (:339-343), login PB-BV02 and PB-FV02 CAS (:476-621), logout (:624-668), password_status (:672-688), change_password PB-FV03 (:752-817), check_removal_policy and remove_password (:820-863), ack_delivery (:866-980)"
+      "what": "HTTPS cookie and proxy scheme checks (:379-399), login PB-BV02 and PB-FV02 CAS (:476-621), logout (:624-668), password_status (:672-688), change_password PB-FV03 (:752-817), check_removal_policy and remove_password (:820-863), ack_delivery (:866-980)"
     },
     {
       "path": "crates/postbox-server/src/lan_access.rs",
@@ -20,7 +20,7 @@
     },
     {
       "path": "crates/postbox-server/src/lan_access/policy.rs",
-      "what": "LanPolicy::parse (:20-36), trusts, allows and allows_host (:38-73), peer and host parsing (:76-126)"
+      "what": "LanPolicy::parse (:20-36), trusts, allows and allows_host (:38-74), final_forwarded_ip (:78-81), network and host parsing (:83-139)"
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
@@ -290,7 +290,7 @@
     {
       "name": "mutant-lan-session-proxied-client",
       "base": "faithful-hub-lan",
-      "mirrors": "lan_access/policy.rs:48 accepts a forwarded address from an untrusted peer",
+      "mirrors": "lan_access/policy.rs:46-50 accepts a forwarded address from an untrusted peer",
       "replace": [
         {
           "from": "r.trusted and r.xffLan",
@@ -346,11 +346,25 @@
     {
       "name": "mutant-lan-direct",
       "base": "faithful-hub-lan",
-      "mirrors": "lan_access/policy.rs:46 accepts a direct public peer",
+      "mirrors": "lan_access/policy.rs:49 accepts a direct public peer",
       "replace": [
         {
-          "from": "else r.peerLan",
-          "to": "else true"
+          "from": "r.peerLan and not(r.trusted)",
+          "to": "not(r.trusted)"
+        }
+      ],
+      "expect": {
+        "violates": "AgentCannotSatisfyHumanGate"
+      }
+    },
+    {
+      "name": "mutant-lan-proxy-without-headers",
+      "base": "faithful-hub-lan",
+      "mirrors": "lan_access/policy.rs:45-50 treats a declared proxy without forwarding headers as a direct LAN peer",
+      "replace": [
+        {
+          "from": "r.peerLan and not(r.trusted)",
+          "to": "r.peerLan"
         }
       ],
       "expect": {
@@ -360,7 +374,7 @@
     {
       "name": "mutant-lan-forwarded-address",
       "base": "faithful-hub-lan",
-      "mirrors": "lan_access/policy.rs:49 ignores the last valid client address",
+      "mirrors": "lan_access/policy.rs:47,78-81 ignores the final address field",
       "replace": [
         {
           "from": "r.trusted and r.xffLan",
@@ -374,7 +388,7 @@
     {
       "name": "mutant-lan-host",
       "base": "faithful-hub-lan",
-      "mirrors": "lan_access/policy.rs:53-73 omits the hostname check",
+      "mirrors": "lan_access/policy.rs:54-74,116-133 omits the hostname check",
       "replace": [
         {
           "from": "accessOn and r.hostOk",
@@ -388,7 +402,7 @@
     {
       "name": "mutant-lan-forwarded-host",
       "base": "faithful-hub-lan",
-      "mirrors": "lan_access/policy.rs:59-65 accepts different hostnames",
+      "mirrors": "lan_access/policy.rs:60-65 accepts different hostnames",
       "replace": [
         {
           "from": "r.xffLan and r.hostMatches",

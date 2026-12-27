@@ -54,6 +54,10 @@ impl Hub {
     }
 
     pub fn with_config(config: BlobConfig) -> Self {
+        Self::with_state(|store| AppState::new_with_blob_config(store, config))
+    }
+
+    pub fn with_state(build: impl FnOnce(Store) -> Arc<AppState>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
         let mut token = |principal| store.issue_token(&principal, "test", 1).unwrap();
@@ -61,7 +65,7 @@ impl Hub {
         let agent = token(Principal::Agent { id: "worker-1".into() });
         let other_agent = token(Principal::Agent { id: "worker-2".into() });
         let (_, reader) = store.issue_scoped_token("read", "viewer", "test", 1).unwrap();
-        let state = AppState::new_with_blob_config(store, config);
+        let state = build(store);
         let app = router(Arc::clone(&state));
         Self { dir, state, app, human, agent, other_agent, reader }
     }

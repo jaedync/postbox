@@ -349,20 +349,21 @@ module postbox_protocol {
     }
   }
 
-  // Each entry represents a request after parsing (lan_access/policy.rs:38-73,
-  // password_auth.rs:339-343). A missing peer never matches either peer predicate.
-  // xffLan means that the last valid address exists and belongs to the LAN.
+  // Each entry represents a request after parsing (lan_access/policy.rs:38-81,116-139).
+  // A missing peer never matches either peer predicate.
+  // xffLan means that the final field on the last X-Forwarded-For line is a bare LAN IP.
   type LanRequest = {
     proxied: bool, peerLan: bool, trusted: bool, xffLan: bool, hostOk: bool, hostMatches: bool
   }
   pure def lanAllowed(accessOn: bool, r: LanRequest): bool =
-    accessOn and r.hostOk and (if (r.proxied) (r.trusted and r.xffLan and r.hostMatches) else r.peerLan)
+    accessOn and r.hostOk and (if (r.proxied) (r.trusted and r.xffLan and r.hostMatches) else (r.peerLan and not(r.trusted)))
 
   // Project eligible requests to one holder after the checks. This preserves the races at issuance.
   pure val DIRECT = { proxied: false, peerLan: true, trusted: false, xffLan: false, hostOk: true, hostMatches: true }
   pure val PROXY = { ...DIRECT, proxied: true, trusted: true, xffLan: true }
   pure val LAN_REQUESTS = Set(
     DIRECT, PROXY, { ...DIRECT, peerLan: false }, { ...DIRECT, hostOk: false },
+    { ...DIRECT, trusted: true },
     { ...PROXY, trusted: false }, { ...PROXY, xffLan: false },
     { ...PROXY, hostOk: false }, { ...PROXY, hostMatches: false }
   )

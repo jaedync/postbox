@@ -41,13 +41,13 @@ fn valid_host(raw: &str) -> Option<String> {
 }
 
 /// Scheme and host of this request, for example `https://hub.example`.
-pub fn request_origin(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<String> {
+pub fn request_origin(state: &crate::AppState, headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<String> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = valid_host(hosts.next()?.to_str().ok()?)?;
     if hosts.next().is_some() {
         return None;
     }
-    let scheme = if crate::password_auth::forwarded_https(headers, peer_ip) { "https" } else { "http" };
+    let scheme = if crate::password_auth::forwarded_https(state, headers, peer_ip) { "https" } else { "http" };
     Some(format!("{scheme}://{host}"))
 }
 

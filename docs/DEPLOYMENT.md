@@ -121,9 +121,13 @@ Both lists start empty. Separate entries with commas. A command line option repl
 The lists do not enable passwordless access on a hub. Only `--passwordless-lan` does that.
 `POSTBOX_TRUST_PROXY_CIDRS` controls rate limits and HTTPS detection. It does not grant LAN access.
 
-Postbox uses the last valid IP address across all `X-Forwarded-For` lines from a trusted proxy.
-It must be a LAN address. Use one proxy hop. Trust only the proxy IP, not a shared container network.
-A proxy that sends no forwarding headers looks like a direct client. Always send the headers.
+Use one proxy hop. Trust only the proxy IP, not a shared container network.
+Postbox requires `X-Forwarded-For` from every listed proxy, even on loopback.
+The final entry on the last line must contain a LAN IP address without a port.
+Postbox rejects an empty or invalid final entry. It never substitutes an earlier address.
+
+Keep user information out of `Host` and `X-Forwarded-Host`. Use ports from 1 to 65535 if necessary.
+Postbox uses the trusted HTTPS scheme for session cookies and for the frame policies of artifacts and viewers.
 
 ### Remove a stored password
 

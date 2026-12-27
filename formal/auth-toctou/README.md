@@ -27,9 +27,10 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
    See `password_auth.rs:752-817` and `auth_settings.rs:523-576`.
 4. **LAN access.** A direct peer needs a LAN address. A proxy needs explicit trust and a LAN client address.
-   The last valid address in `X-Forwarded-For` identifies the client. The host must qualify. A forwarded host must match.
+   A listed proxy must send `X-Forwarded-For`. Only the last entry on the last line identifies the client.
+   The entry must be a bare LAN IP address. The host must qualify. A forwarded host must match.
    The server checks the password under the store lock and again in the transaction that inserts the token.
-   See `lan_access/policy.rs:38-73`, `password_auth.rs:339-343`, `lan_access.rs:178-225` and `auth_settings.rs:371-414`.
+   See `lan_access/policy.rs:38-81,116-139`, `lan_access.rs:178-225` and `auth_settings.rs:371-414`.
 5. **Removal.** Settings and the removal endpoint use the same policy. Local mode enables it by default. Hub mode requires `--passwordless-lan`.
    The caller supplies the current password. SQLite checks the caller and the expected hash again before removal.
    See `password_auth.rs:672-688,820-863` and `auth_settings.rs:289-318,435-452`.
@@ -39,21 +40,23 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 - TLC checks `faithful` (standard hub), `faithful-local` (local server) and `faithful-hub-lan` (hub with LAN access).
 - Each run has six tokens, two tickets, one login or LAN request, one password operation and two replays.
   The model has one form thread and one private peer event.
-- The model checks eight network cases after parsing. It combines successful direct and proxy requests into one browser identity before the store lock.
+- The model checks nine network cases after parsing. It combines successful direct and proxy requests into one browser identity before the store lock.
   It assumes a same-origin request. It trusts all eligible LAN clients equally.
 - The status check covers all four combinations of a stored hash and an environment password.
   TLC starts both with and without a stored password. Removal requires a stored hash and no environment password.
 - TLC checks caller revocation during verification. Rust tests concurrent password writes in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
 - Rust tests header parsing, CSRF, cookie attributes, database operations from another process and cache updates outside the model.
+  The HTTPS scheme check in `password_auth.rs:379-399` applies to cookies, artifacts and viewers.
+  See `artifact_files/policy.rs:44-52`, `artifact_files/serve.rs:438` and `viewer_assets.rs:61-73`.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
   See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [thread model](../thread-engine/) covers consent withdrawal.
 
 ## LAN conformance
 
-[The fixture](lan-grants.json) lists the ten successful requests among 128 one-step traces.
+[The fixture](lan-grants.json) lists the six successful requests among 128 one-step traces.
 Bits 0 through 6 select LAN access, a LAN peer, proxy headers, proxy trust, a LAN client, an allowed host and a host mismatch.
-Direct requests ignore the three proxy-specific inputs.
+A request without proxy headers needs a LAN peer outside the proxy list. The client and forwarded host inputs do not apply.
 The verification script compares the fixture with Quint. The Rust test sends all 128 requests through the router and checks each response.
 
 Three stricter Rust controls failed as expected. A loopback-only direct rule failed at case 35. Loopback-only proxy trust failed at case 61.
@@ -61,7 +64,7 @@ A rule that excluded the custom host failed at case 35.
 
 ## Mutant checks
 
-The three server configurations must satisfy all five invariants. Each of the 23 single-change variants must violate the indicated invariant.
+The three server configurations must satisfy all five invariants. Each of the 24 single-change variants must violate the indicated invariant.
 
 | Mutant | Expected violation |
 |---|---|
@@ -83,6 +86,7 @@ The three server configurations must satisfy all five invariants. Each of the 23
 | `mutant-password-remove-hub-mode` | `PasswordRotationAtomic` |
 | `mutant-password-remove-revoked-caller` | `PasswordRotationAtomic` |
 | `mutant-lan-direct` | `AgentCannotSatisfyHumanGate` |
+| `mutant-lan-proxy-without-headers` | `AgentCannotSatisfyHumanGate` |
 | `mutant-lan-forwarded-address` | `AgentCannotSatisfyHumanGate` |
 | `mutant-lan-host` | `AgentCannotSatisfyHumanGate` |
 | `mutant-lan-forwarded-host` | `AgentCannotSatisfyHumanGate` |

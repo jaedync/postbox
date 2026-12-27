@@ -186,6 +186,35 @@ async fn no_path_leaves_the_file_list() {
 }
 
 #[tokio::test]
+async fn lan_proxy_sets_https_frame_ancestors_for_artifacts_and_viewers() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use postbox_server::{AppState, ServerMode, lan_access::LanPolicy};
+    use std::net::SocketAddr;
+
+    let hub = Hub::with_state(|store| {
+        let policy = LanPolicy::parse(Some("172.21.0.2"), Some("postbox.example.com")).unwrap();
+        AppState::new_with_lan_policy(store, ServerMode::Hub, None, true, policy)
+    });
+    let url = format!("{}index.html", base(&site(&hub).await));
+    for path in [url.as_str(), "/viewer/pdf.html", "/viewer/model.html"] {
+        for (peer, scheme) in [(2, "https"), (3, "http")] {
+            let request = Request::builder().uri(path)
+                .extension(ConnectInfo(SocketAddr::from(([172, 21, 0, peer], 50123))))
+                .header("host", "postbox.example.com")
+                .header("x-forwarded-for", "100.64.0.10")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty()).unwrap();
+            let reply = hub.send(request).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            let expected = format!("frame-ancestors {scheme}://postbox.example.com");
+            assert!(reply.header("content-security-policy").ends_with(&expected), "{expected}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn policy_uses_the_validated_host_of_the_request() {
     let hub = Hub::new();
     let created = site(&hub).await;

@@ -435,7 +435,7 @@ async fn serve(
     query: FileQuery,
     request: HeaderMap,
 ) -> Response {
-    let Some(origin) = policy::request_origin(&request, peer) else {
+    let Some(origin) = policy::request_origin(&state, &request, peer) else {
         return (StatusCode::BAD_REQUEST, "the Host header is missing or invalid").into_response();
     };
     let download = query.download.as_deref().is_some_and(|v| !matches!(v, "" | "0" | "false"));

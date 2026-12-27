@@ -30,6 +30,7 @@ It works in `--mode local`, and in `--mode hub` with `--passwordless-lan`.
 Send no `Authorization` header. Returns `{"ok":true,"passwordless":true,"configured":false}` and the cookie. A browser with a valid session keeps it.
 
 Postbox checks the origin, hostname and LAN client address. A forwarding header also requires [explicit proxy trust](DEPLOYMENT.md#optional-passwordless-access-through-one-tailnet-proxy).
+A listed proxy must send `X-Forwarded-For`. The last entry on the last line must be a LAN IP address without a port.
 Postbox returns `403 Forbidden` if a check fails, a password exists or the server disables passwordless access.
 See [Browser Access on the LAN](DEPLOYMENT.md#browser-access-on-the-lan).
 
