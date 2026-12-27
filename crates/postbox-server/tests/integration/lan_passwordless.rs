@@ -341,6 +341,23 @@ async fn ordinary_proxy_trust_secures_login_but_does_not_grant_lan_access() {
 }
 
 #[tokio::test]
+async fn proxy_https_default_port_matches_the_browser_origin() {
+    let app = proxy_hub();
+    let client = proxied(Some("172.21.0.2"))
+        .with("host", "postbox.example.com:443")
+        .with("x-forwarded-host", "postbox.example.com:443");
+    let owner = client.signed_in(&app).await;
+    let write = async |who: &Client| { who.send(&app, "POST", "/api/events/ticket", Some(json!({}))).await.status };
+    assert_eq!(write(&owner).await, StatusCode::OK);
+    assert_eq!(write(&owner.without("origin").with("referer", "https://postbox.example.com/")).await, StatusCode::OK);
+    for other in ["http://postbox.example.com", "https://postbox.example.com:8443"] {
+        assert_eq!(write(&owner.with("origin", other)).await, StatusCode::FORBIDDEN);
+    }
+    let untrusted = Client::lan().with("host", "nas.local:443").with("origin", "https://nas.local");
+    assert_eq!(untrusted.lan_session(&app).await.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn proxy_checks_apply_to_both_workspace_and_lan_session() {
     let app = proxy_hub();
     let client = proxied(Some("172.21.0.2"));

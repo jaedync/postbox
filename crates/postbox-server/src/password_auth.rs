@@ -391,7 +391,7 @@ pub(crate) fn forwarded_https(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> b
     should_trust_proxy_headers(peer_ip) && forwarded_proto_is_https(headers)
 }
 
-fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
+pub(crate) fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
     headers.get_all("x-forwarded-proto").iter().next_back()
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.rsplit(',').map(str::trim).find(|s| !s.is_empty()))

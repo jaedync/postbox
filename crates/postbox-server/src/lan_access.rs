@@ -191,7 +191,7 @@ async fn lan_session(
         // A cookie of an ended session does not stop a new one.
         Ok(AuthContext::Public) | Err(_) => false,
     };
-    if let Err((status, message)) = verify_cookie_csrf(&headers) {
+    if let Err((status, message)) = verify_cookie_csrf(&state, &headers, &extensions) {
         return json_err(status, message);
     }
     let peer_ip = peer_ip(&extensions);

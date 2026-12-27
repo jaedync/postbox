@@ -94,13 +94,25 @@ fn extract_url_authority(raw: &str) -> Option<&str> {
     Some(authority)
 }
 
-fn request_host_matches(headers: &HeaderMap, candidate_authority: &str) -> bool {
+fn request_host_matches(headers: &HeaderMap, candidate_authority: &str, trusted_https: bool) -> bool {
     let host_matches = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|h| !h.is_empty())
-        .map(|h| h.eq_ignore_ascii_case(candidate_authority));
+        .map(|h| {
+            // Browsers omit :443 from HTTPS origins. Compare the original Host, not a proxy alias.
+            if trusted_https {
+                h.strip_suffix(":443").unwrap_or(h).eq_ignore_ascii_case(
+                    candidate_authority.strip_suffix(":443").unwrap_or(candidate_authority),
+                )
+            } else {
+                h.eq_ignore_ascii_case(candidate_authority)
+            }
+        });
+    if trusted_https {
+        return host_matches == Some(true);
+    }
     if host_matches == Some(true) {
         return true;
     }
@@ -113,7 +125,18 @@ fn request_host_matches(headers: &HeaderMap, candidate_authority: &str) -> bool 
 }
 
 /// Reject cross-site/cross-origin state-changing requests authenticated via the `postbox_session` cookie.
-pub(crate) fn verify_cookie_csrf(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+pub(crate) fn verify_cookie_csrf(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> Result<(), (StatusCode, String)> {
+    let trusted_https = state.passwordless_lan
+        && crate::lan_access::peer_ip(extensions).is_some_and(|ip| state.lan_policy.trusts(ip))
+        && crate::password_auth::forwarded_proto_is_https(headers);
+    let matches_origin = |url: &str, authority: &str| {
+        (!trusted_https || url.trim().starts_with("https://"))
+            && request_host_matches(headers, authority, trusted_https)
+    };
     let mut saw_same_origin_proof = false;
 
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
@@ -140,7 +163,7 @@ pub(crate) fn verify_cookie_csrf(headers: &HeaderMap) -> Result<(), (StatusCode,
                 "invalid or null Origin on cookie request".into(),
             ));
         };
-        if !request_host_matches(headers, authority) {
+        if !matches_origin(origin_str, authority) {
             return Err((
                 StatusCode::FORBIDDEN,
                 "cross-origin cookie request rejected".into(),
@@ -160,7 +183,7 @@ pub(crate) fn verify_cookie_csrf(headers: &HeaderMap) -> Result<(), (StatusCode,
                 "invalid Referer on cookie request".into(),
             ));
         };
-        if !request_host_matches(headers, authority) {
+        if !matches_origin(referer_str, authority) {
             return Err((
                 StatusCode::FORBIDDEN,
                 "cross-origin Referer on cookie request rejected".into(),
@@ -267,7 +290,7 @@ pub async fn auth_scope_middleware(
             ));
         }
         if is_write && !is_public_auth_route {
-            verify_cookie_csrf(req.headers())?;
+            verify_cookie_csrf(&state, req.headers(), req.extensions())?;
         }
     }
 
