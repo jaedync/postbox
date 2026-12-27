@@ -268,6 +268,15 @@ test('a new sign-in cannot reuse the last confirmed viewer while the profile loa
   assert.equal(reduce(reopened, { type: 'VIEWER_LOADED', viewer: reader }).viewer, reader);
 });
 
+test('a session that ends leaves no password status for the next reader', () => {
+  const start = createInitialState();
+  const open = reduce(start, { type: 'PASSWORD_STATUS_UPDATED', passwordSource: 'none', passwordlessLan: true });
+  assert.equal(open.passwordlessLan, true);
+  const { passwordSource, passwordConfigured, passwordlessLan, canRemovePassword } = reduce(open, { type: 'SYNC_AUTH_REQUIRED' });
+  assert.deepEqual({ passwordSource, passwordConfigured, passwordlessLan, canRemovePassword },
+    { passwordSource: 'unknown', passwordConfigured: true, passwordlessLan: false, canRemovePassword: false });
+});
+
 test('search restores a matching query and rejects results from a different query', () => {
   const start = createInitialState();
   let state = reduce(start, {type:'OPEN_SEARCH'});

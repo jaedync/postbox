@@ -769,12 +769,23 @@ async fn run_serve(
             );
         }
     }
+    if let Some(url) = loopback_url(bind_addr) {
+        println!("open {url} on this machine, or the LAN address of this machine from another one");
+    }
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await?;
     Ok(())
+}
+
+/// A server on all interfaces has no address that a browser can open, such as `http://0.0.0.0:7740`.
+fn loopback_url(bind_addr: std::net::SocketAddr) -> Option<String> {
+    bind_addr
+        .ip()
+        .is_unspecified()
+        .then(|| format!("http://127.0.0.1:{}", bind_addr.port()))
 }
 
 async fn run_login(
@@ -1147,4 +1158,18 @@ async fn run_ask_human(
         "state": asked["next"]["state"],
     }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loopback_url;
+
+    #[test]
+    fn only_a_server_on_all_interfaces_needs_another_address() {
+        let url = |addr: &str| loopback_url(addr.parse().expect("socket address"));
+        assert_eq!(url("0.0.0.0:7740").as_deref(), Some("http://127.0.0.1:7740"));
+        assert_eq!(url("[::]:7741").as_deref(), Some("http://127.0.0.1:7741"));
+        assert_eq!(url("127.0.0.1:7740"), None);
+        assert_eq!(url("192.168.1.10:7740"), None);
+    }
 }

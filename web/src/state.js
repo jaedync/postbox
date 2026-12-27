@@ -125,6 +125,13 @@ export function transitionAfterSend(current, action) {
   }
 }
 
+const UNKNOWN_PASSWORD_STATUS = {
+  passwordSource: "unknown",
+  passwordConfigured: true,
+  passwordlessLan: false,
+  canRemovePassword: false,
+};
+
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
   const filter = normalizeMailFilter(overrides.mailFilter) ?? 'inbox';
@@ -158,10 +165,7 @@ export function createInitialState(overrides = {}) {
     listWidth: clampListWidth(overrides.listWidth),
     viewer: null,
     isDefaultPassword: false,
-    passwordSource: "unknown",
-    passwordConfigured: true,
-    passwordlessLan: false,
-    canRemovePassword: false,
+    ...UNKNOWN_PASSWORD_STATUS,
     peers: [],
     activity: [],
     threads: [],
@@ -1464,6 +1468,7 @@ function reduceWorkspace(state, action) {
         notice: state.notice.undo ? { tag: "None" } : state.notice,
         artifactReads: { tag: 'Idle' },
         viewer: null,
+        ...UNKNOWN_PASSWORD_STATUS,
         topicFilter: 'all',
         drawerOpen: false,
         palette: { tag: "Closed" },

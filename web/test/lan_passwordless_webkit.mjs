@@ -200,6 +200,41 @@ for (const profile of Object.keys(profiles)) {
     await inWorkspace(other.page);
   });
 
+  test(`${profile}: Settings shows a password change of another browser and a refused token`, async (t) => {
+    const server = await startServer(t, '--mode', 'local');
+    const { page: first } = await freshBrowser(t, server, profile);
+    await settings(first);
+    const firstCard = passwordCard(first);
+    await firstCard.next.fill(FIRST);
+    await firstCard.confirm.fill(FIRST);
+    await firstCard.set.tap();
+    await firstCard.done.getByText('Password set.').waitFor();
+
+    const { page } = await freshBrowser(t, server, profile);
+    await signIn(page, FIRST);
+    await inWorkspace(page);
+    await settings(page);
+    const card = passwordCard(page);
+    await card.update.waitFor();
+    await firstCard.current.fill(FIRST);
+    await firstCard.remove.tap();
+    await firstCard.done.getByText('Password removed.').waitFor();
+
+    await card.current.fill(FIRST);
+    await card.next.fill(SECOND);
+    await card.confirm.fill(SECOND);
+    await card.update.tap();
+    await card.error.waitFor();
+    await card.set.waitFor();
+    assert.equal(await card.current.isVisible(), false);
+
+    await page.getByLabel('Bearer token').fill('pbx_not_a_token');
+    await page.locator('.token-form').getByRole('button', { name: 'Save' }).tap();
+    await page.getByText('Token refused.').waitFor();
+    await page.getByText('Signed in with browser session.').waitFor();
+    assert.equal(await page.getByLabel('Bearer token').inputValue(), '');
+  });
+
   test(`${profile}: --mode hub without a password refuses every sign-in`, async (t) => {
     const server = await startServer(t, '--mode', 'hub');
     const { page, html } = await freshBrowser(t, server, profile);

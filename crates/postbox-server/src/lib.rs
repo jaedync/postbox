@@ -194,6 +194,8 @@ pub struct AppState {
     pub mode: ServerMode,
     /// Direct LAN browsers need no sign-in while no password is configured.
     pub passwordless_lan: bool,
+    /// The stored password hash that the token cache belongs to.
+    pub(crate) followed_password: Mutex<Option<(String, u64)>>,
     pub started_at: u64,
     pub(crate) last_handle_sweep_at: AtomicU64,
     /// Private Web Push. `None` unless the full push configuration is valid.
@@ -275,6 +277,10 @@ impl AppState {
             }
         }
         lan_access::end_lan_sessions_unless_open(&mut store, passwordless_lan, now);
+        let followed_password = Mutex::new(store.get_admin_password_hash().unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot read the stored password at startup");
+            None
+        }));
         let initial_head_seq = match store.get_event_seq() {
             Ok(seq) => seq,
             Err(e) => {
@@ -327,6 +333,7 @@ impl AppState {
             paintings_dir,
             mode,
             passwordless_lan,
+            followed_password,
             started_at: now,
             last_handle_sweep_at: AtomicU64::new(now),
             push: push::Service::from_env(),

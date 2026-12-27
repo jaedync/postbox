@@ -335,6 +335,11 @@ const uiVersion = createUiVersionController({
 const api = createApiClient({
   demoMode,
   onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
+  clearToken() {
+    saveStoredToken("");
+    redrawSessionToken();
+    dispatch({ type: "NOTICE_INFO", text: "Token refused." });
+  },
 });
 const forumReceipts = demoMode ? null : createReceiptTracker(api);
 const profilePhotos = demoMode ? null : createProfilePhotos(api);
@@ -867,6 +872,7 @@ const passwordSettings = createPasswordSettings({
     dispatch({ type: "NOTICE_CLEAR" });
     void refreshPasswordStatus();
   },
+  onRefused: () => void refreshPasswordStatus(),
 });
 // A new list waits for these answers, because it would replace their forms. Each session has its own set.
 let formSubmitsInFlight = new Set();
@@ -5150,9 +5156,20 @@ function colorSamples(resolved) {
   return group;
 }
 
+/** Shows the current token in the token card. Safari gives a tapped button no focus, so a caller can ask for it. */
+function redrawSessionToken({ focus = false } = {}) {
+  const card = document.getElementById("settings-session-token");
+  if (!card) return;
+  const next = renderSessionToken();
+  const hadFocus = card.contains(document.activeElement);
+  card.replaceWith(next);
+  if (focus || hadFocus) next.querySelector('button[type="submit"]').focus({ preventScroll: true });
+}
+
 function renderSessionToken() {
   const storedToken = loadStoredToken();
   const tokenSection = el("section", "settings-card");
+  tokenSection.id = "settings-session-token";
   tokenSection.append(el("h3", "section-heading", "Browser session token"));
   tokenSection.append(
     el(
@@ -5165,11 +5182,6 @@ function renderSessionToken() {
           : "Signed in with browser session.",
     ),
   );
-  const renderAgain = () => {
-    const next = renderSessionToken();
-    tokenSection.replaceWith(next);
-    next.querySelector('button[type="submit"]').focus({ preventScroll: true });
-  };
   const tokenForm = el("form", "token-form");
   const tokenInput = el("input", "text-input");
   tokenInput.type = "password";
@@ -5190,7 +5202,7 @@ function renderSessionToken() {
       profilePhotos?.clear();
       viewerReads.discard();
       saveStoredToken("");
-      renderAgain();
+      redrawSessionToken({ focus: true });
       dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
       if (!demoMode) {
         reconnectEvents();
@@ -5205,7 +5217,7 @@ function renderSessionToken() {
     profilePhotos?.clear();
     viewerReads.discard();
     saveStoredToken(nextToken);
-    renderAgain();
+    redrawSessionToken({ focus: true });
     dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
     if (!demoMode) {
       reconnectEvents();

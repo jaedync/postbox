@@ -11,7 +11,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use postbox_core::Config;
 use postbox_server::{router, AppState, ServerMode};
-use postbox_store::Store;
+use postbox_store::{hash_password, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -480,6 +480,23 @@ async fn lan_sessions_are_reused_and_bounded() {
 
 /// A hub that restarts with LAN access off, or with a password from the environment or the CLI,
 /// must not keep the sessions that nobody signed in for.
+#[tokio::test]
+async fn a_password_from_another_process_ends_the_cached_lan_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("outside.db");
+    let open = || Store::open(&db, Config::default()).unwrap();
+    let state = AppState::new_with_config(open(), ServerMode::Local, None);
+    let app = router(Arc::clone(&state));
+    let owner = Client::lan().signed_in(&app).await;
+    assert_eq!(owner.send(&app, "GET", "/api/threads", None).await.status, StatusCode::OK, "the server caches the token");
+
+    let hash = hash_password("outside-secret").unwrap();
+    let (_, revoked) = open().store_password_hash_local_atomic(&hash, false, 100).unwrap();
+    assert_eq!(revoked, 1);
+    state.sweep_liveness(101).await;
+    assert_eq!(owner.send(&app, "GET", "/api/threads", None).await.status, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn a_restart_without_lan_access_ends_the_lan_sessions() {
     let dir = tempfile::tempdir().unwrap();

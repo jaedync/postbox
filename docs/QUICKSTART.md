@@ -49,7 +49,9 @@ Docker runs Postbox as a non-root user with a read-only root filesystem and a pe
    curl --fail http://127.0.0.1:7740/healthz
    ```
 
-3. Put Caddy in front of port `7740` for remote HTTPS access.
+3. Set a password in **Settings > Password**. The container runs in local mode, which is open to the LAN until a password exists.
+
+4. Put Caddy in front of port `7740` for remote HTTPS access.
    See [Deployment Guide](DEPLOYMENT.md) and [deploy/Caddyfile.tailnet.example](../deploy/Caddyfile.tailnet.example).
 
 ## Start Local Mode and Bootstrap Your First Token

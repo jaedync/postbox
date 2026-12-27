@@ -1787,6 +1787,10 @@ fn cli_password_set_local_db_and_revoke_sessions() {
     );
     assert!(!stdout1.contains("local-db-secret-99"));
     assert!(!stderr1.contains("local-db-secret-99"));
+    assert!(
+        stderr1.contains("--revoke-sessions"),
+        "a LAN browser can have made human tokens, got: {stderr1}"
+    );
     let json1: serde_json::Value = serde_json::from_str(&stdout1).unwrap();
     assert_eq!(json1["ok"], true);
     assert_eq!(json1["mode"], "local_db");

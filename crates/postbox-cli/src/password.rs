@@ -474,7 +474,12 @@ async fn run_password_set_local(
     let restart_required = revoke_sessions || revoked_sessions > 0;
     if restart_required {
         eprintln!(
-            "Warning: a running Postbox server caches tokens and event tickets in memory. Restart the Postbox server to clear revoked sessions."
+            "Warning: a running Postbox server keeps the event streams that are already open. Restart the Postbox server to close them."
+        );
+    }
+    if revoked_sessions > 0 && !revoke_sessions {
+        eprintln!(
+            "Warning: this database was open on the LAN without a password. Human tokens from that time still work. Run the command again with --revoke-sessions to end them."
         );
     }
     println!(

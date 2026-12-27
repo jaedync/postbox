@@ -5,7 +5,7 @@
 //! normal checks. Any process on the LAN can ask for that session: a password is the way to close it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
@@ -138,6 +138,31 @@ pub(crate) fn end_lan_sessions_unless_open(store: &mut Store, passwordless_lan: 
         Ok(0) => {}
         Ok(ended) => tracing::info!(ended, "ended LAN sessions because LAN access needs a password"),
         Err(error) => tracing::error!(%error, "failed to end LAN sessions at startup"),
+    }
+}
+
+impl AppState {
+    /// `postbox password set --local-db` writes the database from another process, so no revocation
+    /// reaches this server. A stored hash that changed therefore empties the token cache, and the next
+    /// request of each session reads the database again. An event ticket expires on its own.
+    pub(crate) async fn follow_stored_password(&self) {
+        let read = self
+            .run_read(str::to_string, |store| {
+                store.get_admin_password_hash().map_err(|error| error.to_string())
+            })
+            .await;
+        let stored = match read {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::error!(%error, "cannot check the stored password for a change");
+                return;
+            }
+        };
+        let mut followed = self.followed_password.lock().unwrap_or_else(PoisonError::into_inner);
+        if *followed != stored {
+            *followed = stored;
+            self.federation.token_cache().invalidate_all();
+        }
     }
 }
 

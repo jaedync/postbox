@@ -31,9 +31,10 @@ function banner(id, className, role) {
 
 /**
  * The Password card of Settings. `sync(state)` shows the controls that the password status permits,
- * and it keeps the focus and the text of the fields.
+ * and it keeps the focus and the text of the fields. `onRefused` runs when the server refuses a change:
+ * another browser can have changed the status.
  */
-export function createPasswordSettings({ api, onChanged }) {
+export function createPasswordSettings({ api, onChanged, onRefused }) {
   const section = make("section", "settings-card");
   const status = make("p", "password-status");
   status.id = "settings-pw-status";
@@ -75,6 +76,7 @@ export function createPasswordSettings({ api, onChanged }) {
       onChanged(changed);
     } catch (err) {
       showError(err?.message || "Failed to update password.");
+      onRefused();
     } finally {
       save.disabled = false;
       remove.disabled = false;

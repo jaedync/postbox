@@ -967,6 +967,7 @@ impl AppState {
             );
         }
         let _ = self.sweep_ephemeral_handles(now).await;
+        self.follow_stored_password().await;
         failed
     }
 }

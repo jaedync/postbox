@@ -51,10 +51,13 @@ While no password is set, a browser that connects directly from loopback, a priv
 Any other program on that network can do the same, so set a password when you do not trust every device on it.
 
 - Set, update or remove the password in **Settings > Password**, or run `postbox password set`.
-- A new password ends every other browser session at once.
+- A new password from Settings or from `postbox password set` over HTTP ends every other browser session and human token at once.
+- `postbox password set --local-db` ends the sessions of LAN browsers. Add `--revoke-sessions` to end every human token, because a LAN browser can also make a human token.
+- After you set `POSTBOX_ADMIN_PASSWORD` on a server that was open, examine the tokens in **Settings** and revoke the ones that you do not know.
 - Open the workspace by IP address, by a one-word host name, or by a name that ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa`, `.localdomain`, `.localhost` or `.ts.net`.
   Any other name needs a password. This rule stops DNS rebinding from web pages.
 - A request with a proxy header such as `X-Forwarded-For` needs a password.
+- Set a password before you put a reverse proxy in front of local mode. A proxy that adds no forwarding header makes every visitor look like a LAN browser.
 - With `POSTBOX_ADMIN_PASSWORD` set, every browser needs a password from the first start.
 
 ## Option 2: Central Private Tailnet Hub Mode
