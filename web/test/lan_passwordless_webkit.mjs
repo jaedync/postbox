@@ -129,6 +129,13 @@ const inWorkspace = (page) => page.locator('.thread-row').first().waitFor();
 const signInScreens = (page) => page.evaluate(() => window.signInScreens);
 const landingPassword = (page) => page.locator('#password-input');
 const settings = async (page) => {
+  // A narrow tablet keeps the sidebar off screen until the reader opens the menu.
+  const menu = page.locator('#menu-btn');
+  if (await menu.isVisible()) {
+    await inWorkspace(page);
+    await menu.tap();
+    await page.locator('#sidebar.is-open').waitFor();
+  }
   await page.locator('[data-mobile-tab="settings"], #nav-settings-btn').filter({ visible: true }).first().tap();
   await page.locator('.password-change-form').waitFor();
 };
