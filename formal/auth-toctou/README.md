@@ -1,6 +1,6 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `9d714ba`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `a3ae195`. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
@@ -28,9 +28,10 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
    See `password_auth.rs:752-817` and `auth_settings.rs:523-576`.
 4. **LAN access.** A direct peer needs a LAN address. A proxy needs explicit trust and a LAN client address.
    A listed proxy must send `X-Forwarded-For`. Only the last entry on the last line identifies the client.
-   The entry must be a bare LAN IP address. The host must qualify. A forwarded host must match.
+   The entry must be a bare LAN IP address. The host must qualify. Brackets require an IPv6 address without a zone identifier.
+   A forwarded host must match.
    The server checks the password under the store lock and again in the transaction that inserts the token.
-   See `lan_access/policy.rs:38-81,116-139`, `lan_access.rs:178-225` and `auth_settings.rs:371-414`.
+   See `lan_access/policy.rs:38-81,116-145`, `lan_access.rs:178-225` and `auth_settings.rs:371-414`.
 5. **Removal.** Settings and the removal endpoint use the same policy. Local mode enables it by default. Hub mode requires `--passwordless-lan`.
    The caller supplies the current password. SQLite checks the caller and the expected hash again before removal.
    See `password_auth.rs:672-688,820-863` and `auth_settings.rs:289-318,435-452`.

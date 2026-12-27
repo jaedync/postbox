@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "9d714ba1baeb286eac86b2e68e6eb94fbeeeba94",
+  "syncCommit": "a3ae1950ad5884eef33d2d7a16675f59e80e2de9",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -20,7 +20,7 @@
     },
     {
       "path": "crates/postbox-server/src/lan_access/policy.rs",
-      "what": "LanPolicy::parse (:20-36), trusts, allows and allows_host (:38-74), final_forwarded_ip (:78-81), network and host parsing (:83-139)"
+      "what": "LanPolicy::parse (:20-36), trusts, allows and allows_host (:38-74), final_forwarded_ip (:78-81), network and host parsing (:83-145)"
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
@@ -388,7 +388,7 @@
     {
       "name": "mutant-lan-host",
       "base": "faithful-hub-lan",
-      "mirrors": "lan_access/policy.rs:54-74,116-133 omits the hostname check",
+      "mirrors": "lan_access/policy.rs:54-74,116-139 omits the hostname check",
       "replace": [
         {
           "from": "accessOn and r.hostOk",

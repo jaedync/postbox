@@ -349,7 +349,7 @@ module postbox_protocol {
     }
   }
 
-  // Each entry represents a request after parsing (lan_access/policy.rs:38-81,116-139).
+  // Each entry represents a request after parsing (lan_access/policy.rs:38-81,116-145).
   // A missing peer never matches either peer predicate.
   // xffLan means that the final field on the last X-Forwarded-For line is a bare LAN IP.
   type LanRequest = {
