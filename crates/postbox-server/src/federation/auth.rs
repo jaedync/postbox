@@ -60,12 +60,21 @@ fn is_public_artifact_get(path: &str) -> bool {
     }
 }
 
-fn is_public_api_route(method: &Method, path: &str) -> bool {
-    if *method == Method::POST {
-        return matches!(
+/// Routes that start a session, so they accept a request without a valid one.
+fn is_public_auth_route(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
             path,
-            "/api/auth/login" | "/api/auth/device/start" | "/api/auth/device/poll"
-        );
+            "/api/auth/login"
+                | crate::lan_access::LAN_SESSION_PATH
+                | "/api/auth/device/start"
+                | "/api/auth/device/poll"
+        )
+}
+
+fn is_public_api_route(method: &Method, path: &str) -> bool {
+    if is_public_auth_route(method, path) {
+        return true;
     }
     if matches!(*method, Method::GET | Method::HEAD) {
         return is_public_artifact_get(path);
@@ -104,7 +113,7 @@ fn request_host_matches(headers: &HeaderMap, candidate_authority: &str) -> bool 
 }
 
 /// Reject cross-site/cross-origin state-changing requests authenticated via the `postbox_session` cookie.
-fn verify_cookie_csrf(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+pub(crate) fn verify_cookie_csrf(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let mut saw_same_origin_proof = false;
 
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
@@ -210,11 +219,7 @@ pub async fn auth_scope_middleware(
         return Ok(next.run(req).await);
     }
 
-    let is_public_auth_route = method == Method::POST
-        && matches!(
-            path.as_str(),
-            "/api/auth/login" | "/api/auth/device/start" | "/api/auth/device/poll"
-        );
+    let is_public_auth_route = is_public_auth_route(&method, &path);
 
     let auth = if is_event_stream_route(&method, &path) {
         let ticket = extract_query_param(req.uri().query(), "ticket");

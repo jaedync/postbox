@@ -19,6 +19,49 @@ Token scopes:
 
 Invalid or revoked tokens return `401 Unauthorized` on all `/api/*` routes.
 
+## Browser Sessions and Password
+
+These routes set or check the `HttpOnly` cookie `postbox_session`. A request that a browser sends with the cookie must come from the same origin.
+
+### `POST /api/auth/lan-session`
+
+Gives a browser on the LAN a `human` session while no password is set.
+It works in `--mode local`, and in `--mode hub` with `--passwordless-lan`.
+Send no `Authorization` header. Returns `{"ok":true,"passwordless":true,"configured":false}` and the cookie. A browser with a valid session keeps it.
+
+Returns `403 Forbidden` when a password is set, when passwordless access is off, or when the request is proxied, cross-origin or not from the LAN.
+See [Browser Access on the LAN](DEPLOYMENT.md#browser-access-on-the-lan).
+
+### `POST /api/auth/login`
+
+Send `{"password":"..."}`. Returns the session cookie. Returns `503 Service Unavailable` while no password is set.
+
+### `GET /api/auth/password/status` (Human-Only)
+
+```json
+{
+  "configured": true,
+  "password_source": "stored",
+  "passwordless_lan": false,
+  "can_remove_password": true,
+  "updated_at": 1766780000
+}
+```
+
+- `password_source`: `stored` (set in Settings or with `postbox password set`), `env` (`POSTBOX_ADMIN_PASSWORD`) or `none`.
+- `passwordless_lan`: a LAN browser can open the workspace without a sign-in now.
+- `can_remove_password`: true only in `--mode local` with a `stored` password.
+
+### `POST /api/auth/password` (Human-Only)
+
+Send `{"new_password":"..."}` for the first password, and add `current_password` to replace one.
+Every other `human` session and token ends.
+
+### `POST /api/auth/password/remove` (Human-Only)
+
+Send `{"current_password":"..."}`. LAN browsers then open the workspace without a sign-in again.
+Returns `403 Forbidden` in `--mode hub`, `401 Unauthorized` for a wrong password, and `409 Conflict` when no password is stored or `POSTBOX_ADMIN_PASSWORD` is set.
+
 ## Health and Real-Time Events
 
 ### `GET /healthz`

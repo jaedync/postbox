@@ -6,6 +6,7 @@ import {
   normalizeArtifact,
   normalizeGalleryAction,
   normalizeHunkAction,
+  normalizePasswordStatus,
 } from "../src/api.js";
 
 function makeJsonResponse(status, body) {
@@ -878,14 +879,17 @@ test("live api client calls password login, password status, password change, an
         token: "pb_session_123",
         principal_id: "owner",
         via: "human",
-        is_default_password: true,
+        is_default_password: false,
       });
     }
     if (url === "/api/auth/password/status") {
-      return makeJsonResponse(200, { is_default_password: true });
+      return makeJsonResponse(200, { configured: true, password_source: "stored", can_remove_password: true });
     }
     if (url === "/api/auth/password") {
-      return makeJsonResponse(200, { ok: true, is_default_password: false });
+      return makeJsonResponse(200, { ok: true, configured: true });
+    }
+    if (url === "/api/auth/password/remove") {
+      return makeJsonResponse(200, { ok: true, configured: false, passwordless_lan: true });
     }
     if (url === "/api/activity") {
       return makeJsonResponse(200, {
@@ -898,20 +902,27 @@ test("live api client calls password login, password status, password change, an
 
   const api = createApiClient({ demoMode: false, getToken: () => "tok-human", fetchImpl });
 
-  const login = await api.loginWithPassword("postbox", "web-browser");
+  const login = await api.loginWithPassword("old-secret-11", "web-browser");
   assert.equal(login.token, "pb_session_123");
-  assert.equal(login.is_default_password, true);
   assert.equal(requests[0].url, "/api/auth/login");
-  assert.deepEqual(requests[0].body, { password: "postbox", label: "web-browser" });
+  assert.deepEqual(requests[0].body, { password: "old-secret-11", label: "web-browser" });
   assert.equal(requests[0].headers.Authorization, undefined);
 
   const pwStatus = await api.getPasswordStatus();
-  assert.equal(pwStatus.is_default_password, true);
+  assert.equal(pwStatus.password_source, "stored");
   assert.equal(requests[1].headers.Authorization, "Bearer tok-human");
 
-  const changed = await api.changePassword("postbox", "new-secret-99");
-  assert.equal(changed.is_default_password, false);
-  assert.deepEqual(requests[2].body, { current_password: "postbox", new_password: "new-secret-99" });
+  await api.changePassword("old-secret-11", "new-secret-99");
+  assert.deepEqual(requests[2].body, { current_password: "old-secret-11", new_password: "new-secret-99" });
+
+  await api.changePassword("", "first-secret-77");
+  assert.deepEqual(requests[3].body, { new_password: "first-secret-77" }, "a first password has no current password");
+
+  const removed = await api.removePassword("new-secret-99");
+  assert.equal(removed.configured, false);
+  assert.equal(requests[4].url, "/api/auth/password/remove");
+  assert.equal(requests[4].method, "POST");
+  assert.deepEqual(requests[4].body, { current_password: "new-secret-99" });
 
   const act = await api.getActivity();
   assert.equal(act.items.length, 1);
@@ -929,17 +940,23 @@ test("live api client calls password login, password status, password change, an
 test("demo mode supports password login/change lifecycle, delivery stage update, and rich activity fixtures", async () => {
   const api = createApiClient({ demoMode: true });
 
-  const status0 = await api.getPasswordStatus();
-  assert.equal(status0.is_default_password, true);
+  assert.deepEqual(normalizePasswordStatus(await api.getPasswordStatus()), {
+    passwordSource: "none", passwordlessLan: true, canRemovePassword: false,
+  });
+  await api.changePassword("", "fresh-secret-42");
+  assert.deepEqual(normalizePasswordStatus(await api.getPasswordStatus()), {
+    passwordSource: "stored", passwordlessLan: false, canRemovePassword: true,
+  });
 
   await assert.rejects(() => api.loginWithPassword("wrong"), (err) => err.status === 401);
-  const okLogin = await api.loginWithPassword("postbox", "web-browser");
-  assert.equal(okLogin.is_default_password, true);
+  const okLogin = await api.loginWithPassword("fresh-secret-42", "web-browser");
   assert.ok(okLogin.token.startsWith("pb_demo_"));
+  await assert.rejects(() => api.changePassword("wrong", "fresh-secret-43"), (err) => err.status === 401);
+  await assert.rejects(() => api.removePassword("wrong"), (err) => err.status === 401);
 
-  await api.changePassword("postbox", "fresh-secret-42");
-  const status1 = await api.getPasswordStatus();
-  assert.equal(status1.is_default_password, false);
+  await api.removePassword("fresh-secret-42");
+  assert.equal((await api.getPasswordStatus()).configured, false);
+  assert.ok((await api.loginWithPassword("", "web-browser")).token.startsWith("pb_demo_"));
 
   const act = await api.getActivity();
   assert.ok(act.peers.length >= 4);

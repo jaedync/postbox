@@ -43,7 +43,7 @@ async fn req_json(
 }
 
 #[tokio::test]
-async fn pb_bv02_hub_and_bootstrapped_store_reject_hardcoded_default_password() {
+async fn pb_bv02_no_mode_accepts_a_hardcoded_default_password() {
     // 1. Fresh ServerMode::Hub store without POSTBOX_ADMIN_PASSWORD or stored hash MUST fail closed.
     let hub_store = Store::open_in_memory(Config::default()).unwrap();
     let hub_app = router(AppState::new_with_config(hub_store, ServerMode::Hub, None));
@@ -60,28 +60,33 @@ async fn pb_bv02_hub_and_bootstrapped_store_reject_hardcoded_default_password() 
         "PB-BV02: Hub mode without configured password must fail closed (403/503), got {st}: {body}"
     );
 
-    // 2. ServerMode::Local store with an already-bootstrapped human token MUST also reject "postbox".
-    let mut local_store = Store::open_in_memory(Config::default()).unwrap();
-    let (_meta, _human_tok) = local_store
-        .bootstrap_human_token("owner", "cli-bootstrap", false, 100)
-        .unwrap();
-    let local_app = router(AppState::new_with_config(
-        local_store,
-        ServerMode::Local,
-        None,
-    ));
-    let (st, body) = req_json(
-        &local_app,
-        "POST",
-        "/api/auth/login",
-        None,
-        Some(json!({ "password": "postbox" })),
-    )
-    .await;
-    assert!(
-        st == StatusCode::FORBIDDEN || st == StatusCode::SERVICE_UNAVAILABLE,
-        "PB-BV02: Bootstrapped store without configured password must fail closed (403/503), got {st}: {body}"
-    );
+    // 2. ServerMode::Local MUST reject "postbox" too, on a fresh store and on a bootstrapped one.
+    for bootstrapped in [false, true] {
+        let mut local_store = Store::open_in_memory(Config::default()).unwrap();
+        if bootstrapped {
+            local_store
+                .bootstrap_human_token("owner", "cli-bootstrap", false, 100)
+                .unwrap();
+        }
+        let local_app = router(AppState::new_with_config(
+            local_store,
+            ServerMode::Local,
+            None,
+        ));
+        let (st, body) = req_json(
+            &local_app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({ "password": "postbox" })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PB-BV02: Local mode without a password must fail closed (bootstrapped={bootstrapped}): {body}"
+        );
+    }
 
     // 3. ServerMode::Hub WITH an explicit stored password hash works cleanly and rejects "postbox".
     let mut configured_store = Store::open_in_memory(Config::default()).unwrap();

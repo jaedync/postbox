@@ -79,7 +79,8 @@ async fn pbkdf2_vectors_wrong_password_401_and_bruteforce_429_rate_limit() {
         "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
     );
 
-    let store = Store::open_in_memory(Config::default()).unwrap();
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    store.set_password("limiter-secret", 100).unwrap();
     let app = router(AppState::new(store));
 
     // Five consecutive wrong password attempts return 401; the 6th returns 429 with Retry-After.
@@ -106,7 +107,7 @@ async fn pbkdf2_vectors_wrong_password_401_and_bruteforce_429_rate_limit() {
         "/api/auth/login",
         None,
         &[("x-forwarded-for", "203.0.113.42")],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "limiter-secret" })),
     )
     .await;
     assert_eq!(
@@ -128,18 +129,18 @@ async fn pbkdf2_vectors_wrong_password_401_and_bruteforce_429_rate_limit() {
         "/api/auth/login",
         None,
         &[("x-forwarded-for", "198.51.100.7")],
-        Some(json!({ "password": "postbox", "label": "ipad-safari" })),
+        Some(json!({ "password": "limiter-secret", "label": "ipad-safari" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "clean client login failed: {ok_body}");
     assert_eq!(ok_body["principal_id"], "owner");
     assert_eq!(ok_body["via"], "human");
-    assert_eq!(ok_body["is_default_password"], true);
+    assert_eq!(ok_body["is_default_password"], false);
     assert!(ok_body["token"].as_str().unwrap().starts_with("pbx_"));
 }
 
 #[tokio::test]
-async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agents() {
+async fn first_password_persists_across_sqlite_reopen_and_rejects_agents() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("v04-auth.db");
 
@@ -148,10 +149,13 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
         let (_, agent_tok) = store
             .issue_scoped_token("agent", "worker-1", "worker", 100)
             .unwrap();
+        let (_, h_tok) = store
+            .issue_scoped_token("human", "owner", "owner", 100)
+            .unwrap();
         let app = router(AppState::new(store));
 
-        // Login with default password `"postbox"` (public endpoint, no bearer token).
-        let (st, login_resp) = json_request(
+        // No built-in password exists: password login fails closed until the owner sets one.
+        let (st, refused) = json_request(
             &app,
             "POST",
             "/api/auth/login",
@@ -160,11 +164,7 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
             Some(json!({ "password": "postbox" })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "default login failed: {login_resp}");
-        let h_tok = login_resp["token"].as_str().unwrap().to_string();
-        assert_eq!(login_resp["principal_id"], "owner");
-        assert_eq!(login_resp["via"], "human");
-        assert_eq!(login_resp["is_default_password"], true);
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
 
         // Unauthenticated status/password change returns 401; agent token returns 403.
         let (st, _) = json_request(&app, "GET", "/api/auth/password/status", None, None, None).await;
@@ -187,15 +187,12 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
             "/api/auth/password",
             Some(&agent_tok),
             None,
-            Some(json!({
-                "current_password": "postbox",
-                "new_password": "agent-hack-attempt"
-            })),
+            Some(json!({ "new_password": "agent-hack-attempt" })),
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
 
-        // Human checks status before rotation.
+        // Human checks status before the first password.
         let (st, status_before) = json_request(
             &app,
             "GET",
@@ -206,25 +203,12 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(status_before["is_default_password"], true);
+        assert_eq!(status_before["is_default_password"], false);
+        assert_eq!(status_before["configured"], false);
+        assert_eq!(status_before["password_source"], "none");
         assert!(status_before["updated_at"].is_null());
 
-        // Wrong current password returns 401.
-        let (st, _) = json_request(
-            &app,
-            "POST",
-            "/api/auth/password",
-            Some(&h_tok),
-            None,
-            Some(json!({
-                "current_password": "wrong-password",
-                "new_password": "new-strong-password"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-        // New password shorter than 6 bytes returns 400.
+        // A current password makes no sense yet: 400.
         let (st, _) = json_request(
             &app,
             "POST",
@@ -233,8 +217,20 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
             None,
             Some(json!({
                 "current_password": "postbox",
-                "new_password": "12345"
+                "new_password": "new-strong-password"
             })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // New password shorter than 6 bytes returns 400.
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/password",
+            Some(&h_tok),
+            None,
+            Some(json!({ "new_password": "12345" })),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -246,25 +242,19 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
             "/api/auth/password",
             Some(&h_tok),
             None,
-            Some(json!({
-                "current_password": "postbox",
-                "new_password": "a".repeat(257)
-            })),
+            Some(json!({ "new_password": "a".repeat(257) })),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // Rotate password cleanly.
+        // Set the first password cleanly.
         let (st, changed) = json_request(
             &app,
             "POST",
             "/api/auth/password",
             Some(&h_tok),
             None,
-            Some(json!({
-                "current_password": "postbox",
-                "new_password": "changed-pass-1"
-            })),
+            Some(json!({ "new_password": "changed-pass-1" })),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "password change failed: {changed}");
@@ -273,7 +263,7 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
         let ts = changed["updated_at"].as_u64().expect("updated_at u64");
         assert!(ts > 0);
 
-        // Old password immediately fails 401.
+        // Any other password fails with 401 now.
         let (st, _) = json_request(
             &app,
             "POST",
@@ -292,7 +282,7 @@ async fn default_password_change_persists_across_sqlite_reopen_and_rejects_agent
     let reopened = Store::open(&db_path, Config::default()).unwrap();
     let app2 = router(AppState::new(reopened));
 
-    // Old default password still rejected after restart.
+    // The restart does not bring a built-in password back.
     let (st, _) = json_request(
         &app2,
         "POST",
@@ -856,7 +846,7 @@ async fn security_regressions_xff_spoof_concurrent_burst_token_revocation_and_ac
             ("x-forwarded-for", "198.51.100.250, 203.0.113.99"),
             ("x-real-ip", "198.51.100.251"),
         ],
-        Some(json!({ "password": "postbox" })),
+        Some(json!({ "password": "initial-pass-01" })),
     )
     .await;
     assert_eq!(

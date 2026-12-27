@@ -158,6 +158,10 @@ export function createInitialState(overrides = {}) {
     listWidth: clampListWidth(overrides.listWidth),
     viewer: null,
     isDefaultPassword: false,
+    passwordSource: "unknown",
+    passwordConfigured: true,
+    passwordlessLan: false,
+    canRemovePassword: false,
     peers: [],
     activity: [],
     threads: [],
@@ -799,7 +803,14 @@ function reduceWorkspace(state, action) {
     }
 
     case "PASSWORD_STATUS_UPDATED":
-      return { ...state, isDefaultPassword: Boolean(action.isDefaultPassword) };
+      if (!["stored", "env", "none"].includes(action.passwordSource)) return state;
+      return {
+        ...state,
+        passwordSource: action.passwordSource,
+        passwordConfigured: action.passwordSource !== "none",
+        passwordlessLan: action.passwordSource === "none" && action.passwordlessLan === true,
+        canRemovePassword: action.passwordSource === "stored" && action.canRemovePassword === true,
+      };
 
     case "PEERS_LOADED":
       return { ...state, peers: Array.isArray(action.peers) ? [...action.peers] : [] };

@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -12,7 +12,8 @@ use base64ct::{Base64, Encoding};
 use sha2::{Digest, Sha256};
 
 use crate::federation::{sha256_hex, AuthContext};
-use crate::{AppState, ServerMode};
+use crate::lan_access::{is_passwordless_lan_request, peer_ip};
+use crate::AppState;
 
 pub const UI_VERSION_HEADER: HeaderName = HeaderName::from_static("x-postbox-ui-version");
 const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
@@ -64,6 +65,7 @@ const MODULES: &[(&str, &str)] = modules![
     "overlay.js",
     "paintings.js",
     "palette.js",
+    "password-settings.js",
     "post-links.js",
     "profile-photos.js",
     "profile-popover.js",
@@ -184,24 +186,10 @@ pub fn is_valid_painting_filename(filename: &str) -> bool {
 
 const LANDING_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-fn is_web_auth_enforced(state: &AppState) -> bool {
-    if state.mode == ServerMode::Hub {
-        return true;
-    }
-    if std::env::var(postbox_store::auth_settings::ADMIN_PASSWORD_ENV)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        return true;
-    }
-    state
-        .store
-        .lock()
-        .map(|st| {
-            st.has_any_human_token().unwrap_or(true)
-                || st.get_admin_password_hash().ok().flatten().is_some()
-        })
-        .unwrap_or(true)
+/// Every client needs a session, except a direct LAN browser while passwordless LAN access is active.
+fn may_open_workspace(state: &AppState, headers: &HeaderMap, extensions: &Extensions) -> bool {
+    is_web_authenticated(state, headers)
+        || is_passwordless_lan_request(state, headers, peer_ip(extensions))
 }
 
 fn is_web_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
@@ -266,15 +254,17 @@ fn workspace_csp() -> &'static HeaderValue {
     })
 }
 
-async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let private = is_web_auth_enforced(&state);
-    if private && !is_web_authenticated(&state, &headers) {
+async fn index_html(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if !may_open_workspace(&state, &headers, &extensions) {
         return landing_html_response();
     }
     let mut resp = static_response(rendered_index_html(), "text/html; charset=utf-8");
-    if private {
-        apply_private_auth_cache_headers(&mut resp, "no-store");
-    }
+    // The same address answers with the sign-in page after a password is set.
+    apply_private_auth_cache_headers(&mut resp, "no-store");
     resp.headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, workspace_csp().clone());
     attach_ui_version_header(&mut resp);
@@ -286,10 +276,11 @@ async fn index_html(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 /// cannot run with the other scripts of this one.
 async fn release_file(
     State(state): State<Arc<AppState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     AxumPath((version, path)): AxumPath<(String, String)>,
 ) -> Response {
-    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+    if !may_open_workspace(&state, &headers, &extensions) {
         return unauthorized_asset_response();
     }
     let file = if version == ui_version() { release_body(&path) } else { None };
@@ -365,10 +356,11 @@ async fn font_woff2(AxumPath(name): AxumPath<String>) -> Response {
 
 async fn painting_webp(
     State(state): State<Arc<AppState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     AxumPath(filename): AxumPath<String>,
 ) -> Response {
-    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+    if !may_open_workspace(&state, &headers, &extensions) {
         return unauthorized_asset_response();
     }
     if !is_valid_painting_filename(&filename) {
@@ -394,8 +386,12 @@ async fn painting_webp(
     }
 }
 
-async fn paintings_manifest(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if is_web_auth_enforced(&state) && !is_web_authenticated(&state, &headers) {
+async fn paintings_manifest(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if !may_open_workspace(&state, &headers, &extensions) {
         return unauthorized_asset_response();
     }
     let count = state
@@ -479,6 +475,17 @@ mod tests {
     use postbox_store::Store;
     use tower::ServiceExt;
 
+    /// A browser on this machine. Without a password it needs no sign-in in local mode.
+    fn local_get(uri: &str) -> Request<Body> {
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 50123));
+        Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7740")
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(Body::empty())
+            .unwrap()
+    }
+
     #[test]
     fn painting_filename_validator_allows_only_museum_webp_ids() {
         assert!(is_valid_painting_filename("aic-113100.webp"));
@@ -509,12 +516,7 @@ mod tests {
 
         let ok_resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/paintings/aic-113100.webp")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(local_get("/paintings/aic-113100.webp"))
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
@@ -525,23 +527,13 @@ mod tests {
 
         let missing_resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/paintings/aic-999999.webp")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(local_get("/paintings/aic-999999.webp"))
             .await
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
         let bad_resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/paintings/..%2Fpostbox.db")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(local_get("/paintings/..%2Fpostbox.db"))
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND);
@@ -644,7 +636,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
         let response = crate::router(AppState::new(store))
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(local_get("/"))
             .await
             .unwrap();
         let (parts, body) = response.into_parts();
@@ -684,13 +676,13 @@ mod tests {
 
         let idx = app
             .clone()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(local_get("/"))
             .await
             .unwrap();
         assert_eq!(idx.status(), StatusCode::OK);
         assert_eq!(
             idx.headers().get(header::CACHE_CONTROL).unwrap(),
-            "no-cache"
+            "no-store"
         );
 
         for uri in [

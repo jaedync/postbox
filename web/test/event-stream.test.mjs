@@ -28,7 +28,8 @@ function setup(t, stableAfterMs = 300) {
   }
   const tickets = [], sources = [], live = [], events = [], auth = [], offline = [];
   const api = createApiClient({
-    fetchImpl: (_, { signal }) => new Promise(resolve => {
+    fetchImpl: (url, { signal }) => new Promise(resolve => {
+      if (url === '/api/auth/lan-session') return resolve(new Response('{}', { status: 403 }));
       // Allow late completions even when the signal has fired.
       tickets.push({ signal, pending: true, finish(status = 200) {
         this.pending = false;

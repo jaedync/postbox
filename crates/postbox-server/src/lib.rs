@@ -32,6 +32,7 @@ pub mod calm_api;
 pub mod events;
 pub mod federation;
 pub mod forum_api;
+pub mod lan_access;
 pub mod library_api;
 pub mod liveness;
 mod notifications;
@@ -191,6 +192,8 @@ pub struct AppState {
     pub password_limiter: password_auth::LoginRateLimiter,
     pub paintings_dir: Option<std::path::PathBuf>,
     pub mode: ServerMode,
+    /// Direct LAN browsers need no sign-in while no password is configured.
+    pub passwordless_lan: bool,
     pub started_at: u64,
     pub(crate) last_handle_sweep_at: AtomicU64,
     /// Private Web Push. `None` unless the full push configuration is valid.
@@ -220,9 +223,19 @@ impl AppState {
         Self::build(store, mode, paintings_dir)
     }
 
+    /// Set passwordless LAN access. The default is on in `--mode local` and off in `--mode hub`.
+    pub fn new_with_lan_access(
+        store: Store,
+        mode: ServerMode,
+        paintings_dir: Option<std::path::PathBuf>,
+        passwordless_lan: bool,
+    ) -> Arc<Self> {
+        Self::build_with(store, mode, paintings_dir, blobs::BlobConfig::from_env(), passwordless_lan)
+    }
+
     /// Set the limits and the disk probe of the blob store.
     pub fn new_with_blob_config(store: Store, blob_config: blobs::BlobConfig) -> Arc<Self> {
-        Self::build_with(store, ServerMode::Local, None, blob_config)
+        Self::build_with(store, ServerMode::Local, None, blob_config, true)
     }
 
     fn build(
@@ -230,7 +243,7 @@ impl AppState {
         mode: ServerMode,
         paintings_dir: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
-        Self::build_with(store, mode, paintings_dir, blobs::BlobConfig::from_env())
+        Self::new_with_lan_access(store, mode, paintings_dir, mode == ServerMode::Local)
     }
 
     fn build_with(
@@ -238,6 +251,7 @@ impl AppState {
         mode: ServerMode,
         paintings_dir: Option<std::path::PathBuf>,
         blob_config: blobs::BlobConfig,
+        passwordless_lan: bool,
     ) -> Arc<Self> {
         let data_dir = store.data_dir();
         let now = now_secs();
@@ -260,6 +274,7 @@ impl AppState {
                 tracing::warn!("startup ephemeral handle prune failed: {e}");
             }
         }
+        lan_access::end_lan_sessions_unless_open(&mut store, passwordless_lan, now);
         let initial_head_seq = match store.get_event_seq() {
             Ok(seq) => seq,
             Err(e) => {
@@ -311,6 +326,7 @@ impl AppState {
             password_limiter: password_auth::LoginRateLimiter::new(),
             paintings_dir,
             mode,
+            passwordless_lan,
             started_at: now,
             last_handle_sweep_at: AtomicU64::new(now),
             push: push::Service::from_env(),
@@ -1689,6 +1705,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(activity_api::router())
         .merge(calm_api::router())
         .merge(forum_api::router())
+        .merge(lan_access::router())
         .merge(notifications::router())
         .merge(password_auth::router())
         .merge(profile_photos::router())

@@ -24,6 +24,8 @@ const SSE_EVENT_NAMES = [
   "resync",
 ];
 
+const LAN_SESSION_TIMEOUT_MS = 10_000;
+
 export function loadStoredToken() {
   try {
     return window.localStorage.getItem(TOKEN_STORAGE_KEY) || "";
@@ -41,6 +43,16 @@ export function saveStoredToken(token) {
     console.warn("Could not update stored Postbox token:", err?.name || err);
     return false;
   }
+}
+
+/** `GET /api/auth/password/status`. An answer that names no known source asks for the current password. */
+export function normalizePasswordStatus(raw) {
+  const source = raw?.password_source;
+  return {
+    passwordSource: source === "none" || source === "env" ? source : "stored",
+    passwordlessLan: source === "none" && raw.passwordless_lan === true,
+    canRemovePassword: source === "stored" && raw.can_remove_password === true,
+  };
 }
 
 export function normalizeHunkAction(action) {
@@ -288,8 +300,7 @@ export function normalizeArtifact(raw, extras = {}) {
 function buildDemoFixtures() {
   const now = Math.floor(Date.now() / 1000);
   return {
-    password: "postbox",
-    isDefaultPassword: true,
+    password: null,
     threads: [
       {
         id: "t-form",
@@ -1033,6 +1044,7 @@ export function createApiClient({
   demoMode = false,
   baseUrl = "",
   getToken = loadStoredToken,
+  clearToken = () => saveStoredToken(""),
   fetchImpl = null,
   EventSourceImpl = null,
   onServerUiVersion = null,
@@ -1273,7 +1285,7 @@ export function createApiClient({
         return { principal_id: "owner", via: "human", scope: "human", handle: "owner" };
       },
       async loginWithPassword(password, label = "web-browser") {
-        if (String(password || "") !== db.password) {
+        if (db.password && String(password || "") !== db.password) {
           const err = new Error("Invalid password.");
           err.status = 401;
           throw err;
@@ -1282,17 +1294,22 @@ export function createApiClient({
           token: `pb_demo_login_${label}`,
           principal_id: "owner",
           via: "human",
-          is_default_password: db.isDefaultPassword,
         };
       },
       async logout() {
         return { ok: true };
       },
       async getPasswordStatus() {
-        return { is_default_password: db.isDefaultPassword };
+        const configured = Boolean(db.password);
+        return {
+          configured,
+          password_source: configured ? "stored" : "none",
+          passwordless_lan: !configured,
+          can_remove_password: configured,
+        };
       },
       async changePassword(currentPassword, newPassword) {
-        if (String(currentPassword || "") !== db.password) {
+        if (db.password && String(currentPassword || "") !== db.password) {
           const err = new Error("Current password is incorrect.");
           err.status = 401;
           throw err;
@@ -1303,8 +1320,16 @@ export function createApiClient({
           throw err;
         }
         db.password = String(newPassword);
-        db.isDefaultPassword = false;
-        return { ok: true, is_default_password: false };
+        return { ok: true, configured: true };
+      },
+      async removePassword(currentPassword) {
+        if (String(currentPassword || "") !== db.password) {
+          const err = new Error("Current password is incorrect.");
+          err.status = 401;
+          throw err;
+        }
+        db.password = null;
+        return { ok: true, configured: false, passwordless_lan: true };
       },
       async listPeers() {
         return structuredClone(db.peers || []);
@@ -1620,12 +1645,69 @@ export function createApiClient({
     }
   }
 
-  async function requestJson(path, options = {}) {
-    const res = await doFetch(`${baseUrl}${path}`, {
+  let lanSessionRequest = null;
+  let lanSessionCount = 0;
+
+  /** Asks for the session that a server without a password gives to a browser on the LAN. */
+  async function requestLanSession() {
+    try {
+      const res = await doFetch(`${baseUrl}/api/auth/lan-session`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        // Every request that got a 401 waits for this answer.
+        signal: AbortSignal.timeout(LAN_SESSION_TIMEOUT_MS),
+      });
+      if (res.ok) lanSessionCount += 1;
+      return res.ok;
+    } catch (err) {
+      console.warn("Could not request a LAN session:", err?.name || err);
+      return false;
+    }
+  }
+
+  /**
+   * Sends a request, and sends it once more after a 401 if the server gives this browser a LAN session.
+   * Requests that fail together share one LAN session request.
+   */
+  async function fetchWithSession(path, options, headers = {}) {
+    const send = () => doFetch(`${baseUrl}${path}`, {
       credentials: "same-origin",
       ...options,
-      headers: { ...authHeaders(), ...(options.headers || {}) },
+      headers: { ...authHeaders(), ...headers },
     });
+    const token = getToken?.() || "";
+    const countAtStart = lanSessionCount;
+    const res = await send();
+    if (res.status !== 401) return res;
+    if (lanSessionCount === countAtStart) {
+      lanSessionRequest ??= requestLanSession().finally(() => { lanSessionRequest = null; });
+      if (!(await lanSessionRequest)) return res;
+    }
+    options.signal?.throwIfAborted();
+    // The server reads a bearer token before the session cookie, so a refused token must go.
+    if (token && getToken() === token) clearToken();
+    return send();
+  }
+
+  async function requestJson(path, options = {}) {
+    const res = await fetchWithSession(path, options, options.headers);
+    return readJson(res);
+  }
+
+  /** In these requests a 401 can also mean a wrong password, so it does not ask for a LAN session. */
+  async function requestAuthJson(path, body) {
+    const res = await doFetch(`${baseUrl}${path}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+    return readJson(res);
+  }
+
+  async function readJson(res) {
     notifyUiVersionFromResponse(res);
     if (!res.ok) {
       throw await parseErrorResponse(res);
@@ -1634,11 +1716,9 @@ export function createApiClient({
   }
 
   async function requestEventTicket(signal) {
-    const res = await doFetch(`${baseUrl}/api/events/ticket`, {
+    const res = await fetchWithSession("/api/events/ticket", {
       signal,
       method: "POST",
-      credentials: "same-origin",
-      headers: authHeaders(),
       body: JSON.stringify({}),
     });
     signal?.throwIfAborted();
@@ -1818,9 +1898,7 @@ export function createApiClient({
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(revision)) {
         throw new Error('Invalid photo revision.');
       }
-      const res = await doFetch(`${baseUrl}/api/profile-photos/${revision}`, {
-        method: 'GET', credentials: 'same-origin', headers: authHeaders(), redirect: 'error',
-      });
+      const res = await fetchWithSession(`/api/profile-photos/${revision}`, { method: 'GET', redirect: 'error' });
       if (!res.ok) throw await parseErrorResponse(res);
       if (res.headers.get('Content-Type') !== 'image/png') throw new Error('Expected a PNG.');
       return res.blob();
@@ -1853,7 +1931,7 @@ export function createApiClient({
     },
     async logout() {
       try {
-        await requestJson("/api/auth/logout", { method: "POST" });
+        await requestAuthJson("/api/auth/logout", {});
       } catch (err) {
         if (err?.status === 401 || err?.status === 404 || err?.status === 405) return { ok: true };
         throw err;
@@ -1869,13 +1947,13 @@ export function createApiClient({
       }
     },
     async changePassword(currentPassword, newPassword) {
-      return requestJson("/api/auth/password", {
-        method: "POST",
-        body: JSON.stringify({
-          current_password: String(currentPassword || ""),
-          new_password: String(newPassword || ""),
-        }),
+      return requestAuthJson("/api/auth/password", {
+        ...(currentPassword ? { current_password: String(currentPassword) } : {}),
+        new_password: String(newPassword || ""),
       });
+    },
+    async removePassword(currentPassword) {
+      return requestAuthJson("/api/auth/password/remove", { current_password: String(currentPassword || "") });
     },
     async listPeers() {
       try {

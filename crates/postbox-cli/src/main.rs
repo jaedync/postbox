@@ -70,6 +70,10 @@ enum Cmd {
         /// Optional Unix domain socket path (enabled by default in `--mode local`; disabled in `--mode hub` unless set).
         #[arg(long)]
         unix_socket: Option<PathBuf>,
+        /// Let browsers on the LAN open the workspace of a `--mode hub` server without a sign-in until
+        /// a password is set (always on in `--mode local`). Never use it behind a reverse proxy.
+        #[arg(long)]
+        passwordless_lan: bool,
     },
     /// Send a fast local RPC message over the Unix socket.
     Send {
@@ -398,12 +402,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             local,
             addr,
             unix_socket,
+            passwordless_lan,
         } => {
             if local && mode == Some(ServeMode::Hub) {
                 return Err("cannot combine `--local` with `--mode hub`".into());
             }
             let effective_mode = mode.unwrap_or(ServeMode::Local);
-            run_serve(&data_dir, &sock_path, effective_mode, local, addr, unix_socket).await?;
+            let passwordless_lan = passwordless_lan || effective_mode == ServeMode::Local;
+            run_serve(
+                &data_dir,
+                &sock_path,
+                effective_mode,
+                local,
+                addr,
+                unix_socket,
+                passwordless_lan,
+            )
+            .await?;
         }
         Cmd::Send {
             from,
@@ -649,6 +664,7 @@ async fn run_serve(
     force_loopback: bool,
     addr: String,
     explicit_unix_socket: Option<PathBuf>,
+    passwordless_lan: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(data_dir)?;
     let bind_addr = if force_loopback && mode == ServeMode::Local {
@@ -666,7 +682,8 @@ async fn run_serve(
         ServeMode::Local => ServerMode::Local,
         ServeMode::Hub => ServerMode::Hub,
     };
-    let state = AppState::new_with_config(store, server_mode, Some(paintings_dir));
+    let state =
+        AppState::new_with_lan_access(store, server_mode, Some(paintings_dir), passwordless_lan);
 
     postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);

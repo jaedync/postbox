@@ -206,6 +206,10 @@ test("initial state has closed Mail view, Agents defaults, password status, calm
   assert.equal(s.agentsFilterHandle, null);
   assert.equal(s.agentsSelectedConversation, null);
   assert.equal(s.isDefaultPassword, false);
+  assert.equal(s.passwordSource, "unknown");
+  assert.equal(s.passwordConfigured, true);
+  assert.equal(s.passwordlessLan, false);
+  assert.equal(s.canRemovePassword, false);
   assert.deepEqual(s.calm, { tag: "Hidden" });
   assert.deepEqual(s.sync, { tag: "Idle" });
   assert.deepEqual(s.afterSend, { tag: "Idle" });
@@ -311,10 +315,21 @@ test("reducer switches theme and password status cleanly and ignores invalid val
   s = reduce(s, { type: "SET_THEME", theme: "light" });
   assert.equal(s.theme, "light");
 
-  s = reduce(s, { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: true });
-  assert.equal(s.isDefaultPassword, true);
-  s = reduce(s, { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false });
-  assert.equal(s.isDefaultPassword, false);
+  const password = ({ passwordConfigured, passwordSource, passwordlessLan, canRemovePassword, isDefaultPassword }) =>
+    ({ passwordConfigured, passwordSource, passwordlessLan, canRemovePassword, isDefaultPassword });
+  s = reduce(s, { type: "PASSWORD_STATUS_UPDATED", passwordSource: "none", passwordlessLan: true, canRemovePassword: true });
+  assert.deepEqual(password(s), {
+    passwordConfigured: false, passwordSource: "none", passwordlessLan: true, canRemovePassword: false, isDefaultPassword: false,
+  });
+  s = reduce(s, { type: "PASSWORD_STATUS_UPDATED", passwordSource: "stored", passwordlessLan: true, canRemovePassword: true });
+  assert.deepEqual(password(s), {
+    passwordConfigured: true, passwordSource: "stored", passwordlessLan: false, canRemovePassword: true, isDefaultPassword: false,
+  });
+  s = reduce(s, { type: "PASSWORD_STATUS_UPDATED", passwordSource: "env", passwordlessLan: true, canRemovePassword: true });
+  assert.deepEqual(password(s), {
+    passwordConfigured: true, passwordSource: "env", passwordlessLan: false, canRemovePassword: false, isDefaultPassword: false,
+  });
+  assert.equal(reduce(s, { type: "PASSWORD_STATUS_UPDATED", passwordSource: "bogus" }), s);
 });
 
 test("bucketOfThread and mailFilterOfThread map all phases cleanly", () => {
@@ -1602,8 +1617,9 @@ test("state machine stays invariant under randomized action sequences (property 
     { type: "SET_AGENTS_MODE", mode: "bogus" },
     { type: "TOGGLE_AGENT_FILTER", handle: "release-bot" },
     { type: "SELECT_AGENT_CONVERSATION", key: "release-bot::crucible-soak" },
-    { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: true },
-    { type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false },
+    { type: "PASSWORD_STATUS_UPDATED", passwordSource: "none", passwordlessLan: true, canRemovePassword: false },
+    { type: "PASSWORD_STATUS_UPDATED", passwordSource: "stored", passwordlessLan: false, canRemovePassword: true },
+    { type: "PASSWORD_STATUS_UPDATED", passwordSource: "bogus" },
     { type: "MOVE_SELECTION", delta: 1 },
     { type: "MOVE_SELECTION", delta: -1 },
     { type: "BULK_MODE_ENTER" },
@@ -1667,7 +1683,11 @@ test("state machine stays invariant under randomized action sequences (property 
     assert.ok(validThemes.has(s.theme));
     assert.ok(validPalettes.has(s.palette.tag));
     assert.equal(typeof s.drawerOpen, "boolean");
-    assert.equal(typeof s.isDefaultPassword, "boolean");
+    assert.equal(s.isDefaultPassword, false);
+    assert.ok(["unknown", "stored", "env", "none"].includes(s.passwordSource));
+    assert.equal(s.passwordConfigured, s.passwordSource !== "none");
+    if (s.passwordConfigured) assert.equal(s.passwordlessLan, false);
+    if (s.canRemovePassword) assert.equal(s.passwordSource, "stored");
     assert.ok(s.selectedIndex >= 0);
     assert.ok(s.listWidth >= MIN_LIST_WIDTH && s.listWidth <= MAX_LIST_WIDTH);
     assert.ok(Array.isArray(s.selectedIds));

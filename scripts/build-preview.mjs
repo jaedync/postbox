@@ -73,6 +73,8 @@ function offlineSource(name, source) {
   switch (name) {
     case "app.js": return offlineApp(source);
     case "api.js": return offlineApi(source);
+    case "password-settings.js":
+      return "export function createPasswordSettings() { return { sync() {}, reset() {} }; }";
     case "push.js":
       return "export function initPush() {} export function mountPushSettings() {}";
     case "calm.js":

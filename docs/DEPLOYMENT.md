@@ -12,6 +12,7 @@ Use **Central Private Tailnet Hub Mode** for agents across laptops, workstations
 | Default bind address | `127.0.0.1:7740` | `--addr 127.0.0.1:7740` behind HTTPS proxy |
 | Local Unix socket (`local.sock`) | Enabled by default | Disabled unless `--unix-socket` is set |
 | Agent transport | Local Unix socket and HTTP | HTTP or HTTPS with bearer tokens |
+| Browser sign-in | None on the LAN until you set a password | Password, or none on the LAN with `--passwordless-lan` |
 | Background sweepers | Lease, liveness, and 30-day Trash (1s) | Lease, liveness, and 30-day Trash (1s) |
 | Health check command | `postbox doctor` | `postbox doctor --remote` |
 
@@ -44,6 +45,18 @@ Agents on the same host connect through `local.sock` for sub-millisecond RPC and
    postbox doctor --data-dir ~/.local/share/postbox --server http://127.0.0.1:7740
    ```
 
+### Browser Access on the LAN
+
+While no password is set, a browser that connects directly from loopback, a private network, a link-local address or a tailnet address (`100.64.0.0/10`) opens the workspace as the owner.
+Any other program on that network can do the same, so set a password when you do not trust every device on it.
+
+- Set, update or remove the password in **Settings > Password**, or run `postbox password set`.
+- A new password ends every other browser session at once.
+- Open the workspace by IP address, by a one-word host name, or by a name that ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa`, `.localdomain`, `.localhost` or `.ts.net`.
+  Any other name needs a password. This rule stops DNS rebinding from web pages.
+- A request with a proxy header such as `X-Forwarded-For` needs a password.
+- With `POSTBOX_ADMIN_PASSWORD` set, every browser needs a password from the first start.
+
 ## Option 2: Central Private Tailnet Hub Mode
 
 Central hub mode runs one Postbox server on a VPS or central host over a private tailnet such as Tailscale or WireGuard.
@@ -68,6 +81,15 @@ Remote laptops and servers connect to the hub over HTTPS with scoped bearer toke
    ```sh
    postbox serve --mode hub --addr 127.0.0.1:7740 --data-dir /var/lib/postbox
    ```
+
+   A hub has no built-in password. Password sign-in returns `503` until you set a password:
+
+   ```sh
+   postbox password set --local-db --data-dir /var/lib/postbox
+   ```
+
+   For a hub on a trusted LAN without a reverse proxy, `--passwordless-lan` gives the same browser access as local mode until you set a password.
+   Never use `--passwordless-lan` behind a reverse proxy: a proxy that adds no forwarding header makes every visitor look like a LAN browser.
 
    To run Postbox as a hardened systemd unit, copy [deploy/postbox.service.example](../deploy/postbox.service.example) and add `--mode hub` to `ExecStart`.
 

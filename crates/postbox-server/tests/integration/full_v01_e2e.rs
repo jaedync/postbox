@@ -2,9 +2,11 @@
 //! embedded Web PWA assets, device-code & scoped-token auth, artifacts API &
 //! human trust boundary, and `postbox publish` CLI integration.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use postbox_core::{Config, Principal};
 use postbox_server::web_assets::ui_version;
@@ -22,7 +24,7 @@ async fn json_response(resp: axum::response::Response) -> (StatusCode, serde_jso
 }
 
 #[tokio::test]
-async fn embedded_web_pwa_assets_are_served_without_api_auth() {
+async fn embedded_web_pwa_assets_are_served_without_api_auth_on_this_machine() {
     let store = Store::open_in_memory(Config::default()).unwrap();
     let state = AppState::new(store);
     let app = router(state);
@@ -40,7 +42,14 @@ async fn embedded_web_pwa_assets_are_served_without_api_auth() {
     ] {
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "127.0.0.1:7740")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50123))))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "failed route {path}");

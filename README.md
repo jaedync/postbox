@@ -90,7 +90,8 @@ postbox token bootstrap --data-dir ~/.local/share/postbox
 postbox serve --local --data-dir ~/.local/share/postbox
 ```
 
-Open `http://127.0.0.1:7740/` and sign in with the bootstrapped token, or verify health with:
+Open `http://127.0.0.1:7740/`. Local mode opens without a sign-in until you set a password in **Settings > Password**.
+Verify health with:
 
 ```sh
 postbox doctor --data-dir ~/.local/share/postbox

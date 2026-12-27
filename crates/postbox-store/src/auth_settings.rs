@@ -20,7 +20,13 @@ CREATE TABLE IF NOT EXISTS auth_settings (
 
 pub const ADMIN_PASSWORD_HASH_KEY: &str = "admin_password_hash";
 pub const ADMIN_PASSWORD_ENV: &str = "POSTBOX_ADMIN_PASSWORD";
-pub const DEFAULT_ADMIN_PASSWORD: &str = "postbox";
+
+/// Label of the sessions that `POST /api/auth/lan-session` issues without a password.
+pub const LAN_SESSION_LABEL: &str = "lan-browser";
+/// Label of a browser session whose owner proved the password.
+pub const PASSWORD_SESSION_LABEL: &str = "web-password-login";
+/// Upper bound of stored LAN sessions. The oldest one makes room for a new one.
+pub const MAX_LAN_SESSIONS: usize = 64;
 
 pub const PBKDF2_ITERATIONS: u32 = 210_000;
 pub const SALT_LEN: usize = 16;
@@ -32,13 +38,32 @@ const HASH_SCHEME: &str = "pbkdf2_sha256";
 const SHA256_BLOCK_SIZE: usize = 64;
 const SHA256_OUTPUT_LEN: usize = 32;
 
+/// Where the active admin password comes from. A stored hash takes precedence over the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordSource {
+    Stored,
+    Env,
+    None,
+}
+
+impl PasswordSource {
+    pub fn resolve(has_stored_hash: bool, has_env_password: bool) -> Self {
+        match (has_stored_hash, has_env_password) {
+            (true, _) => Self::Stored,
+            (false, true) => Self::Env,
+            (false, false) => Self::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordStatus {
-    pub is_default_password: bool,
+    pub source: PasswordSource,
     pub updated_at: Option<u64>,
 }
 
-/// Error returned by [`Store::rotate_password_hash_atomic`].
+/// Error returned by [`Store::rotate_password_hash_atomic`] and [`Store::clear_password_hash_atomic`].
 #[derive(Debug)]
 pub enum PasswordRotateError {
     /// Caller's human token was revoked or no longer matches an active human session.
@@ -250,68 +275,164 @@ fn ct_eq_secret(a: &str, b: &str) -> bool {
     ct_eq(&da, &db)
 }
 
-/// Verify a candidate password against either a persisted PBKDF2 hash, `POSTBOX_ADMIN_PASSWORD`,
-/// or (only when `allow_default` is explicitly true) the legacy local-only default `"postbox"`.
-pub fn verify_password_against(
-    stored_hash: Option<&str>,
-    candidate: &str,
-    allow_default: bool,
-) -> bool {
+/// Verify a candidate password against the persisted PBKDF2 hash, or against
+/// `POSTBOX_ADMIN_PASSWORD` when no hash is stored. Without either, no candidate is valid.
+pub fn verify_password_against(stored_hash: Option<&str>, candidate: &str) -> bool {
     match stored_hash {
         Some(hash) => verify_stored_hash(hash, candidate),
-        None => {
-            if let Some(env_pw) = env_admin_password() {
-                ct_eq_secret(candidate, &env_pw)
-            } else if allow_default {
-                ct_eq_secret(candidate, DEFAULT_ADMIN_PASSWORD)
-            } else {
-                false
-            }
-        }
+        None => env_admin_password().is_some_and(|env_pw| ct_eq_secret(candidate, &env_pw)),
     }
+}
+
+/// PB-FV03: Inside the write transaction, re-verify that the caller's human token is unrevoked and
+/// that the password hash is still the one that was verified before PBKDF2 ran.
+fn verify_caller_and_hash(
+    tx: &rusqlite::Transaction<'_>,
+    caller_hash: &str,
+    expected_principal_id: &str,
+    expected_hash: Option<(&str, u64)>,
+) -> Result<(), PasswordRotateError> {
+    let caller_row: Option<(String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END,
+                    principal_id,
+                    revoked_at
+             FROM tokens
+             WHERE hash = ?1",
+            params![caller_hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((scope, principal_id, revoked_at)) = caller_row else {
+        return Err(PasswordRotateError::CallerRevoked);
+    };
+    if revoked_at.is_some() || scope != "human" || principal_id != expected_principal_id {
+        return Err(PasswordRotateError::CallerRevoked);
+    }
+    let current_row = stored_password_hash(tx)?;
+    let current_ref = current_row.as_ref().map(|(h, ts)| (h.as_str(), *ts));
+    if current_ref != expected_hash {
+        return Err(PasswordRotateError::HashMismatch);
+    }
+    Ok(())
+}
+
+fn stored_password_hash(conn: &Connection) -> Result<Option<(String, u64)>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT value, updated_at FROM auth_settings WHERE key = ?1",
+        params![ADMIN_PASSWORD_HASH_KEY],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+    )
+    .optional()
 }
 
 impl Store {
     /// Return the stored `(hash, updated_at)` tuple for the admin password, if custom password is set.
     pub fn get_admin_password_hash(&self) -> Result<Option<(String, u64)>, StoreError> {
-        let row: Option<(String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT value, updated_at FROM auth_settings WHERE key = ?1",
-                params![ADMIN_PASSWORD_HASH_KEY],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        Ok(row.map(|(v, ts)| (v, ts.max(0) as u64)))
+        Ok(stored_password_hash(&self.conn)?)
     }
 
-    /// True only when no custom password hash exists in SQLite AND `POSTBOX_ADMIN_PASSWORD` is unset.
-    pub fn is_default_password(&self) -> Result<bool, StoreError> {
-        let has_custom = self.get_admin_password_hash()?.is_some();
-        Ok(!has_custom && env_admin_password().is_none())
-    }
-
-    /// Return default-password flag and last update timestamp (if custom password has been persisted).
+    /// Return the source of the active password and when the stored hash last changed.
     pub fn admin_password_status(&self) -> Result<PasswordStatus, StoreError> {
         let stored = self.get_admin_password_hash()?;
-        let updated_at = stored.as_ref().map(|(_, ts)| *ts);
-        let is_default_password = stored.is_none() && env_admin_password().is_none();
         Ok(PasswordStatus {
-            is_default_password,
-            updated_at,
+            source: PasswordSource::resolve(stored.is_some(), env_admin_password().is_some()),
+            updated_at: stored.map(|(_, ts)| ts),
         })
     }
 
-    /// Verify a candidate admin password against SQLite hash, `POSTBOX_ADMIN_PASSWORD`,
-    /// or (only before any human token has been issued) the local default `"postbox"`.
+    /// Verify a candidate admin password against the SQLite hash or `POSTBOX_ADMIN_PASSWORD`.
     pub fn verify_admin_password(&self, candidate: &str) -> Result<bool, StoreError> {
         let stored = self.get_admin_password_hash()?.map(|(h, _)| h);
-        let allow_default = !self.has_any_human_token()?;
-        Ok(verify_password_against(
-            stored.as_deref(),
-            candidate,
-            allow_default,
-        ))
+        Ok(verify_password_against(stored.as_deref(), candidate))
+    }
+
+    /// Issue a human session for a LAN browser, or `None` when a password hash is stored.
+    ///
+    /// The password check and the insert share one `IMMEDIATE` transaction, so a password that
+    /// another process stores (`postbox password set --local-db`) cannot slip between them. At most
+    /// [`MAX_LAN_SESSIONS`] rows exist: revoked ones go first, then the oldest ones.
+    pub fn issue_lan_session(
+        &mut self,
+        principal_id: &str,
+        now: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let raw_secret = crate::generate_token_secret();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if stored_password_hash(&tx)?.is_some() {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM tokens WHERE label = ?1 AND scope = 'human' AND revoked_at IS NOT NULL",
+            params![LAN_SESSION_LABEL],
+        )?;
+        let ended: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "DELETE FROM tokens WHERE id IN (
+                    SELECT id FROM tokens WHERE label = ?1 AND scope = 'human'
+                    ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?2
+                 ) RETURNING id",
+            )?;
+            let ids = stmt.query_map(params![LAN_SESSION_LABEL, (MAX_LAN_SESSIONS - 1) as i64], |r| r.get(0))?;
+            ids.collect::<Result<_, _>>()?
+        };
+        tx.execute(
+            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at)
+             VALUES(?1, ?2, 'human', ?3, 'human', ?4, ?5)",
+            params![
+                uuid::Uuid::now_v7().to_string(),
+                crate::hash_secret(&raw_secret),
+                principal_id,
+                LAN_SESSION_LABEL,
+                now as i64
+            ],
+        )?;
+        crate::forum::ensure_handle_on_conn(&tx, principal_id, "human", now)?;
+        tx.commit()?;
+        if !ended.is_empty() {
+            self.notify_token_revoked(&ended);
+        }
+        Ok(Some(raw_secret))
+    }
+
+    /// Revoke every LAN session. A hub that no longer has passwordless LAN access calls it at startup.
+    pub fn revoke_lan_sessions(&mut self, now: u64) -> Result<usize, StoreError> {
+        let revoked: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "UPDATE tokens SET revoked_at = ?1
+                 WHERE label = ?2 AND scope = 'human' AND revoked_at IS NULL
+                 RETURNING id",
+            )?;
+            let ids = stmt.query_map(params![now as i64, LAN_SESSION_LABEL], |r| r.get(0))?;
+            ids.collect::<Result<_, _>>()?
+        };
+        if !revoked.is_empty() {
+            self.notify_token_revoked(&revoked);
+        }
+        Ok(revoked.len())
+    }
+
+    /// Atomically re-verify the caller and the expected password hash inside one `IMMEDIATE`
+    /// transaction, then delete the stored hash.
+    pub fn clear_password_hash_atomic(
+        &mut self,
+        caller_raw_token: &str,
+        expected_principal_id: &str,
+        expected_hash: (&str, u64),
+    ) -> Result<(), PasswordRotateError> {
+        let caller_hash = crate::hash_secret(caller_raw_token);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        verify_caller_and_hash(&tx, &caller_hash, expected_principal_id, Some(expected_hash))?;
+        tx.execute(
+            "DELETE FROM auth_settings WHERE key = ?1",
+            params![ADMIN_PASSWORD_HASH_KEY],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Validate, hash (PBKDF2-HMAC-SHA256, 210,000 iters, 16-byte random salt), and persist a new password.
@@ -341,8 +462,9 @@ impl Store {
         Ok(now)
     }
 
-    /// Atomically store `admin_password_hash` and optionally revoke all active human tokens
-    /// inside one `IMMEDIATE` SQLite transaction (used by `postbox password set --local-db`).
+    /// Atomically store `admin_password_hash` and revoke the LAN sessions, or with
+    /// `revoke_human_sessions` all active human tokens, inside one `IMMEDIATE` SQLite transaction
+    /// (used by `postbox password set --local-db`).
     pub fn store_password_hash_local_atomic(
         &mut self,
         encoded_hash: &str,
@@ -360,32 +482,23 @@ impl Store {
                updated_at = excluded.updated_at",
             params![ADMIN_PASSWORD_HASH_KEY, encoded_hash, now as i64],
         )?;
-        let (changed, revoked_ids) = if revoke_human_sessions {
-            let revoked_ids: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM tokens
-                     WHERE (scope = 'human' OR via = 'human')
-                       AND revoked_at IS NULL",
-                )?;
-                let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                mapped.collect::<Result<Vec<_>, _>>()?
-            };
-            let changed = tx.execute(
+        let revoked_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
-                   AND revoked_at IS NULL",
-                params![now as i64],
+                   AND revoked_at IS NULL
+                   AND (?2 OR label = ?3)
+                 RETURNING id",
             )?;
-            (changed, revoked_ids)
-        } else {
-            (0, Vec::new())
+            let ids = stmt.query_map(params![now as i64, revoke_human_sessions, LAN_SESSION_LABEL], |r| r.get(0))?;
+            ids.collect::<Result<_, _>>()?
         };
         tx.commit()?;
-        if changed > 0 {
+        if !revoked_ids.is_empty() {
             self.notify_token_revoked(&revoked_ids);
         }
-        Ok((now, changed))
+        Ok((now, revoked_ids.len()))
     }
 
     /// Atomically re-verify caller human token non-revocation and expected `admin_password_hash`
@@ -404,39 +517,7 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        // PB-FV03: Re-verify the caller's human token is still unrevoked inside the write tx.
-        let caller_row: Option<(String, String, Option<i64>)> = tx
-            .query_row(
-                "SELECT CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END,
-                        principal_id,
-                        revoked_at
-                 FROM tokens
-                 WHERE hash = ?1",
-                params![caller_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((scope, principal_id, revoked_at)) = caller_row else {
-            return Err(PasswordRotateError::CallerRevoked);
-        };
-        if revoked_at.is_some() || scope != "human" || principal_id != expected_principal_id {
-            return Err(PasswordRotateError::CallerRevoked);
-        }
-
-        // PB-FV03: Compare-and-swap against the password hash verified before PBKDF2 ran.
-        let current_row: Option<(String, u64)> = tx
-            .query_row(
-                "SELECT value, updated_at FROM auth_settings WHERE key = ?1",
-                params![ADMIN_PASSWORD_HASH_KEY],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
-            )
-            .optional()?;
-        let current_ref = current_row
-            .as_ref()
-            .map(|(h, ts)| (h.as_str(), *ts));
-        if current_ref != expected_hash {
-            return Err(PasswordRotateError::HashMismatch);
-        }
+        verify_caller_and_hash(&tx, &caller_hash, expected_principal_id, expected_hash)?;
 
         tx.execute(
             "INSERT INTO auth_settings(key, value, updated_at)
@@ -445,6 +526,11 @@ impl Store {
                value = excluded.value,
                updated_at = excluded.updated_at",
             params![ADMIN_PASSWORD_HASH_KEY, new_encoded_hash, now as i64],
+        )?;
+        // The caller set the password, so its LAN session is now a session of the owner.
+        tx.execute(
+            "UPDATE tokens SET label = ?1 WHERE hash = ?2 AND label = ?3",
+            params![PASSWORD_SESSION_LABEL, caller_hash, LAN_SESSION_LABEL],
         )?;
 
         let revoked_ids: Vec<String> = {
@@ -522,9 +608,10 @@ mod tests {
 
         {
             let mut store = Store::open(&db, Config::default()).unwrap();
-            assert!(store.is_default_password().unwrap());
-            assert!(store.verify_admin_password("postbox").unwrap());
-            assert!(!store.verify_admin_password("wrong").unwrap());
+            let status = store.admin_password_status().unwrap();
+            assert_eq!((status.source, status.updated_at), (PasswordSource::None, None));
+            assert!(!store.verify_admin_password("postbox").unwrap());
+            assert!(!store.verify_admin_password("").unwrap());
 
             // Length boundaries.
             assert!(matches!(
@@ -547,14 +634,14 @@ mod tests {
 
             store.set_password("correct-horse-battery", 1234).unwrap();
             let status = store.admin_password_status().unwrap();
-            assert!(!status.is_default_password);
+            assert_eq!(status.source, PasswordSource::Stored);
             assert_eq!(status.updated_at, Some(1234));
         }
 
         // Reopen SQLite database: custom salted password persists permanently.
         let reopened = Store::open(&db, Config::default()).unwrap();
         let status = reopened.admin_password_status().unwrap();
-        assert!(!status.is_default_password);
+        assert_eq!(status.source, PasswordSource::Stored);
         assert_eq!(status.updated_at, Some(1234));
         assert!(reopened
             .verify_admin_password("correct-horse-battery")
@@ -679,5 +766,88 @@ mod tests {
         assert!(store.authenticate_scoped(&h1_tok).is_err());
         assert!(store.authenticate_scoped(&h2_tok).is_err());
         assert!(store.authenticate_scoped(&a1_tok).is_ok());
+    }
+
+    #[test]
+    fn password_source_prefers_the_stored_hash() {
+        assert_eq!(PasswordSource::resolve(true, true), PasswordSource::Stored);
+        assert_eq!(PasswordSource::resolve(true, false), PasswordSource::Stored);
+        assert_eq!(PasswordSource::resolve(false, true), PasswordSource::Env);
+        assert_eq!(PasswordSource::resolve(false, false), PasswordSource::None);
+    }
+
+    #[test]
+    fn clear_password_hash_atomic_enforces_caller_liveness_and_hash_cas() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let (_, owner) = store.issue_scoped_token("human", "owner", "owner", 100).unwrap();
+        let (ended, ended_raw) = store.issue_scoped_token("human", "owner", "ended", 100).unwrap();
+        let (_, agent) = store.issue_scoped_token("agent", "agent-1", "agent", 100).unwrap();
+        store.set_password("clear-secret", 100).unwrap();
+        store.revoke_token(&ended.id, 101).unwrap();
+        let (hash, at) = store.get_admin_password_hash().unwrap().unwrap();
+
+        for (token, principal) in [(&agent, "agent-1"), (&ended_raw, "owner"), (&owner, "someone-else")] {
+            assert!(matches!(
+                store.clear_password_hash_atomic(token, principal, (&hash, at)),
+                Err(PasswordRotateError::CallerRevoked)
+            ));
+        }
+        for stale in [("stale-hash", at), (hash.as_str(), at + 1)] {
+            assert!(matches!(
+                store.clear_password_hash_atomic(&owner, "owner", stale),
+                Err(PasswordRotateError::HashMismatch)
+            ));
+        }
+        assert!(store.verify_admin_password("clear-secret").unwrap());
+
+        store.clear_password_hash_atomic(&owner, "owner", (&hash, at)).unwrap();
+        assert!(store.get_admin_password_hash().unwrap().is_none());
+        assert!(!store.verify_admin_password("clear-secret").unwrap());
+        assert!(matches!(
+            store.clear_password_hash_atomic(&owner, "owner", (&hash, at)),
+            Err(PasswordRotateError::HashMismatch)
+        ));
+    }
+
+    #[test]
+    fn lan_sessions_are_bounded_and_end_with_a_password() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let (_, agent) = store.issue_scoped_token("agent", "agent-1", LAN_SESSION_LABEL, 1).unwrap();
+        let first = store.issue_lan_session("owner", 100).unwrap().unwrap();
+        for i in 1..MAX_LAN_SESSIONS as u64 {
+            store.issue_lan_session("owner", 100 + i).unwrap().unwrap();
+        }
+        assert!(store.authenticate_scoped(&first).is_ok());
+        let caller = store.issue_lan_session("owner", 1000).unwrap().unwrap();
+        assert!(store.authenticate_scoped(&first).is_err(), "the oldest session makes room");
+        assert_eq!(store.list_tokens().unwrap().len(), MAX_LAN_SESSIONS + 1);
+
+        // Setting a password ends the other LAN sessions and keeps the caller's as an owner session.
+        let hash = hash_password("lan-secret").unwrap();
+        let (_, ended) = store.rotate_password_hash_atomic(&caller, "owner", None, &hash, 1001).unwrap();
+        assert_eq!(ended, MAX_LAN_SESSIONS - 1);
+        assert_eq!(store.authenticate_scoped(&caller).unwrap().label, PASSWORD_SESSION_LABEL);
+        assert!(store.issue_lan_session("owner", 1002).unwrap().is_none());
+        assert_eq!(store.revoke_lan_sessions(1003).unwrap(), 0);
+
+        // The rows of the ended sessions go away with the next LAN session.
+        store.clear_password_hash_atomic(&caller, "owner", (&hash, 1001)).unwrap();
+        let lan = store.issue_lan_session("owner", 1004).unwrap().unwrap();
+        assert_eq!(store.list_tokens().unwrap().len(), 3);
+        assert_eq!(store.revoke_lan_sessions(1005).unwrap(), 1);
+        assert!(store.authenticate_scoped(&lan).is_err());
+        assert!(store.authenticate_scoped(&caller).is_ok());
+        assert!(store.authenticate_scoped(&agent).is_ok());
+    }
+
+    #[test]
+    fn a_lan_session_does_not_block_the_first_bootstrap_token() {
+        let mut store = Store::open_in_memory(crate::Config::default()).unwrap();
+        store.issue_lan_session("owner", 1).unwrap().unwrap();
+        assert!(store.bootstrap_human_token("owner", "boot", false, 2).is_ok());
+        assert!(matches!(
+            store.bootstrap_human_token("owner", "boot", false, 3),
+            Err(StoreError::HumanTokenAlreadyExists)
+        ));
     }
 }

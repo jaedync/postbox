@@ -5,6 +5,7 @@ import {
   hunkStateFromAction,
   loadStoredToken,
   normalizeArtifact,
+  normalizePasswordStatus,
   saveStoredToken,
 } from "./api.js";
 import {
@@ -75,6 +76,7 @@ import {
   viewportForWidth,
   visibleThreads,
 } from "./state.js";
+import { createPasswordSettings } from "./password-settings.js";
 import { initPush, mountPushSettings } from "./push.js";
 import { createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
@@ -857,6 +859,15 @@ const peerReads = createReadOrder();
 const activityReads = createReadOrder();
 const viewerReads = createReadOrder();
 const passwordReads = createReadOrder();
+const passwordSettings = createPasswordSettings({
+  api,
+  onChanged(status) {
+    passwordReads.discard();
+    dispatch({ type: "PASSWORD_STATUS_UPDATED", ...status });
+    dispatch({ type: "NOTICE_CLEAR" });
+    void refreshPasswordStatus();
+  },
+});
 // A new list waits for these answers, because it would replace their forms. Each session has its own set.
 let formSubmitsInFlight = new Set();
 let pendingSseRefresh = false;
@@ -2164,9 +2175,7 @@ async function refreshPasswordStatus() {
   try {
     const status = await api.getPasswordStatus();
     if (state.sync.tag === 'AuthRequired') return;
-    if (status && typeof status.is_default_password === "boolean" && read.show()) {
-      dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: status.is_default_password });
-    }
+    if (read.show()) dispatch({ type: "PASSWORD_STATUS_UPDATED", ...normalizePasswordStatus(status) });
   } catch (error) {
     if (read.isNewest() && error?.status !== 404 && error?.status !== 401 && error?.status !== 403) {
       console.warn("Could not refresh password status.");
@@ -4636,10 +4645,6 @@ function renderAuthGate() {
         // Rely strictly on the HttpOnly session cookie set by /api/auth/login.
         saveStoredToken("");
       }
-      dispatch({
-        type: "PASSWORD_STATUS_UPDATED",
-        isDefaultPassword: Boolean(res?.is_default_password),
-      });
       dispatch({ type: "NOTICE_CLEAR" });
       if (demoMode) dispatch({ type: "SYNC_CONNECTING" });
       else reconnectEvents();
@@ -5248,7 +5253,7 @@ function renderSettingsView() {
   mountedDetail = null;
 
   if (lastDetailSig === "settings" && document.querySelector(".settings-view")) {
-    // Update theme button active states, preset cards, password warning banner, and admin slots without losing focus.
+    // Update theme button active states, preset cards, the password card, and admin slots without losing focus.
     const activeResolved = currentResolvedTheme();
     document.querySelectorAll(".theme-options button").forEach((btn) => {
       const active = btn.dataset.themeOption === state.theme;
@@ -5265,10 +5270,7 @@ function renderSettingsView() {
       btn.className = `theme-preset-card ${active ? "is-active" : ""}`;
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
-    const pwBanner = document.getElementById("settings-default-pw-banner");
-    if (pwBanner) {
-      pwBanner.hidden = !state.isDefaultPassword;
-    }
+    passwordSettings.sync(state);
     renderSettingsAdminSlots();
     return;
   }
@@ -5283,101 +5285,12 @@ function renderSettingsView() {
     mountPushSettings(controls, { api });
   }
 
-  // 1. Password
-  const pwSection = el("section", "settings-card");
   if (profilePhotos) wrap.prepend(profilePhotos.settings());
-  pwSection.append(el("h3", "section-heading", "Password"));
 
-  const pwWarning = el(
-    "div",
-    "banner banner-warn",
-    "Default password is active. Set a new password.",
-  );
-  pwWarning.id = "settings-default-pw-banner";
-  pwWarning.hidden = !state.isDefaultPassword;
-  pwSection.append(pwWarning);
-
-  const pwError = el("div", "banner banner-error");
-  pwError.id = "settings-pw-error";
-  pwError.hidden = true;
-  pwSection.append(pwError);
-
-  const pwSuccess = el("div", "banner banner-ok", "Password updated.");
-  pwSuccess.id = "settings-pw-ok";
-  pwSuccess.hidden = true;
-  pwSection.append(pwSuccess);
-
-  const pwForm = el("form", "password-change-form");
-  const curField = el("label", "field-stack");
-  curField.append(el("span", "settings-sub-label", "Current password"));
-  const curInput = el("input", "text-input");
-  curInput.id = "pw-current-input";
-  curInput.type = "password";
-  curInput.autocomplete = "current-password";
-  curInput.required = true;
-  curField.append(curInput);
-
-  const newField = el("label", "field-stack");
-  newField.append(el("span", "settings-sub-label", "New password"));
-  const newInput = el("input", "text-input");
-  newInput.id = "pw-new-input";
-  newInput.type = "password";
-  newInput.autocomplete = "new-password";
-  newInput.minLength = 6;
-  newInput.required = true;
-  newField.append(newInput);
-
-  const confirmField = el("label", "field-stack");
-  confirmField.append(el("span", "settings-sub-label", "Confirm new password"));
-  const confirmInput = el("input", "text-input");
-  confirmInput.id = "pw-confirm-input";
-  confirmInput.type = "password";
-  confirmInput.autocomplete = "new-password";
-  confirmInput.minLength = 6;
-  confirmInput.required = true;
-  confirmField.append(confirmInput);
-
-  const pwActions = el("div", "password-change-actions");
-  const pwSubmitBtn = el("button", "btn btn-primary", "Update password");
-  pwSubmitBtn.type = "submit";
-  pwActions.append(pwSubmitBtn);
-
-  pwForm.append(curField, newField, confirmField, pwActions);
-  pwForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    pwError.hidden = true;
-    pwSuccess.hidden = true;
-    const currentVal = curInput.value;
-    const nextVal = newInput.value;
-    const confirmVal = confirmInput.value;
-    if (nextVal.length < 6) {
-      pwError.textContent = "New password must be at least 6 characters.";
-      pwError.hidden = false;
-      return;
-    }
-    if (nextVal !== confirmVal) {
-      pwError.textContent = "New passwords do not match.";
-      pwError.hidden = false;
-      return;
-    }
-    pwSubmitBtn.disabled = true;
-    try {
-      await api.changePassword(currentVal, nextVal);
-      curInput.value = "";
-      newInput.value = "";
-      confirmInput.value = "";
-      pwSuccess.hidden = false;
-      passwordReads.discard();
-      dispatch({ type: "PASSWORD_STATUS_UPDATED", isDefaultPassword: false });
-      dispatch({ type: "NOTICE_CLEAR" });
-    } catch (err) {
-      pwError.textContent = err?.message || "Failed to update password.";
-      pwError.hidden = false;
-    } finally {
-      pwSubmitBtn.disabled = false;
-    }
-  });
-  pwSection.append(pwForm);
+  // 1. Password
+  const pwSection = passwordSettings.section;
+  passwordSettings.reset();
+  passwordSettings.sync(state);
   wrap.append(pwSection);
 
   // 2. Appearance & Terminal Color Schemes

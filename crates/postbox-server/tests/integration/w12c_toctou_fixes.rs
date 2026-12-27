@@ -1,6 +1,6 @@
 //! Deterministic concurrent TDD integration tests for Wave 12C formal-verification TOCTOU fixes:
 //! - PB-FV01: revoked token cannot mint a live event ticket across lock release
-//! - PB-FV02: in-flight login with old password (or local default password) rejected after change
+//! - PB-FV02: in-flight login with old password rejected after change
 //! - PB-FV03: revoked human token or stale concurrent rotation cannot overwrite admin password
 
 use std::sync::Arc;
@@ -356,62 +356,6 @@ async fn pb_fv02_in_flight_login_with_old_password_rejected_after_rotation() {
     assert_eq!(check_st, StatusCode::OK);
 }
 
-/// PB-FV02 (Local mode default-password race): Two concurrent default `"postbox"` logins before any
-/// human token exists must issue at most one human token; the second must be rejected with 401.
-#[tokio::test]
-async fn pb_fv02_concurrent_default_password_login_issues_at_most_one_token() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("fv02-default.db");
-    let store = Store::open(&db_path, Config::default()).expect("open store");
-    let state = AppState::new_with_config(store, ServerMode::Local, None);
-    let app = router(state.clone());
-
-    // Park both logins after they synchronously observe `has_any_human_token == false`.
-    let total_permits = state.password_limiter.available_hash_permits();
-    let held_permits = acquire_n_hash_permits(&state, total_permits).await;
-
-    let app_a = app.clone();
-    let login_a = tokio::spawn(async move {
-        send_json(
-            &app_a,
-            "POST",
-            "/api/auth/login",
-            None,
-            Some(serde_json::json!({ "password": "postbox", "label": "first" })),
-        )
-        .await
-    });
-    let app_b = app.clone();
-    let login_b = tokio::spawn(async move {
-        send_json(
-            &app_b,
-            "POST",
-            "/api/auth/login",
-            None,
-            Some(serde_json::json!({ "password": "postbox", "label": "second" })),
-        )
-        .await
-    });
-
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert!(!login_a.is_finished());
-    assert!(!login_b.is_finished());
-
-    drop(held_permits);
-
-    let (res_a, res_b) = tokio::join!(login_a, login_b);
-    let (st_a, _) = res_a.expect("join a");
-    let (st_b, _) = res_b.expect("join b");
-    let mut statuses = [st_a, st_b];
-    statuses.sort_by_key(|s| s.as_u16());
-    assert_eq!(
-        statuses,
-        [StatusCode::OK, StatusCode::UNAUTHORIZED],
-        "PB-FV02: only one concurrent default-password login may succeed"
-    );
-}
-
 /// PB-FV03: A secondary human session revoked while its `POST /api/auth/password` is awaiting
 /// PBKDF2 must be rejected with HTTP 401 and must never overwrite `admin_password_hash` or
 /// revoke the owner's primary session.
@@ -705,7 +649,7 @@ async fn hub_unconfigured_initial_password_setup_and_security_boundaries() {
     .await;
     assert_eq!(st_status, StatusCode::OK);
     assert_eq!(status_before["configured"], false);
-    assert_eq!(status_before["is_default_password"], true);
+    assert_eq!(status_before["is_default_password"], false);
     assert!(status_before["updated_at"].is_null());
 
     // 3. Unauthenticated and non-human tokens cannot bootstrap the password.
@@ -867,7 +811,7 @@ async fn hub_unconfigured_initial_password_setup_and_security_boundaries() {
     .await;
     assert_eq!(st_rot, StatusCode::OK);
 
-    // 10. Local mode remains configured via default "postbox" and rejects missing current_password.
+    // 10. Unconfigured Local mode accepts a first password the same way.
     let mut local_store = Store::open_in_memory(Config::default()).expect("open local store");
     let (_, local_human) = local_store
         .issue_scoped_token("human", "owner", "local-owner", now)
@@ -886,10 +830,10 @@ async fn hub_unconfigured_initial_password_setup_and_security_boundaries() {
     )
     .await;
     assert_eq!(st_local_status, StatusCode::OK);
-    assert_eq!(local_status["configured"], true);
-    assert_eq!(local_status["is_default_password"], true);
+    assert_eq!(local_status["configured"], false);
+    assert_eq!(local_status["is_default_password"], false);
 
-    let (st_local_no_cur, _) = send_json(
+    let (st_local_set, _) = send_json(
         &local_app,
         "POST",
         "/api/auth/password",
@@ -897,7 +841,7 @@ async fn hub_unconfigured_initial_password_setup_and_security_boundaries() {
         Some(serde_json::json!({ "new_password": "local-new-secret" })),
     )
     .await;
-    assert_eq!(st_local_no_cur, StatusCode::UNAUTHORIZED);
+    assert_eq!(st_local_set, StatusCode::OK);
 }
 
 /// PB-FV03 on initial Hub setup:

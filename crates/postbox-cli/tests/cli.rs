@@ -1649,6 +1649,85 @@ async fn cli_password_set_remote_http_hub_bootstrap_and_owner_credentials() {
     server.abort();
 }
 
+/// Starts `postbox serve` on a free port and returns the process with its URL.
+async fn spawn_server(data_dir: &std::path::Path, flags: &[&str], envs: &[(&str, &str)]) -> (tokio::process::Child, String) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_postbox"))
+        .env_clear()
+        .envs(envs.iter().copied())
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args(["serve", "--addr", "127.0.0.1:0"])
+        .args(flags)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(15), output.next_line())
+        .await
+        .expect("daemon did not report its listening address")
+        .unwrap()
+        .expect("daemon exited before startup");
+    let url = ready.split_whitespace().find(|word| word.starts_with("http://")).unwrap();
+    (daemon, url.trim_end_matches('/').to_string())
+}
+
+#[tokio::test]
+async fn cli_serve_opens_the_lan_by_mode_and_flag_until_a_password_exists() {
+    let client = reqwest::Client::new();
+    let lan_session = |url: String| {
+        let request = client.post(format!("{url}/api/auth/lan-session")).header("origin", url);
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+
+    for (flags, envs, expected) in [
+        (vec!["--mode", "local"], vec![], 200),
+        (vec!["--mode", "hub"], vec![], 403),
+        (vec!["--mode", "hub", "--passwordless-lan"], vec![], 200),
+        (vec!["--mode", "local"], vec![("POSTBOX_ADMIN_PASSWORD", "env-secret-31")], 403),
+    ] {
+        let dir = TempDir::new("postbox-lan-mode");
+        let (_daemon, url) = spawn_server(dir.path(), &flags, &envs).await;
+        assert_eq!(lan_session(url).await, expected, "{flags:?} {envs:?}");
+    }
+
+    // `password set` closes the LAN access of a running local server.
+    let dir = TempDir::new("postbox-lan-cli");
+    let owner = {
+        let mut store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        store.bootstrap_human_token("owner", "owner", false, 1).unwrap().1
+    };
+    let (_daemon, url) = spawn_server(dir.path(), &["--mode", "local"], &[]).await;
+    let password = |args: &'static [&'static str], stdin: &'static str| {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .env_clear()
+            .env("POSTBOX_TOKEN", &owner)
+            .args(["--server", &url, "password"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "password {args:?} failed");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let before = password(&["status"], "");
+    assert_eq!(before["configured"], false);
+    assert_eq!(before["passwordless_lan"], true);
+    assert_eq!(lan_session(url.clone()).await, 200);
+    assert_eq!(password(&["set", "--password-stdin"], "local-cli-secret-7\n")["configured"], true);
+    let after = password(&["status"], "");
+    assert_eq!(after["password_source"], "stored");
+    assert_eq!(after["passwordless_lan"], false);
+    assert_eq!(lan_session(url.clone()).await, 403);
+}
+
 #[test]
 fn cli_password_set_local_db_and_revoke_sessions() {
     use std::io::Write;
@@ -1656,8 +1735,9 @@ fn cli_password_set_local_db_and_revoke_sessions() {
 
     let dir = TempDir::new("postbox-pw-local");
     let db_path = dir.path().join("postbox.db");
-    let (h1_tok, h2_tok, agent_tok) = {
+    let (h1_tok, h2_tok, agent_tok, lan_tok) = {
         let mut store = Store::open(&db_path, Config::default()).unwrap();
+        let lan = store.issue_lan_session("owner", 100).unwrap().unwrap();
         let (_, h1) = store
             .issue_scoped_token("human", "owner", "h1", 100)
             .unwrap();
@@ -1667,7 +1747,7 @@ fn cli_password_set_local_db_and_revoke_sessions() {
         let (_, ag) = store
             .issue_scoped_token("agent", "worker", "ag", 100)
             .unwrap();
-        (h1, h2, ag)
+        (h1, h2, ag, lan)
     };
 
     let bin = env!("CARGO_BIN_EXE_postbox");
@@ -1697,7 +1777,7 @@ fn cli_password_set_local_db_and_revoke_sessions() {
         child.wait_with_output().unwrap()
     };
 
-    // 1. Set password without --revoke-sessions.
+    // 1. Set password without --revoke-sessions: only the LAN session ends, because nobody signed in for it.
     let out1 = run_local(&[], "local-db-secret-99\n");
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
@@ -1711,13 +1791,13 @@ fn cli_password_set_local_db_and_revoke_sessions() {
     assert_eq!(json1["ok"], true);
     assert_eq!(json1["mode"], "local_db");
     assert_eq!(json1["configured"], true);
-    assert_eq!(json1["revoked_sessions"], 0);
-    assert_eq!(json1["restart_required"], false);
+    assert_eq!(json1["revoked_sessions"], 1);
+    assert_eq!(json1["restart_required"], true);
 
     {
         let store = Store::open(&db_path, Config::default()).unwrap();
         assert!(store.verify_admin_password("local-db-secret-99").unwrap());
-        assert!(!store.verify_admin_password("postbox").unwrap());
+        assert!(store.authenticate_scoped(&lan_tok).is_err());
         assert!(store.authenticate_scoped(&h1_tok).is_ok());
         assert!(store.authenticate_scoped(&h2_tok).is_ok());
         assert!(store.authenticate_scoped(&agent_tok).is_ok());

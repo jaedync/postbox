@@ -471,7 +471,8 @@ async fn run_password_set_local(
     let mut store = Store::open(&db_path, Config::default())?;
     let (updated_at, revoked_sessions) =
         store.store_password_hash_local_atomic(&encoded_hash, revoke_sessions, now)?;
-    if revoke_sessions {
+    let restart_required = revoke_sessions || revoked_sessions > 0;
+    if restart_required {
         eprintln!(
             "Warning: a running Postbox server caches tokens and event tickets in memory. Restart the Postbox server to clear revoked sessions."
         );
@@ -486,7 +487,7 @@ async fn run_password_set_local(
             "is_default_password": false,
             "updated_at": updated_at,
             "revoked_sessions": revoked_sessions,
-            "restart_required": revoke_sessions,
+            "restart_required": restart_required,
         }))?
     );
     Ok(())

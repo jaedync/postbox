@@ -145,5 +145,5 @@ export function buildDemoFixtures(now = Math.floor(Date.now() / 1000)) {
   const peers = [...new Set(threads.map(t => t.owner_handle))].map((handle, i) => ({
     name: handle, handle, status: "online", last_seen_at: now - i * 7, last_activity_at: now - (i + 1) * 26, active_leases: 0,
   }));
-  return { threads, peers, trashedThreads: [], activity: conversations(now), isDefaultPassword: false, devices: [], tokens: [] };
+  return { threads, peers, trashedThreads: [], activity: conversations(now), password: null, devices: [], tokens: [] };
 }

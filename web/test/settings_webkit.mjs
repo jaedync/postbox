@@ -385,7 +385,7 @@ test('demo: the first sign-in after a sign-out opens the topics', async (t) => {
   await settings(page);
   await page.locator('#settings-signout-btn').tap();
   await page.evaluate(() => { location.hash = '#/mail/inbox'; });
-  await page.locator('#auth-password-input').fill('postbox');
+  await page.locator('#auth-password-input').fill('demo-password');
   await page.locator('.auth-submit-btn').tap();
   await page.locator('.auth-gate').waitFor({ state: 'detached', timeout: 4000 });
   await row(page).first().waitFor();

@@ -27,6 +27,7 @@ use axum::Router;
 
 use crate::AppState;
 
+pub(crate) use auth::verify_cookie_csrf;
 pub use auth::{auth_scope_middleware, CachedAuth};
 pub use crypto::sha256_hex;
 pub use http_client::{

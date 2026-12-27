@@ -985,7 +985,8 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 .push-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .push-controls .push-status { flex: 1 1 200px; font-size: 15px; }
 .password-change-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; align-items: end; }
-.password-change-actions { grid-column: 1 / -1; display: flex; }
+.password-status { margin: 0 0 16px; color: var(--fg-2); }
+.password-change-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 .field-stack { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .admin-list { display: flex; flex-direction: column; gap: 2px; margin: 0 -12px 16px; }
 .admin-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: var(--r-md); }

@@ -1,0 +1,158 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { createApiClient, normalizePasswordStatus } from "../src/api.js";
+
+const LAN_SESSION = "/api/auth/lan-session";
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+/** A server that has a cookie session only after it accepts `POST /api/auth/lan-session`. */
+function makeServer({ passwordless, bearer = null }) {
+  const requests = [];
+  const server = { requests, cookie: false, passwordless };
+  server.fetchImpl = async (url, opts = {}) => {
+    const authorization = opts.headers?.Authorization;
+    requests.push({ url, method: opts.method || "GET", authorization, credentials: opts.credentials });
+    if (url === LAN_SESSION) {
+      if (!server.passwordless) return json(403, { error: "sign in with the password" });
+      server.cookie = true;
+      return json(200, { ok: true, passwordless: true, configured: false });
+    }
+    // The server checks a bearer token before the cookie.
+    const signedIn = authorization ? authorization === `Bearer ${bearer}` : server.cookie;
+    if (!signedIn) return json(401, { error: "Authentication required" });
+    return url === "/api/events/ticket" ? json(200, { ticket: "t1" }) : json(200, [{ url }]);
+  };
+  server.lanRequests = () => requests.filter((r) => r.url === LAN_SESSION);
+  return server;
+}
+
+test("a client without a session gets one LAN session for all requests that start together", async () => {
+  const server = makeServer({ passwordless: true });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });
+
+  const [threads, ticket, me] = await Promise.all([api.listThreads(), api.requestEventTicket(), api.getMe()]);
+  assert.deepEqual(threads, [{ url: "/api/threads" }]);
+  assert.equal(ticket, "t1");
+  assert.deepEqual(me, [{ url: "/api/me" }]);
+
+  assert.equal(server.lanRequests().length, 1);
+  const [lan] = server.lanRequests();
+  assert.equal(lan.method, "POST");
+  assert.equal(lan.credentials, "same-origin");
+  assert.equal(lan.authorization, undefined);
+});
+
+test("a request that failed before the LAN session arrived does not ask for a second session", async () => {
+  const server = makeServer({ passwordless: true });
+  let releaseSlow;
+  const slow = new Promise((resolve) => { releaseSlow = resolve; });
+  const api = createApiClient({
+    getToken: () => "",
+    fetchImpl: async (url, opts) => {
+      const answer = await server.fetchImpl(url, opts);
+      if (url === "/api/me" && answer.status === 401) await slow;
+      return answer;
+    },
+  });
+  const me = api.getMe();
+  await api.listThreads();
+  releaseSlow();
+  assert.deepEqual(await me, [{ url: "/api/me" }]);
+  assert.equal(server.lanRequests().length, 1);
+});
+
+test("a refused LAN session keeps the 401 of the first request for the sign-in screen", async () => {
+  const server = makeServer({ passwordless: false });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });
+
+  const results = await Promise.allSettled([api.listThreads(), api.requestEventTicket()]);
+  assert.deepEqual(results.map((r) => r.reason?.status), [401, 401]);
+  assert.equal(server.lanRequests().length, 1);
+  assert.equal(server.requests.length, 3, "a refused request is not sent again");
+});
+
+test("a LAN session that cannot be requested leaves the 401 in place", async () => {
+  const api = createApiClient({
+    getToken: () => "",
+    fetchImpl: async (url) => {
+      if (url === LAN_SESSION) throw new TypeError("Load failed");
+      return json(401, { error: "Authentication required" });
+    },
+  });
+  await assert.rejects(() => api.listThreads(), (err) => err.status === 401);
+});
+
+test("a valid bearer token or cookie never asks for a LAN session", async () => {
+  const server = makeServer({ passwordless: true, bearer: "tok" });
+  await createApiClient({ getToken: () => "tok", fetchImpl: server.fetchImpl }).listThreads();
+  server.cookie = true;
+  await createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl }).listThreads();
+  assert.equal(server.lanRequests().length, 0);
+});
+
+test("a LAN session replaces a stored token that the server refuses", async () => {
+  const server = makeServer({ passwordless: true, bearer: "tok" });
+  let stored = "revoked";
+  const api = createApiClient({ getToken: () => stored, clearToken: () => { stored = ""; }, fetchImpl: server.fetchImpl });
+  assert.deepEqual(await api.listThreads(), [{ url: "/api/threads" }]);
+  assert.equal(stored, "");
+});
+
+test("a refused LAN session keeps the stored token", async () => {
+  const server = makeServer({ passwordless: false });
+  let cleared = 0;
+  const api = createApiClient({ getToken: () => "revoked", clearToken: () => { cleared += 1; }, fetchImpl: server.fetchImpl });
+  await assert.rejects(() => api.listThreads(), (err) => err.status === 401);
+  assert.equal(cleared, 0);
+});
+
+test("a session that ends after a password is set goes to the sign-in screen", async () => {
+  const server = makeServer({ passwordless: true });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });
+  await api.listThreads();
+  server.cookie = false;
+  server.passwordless = false;
+  await assert.rejects(() => api.listThreads(), (err) => err.status === 401);
+  assert.equal(server.lanRequests().length, 2);
+});
+
+test("a wrong password at sign-in does not ask for a LAN session", async () => {
+  const server = makeServer({ passwordless: true });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });
+  await assert.rejects(() => api.loginWithPassword("wrong"), (err) => err.status === 401);
+  assert.equal(server.lanRequests().length, 0);
+});
+
+test("a wrong current password is an answer, not an ended session", async () => {
+  const requests = [];
+  const api = createApiClient({
+    getToken: () => "",
+    fetchImpl: async (url) => {
+      requests.push(url);
+      return json(401, { error: "current password is incorrect" });
+    },
+  });
+  await assert.rejects(() => api.changePassword("wrong", "next-secret"), /current password is incorrect/);
+  await assert.rejects(() => api.removePassword("wrong"), /current password is incorrect/);
+  assert.deepEqual(requests, ["/api/auth/password", "/api/auth/password/remove"]);
+});
+
+test("password status maps each source, and an unknown answer asks for the current password", () => {
+  const status = (raw) => normalizePasswordStatus(raw);
+  assert.deepEqual(
+    status({ configured: false, password_source: "none", passwordless_lan: true, can_remove_password: false }),
+    { passwordSource: "none", passwordlessLan: true, canRemovePassword: false },
+  );
+  assert.deepEqual(
+    status({ configured: true, password_source: "stored", passwordless_lan: false, can_remove_password: true }),
+    { passwordSource: "stored", passwordlessLan: false, canRemovePassword: true },
+  );
+  assert.deepEqual(
+    status({ configured: true, password_source: "env", passwordless_lan: false, can_remove_password: false }),
+    { passwordSource: "env", passwordlessLan: false, canRemovePassword: false },
+  );
+  for (const raw of [null, {}, { password_source: "other" }, { is_default_password: false }]) {
+    assert.deepEqual(status(raw), { passwordSource: "stored", passwordlessLan: false, canRemovePassword: false });
+  }
+});

@@ -71,7 +71,11 @@ Local mode binds to `127.0.0.1:7740`, creates `local.sock` for sub-millisecond s
    postbox serve --local --addr 127.0.0.1:7740 --data-dir ~/.local/share/postbox
    ```
 
-3. Open `http://127.0.0.1:7740/` in your browser and sign in with your `human` token.
+3. Open `http://127.0.0.1:7740/` in your browser. The workspace opens without a sign-in.
+
+   Local mode has no password until you set one in **Settings > Password**.
+   Until then, any device that connects from your LAN opens the workspace as the owner.
+   The `--local` flag accepts connections from this machine only.
 
 4. Verify local Unix socket IPC and HTTP health from a second terminal:
 

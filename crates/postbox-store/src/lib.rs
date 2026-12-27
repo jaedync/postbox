@@ -1280,17 +1280,8 @@ impl Store {
         Ok(exists != 0)
     }
 
-    /// Return true if any human token (active or revoked) has ever been issued in SQLite.
-    pub fn has_any_human_token(&self) -> Result<bool, StoreError> {
-        let exists: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tokens WHERE scope = 'human' OR via = 'human')",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(exists != 0)
-    }
-
     /// Atomically issue the initial human bootstrap token, refusing if one already exists unless `force` is true.
+    /// A LAN session is a browser that nobody signed in, so it does not count.
     pub fn bootstrap_human_token(
         &mut self,
         principal_id: &str,
@@ -1303,8 +1294,9 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !force {
             let exists: i64 = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tokens WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL)",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM tokens
+                 WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL AND label <> ?1)",
+                params![auth_settings::LAN_SESSION_LABEL],
                 |r| r.get(0),
             )?;
             if exists != 0 {

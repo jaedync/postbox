@@ -94,8 +94,7 @@ function startStaticServer(rootDir) {
 function startLiveMockServer(rootDir) {
   const now = Math.floor(Date.now() / 1000);
   const state = {
-    password: "postbox",
-    isDefaultPassword: true,
+    password: "live-mock-pass",
     validTokens: new Set(),
     sseClients: new Set(),
     thread: {
@@ -243,7 +242,6 @@ function startLiveMockServer(rootDir) {
             token: tok,
             principal_id: "owner",
             via: "human",
-            is_default_password: state.isDefaultPassword,
           }),
         );
         return;
@@ -264,7 +262,7 @@ function startLiveMockServer(rootDir) {
 
         if (pathname === "/api/auth/password/status") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ is_default_password: state.isDefaultPassword }));
+          res.end(JSON.stringify({ configured: true, password_source: "stored", passwordless_lan: false, can_remove_password: true }));
           return;
         }
 
@@ -276,9 +274,8 @@ function startLiveMockServer(rootDir) {
             return;
           }
           state.password = body.new_password;
-          state.isDefaultPassword = false;
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: true, is_default_password: false }));
+          res.end(JSON.stringify({ ok: true, configured: true }));
           return;
         }
 
@@ -516,7 +513,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.waitForSelector(".thread-row");
   await page.waitForSelector(".artifact-form");
 
-  // 1. Minimal 3-item sidebar + terracotta default password dot
+  // 1. Minimal 3-item sidebar without a password dot
   const sidebarCheck = await page.evaluate(() => {
     const items = [...document.querySelectorAll("#sidebar .nav-item")].map((b) => b.textContent.trim());
     const dotVisible = !document.getElementById("settings-default-pw-dot").hidden;
@@ -525,7 +522,7 @@ async function runDesktopSuite(browser, baseUrl) {
     return { items, dotVisible, mailBadge, agentsBadge };
   });
   assert.equal(sidebarCheck.items.length, 3, `Sidebar must have exactly 3 nav items, got ${JSON.stringify(sidebarCheck.items)}`);
-  assert.equal(sidebarCheck.dotVisible, true, "Default password dot must be visible in demo mode");
+  assert.equal(sidebarCheck.dotVisible, false, "Postbox has no default password, so Settings shows no dot");
   assert.equal(sidebarCheck.mailBadge, "1", "The badge counts Inbox items, not reports");
   assert.equal(sidebarCheck.agentsBadge, "3");
   await checkNavigation(page);
@@ -740,27 +737,32 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.locator(".agents-clear-filter-btn").click();
   await page.locator('[data-agents-mode="conversations"]').click();
 
-  // 4. Settings Password change clears warning banner & notification dot; verify shortcut list removes e & /
+  // 4. Settings sets, updates and removes the password; verify shortcut list removes e & /
   await page.locator("#nav-settings-btn").click();
-  await page.waitForSelector("#settings-default-pw-banner:not([hidden])");
+  const passwordStatus = page.locator("#settings-pw-status");
+  assert.equal(await passwordStatus.innerText(), "No password set (open on LAN)");
+  assert.equal(await page.locator("#pw-current-input").isVisible(), false);
+  assert.equal(await page.locator("#pw-remove-btn").isVisible(), false);
   const shortcutKeys = await page.locator(".shortcut-list dt").allTextContents();
   assert.ok(!shortcutKeys.includes("e"), "Settings shortcuts must not list e (Settle)");
   assert.ok(!shortcutKeys.includes("/"), "Settings shortcuts must not list /");
-  await page.fill("#pw-current-input", "postbox");
   await page.fill("#pw-new-input", "personal-pass-2026");
   await page.fill("#pw-confirm-input", "personal-pass-2026");
-  await page.locator(".password-change-form button[type='submit']").click();
-  await page.waitForSelector("#settings-pw-ok:not([hidden])");
-  assert.equal(
-    await page.evaluate(() => document.getElementById("settings-default-pw-dot").hidden),
-    true,
-    "Settings notification dot must disappear immediately after password update",
-  );
-  assert.equal(
-    await page.evaluate(() => document.getElementById("settings-default-pw-banner").hidden),
-    true,
-    "Default password banner must hide after password update",
-  );
+  await page.getByRole("button", { name: "Set password" }).click();
+  await page.locator("#settings-pw-ok").getByText("Password set.").waitFor();
+  await page.locator("#pw-remove-btn").waitFor();
+  assert.equal(await passwordStatus.isVisible(), false);
+  await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-password-desktop-light.png") });
+  await page.fill("#pw-current-input", "personal-pass-2026");
+  await page.fill("#pw-new-input", "personal-pass-2027");
+  await page.fill("#pw-confirm-input", "personal-pass-2027");
+  await page.getByRole("button", { name: "Update password" }).click();
+  await page.locator("#settings-pw-ok").getByText("Password updated.").waitFor();
+  await page.fill("#pw-current-input", "personal-pass-2027");
+  await page.locator("#pw-remove-btn").click();
+  await page.locator("#settings-pw-ok").getByText("Password removed.").waitFor();
+  assert.equal(await passwordStatus.innerText(), "No password set (open on LAN)");
+  assert.equal(await page.locator("#pw-current-input").isVisible(), false);
   await auditLayoutAndTouch(page, "desktop-settings-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
 
@@ -1038,12 +1040,11 @@ async function runLiveAuthAndDeliverySuite(browser) {
     await page.locator(".auth-submit-btn").click();
     await page.waitForSelector(".auth-gate-error:not([hidden])");
 
-    // Valid default password signs in via HttpOnly cookie (never writing bearer token to localStorage)
-    await page.fill("#auth-password-input", "postbox");
+    // The valid password signs in via HttpOnly cookie (never writing bearer token to localStorage)
+    await page.fill("#auth-password-input", "live-mock-pass");
     await page.locator(".auth-submit-btn").click();
     await page.waitForSelector(".artifact-form");
     assert.equal(await page.evaluate(() => window.localStorage.getItem("postbox_api_token")), null);
-    assert.equal(await page.evaluate(() => document.getElementById("settings-default-pw-dot").hidden), false);
 
     // Open form hides duplicate Waiting on you bar before submit
     assert.equal(
@@ -1107,7 +1108,7 @@ async function runLiveAuthAndDeliverySuite(browser) {
       });
       const mPage = await mCtx.newPage();
       await mPage.goto(mock.url, { waitUntil: "networkidle" });
-      await mPage.fill("#auth-password-input", "postbox");
+      await mPage.fill("#auth-password-input", "live-mock-pass");
       await mPage.locator(".auth-submit-btn").tap();
       await mPage.waitForSelector(".thread-row");
       if (preset.name === "iphone") {
@@ -1530,7 +1531,7 @@ async function runFormSubmitPauseSuite(browser) {
 
       try {
         await page.goto(mock.url, { waitUntil: "networkidle" });
-        await page.fill("#auth-password-input", "postbox");
+        await page.fill("#auth-password-input", "live-mock-pass");
         await press(page.locator(".auth-submit-btn"));
         await page.waitForSelector(".thread-row");
         captureConsoleErrors = true;
@@ -1601,7 +1602,7 @@ async function main() {
     await runIphoneSuite(browser, url);
     console.log("PASS: iPhone 390x844 touch (Mail, Agents rail + stream)");
     await runLiveAuthAndDeliverySuite(browser);
-    console.log("PASS: Live Auth (Password Sign-In, Default PW dot, Live SSE Delivery transitions)");
+    console.log("PASS: Live Auth (Password Sign-In, Live SSE Delivery transitions)");
     await runFormSubmitPauseSuite(browser);
     console.log("PASS: Form Submit Pause (Desktop 1440x900, iPad 1024x1366 touch, iPhone 390x844 touch)");
     console.log(`Screenshots saved to ${SHOTS_DIR}`);
