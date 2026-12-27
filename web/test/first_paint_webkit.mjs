@@ -124,7 +124,7 @@ async function retry(options, path) {
   } finally {await page.close()}
 }
 
-// Open Agents before a thread or another view has used the empty reader.
+// On narrow screens, opening a thread first would hide the startup bug. Split Mail opens one automatically.
 async function firstAgentsVisit(options) {
   const page = await browser.newPage({...options, serviceWorkers:'block'});
   page.setDefaultTimeout(6000);
