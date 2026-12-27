@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 5b17c31bf8cc43c42891bb0f37c374c3458f8558 (CLI, server and store).
+// Sync commit: b9c7377beb38261c57938adeaa63a95fefbf9cc8 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,8 +29,8 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at 5b17c31:
-  // - PB-FV01 (federation/auth.rs:316-355, federation/state.rs:262-264,542-575):
+  // TOCTOU and password setup checks at b9c7377:
+  // - PB-FV01 (federation/auth.rs:339-378, federation/state.rs:262-264,542-575):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:530-587):
   //     re-check admin_password_hash under state.store.lock() after PBKDF2
@@ -63,7 +63,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Pending in-flight POST /api/events/ticket between resolve_token (auth.rs:326) and mint_event_ticket (auth.rs:342)
+  // Pending in-flight POST /api/events/ticket between resolve_token (auth.rs:351) and mint_event_ticket (auth.rs:365)
   type PendingMint = {
     in_flight: bool,
     token_id: str,
@@ -179,10 +179,11 @@ module postbox_protocol {
   }
 
   action init = all {
-    // Hub mode with initial password epoch 1 (configured hash or unset for PB-BV02 test toggle):
+    // Model both stored and absent passwords at startup (auth_settings.rs:346-358).
     // th1 = owner primary human session; th2 = secondary human session (may be revoked by owner);
     // ta1 = agent1 (owns p1); ta2 = agent2 (owns p2); tr1 = read1; trel2 = relay bound to machine m2.
-    hasConfiguredPassword' = false,
+    nondet stored = Set(false, true).oneOf()
+    hasConfiguredPassword' = stored,
     pwEpoch' = 1,
     tokenCacheGen' = 0,
     tokens' = Map(
@@ -276,8 +277,9 @@ module postbox_protocol {
   action loginBeginVerify = all {
     not(pendingLogin.in_flight),
     loginOps < MAX_LOGIN_OPS,
+    hasConfiguredPassword,
     all {
-      hasConfiguredPassword' = true,
+      hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
@@ -567,7 +569,7 @@ module postbox_protocol {
   }
 
   // Action 3c: Begin verification of a stored password (password_auth.rs:837-850).
-  // As in loginBeginVerify, select a configured starting database for this operation.
+  // Reading the current row must not change the password state.
   action passwordRemoveBegin(callerTok: str): bool = all {
     Set("th1", "th2", "ta2").contains(callerTok),
     not(pendingRotate.in_flight),
@@ -576,8 +578,8 @@ module postbox_protocol {
     not(tokens.get(callerTok).revoked),
     (not(FIX_PW_REQUIRE_HUMAN) or tokens.get(callerTok).scope == "human"),
     all {
-      canRemovePassword(true, false),
-      hasConfiguredPassword' = true,
+      canRemovePassword(hasConfiguredPassword, false),
+      hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
@@ -656,7 +658,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:855-879) OR POST /api/auth/logout (password_auth.rs:624-668).
+  // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:878-902) OR POST /api/auth/logout (password_auth.rs:624-668).
   // Fires store.on_token_revoked_ids (lib.rs:314-323): increments tokenCacheGen and purges matching tickets.
   action revokeOrLogoutToken(tid: str): bool = all {
     TOKENS.contains(tid),
@@ -686,7 +688,7 @@ module postbox_protocol {
   }
 
   // Action 5a: POST /api/events/ticket — Segment 1: snapshot token_cache_generation and resolve_token
-  // (federation/auth.rs:324-339).
+  // (federation/auth.rs:347-362).
   action ticketBeginMint(tid: str): bool = all {
     TOKENS.contains(tid),
     not(pendingMint.in_flight),
@@ -722,7 +724,7 @@ module postbox_protocol {
 
   // Action 5b: POST /api/events/ticket — Segment 2: FederationState::mint_event_ticket verifies
   // token_cache.generation() == expected_gen under event_tickets.lock() (PB-FV01)
-  // (federation/auth.rs:340-353, federation/state.rs:542-575).
+  // (federation/auth.rs:363-376, federation/state.rs:542-575).
   action ticketFinishMint = all {
     pendingMint.in_flight,
     val genStillFresh = (not(FIX_PB_FV01_MINT_GEN) or (pendingMint.gen_seen == tokenCacheGen))
@@ -769,7 +771,7 @@ module postbox_protocol {
   }
 
   // Action 6: Open GET /api/events or /api/events/replay with ?ticket=<tk>
-  // (federation/state.rs:577-601 resolve_event_ticket; auth.rs:224-230).
+  // (federation/state.rs:577-601 resolve_event_ticket; auth.rs:247-253).
   action openStreamWithTicket(tk: int): bool = all {
     Set(1, 2).contains(tk),
     val rec = tickets.get(tk)
@@ -894,7 +896,7 @@ module postbox_protocol {
     replayOps < MAX_REPLAY_OPS,
     tokens.get(tid).exists,
     not(tokens.get(tid).revoked),
-    tokens.get(tid).scope != "relay", // auth_scope_middleware blocks Relay from GET /api/events/replay (auth.rs:270-280)
+    tokens.get(tid).scope != "relay", // auth_scope_middleware blocks Relay from GET /api/events/replay (auth.rs:297-304)
     val tok = tokens.get(tid)
     val targetAccessAllowed = (
       if (tok.scope == "human") true

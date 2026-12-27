@@ -1,6 +1,6 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `5b17c31`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `b9c7377`. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
@@ -21,7 +21,7 @@ Password verification can run while a different request changes the password or 
 Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 
 1. **Tickets (PB-FV01).** The server reads the token generation before authentication. It checks that generation again under the ticket lock.
-   See `federation/auth.rs:316-355` and `federation/state.rs:262-264,542-575`.
+   See `federation/auth.rs:339-378` and `federation/state.rs:262-264,542-575`.
 2. **Login (PB-FV02, PB-BV02).** Login has no built-in password. After PBKDF2, the server checks the stored hash again under the store lock.
    See `password_auth.rs:530-587`.
 3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
@@ -42,7 +42,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 - The model checks eight network cases after parsing. It combines successful direct and proxy requests into one browser identity before the store lock.
   It assumes a same-origin request. It trusts all eligible LAN clients equally.
 - The status check covers all four combinations of a stored hash and an environment password.
-  The removal action starts with a stored password and no environment password, as a separate configured starting case.
+  TLC starts both with and without a stored password. Removal requires a stored hash and no environment password.
 - TLC checks caller revocation during verification. Rust tests concurrent password writes in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
 - Rust tests header parsing, CSRF, cookie attributes, database operations from another process and cache updates outside the model.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
