@@ -130,9 +130,9 @@ const signInScreens = (page) => page.evaluate(() => window.signInScreens);
 const landingPassword = (page) => page.locator('#password-input');
 const settings = async (page) => {
   // A narrow tablet keeps the sidebar off screen until the reader opens the menu.
+  await inWorkspace(page);
   const menu = page.locator('#menu-btn');
   if (await menu.isVisible()) {
-    await inWorkspace(page);
     await menu.tap();
     await page.locator('#sidebar.is-open').waitFor();
   }
