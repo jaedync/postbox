@@ -1,11 +1,12 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 4837c38b1083a57790c72a26cf143cb8b06b67e0 (crates/{postbox-server,postbox-store}).
+// Sync commit: e06ba422ba3aa82bb4862f7e59b33106c29f0819 (crates/{postbox-server,postbox-store}).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
   // Bounds (named constants at top).
-  pure val HUB_MODE = true              // ServerMode::Hub (password_auth.rs:544)
+  pure val HUB_MODE = true              // ServerMode::Hub; false is `--mode local`
+  pure val LAN_PASSWORDLESS = false     // AppState.passwordless_lan: on in `--mode local`, opt-in with `--passwordless-lan` on a hub
   pure val MAX_TICKETS = 2
   pure val MAX_LOGIN_OPS = 1
   pure val MAX_REPLAY_OPS = 2
@@ -27,19 +28,22 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // Live 4837c38 TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
-  // - PB-FV01 (federation/auth.rs:312-350, federation/state.rs:262-264,540-578):
+  // Live e06ba42 TOCTOU and password-bootstrap defenses (enabled by default; each mutant flips one to false):
+  // - PB-FV01 (federation/auth.rs:317-355, federation/state.rs:262-264,540-578):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
-  // - PB-FV02 (password_auth.rs:525-612):
-  //     re-check admin_password_hash and local-default eligibility under state.store.lock() after PBKDF2
-  // - PB-FV03 (password_auth.rs:710-842, auth_settings.rs:394-474):
+  // - PB-FV02 (password_auth.rs:530-587):
+  //     re-check admin_password_hash under state.store.lock() after PBKDF2
+  // - PB-FV03 (password_auth.rs:754-819, auth_settings.rs:507-560):
   //     re-verify caller human token liveness and admin_password_hash CAS inside one IMMEDIATE transaction
-  // - Human-only initial password setup (password_auth.rs:715, auth_settings.rs:422):
+  // - Human-only initial password setup (password_auth.rs:759, auth_settings.rs:309):
   //     only Principal::Human may call POST /api/auth/password (including initial Hub setup)
   pure val FIX_PB_FV01_MINT_GEN = true
   pure val FIX_PB_FV02_LOGIN_CAS = true
   pure val FIX_PB_FV03_ROTATE_CAS = true
+  // - LAN session (lan_access.rs:175-222, auth_settings.rs:355-398):
+  //     re-check admin_password_hash under state.store.lock() and in the transaction that inserts the token
   pure val FIX_PW_REQUIRE_HUMAN = true
+  pure val FIX_LAN_SESSION_CAS = true
 
   type TokenInfo = {
     exists: bool,
@@ -58,7 +62,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Pending in-flight POST /api/events/ticket between resolve_token (auth.rs:321) and mint_event_ticket (auth.rs:337)
+  // Pending in-flight POST /api/events/ticket between resolve_token (auth.rs:326) and mint_event_ticket (auth.rs:342)
   type PendingMint = {
     in_flight: bool,
     token_id: str,
@@ -68,26 +72,29 @@ module postbox_protocol {
     gen_seen: int
   }
 
-  // Pending in-flight POST /api/auth/login across spawn_blocking PBKDF2 (password_auth.rs:525-612)
+  // Pending in-flight POST /api/auth/login across spawn_blocking PBKDF2 (password_auth.rs:530-587)
+  // or, with `lan`, POST /api/auth/lan-session between its request checks and the store lock (lan_access.rs:175-222)
   type PendingLogin = {
     in_flight: bool,
+    lan: bool,
     pw_epoch_seen: int,
     holder: str
   }
 
-  // Pending in-flight POST /api/auth/password across PBKDF2 awaits (password_auth.rs:710-842)
+  // Pending in-flight POST /api/auth/password across PBKDF2 awaits (password_auth.rs:754-819)
+  // or, with `remove`, POST /api/auth/password/remove across its PBKDF2 await (password_auth.rs:823-860)
   type PendingRotate = {
     in_flight: bool,
+    remove: bool,
     caller_tok: str,
     pw_epoch_seen: int,
     configured_seen: bool,
     holder: str
   }
 
-  // Auth & password state (auth_settings.rs:255-474, password_auth.rs:473-842, postbox-store/src/lib.rs:1137-1290)
+  // Auth & password state (auth_settings.rs:280-560, password_auth.rs:476-860, postbox-store/src/lib.rs:1137-1271)
   var hasConfiguredPassword: bool // SQLite admin_password_hash or POSTBOX_ADMIN_PASSWORD configured
   var pwEpoch: int                // increments each time admin_password_hash is rotated
-  var hasAnyHumanToken: bool      // store.has_any_human_token() (postbox-store/src/lib.rs:1284-1290)
   var tokenCacheGen: int          // TokenAuthCache.generation (federation/state.rs:23,262)
   var tokens: str -> TokenInfo    // durable SQLite tokens table
   var tickets: int -> TicketInfo  // in-memory FederationState.event_tickets (federation/state.rs:235)
@@ -114,7 +121,7 @@ module postbox_protocol {
   var revokedOpenedStream: bool
   var ticketReused: bool
   var stalePasswordMintedHuman: bool
-  var revokedRotatedPassword: bool
+  var unauthorizedPasswordChange: bool
   var deliveryRegressed: bool
   var unrelatedDeliveryAdvanced: bool
   var foreignPeerLeaked: bool
@@ -129,17 +136,16 @@ module postbox_protocol {
   }
 
   pure val NO_LOGIN: PendingLogin = {
-    in_flight: false, pw_epoch_seen: 0, holder: ""
+    in_flight: false, lan: false, pw_epoch_seen: 0, holder: ""
   }
 
   pure val NO_ROTATE: PendingRotate = {
-    in_flight: false, caller_tok: "", pw_epoch_seen: 0, configured_seen: false, holder: ""
+    in_flight: false, remove: false, caller_tok: "", pw_epoch_seen: 0, configured_seen: false, holder: ""
   }
 
   action keepAuth = all {
     hasConfiguredPassword' = hasConfiguredPassword,
     pwEpoch' = pwEpoch,
-    hasAnyHumanToken' = hasAnyHumanToken,
     tokenCacheGen' = tokenCacheGen,
     tokens' = tokens,
     tickets' = tickets,
@@ -164,7 +170,7 @@ module postbox_protocol {
     revokedOpenedStream' = revokedOpenedStream,
     ticketReused' = ticketReused,
     stalePasswordMintedHuman' = stalePasswordMintedHuman,
-    revokedRotatedPassword' = revokedRotatedPassword,
+    unauthorizedPasswordChange' = unauthorizedPasswordChange,
     deliveryRegressed' = deliveryRegressed,
     unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
     foreignPeerLeaked' = foreignPeerLeaked,
@@ -177,7 +183,6 @@ module postbox_protocol {
     // ta1 = agent1 (owns p1); ta2 = agent2 (owns p2); tr1 = read1; trel2 = relay bound to machine m2.
     hasConfiguredPassword' = false,
     pwEpoch' = 1,
-    hasAnyHumanToken' = true,
     tokenCacheGen' = 0,
     tokens' = Map(
       "th1"   -> { exists: true, revoked: false, scope: "human", principal: "owner",  holder: "owner" },
@@ -205,25 +210,24 @@ module postbox_protocol {
     revokedOpenedStream' = false,
     ticketReused' = false,
     stalePasswordMintedHuman' = false,
-    revokedRotatedPassword' = false,
+    unauthorizedPasswordChange' = false,
     deliveryRegressed' = false,
     unrelatedDeliveryAdvanced' = false,
     foreignPeerLeaked' = false,
     foreignRelayForged' = false,
   }
 
-  // Action 1: Unauthenticated caller (or agent omitting Authorization) attempts POST /api/auth/login
-  // with default password "postbox" (password_auth.rs:473-634, allow_default at :544; auth_settings.rs:255-272).
-  // Hardened PB-BV02 guard: allow_default = !HUB_MODE and !hasAnyHumanToken.
-  action attackerDefaultPasswordLogin(attacker: str): bool = all {
+  // Action 1: Unauthenticated caller (or agent omitting Authorization) attempts POST /api/auth/login while no
+  // password is configured (password_auth.rs:540-545, auth_settings.rs:280-285). PB-BV02: no built-in password
+  // exists in any mode, so the server answers 503.
+  action attackerUnconfiguredLogin(attacker: str): bool = all {
     attacker == "public" or attacker == "agent2",
     loginOps < MAX_LOGIN_OPS,
-    val allowDefault = (not(HUB_MODE) and not(hasAnyHumanToken))
-    val loginSucceeds = (not(hasConfiguredPassword) and allowDefault)
+    val builtInPassword = false
+    val loginSucceeds = (not(hasConfiguredPassword) and builtInPassword)
     if (loginSucceeds) all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = true,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens.set("th2", {
         exists: true, revoked: false, scope: "human", principal: "owner", holder: attacker
@@ -242,7 +246,7 @@ module postbox_protocol {
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
-      revokedRotatedPassword' = revokedRotatedPassword,
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
       deliveryRegressed' = deliveryRegressed,
       unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
       foreignPeerLeaked' = foreignPeerLeaked,
@@ -250,7 +254,6 @@ module postbox_protocol {
     } else all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
@@ -268,20 +271,19 @@ module postbox_protocol {
   }
 
   // Action 2a: POST /api/auth/login with configured password — Segment 1: read stored_row & enter PBKDF2
-  // (password_auth.rs:525-566). Drops store lock across spawn_blocking PBKDF2.
+  // (password_auth.rs:530-563). Drops store lock across spawn_blocking PBKDF2.
   action loginBeginVerify = all {
     not(pendingLogin.in_flight),
     loginOps < MAX_LOGIN_OPS,
     all {
       hasConfiguredPassword' = true,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
       pendingMint' = pendingMint,
-      pendingLogin' = { in_flight: true, pw_epoch_seen: pwEpoch, holder: "stale_human" },
+      pendingLogin' = { in_flight: true, lan: false, pw_epoch_seen: pwEpoch, holder: "stale_human" },
       pendingRotate' = pendingRotate,
       loginOps' = loginOps + 1,
       pwOps' = pwOps,
@@ -293,15 +295,15 @@ module postbox_protocol {
   }
 
   // Action 2b: POST /api/auth/login — Segment 2: re-lock store, verify admin_password_hash CAS (PB-FV02),
-  // and issue human token (password_auth.rs:575-612).
+  // and issue human token (password_auth.rs:571-587).
   action loginFinishIssue = all {
     pendingLogin.in_flight,
+    not(pendingLogin.lan),
     val hashStillMatches = (not(FIX_PB_FV02_LOGIN_CAS) or (pendingLogin.pw_epoch_seen == pwEpoch))
     val staleMint = (pendingLogin.pw_epoch_seen != pwEpoch)
     if (hashStillMatches) all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = true,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens.set("th2", {
         exists: true, revoked: false, scope: "human", principal: "owner", holder: pendingLogin.holder
@@ -320,7 +322,7 @@ module postbox_protocol {
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = (stalePasswordMintedHuman or staleMint),
-      revokedRotatedPassword' = revokedRotatedPassword,
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
       deliveryRegressed' = deliveryRegressed,
       unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
       foreignPeerLeaked' = foreignPeerLeaked,
@@ -328,7 +330,91 @@ module postbox_protocol {
     } else all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
+      tokenCacheGen' = tokenCacheGen,
+      tokens' = tokens,
+      tickets' = tickets,
+      nextTicketId' = nextTicketId,
+      pendingMint' = pendingMint,
+      pendingLogin' = NO_LOGIN,
+      pendingRotate' = pendingRotate,
+      loginOps' = loginOps,
+      pwOps' = pwOps,
+      keepForm,
+      p1PrivateEventExists' = p1PrivateEventExists,
+      replayOps' = replayOps,
+      keepGhosts,
+    }
+  }
+
+  // Action 2c: POST /api/auth/lan-session - Segment 1: request checks before the store lock (lan_access.rs:175-197).
+  // "stale_human" is a browser that connects from the LAN. "public" comes from the internet, or through a proxy
+  // that adds a forwarding header. The model does not separate the owner from other LAN peers: passwordless mode
+  // trusts every direct LAN peer, and a password is the control for that. A request that starts while a password
+  // is configured changes nothing, so the model starts only requests that can race with a new password.
+  action lanSessionBegin(client: str): bool = all {
+    Set("stale_human", "public").contains(client),
+    not(pendingLogin.in_flight),
+    loginOps < MAX_LOGIN_OPS,
+    not(hasConfiguredPassword),
+    val lanAccessOn = LAN_PASSWORDLESS
+    val requireDirectLanPeer = true
+    all {
+      lanAccessOn,
+      (not(requireDirectLanPeer) or client != "public"),
+      hasConfiguredPassword' = hasConfiguredPassword,
+      pwEpoch' = pwEpoch,
+      tokenCacheGen' = tokenCacheGen,
+      tokens' = tokens,
+      tickets' = tickets,
+      nextTicketId' = nextTicketId,
+      pendingMint' = pendingMint,
+      pendingLogin' = { in_flight: true, lan: true, pw_epoch_seen: pwEpoch, holder: client },
+      pendingRotate' = pendingRotate,
+      loginOps' = loginOps + 1,
+      pwOps' = pwOps,
+      keepForm,
+      p1PrivateEventExists' = p1PrivateEventExists,
+      replayOps' = replayOps,
+      keepGhosts,
+    }
+  }
+
+  // Action 2d: POST /api/auth/lan-session - Segment 2: under state.store.lock(), refuse when a password hash is
+  // stored, then insert the human token in one IMMEDIATE transaction (lan_access.rs:200-222, auth_settings.rs:355-398).
+  action lanSessionFinish = all {
+    pendingLogin.in_flight,
+    pendingLogin.lan,
+    val stillOpen = (not(FIX_LAN_SESSION_CAS) or not(hasConfiguredPassword))
+    val notEntitled = (not(LAN_PASSWORDLESS) or pendingLogin.holder == "public")
+    if (stillOpen) all {
+      hasConfiguredPassword' = hasConfiguredPassword,
+      pwEpoch' = pwEpoch,
+      tokenCacheGen' = tokenCacheGen,
+      tokens' = tokens.set("th2", {
+        exists: true, revoked: false, scope: "human", principal: "owner", holder: pendingLogin.holder
+      }),
+      tickets' = tickets,
+      nextTicketId' = nextTicketId,
+      pendingMint' = pendingMint,
+      pendingLogin' = NO_LOGIN,
+      pendingRotate' = pendingRotate,
+      loginOps' = loginOps,
+      pwOps' = pwOps,
+      keepForm,
+      p1PrivateEventExists' = p1PrivateEventExists,
+      replayOps' = replayOps,
+      humanTokenTakenOver' = (humanTokenTakenOver or notEntitled),
+      revokedOpenedStream' = revokedOpenedStream,
+      ticketReused' = ticketReused,
+      stalePasswordMintedHuman' = (stalePasswordMintedHuman or hasConfiguredPassword),
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
+      deliveryRegressed' = deliveryRegressed,
+      unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
+      foreignPeerLeaked' = foreignPeerLeaked,
+      foreignRelayForged' = foreignRelayForged,
+    } else all {
+      hasConfiguredPassword' = hasConfiguredPassword,
+      pwEpoch' = pwEpoch,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
@@ -346,7 +432,7 @@ module postbox_protocol {
   }
 
   // Action 3a: POST /api/auth/password (initial Hub setup or rotation) - Segment 1:
-  // require_human + read stored_row, then drop locks across PBKDF2 awaits (password_auth.rs:710-807).
+  // require_human + read stored_row, then drop locks across PBKDF2 awaits (password_auth.rs:754-798).
   // In unconfigured Hub mode, Principal::Human may start initial setup (hasConfiguredPassword stays false
   // until atomic commit); non-human callers are blocked by require_human and rotate_password_hash_atomic.
   action pwRotateBegin(callerTok: str): bool = all {
@@ -359,7 +445,6 @@ module postbox_protocol {
     all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
@@ -368,6 +453,7 @@ module postbox_protocol {
       pendingLogin' = pendingLogin,
       pendingRotate' = {
         in_flight: true,
+        remove: false,
         caller_tok: callerTok,
         pw_epoch_seen: pwEpoch,
         configured_seen: hasConfiguredPassword,
@@ -385,11 +471,12 @@ module postbox_protocol {
   // Action 3b: POST /api/auth/password (initial Hub setup or rotation) - Segment 2:
   // re-lock store and run rotate_password_hash_atomic inside one IMMEDIATE SQLite transaction
   // verifying caller human liveness + expected password hash CAS (PB-FV03)
-  // (password_auth.rs:808-842; auth_settings.rs:394-474; lib.rs:281-290).
+  // (password_auth.rs:799-819; auth_settings.rs:507-560; lib.rs:296-305).
   // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly; concurrent dual-setup and
   // dual-rotation hash CAS are tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
   action pwRotateCommit = all {
     pendingRotate.in_flight,
+    not(pendingRotate.remove),
     val callerTok = pendingRotate.caller_tok
     val callerNotHuman = (tokens.get(callerTok).scope != "human")
     val callerWasRevoked = tokens.get(callerTok).revoked
@@ -406,8 +493,7 @@ module postbox_protocol {
     if (allowedToCommit) all {
       hasConfiguredPassword' = true,
       pwEpoch' = pwEpoch + 1,
-      hasAnyHumanToken' = hasAnyHumanToken,
-      // auth_settings.rs:470-472 notifies only when changed > 0
+      // auth_settings.rs:556-558 notifies only when changed > 0
       tokenCacheGen' = if (revokedSet.size() > 0) tokenCacheGen + 1 else tokenCacheGen,
       tokens' = TOKENS.mapBy(id =>
         if (revokedSet.contains(id)) { ...tokens.get(id), revoked: true } else tokens.get(id)
@@ -429,7 +515,7 @@ module postbox_protocol {
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
-      revokedRotatedPassword' = (revokedRotatedPassword or callerWasRevoked),
+      unauthorizedPasswordChange' = (unauthorizedPasswordChange or callerWasRevoked),
       deliveryRegressed' = deliveryRegressed,
       unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
       foreignPeerLeaked' = foreignPeerLeaked,
@@ -437,7 +523,6 @@ module postbox_protocol {
     } else all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
@@ -454,8 +539,99 @@ module postbox_protocol {
     }
   }
 
-  // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:850-874) OR POST /api/auth/logout (password_auth.rs:636-680).
-  // Fires store.on_token_revoked_ids (lib.rs:281-290): increments tokenCacheGen and purges matching tickets.
+  // Action 3c: POST /api/auth/password/remove - Segment 1: require_human, mode check, read stored_row, then drop
+  // the lock across the PBKDF2 await (password_auth.rs:823-847). As in loginBeginVerify, a password is configured.
+  action passwordRemoveBegin(callerTok: str): bool = all {
+    Set("th1", "th2", "ta2").contains(callerTok),
+    not(pendingRotate.in_flight),
+    pwOps < MAX_PW_OPS,
+    tokens.get(callerTok).exists,
+    not(tokens.get(callerTok).revoked),
+    (not(FIX_PW_REQUIRE_HUMAN) or tokens.get(callerTok).scope == "human"),
+    val requireLocalMode = true
+    all {
+      (not(requireLocalMode) or not(HUB_MODE)),
+      hasConfiguredPassword' = true,
+      pwEpoch' = pwEpoch,
+      tokenCacheGen' = tokenCacheGen,
+      tokens' = tokens,
+      tickets' = tickets,
+      nextTicketId' = nextTicketId,
+      pendingMint' = pendingMint,
+      pendingLogin' = pendingLogin,
+      pendingRotate' = {
+        in_flight: true,
+        remove: true,
+        caller_tok: callerTok,
+        pw_epoch_seen: pwEpoch,
+        configured_seen: true,
+        holder: tokens.get(callerTok).holder
+      },
+      loginOps' = loginOps,
+      pwOps' = pwOps + 1,
+      keepForm,
+      p1PrivateEventExists' = p1PrivateEventExists,
+      replayOps' = replayOps,
+      keepGhosts,
+    }
+  }
+
+  // Action 3d: POST /api/auth/password/remove - Segment 2: re-verify the caller and the expected hash, then delete
+  // the hash in one IMMEDIATE transaction (password_auth.rs:849-853, auth_settings.rs:419-436,289-318).
+  action passwordRemoveCommit = all {
+    pendingRotate.in_flight,
+    pendingRotate.remove,
+    val callerTok = pendingRotate.caller_tok
+    val callerNotHuman = (tokens.get(callerTok).scope != "human")
+    val callerWasRevoked = tokens.get(callerTok).revoked
+    val hashChanged = (pendingRotate.pw_epoch_seen != pwEpoch or not(hasConfiguredPassword))
+    val reverifyCallerAndHash = true
+    val allowedToCommit = (not(reverifyCallerAndHash) or (not(callerWasRevoked) and not(callerNotHuman) and not(hashChanged)))
+    if (allowedToCommit) all {
+      hasConfiguredPassword' = false,
+      pwEpoch' = pwEpoch + 1,
+      tokenCacheGen' = tokenCacheGen,
+      tokens' = tokens,
+      tickets' = tickets,
+      nextTicketId' = nextTicketId,
+      pendingMint' = pendingMint,
+      pendingLogin' = pendingLogin,
+      pendingRotate' = NO_ROTATE,
+      loginOps' = loginOps,
+      pwOps' = pwOps,
+      keepForm,
+      p1PrivateEventExists' = p1PrivateEventExists,
+      replayOps' = replayOps,
+      humanTokenTakenOver' = (humanTokenTakenOver or callerNotHuman),
+      revokedOpenedStream' = revokedOpenedStream,
+      ticketReused' = ticketReused,
+      stalePasswordMintedHuman' = stalePasswordMintedHuman,
+      unauthorizedPasswordChange' = (unauthorizedPasswordChange or callerWasRevoked or HUB_MODE),
+      deliveryRegressed' = deliveryRegressed,
+      unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
+      foreignPeerLeaked' = foreignPeerLeaked,
+      foreignRelayForged' = foreignRelayForged,
+    } else all {
+      hasConfiguredPassword' = hasConfiguredPassword,
+      pwEpoch' = pwEpoch,
+      tokenCacheGen' = tokenCacheGen,
+      tokens' = tokens,
+      tickets' = tickets,
+      nextTicketId' = nextTicketId,
+      pendingMint' = pendingMint,
+      pendingLogin' = pendingLogin,
+      pendingRotate' = NO_ROTATE,
+      loginOps' = loginOps,
+      pwOps' = pwOps,
+      keepForm,
+      p1PrivateEventExists' = p1PrivateEventExists,
+      replayOps' = replayOps,
+      keepGhosts,
+    }
+  }
+
+  // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:855-879) OR POST /api/auth/logout (password_auth.rs:624-668).
+  // Fires store.on_token_revoked_ids (lib.rs:296-305): increments tokenCacheGen and purges matching tickets.
   action revokeOrLogoutToken(tid: str): bool = all {
     TOKENS.contains(tid),
     tokens.get(tid).exists,
@@ -464,7 +640,6 @@ module postbox_protocol {
     all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen + 1,
       tokens' = tokens.set(tid, { ...tokens.get(tid), revoked: true }),
       tickets' = Set(1, 2).mapBy(tk =>
@@ -485,7 +660,7 @@ module postbox_protocol {
   }
 
   // Action 5a: POST /api/events/ticket — Segment 1: snapshot token_cache_generation and resolve_token
-  // (federation/auth.rs:319-334).
+  // (federation/auth.rs:324-339).
   action ticketBeginMint(tid: str): bool = all {
     TOKENS.contains(tid),
     not(pendingMint.in_flight),
@@ -496,7 +671,6 @@ module postbox_protocol {
     all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
@@ -522,14 +696,13 @@ module postbox_protocol {
 
   // Action 5b: POST /api/events/ticket — Segment 2: FederationState::mint_event_ticket verifies
   // token_cache.generation() == expected_gen under event_tickets.lock() (PB-FV01)
-  // (federation/auth.rs:335-348, federation/state.rs:540-578).
+  // (federation/auth.rs:340-353, federation/state.rs:540-578).
   action ticketFinishMint = all {
     pendingMint.in_flight,
     val genStillFresh = (not(FIX_PB_FV01_MINT_GEN) or (pendingMint.gen_seen == tokenCacheGen))
     if (genStillFresh) all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets.set(nextTicketId, {
@@ -553,7 +726,6 @@ module postbox_protocol {
     } else all {
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets,
@@ -571,7 +743,7 @@ module postbox_protocol {
   }
 
   // Action 6: Open GET /api/events or /api/events/replay with ?ticket=<tk>
-  // (federation/state.rs:582-601 resolve_event_ticket; auth.rs:219-225).
+  // (federation/state.rs:582-601 resolve_event_ticket; auth.rs:224-230).
   action openStreamWithTicket(tk: int): bool = all {
     Set(1, 2).contains(tk),
     val rec = tickets.get(tk)
@@ -582,7 +754,6 @@ module postbox_protocol {
       rec.active,
       hasConfiguredPassword' = hasConfiguredPassword,
       pwEpoch' = pwEpoch,
-      hasAnyHumanToken' = hasAnyHumanToken,
       tokenCacheGen' = tokenCacheGen,
       tokens' = tokens,
       tickets' = tickets.set(tk, if (consumeSingleUse) EMPTY_TICKET else { ...rec, consumed: true }),
@@ -599,7 +770,7 @@ module postbox_protocol {
       revokedOpenedStream' = (revokedOpenedStream or boundTokRevoked),
       ticketReused' = (ticketReused or alreadyUsed),
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
-      revokedRotatedPassword' = revokedRotatedPassword,
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
       deliveryRegressed' = deliveryRegressed,
       unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
       foreignPeerLeaked' = foreignPeerLeaked,
@@ -653,7 +824,7 @@ module postbox_protocol {
   }
 
   // Action 9: Explicit delivery ack via POST /api/threads/{id}/delivery/ack
-  // (password_auth.rs:846-960, delivery.rs:224-255).
+  // (password_auth.rs:863-977, delivery.rs:224-255).
   action explicitDeliveryAck(tid: str, reqStage: int): bool = all {
     TOKENS.contains(tid),
     Set(STAGE_DELIVERED, STAGE_PICKED_UP).contains(reqStage),
@@ -682,7 +853,7 @@ module postbox_protocol {
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
-      revokedRotatedPassword' = revokedRotatedPassword,
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
       deliveryRegressed' = (deliveryRegressed or regressed),
       unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
       foreignPeerLeaked' = foreignPeerLeaked,
@@ -697,7 +868,7 @@ module postbox_protocol {
     replayOps < MAX_REPLAY_OPS,
     tokens.get(tid).exists,
     not(tokens.get(tid).revoked),
-    tokens.get(tid).scope != "relay", // auth_scope_middleware blocks Relay from GET /api/events/replay (auth.rs:265-275)
+    tokens.get(tid).scope != "relay", // auth_scope_middleware blocks Relay from GET /api/events/replay (auth.rs:270-280)
     val tok = tokens.get(tid)
     val targetAccessAllowed = (
       if (tok.scope == "human") true
@@ -738,7 +909,7 @@ module postbox_protocol {
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
-      revokedRotatedPassword' = revokedRotatedPassword,
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
       deliveryRegressed' = deliveryRegressed,
       unrelatedDeliveryAdvanced' = (unrelatedDeliveryAdvanced or badAllAdvance),
       foreignPeerLeaked' = (foreignPeerLeaked or leaked),
@@ -771,7 +942,7 @@ module postbox_protocol {
       revokedOpenedStream' = revokedOpenedStream,
       ticketReused' = ticketReused,
       stalePasswordMintedHuman' = stalePasswordMintedHuman,
-      revokedRotatedPassword' = revokedRotatedPassword,
+      unauthorizedPasswordChange' = unauthorizedPasswordChange,
       deliveryRegressed' = deliveryRegressed,
       unrelatedDeliveryAdvanced' = unrelatedDeliveryAdvanced,
       foreignPeerLeaked' = foreignPeerLeaked,
@@ -781,12 +952,18 @@ module postbox_protocol {
 
   action step = any {
     nondet att = Set("public", "agent2").oneOf()
-    attackerDefaultPasswordLogin(att),
+    attackerUnconfiguredLogin(att),
     loginBeginVerify,
     loginFinishIssue,
+    nondet lc = Set("stale_human", "public").oneOf()
+    lanSessionBegin(lc),
+    lanSessionFinish,
     nondet pt = Set("th1", "th2", "ta2").oneOf()
     pwRotateBegin(pt),
     pwRotateCommit,
+    nondet rm = Set("th1", "th2", "ta2").oneOf()
+    passwordRemoveBegin(rm),
+    passwordRemoveCommit,
     nondet rt = TOKENS.oneOf()
     revokeOrLogoutToken(rt),
     nondet mt = TOKENS.oneOf()
@@ -815,10 +992,11 @@ module postbox_protocol {
     (gateSatisfiedBy == "" or gateSatisfiedBy == "owner" or gateSatisfiedBy == "stale_human"),
   }
 
-  // Inv 2: Password login and rotation are atomic across PBKDF2 async yields (PB-FV02, PB-FV03).
+  // Inv 2: Password login, rotation and removal are atomic across PBKDF2 async yields (PB-FV02, PB-FV03), a LAN
+  // session is never minted after a password is set, and only a live human caller in `--mode local` removes a password.
   val PasswordRotationAtomic = all {
     not(stalePasswordMintedHuman),
-    not(revokedRotatedPassword),
+    not(unauthorizedPasswordChange),
   }
 
   // Inv 3: Revocation/logout/password-rotation invalidates tickets atomically (PB-FV01, PB-B04);
