@@ -29,7 +29,8 @@ Gives a browser on the LAN a `human` session while no password is set.
 It works in `--mode local`, and in `--mode hub` with `--passwordless-lan`.
 Send no `Authorization` header. Returns `{"ok":true,"passwordless":true,"configured":false}` and the cookie. A browser with a valid session keeps it.
 
-Returns `403 Forbidden` when a password is set, when passwordless access is off, or when the request is proxied, cross-origin or not from the LAN.
+Postbox checks the origin, hostname and LAN client address. A forwarding header also requires [explicit proxy trust](DEPLOYMENT.md#optional-passwordless-access-through-one-tailnet-proxy).
+Postbox returns `403 Forbidden` if a check fails, a password exists or the server disables passwordless access.
 See [Browser Access on the LAN](DEPLOYMENT.md#browser-access-on-the-lan).
 
 ### `POST /api/auth/login`
@@ -50,7 +51,7 @@ Send `{"password":"..."}`. Returns the session cookie. Returns `503 Service Unav
 
 - `password_source`: `stored` (set in Settings or with `postbox password set`), `env` (`POSTBOX_ADMIN_PASSWORD`) or `none`.
 - `passwordless_lan`: a LAN browser can open the workspace without a sign-in now.
-- `can_remove_password`: true only in `--mode local` with a `stored` password.
+- `can_remove_password`: true for a stored password when the server enables passwordless LAN access and `POSTBOX_ADMIN_PASSWORD` is unset.
 
 ### `POST /api/auth/password` (Human-Only)
 
@@ -60,7 +61,8 @@ Every other `human` session and token ends.
 ### `POST /api/auth/password/remove` (Human-Only)
 
 Send `{"current_password":"..."}`. LAN browsers then open the workspace without a sign-in again.
-Returns `403 Forbidden` in `--mode hub`, `401 Unauthorized` for a wrong password, and `409 Conflict` when no password is stored or `POSTBOX_ADMIN_PASSWORD` is set.
+Local mode and hubs with `--passwordless-lan` permit removal. Other hubs return `403 Forbidden`.
+A wrong password gives `401 Unauthorized`. A missing stored password or a set `POSTBOX_ADMIN_PASSWORD` gives `409 Conflict`.
 
 ## Health and Real-Time Events
 

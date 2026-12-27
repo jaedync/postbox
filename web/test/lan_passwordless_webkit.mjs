@@ -23,7 +23,8 @@ after(() => browser.close());
 
 const profiles = {
   'iPhone 15': devices['iPhone 15'],
-  'iPad Pro 11': { ...devices['iPad Pro 11'], viewport: { width: 1024, height: 1366 } },
+  'iPad Pro 11': devices['iPad Pro 11'],
+  'iPad Pro 12.9': { ...devices['iPad Pro 11'], viewport: { width: 1024, height: 1366 } },
 };
 const FIRST = 'first-secret-11';
 const SECOND = 'second-secret-22';

@@ -205,6 +205,20 @@ if (quintPath) {
     process.exit(1);
   }
   console.log(`quint typecheck: ok (${manifest.spec})`);
+  // Compare the one-step traces in the HTTP test with all seven Boolean inputs to lanAllowed.
+  const grants = JSON.parse(readFileSync(join(recordDir, "lan-grants.json"), "utf8"));
+  if (!Array.isArray(grants) || grants.some((i) => !Number.isInteger(i) || i < 0 || i >= 128)) {
+    throw new Error("Invalid LAN trace index");
+  }
+  const inputs = "0.to(127).filter(i => lanAllowed(i % 2 == 1, {peerLan: i % 4 >= 2, proxied: i % 8 >= 4, " +
+    "trusted: i % 16 >= 8, xffLan: i % 32 >= 16, hostOk: i % 64 >= 32, hostMatches: i < 64}))";
+  const replay = spawnSync(quintPath, ["-q", "--backend=typescript", "-r", specPath + "::postbox_protocol"], {
+    input: `${inputs} == Set(${grants.join(",")})\n`, encoding: "utf8", env: toolEnv,
+  });
+  if (replay.status !== 0 || replay.stdout.trim() !== "true") {
+    throw new Error(`LAN grants differ from Quint. Check lan-grants.json.\n${replay.stdout}\n${replay.stderr}`);
+  }
+  console.log("LAN conformance: Quint agrees with all 128 HTTP test cases");
 } else if (driftOnly) {
   console.log("Notice: quint not installed; manifest and drift check passed.");
 }

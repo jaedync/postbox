@@ -1,43 +1,67 @@
-# Auth, ticket, and delivery TOCTOU verification
+# Authentication, tickets and delivery
 
-Only a valid human token can satisfy a `via: human` gate. Token revocation, logout, and password rotation must invalidate credentials and single-use event tickets atomically. Delivery stages must advance monotonically on explicit targets only. Non-owner agents, read tokens, and foreign relays must never observe or forge traffic for another peer.
+[Quint](postbox_protocol.qnt) models the server and store at `5b17c31`. [The manifest](fv.json) lists source locations and test variants.
+TLC checks every order of the modeled operations within the bounds below.
 
-Async lock boundaries in `postbox-server` and `postbox-store` can introduce time-of-check to time-of-use (TOCTOU) races when a handler yields across PBKDF2 hashing or drops a mutex before committing state.
-
-[Quint](postbox_protocol.qnt) models each lock segment and async boundary at commit `3d15f85`. TLC explores every interleaving within the bounds below and verifies that 17 deliberate security mutants each break their declared safety invariant.
+A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
+Password verification can run while a different request changes the password or revokes the caller's token.
 
 ## Five safety invariants
 
 | Invariant | Requirement |
 |---|---|
-| `AgentCannotSatisfyHumanGate` | Only a human principal can satisfy a `via: human` form gate. No built-in password exists in any mode (`PB-BV02`). A hub without `--passwordless-lan` never mints a LAN session, and a proxied or public client never gets one in any mode. |
-| `PasswordRotationAtomic` | A login verified against a stale password hash never mints a human token after rotation (`PB-FV02`). A revoked human token never overwrites `admin_password_hash` or revokes active sessions (`PB-FV03`). A LAN session is never minted after a password is set. Only a live human caller in `--mode local` can remove the password. |
-| `RevokedTokenCannotOpenNewStream` | Token revocation, logout, and password rotation invalidate active tickets and block in-flight ticket mints (`PB-FV01`). Every event ticket is single-use (`PB-B04`). |
-| `DeliveryStageMonotonic` | Form delivery stages advance monotonically (`WaitingHuman -> Sent -> Delivered -> PickedUp`). `SubscriptionTarget::All` replays never advance form deliveries (`PB-B02`). |
-| `NoForeignPeerLeak` | Non-owner `Agent` and `Read` tokens never observe foreign private peer events (`PB-B02`). Neither `Agent` nor a `Relay` bound to another machine can forge `POST /api/federation/forward` (`PB-B01`). |
+| `AgentCannotSatisfyHumanGate` | Only a human can approve a request. Only eligible LAN browsers can get a session without a password. |
+| `PasswordRotationAtomic` | Login and LAN access must use the current password state. Password changes require a live human caller. Removal also requires LAN access, a stored hash and no environment password. |
+| `RevokedTokenCannotOpenNewStream` | Revocation, logout and rotation invalidate tickets and prevent concurrent ticket creation. Each ticket works once. |
+| `DeliveryStageMonotonic` | Only explicit targets can advance delivery from WaitingHuman to Sent, Delivered and PickedUp. Replay for all targets cannot advance delivery. |
+| `NoForeignPeerLeak` | Only the peer owner can read private peer events. Only a relay for the correct machine can forward messages. |
 
-## Modeled TOCTOU and bootstrap defenses (`3d15f85`)
+## Lock boundaries and request checks
 
-1. **`PB-FV01` (`crates/postbox-server/src/federation/auth.rs:317-355`, `crates/postbox-server/src/federation/state.rs:262-264,540-578`):** `POST /api/events/ticket` snapshots `token_cache_generation()` before resolving the caller token and checks that the generation is unchanged under `event_tickets.lock()`.
-2. **`PB-FV02` (`crates/postbox-server/src/password_auth.rs:530-587`):** `POST /api/auth/login` re-checks `admin_password_hash` under `state.store.lock()` after off-thread PBKDF2 completes.
-3. **`PB-FV03` (`crates/postbox-server/src/password_auth.rs:754-819`, `crates/postbox-store/src/auth_settings.rs:507-560`):** `POST /api/auth/password` allows initial Hub setup or password rotation for `Principal::Human` only, and calls `rotate_password_hash_atomic` inside one `IMMEDIATE` SQLite transaction that verifies caller liveness and expected password hash before updating the hash and revoking other human tokens.
-4. **LAN session (`crates/postbox-server/src/lan_access.rs:200-247`, `crates/postbox-store/src/auth_settings.rs:355-398`):** `POST /api/auth/lan-session` accepts only a direct LAN peer, then checks the password under `state.store.lock()` and again inside the `IMMEDIATE` transaction that inserts the token.
-5. **Password removal (`crates/postbox-server/src/password_auth.rs:823-860`, `crates/postbox-store/src/auth_settings.rs:419-436`):** `POST /api/auth/password/remove` works in `--mode local` only. It verifies the caller and the expected password hash again inside the transaction that deletes the hash.
+Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
+
+1. **Tickets (PB-FV01).** The server reads the token generation before authentication. It checks that generation again under the ticket lock.
+   See `federation/auth.rs:316-355` and `federation/state.rs:262-264,542-575`.
+2. **Login (PB-FV02, PB-BV02).** Login has no built-in password. After PBKDF2, the server checks the stored hash again under the store lock.
+   See `password_auth.rs:530-587`.
+3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
+   See `password_auth.rs:752-817` and `auth_settings.rs:523-576`.
+4. **LAN access.** A direct peer needs a LAN address. A proxy needs explicit trust and a LAN client address.
+   The last valid address in `X-Forwarded-For` identifies the client. The host must qualify. A forwarded host must match.
+   The server checks the password under the store lock and again in the transaction that inserts the token.
+   See `lan_access/policy.rs:38-73`, `password_auth.rs:339-343`, `lan_access.rs:178-225` and `auth_settings.rs:371-414`.
+5. **Removal.** Settings and the removal endpoint use the same policy. Local mode enables it by default. Hub mode requires `--passwordless-lan`.
+   The caller supplies the current password. SQLite checks the caller and the expected hash again before removal.
+   See `password_auth.rs:672-688,820-863` and `auth_settings.rs:289-318,435-452`.
 
 ## Scope and bounds
 
-- Three configurations pass: `faithful` (`--mode hub`), `faithful-hub-lan` (`--mode hub --passwordless-lan`) and `faithful-local` (`--mode local`).
-- 6 tokens (`th1`, `th2`, `ta1`, `ta2`, `tr1`, `trel2`), `MAX_TICKETS = 2`, `MAX_LOGIN_OPS = 1`, `MAX_PW_OPS = 1`, `MAX_REPLAY_OPS = 2`, 1 form thread, and 1 private peer event.
-- With `MAX_PW_OPS = 1`, TLC verifies the `PB-FV03` caller-revocation TOCTOU and human-only initial Hub setup exhaustively within 5,720,832 distinct states for `faithful`, 7,451,136 for `faithful-hub-lan` and 10,893,312 for `faithful-local`; concurrent dual-setup and dual-rotation password hash CAS are covered by live integration tests in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
-- Covered server and store files are listed in [fv.json](fv.json). `scripts/verify-all.sh` checks manifest integrity and git drift against `syncCommit`.
-- Live Rust integration tests for `PB-FV01`, `PB-FV02`, and `PB-FV03` run in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
-- Passwordless access trusts every direct LAN peer: the model does not separate the owner from another program on the LAN. A password is the control for that. `crates/postbox-server/tests/integration/lan_passwordless.rs` tests the peer, `Host` and proxy-header rules.
-- Out of model scope: a password that `postbox password set --local-db` writes from another process, the token cache of the server, and a human token that a LAN session makes. `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs` test the first two, and `docs/DEPLOYMENT.md` gives the procedure for the third.
-- Out of model scope: broadcast lag channels in `/api/wait` and `/api/events`, expired-ticket cookie fallback, human `X-Postbox-Peer` delivery acks, and form consent withdrawal (covered in `formal/thread-engine/`).
+- TLC checks `faithful` (standard hub), `faithful-local` (local server) and `faithful-hub-lan` (hub with LAN access).
+- Each run has six tokens, two tickets, one login or LAN request, one password operation and two replays.
+  The model has one form thread and one private peer event.
+- The model checks eight network cases after parsing. It combines successful direct and proxy requests into one browser identity before the store lock.
+  It assumes a same-origin request. It trusts all eligible LAN clients equally.
+- The status check covers all four combinations of a stored hash and an environment password.
+  The removal action starts with a stored password and no environment password, as a separate configured starting case.
+- TLC checks caller revocation during verification. Rust tests concurrent password writes in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
+- Rust tests header parsing, CSRF, cookie attributes, database operations from another process and cache updates outside the model.
+  See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
+- The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
+  See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [thread model](../thread-engine/) covers consent withdrawal.
+
+## LAN conformance
+
+[The fixture](lan-grants.json) lists the ten successful requests among 128 one-step traces.
+Bits 0 through 6 select LAN access, a LAN peer, proxy headers, proxy trust, a LAN client, an allowed host and a host mismatch.
+Direct requests ignore the three proxy-specific inputs.
+The verification script compares the fixture with Quint. The Rust test sends all 128 requests through the router and checks each response.
+
+Three stricter Rust controls failed as expected. A loopback-only direct rule failed at case 35. Loopback-only proxy trust failed at case 61.
+A rule that excluded the custom host failed at case 35.
 
 ## Mutant checks
 
-The [manifest](fv.json) defines 20 TLC checks: 3 faithful configurations (must pass) and 17 single-change mutants (each must violate its named invariant).
+The three server configurations must satisfy all five invariants. Each of the 23 single-change variants must violate the indicated invariant.
 
 | Mutant | Expected violation |
 |---|---|
@@ -58,18 +82,20 @@ The [manifest](fv.json) defines 20 TLC checks: 3 faithful configurations (must p
 | `mutant-lan-session-toctou` | `PasswordRotationAtomic` |
 | `mutant-password-remove-hub-mode` | `PasswordRotationAtomic` |
 | `mutant-password-remove-revoked-caller` | `PasswordRotationAtomic` |
+| `mutant-lan-direct` | `AgentCannotSatisfyHumanGate` |
+| `mutant-lan-forwarded-address` | `AgentCannotSatisfyHumanGate` |
+| `mutant-lan-host` | `AgentCannotSatisfyHumanGate` |
+| `mutant-lan-forwarded-host` | `AgentCannotSatisfyHumanGate` |
+| `mutant-password-remove-env` | `PasswordRotationAtomic` |
+| `mutant-password-remove-missing` | `PasswordRotationAtomic` |
 
 ## Run the checks
 
-Run from the repository root:
+Run these commands from the repository root:
 
 ```sh
-# Fast manifest, drift, and Quint typecheck (wired into scripts/verify-all.sh)
 ./scripts/verify-formal-auth.sh --drift-only
-
-# Full exhaustive TLC check on the 3 faithful configurations and all 17 mutants
-./scripts/verify-formal-auth.sh
-
-# Run a single named check
-./scripts/verify-formal-auth.sh --only mutant-pb-fv01-mint-toctou
+cargo test --offline -p postbox-server --test integration quint_lan_policy_matches_http_sessions
+./scripts/verify-formal-auth.sh --strict
+./scripts/verify-formal-auth.sh --only mutant-lan-forwarded-host
 ```

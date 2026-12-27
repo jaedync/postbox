@@ -47,17 +47,17 @@ Agents on the same host connect through `local.sock` for sub-millisecond RPC and
 
 ### Browser Access on the LAN
 
-While no password is set, a browser that connects directly from loopback, a private network, a link-local address or a tailnet address (`100.64.0.0/10`) opens the workspace as the owner.
-Any other program on that network can do the same, so set a password when you do not trust every device on it.
+In local mode, LAN browsers open the workspace as the owner until you set a password.
+LAN addresses include loopback, private IPv4, link-local addresses, shared IPv4 (`100.64.0.0/10`) and unique local IPv6 (`fc00::/7`).
+Set a password if you do not trust every device on the network.
 
 - Set, update or remove the password in **Settings > Password**, or run `postbox password set`.
 - A new password from Settings or from `postbox password set` over HTTP ends every other browser session and human token at once.
 - `postbox password set --local-db` ends the sessions of LAN browsers. Add `--revoke-sessions` to end every human token, because a LAN browser can also make a human token.
 - After you set `POSTBOX_ADMIN_PASSWORD` on a server that was open, examine the tokens in **Settings** and revoke the ones that you do not know.
 - Open the workspace by IP address, by a one-word host name, or by a name that ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa`, `.localdomain`, `.localhost` or `.ts.net`.
-  Any other name needs a password. This rule stops DNS rebinding from web pages.
-- A request with a proxy header such as `X-Forwarded-For` needs a password.
-- Set a password before you put a reverse proxy in front of local mode. A proxy that adds no forwarding header makes every visitor look like a LAN browser.
+  To prevent DNS rebinding, list each additional hostname explicitly.
+- Requests with proxy headers require [explicit proxy trust](#optional-passwordless-access-through-one-tailnet-proxy) for passwordless access.
 - With `POSTBOX_ADMIN_PASSWORD` set, every browser needs a password from the first start.
 
 ## Option 2: Central Private Tailnet Hub Mode
@@ -91,10 +91,50 @@ Remote laptops and servers connect to the hub over HTTPS with scoped bearer toke
    postbox password set --local-db --data-dir /var/lib/postbox
    ```
 
-   For a hub on a trusted LAN without a reverse proxy, `--passwordless-lan` gives the same browser access as local mode until you set a password.
-   Never use `--passwordless-lan` behind a reverse proxy: a proxy that adds no forwarding header makes every visitor look like a LAN browser.
+   On a trusted LAN, `--passwordless-lan` enables the same browser access as local mode.
 
    To run Postbox as a hardened systemd unit, copy [deploy/postbox.service.example](../deploy/postbox.service.example) and add `--mode hub` to `ExecStart`.
+
+### Optional: Passwordless access through one tailnet proxy
+
+Only use this setup if you trust every device that can reach the hub.
+Each eligible browser gets owner access, including the right to approve requests.
+
+1. Restrict HTTPS to the tailnet at the proxy.
+2. Bind the hub to a private interface that only the proxy can reach.
+3. Keep the original `Host` header. Set `X-Forwarded-Host` to the same name if you send it.
+4. Replace incoming forwarding headers at the proxy. Send the TCP client address in `X-Forwarded-For` and `https` in `X-Forwarded-Proto`.
+5. Specify the proxy address that Postbox sees. This example uses a proxy on loopback:
+
+   ```sh
+   postbox serve --mode hub --addr 127.0.0.1:7740 --data-dir /var/lib/postbox \
+     --passwordless-lan --passwordless-lan-trust-proxy-cidrs 127.0.0.1 \
+     --passwordless-lan-hosts postbox.example.com
+   ```
+
+| Option | Environment variable | Values |
+|---|---|---|
+| `--passwordless-lan-trust-proxy-cidrs` | `POSTBOX_PASSWORDLESS_LAN_TRUST_PROXY_CIDRS` | Proxy IP addresses or CIDR networks |
+| `--passwordless-lan-hosts` | `POSTBOX_PASSWORDLESS_LAN_HOSTS` | Additional lowercase hostnames without ports or wildcards |
+
+Both lists start empty. Separate entries with commas. A command line option replaces the corresponding environment value.
+The lists do not enable passwordless access on a hub. Only `--passwordless-lan` does that.
+`POSTBOX_TRUST_PROXY_CIDRS` controls rate limits and HTTPS detection. It does not grant LAN access.
+
+Postbox uses the last valid IP address across all `X-Forwarded-For` lines from a trusted proxy.
+It must be a LAN address. Use one proxy hop. Trust only the proxy IP, not a shared container network.
+A proxy that sends no forwarding headers looks like a direct client. Always send the headers.
+
+### Remove a stored password
+
+In local mode or on a hub with `--passwordless-lan`, use **Settings > Password > Remove password**.
+Enter the current password. The remote command `postbox password remove` also requires a human token.
+Use `--password-stdin` to supply the current password on one line.
+
+For offline maintenance, stop the server first. Unset `POSTBOX_ADMIN_PASSWORD` in the service and the shell.
+Run `postbox password remove --local-db /var/lib/postbox/postbox.db` as the database owner.
+This command uses file permissions, not the API. It removes only the stored password and keeps existing sessions.
+Check the LAN settings before you restart the server. A standard hub still requires authentication.
 
 ### Step 2: Configure HTTPS Over a Private Tailnet
 
@@ -140,8 +180,7 @@ Use this pattern when your Postbox host has no public HTTP or HTTPS ports open, 
 
            reverse_proxy 127.0.0.1:7740 {
                flush_interval -1
-               header_up Host {upstream_hostport}
-               header_up X-Forwarded-Proto {scheme}
+               # Keep the original Host and the default Caddy forwarding headers.
            }
        }
 

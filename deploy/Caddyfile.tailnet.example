@@ -32,8 +32,7 @@ postbox.example.com {
         # Flush Server-Sent Events (/api/events) and /api/wait immediately without buffering.
         reverse_proxy 127.0.0.1:7740 {
             flush_interval -1
-            header_up Host {upstream_hostport}
-            header_up X-Forwarded-Proto {scheme}
+            # Keep the original Host and the default Caddy forwarding headers.
         }
     }
 
