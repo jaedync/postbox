@@ -1,7 +1,7 @@
 //! Only explicit TCP peers may supply a LAN client address. Rate limits use a separate list.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use axum::http::{HeaderMap, HeaderValue, header, uri::Authority};
 use ipnet::IpNet;
@@ -121,6 +121,12 @@ fn host_name(value: &HeaderValue) -> Option<String> {
     }
     let authority = raw.parse::<Authority>().ok()?;
     let name = authority.host();
+    // Authority checks bracket pairing but permits non-IP text and zone identifiers.
+    if let Some(address) = name.strip_prefix('[') {
+        address.strip_suffix(']')?.parse::<Ipv6Addr>().ok()?;
+    } else if name.contains(['[', ']']) {
+        return None;
+    }
     let rest = raw.strip_prefix(name)?;
     if !rest.is_empty() {
         let port = rest.strip_prefix(':')?;
@@ -186,6 +192,23 @@ mod tests {
         );
         assert!(policy.allows(Some("100.64.0.1".parse().unwrap()), &headers));
         assert!(!policy.allows(Some("2001:db8::1".parse().unwrap()), &headers));
+    }
+
+    #[test]
+    fn bracketed_hosts_require_an_ipv6_literal() {
+        for raw in [
+            "[]",
+            "[invalid]",
+            "[2001:db8::1%25eth0]",
+            "a[b]",
+            "[127.0.0.1]",
+        ] {
+            assert_eq!(host_name(&HeaderValue::from_static(raw)), None, "{raw}");
+        }
+        for name in ["[::1]", "[fd7a:115c:a1e0::1]", "[2001:db8::1]"] {
+            let header = HeaderValue::from_str(&format!("{name}:443")).unwrap();
+            assert_eq!(host_name(&header).as_deref(), Some(name));
+        }
     }
 
     #[test]

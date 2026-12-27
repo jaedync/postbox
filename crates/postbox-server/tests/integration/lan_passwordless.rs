@@ -381,6 +381,31 @@ async fn proxy_requires_a_bare_address_in_the_final_field() {
 }
 
 #[tokio::test]
+async fn bracketed_hosts_must_be_lan_ipv6_addresses() {
+    let app = proxy_hub();
+    // Use Fetch Metadata so that Origin parsing cannot reject the request before the LAN check.
+    let browser = proxied(Some("172.21.0.2"))
+        .without("origin")
+        .with("sec-fetch-site", "same-origin");
+    for host in [
+        "[]",
+        "[invalid]",
+        "[2001:db8::1%25eth0]",
+        "a[b]",
+        "[127.0.0.1]",
+        "[2001:db8::1]",
+    ] {
+        let client = browser.with("host", host).with("x-forwarded-host", host);
+        assert_proxy_refused(&app, &client).await;
+    }
+    for host in ["[::1]", "[fd7a:115c:a1e0::1]"] {
+        let client = browser.with("host", host).with("x-forwarded-host", host);
+        assert!(is_workspace(&client.send(&app, "GET", "/", None).await), "{host}");
+        client.signed_in(&app).await;
+    }
+}
+
+#[tokio::test]
 async fn proxy_rejects_user_info_and_invalid_ports_in_either_host() {
     let app = proxy_hub();
     let client = proxied(Some("172.21.0.2"));
