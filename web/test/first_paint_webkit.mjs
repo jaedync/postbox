@@ -124,8 +124,30 @@ async function retry(options, path) {
   } finally {await page.close()}
 }
 
+// Open Agents before a thread or another view has used the empty reader.
+async function firstAgentsVisit(options) {
+  const page = await browser.newPage({...options, serviceWorkers:'block'});
+  page.setDefaultTimeout(6000);
+  try {
+    await page.goto(mock.url);
+    await page.locator('.thread-row').first().waitFor();
+    const { width } = options.viewport;
+    if (width >= 768 && width < 1024) await page.tap('#menu-btn');
+    await page.tap(width < 768 ? '[data-mobile-tab="agents"]' : '#nav-agents-btn');
+    const workspace = page.locator('.agents-workspace');
+    await workspace.locator('.forum-topic-row').first().waitFor();
+    assert.ok(await workspace.isVisible(), 'Agents workspace at ' + width);
+    const filter = workspace.getByRole('combobox', {name:'Filter conversations'});
+    assert.ok(await filter.isVisible(), 'Conversation filter at ' + width);
+  } finally {await page.close()}
+}
+
 try {
-  for (const options of [devices['iPhone 15'], {...devices['iPad Pro 11'],viewport:{width:1024,height:1366}}]) {
+  const phone = devices['iPhone 15'];
+  const tablet = devices['iPad Pro 11'];
+  const large = {...tablet, viewport:{width:1024,height:1366}};
+  for (const options of [phone, tablet, large]) await firstAgentsVisit(options);
+  for (const options of [phone, large]) {
     await delayedInbox(options);
     await slowSheet(options);
     for (const scenario of scenarios) await probe(options,scenario);

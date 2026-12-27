@@ -165,7 +165,8 @@
         </section>
 
         <section id="detail-pane" class="detail-pane" aria-label="Forum thread">
-          <div id="main-content" class="main-content"></div>
+          <!-- WebKit can retain the startup screen's hidden visibility in the first view of an empty reader. -->
+          <div id="main-content" class="main-content" hidden></div>
           <div id="calm-mount" class="calm-mount" hidden></div>
         </section>
       </main>
