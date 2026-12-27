@@ -146,8 +146,21 @@
   const deadline = setTimeout(() => transition('slow'), 8000);
   window.addEventListener('error', assetError, true);
   window.addEventListener('postbox-ready', ready);
-  document.addEventListener('click', event => {
-    if (event.target.id === 'startup-reload') window.postboxStartReload();
+  // WebKit keeps a failed preload across a reload and never requests that file
+  // again. A new fetch of the same address replaces it.
+  function refetchAssets() {
+    const hints = document.querySelectorAll('link[rel="modulepreload"],link[rel="preload"][as="style"]');
+    const signal = AbortSignal.timeout(5000);
+    return Promise.allSettled(Array.from(hints, ({href}) => fetch(href, {cache:'reload', signal})));
+  }
+  document.addEventListener('click', async ({target}) => {
+    if (target.id !== 'startup-reload') return;
+    if (root.dataset.startup === 'failed') {
+      target.disabled = true;
+      await refetchAssets();
+      target.disabled = false;
+    }
+    window.postboxStartReload();
   });
 })();
 // Notification clicks. The service worker relays a click to an open page as a
