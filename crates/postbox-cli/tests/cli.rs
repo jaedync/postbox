@@ -1143,7 +1143,7 @@ async fn cli_watch_reports_replay_gaps_only_on_stderr_and_preserves_exit_codes()
 
     async fn wait(Query(q): Query<HashMap<String, u64>>) -> (StatusCode, Json<Value>) {
         let response = match q["since"] {
-            1 => json!({"matched": false, "last_seq": 10, "missed": 7}),
+            1 => json!({"matched": false, "timeout": true, "last_seq": 10, "missed": 7}),
             10 => json!({
                 "matched": true, "missed": 3, "event": {"kind": "thread_reply", "seq": 14}
             }),
@@ -1159,9 +1159,9 @@ async fn cli_watch_reports_replay_gaps_only_on_stderr_and_preserves_exit_codes()
                 )
                 .await;
                 let missed = if q["since"] == 30 { 5 } else { 0 };
-                json!({"matched": false, "last_seq": 35, "missed": missed})
+                json!({"matched": false, "timeout": true, "last_seq": 35, "missed": missed})
             }
-            40 => json!({"matched": false, "last_seq": 41, "missed": 0}),
+            40 => json!({"matched": false, "timeout": true, "last_seq": 41, "missed": 0}),
             41 => json!({"matched": true, "event": {"seq": 42}}),
             _ => {
                 let error = json!({"error": "unexpected cursor"});

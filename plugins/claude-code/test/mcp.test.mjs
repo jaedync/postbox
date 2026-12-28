@@ -30,19 +30,24 @@ import {
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
 
+// An agent session can start this suite. Its identity must not select the ACP deduplication path.
+for (const name of ["POSTBOX_NAME", "POSTBOX_PARENT_PEER", "POSTBOX_PARENT_HARNESS"]) {
+  delete process.env[name];
+}
+
 function resolvePostboxBin() {
   if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
     return process.env.POSTBOX_BIN;
   }
-  const targetDir =
-    process.env.CARGO_TARGET_DIR ||
-    path.resolve(import.meta.dirname, "../../../../.shared-target");
-  const candidate = path.join(targetDir, "debug", "postbox");
-  if (fs.existsSync(candidate)) {
-    return candidate;
-  }
+  const repoRoot = path.resolve(import.meta.dirname, "../../..");
+  const targetDirs = process.env.CARGO_TARGET_DIR
+    ? [process.env.CARGO_TARGET_DIR]
+    : [path.resolve(repoRoot, "../.shared-target"), path.join(repoRoot, "target")];
+  const candidates = targetDirs.map((dir) => path.join(dir, "debug", "postbox"));
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (found) return found;
   throw new Error(
-    `Compiled postbox binary not found. Set POSTBOX_BIN or build into ${candidate}.`,
+    `Compiled postbox binary not found. Set POSTBOX_BIN or build into ${candidates.join(" or ")}.`,
   );
 }
 
@@ -1139,7 +1144,7 @@ test("formatEventSummary formats events cleanly and MCP watch/ask_human automati
   const noWaitData = JSON.parse(noWaitResp.result.content[0].text);
   assert.match(
     noWaitData.watch_command,
-    /^postbox watch --artifact art-ack-1 --since 43 --as-peer [^\s]+ --once$/,
+    /^postbox watch --artifact art-ack-1 --since 42 --as-peer [^\s]+ --once$/,
   );
   assert.equal(
     noWaitData.delivery_note,

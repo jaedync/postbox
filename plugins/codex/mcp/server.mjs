@@ -70,6 +70,7 @@ const TRANSIENT_WAIT_ERROR_CODES = new Set([
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
   "UND_ERR_SOCKET",
+  "ERR_INVALID_WAIT_PAGE",
 ]);
 
 class ValidationError extends Error {
@@ -171,6 +172,22 @@ export function isTransientWaitError(err) {
   return /\btimed out after \d+ ms\b/i.test(msg) || /socket hang up/i.test(msg);
 }
 
+const isSafeSeq = (value) => Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * Validate an `/api/wait` page and return its watch event. A proxy can answer
+ * with the same status and a different body; that page throws a transient error.
+ */
+export function parseWaitPage(status, data) {
+  if (status === 200 && data?.matched === true && isSafeSeq(data.event?.seq)) {
+    return { type: "MATCH", event: data.event };
+  }
+  if (status === 408 && data?.timeout === true && isSafeSeq(data.last_seq)) {
+    return { type: "SLICE_TIMEOUT", lastSeq: data.last_seq, cursorReset: data.cursor_reset === true };
+  }
+  throw Object.assign(new Error(`HTTP ${status}: invalid /api/wait page`), { code: "ERR_INVALID_WAIT_PAGE" });
+}
+
 /**
  * Pure closed-state machine for sliced `/api/wait` calls so long watches stay proxy-safe,
  * recover from transient network/server blips with bounded exponential backoff,
@@ -225,6 +242,51 @@ export function transitionWatchState(state, event) {
     }
     case "PERMANENT_ERROR":
       return Object.freeze({ phase: "PermanentError" });
+    default:
+      return state;
+  }
+}
+
+/**
+ * Closed phases of the peer registration of one MCP session. Only `Backoff` has
+ * a reconnect timer. `Failed` is a permanent error and waits for the next tool call.
+ */
+export const REGISTRATION_PHASES = Object.freeze([
+  "Idle",
+  "Registering",
+  "Online",
+  "Backoff",
+  "Failed",
+  "Closed",
+]);
+
+export function createRegistrationState() {
+  return Object.freeze({ phase: "Idle", failures: 0 });
+}
+
+/** Single pure transition function for {@link REGISTRATION_PHASES}. */
+export function transitionRegistrationState(state, event) {
+  const { phase } = state;
+  if (phase === "Closed") return state;
+  switch (event.type) {
+    case "SHUTDOWN":
+      return Object.freeze({ phase: "Closed", failures: 0 });
+    case "ATTEMPT":
+      if (phase === "Registering" || phase === "Online") return state;
+      return Object.freeze({ phase: "Registering", failures: state.failures });
+    case "REGISTERED":
+      return phase === "Registering" ? Object.freeze({ phase: "Online", failures: 0 }) : state;
+    case "FORGOTTEN":
+      return phase === "Online" ? createRegistrationState() : state;
+    case "ATTEMPT_FAILED":
+    case "CONNECTION_LOST": {
+      const applies = phase === "Registering" || (phase === "Online" && event.type === "CONNECTION_LOST");
+      if (!applies) return state;
+      if (!event.transient) return Object.freeze({ phase: "Failed", failures: 0 });
+      const failures = state.failures + 1;
+      const delayMs = backoffDelayMs(failures, event.baseDelayMs, event.maxDelayMs);
+      return Object.freeze({ phase: "Backoff", failures, delayMs });
+    }
     default:
       return state;
   }
@@ -861,10 +923,13 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
     if (params.thread_id) qs.set("thread_id", params.thread_id);
     if (params.ask_id) qs.set("ask_id", params.ask_id);
     if (params.peer) qs.set("peer", params.peer);
+    // A peer watch also delivers wakes, which are state changes, so it takes all its events.
+    if (params.thread_id || params.artifact_id) qs.set("replies_only", "true");
     if (typeof state.cursor === "number") qs.set("since", String(state.cursor));
     qs.set("timeout_ms", String(sliceMs));
 
     let resp;
+    let page;
     try {
       resp = await httpJsonRequest({
         baseUrl: conn.serverUrl,
@@ -876,6 +941,7 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
         timeoutMs: sliceMs + 5_000,
         acceptStatuses: [200, 408],
       });
+      page = parseWaitPage(resp.status, resp.data);
     } catch (err) {
       if (!isTransientWaitError(err)) {
         state = transitionWatchState(state, { type: "PERMANENT_ERROR" });
@@ -901,22 +967,15 @@ async function waitSliced(conn, params, peer = null, displayName = null) {
       continue;
     }
 
-    const missed = resp.data?.missed;
+    const missed = resp.data.missed;
     if (Number.isSafeInteger(missed) && missed > 0) {
       const unit = missed === 1 ? "event" : "events";
       process.stderr.write(
         `[postbox-mcp] watch missed ${missed} journal ${unit} outside the retention window. Check the inbox for earlier updates.\n`,
       );
     }
-    if (resp.status === 200 && resp.data?.matched) {
-      state = transitionWatchState(state, { type: "MATCH", event: resp.data.event });
-      return resp.data;
-    }
-
-    const lastSeq = typeof resp.data?.last_seq === "number" ? resp.data.last_seq : state.cursor;
-    const cursorReset = resp.data?.cursor_reset === true;
-    const expired = Date.now() >= deadline;
-    state = transitionWatchState(state, { type: "SLICE_TIMEOUT", lastSeq, cursorReset, expired });
+    state = transitionWatchState(state, { ...page, expired: Date.now() >= deadline });
+    if (state.phase === "Matched") return resp.data;
   }
 
   return { matched: false, timeout: true, last_seq: state.lastSeq ?? 0 };
@@ -1757,6 +1816,9 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
 export function createMcpRequestHandler(options = {}) {
   const rawEnsureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
   let inflightConn = null;
+  let lastConn = null;
+  let reconnectTimer = null;
+  let reportedFailure = null;
   const shouldInvalidateConn = (err) =>
     err?.status === 401 ||
     err?.code === "ECONNREFUSED" ||
@@ -1769,6 +1831,7 @@ export function createMcpRequestHandler(options = {}) {
     try {
       const resolved = await inflightConn;
       session.conn = resolved;
+      lastConn = resolved;
       return resolved;
     } finally {
       inflightConn = null;
@@ -1805,10 +1868,60 @@ export function createMcpRequestHandler(options = {}) {
     handle: null,
     conn: null,
     registerPromise: null,
-    registered: false,
-    closed: false,
+    registration: createRegistrationState(),
     heartbeatTimer: null,
   };
+  const isOnline = () => session.registration.phase === "Online";
+  const isClosed = () => session.registration.phase === "Closed";
+
+  // The reconnect timer belongs to the Backoff phase: each transition replaces or cancels it.
+  function moveRegistration(event) {
+    const next = transitionRegistrationState(session.registration, event);
+    if (next === session.registration) return false;
+    session.registration = next;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    if (next.phase === "Backoff") {
+      reconnectTimer = setTimeout(() => void registerInBackground(), next.delayMs);
+      reconnectTimer.unref();
+    }
+    return true;
+  }
+
+  function registrationFailed(type, err) {
+    if (!autoRegister || session.deduplicated) return;
+    const moved = moveRegistration({
+      type,
+      transient: isTransientWaitError(err),
+      baseDelayMs: options.reconnectBaseMs,
+      maxDelayMs: options.reconnectMaxMs,
+    });
+    const { phase } = session.registration;
+    // Report each outage once, not each retry or each tool call with the same error.
+    const failure = `${phase} ${phase === "Failed" ? formatSanitizedError(err) : ""}`;
+    if (!moved || failure === reportedFailure) return;
+    reportedFailure = failure;
+    logMcpWarning(
+      phase === "Failed"
+        ? "peer registration failed and waits for the next tool call"
+        : "peer registration is offline and reconnects in the background",
+      err,
+    );
+  }
+
+  async function registerInBackground() {
+    moveRegistration({ type: "ATTEMPT" });
+    if (session.registration.phase !== "Registering") return;
+    try {
+      // Only a tool call may start a local daemon again: the user can have stopped it.
+      if (!session.conn && lastConn?.mode === "local" && !(await checkHealthz(lastConn.serverUrl)).ok) {
+        throw Object.assign(new Error("the local Postbox daemon is not running"), { code: "ECONNREFUSED" });
+      }
+      await ensureRegistered(await ensureConn());
+    } catch (err) {
+      registrationFailed("ATTEMPT_FAILED", err);
+    }
+  }
 
   function effectiveCwd() {
     return session.workspaceCwd ?? options.cwd ?? process.cwd();
@@ -1875,7 +1988,7 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   async function refreshWorkspaceRoots() {
-    if (!session.clientSupportsRoots || typeof options.requestClient !== "function" || session.closed) {
+    if (!session.clientSupportsRoots || typeof options.requestClient !== "function" || isClosed()) {
       return;
     }
     try {
@@ -1896,15 +2009,14 @@ export function createMcpRequestHandler(options = {}) {
         session.workspaceCwd = rootPath;
         const nextName = resolveSessionDisplayName();
         const { harness, model } = resolveSessionMetadata();
-        if (!session.deduplicated && !session.registered && session.registerPromise) {
+        if (!session.deduplicated && !isOnline() && session.registerPromise) {
           await session.registerPromise.catch((err) =>
             logMcpWarning("in-flight registration failed before root heartbeat", err),
           );
         }
         if (
-          !session.closed &&
           !session.deduplicated &&
-          session.registered &&
+          isOnline() &&
           session.conn &&
           session.peer &&
           (rootPath !== prevCwd || nextName !== prevName)
@@ -1937,10 +2049,10 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   function startHeartbeat() {
-    if (session.heartbeatTimer || !autoRegister || session.deduplicated || session.closed) return;
+    if (session.heartbeatTimer || !autoRegister || session.deduplicated || isClosed()) return;
     session.heartbeatTimer = setInterval(() => {
       const activeConn = session.conn;
-      if (session.closed || session.deduplicated || !session.registered || !session.peer || !activeConn) return;
+      if (session.deduplicated || !isOnline() || !session.peer || !activeConn) return;
       const displayName = resolveSessionDisplayName();
       const { harness, model } = resolveSessionMetadata();
       const body = { peer: session.peer };
@@ -1967,11 +2079,11 @@ export function createMcpRequestHandler(options = {}) {
       }).catch((err) => {
         if (shouldInvalidateConn(err) && session.conn === activeConn) {
           session.conn = null;
-          session.registered = false;
+          registrationFailed("CONNECTION_LOST", err);
         }
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
-        if (err?.status === 403 && !session.closed && session.conn === activeConn) {
-          session.registered = false;
+        if (err?.status === 403 && !isClosed() && session.conn === activeConn) {
+          moveRegistration({ type: "FORGOTTEN" });
           void ensureRegistered(activeConn).catch((regErr) => logMcpWarning("heartbeat re-register failed", regErr));
         }
       });
@@ -1982,12 +2094,13 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   async function ensureRegistered(conn) {
-    if (session.closed) return;
+    if (isClosed()) return;
     ensurePeerName();
     const displayName = resolveSessionDisplayName();
     const { harness, model } = resolveSessionMetadata();
     session.conn = conn;
-    if (!autoRegister || session.deduplicated || session.registered) return;
+    if (!autoRegister || session.deduplicated || isOnline()) return;
+    moveRegistration({ type: "ATTEMPT" });
     if (session.registerPromise) {
       await session.registerPromise;
       return;
@@ -2013,7 +2126,7 @@ export function createMcpRequestHandler(options = {}) {
           body: regBody,
           timeoutMs: 5_000,
         });
-        if (session.closed) {
+        if (isClosed()) {
           // Shutdown raced with in-flight registration; immediately disconnect so peer does not linger.
           const registeredAddr = resp?.data?.address ?? session.peer;
           await httpJsonRequest({
@@ -2036,13 +2149,14 @@ export function createMcpRequestHandler(options = {}) {
         if (resp?.data?.handle) {
           session.handle = resp.data.handle;
         }
-        session.registered = true;
+        if (moveRegistration({ type: "REGISTERED" })) reportedFailure = null;
         startHeartbeat();
       } catch (err) {
         if (shouldInvalidateConn(err) && session.conn === conn) {
           session.conn = null;
         }
         // Keep tool calls usable even when hub is temporarily unreachable or read-scoped.
+        registrationFailed("ATTEMPT_FAILED", err);
       } finally {
         session.registerPromise = null;
       }
@@ -2051,7 +2165,8 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   async function shutdown() {
-    session.closed = true;
+    const wasOnline = isOnline();
+    moveRegistration({ type: "SHUTDOWN" });
     if (session.heartbeatTimer) {
       clearInterval(session.heartbeatTimer);
       session.heartbeatTimer = null;
@@ -2059,8 +2174,7 @@ export function createMcpRequestHandler(options = {}) {
     if (session.registerPromise) {
       await session.registerPromise.catch((err) => logMcpWarning("in-flight registration failed during shutdown", err));
     }
-    if (!session.deduplicated && session.registered && session.conn && session.peer) {
-      session.registered = false;
+    if (!session.deduplicated && wasOnline && session.conn && session.peer) {
       try {
         await httpJsonRequest({
           baseUrl: session.conn.serverUrl,
@@ -2115,7 +2229,7 @@ export function createMcpRequestHandler(options = {}) {
         const { harness, model } = resolveSessionMetadata();
         if (autoRegister && !session.deduplicated) {
           if (
-            session.registered &&
+            isOnline() &&
             session.conn &&
             session.peer &&
             (harness !== prevHarness || model !== prevModel)
@@ -2138,9 +2252,7 @@ export function createMcpRequestHandler(options = {}) {
               timeoutMs: 5_000,
             }).catch((err) => logMcpWarning("initialize heartbeat failed", err));
           } else {
-            void ensureConn()
-              .then((conn) => ensureRegistered(conn))
-              .catch((err) => logMcpWarning("background registration failed", err));
+            void registerInBackground();
           }
         }
         return ok({
@@ -2187,7 +2299,7 @@ export function createMcpRequestHandler(options = {}) {
           const prevHarness = session.harness;
           const nextDisplayName = resolveSessionDisplayName();
           const { harness: nextHarness, model: nextModel } = resolveSessionMetadata();
-          const wasRegistered = session.registered;
+          const wasRegistered = isOnline();
           await ensureRegistered(conn);
           const metaChanged =
             (nextDisplayName && nextDisplayName !== prevDisplayName) ||
@@ -2218,12 +2330,12 @@ export function createMcpRequestHandler(options = {}) {
           } catch (err) {
             if (shouldInvalidateConn(err) && session.conn === conn) {
               session.conn = null;
-              session.registered = false;
+              registrationFailed("CONNECTION_LOST", err);
             }
             // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
             const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);
-            if (err?.status === 403 && autoRegister && !session.deduplicated && !session.closed && peerOps.has(toolName)) {
-              session.registered = false;
+            if (err?.status === 403 && autoRegister && !session.deduplicated && !isClosed() && peerOps.has(toolName)) {
+              moveRegistration({ type: "FORGOTTEN" });
               await ensureRegistered(conn);
               const retryResult = await executeTool(toolName, validated, conn, session, effectiveCwd());
               return ok(retryResult);
@@ -2250,7 +2362,8 @@ export function createMcpRequestHandler(options = {}) {
     parentPeer: session.parentPeer,
     parentHarness: session.parentHarness,
     handle: session.handle,
-    registered: session.registered,
+    registered: isOnline(),
+    registration: session.registration.phase,
   });
   return handleMessage;
 }

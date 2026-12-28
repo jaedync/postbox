@@ -935,9 +935,43 @@ fn report_replay_gap(stderr: &mut impl Write, response: &Value) {
     }
 }
 
+/// Largest sequence number that every Postbox client can hold (JavaScript's safe integer limit).
+const MAX_SAFE_SEQ: u64 = (1 << 53) - 1;
+
+/// A validated `/api/wait` response page.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitPage {
+    Matched { seq: u64 },
+    SliceTimedOut { last_seq: u64, cursor_reset: bool },
+}
+
+/// Validate a 200 or 408 page. A proxy can answer with the same status and a different body.
+fn parse_wait_page(status: u16, body: &str) -> Result<(WaitPage, Value), String> {
+    let invalid = |what: &str| format!("HTTP {status}: invalid /api/wait page ({what})");
+    let parsed: Value = serde_json::from_str(body).map_err(|_| invalid("not JSON"))?;
+    let seq_at = |pointer: &str| {
+        let seq = parsed.pointer(pointer).and_then(Value::as_u64);
+        seq.filter(|seq| *seq <= MAX_SAFE_SEQ)
+    };
+    let page = if status == 200 {
+        let seq = seq_at("/event/seq").ok_or_else(|| invalid("no event with a valid seq"))?;
+        WaitPage::Matched { seq }
+    } else {
+        if parsed["timeout"] != true {
+            return Err(invalid("no timeout flag"));
+        }
+        WaitPage::SliceTimedOut {
+            last_seq: seq_at("/last_seq").ok_or_else(|| invalid("no valid last_seq"))?,
+            cursor_reset: parsed["cursor_reset"] == true,
+        }
+    };
+    Ok((page, parsed))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn deliver_matched_response(
     state: WatchLoopState,
+    seq: u64,
     parsed: &Value,
     server: &str,
     bearer: Option<&str>,
@@ -950,7 +984,6 @@ async fn deliver_matched_response(
     let event = parsed
         .get("event")
         .ok_or_else(|| "missing `event` field in /api/wait 200 response".to_string())?;
-    let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let is_ask_failed = parsed.get("failed").and_then(Value::as_bool) == Some(true)
         || event.get("kind").and_then(Value::as_str) == Some("ask_failed");
 
@@ -1058,41 +1091,50 @@ pub async fn run_watch_with_config(
                 )
                 .await
                 {
-                    Ok(resp) if resp.status == 200 => {
-                        let parsed: Value = serde_json::from_str(&resp.body)
-                            .map_err(|e| format!("invalid JSON from /api/wait: {e}"))?;
-                        report_replay_gap(stderr, &parsed);
-                        state = deliver_matched_response(
-                            state,
-                            &parsed,
-                            server,
-                            bearer,
-                            peer_header.as_deref(),
-                            name_header.as_deref(),
-                            nudge_target_clean.as_deref(),
-                            &opts,
-                            stdout,
-                        )
-                        .await?;
-                    }
-                    Ok(resp) if resp.status == 408 => {
-                        let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
-                        report_replay_gap(stderr, &parsed);
-                        let last_seq = parsed.get("last_seq").and_then(Value::as_u64);
-                        let cursor_reset = parsed
-                            .get("cursor_reset")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
-                        state = transition_watch_loop(
-                            state,
-                            WatchLoopEvent::SliceTimedOut {
-                                last_seq,
-                                cursor_reset,
-                                deadline_expired: expired,
-                            },
-                            opts.once,
-                        );
+                    Ok(resp) if matches!(resp.status, 200 | 408) => {
+                        match parse_wait_page(resp.status, &resp.body) {
+                            Ok((WaitPage::Matched { seq }, parsed)) => {
+                                report_replay_gap(stderr, &parsed);
+                                state = deliver_matched_response(
+                                    state,
+                                    seq,
+                                    &parsed,
+                                    server,
+                                    bearer,
+                                    peer_header.as_deref(),
+                                    name_header.as_deref(),
+                                    nudge_target_clean.as_deref(),
+                                    &opts,
+                                    stdout,
+                                )
+                                .await?;
+                            }
+                            Ok((WaitPage::SliceTimedOut { last_seq, cursor_reset }, parsed)) => {
+                                report_replay_gap(stderr, &parsed);
+                                let expired = deadline.is_some_and(|dl| Instant::now() >= dl);
+                                state = transition_watch_loop(
+                                    state,
+                                    WatchLoopEvent::SliceTimedOut {
+                                        last_seq: Some(last_seq),
+                                        cursor_reset,
+                                        deadline_expired: expired,
+                                    },
+                                    opts.once,
+                                );
+                            }
+                            Err(reason) => {
+                                let remaining_ms = remaining_deadline_ms(deadline);
+                                state = transition_watch_loop(
+                                    state,
+                                    WatchLoopEvent::TransientError {
+                                        remaining_ms,
+                                        backoff,
+                                    },
+                                    opts.once,
+                                );
+                                log_transient_retry_notice(stderr, &state, &reason);
+                            }
+                        }
                     }
                     Ok(resp) if is_transient_http_status(resp.status) => {
                         let reason = format_http_error_summary(resp.status, &resp.body);
@@ -2121,5 +2163,100 @@ mod tests {
         assert!(seen[4].contains("since=50"));
         assert!(seen[5].contains("since=51"));
         assert!(seen[6].contains("since=51"));
+    }
+
+    #[test]
+    fn wait_pages_need_the_exact_fields_of_their_status() {
+        let page = |status, body: &str| parse_wait_page(status, body).map(|(page, _)| page);
+        assert_eq!(
+            page(408, r#"{"timeout":true,"last_seq":0,"cursor_reset":true}"#),
+            Ok(WaitPage::SliceTimedOut { last_seq: 0, cursor_reset: true })
+        );
+        assert_eq!(
+            page(200, r#"{"matched":true,"event":{"seq":9007199254740991}}"#),
+            Ok(WaitPage::Matched { seq: MAX_SAFE_SEQ })
+        );
+        for body in [
+            "",
+            "null",
+            "<html></html>",
+            r#"{"last_seq":4}"#,
+            r#"{"timeout":"true","last_seq":4}"#,
+            r#"{"timeout":true}"#,
+            r#"{"timeout":true,"last_seq":-1}"#,
+            r#"{"timeout":true,"last_seq":1.5}"#,
+            r#"{"timeout":true,"last_seq":"4"}"#,
+            r#"{"timeout":true,"last_seq":9007199254740992}"#,
+        ] {
+            assert!(page(408, body).is_err(), "{body}");
+        }
+        for body in [
+            "<html></html>",
+            r#"{"matched":true}"#,
+            r#"{"matched":true,"event":{"seq":"4"}}"#,
+            r#"{"timeout":true,"last_seq":4}"#,
+        ] {
+            assert!(page(200, body).is_err(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_backs_off_on_malformed_wait_pages_and_keeps_the_confirmed_cursor() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let pages = [
+            ("408 Request Timeout", "<html>gateway</html>"),
+            ("408 Request Timeout", r#"{"matched":false,"timeout":true,"last_seq":50}"#),
+            ("200 OK", "<html>sign in</html>"),
+            ("200 OK", r#"{"matched":true,"event":{"kind":"form_answered"}}"#),
+            ("408 Request Timeout", r#"{"timeout":true,"last_seq":"9","cursor_reset":true}"#),
+            ("200 OK", r#"{"matched":true,"event":{"kind":"form_answered","seq":51}}"#),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in pages {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(sock);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 2 {
+                    header.clear();
+                }
+                seen.push(req_line);
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}", body.len());
+                let resp = format!("{head}\r\nConnection: close\r\n\r\n{body}");
+                reader.into_inner().write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            base_watch_opts("art-page", Some(40), true, Some("5s")),
+            WatchBackoffConfig {
+                base_delay_ms: 5,
+                max_delay_ms: 25,
+            },
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(exit, Ok(WatchExit::Matched), "{stderr}");
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["seq"], 51);
+        let attempts: Vec<_> = stderr.lines().filter_map(|l| l.split("attempt #").nth(1)).collect();
+        assert_eq!(attempts, ["1)", "1)", "2)", "3)"], "{stderr}");
+        for (request, since) in srv.await.unwrap().iter().zip([40, 40, 50, 50, 50, 50]) {
+            assert!(request.contains(&format!("since={since}&")), "{request}");
+        }
     }
 }

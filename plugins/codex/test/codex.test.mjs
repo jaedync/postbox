@@ -14,15 +14,15 @@ function resolvePostboxBin() {
   if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
     return process.env.POSTBOX_BIN;
   }
-  const targetDir =
-    process.env.CARGO_TARGET_DIR ||
-    path.resolve(import.meta.dirname, "../../../../.shared-target");
-  const candidate = path.join(targetDir, "debug", "postbox");
-  if (fs.existsSync(candidate)) {
-    return candidate;
-  }
+  const repoRoot = path.resolve(import.meta.dirname, "../../..");
+  const targetDirs = process.env.CARGO_TARGET_DIR
+    ? [process.env.CARGO_TARGET_DIR]
+    : [path.resolve(repoRoot, "../.shared-target"), path.join(repoRoot, "target")];
+  const candidates = targetDirs.map((dir) => path.join(dir, "debug", "postbox"));
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (found) return found;
   throw new Error(
-    `Compiled postbox binary not found. Set POSTBOX_BIN or build into ${candidate}.`,
+    `Compiled postbox binary not found. Set POSTBOX_BIN or build into ${candidates.join(" or ")}.`,
   );
 }
 

@@ -1,0 +1,462 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import * as mcpServer from "../mcp/server.mjs";
+
+const { createMcpRequestHandler } = mcpServer;
+
+function resolvePostboxBin() {
+  if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
+    return process.env.POSTBOX_BIN;
+  }
+  const repoRoot = path.resolve(import.meta.dirname, "../../..");
+  const targetDirs = process.env.CARGO_TARGET_DIR
+    ? [process.env.CARGO_TARGET_DIR]
+    : [path.resolve(repoRoot, "../.shared-target"), path.join(repoRoot, "target")];
+  const candidates = targetDirs.map((dir) => path.join(dir, "debug", "postbox"));
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (found) return found;
+  throw new Error(
+    `Compiled postbox binary not found. Set POSTBOX_BIN or build into ${candidates.join(" or ")}.`,
+  );
+}
+
+async function listen(server, port = 0) {
+  server.listen(port, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+async function stop(server) {
+  if (!server.listening) return;
+  const closed = once(server, "close");
+  server.close();
+  server.closeAllConnections();
+  await closed;
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+async function callTool(handler, name, args = {}) {
+  const resp = await handler({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name, arguments: args },
+  });
+  return resp.result;
+}
+
+const toolData = (result) => JSON.parse(result.content[0].text);
+
+/** Run postbox_watch against scripted `/api/wait` pages; the last page repeats. */
+async function watchPages(t, pages, args) {
+  const cursors = [];
+  const server = http.createServer((req, res) => {
+    const page = pages[Math.min(cursors.length, pages.length - 1)];
+    cursors.push(new URL(req.url, "http://127.0.0.1").searchParams.get("since"));
+    res.writeHead(page.status, { "Content-Type": page.html ? "text/html" : "application/json" });
+    res.end(page.html ?? JSON.stringify(page.json));
+  });
+  const port = await listen(server);
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const handler = createMcpRequestHandler({
+    autoRegister: false,
+    env: {},
+    peer: "watcher@host",
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+  });
+  try {
+    const result = await callTool(handler, "postbox_watch", args);
+    return { result, cursors, stderr: stderr.mock.calls.map((c) => c.arguments[0]).join("") };
+  } finally {
+    stderr.mock.restore();
+    await handler.shutdown();
+    await stop(server);
+  }
+}
+
+const HTML = "<html><body>gateway</body></html>";
+
+test("M2: an immediate HTML 408 backs off instead of starting a hot request loop", async (t) => {
+  const { result, cursors, stderr } = await watchPages(t, [{ status: 408, html: HTML }], {
+    artifact_id: "art-1",
+    since: 5,
+    timeout_ms: 600,
+  });
+  assert.ok(cursors.length <= 3, `expected at most 3 requests in 600 ms, saw ${cursors.length}`);
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(
+    toolData(result),
+    {
+      summary: "No matching Postbox event arrived before timeout (last_seq: 5).",
+      matched: false,
+      timeout: true,
+      last_seq: 5,
+    },
+  );
+  assert.match(stderr, /retrying in 500ms \(attempt #1\)/);
+});
+
+test("M2: malformed 408 and 200 pages keep the last confirmed cursor until a valid match", async (t) => {
+  const event = { seq: 13, kind: "form_answered", artifact_id: "art-1", via: "human", answers: { ok: true } };
+  const { result, cursors } = await watchPages(
+    t,
+    [
+      { status: 408, json: { matched: false, timeout: true, last_seq: 12 } },
+      { status: 408, json: { timeout: true, last_seq: "99", cursor_reset: true } },
+      { status: 200, json: { matched: true, event: { kind: "form_answered" } } },
+      { status: 200, json: { matched: true, event } },
+    ],
+    { artifact_id: "art-1", since: 5, timeout_ms: 5_000 },
+  );
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(toolData(result).event, event);
+  assert.deepEqual(cursors, ["5", "12", "12", "12"]);
+});
+
+test("M3: thread and artifact reply watches ask for replies only; peer and ask watches do not", async (t) => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/api/wait") {
+      seen.push(url.searchParams.get("replies_only"));
+      sendJson(res, 200, { matched: true, event: { seq: 9, kind: "thread_reply", thread_id: "thr-1", body: "ok" } });
+    } else if (url.pathname === "/api/artifacts") {
+      sendJson(res, 201, { artifact: { id: "art-1", thread_id: "thr-1" }, event_seq: 4 });
+    } else {
+      sendJson(res, 200, { event_seq: 5 });
+    }
+  });
+  const port = await listen(server);
+  const handler = createMcpRequestHandler({
+    autoRegister: false,
+    env: {},
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+  });
+  t.after(async () => {
+    await handler.shutdown();
+    await stop(server);
+  });
+  for (const target of [{ thread_id: "thr-1" }, { artifact_id: "art-1" }, { peer: "p@host" }, { ask_id: "ask-1" }]) {
+    const result = await callTool(handler, "postbox_watch", { ...target, since: 1, timeout_ms: 1_000 });
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+  }
+  const asked = await callTool(handler, "postbox_ask_human", {
+    title: "Go?",
+    fields: [{ type: "confirm", id: "go", label: "Go?" }],
+    wait: true,
+    timeout_ms: 1_000,
+  });
+  assert.equal(asked.isError, undefined, JSON.stringify(asked));
+  // A peer watch must still receive wake deliveries, which are state changes.
+  assert.deepEqual(seen, ["true", "true", null, null, "true"]);
+});
+
+test("M3: a read receipt and a state change do not end a thread reply watch on a real hub", async (t) => {
+  const bin = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-reply-watch-"));
+  const dataDir = path.join(root, "data");
+  const probe = http.createServer();
+  const port = await listen(probe);
+  await stop(probe);
+  const serverUrl = `http://127.0.0.1:${port}`;
+  const boot = spawnSync(bin, ["--data-dir", dataDir, "token", "bootstrap", "--principal", "owner", "--label", "t"], {
+    encoding: "utf8",
+  });
+  assert.equal(boot.status, 0, boot.stderr);
+  const ownerToken = JSON.parse(boot.stdout).token;
+  const hub = spawn(bin, ["serve", "--mode", "hub", "--addr", `127.0.0.1:${port}`, "--data-dir", dataDir], {
+    stdio: "ignore",
+  });
+  let handler = null;
+  t.after(async () => {
+    await handler?.shutdown();
+    const exited = once(hub, "exit");
+    if (hub.kill("SIGTERM")) await exited;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const api = async (token, method, route, body) => {
+    const res = await fetch(`${serverUrl}${route}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    assert.ok(res.ok, `${method} ${route}: HTTP ${res.status} ${await res.clone().text()}`);
+    return res.json();
+  };
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const up = await fetch(`${serverUrl}/healthz`).then((r) => r.ok, () => false);
+    if (up) break;
+    assert.ok(Date.now() < deadline, "test hub did not become healthy");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const { token } = await api(ownerToken, "POST", "/api/tokens", {
+    scope: "agent",
+    principal_id: "agent-server",
+    label: "watcher",
+  });
+  handler = createMcpRequestHandler({
+    env: {},
+    peer: "watcher@host",
+    homedir: root,
+    ensureConnection: () => ({ serverUrl, token }),
+  });
+
+  const posted = toolData(await callTool(handler, "postbox_post", { title: "Plan", body: "Please review." }));
+  const tid = posted.thread.id;
+  const { last_seq: since } = await api(ownerToken, "GET", `/api/events/replay?thread_id=${tid}&since=0`);
+  await api(ownerToken, "POST", `/api/threads/${tid}/read`, {});
+  const claimed = await callTool(handler, "postbox_claim", { thread_id: tid });
+  assert.equal(claimed.isError, undefined, JSON.stringify(claimed));
+  await api(ownerToken, "POST", `/api/threads/${tid}/messages`, { kind: "message", body: "Ship it." });
+
+  const kinds = (await api(ownerToken, "GET", `/api/events/replay?thread_id=${tid}&since=${since}`)).events.map((e) => e.kind);
+  assert.equal(kinds[0], "thread_read");
+  assert.ok(kinds.indexOf("thread_state_changed") < kinds.indexOf("thread_reply"), kinds.join());
+
+  const watched = toolData(await callTool(handler, "postbox_watch", { thread_id: tid, since, timeout_ms: 5_000 }));
+  assert.equal(watched.event.kind, "thread_reply");
+  assert.equal(watched.event.body, "Ship it.");
+});
+
+const REGISTER = "/api/peers/register";
+const HEARTBEAT = "/api/peers/heartbeat";
+
+/** A hub that emits each route after its reply; `replies[route](n)` overrides the n-th reply. */
+function fakeHub(replies = {}) {
+  const hub = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      hub.seen.push(req.url);
+      const [status, body] = replies[req.url]?.(hub.count(req.url)) ?? [200, { address: "idle@host", handle: "idle" }];
+      sendJson(res, status, body);
+      hub.emit(req.url);
+    });
+  });
+  hub.seen = [];
+  hub.count = (route) => hub.seen.filter((seen) => seen === route).length;
+  return hub;
+}
+
+async function waitFor(emitter, event) {
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(new Error(`no ${event} within 5 s`)), 5_000);
+  try {
+    return await once(emitter, event, { signal: late.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Create an MCP session and observe its reconnect timers and its warnings. */
+function idleSession(t, options) {
+  const signals = new EventEmitter();
+  const timers = [];
+  const warnings = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const maxDelay = options.reconnectMaxMs ?? 20;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    const timer = realSetTimeout(fn, ms, ...args);
+    if (ms <= maxDelay || ms === options.reconnectBaseMs) {
+      timers.push({ ms, timer });
+      signals.emit("reconnect timer");
+    }
+    return timer;
+  });
+  const cleared = t.mock.method(globalThis, "clearTimeout");
+  t.mock.method(process.stderr, "write", (line) => {
+    warnings.push(line);
+    signals.emit("warning");
+    return true;
+  });
+  const handler = createMcpRequestHandler({
+    env: {},
+    parentCmdlines: [],
+    peer: "idle@host",
+    heartbeatIntervalMs: 10,
+    reconnectBaseMs: 5,
+    reconnectMaxMs: 20,
+    ...options,
+  });
+  t.after(() => handler.shutdown());
+  const wasCleared = ({ timer }) => cleared.mock.calls.some((call) => call.arguments[0] === timer);
+  const initialize = () => handler({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  return { handler, initialize, signals, timers, warnings, wasCleared };
+}
+
+async function startHub(t, port = 0, replies = {}) {
+  const hub = fakeHub(replies);
+  t.after(() => stop(hub));
+  return { hub, port: await listen(hub, port) };
+}
+
+async function unusedPort() {
+  const probe = http.createServer();
+  const port = await listen(probe);
+  await stop(probe);
+  return port;
+}
+
+test("M4: an idle session registers again after a hub restart without a tool call", async (t) => {
+  const { hub, port } = await startHub(t);
+  const { handler, initialize } = idleSession(t, {
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+  });
+  await initialize();
+  await waitFor(hub, HEARTBEAT);
+  await stop(hub);
+  const deadline = Date.now() + 5_000;
+  while (handler.getSession().registered) {
+    assert.ok(Date.now() < deadline, "a heartbeat must notice the outage");
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  const { hub: restarted } = await startHub(t, port);
+  await waitFor(restarted, HEARTBEAT);
+  assert.equal(restarted.seen[0], REGISTER);
+  assert.equal(restarted.count(REGISTER), 1);
+  assert.equal(handler.getSession().registered, true);
+});
+
+test("M4: a failed first registration retries through a refused connection and a 503", async (t) => {
+  const port = await unusedPort();
+  const { initialize, signals, timers, warnings } = idleSession(t, {
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+  });
+  await initialize();
+  await waitFor(signals, "reconnect timer");
+  const { hub } = await startHub(t, port, {
+    [REGISTER]: (n) => (n === 1 ? [503, { error: "starting" }] : undefined),
+  });
+  await waitFor(hub, HEARTBEAT);
+  assert.equal(hub.count(REGISTER), 2);
+  assert.deepEqual(timers.slice(0, 2).map(({ ms }) => ms), [5, 10]);
+  assert.ok(timers.every(({ timer }) => !timer.hasRef()), "a reconnect timer must not keep the process alive");
+  assert.equal(warnings.length, 1, "one outage gives one warning");
+});
+
+test("M4: permanent errors are reported once and not retried", async (t) => {
+  const { hub, port } = await startHub(t, 0, { [REGISTER]: () => [403, { error: "read-only token" }] });
+  const causes = {
+    "HTTP 403": () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+    ERR_INVALID_URL: () => {
+      throw Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL" });
+    },
+  };
+  for (const [reason, ensureConnection] of Object.entries(causes)) {
+    await t.test(reason, async (t) => {
+      const { handler, initialize, signals, timers, warnings } = idleSession(t, { ensureConnection });
+      await initialize();
+      if (warnings.length === 0) await waitFor(signals, "warning");
+      assert.equal(handler.getSession().registration, "Failed");
+      await callTool(handler, "postbox_threads");
+      assert.equal(handler.getSession().registration, "Failed");
+      assert.equal(timers.length, 0);
+      assert.equal(warnings.length, 1);
+      assert.ok(warnings[0].endsWith(`: ${reason}\n`), warnings[0]);
+    });
+  }
+  assert.equal(hub.count(REGISTER), 2, "only initialize and the tool call may register");
+});
+
+test("M4: a tool call during backoff replaces the timer and registers once", async (t) => {
+  const port = await unusedPort();
+  const { handler, initialize, signals, timers, wasCleared } = idleSession(t, {
+    reconnectBaseMs: 60_000,
+    reconnectMaxMs: 60_000,
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+  });
+  await initialize();
+  await waitFor(signals, "reconnect timer");
+  const [pending] = timers.filter(({ ms }) => ms === 60_000);
+  const { hub } = await startHub(t, port);
+  await Promise.all([callTool(handler, "postbox_threads"), callTool(handler, "postbox_threads")]);
+  assert.equal(handler.getSession().registration, "Online");
+  assert.equal(hub.count(REGISTER), 1);
+  assert.ok(wasCleared(pending), "the reconnect timer must be cancelled");
+});
+
+test("M4: shutdown cancels a pending reconnect", async (t) => {
+  const port = await unusedPort();
+  const { handler, initialize, signals, timers, wasCleared } = idleSession(t, {
+    reconnectBaseMs: 60_000,
+    reconnectMaxMs: 60_000,
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
+  });
+  await initialize();
+  await waitFor(signals, "reconnect timer");
+  const [pending] = timers.filter(({ ms }) => ms === 60_000);
+  await handler.shutdown();
+  assert.ok(wasCleared(pending));
+  assert.equal(handler.getSession().registration, "Closed");
+});
+
+test("M4: an idle session does not start a stopped local daemon", async (t) => {
+  const { hub, port } = await startHub(t);
+  let resolved = 0;
+  const { initialize, signals, timers } = idleSession(t, {
+    ensureConnection: () => {
+      resolved += 1;
+      return { mode: "local", serverUrl: `http://127.0.0.1:${port}` };
+    },
+  });
+  await initialize();
+  await waitFor(hub, HEARTBEAT);
+  await stop(hub);
+  while (timers.length < 3) await waitFor(signals, "reconnect timer");
+  assert.equal(resolved, 1, "only a tool call may resolve, and so start, a local daemon");
+
+  const { hub: restarted } = await startHub(t, port);
+  await waitFor(restarted, HEARTBEAT);
+  assert.equal(resolved, 2);
+});
+
+test("M4: registration transitions stay in a closed set and backoff is capped", () => {
+  const { REGISTRATION_PHASES, createRegistrationState, transitionRegistrationState } = mcpServer;
+  const delays = { baseDelayMs: 5, maxDelayMs: 20 };
+  const events = [
+    { type: "ATTEMPT" },
+    { type: "REGISTERED" },
+    { type: "FORGOTTEN" },
+    { type: "ATTEMPT_FAILED", transient: true, ...delays },
+    { type: "ATTEMPT_FAILED", transient: false, ...delays },
+    { type: "CONNECTION_LOST", transient: true, ...delays },
+    { type: "CONNECTION_LOST", transient: false, ...delays },
+    { type: "SHUTDOWN" },
+    { type: "UNKNOWN" },
+  ];
+  const reached = new Map();
+  const queue = [createRegistrationState()];
+  while (queue.length > 0) {
+    const state = queue.pop();
+    const key = JSON.stringify(state);
+    if (reached.has(key) || state.failures > 8) continue;
+    reached.set(key, state);
+    assert.ok(REGISTRATION_PHASES.includes(state.phase), key);
+    assert.ok(Object.isFrozen(state));
+    assert.equal(Number.isFinite(state.delayMs), state.phase === "Backoff", key);
+    assert.ok((state.delayMs ?? 0) <= 20, key);
+    for (const event of events) {
+      const next = transitionRegistrationState(state, event);
+      if (state.phase === "Closed") assert.equal(next, state, "Closed is terminal");
+      if (next.phase === "Online" && state.phase !== "Online") {
+        assert.deepEqual([state.phase, event.type], ["Registering", "REGISTERED"]);
+      }
+      if (next.phase === "Registering" && next !== state) assert.equal(event.type, "ATTEMPT");
+      queue.push(next);
+    }
+  }
+  assert.deepEqual(new Set([...reached.values()].map((s) => s.phase)), new Set(REGISTRATION_PHASES));
+});
