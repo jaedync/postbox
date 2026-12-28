@@ -2015,16 +2015,21 @@ function rowLeaving(threadId, direction) {
 
 let commandsRunning = new Set();
 
-/** A second press while the same command runs on a thread does nothing. An update of the page waits for the command. */
+/**
+ * A second press while the same command runs on a thread does nothing, unless the reader opened the thread again:
+ * a newer visit has its own command. An update of the page waits for the command.
+ */
 async function runCommand(action, ids, send) {
   const running = commandsRunning;
-  const targets = [...new Set(ids || [])].filter(id => !running.has(`${action}:${id}`));
+  const visit = routeSeq;
+  const key = id => `${visit}:${action}:${id}`;
+  const targets = [...new Set(ids || [])].filter(id => !running.has(key(id)));
   if (targets.length === 0) return;
-  for (const id of targets) running.add(`${action}:${id}`);
+  for (const id of targets) running.add(key(id));
   try {
     await commandHold.run(() => send(targets));
   } finally {
-    for (const id of targets) running.delete(`${action}:${id}`);
+    for (const id of targets) running.delete(key(id));
   }
 }
 
