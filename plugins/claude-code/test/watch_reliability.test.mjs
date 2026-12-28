@@ -9,7 +9,7 @@ import path from "node:path";
 
 import * as mcpServer from "../mcp/server.mjs";
 
-const { createMcpRequestHandler } = mcpServer;
+const { createMcpRequestHandler, parseWaitPage } = mcpServer;
 
 function resolvePostboxBin() {
   if (process.env.POSTBOX_BIN && fs.existsSync(process.env.POSTBOX_BIN)) {
@@ -87,7 +87,7 @@ async function watchPages(t, pages, args) {
 
 const HTML = "<html><body>gateway</body></html>";
 
-test("M2: an immediate HTML 408 backs off instead of starting a hot request loop", async (t) => {
+test("an immediate HTML 408 backs off instead of starting a hot request loop", async (t) => {
   const { result, cursors, stderr } = await watchPages(t, [{ status: 408, html: HTML }], {
     artifact_id: "art-1",
     since: 5,
@@ -107,7 +107,7 @@ test("M2: an immediate HTML 408 backs off instead of starting a hot request loop
   assert.match(stderr, /retrying in 500ms \(attempt #1\)/);
 });
 
-test("M2: malformed 408 and 200 pages keep the last confirmed cursor until a valid match", async (t) => {
+test("malformed 408 and 200 pages keep the last confirmed cursor until a valid match", async (t) => {
   const event = { seq: 13, kind: "form_answered", artifact_id: "art-1", via: "human", answers: { ok: true } };
   const { result, cursors } = await watchPages(
     t,
@@ -124,7 +124,7 @@ test("M2: malformed 408 and 200 pages keep the last confirmed cursor until a val
   assert.deepEqual(cursors, ["5", "12", "12", "12"]);
 });
 
-test("M3: thread and artifact reply watches ask for replies only; peer and ask watches do not", async (t) => {
+test("thread and artifact reply watches ask for replies only; peer and ask watches do not", async (t) => {
   const seen = [];
   const server = http.createServer((req, res) => {
     req.resume();
@@ -163,7 +163,7 @@ test("M3: thread and artifact reply watches ask for replies only; peer and ask w
   assert.deepEqual(seen, ["true", "true", null, null, "true"]);
 });
 
-test("M3: a read receipt and a state change do not end a thread reply watch on a real hub", async (t) => {
+test("a read receipt and a state change do not end a thread reply watch on a real hub", async (t) => {
   const bin = resolvePostboxBin();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-reply-watch-"));
   const dataDir = path.join(root, "data");
@@ -309,7 +309,7 @@ async function unusedPort() {
   return port;
 }
 
-test("M4: an idle session registers again after a hub restart without a tool call", async (t) => {
+test("an idle session registers again after a hub restart without a tool call", async (t) => {
   const { hub, port } = await startHub(t);
   const { handler, initialize } = idleSession(t, {
     ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
@@ -330,7 +330,7 @@ test("M4: an idle session registers again after a hub restart without a tool cal
   assert.equal(handler.getSession().registered, true);
 });
 
-test("M4: a failed first registration retries through a refused connection and a 503", async (t) => {
+test("a failed first registration retries through a refused connection and a 503", async (t) => {
   const port = await unusedPort();
   const { initialize, signals, timers, warnings } = idleSession(t, {
     ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}` }),
@@ -347,7 +347,7 @@ test("M4: a failed first registration retries through a refused connection and a
   assert.equal(warnings.length, 1, "one outage gives one warning");
 });
 
-test("M4: permanent errors are reported once and not retried", async (t) => {
+test("permanent errors are reported once and not retried", async (t) => {
   const { hub, port } = await startHub(t, 0, { [REGISTER]: () => [403, { error: "read-only token" }] });
   const causes = {
     "HTTP 403": () => ({ serverUrl: `http://127.0.0.1:${port}` }),
@@ -371,7 +371,7 @@ test("M4: permanent errors are reported once and not retried", async (t) => {
   assert.equal(hub.count(REGISTER), 2, "only initialize and the tool call may register");
 });
 
-test("M4: a tool call during backoff replaces the timer and registers once", async (t) => {
+test("a tool call during backoff replaces the timer and registers once", async (t) => {
   const port = await unusedPort();
   const { handler, initialize, signals, timers, wasCleared } = idleSession(t, {
     reconnectBaseMs: 60_000,
@@ -388,7 +388,7 @@ test("M4: a tool call during backoff replaces the timer and registers once", asy
   assert.ok(wasCleared(pending), "the reconnect timer must be cancelled");
 });
 
-test("M4: shutdown cancels a pending reconnect", async (t) => {
+test("shutdown cancels a pending reconnect", async (t) => {
   const port = await unusedPort();
   const { handler, initialize, signals, timers, wasCleared } = idleSession(t, {
     reconnectBaseMs: 60_000,
@@ -403,7 +403,7 @@ test("M4: shutdown cancels a pending reconnect", async (t) => {
   assert.equal(handler.getSession().registration, "Closed");
 });
 
-test("M4: an idle session does not start a stopped local daemon", async (t) => {
+test("an idle session does not start a stopped local daemon", async (t) => {
   const { hub, port } = await startHub(t);
   let resolved = 0;
   const { initialize, signals, timers } = idleSession(t, {
@@ -423,7 +423,7 @@ test("M4: an idle session does not start a stopped local daemon", async (t) => {
   assert.equal(resolved, 2);
 });
 
-test("M4: registration transitions stay in a closed set and backoff is capped", () => {
+test("registration transitions stay in a closed set and backoff is capped", () => {
   const { REGISTRATION_PHASES, createRegistrationState, transitionRegistrationState } = mcpServer;
   const delays = { baseDelayMs: 5, maxDelayMs: 20 };
   const events = [
@@ -459,4 +459,17 @@ test("M4: registration transitions stay in a closed set and backoff is capped", 
     }
   }
   assert.deepEqual(new Set([...reached.values()].map((s) => s.phase)), new Set(REGISTRATION_PHASES));
+});
+
+test("a wait page needs a match with an event number above zero, or a timeout with a cursor", () => {
+  assert.deepEqual(parseWaitPage(200, { matched: true, event: { seq: 1 } }), { type: "MATCH", event: { seq: 1 } });
+  assert.deepEqual(parseWaitPage(408, { timeout: true, last_seq: 0 }), { type: "SLICE_TIMEOUT", lastSeq: 0, cursorReset: false });
+  for (const [status, page] of [
+    [200, { matched: true, event: { seq: 0 } }],
+    [200, { matched: false, event: { seq: 4 } }],
+    [200, { event: { seq: 4 } }],
+    [200, null],
+    [408, { last_seq: 4 }],
+    [408, { timeout: true, last_seq: -1 }],
+  ]) assert.throws(() => parseWaitPage(status, page), { code: "ERR_INVALID_WAIT_PAGE" }, JSON.stringify(page));
 });

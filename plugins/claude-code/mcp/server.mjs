@@ -179,7 +179,7 @@ const isSafeSeq = (value) => Number.isSafeInteger(value) && value >= 0;
  * with the same status and a different body; that page throws a transient error.
  */
 export function parseWaitPage(status, data) {
-  if (status === 200 && data?.matched === true && isSafeSeq(data.event?.seq)) {
+  if (status === 200 && data?.matched === true && isSafeSeq(data.event?.seq) && data.event.seq > 0) {
     return { type: "MATCH", event: data.event };
   }
   if (status === 408 && data?.timeout === true && isSafeSeq(data.last_seq)) {
