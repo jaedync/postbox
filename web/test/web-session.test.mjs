@@ -171,6 +171,49 @@ test("a 401 that a newer request contradicts asks the list, and the list decides
   }
 });
 
+test("a check that began before a sign-in decides nothing after it", async () => {
+  const hub = heldHub();
+  const contradicted = async () => {
+    const early = outcome(hub.api.sendCommand("t-1", "snooze"));
+    const later = outcome(hub.api.getMe());
+    await hub.take("/api/me").answer(200, {});
+    assert.equal(await later, "ok");
+    await hub.take("/api/threads/t-1/command").answer(401);
+    return early;
+  };
+  const old = contradicted();
+  await tick();
+  await tick();
+  const slowCheck = hub.take("/api/threads");
+  hub.api.beginSession();
+  const fresh = contradicted();
+  await tick();
+  await tick();
+  const check = hub.held.find((request) => request.url === "/api/threads");
+  assert.ok(check, "the new sign-in has a check of its own");
+  await slowCheck.answer(401);
+  assert.equal(hub.ended.length, 0);
+  await hub.take("/api/threads").answer(401);
+  assert.equal((await fresh).sessionEnded, true);
+  assert.equal(hub.ended.length, 1);
+  await old;
+});
+
+test("a command that gets no answer ends after a time limit", async () => {
+  const limits = [];
+  const timeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => { limits.push(ms); return AbortSignal.abort(new DOMException("late", "TimeoutError")); };
+  try {
+    const api = createApiClient({ fetchImpl: async (url, { signal } = {}) => { signal?.throwIfAborted(); return json(200); } });
+    for (const call of [() => api.sendCommand("t-1", "snooze"), () => api.trashThread("t-1"), () => api.restoreThread("t-1"), () => api.purgeThread("t-1")]) {
+      assert.match((await outcome(call())).message, /did not answer|no answer|connection/i);
+    }
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+  assert.deepEqual(limits, [60_000, 60_000, 60_000, 60_000]);
+});
+
 test("a list or a ticket that the hub forbids needs another sign-in, and a forbidden command does not", async () => {
   const hub = heldHub();
   const command = outcome(hub.api.sendCommand("t-1", "snooze"));

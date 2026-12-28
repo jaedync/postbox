@@ -12,8 +12,8 @@ export const RELOAD_GUARD_STORAGE_KEY = "postbox.ui_reload_guard.v1";
 export const RELOAD_TARGET_STORAGE_KEY = "postbox.reload_target.v1";
 export const RELOAD_GUARD_COOLDOWN_MS = 30_000;
 export const VISIBILITY_CHECK_MIN_INTERVAL_MS = 15_000;
-// The time to press Undo before an update reloads the page.
-export const UNDO_GRACE_MS = 10_000;
+// The time to read an error or to press Undo before an update reloads the page.
+export const RESULT_GRACE_MS = 10_000;
 
 const VALID_VERSION_RE = /^[a-zA-Z0-9._-]{6,64}$/;
 
@@ -140,7 +140,7 @@ export function transitionUpdate(update, event) {
   }
 }
 
-/** What keeps a reload away from the reader's commands: Free, Running (a count) or Undo (its button shows). */
+/** What keeps a reload away from the reader's commands: Free, Running (a count) or Result (an error or Undo shows). */
 export function transitionHold(hold, event) {
   switch (event.type) {
     case "BEGIN":
@@ -148,9 +148,9 @@ export function transitionHold(hold, event) {
     case "SETTLED":
       if (hold.tag !== "Running") return hold;
       if (hold.count > 1) return { tag: "Running", count: hold.count - 1 };
-      return { tag: event.undo ? "Undo" : "Free" };
+      return { tag: event.result ? "Result" : "Free" };
     case "EXPIRED":
-      return hold.tag === "Undo" ? { tag: "Free" } : hold;
+      return hold.tag === "Result" ? { tag: "Free" } : hold;
     default:
       throw new Error(`Unknown hold event: ${event.type}`);
   }
@@ -158,9 +158,9 @@ export function transitionHold(hold, event) {
 
 /** A reload between two requests of a command drops the rest of it, so an update waits for `run`. */
 export function createCommandHold({
-  offersUndo = () => false,
+  showsResult = () => false,
   onFree = () => {},
-  graceMs = UNDO_GRACE_MS,
+  graceMs = RESULT_GRACE_MS,
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimer = (id) => globalThis.clearTimeout(id),
 } = {}) {
@@ -172,7 +172,7 @@ export function createCommandHold({
     if (hold === before) return;
     if (timer !== null) clearTimer(timer);
     timer = null;
-    if (hold.tag === "Undo") {
+    if (hold.tag === "Result") {
       timer = setTimer(() => {
         timer = null;
         move({ type: "EXPIRED" });
@@ -181,13 +181,14 @@ export function createCommandHold({
     if (hold.tag === "Free") onFree();
   }
   return {
-    isHeld: () => hold.tag !== "Free",
+    // A result that the reader dismissed needs no more time.
+    isHeld: () => hold.tag === "Running" || (hold.tag === "Result" && showsResult()),
     async run(work) {
       move({ type: "BEGIN" });
       try {
         return await work();
       } finally {
-        move({ type: "SETTLED", undo: offersUndo() });
+        move({ type: "SETTLED", result: showsResult() });
       }
     },
   };
@@ -222,11 +223,14 @@ export function createUiVersionController({
     clearReloadGuard(storage);
   }
 
-  /** One notice for each version. A second one could replace a later notice, such as Undo. */
+  /**
+   * One notice for each version. A second one could replace a later notice, such as Undo.
+   * `onUpdatePending` returns false when the page cannot show the notice now: a later answer of the hub asks again.
+   */
   function announce(version, info) {
     if (noticed.has(version)) return;
     noticed.add(version);
-    onUpdatePending?.(version, info);
+    if (onUpdatePending?.(version, info) === false) noticed.delete(version);
   }
 
   function performReload(targetVersion, { manual = false } = {}) {
@@ -257,7 +261,7 @@ export function createUiVersionController({
     if (update.tag === "Current") return { action: "up_to_date" };
     const { version } = update;
     if (update.tag === "Reloading") return { action: "reloading", version };
-    // This wait ends by itself after a moment, so it needs no notice.
+    // A command has a time limit, so this wait ends by itself and needs no notice.
     if (isBusy()) return { action: "deferred", reason: "command_running", version };
     const { reason } = shouldAllowAutoReload({
       bootedVersion: cleanBooted,

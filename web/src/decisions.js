@@ -47,12 +47,13 @@ function requestClosed(id, draft, { threads, trashedThreads, view, listLoaded })
   const threadId = draft.threadId ?? row?.id;
   if (!listLoaded || threadId == null || (view.tag === 'Artifact' && view.id === id)) return false;
   if (topicGone(threadId, { threads, trashedThreads, listLoaded })) return true;
-  if (row.artifact_id && row.artifact_id !== id) return true;
+  // A report in the topic takes the place of an answered form in the list, and the hub still takes a changed answer.
+  if (row.artifact_id && row.artifact_id !== id) return row.artifact_kind === 'form';
   if (row.record?.approval?.pending) return false;
-  if (row.record?.state?.phase === 'settled') return true;
-  // A person can change an answer that they sent. Another answer after that start closes the change.
   const sent = ['sent', 'delivered', 'picked_up'].includes(deliveryFor(row)?.stage);
-  return sent && !row.artifact?.editing && row.artifact_server_rev !== draft.version;
+  // A person can change an answer that they sent, until another answer comes in.
+  if (sent && (row.artifact?.editing || row.artifact_server_rev === draft.version)) return false;
+  return sent || row.record?.state?.phase === 'settled';
 }
 
 function topicGone(id, { threads, trashedThreads, listLoaded }) {

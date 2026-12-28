@@ -25,6 +25,8 @@ const SSE_EVENT_NAMES = [
 ];
 
 const LAN_SESSION_TIMEOUT_MS = 10_000;
+// An update of the page and the next press on the same button wait for a command.
+const COMMAND_TIMEOUT_MS = 60_000;
 
 /**
  * The sign-in of this page. SigningIn: the page has credentials, and no answer proved them yet. SignedIn: the hub
@@ -1742,12 +1744,17 @@ export function createApiClient({
 
   /** The list decides if the session ended. No answer decides nothing, and the next request asks again. */
   function checkWithList() {
-    listCheck ??= requestJson("/api/threads", {}, { decides: true })
+    const { epoch } = session;
+    // A check that began before this sign-in says nothing about it.
+    if (listCheck?.epoch === epoch) return listCheck.answer;
+    const check = { epoch };
+    check.answer = requestJson("/api/threads", {}, { decides: true })
       .catch((err) => {
         if (!err?.sessionEnded) console.warn("Could not check the session.", err?.status || err?.name);
       })
-      .finally(() => { listCheck = null; });
-    return listCheck;
+      .finally(() => { if (listCheck === check) listCheck = null; });
+    listCheck = check;
+    return check.answer;
   }
 
   /**
@@ -1849,6 +1856,14 @@ export function createApiClient({
     return readJson(res);
   }
 
+  function requestCommand(path, method, body) {
+    return requestJson(path, {
+      method,
+      signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS),
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  }
+
   /** In these requests a 401 can also mean a wrong password, so it does not ask for a LAN session. */
   async function requestAuthJson(path, body) {
     const res = await doFetch(`${baseUrl}${path}`, {
@@ -1931,21 +1946,13 @@ export function createApiClient({
       }
     },
     async trashThread(threadId) {
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/trash`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/trash`, "POST", {});
     },
     async restoreThread(threadId) {
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/restore`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/restore`, "POST", {});
     },
     async purgeThread(threadId) {
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}?now=1`, {
-        method: "DELETE",
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}?now=1`, "DELETE");
     },
     async getArtifactRevisions(artifactId) {
       try {
@@ -2047,10 +2054,7 @@ export function createApiClient({
         action === "snooze"
           ? { action: "snooze", wake_at: Math.floor(Date.now() / 1000) + 3600 }
           : { action };
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/command`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/command`, "POST", body);
     },
     listProfilePhotos() {
       return requestJson('/api/profile-photos', { redirect: 'error' });

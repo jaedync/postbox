@@ -97,7 +97,12 @@ async function openHub(profile) {
     await page.evaluate(() => { location.hash = '#/settings'; });
     await page.locator('#settings-signout-btn').waitFor();
   };
-  hub.shot = (name) => (shots ? page.screenshot({ path: join(shots, `${profile.replaceAll(' ', '-')}-${name}.png`) }) : null);
+  hub.shot = async (name) => {
+    if (!shots) return;
+    // A notice or a screen that still moves in is not what the reader sees.
+    await page.waitForTimeout(500);
+    await page.screenshot({ path: join(shots, `${profile.replaceAll(' ', '-')}-${name}.png`) });
+  };
   return hub;
 }
 
@@ -269,6 +274,46 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     }
     assert.match(await hub.notice.innerText(), /Moved to Trash\.[\s\S]*Undo/);
     assert.ok(await hub.sameDocument(), 'the draft can still be sent');
+  });
+
+  scenario('the error of a command stays, and the notice of an update waits for it', async (hub) => {
+    const { page } = hub;
+    await hub.openTopic('ask');
+    await page.locator('.postbox-form textarea').first().fill('Not sent yet');
+    await hub.openTopic('review-2');
+    hub.answers.set('/api/threads/review-2/trash', async () => {
+      // Another answer names the new version while the command runs.
+      hub.version = NEWER;
+      const read = page.waitForResponse('**/api/activity');
+      hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+      await read;
+      return json(500, { error: 'disk full' });
+    });
+    await page.locator('.thread-trash-btn').tap();
+    await hub.notice.getByText('disk full').waitFor();
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await page.waitForResponse('**/api/activity');
+    await page.waitForTimeout(300);
+    assert.match(await hub.notice.innerText(), /disk full/);
+    await hub.notice.getByRole('button', { name: 'Dismiss' }).tap();
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await hub.notice.getByText('A newer Postbox UI is ready.').waitFor();
+  });
+
+  scenario('a new token stops a bulk Trash, and the notice says what did not change', async (hub) => {
+    const { page } = hub;
+    const slow = Promise.withResolvers();
+    hub.answers.set('/api/threads/review-3/trash', async () => { await slow.promise; return null; });
+    await hub.select('review-2', 'review-3', 'review-4');
+    await hub.bulk('Trash');
+    await hub.settings();
+    await page.getByLabel('Bearer token').fill('another-token');
+    await page.locator('.token-form').getByRole('button', { name: 'Save' }).tap();
+    await hub.notice.getByText('Token saved.').waitFor();
+    slow.resolve();
+    await hub.notice.getByText('Moved 2 threads to Trash. 1 did not change: The sign-in changed.').waitFor();
+    assert.ok(await hub.notice.getByRole('button', { name: 'Undo' }).isVisible());
+    assert.equal(hub.sentTo('/trash').length, 2);
   });
 
   scenario('a draft of a request that closed on another device does not hold the update', async (hub) => {

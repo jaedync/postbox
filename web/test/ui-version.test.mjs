@@ -6,7 +6,7 @@ import {
   RELOAD_TARGET_STORAGE_KEY,
   UI_VERSION_HEADER,
   UI_VERSION_PLACEHOLDER,
-  UNDO_GRACE_MS,
+  RESULT_GRACE_MS,
   createCommandHold,
   createUiVersionController,
   isValidUiVersion,
@@ -219,6 +219,20 @@ test('an update that waits for a draft gives one notice for each version', () =>
   assert.equal(page.reloads, 0);
 });
 
+test('a notice that the page refuses for now comes at a later answer', () => {
+  let refuses = true;
+  const asked = [];
+  const page = updates({ onUpdatePending: (version) => { asked.push(version); return !refuses; } });
+  page.draft = true;
+  page.controller.observeServerVersion(NEWER);
+  page.controller.observeServerVersion(NEWER);
+  refuses = false;
+  page.controller.observeServerVersion(NEWER);
+  assert.equal(asked.length, 3);
+  page.controller.observeServerVersion(NEWER);
+  assert.equal(asked.length, 3);
+});
+
 test('a running command holds the update without a notice, and the update goes on after it', () => {
   const page = updates();
   page.busy = true;
@@ -256,9 +270,9 @@ test('the update machine has three states and leaves Reloading only after a fail
 
 /** A hold with a clock that the test moves. */
 function holdWith() {
-  const page = { undo: false, freed: 0, timers: new Map(), last: 0 };
+  const page = { result: false, freed: 0, timers: new Map(), last: 0 };
   page.hold = createCommandHold({
-    offersUndo: () => page.undo, onFree: () => { page.freed += 1; },
+    showsResult: () => page.result, onFree: () => { page.freed += 1; },
     setTimer: (fn, ms) => { page.timers.set(++page.last, { fn, ms }); return page.last; },
     clearTimer: (id) => page.timers.delete(id),
   });
@@ -279,17 +293,20 @@ test('the hold ends after the last command, also when a command fails', async ()
   assert.deepEqual([page.hold.isHeld(), page.freed], [false, 1]);
 });
 
-test('an offered Undo keeps the hold for a short time, and the Undo command takes it over', async () => {
+test('a result with Undo or an error keeps the hold for a short time, and the next command takes it over', async () => {
   const page = holdWith();
-  page.undo = true;
+  page.result = true;
   await page.hold.run(async () => {});
   assert.equal(page.hold.isHeld(), true);
-  assert.deepEqual([...page.timers.values()].map((timer) => timer.ms), [UNDO_GRACE_MS]);
+  assert.deepEqual([...page.timers.values()].map((timer) => timer.ms), [RESULT_GRACE_MS]);
+  page.result = false;
+  assert.equal(page.hold.isHeld(), false, 'the reader dismissed the result');
+  page.result = true;
   page.expire();
   assert.deepEqual([page.hold.isHeld(), page.freed], [false, 1]);
 
   await page.hold.run(async () => {});
-  await page.hold.run(async () => { page.undo = false; });
+  await page.hold.run(async () => { page.result = false; });
   assert.deepEqual([page.hold.isHeld(), page.freed, page.timers.size], [false, 2, 0]);
 });
 
@@ -313,7 +330,7 @@ test('in each order of answers, commands and drafts, a reload never cuts a comma
       const kind = next(8);
       if (kind < 3) controller.observeServerVersion([BOOTED, NEWER, NEWEST][next(3)]);
       else if (kind === 3) { const work = Promise.withResolvers(); running.push({ work, done: page.hold.run(() => work.promise) }); }
-      else if (kind === 4 && running.length) { const [{ work, done }] = running.splice(next(running.length), 1); page.undo = next(2) === 1; work.resolve(); await done; }
+      else if (kind === 4 && running.length) { const [{ work, done }] = running.splice(next(running.length), 1); page.result = next(2) === 1; work.resolve(); await done; }
       else if (kind === 5) { draft = !draft; if (!draft) controller.flushPendingIfIdle(); }
       else if (kind === 6 && page.timers.size) page.expire();
       else if (kind === 7) controller.cancelReload();

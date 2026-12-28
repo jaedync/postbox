@@ -305,8 +305,11 @@ const demoMode = params.get("demo") === "1";
 const forumDelivery = demoMode ? null : createForumDelivery();
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
+/** An error, or the button that takes a Trash back: neither a reload nor the notice of an update may take it away. */
+const showsResult = () => state.notice.tag === "Error" || state.notice.undo?.kind === "restore_threads";
+
 const commandHold = createCommandHold({
-  offersUndo: () => state.notice.undo?.kind === "restore_threads",
+  showsResult,
   onFree: () => uiVersion.flushPendingIfIdle(),
 });
 
@@ -340,11 +343,13 @@ const uiVersion = createUiVersionController({
     window.location.reload();
   },
   onUpdatePending: () => {
+    if (showsResult()) return false;
     dispatch({
       type: "NOTICE_INFO",
       text: "A newer Postbox UI is ready.",
       undo: { kind: "reload_ui" },
     });
+    return true;
   },
 });
 
@@ -2026,6 +2031,19 @@ const runTrashThreads = (ids) => runCommand("trash", ids, trashThreads);
 const runRestoreThreads = (ids) => runCommand("restore", ids, restoreThreads);
 const runPurgeThread = (id) => runCommand("purge", [id], () => purgeThread(id));
 
+/**
+ * The sign-in that a command belongs to. After a sign-out (`left`) its result is not for this page. A new token
+ * also stops the rest of the command (`stopped`), but the same reader then sees what changed and what did not.
+ */
+function commandSession() {
+  const signedIn = api.trackSession();
+  const running = commandsRunning;
+  return {
+    left: () => running !== commandsRunning,
+    stopped: () => (signedIn() ? null : new Error("The sign-in changed.")),
+  };
+}
+
 async function sendThreadCommand(threadId, action) {
   // The prediction includes the return to the list after a snooze in the open thread.
   const closes = state.view.tag === 'Thread' && state.view.id === threadId;
@@ -2034,7 +2052,7 @@ async function sendThreadCommand(threadId, action) {
       ...(closes ? [{ type: 'CLOSE_OR_BACK' }] : [])]) : null;
   const visit = readerActing(threadId, action === 'snooze' ? 'snooze' : null);
   const route = routeSeq;
-  const signedIn = api.trackSession();
+  const session = commandSession();
   const row = action === 'snooze' ? rowLeaving(threadId, 'right') : null;
   try {
     let res;
@@ -2047,7 +2065,7 @@ async function sendThreadCommand(threadId, action) {
     }
     readerActed(threadId, true, visit);
     await row?.left();
-    if (!signedIn()) return;
+    if (session.left()) return;
     const nextState =
       res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
     dispatch({
@@ -2077,7 +2095,7 @@ async function sendThreadCommand(threadId, action) {
 
 async function sendBulkCommand(targets, action) {
   const route = routeSeq;
-  const signedIn = api.trackSession();
+  const session = commandSession();
   let okCount = 0;
   let lastError = null;
   const tokens = new Map(action === 'snooze' ? targets.map(id =>
@@ -2085,14 +2103,16 @@ async function sendBulkCommand(targets, action) {
   const visits = new Map(targets.map(id => [id, readerActing(id, action === 'snooze' ? 'snooze' : null)]));
   for (const id of targets) {
     // The rest must not run for the next person who signs in.
-    if (!signedIn()) {
+    const stopped = session.stopped();
+    if (stopped) {
       readerActed(id, false, visits.get(id));
+      lastError ??= stopped;
       continue;
     }
     try {
       const res = await api.sendCommand(id, action);
       readerActed(id, true, visits.get(id));
-      if (!signedIn()) continue;
+      if (session.left()) continue;
       const nextState =
         res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
       dispatch({
@@ -2110,7 +2130,7 @@ async function sendBulkCommand(targets, action) {
       lastError = err;
     }
   }
-  if (!signedIn()) return;
+  if (session.left()) return;
   dispatch({ type: "BULK_CLEAR" });
   if (lastError && okCount === 0) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
@@ -2128,13 +2148,15 @@ async function trashThreads(targets) {
   const tokens = new Map(targets.map(id => [id, advanceToken(state, id, { type: 'THREAD_TRASHED', id })]));
   const visits = new Map(targets.map(id => [id, readerActing(id, 'trash')]));
   const route = routeSeq;
-  const signedIn = api.trackSession();
+  const session = commandSession();
   const trashedIds = [];
   let lastError = null;
 
   for (const id of targets) {
-    if (!signedIn()) {
+    const stopped = session.stopped();
+    if (stopped) {
       readerActed(id, false, visits.get(id));
+      lastError ??= stopped;
       continue;
     }
     const row = targets.length === 1 ? rowLeaving(id, 'left') : null;
@@ -2149,7 +2171,7 @@ async function trashThreads(targets) {
       }
       readerActed(id, true, visits.get(id));
       await row?.left();
-      if (!signedIn()) continue;
+      if (session.left()) continue;
       dispatch({
         type: "THREAD_TRASHED",
         id,
@@ -2166,7 +2188,7 @@ async function trashThreads(targets) {
     }
   }
 
-  if (!signedIn()) return;
+  if (session.left()) return;
   dispatch({ type: "BULK_CLEAR" });
   if (trashedIds.length === 0 && lastError) {
     // "Post unavailable" explains a rejected Trash of a lost post better than its error.
@@ -2184,19 +2206,21 @@ async function trashThreads(targets) {
 }
 
 async function restoreThreads(targets) {
-  const signedIn = api.trackSession();
+  const session = commandSession();
   let okCount = 0;
   let lastError = null;
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
   for (const id of targets) {
-    if (!signedIn()) {
+    const stopped = session.stopped();
+    if (stopped) {
       readerActed(id, false, visits.get(id));
+      lastError ??= stopped;
       continue;
     }
     try {
       await api.restoreThread(id);
       readerActed(id, true, visits.get(id));
-      if (!signedIn()) continue;
+      if (session.left()) continue;
       dispatch({ type: "THREAD_RESTORED", id });
       okCount += 1;
     } catch (err) {
@@ -2204,7 +2228,7 @@ async function restoreThreads(targets) {
       lastError = err;
     }
   }
-  if (!signedIn()) return;
+  if (session.left()) return;
   if (okCount === 0 && lastError) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Restore failed." });
   } else if (okCount > 0) {
@@ -2220,7 +2244,7 @@ async function purgeThread(id) {
   const token = advanceToken(state, id, { type: 'THREAD_PURGED', id });
   const visit = readerActing(id, 'trash');
   const route = routeSeq;
-  const signedIn = api.trackSession();
+  const session = commandSession();
   try {
     try {
       await api.purgeThread(id);
@@ -2229,7 +2253,7 @@ async function purgeThread(id) {
       throw err;
     }
     readerActed(id, true, visit);
-    if (!signedIn()) return;
+    if (session.left()) return;
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id, keepVisit: route !== routeSeq });
     readerAdvanced(token, route);

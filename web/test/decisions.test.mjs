@@ -359,6 +359,8 @@ test('a draft holds an update while its request can still take the answer', () =
     ['a snoozed request', asked({ record: { state: { phase: 'snoozed' }, approval: { pending: true } } })],
     ['a new question on the same form after an answer', asked({ artifact_server_rev: 7, artifact_rev: 4 })],
     ['a change of the reader to their own sent answer', asked({ ...answered, artifact_server_rev: 5, delivery: { stage: 'sent', artifact_id: 'a' } })],
+    ['a change of a sent answer after the topic closed', asked({ ...answered, record: { state: { phase: 'settled' } }, artifact_server_rev: 5, delivery: { stage: 'picked_up', artifact_id: 'a' } })],
+    ['a change of a sent answer after an agent posted a report', asked({ ...answered, artifact_id: 'b', artifact_kind: 'markdown', delivery: null })],
     ['an answer that the reader changes in the thread', asked({ ...answered, artifact: { id: 'a', editing: true }, delivery: { stage: 'delivered', artifact_id: 'a' } })],
   ];
   for (const [name, row] of open) assert.equal(hasDrafts(workspace(row)), true, name);
@@ -380,7 +382,7 @@ test('a draft of a closed request does not hold an update, and stays for the rea
     ['settled', workspace(asked({ record: { state: { phase: 'settled' }, approval: { pending: false } } }))],
     ['deleted', workspace(null)],
     ['in the Trash', workspace(asked(), { threads: [], trashedThreads: [asked({ trashed_at: 1 })] })],
-    ['replaced by another request', workspace(asked({ artifact_id: 'b', delivery: { stage: 'waiting_human', artifact_id: 'b' } }))],
+    ['replaced by another request', workspace(asked({ artifact_id: 'b', artifact_kind: 'form', delivery: { stage: 'waiting_human', artifact_id: 'b' } }))],
   ];
   for (const [name, now] of closed) assert.equal(hasDrafts(now), false, name);
   assert.equal(hasDrafts(), true, 'the text itself is not dropped');
