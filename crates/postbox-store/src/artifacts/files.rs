@@ -385,6 +385,44 @@ impl Store {
         Ok(())
     }
 
+    /// Verify that `principal` may set the poster of a live `(artifact_id, rev)` (M7).
+    /// Call before writing poster bytes to the blob store so rejected callers leave no orphan blobs.
+    pub fn authorize_poster_target(
+        &self,
+        artifact_id: &str,
+        rev: Option<u64>,
+        principal: &Principal,
+    ) -> Result<u64, ArtifactStoreError> {
+        let (author, via) = principal_identity(principal)?;
+        let (owner, owner_via, current) = self
+            .conn
+            .query_row(
+                "SELECT author, via, current_rev FROM artifacts WHERE id = ?1 AND trashed_at IS NULL",
+                [artifact_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))?;
+        if !matches!(principal, Principal::Human { .. }) && (owner != author || owner_via != via) {
+            return Err(ArtifactStoreError::Forbidden(
+                "only the artifact author or a human may set its poster".into(),
+            ));
+        }
+        let rev = rev.unwrap_or(current);
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM artifact_revisions WHERE artifact_id = ?1 AND rev = ?2)",
+            params![artifact_id, rev],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(ArtifactStoreError::TargetNotFound(
+                format!("rev {rev}"),
+                artifact_id.into(),
+            ));
+        }
+        Ok(rev)
+    }
+
     /// Set the poster of one live revision. Only its author or a human can do this.
     /// Returns the revision and the linked thread.
     pub fn set_poster(

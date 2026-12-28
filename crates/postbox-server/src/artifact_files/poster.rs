@@ -32,12 +32,38 @@ async fn put_poster(
     body: Body,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = auth_principal(&state, &headers)?;
+    // M7: Verify artifact existence, revision existence, and ownership before reading or storing
+    // poster bytes so unauthorized callers cannot leave orphan blobs in the blob store.
+    {
+        let id_check = id.clone();
+        let rev_check = query.rev;
+        let principal_check = principal.clone();
+        state
+            .run_read(
+                |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                move |store| {
+                    store
+                        .authorize_poster_target(&id_check, rev_check, &principal_check)
+                        .map_err(map_artifact_err)
+                },
+            )
+            .await?;
+    }
     let bytes = axum::body::to_bytes(body, MAX_POSTER_BYTES).await.map_err(|_| {
         err_json(StatusCode::PAYLOAD_TOO_LARGE, "a poster can have at most 4 MB; send a smaller image")
     })?;
     let mime = poster_mime(&bytes).ok_or_else(|| {
         err_json(StatusCode::UNSUPPORTED_MEDIA_TYPE, "a poster must be a PNG, JPEG or WebP image")
     })?;
+    // M7: Strip APP1/EXIF/GPS/XMP metadata from JPEG posters fail-closed before storing bytes.
+    let bytes = if mime == "image/jpeg" {
+        let stripped = postbox_artifacts::exif::strip_jpeg_exif(&bytes).map_err(|e| {
+            err_json(StatusCode::BAD_REQUEST, format!("invalid JPEG poster: {e}"))
+        })?;
+        axum::body::Bytes::from(stripped)
+    } else {
+        bytes
+    };
     let (sha256, size) = store_bytes(&state, bytes).await?;
     let poster = BundleFile { path: POSTER_PATH.into(), sha256, size, mime: mime.into() };
     let (rev, thread_id, view) = {

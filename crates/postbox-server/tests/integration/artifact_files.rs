@@ -438,7 +438,7 @@ async fn posters_belong_to_the_author_or_a_human() {
     assert!(poster.starts_with(&format!("{}~poster", base(&created))));
     let reply = hub.open(&poster, &[]).await;
     assert_eq!((reply.header("content-type"), reply.bytes.as_slice()), ("image/png", png.as_slice()));
-    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
     let second = hub.api("PUT", &uri, &hub.human, jpeg.to_vec()).await.json();
     assert_ne!(second["poster_url"], json!(poster));
     let got = hub.api("GET", &format!("/api/artifacts/{}", id(&created)), &hub.human, "").await.json();
@@ -582,4 +582,446 @@ async fn a_real_unzip_restores_every_file_of_the_download() {
     assert_eq!(reply.header("content-disposition"), "attachment; filename=\"m_.glb\"; filename*=UTF-8''m%C3%BC.glb");
     let query = hub.open(&format!("{}m%C3%BC.glb?download=1", base(&one)), &[]).await;
     assert_eq!(query.header("content-disposition"), reply.header("content-disposition"));
+}
+
+#[tokio::test]
+async fn h2_binary_alias_cannot_mask_text_typed_path_nul_scan() {
+    let hub = Hub::new();
+
+    // Shared blob with NUL byte + secret assignment: listing `a.bin` before `index.html`
+    // must still scan under text-typed rules (PB-B06) and refuse with secret_detected.
+    let secret_blob = b"prefix\0\ndb_password = \"Sup3rS3cretValue99\"\n";
+    let secret_sha = hub.upload(secret_blob).await;
+    let body = json!({
+        "kind": "files",
+        "title": "Masked Secret",
+        "private": false,
+        "files": [
+            { "path": "a.bin", "sha256": secret_sha },
+            { "path": "index.html", "sha256": secret_sha }
+        ]
+    });
+    let reply = hub.api_json("POST", "/api/artifacts", &hub.agent, body).await;
+    assert_eq!(
+        (reply.status, &reply.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("secret_detected")),
+        "a.bin must not mask index.html secret scan: {}",
+        reply.json()
+    );
+    assert_eq!(reply.json()["findings"][0]["file"], json!("index.html"));
+
+    // Shared blob with NUL byte + RFC1918 IP: listing `a.bin` before `index.html` on a
+    // public publish must refuse with private_infra_detected.
+    let infra_blob = b"prefix\0\nconnect to 192.168.42.9:8080\n";
+    let infra_sha = hub.upload(infra_blob).await;
+    let body = json!({
+        "kind": "files",
+        "title": "Masked Infra",
+        "private": false,
+        "files": [
+            { "path": "a.bin", "sha256": infra_sha },
+            { "path": "index.html", "sha256": infra_sha }
+        ]
+    });
+    let reply = hub.api_json("POST", "/api/artifacts", &hub.agent, body).await;
+    assert_eq!(
+        (reply.status, &reply.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected")),
+        "a.bin must not mask index.html private-infra scan: {}",
+        reply.json()
+    );
+    assert_eq!(reply.json()["findings"][0]["file"], json!("index.html"));
+}
+
+#[tokio::test]
+async fn h3_http_publish_rejects_over_budget_custom_infra_patterns_with_400() {
+    let hub = Hub::new();
+    let ok_sha = hub.upload(b"clean text").await;
+    let too_many: Vec<String> = (0..33).map(|i| format!("pat-{i}")).collect();
+    let too_long = vec!["a".repeat(257)];
+    let huge_nfa = vec![r"(a{100}){100}".to_string()];
+
+    for (label, patterns) in [
+        ("too_many", too_many),
+        ("too_long", too_long),
+        ("huge_nfa", huge_nfa),
+    ] {
+        // Without files (markdown body only).
+        let md = json!({
+            "kind": "markdown",
+            "title": "Regex Cap Check",
+            "body": "clean markdown body",
+            "custom_infra_patterns": patterns,
+        });
+        let reply = hub.api_json("POST", "/api/artifacts", &hub.agent, md).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label} without files must return 400: {}",
+            reply.json()
+        );
+
+        // With files.
+        let bundle = json!({
+            "kind": "files",
+            "title": "Regex Cap Bundle",
+            "files": [{ "path": "ok.txt", "sha256": ok_sha }],
+            "custom_infra_patterns": patterns,
+        });
+        let reply = hub.api_json("POST", "/api/artifacts", &hub.agent, bundle).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label} with files must return 400: {}",
+            reply.json()
+        );
+    }
+}
+
+fn crafted_jpeg_with_exif() -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&[0xFF, 0xD8]);
+    let app0 = b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+    buf.extend_from_slice(&[0xFF, 0xE0]);
+    buf.extend_from_slice(&((app0.len() + 2) as u16).to_be_bytes());
+    buf.extend_from_slice(app0);
+    let app1 = b"Exif\0\0MM\x00\x2AGPS_LAT_37.7749_LON_-122.4194";
+    buf.extend_from_slice(&[0xFF, 0xE1]);
+    buf.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    buf.extend_from_slice(app1);
+    let sos = [0x01, 0x01, 0x00, 0x00, 0x3F, 0x00];
+    buf.extend_from_slice(&[0xFF, 0xDA]);
+    buf.extend_from_slice(&((sos.len() + 2) as u16).to_be_bytes());
+    buf.extend_from_slice(&sos);
+    buf.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0x56, 0x78]);
+    buf.extend_from_slice(&[0xFF, 0xD9]);
+    buf
+}
+
+#[tokio::test]
+async fn m7_put_poster_checks_auth_before_storing_blob_and_strips_jpeg_exif() {
+    let hub = Hub::new();
+    let created = hub.publish(&[("m.glb", b"glTF")], json!({})).await;
+    let uri = format!("/api/artifacts/{}/poster?rev=1", id(&created));
+
+    // Unauthorized agent must get 403 and MUST NOT store an orphan blob on disk or in SQLite.
+    let orphan_png = b"\x89PNG\r\n\x1a\norphan-from-other-agent";
+    let orphan_sha = content_hash_hex(orphan_png);
+    let reply = hub.api("PUT", &uri, &hub.other_agent, orphan_png.to_vec()).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(
+        !hub.state.blobs.as_ref().unwrap().path(&orphan_sha).exists(),
+        "unauthorized poster upload must not write a blob file"
+    );
+    assert!(
+        hub.state.store.lock().unwrap().blob(&orphan_sha).unwrap().is_none(),
+        "unauthorized poster upload must not index a blob row"
+    );
+
+    // Missing artifact or missing revision must get 404 and write no orphan blob.
+    let missing_png = b"\x89PNG\r\n\x1a\norphan-for-missing-rev";
+    let missing_sha = content_hash_hex(missing_png);
+    let missing_uri = format!("/api/artifacts/{}/poster?rev=99", id(&created));
+    let reply = hub.api("PUT", &missing_uri, &hub.agent, missing_png.to_vec()).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert!(!hub.state.blobs.as_ref().unwrap().path(&missing_sha).exists());
+    assert!(hub.state.store.lock().unwrap().blob(&missing_sha).unwrap().is_none());
+
+    // Valid JPEG with EXIF/GPS must be stripped before storage.
+    let raw_jpeg = crafted_jpeg_with_exif();
+    let raw_sha = content_hash_hex(&raw_jpeg);
+    let reply = hub.api("PUT", &uri, &hub.agent, raw_jpeg.clone()).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    let poster_url = reply.json()["poster_url"].as_str().unwrap().to_string();
+    let served = hub.open(&poster_url, &[]).await;
+    assert_eq!(served.status, StatusCode::OK);
+    assert_eq!(served.header("content-type"), "image/jpeg");
+    assert!(served.bytes.windows(4).any(|w| w == b"JFIF"));
+    assert!(!served.bytes.windows(4).any(|w| w == b"Exif"));
+    assert!(!served.bytes.windows(3).any(|w| w == b"GPS"));
+    assert!(
+        !hub.state.blobs.as_ref().unwrap().path(&raw_sha).exists(),
+        "raw unstripped JPEG with EXIF must never be stored"
+    );
+
+    // Truncated JPEG must be rejected fail-closed with 400 and store no blob.
+    let bad_jpeg = [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10, 0x01];
+    let bad_sha = content_hash_hex(&bad_jpeg);
+    let reply = hub.api("PUT", &uri, &hub.agent, bad_jpeg.to_vec()).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(!hub.state.blobs.as_ref().unwrap().path(&bad_sha).exists());
+}
+
+#[tokio::test]
+async fn h3_custom_infra_patterns_compile_once_and_enforce_on_body_and_files() {
+    use postbox_artifacts::scanner::PublishScanner;
+
+    let hub = Hub::new();
+    let unique_pat = r"\bunique-h3-compile-once-8f92a\.corp\b".to_string();
+    let sha = hub.upload(b"connect to unique-h3-compile-once-8f92a.corp").await;
+
+    assert_eq!(PublishScanner::custom_pattern_compilations(&unique_pat), 0);
+    // Private publish with file + body matching custom pattern: compiles ONCE across
+    // intake::prepare and store.publish_from, and returns warnings for both.
+    let first = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "H3 Single Compile",
+                "body": "see unique-h3-compile-once-8f92a.corp",
+                "private": true,
+                "files": [{ "path": "notes.txt", "sha256": sha }],
+                "custom_infra_patterns": [unique_pat],
+            }),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.json());
+    assert_eq!(
+        PublishScanner::custom_pattern_compilations(&unique_pat),
+        1,
+        "fresh custom_infra_pattern must compile exactly once, not twice"
+    );
+    assert!(
+        first.json()["warnings"].as_array().unwrap().len() >= 2,
+        "custom pattern must warn on both body and file: {}",
+        first.json()
+    );
+
+    // Public publish with the same custom pattern must refuse without recompiling.
+    let second = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "markdown",
+                "title": "H3 Public Refusal",
+                "body": "see unique-h3-compile-once-8f92a.corp",
+                "private": false,
+                "custom_infra_patterns": [unique_pat],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (second.status, &second.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected"))
+    );
+    assert_eq!(
+        PublishScanner::custom_pattern_compilations(&unique_pat),
+        1,
+        "cached custom pattern must not recompile"
+    );
+}
+
+#[tokio::test]
+async fn h4_repeated_publish_hits_scan_cache_and_isolates_text_mode_and_custom_patterns() {
+    use postbox_server::artifact_files::intake::limiter_for;
+
+    let hub = Hub::new();
+    let limiter = limiter_for(hub.state.blobs.as_ref().unwrap());
+
+    // 1. Clean immutable blob published twice -> single disk scan pass, second hits cache.
+    let clean_sha = hub.upload(b"hello immutable cacheable content").await;
+    for title in ["First Clean", "Second Clean"] {
+        let reply = hub
+            .api_json(
+                "POST",
+                "/api/artifacts",
+                &hub.agent,
+                json!({
+                    "kind": "files",
+                    "title": title,
+                    "files": [{ "path": "doc.txt", "sha256": clean_sha }],
+                }),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.json());
+    }
+    assert_eq!((limiter.disk_scans(), limiter.cache_hits()), (1, 1));
+
+    // 2. Same blob with custom_infra_patterns bypasses cache and scans fresh.
+    let custom_reply = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Custom Bypass",
+                "private": false,
+                "files": [{ "path": "doc.txt", "sha256": clean_sha }],
+                "custom_infra_patterns": ["immutable cacheable"],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (custom_reply.status, &custom_reply.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected"))
+    );
+    assert_eq!((limiter.disk_scans(), limiter.cache_hits()), (2, 1));
+
+    // 3. Binary alias cached clean (`text_typed = false`) must NOT satisfy text-typed alias (`text_typed = true`).
+    let nul_infra_sha = hub.upload(b"bin\0\n192.168.99.9\n").await;
+    let bin_ok = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Bin Only",
+                "private": false,
+                "files": [{ "path": "raw.bin", "sha256": nul_infra_sha }],
+            }),
+        )
+        .await;
+    assert_eq!(bin_ok.status, StatusCode::CREATED, "{}", bin_ok.json());
+    assert_eq!((limiter.disk_scans(), limiter.cache_hits()), (3, 1));
+
+    let html_refused = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Html Same Blob",
+                "private": false,
+                "files": [{ "path": "page.html", "sha256": nul_infra_sha }],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (html_refused.status, &html_refused.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected"))
+    );
+    assert_eq!(html_refused.json()["findings"][0]["file"], json!("page.html"));
+    assert_eq!((limiter.disk_scans(), limiter.cache_hits()), (4, 1));
+
+    // 4. Re-referencing the same dirty blob under a different text path hits cache AND stamps the new path.
+    let second_html = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Other Html Same Blob",
+                "private": false,
+                "files": [{ "path": "other.html", "sha256": nul_infra_sha }],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (second_html.status, &second_html.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected"))
+    );
+    assert_eq!(second_html.json()["findings"][0]["file"], json!("other.html"));
+    assert_eq!((limiter.disk_scans(), limiter.cache_hits()), (4, 2));
+}
+
+#[tokio::test]
+async fn h4_scan_budget_and_concurrency_semaphore_fail_closed() {
+    use std::time::Duration;
+    use postbox_server::artifact_files::intake::{limiter_for, DEFAULT_MAX_CONCURRENT_SCANS};
+
+    let hub = Hub::new();
+    let limiter = limiter_for(hub.state.blobs.as_ref().unwrap());
+
+    // Per-bundle scan byte budget fails closed with 413 before scanning disk.
+    let a = hub.upload(&[b'a'; 64]).await;
+    let b = hub.upload(&[b'b'; 64]).await;
+    limiter.set_max_bundle_scan_bytes(100);
+    let over_budget = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Over Budget",
+                "files": [
+                    { "path": "a.txt", "sha256": a },
+                    { "path": "b.txt", "sha256": b }
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (over_budget.status, &over_budget.json()["code"]),
+        (StatusCode::PAYLOAD_TOO_LARGE, &json!("scan_budget_exceeded"))
+    );
+    assert_eq!(limiter.disk_scans(), 0, "over-budget bundle must not scan disk");
+
+    // Duplicate sha256 aliases count once toward the unique-blob byte budget.
+    let aliased_ok = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Aliased Within Budget",
+                "files": [
+                    { "path": "a1.txt", "sha256": a },
+                    { "path": "a2.txt", "sha256": a }
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(aliased_ok.status, StatusCode::CREATED, "{}", aliased_ok.json());
+    assert_eq!(limiter.disk_scans(), 1);
+
+    // Exhaust all concurrency permits: uncached scan times out cleanly with 429 scan_busy.
+    limiter.set_max_bundle_scan_bytes(1024);
+    limiter.set_wait_timeout(Duration::from_millis(20));
+    let mut held = Vec::new();
+    for _ in 0..DEFAULT_MAX_CONCURRENT_SCANS {
+        held.push(
+            limiter
+                .try_acquire_owned_permit()
+                .expect("permit must be available"),
+        );
+    }
+    assert!(
+        limiter.try_acquire_owned_permit().is_none(),
+        "semaphore must be saturated"
+    );
+    let saturated = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Saturated Scan",
+                "files": [{ "path": "b.txt", "sha256": b }],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (saturated.status, &saturated.json()["code"]),
+        (StatusCode::TOO_MANY_REQUESTS, &json!("scan_busy"))
+    );
+    assert_eq!(limiter.disk_scans(), 1, "saturated request must not start disk scan");
+
+    // Releasing permits allows the publish to succeed.
+    drop(held);
+    let recovered = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Recovered Scan",
+                "files": [{ "path": "b.txt", "sha256": b }],
+            }),
+        )
+        .await;
+    assert_eq!(recovered.status, StatusCode::CREATED, "{}", recovered.json());
+    assert_eq!(limiter.disk_scans(), 2);
 }

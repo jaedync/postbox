@@ -2,9 +2,10 @@
 //! - `Secret` (non-overridable): refuses all publishes even with `private: true` and `allow_infra: true`.
 //! - `PrivateInfra` (`outside-reference`): refuses public publish unless `private: true` or `allow_infra: true`.
 
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::ArtifactError;
@@ -318,17 +319,156 @@ fn is_private_ipv4(a: u8, b: u8) -> bool {
         || (a == 100 && (64..=127).contains(&b))
 }
 
+/// Maximum number of user-supplied `custom_infra_patterns` per publish (H3).
+pub const MAX_CUSTOM_INFRA_PATTERNS: usize = 32;
+/// Maximum UTF-8 byte length of one user-supplied `custom_infra_patterns` regex (H3).
+pub const MAX_CUSTOM_INFRA_PATTERN_BYTES: usize = 256;
+/// Maximum compiled regex NFA size for one custom pattern (64 KiB, H3).
+pub const MAX_CUSTOM_REGEX_SIZE_BYTES: usize = 64 * 1024;
+/// Maximum compiled regex DFA cache size for one custom pattern (64 KiB, H3).
+pub const MAX_CUSTOM_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
+/// Maximum compiled custom regexes retained in the bounded LRU cache.
+const MAX_CUSTOM_REGEX_CACHE_ENTRIES: usize = 512;
+/// Monotonic version of built-in scanner rules for scan-result cache keys (H4).
+pub const SCANNER_RULE_VERSION: u32 = 1;
+
+struct CachedCustomRegex {
+    regex: Regex,
+    last_used: u64,
+    compilations: u64,
+}
+
+struct CustomRegexCache {
+    tick: u64,
+    entries: HashMap<String, CachedCustomRegex>,
+    lru: BTreeMap<u64, String>,
+}
+
+impl CustomRegexCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, pat: &str) -> Option<Regex> {
+        let entry = self.entries.get_mut(pat)?;
+        self.lru.remove(&entry.last_used);
+        self.tick = self.tick.saturating_add(1);
+        entry.last_used = self.tick;
+        self.lru.insert(self.tick, pat.to_string());
+        Some(entry.regex.clone())
+    }
+
+    fn insert(&mut self, pat: String, regex: Regex) {
+        let prev_compilations = if let Some(old) = self.entries.remove(&pat) {
+            self.lru.remove(&old.last_used);
+            old.compilations
+        } else {
+            0
+        };
+        while self.entries.len() >= MAX_CUSTOM_REGEX_CACHE_ENTRIES {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        self.lru.insert(tick, pat.clone());
+        self.entries.insert(
+            pat,
+            CachedCustomRegex {
+                regex,
+                last_used: tick,
+                compilations: prev_compilations.saturating_add(1),
+            },
+        );
+    }
+
+    fn compilations_for(&self, pat: &str) -> u64 {
+        self.entries.get(pat).map_or(0, |entry| entry.compilations)
+    }
+}
+
+fn custom_regex_cache() -> &'static Mutex<CustomRegexCache> {
+    static CACHE: OnceLock<Mutex<CustomRegexCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CustomRegexCache::new()))
+}
+
+fn compile_or_get_custom_regex(pat: &str) -> Result<Regex, ArtifactError> {
+    {
+        let mut cache = custom_regex_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(re) = cache.get(pat) {
+            return Ok(re);
+        }
+    }
+    let re = RegexBuilder::new(pat)
+        .size_limit(MAX_CUSTOM_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_CUSTOM_REGEX_DFA_SIZE_BYTES)
+        .build()
+        .map_err(|e| ArtifactError::InvalidPattern(e.to_string()))?;
+    let mut cache = custom_regex_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(pat.to_string(), re.clone());
+    Ok(re)
+}
+
 /// Configurable scanner supporting built-in rules and custom private-infra regexes.
 pub struct PublishScanner {
     custom_infra: Vec<Regex>,
 }
 
 impl PublishScanner {
+    /// Construct a scanner using only the compiled-once built-in rules.
+    pub fn builtin() -> Self {
+        Self {
+            custom_infra: Vec::new(),
+        }
+    }
+
+    /// True when this scanner includes any caller-supplied `custom_infra_patterns`.
+    pub fn has_custom_infra(&self) -> bool {
+        !self.custom_infra.is_empty()
+    }
+
+    /// Number of times `pattern` was compiled into the custom regex cache (diagnostic/test helper).
+    pub fn custom_pattern_compilations(pattern: &str) -> u64 {
+        let cache = custom_regex_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.compilations_for(pattern)
+    }
+
+    /// Build a scanner enforcing H3 bounds (`<= 32` patterns, `<= 256` bytes each, `64 KiB` NFA/DFA).
+    /// Compiled custom `Regex` handles are reused from a bounded LRU cache so pre-compilation on
+    /// the blocking pool avoids recompiling under the global store write lock.
     pub fn new(custom_infra_patterns: &[String]) -> Result<Self, ArtifactError> {
+        if custom_infra_patterns.is_empty() {
+            return Ok(Self::builtin());
+        }
+        if custom_infra_patterns.len() > MAX_CUSTOM_INFRA_PATTERNS {
+            return Err(ArtifactError::InvalidPattern(format!(
+                "at most {MAX_CUSTOM_INFRA_PATTERNS} custom_infra_patterns are allowed (got {})",
+                custom_infra_patterns.len()
+            )));
+        }
+        for pat in custom_infra_patterns {
+            if pat.len() > MAX_CUSTOM_INFRA_PATTERN_BYTES {
+                return Err(ArtifactError::InvalidPattern(format!(
+                    "custom_infra_patterns entry exceeds {MAX_CUSTOM_INFRA_PATTERN_BYTES} bytes (got {})",
+                    pat.len()
+                )));
+            }
+        }
         let mut custom_infra = Vec::with_capacity(custom_infra_patterns.len());
         for pat in custom_infra_patterns {
-            let re = Regex::new(pat).map_err(|e| ArtifactError::InvalidPattern(e.to_string()))?;
-            custom_infra.push(re);
+            custom_infra.push(compile_or_get_custom_regex(pat)?);
         }
         Ok(Self { custom_infra })
     }
@@ -920,5 +1060,33 @@ mod tests {
 
         let secret = scanner.evaluate(&synthetic_pem(), def);
         assert!(matches!(secret, ScanDecision::Refuse { .. }));
+    }
+
+    #[test]
+    fn h3_custom_infra_patterns_enforce_count_length_and_regex_size_caps() {
+        let ok_32: Vec<String> = (0..32).map(|i| format!(r"\bhost-{i}\.corp\b")).collect();
+        assert!(PublishScanner::new(&ok_32).is_ok());
+
+        let too_many: Vec<String> = (0..33).map(|i| format!(r"\bhost-{i}\.corp\b")).collect();
+        assert!(
+            PublishScanner::new(&too_many).is_err(),
+            "more than 32 custom patterns must be rejected"
+        );
+
+        let exact_256 = "a".repeat(256);
+        assert!(PublishScanner::new(&[exact_256]).is_ok());
+
+        let too_long = "a".repeat(257);
+        assert!(
+            PublishScanner::new(&[too_long]).is_err(),
+            "patterns longer than 256 bytes must be rejected"
+        );
+
+        let huge_nfa = r"(a{100}){100}".to_string();
+        assert!(huge_nfa.len() <= 256);
+        assert!(
+            PublishScanner::new(&[huge_nfa]).is_err(),
+            "regex exceeding 64 KiB NFA size must be rejected"
+        );
     }
 }
