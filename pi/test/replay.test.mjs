@@ -3,7 +3,7 @@ import { once } from "node:events";
 import http from "node:http";
 import test from "node:test";
 import { PostboxWatcher, transitionReplySubscription } from "../src/client.mjs";
-import { initialReplay, transitionReplay } from "../src/replay.mjs";
+import { initialReplay, readReplayPage, transitionReplay } from "../src/replay.mjs";
 
 async function fixture(t, handler, options = {}) {
   const server = http.createServer(handler);
@@ -351,6 +351,20 @@ test("an older timeout cannot discard a live suffix beyond the queue limit", () 
   }
   assert.equal(state.phase, "Live");
   assert.deepEqual(events, Array.from({ length: 130 }, (_, i) => i + 1));
+});
+
+test("a page outlasts an outage that nobody asked to hear about", { timeout: 5000 }, async (t) => {
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    if (++requests <= 4) return res.writeHead(503).end();
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ events: [], last_seq: 7, has_more: false }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const page = await readReplayPage(url, null, t.signal, { baseDelayMs: 1, maxDelayMs: 2 });
+  assert.equal(page.last_seq, 7);
 });
 
 test("a truncated page retries without advancing the cursor", { timeout: 5000 }, async (t) => {

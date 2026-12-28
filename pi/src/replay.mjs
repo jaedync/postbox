@@ -150,7 +150,7 @@ export async function readReplayPage(url, token, signal, backoff, onOutage) {
       throw err;
     } catch (err) {
       if (signal.aborted || isRefused(err?.status ?? response?.status)) throw err;
-      if (attempt === OUTAGE_ATTEMPT) onOutage(err);
+      if (attempt === OUTAGE_ATTEMPT) onOutage?.(err);
       await delay(computeBackoffDelay(attempt, backoff), undefined, { signal });
     }
   }
