@@ -264,7 +264,7 @@ export function loadSavedCredentials({
   return null;
 }
 
-export function writeCredentialsAtomic(filePath, { server, token, scope = "human" }) {
+export function writeCredentialsAtomic(filePath, { server, token, scope = "agent" }) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = path.join(
@@ -957,10 +957,12 @@ function bootstrapLocalCredentials({ binPath, dataDir, serverUrl, env }) {
     dataDir,
     "token",
     "bootstrap",
+    "--scope",
+    "agent",
     "--principal",
-    "owner",
+    "local-agent",
     "--label",
-    "claude-code-plugin",
+    "local-mcp",
   ];
   const execOpts = {
     encoding: "utf8",
@@ -973,11 +975,7 @@ function bootstrapLocalCredentials({ binPath, dataDir, serverUrl, env }) {
     stdout = execFileSync(binPath, baseArgs, execOpts);
   } catch (err) {
     const stderr = String(err?.stderr ?? "");
-    if (/already exists/i.test(stderr)) {
-      stdout = execFileSync(binPath, [...baseArgs, "--force"], execOpts);
-    } else {
-      throw new Error(`postbox token bootstrap failed: ${stderr.trim() || err.message}`);
-    }
+    throw new Error(`postbox token bootstrap failed: ${stderr.trim() || err.message}`);
   }
 
   let parsed;
@@ -990,7 +988,12 @@ function bootstrapLocalCredentials({ binPath, dataDir, serverUrl, env }) {
   if (!token) {
     throw new Error("postbox token bootstrap omitted token field");
   }
-  const scope = nonEmpty(parsed?.scope) ?? "human";
+  const scope = nonEmpty(parsed?.scope);
+  if (scope !== "agent") {
+    throw new Error(
+      `postbox token bootstrap returned unexpected scope ${JSON.stringify(scope)}; expected "agent"`,
+    );
+  }
   const credsPath = path.join(dataDir, "credentials.json");
   writeCredentialsAtomic(credsPath, { server: serverUrl, token, scope });
   return { token, scope, path: credsPath };
@@ -1127,6 +1130,12 @@ export async function ensurePostboxConnection(options = {}) {
   const localAddr = validateLocalAddr(options.localAddr ?? env.POSTBOX_LOCAL_ADDR ?? DEFAULT_LOCAL_ADDR);
   const localServerUrl = `http://${localAddr}`;
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    const dirStat = fs.lstatSync(dataDir);
+    if (dirStat.isDirectory() && (dirStat.mode & 0o077) !== 0) {
+      fs.chmodSync(dataDir, 0o700);
+    }
+  }
 
   const localCredsPath = path.join(dataDir, "credentials.json");
   let localCreds = loadSavedCredentials({

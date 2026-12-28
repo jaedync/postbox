@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "e8baaede93f53d48eab877e311a948528d1a2d9b",
+  "syncCommit": "d1018ea57183487df4b57fedaf152d3b88232eeb",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -24,7 +24,7 @@
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
-      "what": "Resolve server mode and LAN policy at startup (:406-433)"
+      "what": "Resolve server mode and LAN policy at startup (:419-447)"
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",

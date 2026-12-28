@@ -166,6 +166,144 @@ pub fn load_credentials(data_dir: &Path) -> Option<SavedCredentials> {
     load_credentials_file(&credentials_path(data_dir))
 }
 
+/// Create `dir` with `0700` permissions on Unix, refuse symlinks, and tighten looser bits via `fchmod`.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink data directory {}", dir.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", dir.display()),
+                ));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::PermissionsExt;
+
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink data directory {}", dir.display()),
+            ),
+            other => std::io::Error::from(other),
+        })?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically pre-create a `0600` regular file on Unix when absent so SQLite never creates a
+/// world-readable database file under a permissive umask.
+pub fn precreate_private_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        match opts.open(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(path)?;
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink database path {}", path.display()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Enforce `0600` permissions on `db_path` and its SQLite `-wal` and `-shm` sidecar files on Unix
+/// using `O_NOFOLLOW` and `fchmod`, refusing symlinks and non-regular files.
+pub fn enforce_private_sqlite_permissions(db_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::PermissionsExt;
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            let candidate = PathBuf::from(os);
+            let fd = match rustix::fs::open(
+                &candidate,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(rustix::io::Errno::LOOP) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink database path {}", candidate.display()),
+                    ));
+                }
+                Err(e) => return Err(std::io::Error::from(e)),
+            };
+            let file = std::fs::File::from(fd);
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular database path {}", candidate.display()),
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+    Ok(())
+}
+
 pub fn save_credentials(
     data_dir: &Path,
     server: &str,
@@ -174,7 +312,7 @@ pub fn save_credentials(
 ) -> std::io::Result<PathBuf> {
     use std::io::Write;
 
-    std::fs::create_dir_all(data_dir)?;
+    ensure_private_dir(data_dir)?;
     let path = credentials_path(data_dir);
     let payload = serde_json::to_string_pretty(&serde_json::json!({
         "server": server.trim_end_matches('/'),
@@ -597,6 +735,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "data_dir must have 0700 mode");
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "credentials.json must have 0600 mode");
         }
@@ -604,6 +744,41 @@ mod tests {
         assert_eq!(loaded.server, "http://127.0.0.1:7740");
         assert_eq!(loaded.token, "pbx_test_secret");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_and_sqlite_perms_refuse_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("real-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_dir = root.path().join("sym-data-dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+        let err = ensure_private_dir(&sym_dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // The symlink target directory must stay untouched.
+        assert_eq!(
+            std::fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let db_dir = root.path().join("db-dir");
+        ensure_private_dir(&db_dir).unwrap();
+        let outside = root.path().join("outside-file");
+        std::fs::write(&outside, b"x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, db_dir.join("postbox.db-shm")).unwrap();
+
+        let db_err = enforce_private_sqlite_permissions(&db_dir.join("postbox.db")).unwrap_err();
+        assert_eq!(db_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[tokio::test]

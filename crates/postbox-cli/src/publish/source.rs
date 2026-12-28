@@ -27,9 +27,43 @@ fn is_skipped(name: &str) -> bool {
     SKIPPED_NAMES.contains(&name) || name == ".env" || name.starts_with(".env.") || name.starts_with("._")
 }
 
+/// Open a regular file without following a symbolic link on the final path component and verify
+/// `fstat` reports a regular file on the opened descriptor.
+pub(super) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symbolic link",
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 fn read_document(path: &Path) -> Result<Option<String>, String> {
     let fail = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
-    let file = std::fs::File::open(path).map_err(fail)?;
+    let file = open_regular_nofollow(path).map_err(fail)?;
     if file.metadata().map_err(fail)?.len() > MAX_DOCUMENT_BYTES {
         return Ok(None);
     }
@@ -93,7 +127,11 @@ impl FileSet {
                     self.insert(name, path)?;
                 } else if kind.is_symlink() {
                     match path.canonicalize() {
-                        Ok(target) if target.is_file() && target.starts_with(&root) => {
+                        Ok(target)
+                            if target.starts_with(&root)
+                                && std::fs::symlink_metadata(&target)
+                                    .is_ok_and(|m| m.file_type().is_file()) =>
+                        {
                             self.insert(name, target)?;
                         }
                         _ => self.warnings.push(format!("skipped the link {}", path.display())),
@@ -170,7 +208,13 @@ fn locate(root: &Path, folder: &str, target: &str) -> Result<Option<(String, Pat
         real = index.canonicalize().map_err(|_| "does not exist")?;
         name = if name.is_empty() { INDEX_HTML.into() } else { format!("{name}/{INDEX_HTML}") };
     }
-    if real.is_file() && real.starts_with(root) { Ok(Some((name, real))) } else { Err(OUTSIDE) }
+    if real.starts_with(root)
+        && std::fs::symlink_metadata(&real).is_ok_and(|m| m.file_type().is_file())
+    {
+        Ok(Some((name, real)))
+    } else {
+        Err(OUTSIDE)
+    }
 }
 
 /// Join a relative target to a folder of the artifact. None when it leaves the artifact.
@@ -233,15 +277,23 @@ pub fn stem(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("artifact").to_string()
 }
 
-/// Title of a file: from its content, else from its name. The type of a source file is a part of its name.
-pub fn file_title(path: &Path) -> Result<String, String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let title = match viewer_for(name) {
-        Viewer::Page | Viewer::Markdown => read_document(path)?.and_then(|text| document_title(name, &text)),
-        Viewer::Text | Viewer::Download => squeeze(name),
+/// Title of a resolved file using `display_name` for viewer type and fallback stem.
+pub fn file_title_for(path: &Path, display_name: &str) -> Result<String, String> {
+    let title = match viewer_for(display_name) {
+        Viewer::Page | Viewer::Markdown => {
+            read_document(path)?.and_then(|text| document_title(display_name, &text))
+        }
+        Viewer::Text | Viewer::Download => squeeze(display_name),
         _ => None,
     };
-    Ok(title.unwrap_or_else(|| stem(path)))
+    Ok(title.unwrap_or_else(|| stem(Path::new(display_name))))
+}
+
+/// Title of a file: from its content, else from its name. The type of a source file is a part of its name.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn file_title(path: &Path) -> Result<String, String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    file_title_for(path, name)
 }
 
 #[cfg(test)]
@@ -325,5 +377,16 @@ mod tests {
         for (name, title) in [("scan.py", "scan.py"), ("run.tar.gz", "run.tar.gz"), ("knot.glb", "knot"), ("rows.csv", "rows")] {
             assert_eq!(file_title(Path::new(name)).as_deref(), Ok(title));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_document_refuses_symlink_swap() {
+        let dir = tree(&[("outside/secret.html", "<title>Secret</title>"), ("site/page.html", "<title>Safe</title>")]);
+        let page = dir.path().join("site/page.html");
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside/secret.html"), &page).unwrap();
+        let err = read_document(&page).unwrap_err();
+        assert!(err.contains("cannot read"), "expected read failure on symlink swap, got: {err}");
     }
 }

@@ -35,7 +35,10 @@ impl Store {
     pub fn index_answer_event(
         &self, seq: u64, at: u64, artifact: &str, server_rev: u64, decision: GateDecision,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         Self::insert_answer_event(&tx, seq, artifact, server_rev, decision)?;
         self.advance_event_seq(seq, at)?;
         tx.commit()?;
@@ -82,5 +85,87 @@ impl Store {
             });
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::{PublishArtifactInput, SubmitAnswerInput};
+    use postbox_artifacts::ArtifactKind;
+    use postbox_core::Principal;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            STMTS.with_borrow_mut(|all| all.push(sql.trim().to_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn index_answer_event_uses_begin_immediate() {
+        let mut store = Store::open_in_memory(Default::default()).unwrap();
+        let agent = Principal::Agent { id: "a1".into() };
+        let human = Principal::Human { id: "owner".into() };
+        let input: PublishArtifactInput = serde_json::from_value(json!({
+            "slug": "confirm",
+            "title": "Confirm",
+            "kind": ArtifactKind::Form,
+            "payload": {
+                "fields": [{ "type": "confirm", "id": "ok", "label": "OK", "required": true }]
+            },
+            "policy": {},
+            "custom_infra_patterns": []
+        }))
+        .unwrap();
+        let published = store.publish_artifact(input, &agent, 10).unwrap();
+        let submitted = store
+            .submit_form_response(
+                &published.artifact.id,
+                SubmitAnswerInput {
+                    expected_rev: 0,
+                    expected_artifact_rev: None,
+                    answers: BTreeMap::from([("ok".into(), json!(true))]),
+                    feedback: String::new(),
+                    allow_partial: false,
+                },
+                &human,
+                20,
+            )
+            .unwrap();
+
+        STMTS.with_borrow_mut(Vec::clear);
+        store
+            .conn
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record));
+        store
+            .index_answer_event(
+                7,
+                25,
+                &published.artifact.id,
+                submitted.server_rev,
+                GateDecision::Approved,
+            )
+            .unwrap();
+        store.conn.trace_v2(TraceEventCodes::empty(), None);
+
+        let seen = STMTS.with_borrow(Clone::clone);
+        assert!(
+            seen.iter().any(|s| s == "BEGIN IMMEDIATE"),
+            "index_answer_event must open BEGIN IMMEDIATE transaction, saw: {seen:?}"
+        );
+        let replayed = store
+            .replay_answers(AnswerTarget::Artifact(&published.artifact.id), 0, 10, 10)
+            .unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].seq, 7);
+        assert_eq!(replayed[0].gate_decision, GateDecision::Approved);
     }
 }

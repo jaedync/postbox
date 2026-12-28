@@ -215,3 +215,65 @@ test("the tool and the CLI publish the same artifact on a real hub", async (t) =
   assert.deepEqual([both.details.artifact.id, both.details.artifact.current_rev], [id, 2]);
   assert.deepEqual(facts(JSON.parse(cli("publish", "site", "--json"))), facts(both.details));
 });
+
+test("L3: swapping a file with a symlink or new inode before upload fails closed without leaking outside bytes", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink TOCTOU test");
+
+  const dir = folder(t, {
+    "site/data.bin": "safe-public-bytes",
+    "outside/secret.txt": "TOP_SECRET_OUTSIDE",
+  });
+  const targetFile = path.join(dir, "site/data.bin");
+  const secretFile = path.join(dir, "outside/secret.txt");
+
+  let onCheck = () => {};
+  const putPayloads = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url, "http://hub");
+    if (url.pathname === "/api/blobs/check") {
+      onCheck();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ missing: JSON.parse(body).sha256 }));
+      return;
+    }
+    if (req.method === "PUT") {
+      putPayloads.push(body.toString("utf8"));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ offset: body.length, complete: true }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ artifact: { id: "A", kind: "files", current_rev: 1 }, warnings: [] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. Swap file with symlink to outside secret right between hashFile and PUT upload.
+  onCheck = () => {
+    fs.unlinkSync(targetFile);
+    fs.symlinkSync(secretFile, targetFile);
+  };
+  await assert.rejects(
+    publishPaths({ paths: ["site"], cwd: dir, baseUrl, headers: {}, check: false }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link/i.test(err.message),
+  );
+  assert.equal(putPayloads.length, 0, `symlink target bytes must never be uploaded: ${JSON.stringify(putPayloads)}`);
+
+  // 2. Restore regular file, then swap with a different regular file (new inode) right before PUT.
+  fs.unlinkSync(targetFile);
+  fs.writeFileSync(targetFile, "safe-public-bytes");
+  const replacement = path.join(dir, "site/.swap.tmp");
+  onCheck = () => {
+    fs.writeFileSync(replacement, "DIFFERENT-REGULAR");
+    fs.renameSync(replacement, targetFile);
+  };
+  await assert.rejects(
+    publishPaths({ paths: ["site"], cwd: dir, baseUrl, headers: {}, check: false }),
+    (err) => err?.name === "PublishError" && /changed during the upload/i.test(err.message),
+  );
+  assert.equal(putPayloads.length, 0, `swapped regular file bytes must never be uploaded: ${JSON.stringify(putPayloads)}`);
+});

@@ -27,6 +27,7 @@ import {
   transitionWatchState,
   validateToolArgs,
 } from "../mcp/server.mjs";
+import { publishPaths } from "../mcp/publish_files.mjs";
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
 
@@ -487,6 +488,7 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
   }
   const savedCreds = JSON.parse(fs.readFileSync(credsPath, "utf8"));
   assert.ok(typeof savedCreds.token === "string" && savedCreds.token.length > 0);
+  assert.equal(savedCreds.scope, "agent", "auto-bootstrapped local MCP credential must be agent-scoped");
   assert.ok(fs.existsSync(path.join(dataDir, "postbox.pid")), "PID file must exist");
   // Secret token must NEVER appear in stderr logs.
   assert.ok(!mcp.stderr.includes(savedCreds.token), "token must never appear in stderr");
@@ -546,11 +548,34 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
     },
   });
 
-  // Submit form answer as human using bootstrapped human token.
-  const answerRes = await fetch(`${expectedUrl}/api/artifacts/${askHumanData.artifact_id}/answers`, {
+  // Bootstrapped agent token cannot forge a human form answer.
+  const deniedAnswer = await fetch(`${expectedUrl}/api/artifacts/${askHumanData.artifact_id}/answers`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${savedCreds.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      expected_rev: 0,
+      answers: { ship: true },
+    }),
+  });
+  assert.equal(deniedAnswer.status, 403, await deniedAnswer.clone().text());
+
+  // Submit form answer as human using local browser passwordless LAN session.
+  const lanSessionRes = await fetch(`${expectedUrl}/api/auth/lan-session`, {
+    method: "POST",
+    headers: { Origin: expectedUrl },
+  });
+  assert.equal(lanSessionRes.status, 200, await lanSessionRes.clone().text());
+  const lanCookie = lanSessionRes.headers.get("set-cookie")?.split(";")[0];
+  assert.ok(lanCookie, "local browser LAN session must issue a human session cookie");
+
+  const answerRes = await fetch(`${expectedUrl}/api/artifacts/${askHumanData.artifact_id}/answers`, {
+    method: "POST",
+    headers: {
+      Cookie: lanCookie,
+      Origin: expectedUrl,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -696,6 +721,12 @@ test("end-to-end auto-local daemon boot, bootstrap, publish, threads, form watch
 
   const peersResp = await mcp.request("tools/call", { name: "postbox_peers", arguments: {} });
   assert.equal(peersResp.result.isError, undefined, JSON.stringify(peersResp.result));
+
+  const claimResp = await mcp.request("tools/call", {
+    name: "postbox_claim",
+    arguments: { thread_id: posted.thread.id },
+  });
+  assert.equal(claimResp.result.isError, undefined, JSON.stringify(claimResp.result));
 
   const settleResp = await mcp.request("tools/call", {
     name: "postbox_settle",
@@ -2657,4 +2688,181 @@ test("W8 H3 regression: stale in-flight tools/call 401 from old conn must not wi
   assert.equal(t4.result.isError, undefined);
   assert.equal(ensureCount, 2, "T4 must reuse cached conn2");
   assert.equal(srv2Regs, 1, "T4 must not re-register on conn2");
+});
+
+test("H5: auto-hosted local MCP bootstraps agent-scoped token, gets 403 on human answers, and keeps local human access", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-h5-"));
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+  const port = await getFreePort();
+  const localAddr = `127.0.0.1:${port}`;
+  const expectedUrl = `http://${localAddr}`;
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: path.join(root, "home"),
+    XDG_DATA_HOME: xdgDir,
+    POSTBOX_BIN: binPath,
+    POSTBOX_LOCAL_ADDR: localAddr,
+  };
+
+  const mcp = new StdioMcpClient(env);
+  t.after(async () => {
+    await mcp.close();
+    await stopManagedDaemon(dataDir);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await mcp.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  mcp.notify("notifications/initialized");
+
+  // 1. Trigger local auto-bootstrap and daemon startup.
+  const statusResp = await mcp.request("tools/call", { name: "postbox_status", arguments: {} });
+  assert.equal(statusResp.result.isError, undefined, JSON.stringify(statusResp.result));
+
+  const credsPath = path.join(dataDir, "credentials.json");
+  const savedCreds = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+  assert.equal(
+    savedCreds.scope,
+    "agent",
+    `auto-bootstrapped local MCP credential must be agent-scoped, got ${savedCreds.scope}`,
+  );
+
+  // 2. Agent can publish artifacts, post messages, and create a human approval form.
+  const pubResp = await mcp.request("tools/call", {
+    name: "postbox_publish",
+    arguments: { title: "Agent Report", kind: "markdown", body: "# Report\nReady." },
+  });
+  assert.equal(pubResp.result.isError, undefined, JSON.stringify(pubResp.result));
+
+  const postResp = await mcp.request("tools/call", {
+    name: "postbox_post",
+    arguments: { title: "Agent Note", body: "Posted with agent token." },
+  });
+  assert.equal(postResp.result.isError, undefined, JSON.stringify(postResp.result));
+
+  const askResp = await mcp.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      title: "Approve action",
+      description: "Verify via: human boundary on local auto-hosted hub.",
+      fields: [{ type: "confirm", id: "approve", label: "Approve", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(askResp.result.isError, undefined, JSON.stringify(askResp.result));
+  const askData = JSON.parse(askResp.result.content[0].text);
+
+  // 3. Attempting to answer the form with the MCP credentials.json token MUST fail with HTTP 403.
+  const forgedAnswer = await fetch(`${expectedUrl}/api/artifacts/${askData.artifact_id}/answers`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${savedCreds.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ expected_rev: 0, answers: { approve: true } }),
+  });
+  assert.equal(
+    forgedAnswer.status,
+    403,
+    `agent-scoped MCP token must receive HTTP 403 on human answers, got ${forgedAnswer.status}: ${await forgedAnswer.text()}`,
+  );
+
+  // 4. Local browser passwordless LAN session still works for the human owner, and postbox_watch receives it.
+  const watchPromise = mcp.request("tools/call", {
+    name: "postbox_watch",
+    arguments: {
+      artifact_id: askData.artifact_id,
+      since: askData.event_seq ?? 0,
+      timeout_ms: 5000,
+    },
+  });
+
+  const lanRes = await fetch(`${expectedUrl}/api/auth/lan-session`, {
+    method: "POST",
+    headers: { Origin: expectedUrl },
+  });
+  assert.equal(lanRes.status, 200, await lanRes.clone().text());
+  const setCookie = lanRes.headers.get("set-cookie");
+  assert.ok(setCookie && setCookie.includes("postbox_session="), `expected session cookie, got ${setCookie}`);
+  const cookieHeader = setCookie.split(";")[0];
+
+  const humanAnswer = await fetch(`${expectedUrl}/api/artifacts/${askData.artifact_id}/answers`, {
+    method: "POST",
+    headers: {
+      Cookie: cookieHeader,
+      Origin: expectedUrl,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ expected_rev: 0, answers: { approve: true } }),
+  });
+  assert.equal(humanAnswer.status, 200, await humanAnswer.clone().text());
+
+  const watchResp = await watchPromise;
+  assert.equal(watchResp.result.isError, undefined, JSON.stringify(watchResp.result));
+  const watchData = JSON.parse(watchResp.result.content[0].text);
+  assert.equal(watchData.matched, true);
+  assert.equal(watchData.event.via, "human");
+  assert.equal(watchData.event.answers.approve, true);
+
+  // 5. Separate operator `postbox token bootstrap` (default human scope, no --force) still succeeds.
+  const ownerBoot = spawnSync(
+    binPath,
+    ["--data-dir", dataDir, "token", "bootstrap", "--label", "operator-cli"],
+    { encoding: "utf8" },
+  );
+  assert.equal(ownerBoot.status, 0, ownerBoot.stderr);
+  const ownerBootJson = JSON.parse(ownerBoot.stdout);
+  assert.equal(ownerBootJson.scope, "human");
+  assert.equal(ownerBootJson.principal_id, "owner");
+});
+
+test("L3: MCP publish_files rejects symlink swap between walk/hash and chunk upload", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink TOCTOU test");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-l3-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const siteDir = path.join(root, "site");
+  const outsideDir = path.join(root, "outside");
+  fs.mkdirSync(siteDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const targetFile = path.join(siteDir, "report.bin");
+  const secretFile = path.join(outsideDir, "secret.txt");
+  fs.writeFileSync(targetFile, "mcp-safe-payload");
+  fs.writeFileSync(secretFile, "MCP_TOP_SECRET_OUTSIDE");
+
+  const putBodies = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url, "http://hub");
+    if (url.pathname === "/api/blobs/check") {
+      fs.unlinkSync(targetFile);
+      fs.symlinkSync(secretFile, targetFile);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ missing: JSON.parse(body).sha256 }));
+      return;
+    }
+    if (req.method === "PUT") {
+      putBodies.push(body.toString("utf8"));
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ offset: body.length, complete: true }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  await assert.rejects(
+    publishPaths({
+      paths: ["site"],
+      cwd: root,
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      headers: {},
+      check: false,
+    }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link/i.test(err.message),
+  );
+  assert.equal(putBodies.length, 0, "symlink target bytes must never reach the hub");
 });

@@ -21,7 +21,8 @@ use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppStat
 use postbox_store::Store;
 
 use crate::client::{
-    api_json, parse_duration_secs, resolve_server, resolve_token, save_credentials, url_encode,
+    api_json, enforce_private_sqlite_permissions, ensure_private_dir, parse_duration_secs,
+    precreate_private_file, resolve_server, resolve_token, save_credentials, url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
 use crate::password::{PasswordCmd, run_password_cmd};
@@ -267,13 +268,25 @@ enum Cmd {
     },
 }
 
+/// Closed scope enum for local `postbox token bootstrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BootstrapScope {
+    /// Human owner token (default; guarded against duplicates unless `--force` is passed).
+    Human,
+    /// Least-privilege local agent token for MCP and local automation sessions.
+    Agent,
+}
+
 #[derive(Subcommand)]
 enum TokenCmd {
-    /// Bootstrap the first human token directly in the local SQLite database.
+    /// Bootstrap a scoped bearer token directly in the local SQLite database.
     Bootstrap {
-        /// Principal ID for the human token.
-        #[arg(long, default_value = "owner")]
-        principal: String,
+        /// Token scope (`human` default for operators, `agent` for local MCP/automation).
+        #[arg(long, value_enum, default_value = "human")]
+        scope: BootstrapScope,
+        /// Principal ID for the bootstrap token (defaults to `owner` for human, `local-agent` for agent).
+        #[arg(long)]
+        principal: Option<String>,
         /// Human-readable label for the bootstrap token.
         #[arg(long, default_value = "bootstrap")]
         label: String,
@@ -678,14 +691,17 @@ async fn run_serve(
     passwordless_lan: bool,
     policy: LanPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(data_dir)?;
+    ensure_private_dir(data_dir)?;
     let bind_addr = if force_loopback && mode == ServeMode::Local {
         format!("127.0.0.1:{}", addr.rsplit(':').next().unwrap_or("7740"))
     } else {
         addr
     };
     let db_path = data_dir.join("postbox.db");
+    precreate_private_file(&db_path)?;
+    enforce_private_sqlite_permissions(&db_path)?;
     let store = Store::open(&db_path, Config::default())?;
+    enforce_private_sqlite_permissions(&db_path)?;
     let paintings_dir = std::env::var_os("POSTBOX_PAINTINGS_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -696,6 +712,7 @@ async fn run_serve(
     };
     let state =
         AppState::new_with_lan_policy(store, server_mode, Some(paintings_dir), passwordless_lan, policy);
+    enforce_private_sqlite_permissions(&db_path)?;
 
     postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);
@@ -926,15 +943,46 @@ async fn run_token_cmd(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         TokenCmd::Bootstrap {
+            scope,
             principal,
             label,
             force,
         } => {
-            std::fs::create_dir_all(data_dir)?;
+            let label = label.trim();
+            if label.is_empty() || label.len() > 128 {
+                return Err("label must be 1..=128 chars".into());
+            }
+            ensure_private_dir(data_dir)?;
             let db_path = data_dir.join("postbox.db");
+            precreate_private_file(&db_path)?;
+            enforce_private_sqlite_permissions(&db_path)?;
             let mut store = Store::open(&db_path, Config::default())?;
-            let (meta, raw_token) =
-                store.bootstrap_human_token(principal.trim(), label.trim(), force, now_secs())?;
+            enforce_private_sqlite_permissions(&db_path)?;
+            let (meta, raw_token) = match scope {
+                BootstrapScope::Human => {
+                    let principal_id = principal
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("owner");
+                    store.bootstrap_human_token(principal_id, label, force, now_secs())?
+                }
+                BootstrapScope::Agent => {
+                    let principal_id = principal
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("local-agent");
+                    if principal_id.eq_ignore_ascii_case("owner") {
+                        return Err(
+                            "agent bootstrap principal must not use the reserved human principal `owner`"
+                                .into(),
+                        );
+                    }
+                    store.issue_scoped_token("agent", principal_id, label, now_secs())?
+                }
+            };
+            enforce_private_sqlite_permissions(&db_path)?;
             print_json(&serde_json::json!({
                 "id": meta.id,
                 "token": raw_token,

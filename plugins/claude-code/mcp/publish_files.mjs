@@ -117,13 +117,52 @@ export function references(name, text) {
   return [...found.values()].sort((a, b) => a.line - b.line);
 }
 
-async function readDocument(file) {
-  if ((await fsp.stat(file)).size > MAX_DOCUMENT_BYTES) return null;
+const NOFOLLOW_FLAGS =
+  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+/** Open a regular file without following a final symlink and verify `fstat` (and optional inode identity). */
+async function openRegularNoFollow(file, expectedIdentity = null) {
+  if (fs.constants.O_NOFOLLOW === undefined) {
+    const lstat = await fsp.lstat(file);
+    if (lstat.isSymbolicLink()) {
+      const err = new Error(`refusing to follow symbolic link ${file}`);
+      err.code = "ELOOP";
+      throw err;
+    }
+  }
+  const handle = await fsp.open(file, NOFOLLOW_FLAGS);
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await fsp.readFile(file));
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      const err = new Error(`${file} is not a regular file`);
+      err.code = "EINVAL";
+      throw err;
+    }
+    if (
+      expectedIdentity !== null &&
+      (stat.dev !== expectedIdentity.dev || stat.ino !== expectedIdentity.ino)
+    ) {
+      throw new PublishError(`${file} changed during the upload; publish again`);
+    }
+    return { handle, stat };
   } catch (err) {
-    if (err instanceof TypeError) return null;
+    await handle.close();
     throw err;
+  }
+}
+
+async function readDocument(file) {
+  const { handle, stat } = await openRegularNoFollow(file);
+  try {
+    if (stat.size > MAX_DOCUMENT_BYTES) return null;
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await handle.readFile());
+    } catch (err) {
+      if (err instanceof TypeError) return null;
+      throw err;
+    }
+  } finally {
+    await handle.close();
   }
 }
 
@@ -169,7 +208,7 @@ async function locate(root, folder, target) {
     if (file === null) return null;
     name = name === "" ? "index.html" : `${name}/index.html`;
   }
-  return inside(root, file) && (await fsp.stat(file)).isFile() ? { name, file } : OUTSIDE;
+  return inside(root, file) && (await fsp.lstat(file)).isFile() ? { name, file } : OUTSIDE;
 }
 
 class FileSet {
@@ -203,7 +242,7 @@ class FileSet {
         else if (entry.isFile()) this.insert(name, file);
         else if (entry.isSymbolicLink()) {
           const real = await realOrNull(file);
-          if (real !== null && inside(root, real) && (await fsp.stat(real)).isFile()) this.insert(name, real);
+          if (real !== null && inside(root, real) && (await fsp.lstat(real)).isFile()) this.insert(name, real);
           else this.warnings.push(`skipped the link ${file}`);
         }
       }
@@ -258,32 +297,38 @@ function documentTitle(name, text) {
 
 async function fileTitle(file, name = path.basename(file)) {
   const text = PAGE.test(name) || MARKDOWN.test(name) ? await readDocument(file) : null;
-  return (text === null ? "" : documentTitle(name, text)) || path.parse(file).name;
+  return (text === null ? "" : documentTitle(name, text)) || path.parse(name).name;
 }
 
-async function inferKind(file, size) {
-  const ext = path.extname(file).toLowerCase();
+async function inferKind(file, size, name = path.basename(file)) {
+  const ext = path.extname(name).toLowerCase();
   if (ext === ".html" || ext === ".htm") return "html";
-  if (MARKDOWN.test(file)) return "markdown";
+  if (MARKDOWN.test(name)) return "markdown";
   if (ext === ".diff" || ext === ".patch") return "diff";
   if (ext !== ".json" || size > INLINE_BODY_BYTES) return "files";
+  const { handle, stat } = await openRegularNoFollow(file);
   try {
-    const parsed = JSON.parse(await fsp.readFile(file, "utf8"));
+    if (stat.size > INLINE_BODY_BYTES) return "files";
+    const parsed = JSON.parse(await handle.readFile("utf8"));
     if (STRUCTURED_KINDS.has(parsed?.kind)) return parsed.kind;
     return Array.isArray(parsed?.fields) ? "form" : "files";
   } catch (err) {
     if (err instanceof SyntaxError) return "files";
     throw err;
+  } finally {
+    await handle.close();
   }
 }
 
 async function fileDraft(file, size, wantedKind) {
   if (size === 0) throw new PublishError(`${file} is empty`);
-  const kind = wantedKind ?? (await inferKind(file, size));
+  const name = path.basename(file);
+  const real = await fsp.realpath(file);
+  const kind = wantedKind ?? (await inferKind(real, size, name));
   if (!["html", "markdown", "files"].includes(kind)) {
-    const text = await readDocument(file);
+    const text = await readDocument(real);
     if (text === null) throw new PublishError(`${file} is not UTF-8 text below 16 MB; use kind "files"`);
-    const title = path.parse(file).name;
+    const title = path.parse(name).name;
     if (!STRUCTURED_KINDS.has(kind)) return { kind, title, body: text, files: new Map(), warnings: [] };
     let parsed;
     try {
@@ -295,15 +340,16 @@ async function fileDraft(file, size, wantedKind) {
     return { kind, title, payload, files: new Map(), warnings: [] };
   }
   const set = new FileSet();
-  const name = await set.addFile(file);
-  const title = await fileTitle(file);
+  const entryName = await set.addFile(file);
+  const entryReal = set.files.get(entryName) ?? real;
+  const title = await fileTitle(entryReal, entryName);
   // Links between pages use the file name, and a body has none.
-  const hasOtherPages = kind === "html" && [...set.files.keys()].some((other) => other !== name && PAGE.test(other));
-  const text = kind === "files" || size > INLINE_BODY_BYTES || hasOtherPages ? null : await readDocument(file);
+  const hasOtherPages = kind === "html" && [...set.files.keys()].some((other) => other !== entryName && PAGE.test(other));
+  const text = kind === "files" || size > INLINE_BODY_BYTES || hasOtherPages ? null : await readDocument(entryReal);
   if (text === null || text.trim() === "") {
-    return { kind: kind === "html" ? "html" : "files", title, entry: name, files: set.files, warnings: set.warnings };
+    return { kind: kind === "html" ? "html" : "files", title, entry: entryName, files: set.files, warnings: set.warnings };
   }
-  set.files.delete(name);
+  set.files.delete(entryName);
   return { kind, title, body: text, files: set.files, warnings: set.warnings };
 }
 
@@ -347,13 +393,34 @@ export async function draftPaths(paths, { cwd = process.cwd(), kind } = {}) {
 }
 
 async function hashFile(file) {
+  let opened;
+  try {
+    opened = await openRegularNoFollow(file);
+  } catch (err) {
+    if (err instanceof PublishError) throw err;
+    throw new PublishError(`cannot read ${file}: ${err?.code ?? err?.message ?? err}`);
+  }
+  const { handle, stat } = opened;
   const sha = crypto.createHash("sha256");
   let size = 0;
-  for await (const chunk of fs.createReadStream(file, { highWaterMark: 1024 * 1024 })) {
-    sha.update(chunk);
-    size += chunk.length;
+  let stream = null;
+  try {
+    stream = handle.createReadStream({ highWaterMark: 1024 * 1024, autoClose: true });
+    for await (const chunk of stream) {
+      sha.update(chunk);
+      size += chunk.length;
+    }
+  } catch (err) {
+    if (stream === null) await handle.close();
+    if (err instanceof PublishError) throw err;
+    throw new PublishError(`cannot read ${file}: ${err?.code ?? err?.message ?? err}`);
   }
-  return { file, sha256: sha.digest("hex"), size };
+  return {
+    file,
+    sha256: sha.digest("hex"),
+    size,
+    identity: { dev: stat.dev, ino: stat.ino },
+  };
 }
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -366,46 +433,65 @@ class Hub {
   }
 
   /** Send JSON, or a part of a file as a stream. Resolves with every HTTP status. */
-  request(method, route, { json, part, timeoutMs = PART_TIMEOUT_MS } = {}) {
+  async request(method, route, { json, part, timeoutMs = PART_TIMEOUT_MS } = {}) {
     const url = new URL(`${this.baseUrl}${route}`);
     const headers = { ...this.headers, Accept: "application/json" };
     const text = json === undefined ? null : JSON.stringify(json);
+    let partHandle = null;
     if (text !== null) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(Buffer.byteLength(text));
     } else if (part !== undefined) {
+      const opened = await openRegularNoFollow(part.file, part.identity ?? null);
+      if (part.length === 0) {
+        await opened.handle.close();
+      } else {
+        partHandle = opened.handle;
+      }
       headers["Content-Type"] = "application/octet-stream";
       headers["Content-Length"] = String(part.length);
     }
-    return new Promise((resolve, reject) => {
-      const client = url.protocol === "https:" ? https : http;
-      const req = client.request(url, { method, headers, timeout: timeoutMs }, (res) => {
-        const chunks = [];
-        res.on("error", reject);
-        res.on("data", (chunk) => chunks.push(chunk));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          let body = null;
-          try {
-            body = JSON.parse(raw);
-          } catch (err) {
-            if (!(err instanceof SyntaxError)) throw err;
-            body = null;
-          }
-          resolve({ status: res.statusCode ?? 0, body, raw });
+    try {
+      return await new Promise((resolve, reject) => {
+        const client = url.protocol === "https:" ? https : http;
+        const req = client.request(url, { method, headers, timeout: timeoutMs }, (res) => {
+          const chunks = [];
+          res.on("error", reject);
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            let body = null;
+            try {
+              body = JSON.parse(raw);
+            } catch (err) {
+              if (!(err instanceof SyntaxError)) throw err;
+              body = null;
+            }
+            resolve({ status: res.statusCode ?? 0, body, raw });
+          });
         });
+        req.on("timeout", () => req.destroy(new Error(`${method} ${url.pathname} timed out`)));
+        req.on("error", reject);
+        if (partHandle === null) {
+          req.end(text ?? undefined);
+          return;
+        }
+        const source = partHandle.createReadStream({
+          start: part.start,
+          end: part.start + part.length - 1,
+          autoClose: true,
+        });
+        partHandle = null;
+        source.on("error", (err) => req.destroy(err));
+        req.on("close", () => source.destroy());
+        source.pipe(req);
       });
-      req.on("timeout", () => req.destroy(new Error(`${method} ${url.pathname} timed out`)));
-      req.on("error", reject);
-      if (part === undefined || part.length === 0) {
-        req.end(text ?? undefined);
-        return;
+    } catch (err) {
+      if (partHandle !== null) {
+        await partHandle.close();
       }
-      const source = fs.createReadStream(part.file, { start: part.start, end: part.start + part.length - 1 });
-      source.on("error", (err) => req.destroy(err));
-      req.on("close", () => source.destroy());
-      source.pipe(req);
-    });
+      throw err;
+    }
   }
 
   async json(method, route, json) {
@@ -429,7 +515,7 @@ class Hub {
   }
 
   /** Send one file in parts. After an error, ask the hub for its offset and continue there. */
-  async upload({ file, sha256, size }) {
+  async upload({ file, sha256, size, identity }) {
     const route = `/api/blobs/${sha256}`;
     let offset = 0;
     let stalled = 0;
@@ -438,7 +524,9 @@ class Hub {
       let next = null;
       let problem;
       try {
-        const answer = await this.request("PUT", `${route}?offset=${offset}&size=${size}`, { part: { file, start: offset, length } });
+        const answer = await this.request("PUT", `${route}?offset=${offset}&size=${size}`, {
+          part: { file, start: offset, length, identity },
+        });
         if (answer.body?.complete === true) return;
         if (answer.status === 409 || (answer.status >= 200 && answer.status < 300)) next = answer.body?.offset ?? offset;
         else if (answer.status === 422) throw new PublishError(`${file} changed during the upload; publish again`);
@@ -446,7 +534,9 @@ class Hub {
         else problem = httpError(`upload of ${file}`, answer);
       } catch (err) {
         if (err instanceof PublishError) throw err;
-        if (["ENOENT", "EACCES", "EISDIR"].includes(err?.code)) throw new PublishError(`cannot read ${file}: ${err.code}`);
+        if (["ENOENT", "EACCES", "EISDIR", "ELOOP", "EINVAL", "ENOTDIR"].includes(err?.code)) {
+          throw new PublishError(`cannot read ${file}: ${err.code}`);
+        }
         problem = err;
       }
       if (next === null) next = (await this.storedOffset(route)) ?? offset;
