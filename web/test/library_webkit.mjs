@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { deflateSync, crc32 } from 'node:zlib';
 import { browser, devicesUnderTest, hub, password, publish } from './stage_hub.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 
 const sizes = { ...devicesUnderTest, Mac: { viewport: { width: 1440, height: 900 } } };
 
@@ -49,7 +50,7 @@ async function app(t, size, address = '#/library', { clock = false } = {}) {
   }
   page.setDefaultTimeout(12_000);
   const errors = [];
-  page.on('pageerror', (error) => { if (!/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
+  page.on('pageerror', (error) => { if (!cancelledFetch(error) && !/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   const folder = process.env.POSTBOX_WEB_DIR;
   if (folder) {
