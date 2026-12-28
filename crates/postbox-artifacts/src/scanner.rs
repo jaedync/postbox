@@ -149,14 +149,43 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
     })
 }
 
+/// Maximum UTF-8 byte length kept for `PrivateInfra` finding snippets before appending `...` (R2 H-1).
+pub const MAX_INFRA_SNIPPET_BYTES: usize = 160;
+
+fn truncate_infra_snippet(raw: &str) -> String {
+    if raw.len() <= MAX_INFRA_SNIPPET_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_INFRA_SNIPPET_BYTES;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&raw[..end]);
+    out.push_str("...");
+    out
+}
+
 fn redact_secret(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.len() <= 8 {
+    let mut chars = raw.chars();
+    let mut head = String::with_capacity(16);
+    for _ in 0..4 {
+        match chars.next() {
+            Some(c) => head.push(c),
+            None => return "<redacted>".to_string(),
+        }
+    }
+    // Require more than 8 characters before revealing a short prefix and suffix.
+    if chars.clone().take(5).count() < 5 {
         return "<redacted>".to_string();
     }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 2..].iter().collect();
-    format!("{head}...{tail}")
+    let mut tail_rev = raw.chars().rev();
+    let last = tail_rev.next();
+    let prev = tail_rev.next();
+    match (prev, last) {
+        (Some(a), Some(b)) => format!("{head}...{a}{b}"),
+        _ => "<redacted>".to_string(),
+    }
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -807,7 +836,7 @@ impl PublishScanner {
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
-                    snippet: caps[0].to_string(),
+                    snippet: truncate_infra_snippet(&caps[0]),
                     line,
                     file: None,
                 });
@@ -822,7 +851,7 @@ impl PublishScanner {
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
-                    snippet: m.as_str().to_string(),
+                    snippet: truncate_infra_snippet(m.as_str()),
                     line,
                     file: None,
                 });
@@ -837,7 +866,7 @@ impl PublishScanner {
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
-                    snippet: m.as_str().to_string(),
+                    snippet: truncate_infra_snippet(m.as_str()),
                     line,
                     file: None,
                 });
@@ -1185,5 +1214,66 @@ mod tests {
             ),
             "Secret after PrivateInfra flood must still refuse even when private=true"
         );
+    }
+
+    #[test]
+    fn r2_h1_truncates_oversized_infra_snippets_on_utf8_boundaries() {
+        let max_with_ellipsis = 160 + 3;
+
+        // 1. Multi-KB custom_infra match (`0.+`).
+        let custom_scanner = PublishScanner::new(&["0.+".to_string()]).unwrap();
+        let long_custom = format!("0{}", "x".repeat(8_192));
+        let custom_findings = custom_scanner.scan(&long_custom);
+        assert_eq!(custom_findings.len(), 1);
+        assert!(
+            custom_findings[0].snippet.len() <= max_with_ellipsis,
+            "custom_infra snippet must be bounded, got {} bytes",
+            custom_findings[0].snippet.len()
+        );
+        assert!(custom_findings[0].snippet.ends_with("..."));
+
+        // 2. Multi-KB built-in user_path match.
+        let builtin_scanner = PublishScanner::new(&[]).unwrap();
+        let long_path = format!("/home/alice/{}", "p".repeat(8_192));
+        let path_findings = builtin_scanner.scan(&long_path);
+        assert_eq!(path_findings.len(), 1);
+        assert!(
+            path_findings[0].snippet.len() <= max_with_ellipsis,
+            "user_path snippet must be bounded, got {} bytes",
+            path_findings[0].snippet.len()
+        );
+        assert!(path_findings[0].snippet.ends_with("..."));
+
+        // 3. Multi-KB built-in private_host match.
+        let long_host = format!("{}box.internal", "sub.".repeat(2_000));
+        let host_findings = builtin_scanner.scan(&long_host);
+        assert_eq!(host_findings.len(), 1);
+        assert!(
+            host_findings[0].snippet.len() <= max_with_ellipsis,
+            "private_host snippet must be bounded, got {} bytes",
+            host_findings[0].snippet.len()
+        );
+        assert!(host_findings[0].snippet.ends_with("..."));
+
+        // 4. Multi-byte UTF-8 straddling byte 160 must truncate cleanly without panicking.
+        for (pad_len, ch) in [(158, "😀"), (159, "😀"), (159, "é")] {
+            let line = format!("0{}{}{}", "a".repeat(pad_len - 1), ch, "z".repeat(500));
+            let findings = custom_scanner.scan(&line);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0].snippet.len() <= max_with_ellipsis,
+                "UTF-8 custom_infra snippet must be bounded, got {} bytes",
+                findings[0].snippet.len()
+            );
+            assert!(findings[0].snippet.ends_with("..."));
+        }
+
+        // 5. Exact 160-byte snippet stays untruncated, and redact_secret stays O(1) and exact.
+        let exact_160 = format!("0{}", "a".repeat(MAX_INFRA_SNIPPET_BYTES - 1));
+        assert_eq!(custom_scanner.scan(&exact_160)[0].snippet, exact_160);
+        assert_eq!(redact_secret("12345678"), "<redacted>");
+        assert_eq!(redact_secret("123456789"), "1234...89");
+        let huge_secret = format!("abcd{}yz", "x".repeat(16_384));
+        assert_eq!(redact_secret(&huge_secret), "abcd...yz");
     }
 }
