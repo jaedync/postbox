@@ -699,6 +699,7 @@ async fn run_serve(
     };
     let db_path = data_dir.join("postbox.db");
     precreate_private_file(&db_path)?;
+    enforce_private_sqlite_permissions(&db_path)?;
     let store = Store::open(&db_path, Config::default())?;
     enforce_private_sqlite_permissions(&db_path)?;
     let paintings_dir = std::env::var_os("POSTBOX_PAINTINGS_DIR")
@@ -954,6 +955,7 @@ async fn run_token_cmd(
             ensure_private_dir(data_dir)?;
             let db_path = data_dir.join("postbox.db");
             precreate_private_file(&db_path)?;
+            enforce_private_sqlite_permissions(&db_path)?;
             let mut store = Store::open(&db_path, Config::default())?;
             enforce_private_sqlite_permissions(&db_path)?;
             let (meta, raw_token) = match scope {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use postbox_artifacts::bundle::{default_entry, viewer_for, Viewer};
 use serde_json::Value;
 
-use super::source::{file_title, stem, FileSet};
+use super::source::{file_title_for, open_regular_nofollow, stem, FileSet};
 use super::PublishKind;
 
 /// A larger document goes up as a file, because the hub keeps a body in its database.
@@ -42,14 +42,18 @@ fn structured_kind(text: &str) -> Option<PublishKind> {
     }
 }
 
-fn infer_kind(path: &Path) -> Result<PublishKind, String> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+fn infer_kind(real: &Path, display_path: &Path) -> Result<PublishKind, String> {
+    let ext = display_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     Ok(match ext.as_str() {
         "html" | "htm" => PublishKind::Html,
         "md" | "markdown" => PublishKind::Markdown,
         "diff" | "patch" => PublishKind::Diff,
-        "json" if size(path)? <= INLINE_BODY_BYTES => {
-            structured_kind(&read_text(path)?).unwrap_or(PublishKind::Files)
+        "json" if regular_size(real)? <= INLINE_BODY_BYTES => {
+            structured_kind(&read_text(real)?).unwrap_or(PublishKind::Files)
         }
         _ => PublishKind::Files,
     })
@@ -59,8 +63,20 @@ fn size(path: &Path) -> Result<u64, String> {
     std::fs::metadata(path).map(|m| m.len()).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+fn regular_size(path: &Path) -> Result<u64, String> {
+    let fail = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+    open_regular_nofollow(path)
+        .and_then(|file| file.metadata())
+        .map(|meta| meta.len())
+        .map_err(fail)
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    let fail = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+    let mut file = open_regular_nofollow(path).map_err(fail)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(fail)?;
+    Ok(text)
 }
 
 /// Draft of a kind that the hub reads as text or as JSON.
@@ -84,23 +100,27 @@ fn files_draft(kind: PublishKind, title: String, entry: Option<String>, set: Fil
 }
 
 fn file_draft(path: &Path, kind: Option<PublishKind>) -> Result<Draft, String> {
-    let bytes = size(path)?;
+    let real = path
+        .canonicalize()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = regular_size(&real)?;
     if bytes == 0 {
         return Err(format!("{} is empty", path.display()));
     }
     let kind = match kind {
         Some(kind) => kind,
-        None => infer_kind(path)?,
+        None => infer_kind(&real, path)?,
     };
     if !matches!(kind, PublishKind::Html | PublishKind::Markdown | PublishKind::Files) {
         if bytes > MAX_STRUCTURED_BYTES {
             return Err(format!("{} is larger than 32 MB; use --kind files", path.display()));
         }
-        return text_draft(kind, stem(path), read_text(path)?);
+        return text_draft(kind, stem(path), read_text(&real)?);
     }
     let mut set = FileSet::default();
     let name = set.add_file(path)?;
-    let title = file_title(path)?;
+    let entry_real = set.files.get(&name).cloned().unwrap_or(real);
+    let title = file_title_for(&entry_real, &name)?;
     // Links between pages use the file name, and a body has none.
     let has_other_pages = kind == PublishKind::Html
         && set.files.keys().any(|other| *other != name && viewer_for(other) == Viewer::Page);
@@ -109,7 +129,7 @@ fn file_draft(path: &Path, kind: Option<PublishKind>) -> Result<Draft, String> {
         return Ok(files_draft(kind, title, Some(name), set));
     }
     set.files.remove(&name);
-    let draft = text_draft(kind, title, read_text(path)?)?;
+    let draft = text_draft(kind, title, read_text(&entry_real)?)?;
     Ok(Draft { files: set.files, warnings: set.warnings, ..draft })
 }
 
@@ -140,7 +160,7 @@ fn many_draft(paths: &[PathBuf], kind: Option<PublishKind>) -> Result<Draft, Str
     let names: Vec<&str> = set.files.keys().map(String::as_str).collect();
     let page = default_entry(&names).filter(|name| matches!(viewer_for(name), Viewer::Page | Viewer::Markdown));
     let title = match (page, paths) {
-        (Some(page), _) => file_title(&set.files[page])?,
+        (Some(page), _) => file_title_for(&set.files[page], page)?,
         (None, [folder]) => folder_name(folder)?,
         (None, _) => format!("{} and {} more", folder_name(&paths[0])?, paths.len() - 1),
     };
@@ -226,5 +246,39 @@ mod tests {
         assert!(draft(&[at("w")], Some(PublishKind::Diff)).is_err());
         std::fs::create_dir(at("empty")).unwrap();
         assert!(draft(&[at("empty")], None).unwrap_err().contains("no files"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publishing_a_symlinked_page_or_markdown_file_works_and_read_text_refuses_symlinks() {
+        let dir = folder(&[
+            ("targets/page.html", "<title>Linked Page</title><img src=pic.png>"),
+            ("targets/note.md", "# Linked Note\nHello."),
+            ("targets/form.json", r#"{"fields":[]}"#),
+            ("links/pic.png", "png"),
+        ]);
+        let link_html = dir.path().join("links/entry.html");
+        let link_md = dir.path().join("links/entry.md");
+        let link_json = dir.path().join("links/entry.json");
+        std::os::unix::fs::symlink(dir.path().join("targets/page.html"), &link_html).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("targets/note.md"), &link_md).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("targets/form.json"), &link_json).unwrap();
+
+        let html = draft(std::slice::from_ref(&link_html), None).unwrap();
+        assert_eq!(html.kind, PublishKind::Html);
+        assert_eq!(html.title, "Linked Page");
+        assert_eq!(names(&html), vec!["pic.png"]);
+
+        let md = draft(&[link_md], None).unwrap();
+        assert_eq!(md.kind, PublishKind::Markdown);
+        assert_eq!(md.title, "Linked Note");
+
+        let form = draft(&[link_json], None).unwrap();
+        assert_eq!(form.kind, PublishKind::Form);
+        assert_eq!(form.title, "entry");
+
+        // Direct read_text on an uncanonicalized symlink must still fail closed.
+        let err = read_text(&link_html).unwrap_err();
+        assert!(err.contains("cannot read"), "read_text must refuse symlinks, got: {err}");
     }
 }

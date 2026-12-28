@@ -2301,4 +2301,85 @@ async fn cli_local_bootstrap_and_serve_enforce_private_dir_and_db_permissions_un
         tightened_mode, 0o700,
         "pre-existing loose data_dir must be tightened to 0700, got {tightened_mode:04o}"
     );
+
+    // 4. M1: `postbox password set --local-db` under umask 0022 creates 0700 dir and 0600 DB + sidecars.
+    let pw_dir = root.path().join("fresh-password-local-dir");
+    let mut pw_child = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "password",
+            "set",
+            "--local-db",
+            "--password-stdin",
+            "--data-dir",
+            pw_dir.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = pw_child.stdin.as_mut().unwrap();
+        stdin.write_all(b"correct-horse-battery\n").unwrap();
+    }
+    let pw_out = pw_child.wait_with_output().unwrap();
+    assert!(
+        pw_out.status.success(),
+        "password set --local-db failed: {}",
+        String::from_utf8_lossy(&pw_out.stderr)
+    );
+    let pw_dir_mode = std::fs::metadata(&pw_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        pw_dir_mode, 0o700,
+        "password set --local-db data_dir must be 0700 under umask 0022, got {pw_dir_mode:04o}"
+    );
+    let pw_db_mode = std::fs::metadata(pw_dir.join("postbox.db"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        pw_db_mode, 0o600,
+        "password set --local-db postbox.db must be 0600 under umask 0022, got {pw_db_mode:04o}"
+    );
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = pw_dir.join(format!("postbox.db{suffix}"));
+        if sidecar.exists() {
+            let mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "password sidecar {suffix} must be 0600, got {mode:04o}");
+        }
+    }
+
+    // 5. L1: pre-existing -wal symlink is refused BEFORE Store::open writes to it.
+    let wal_symlink_dir = root.path().join("wal-symlink-dir");
+    std::fs::create_dir_all(&wal_symlink_dir).unwrap();
+    std::fs::set_permissions(&wal_symlink_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let victim = root.path().join("outside-victim.txt");
+    std::fs::write(&victim, b"UNTOUCHED").unwrap();
+    std::os::unix::fs::symlink(&victim, wal_symlink_dir.join("postbox.db-wal")).unwrap();
+    let wal_boot = Command::new(bin)
+        .args([
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--data-dir",
+            wal_symlink_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !wal_boot.status.success(),
+        "bootstrap must refuse pre-existing postbox.db-wal symlink before opening SQLite"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        b"UNTOUCHED",
+        "symlink target must remain completely untouched"
+    );
 }

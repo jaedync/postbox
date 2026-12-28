@@ -476,13 +476,12 @@ class Hub {
           req.end(text ?? undefined);
           return;
         }
-        const ownedHandle = partHandle;
-        partHandle = null;
-        const source = ownedHandle.createReadStream({
+        const source = partHandle.createReadStream({
           start: part.start,
           end: part.start + part.length - 1,
           autoClose: true,
         });
+        partHandle = null;
         source.on("error", (err) => req.destroy(err));
         req.on("close", () => source.destroy());
         source.pipe(req);

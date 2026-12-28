@@ -277,15 +277,23 @@ pub fn stem(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("artifact").to_string()
 }
 
-/// Title of a file: from its content, else from its name. The type of a source file is a part of its name.
-pub fn file_title(path: &Path) -> Result<String, String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let title = match viewer_for(name) {
-        Viewer::Page | Viewer::Markdown => read_document(path)?.and_then(|text| document_title(name, &text)),
-        Viewer::Text | Viewer::Download => squeeze(name),
+/// Title of a resolved file using `display_name` for viewer type and fallback stem.
+pub fn file_title_for(path: &Path, display_name: &str) -> Result<String, String> {
+    let title = match viewer_for(display_name) {
+        Viewer::Page | Viewer::Markdown => {
+            read_document(path)?.and_then(|text| document_title(display_name, &text))
+        }
+        Viewer::Text | Viewer::Download => squeeze(display_name),
         _ => None,
     };
-    Ok(title.unwrap_or_else(|| stem(path)))
+    Ok(title.unwrap_or_else(|| stem(Path::new(display_name))))
+}
+
+/// Title of a file: from its content, else from its name. The type of a source file is a part of its name.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn file_title(path: &Path) -> Result<String, String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    file_title_for(path, name)
 }
 
 #[cfg(test)]
