@@ -47,9 +47,9 @@ function until(source, marker, next, text = "") {
 function offlineApi(source) {
   // Retain createApiClient's demo operations, including answer submission, but
   // omit all HTTP/SSE code, sample credentials and device enrollment methods.
-  source = source.slice(0, position(source, "function doFetch(url, options)")) +
+  source = source.slice(0, position(source, "async function doFetch(url, options)")) +
     'throw new Error("This preview requires demo mode.");\n}';
-  source = until(source, "function buildDemoFixtures()", "export function createApiClient(",
+  source = until(source, "function buildDemoFixtures()", "const isTransientStatus =",
     'import { buildDemoFixtures } from "../../scripts/preview-fixtures.mjs";\n');
   source = until(source, "async approveDevice(", "async listTokens(");
   source = until(source, "async createToken(", "async getAdminStatus(");

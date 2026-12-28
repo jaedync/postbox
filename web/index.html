@@ -37,6 +37,43 @@
   <link rel="preload" href="./fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" as="style" href="./styles.css">
   <link rel="preload" as="style" href="./agents.css">
+  <!-- Every script that app.js imports, so that they load at the same time (web/test/module-preload.test.mjs). -->
+  <link rel="modulepreload" href="./src/addresses.js">
+  <link rel="modulepreload" href="./src/agents-view.js">
+  <link rel="modulepreload" href="./src/api.js">
+  <link rel="modulepreload" href="./src/attention.js">
+  <link rel="modulepreload" href="./src/avatars.js">
+  <link rel="modulepreload" href="./src/calm-pick.js">
+  <link rel="modulepreload" href="./src/calm.js">
+  <link rel="modulepreload" href="./src/decisions.js">
+  <link rel="modulepreload" href="./src/demo-library.js">
+  <link rel="modulepreload" href="./src/diff.js">
+  <link rel="modulepreload" href="./src/file-text.js">
+  <link rel="modulepreload" href="./src/forum-delivery.js">
+  <link rel="modulepreload" href="./src/forum-reading.js">
+  <link rel="modulepreload" href="./src/forum-receipts.js">
+  <link rel="modulepreload" href="./src/glide.js">
+  <link rel="modulepreload" href="./src/layers.js">
+  <link rel="modulepreload" href="./src/library.js">
+  <link rel="modulepreload" href="./src/lightbox.js">
+  <link rel="modulepreload" href="./src/mermaid.js">
+  <link rel="modulepreload" href="./src/motion.js">
+  <link rel="modulepreload" href="./src/overlay.js">
+  <link rel="modulepreload" href="./src/palette.js">
+  <link rel="modulepreload" href="./src/password-settings.js">
+  <link rel="modulepreload" href="./src/post-links.js">
+  <link rel="modulepreload" href="./src/profile-photos.js">
+  <link rel="modulepreload" href="./src/profile-popover.js">
+  <link rel="modulepreload" href="./src/push.js">
+  <link rel="modulepreload" href="./src/read-order.js">
+  <link rel="modulepreload" href="./src/renderers.js">
+  <link rel="modulepreload" href="./src/stage.js">
+  <link rel="modulepreload" href="./src/state.js">
+  <link rel="modulepreload" href="./src/tap-guard.js">
+  <link rel="modulepreload" href="./src/themes.js">
+  <link rel="modulepreload" href="./src/topic-changes.js">
+  <link rel="modulepreload" href="./src/ui-version.js">
+  <link rel="modulepreload" href="./src/viewers.js">
 </head>
 <body>
   <div id="startup" role="status">

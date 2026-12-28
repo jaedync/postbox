@@ -196,8 +196,28 @@ async fn lan_session_is_a_real_human_session() {
     assert_eq!(Client::lan().send(&app, "GET", "/api/threads", None).await.status, StatusCode::UNAUTHORIZED);
 }
 
-/// A link to a private artifact is often the first page of a browser. The browser asks for a LAN session
-/// only after a `401`, so a read without a valid session must never answer with `403`.
+/// The browser cannot read its `HttpOnly` cookie, so the page says when it has no session.
+#[tokio::test]
+async fn the_workspace_says_when_the_browser_has_no_session() {
+    const NO_SESSION: &str = "data-session=\"none\"";
+    let app = router(state_of(ServerMode::Local));
+    let cold = Client::lan();
+    for client in [&cold, &cold.with("cookie", "postbox_session=pbx_ended")] {
+        let page = client.send(&app, "GET", "/", None).await;
+        assert!(is_workspace(&page));
+        assert_eq!(page.text.matches(NO_SESSION).count(), 1);
+        assert_eq!(page.headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(page.headers.get(header::SET_COOKIE).is_none(), "a GET never opens a session");
+    }
+    let page = cold.signed_in(&app).await.send(&app, "GET", "/", None).await;
+    assert!(is_workspace(&page));
+    assert!(!page.text.contains("data-session"), "a page with a session says nothing about it");
+    let landing = Client::from_peer(Some("203.0.113.9")).send(&app, "GET", "/", None).await;
+    assert!(is_landing(&landing) && !landing.text.contains("data-session=\""));
+}
+
+/// A link to a private artifact is often the first page of a browser. After its session ends, the browser
+/// asks for a new one only after a `401`, so a read without a valid session must never answer with `403`.
 #[tokio::test]
 async fn a_cold_browser_reads_a_private_artifact_after_one_lan_session() {
     let app = router(state_of(ServerMode::Local));

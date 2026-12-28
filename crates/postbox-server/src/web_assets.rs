@@ -202,6 +202,13 @@ fn is_web_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
     )
 }
 
+/// The page for a browser without a session. The browser cannot read its `HttpOnly` cookie, so the page
+/// says that `POST /api/auth/lan-session` must come before the first API request.
+fn index_html_without_session() -> &'static str {
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    RENDERED.get_or_init(|| rendered_index_html().replacen("<html ", "<html data-session=\"none\" ", 1))
+}
+
 fn apply_private_auth_cache_headers(resp: &mut Response, cache_control: &'static str) {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
@@ -265,7 +272,12 @@ async fn index_html(
     if !may_open_workspace(&state, &headers, &extensions) {
         return landing_html_response();
     }
-    let mut resp = static_response(rendered_index_html(), "text/html; charset=utf-8");
+    let page = if is_web_authenticated(&state, &headers) {
+        rendered_index_html()
+    } else {
+        index_html_without_session()
+    };
+    let mut resp = static_response(page, "text/html; charset=utf-8");
     // The same address answers with the sign-in page after a password is set.
     apply_private_auth_cache_headers(&mut resp, "no-store");
     resp.headers_mut()
@@ -706,6 +718,30 @@ mod tests {
         files.sort();
         let served: Vec<_> = MODULES.iter().map(|(name, _)| *name).collect();
         assert_eq!(served, files);
+    }
+
+    /// The browser reuses a preload only for the same address, and `app.js` imports `./name.js`.
+    #[tokio::test]
+    async fn the_page_preloads_each_script_from_the_address_that_the_imports_resolve_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let app = crate::router(AppState::new(store));
+        let page = app.clone().oneshot(local_get("/")).await.unwrap();
+        let bytes = axum::body::to_bytes(page.into_body(), 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        let hrefs: Vec<_> = html
+            .split("<link rel=\"modulepreload\" href=\"")
+            .skip(1)
+            .map(|rest| rest.split_once('"').unwrap().0)
+            .collect();
+        assert!(hrefs.len() > 30, "{hrefs:?}");
+        let folder = format!("./ui/{}/src/", ui_version());
+        for href in hrefs {
+            let name = href.strip_prefix(&folder).unwrap_or_else(|| panic!("{href}"));
+            assert!(MODULES.iter().any(|(known, _)| *known == name), "{href}");
+            let file = app.clone().oneshot(local_get(&href[1..])).await.unwrap();
+            assert_eq!(file.status(), StatusCode::OK, "{href}");
+        }
     }
 
     #[tokio::test]

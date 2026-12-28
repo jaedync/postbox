@@ -1586,7 +1586,25 @@ function syncCalm() {
   calm.sync(shouldShow, state.calm.tag);
 }
 
-async function hydrateNormalizedArtifact(raw) {
+// The list names the kind of an attachment, so its parts load with it and not after it.
+function startArtifactParts(id, kind) {
+  if (demoMode || !["form", "markdown"].includes(kind)) return {};
+  const parts = kind === "form"
+    ? { answers: api.getArtifactAnswers(id) }
+    : { comments: api.getArtifactComments(id), revisions: api.getArtifactRevisions(id) };
+  // hydrateNormalizedArtifact reads the errors. The artifact can fail first.
+  for (const part of Object.values(parts)) part.catch(() => {});
+  return parts;
+}
+
+// An answer can land between the two requests, and the early one can fail. Then the answers load after the form.
+async function answersOf(raw, early) {
+  const envelope = await early?.catch(() => null);
+  const current = envelope && envelope.server_rev === (raw.artifact?.server_rev ?? raw.server_rev);
+  return current ? envelope : api.getArtifactAnswers(raw.artifact?.id ?? raw.id);
+}
+
+async function hydrateNormalizedArtifact(raw, parts = {}) {
   if (!raw) return null;
   const artifactId = raw.artifact?.id ?? raw.id;
   const kind = raw.artifact?.kind ?? raw.kind;
@@ -1604,18 +1622,18 @@ async function hydrateNormalizedArtifact(raw) {
       });
     const revPromise =
       kind === "markdown" || kind === "diff" || (raw.artifact?.current_rev || 1) > 1
-        ? loadOptional(api.getArtifactRevisions(artifactId), "artifact revisions")
+        ? loadOptional(parts.revisions ?? api.getArtifactRevisions(artifactId), "artifact revisions")
         : Promise.resolve(null);
 
     if (kind === "markdown") {
       const [cRes, rRes] = await Promise.all([
-        loadOptional(api.getArtifactComments(artifactId), "artifact comments"),
+        loadOptional(parts.comments ?? api.getArtifactComments(artifactId), "artifact comments"),
         revPromise,
       ]);
       comments = Array.isArray(cRes?.comments) ? cRes.comments : [];
       if (Array.isArray(rRes?.revisions) && rRes.revisions.length > 0) revisions = rRes.revisions;
     } else if (kind === "form") {
-      const [aRes, rRes] = await Promise.all([api.getArtifactAnswers(artifactId), revPromise]);
+      const [aRes, rRes] = await Promise.all([answersOf(raw, parts.answers), revPromise]);
       answersEnvelope = aRes;
       if (Array.isArray(rRes?.revisions) && rRes.revisions.length > 0) revisions = rRes.revisions;
     } else {
@@ -1631,10 +1649,11 @@ async function hydrateNormalizedArtifact(raw) {
   return normalized;
 }
 
-async function loadNormalizedArtifact(artifactId, rev) {
+async function loadNormalizedArtifact(artifactId, rev, kind) {
   if (!artifactId) return null;
+  const parts = startArtifactParts(artifactId, kind);
   const raw = await api.getArtifact(artifactId, rev);
-  return hydrateNormalizedArtifact(raw);
+  return hydrateNormalizedArtifact(raw, parts);
 }
 
 function markSelectedConversationRead() {
@@ -1820,7 +1839,7 @@ async function ensureThreadArtifact(threadId) {
 
     const artifactId = current.artifact_id;
     // The posts still show when the artifact does not load.
-    let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId).catch(error => {
+    let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId, undefined, current.artifact_kind).catch(error => {
       dispatch({ type: "NOTICE_ERROR", text: error?.message || "Failed to load thread details." });
       return null;
     }) : current.artifact;

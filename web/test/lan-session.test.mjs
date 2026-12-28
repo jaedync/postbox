@@ -94,6 +94,64 @@ for (const [name, answer, status] of [
   });
 }
 
+const paths = (server) => server.requests.map((r) => r.url);
+
+test("a page without a session asks for the LAN session before its first requests", async () => {
+  const server = makeServer({ passwordless: true });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl, sessionMissing: true });
+  assert.deepEqual(paths(server), [], "nothing goes out before the app asks");
+  await Promise.all([api.listThreads(), api.requestEventTicket(), api.getMe()]);
+  await api.getActivity();
+  assert.deepEqual(paths(server), [LAN_SESSION, "/api/threads", "/api/events/ticket", "/api/me", "/api/activity"]);
+  assert.equal(server.lanRequests()[0].method, "POST");
+
+  server.cookie = false; // the hub ended this session
+  assert.deepEqual(await api.listThreads(), [{ url: "/api/threads" }]);
+  assert.equal(server.lanRequests().length, 2);
+});
+
+test("a page without a session goes to the sign-in screen when the hub refuses the LAN session", async () => {
+  const server = makeServer({ passwordless: false });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl, sessionMissing: true });
+  const results = await Promise.allSettled([api.listThreads(), api.requestEventTicket()]);
+  assert.deepEqual(results.map((r) => r.reason?.status), [401, 401]);
+  assert.deepEqual(paths(server), [LAN_SESSION, "/api/threads", "/api/events/ticket"]);
+});
+
+test("a stored token goes out first, also from a page without a session", async () => {
+  const server = makeServer({ passwordless: true, bearer: "tok" });
+  const api = createApiClient({ getToken: () => "tok", fetchImpl: server.fetchImpl, sessionMissing: true });
+  await Promise.all([api.listThreads(), api.getMe()]);
+  assert.deepEqual(paths(server), ["/api/threads", "/api/me"]);
+});
+
+test("a page without a session asks again after a hub that gave no answer", async () => {
+  const server = makeServer({ passwordless: true });
+  let down = true;
+  const api = createApiClient({
+    getToken: () => "",
+    sessionMissing: true,
+    fetchImpl: async (url, opts) => (url === LAN_SESSION && down ? new Response("", { status: 502 }) : server.fetchImpl(url, opts)),
+  });
+  await assert.rejects(() => api.listThreads(), (err) => err.status === 502);
+  assert.deepEqual(paths(server), [], "no request goes out without a session");
+  down = false;
+  await api.listThreads();
+  assert.deepEqual(paths(server), [LAN_SESSION, "/api/threads"]);
+});
+
+test("a request that stops during the wait for the LAN session is not sent", async () => {
+  const server = makeServer({ passwordless: true });
+  const stop = new AbortController();
+  const api = createApiClient({
+    getToken: () => "",
+    sessionMissing: true,
+    fetchImpl: async (url, opts) => { stop.abort(); return server.fetchImpl(url, opts); },
+  });
+  await assert.rejects(() => api.requestEventTicket(stop.signal), { name: "AbortError" });
+  assert.deepEqual(paths(server), [LAN_SESSION]);
+});
+
 test("an answer to a form is sent again with the LAN session that replaces an ended one", async () => {
   const server = makeServer({ passwordless: true });
   const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });

@@ -45,6 +45,9 @@ export function saveStoredToken(token) {
   }
 }
 
+/** The server marks the page that it sends to a browser without a session (index_html in web_assets.rs). */
+const pageWithoutSession = () => globalThis.document?.documentElement?.dataset?.session === "none";
+
 /** `GET /api/auth/password/status`. An answer that names no known source asks for the current password. */
 export function normalizePasswordStatus(raw) {
   const source = raw?.password_source;
@@ -1065,6 +1068,7 @@ export function createApiClient({
   fetchImpl = null,
   EventSourceImpl = null,
   onServerUiVersion = null,
+  sessionMissing = pageWithoutSession(),
 } = {}) {
   if (demoMode) {
     const db = buildDemoFixtures();
@@ -1680,26 +1684,38 @@ export function createApiClient({
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: "{}",
-      // Every request that got a 401 waits for this answer.
+      // Every request that needs the session waits for this answer.
       signal: AbortSignal.timeout(LAN_SESSION_TIMEOUT_MS),
     });
     if (isTransientStatus(res.status)) throw await parseErrorResponse(res);
+    sessionMissing = false;
     if (res.ok) lanSessionCount += 1;
     return res.ok;
   }
 
+  function sharedLanSession() {
+    lanSessionRequest ??= requestLanSession().finally(() => { lanSessionRequest = null; });
+    return lanSessionRequest;
+  }
+
   /**
    * Runs `send`, and runs it once more after a 401 if the server gives this browser a LAN session.
-   * Requests that fail together share one LAN session request.
+   * Without any session the LAN session comes first. Requests that wait together share one request for it.
    */
   async function withSession(send, signal) {
     const token = getToken?.() || "";
+    if (sessionMissing && !token) {
+      // Do not ask while the scripts still load. Their answers vary by cookie, so WebKit then gets app.js twice.
+      const opened = await sharedLanSession();
+      signal?.throwIfAborted();
+      // After a refusal the 401 of the request itself opens the sign-in screen.
+      if (!opened) return send();
+    }
     const countAtStart = lanSessionCount;
     const res = await send();
     if (res.status !== 401) return res;
     if (lanSessionCount === countAtStart) {
-      lanSessionRequest ??= requestLanSession().finally(() => { lanSessionRequest = null; });
-      if (!(await lanSessionRequest)) return res;
+      if (!(await sharedLanSession())) return res;
     }
     signal?.throwIfAborted();
     // The server reads a bearer token before the session cookie, so a refused token must go.
