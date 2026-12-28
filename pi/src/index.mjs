@@ -417,7 +417,8 @@ function transitionLedger(state, d) {
       if (c && /^\d+$/.test(c)) state.cursor = c;
       const at = validSeq(d.releasedAt);
       const peer = nonEmptyString(d.peer);
-      state.release = at !== null && peer ? { at, peer } : null;
+      const clock = d.releaseClock === "hub" ? "hub" : undefined;
+      state.release = at !== null && peer ? { at, peer, ...(clock ? { clock } : {}) } : null;
       break;
     }
   }
@@ -576,16 +577,28 @@ const PEER_RELEASE_SLACK_SECONDS = 2;
 export function decidePeerReplay({ release, currentPeer, peers }) {
   if (!release || !currentPeer || release.peer !== currentPeer) return "deny";
   if (!Array.isArray(peers)) return "deny";
+  const slack = release.clock === "hub" ? 0 : PEER_RELEASE_SLACK_SECONDS;
   for (const p of peers) {
     if (!p || typeof p !== "object") return "deny";
-    const name = nonEmptyString(p.name) ?? nonEmptyString(p.id);
-    if (!name || (name !== currentPeer && name.split("@")[0] !== currentPeer.split("@")[0])) continue;
+    const name = nonEmptyString(p.address) ?? nonEmptyString(p.name) ?? nonEmptyString(p.id);
+    if (!name) continue;
+    const samePeer =
+      name === currentPeer ||
+      ((!name.includes("@") || !currentPeer.includes("@")) &&
+        name.split("@")[0] === currentPeer.split("@")[0]);
+    if (!samePeer) continue;
     let seen = typeof p.last_seen_at === "number" && Number.isFinite(p.last_seen_at) ? p.last_seen_at : null;
     if (seen === null) return "deny";
     if (seen > 1e12) seen = Math.floor(seen / 1000);
-    if (seen > release.at + PEER_RELEASE_SLACK_SECONDS) return "deny";
+    if (seen > release.at + slack) return "deny";
   }
   return "replay";
+}
+
+function usesHttpPresence(client) {
+  if (typeof client?.usesHttpPresence === "function") return client.usesHttpPresence();
+  if (typeof client?.usesHttpTransport === "function") return client.usesHttpTransport();
+  return true;
 }
 
 // Retry once after startup, then on heartbeats. A concurrent whoami tool
@@ -827,9 +840,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       lastRegisterInfo = { ...lastRegisterInfo, model: next };
     }
     if (changed && sendHeartbeat && !closed && sessionStarted) {
-      const isHttpHub =
-        typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
-      if (isHttpHub) {
+      if (usesHttpPresence(client)) {
         sendPeerHeartbeat(undefined, next);
       }
     }
@@ -864,9 +875,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       lastRegisterInfo = { ...lastRegisterInfo, displayName: next };
     }
     if (changed && sendHeartbeat && !closed && sessionStarted) {
-      const isHttpHub =
-        typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
-      if (isHttpHub) {
+      if (usesHttpPresence(client)) {
         sendPeerHeartbeat(next);
       }
     }
@@ -1339,23 +1348,6 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (typeof client.setHarness === "function" && !client.harness) {
       client.setHarness("pi");
     }
-    exportParentPeerEnv();
-    await refreshTabLabelBounded(ctx);
-    if (closed) return;
-    syncSessionDisplayName(ctx, { sendHeartbeat: false });
-    syncSessionModel(ctx, { sendHeartbeat: false });
-
-    const registerInfo = {
-      id: client.principal,
-      name: client.principal,
-      machine: os.hostname(),
-      cwd: ctx?.cwd ?? process.cwd(),
-      harness: nonEmptyString(client.harness) ?? "pi",
-      forum_listening: canRecoverForum(),
-      ...(client.displayName ? { displayName: client.displayName } : {}),
-      ...(client.model ? { model: client.model } : {}),
-    };
-    lastRegisterInfo = registerInfo;
 
     // Read the peer list before this session registers, so its own new registration does not count.
     let peersBeforeRegister = null;
@@ -1366,11 +1358,43 @@ export default function registerPostboxExtension(pi, options = {}) {
         if (typeof options.onError === "function") options.onError(err);
       }
     }
+    if (closed) return;
+
+    // On reload with no explicit peer name, reuse the cleanly released peer address when no
+    // other active session claimed it in the gap.
+    if (
+      release?.peer &&
+      client.hasExplicitPeer === false &&
+      typeof client.setPeer === "function" &&
+      decidePeerReplay({ release, currentPeer: release.peer, peers: peersBeforeRegister }) === "replay"
+    ) {
+      client.setPeer(release.peer);
+    }
+
+    const currentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     const peerReplay = decidePeerReplay({
       release,
-      currentPeer: nonEmptyString(client.peer) ?? nonEmptyString(client.principal),
+      currentPeer,
       peers: peersBeforeRegister,
     });
+
+    exportParentPeerEnv();
+    await refreshTabLabelBounded(ctx);
+    if (closed) return;
+    syncSessionDisplayName(ctx, { sendHeartbeat: false });
+    syncSessionModel(ctx, { sendHeartbeat: false });
+
+    const registerInfo = {
+      id: currentPeer ?? client.principal,
+      name: currentPeer ?? client.principal,
+      machine: os.hostname(),
+      cwd: ctx?.cwd ?? process.cwd(),
+      harness: nonEmptyString(client.harness) ?? "pi",
+      forum_listening: canRecoverForum(),
+      ...(client.displayName ? { displayName: client.displayName } : {}),
+      ...(client.model ? { model: client.model } : {}),
+    };
+    lastRegisterInfo = registerInfo;
 
     let initialCursor = null;
     try {
@@ -1399,7 +1423,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       } catch (err) {
         // A legacy local daemon has no namespaced identities. A failed hub
         // lookup, however, must not authorize any handoff until we verify it.
-        if (err?.status !== 404 || client.usesHttpTransport?.() !== false) {
+        if (err?.status !== 404 || usesHttpPresence(client)) {
           wakeAgent = null;
           reportError(err);
         }
@@ -1493,7 +1517,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     identityRecovery?.retry();
 
     clearHeartbeat();
-    const isHttpHub = typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
+    const isHttpHub = usesHttpPresence(client);
     if (isHttpHub || identityRecovery) {
       heartbeatTimer = setInterval(() => {
         if (closed) return;
@@ -1537,9 +1561,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         const nameChanged = syncSessionDisplayName(ctx, { sendHeartbeat: false });
         const modelChanged = syncSessionModel(ctx, { sendHeartbeat: false });
         if ((nameChanged || modelChanged) && !closed && sessionStarted) {
-          const isHttpHub =
-            typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
-          if (isHttpHub) {
+          if (usesHttpPresence(client)) {
             sendPeerHeartbeat();
           }
         }
@@ -1565,29 +1587,54 @@ export default function registerPostboxExtension(pi, options = {}) {
     held.clear();
     unread = false;
     run = "Idle";
-    const lastCursor = watcher && typeof watcher.cursor === "string" ? watcher.cursor : null;
-    if (wasStarted) {
-      persist("cursor", {
-        cursor: lastCursor,
-        releasedAt: Math.floor(nowMs() / 1000),
-        peer: nonEmptyString(client.peer) ?? nonEmptyString(client.principal),
-      });
+    const shutdownPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    let inboxSubId = null;
+    if (shutdownPeer) {
+      const autoKey = `auto-peer:${shutdownPeer}`;
+      for (const [subId, key] of watcherIdToKey.entries()) {
+        if (key === autoKey) {
+          inboxSubId = subId;
+          break;
+        }
+      }
     }
+    const lastCursor =
+      watcher && typeof watcher.safeCursor === "function"
+        ? watcher.safeCursor(inboxSubId)
+        : (watcher && typeof watcher.cursor === "string" ? watcher.cursor : null);
     pendingSubscriptions.length = 0;
-    ledger = restoreSubscriptionLedger([], null);
-    volatile = createVolatileWakeState();
     watcherIdToKey.clear();
     stopWatcher();
-    const isHttpHub = typeof client.usesHttpTransport === "function" ? client.usesHttpTransport() : true;
+
+    const isHttpHub = usesHttpPresence(client);
+    let releasedAt = null;
+    let releaseClock = null;
     if (isHttpHub && typeof client.disconnect === "function") {
       try {
-        await client.disconnect({ peer: client.peer ?? client.principal });
+        const disc = await client.disconnect({ peer: shutdownPeer });
+        if (typeof disc?.at === "number" && Number.isSafeInteger(disc.at) && disc.at >= 0) {
+          releasedAt = disc.at;
+          releaseClock = "hub";
+        }
       } catch (err) {
         if (process.env.POSTBOX_DEBUG === "1") {
           process.stderr.write(`[postbox] shutdown disconnect failed: ${err?.code ?? err?.status ?? (err instanceof Error ? err.name : "error")}\n`);
         }
       }
+    } else if (!isHttpHub) {
+      releasedAt = Math.floor(nowMs() / 1000);
     }
+
+    if (wasStarted) {
+      persist("cursor", {
+        cursor: lastCursor,
+        ...(releasedAt !== null ? { releasedAt } : {}),
+        ...(releaseClock ? { releaseClock } : {}),
+        peer: shutdownPeer,
+      });
+    }
+    ledger = restoreSubscriptionLedger([], null);
+    volatile = createVolatileWakeState();
     client.close();
   });
 

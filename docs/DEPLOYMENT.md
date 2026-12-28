@@ -349,6 +349,7 @@ export POSTBOX_PRINCIPAL="worker-laptop"
 ```
 
 When `local.sock` is absent or `POSTBOX_SERVER` is remote, `PostboxClient` routes `register`, `heartbeat`, `disconnect`, `send`, `ask`, `reply`, and `peers` over HTTPS automatically.
+When a bearer token is configured and transport is not set to `unix`, `PostboxClient` also routes `register`, `heartbeat`, `disconnect`, and `peers` over HTTP or HTTPS so local hubs record peer ownership and liveness.
 
 ### Claude Code
 

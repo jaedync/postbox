@@ -571,7 +571,9 @@ export function resolveClientConfig(options = {}, runtime = {}) {
   const explicitPrincipal =
     nonEmptyTrimmed(options.principal) ??
     nonEmptyTrimmed(env.POSTBOX_PRINCIPAL) ??
-    nonEmptyTrimmed(env.POSTBOX_PEER);
+    nonEmptyTrimmed(env.POSTBOX_PEER) ??
+    nonEmptyTrimmed(env.POSTBOX_PEER_NAME);
+  const explicitPeer = Boolean(nonEmptyTrimmed(options.peer) ?? explicitPrincipal);
   const principal =
     explicitPrincipal ??
     deriveSessionPeerAddress({
@@ -607,6 +609,7 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     socketPath,
     principal,
     peer,
+    explicitPeer,
     displayName,
     model,
     harness,
@@ -977,6 +980,40 @@ export class PostboxWatcher extends EventEmitter {
   /** Last SSE event cursor seen by this watcher, or null. */
   get cursor() {
     return this.#state?.cursor ?? null;
+  }
+
+  /**
+   * Safe journal cursor to persist on shutdown.
+   * While an active replay is not yet Live, live SSE frames stay buffered behind that replay;
+   * return the replay progress (`lastSeq` / `after`) instead of the advanced SSE stream cursor.
+   *
+   * @param {string | null} [subId]
+   * @returns {string | null}
+   */
+  safeCursor(subId = null) {
+    const streamRaw = this.#state?.cursor;
+    const streamSeq = typeof streamRaw === "string" && /^\d+$/.test(streamRaw) ? Number(streamRaw) : null;
+    const entries =
+      typeof subId === "string"
+        ? (this.#subscriptions.has(subId) ? [this.#subscriptions.get(subId)] : [])
+        : [...this.#subscriptions.values()];
+    let bound = streamSeq;
+    for (const entry of entries) {
+      if (!entry || entry.state.phase !== "Active") continue;
+      if (entry.replay.phase !== "Live") {
+        const replaySeq =
+          typeof entry.state.lastSeq === "number"
+            ? entry.state.lastSeq
+            : typeof entry.replay.after === "number"
+              ? entry.replay.after
+              : null;
+        if (replaySeq === null) {
+          return null;
+        }
+        bound = bound === null ? replaySeq : Math.min(bound, replaySeq);
+      }
+    }
+    return bound !== null ? String(bound) : null;
   }
 
   get state() {
@@ -1448,6 +1485,7 @@ export class PostboxClient extends EventEmitter {
     this.token = resolved.token;
     this.principal = resolved.principal;
     this.peer = resolved.peer;
+    this.hasExplicitPeer = resolved.explicitPeer;
     this.displayName = resolved.displayName;
     this.model = resolved.model;
     this.harness = resolved.harness;
@@ -1505,6 +1543,22 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
+   * Adopt a previously released peer address on session reload when no explicit peer name was configured.
+   * @param {string} peerAddress
+   */
+  setPeer(peerAddress) {
+    const clean = nonEmptyTrimmed(peerAddress);
+    if (!clean) return false;
+    if (this.peer !== clean) {
+      this.canonicalPrincipal = null;
+      this.handle = null;
+    }
+    this.peer = clean;
+    this.principal = clean;
+    return true;
+  }
+
+  /**
    * Return the active peer address (registered qualified peer when available, otherwise principal).
    */
   activePeer() {
@@ -1520,6 +1574,16 @@ export class PostboxClient extends EventEmitter {
     if (this.#resolvedTransport) return this.#resolvedTransport === "http";
     if (isRemoteBaseUrl(this.baseUrl)) return true;
     return !this.socketPath || !fs.existsSync(this.socketPath);
+  }
+
+  /**
+   * Return true when peer presence lifecycle (`register`, `heartbeat`, `disconnect`, `listPeers`)
+   * should use authenticated HTTP endpoints instead of the unauthenticated local Unix socket.
+   */
+  usesHttpPresence() {
+    if (this.transport === "http") return true;
+    if (this.transport === "unix") return false;
+    return Boolean(this.token) || this.usesHttpTransport();
   }
 
   close() {
@@ -1708,7 +1772,7 @@ export class PostboxClient extends EventEmitter {
     const resolvedDisplayName = sanitizeDisplayName(displayName) ?? this.displayName;
     const resolvedModel = extractModelName(model) ?? this.model;
     const resolvedHarness = sanitizeHarnessName(harness) ?? this.harness;
-    if (this.usesHttpTransport()) {
+    if (this.usesHttpPresence()) {
       const body = name.includes("@")
         ? { peer: name, cwd }
         : { name, machine: machine || "remote", cwd };
@@ -1723,7 +1787,7 @@ export class PostboxClient extends EventEmitter {
       }
       if (forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
       const peer = await this.httpJson("POST", "/api/peers/register", body);
-      if (this.transport === "auto") this.#resolvedTransport = "http";
+      if (this.transport === "auto" && this.usesHttpTransport()) this.#resolvedTransport = "http";
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
         if (this.peer !== peer.address) this.canonicalPrincipal = null;
         this.peer = peer.address;
@@ -1874,7 +1938,7 @@ export class PostboxClient extends EventEmitter {
   }
 
   async listPeers() {
-    if (this.usesHttpTransport()) {
+    if (this.usesHttpPresence()) {
       const peers = await this.httpJson("GET", "/api/peers");
       return Array.isArray(peers) ? peers : [];
     }
