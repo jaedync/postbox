@@ -16,8 +16,9 @@ use postbox_store::auth_settings::{
 use postbox_store::Store;
 
 use crate::client::{
-    api_json, enforce_private_sqlite_permissions, ensure_private_dir, load_credentials,
-    load_credentials_file, precreate_private_file, SavedCredentials, DEFAULT_SERVER_URL,
+    api_json, enforce_private_open_sqlite_permissions, enforce_private_sqlite_permissions,
+    ensure_private_dir, load_credentials, load_credentials_file, precreate_private_file,
+    SavedCredentials, DEFAULT_SERVER_URL,
 };
 
 /// Upper bound for `--password-stdin` reads so an unbounded stream cannot exhaust memory.
@@ -517,10 +518,10 @@ async fn run_password_set_local(
     enforce_private_sqlite_permissions(&db_path)?;
     let now = now_secs();
     let mut store = Store::open(&db_path, Config::default())?;
-    enforce_private_sqlite_permissions(&db_path)?;
+    enforce_private_open_sqlite_permissions(&db_path)?;
     let (updated_at, revoked_sessions) =
         store.store_password_hash_local_atomic(&encoded_hash, revoke_sessions, now)?;
-    enforce_private_sqlite_permissions(&db_path)?;
+    enforce_private_open_sqlite_permissions(&db_path)?;
     let restart_required = revoke_sessions || revoked_sessions > 0;
     if restart_required {
         eprintln!(

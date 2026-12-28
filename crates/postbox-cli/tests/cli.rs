@@ -2383,3 +2383,248 @@ async fn cli_local_bootstrap_and_serve_enforce_private_dir_and_db_permissions_un
         "symlink target must remain completely untouched"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_serve_preserves_sqlite_wal_fcntl_locks_across_external_process_db_access() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let root = TempDir::new("postbox-wal-fcntl-lock-test");
+    let data_dir = root.path().join("hub-data");
+
+    // 1. Bootstrap initial human token under umask 0022.
+    let boot = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "token",
+            "bootstrap",
+            "--principal",
+            "owner",
+            "--label",
+            "hub",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        boot.status.success(),
+        "initial bootstrap failed: {}",
+        String::from_utf8_lossy(&boot.stderr)
+    );
+    let boot_json: serde_json::Value = serde_json::from_slice(&boot.stdout).unwrap();
+    let human_tok = boot_json["token"].as_str().unwrap().to_string();
+
+    // 2. Start `postbox serve --mode hub` under umask 0022.
+    let mut daemon = tokio::process::Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "serve",
+            "--mode",
+            "hub",
+            "--addr",
+            "127.0.0.1:0",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("daemon did not report listening address in time")
+        .unwrap()
+        .expect("daemon exited before startup");
+    let addr = ready
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("http://"))
+        .expect("missing http:// listening address in daemon banner")
+        .to_string();
+    let base_url = format!("http://{addr}");
+
+    let client = reqwest::Client::new();
+    let health = client
+        .get(format!("{base_url}/healthz"))
+        .send()
+        .await
+        .expect("healthz failed");
+    assert_eq!(health.status().as_u16(), 200);
+
+    // 3. Verify private permissions on data_dir and SQLite WAL files.
+    assert_eq!(
+        std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for name in ["postbox.db", "postbox.db-wal", "postbox.db-shm"] {
+        let p = data_dir.join(name);
+        assert!(p.exists(), "expected {} to exist while serve runs", p.display());
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{name} must be 0600, got {mode:04o}");
+    }
+
+    // 4. Open, write, and close postbox.db from a separate OS process while serve is running.
+    let agent_boot = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--label",
+            "concurrent-proc",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agent_boot.status.success(),
+        "concurrent agent bootstrap failed: {}",
+        String::from_utf8_lossy(&agent_boot.stderr)
+    );
+    let agent_json: serde_json::Value = serde_json::from_slice(&agent_boot.stdout).unwrap();
+    let agent_tok = agent_json["token"].as_str().unwrap().to_string();
+
+    // 5. Running daemon must still hold its WAL fcntl locks (sidecars not unlinked) and serve
+    // reads and writes across both writer store and read-only pool cleanly.
+    let pre_list_resp = client
+        .get(format!("{base_url}/api/threads"))
+        .bearer_auth(&agent_tok)
+        .send()
+        .await
+        .expect("initial GET /api/threads failed");
+    let pre_list_status = pre_list_resp.status().as_u16();
+    let pre_list_body = pre_list_resp.text().await.unwrap();
+    assert_eq!(
+        pre_list_status, 200,
+        "initial GET /api/threads after external process close failed (status {pre_list_status}): {pre_list_body}"
+    );
+
+    let create_resp = client
+        .post(format!("{base_url}/api/threads"))
+        .bearer_auth(&human_tok)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "slug": "after-external-process",
+                "title": "After External Process",
+                "body": "Must not hit SQLITE_IOERR"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("POST /api/threads failed");
+    let create_status = create_resp.status().as_u16();
+    let create_body = create_resp.text().await.unwrap();
+    assert_eq!(
+        create_status, 201,
+        "POST /api/threads after external process close failed (status {create_status}): {create_body}"
+    );
+
+    let list_resp = client
+        .get(format!("{base_url}/api/threads"))
+        .bearer_auth(&agent_tok)
+        .send()
+        .await
+        .expect("GET /api/threads failed");
+    let list_status = list_resp.status().as_u16();
+    let list_body = list_resp.text().await.unwrap();
+    assert_eq!(
+        list_status, 200,
+        "GET /api/threads after external process close failed (status {list_status}): {list_body}"
+    );
+    assert!(
+        list_body.contains("after-external-process"),
+        "expected newly created thread in list: {list_body}"
+    );
+
+    // 6. Verify a live backup also preserves the daemon's WAL locks and permissions.
+    let backup_path = root.path().join("live-backup.db");
+    let backup = Command::new(bin)
+        .args([
+            "backup",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            backup_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        backup.status.success(),
+        "live backup failed: {}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+
+    let create2_resp = client
+        .post(format!("{base_url}/api/threads"))
+        .bearer_auth(&human_tok)
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "slug": "after-live-backup",
+                "title": "After Live Backup",
+                "body": "Must still work after backup"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("second POST /api/threads failed");
+    let create2_status = create2_resp.status().as_u16();
+    let create2_body = create2_resp.text().await.unwrap();
+    assert_eq!(
+        create2_status, 201,
+        "POST /api/threads after live backup failed (status {create2_status}): {create2_body}"
+    );
+
+    let list2_resp = client
+        .get(format!("{base_url}/api/threads"))
+        .bearer_auth(&agent_tok)
+        .send()
+        .await
+        .expect("GET /api/threads after live backup failed");
+    let list2_status = list2_resp.status().as_u16();
+    let list2_body = list2_resp.text().await.unwrap();
+    assert_eq!(
+        list2_status, 200,
+        "GET /api/threads after live backup failed (status {list2_status}): {list2_body}"
+    );
+    assert!(
+        list2_body.contains("after-live-backup"),
+        "expected second thread in list after backup: {list2_body}"
+    );
+
+    for name in ["postbox.db", "postbox.db-wal", "postbox.db-shm"] {
+        let p = data_dir.join(name);
+        assert!(p.exists(), "expected {} to remain present", p.display());
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{name} must remain 0600, got {mode:04o}");
+    }
+
+    let _ = daemon.kill().await;
+    let _ = daemon.wait().await;
+
+    // 7. Verify the backed-up DB contains the first thread (not lost in an unlinked orphan WAL).
+    let backup_store = Store::open(&backup_path, Config::default()).unwrap();
+    let backed_up_threads = backup_store.list_threads(None).unwrap();
+    assert!(
+        backed_up_threads.iter().any(|t| t.slug == "after-external-process"),
+        "live backup must see threads written after concurrent process close"
+    );
+}
