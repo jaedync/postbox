@@ -535,10 +535,12 @@ export function createPostboxTools(client, options = {}) {
   const notePublication = (result) => {
     if (result?.artifact?.id && Number.isSafeInteger(result.event_seq)) publishedAt.set(result.artifact.id, result.event_seq);
   };
-  const takePublication = (artifactId) => {
-    const seq = publishedAt.get(artifactId) ?? null;
-    publishedAt.delete(artifactId);
-    return seq;
+  const subscribeReply = ({ target, since, once }, present = null) => {
+    const published = target.kind === "artifact" ? publishedAt.get(target.artifact_id) : undefined;
+    const subscription = options.subscribeReply({ target, since: since ?? published ?? present, once });
+    // A watch with its own cursor also uses the publication up.
+    if (target.kind === "artifact") publishedAt.delete(target.artifact_id);
+    return subscriptionSummary(subscription);
   };
   const definitions = [
     wrapTool(
@@ -842,11 +844,10 @@ export function createPostboxTools(client, options = {}) {
         let subscription = null;
         if (p.subscribe && typeof options.subscribeReply === "function") {
           const asked = typeof outcome?.event_seq === "number" ? outcome.event_seq : null;
-          const since = (p.artifact_id ? takePublication(p.artifact_id) : null) ?? asked;
           const target = p.artifact_id
             ? { kind: "artifact", artifact_id: p.artifact_id }
             : { kind: "human_thread", thread_id: p.thread_id };
-          subscription = subscriptionSummary(options.subscribeReply({ target, since, once: true }));
+          subscription = subscribeReply({ target, once: true }, asked);
         }
         return okResult(`Requested human approval on thread ${p.thread_id}.`, {
           message,
@@ -892,11 +893,7 @@ export function createPostboxTools(client, options = {}) {
             : p.ask_id
               ? { kind: "ask", ask_id: p.ask_id }
               : { kind: "peer", peer: p.peer };
-        const subscription = subscriptionSummary(options.subscribeReply({
-          target,
-          since: p.since ?? (target.kind === "artifact" ? takePublication(p.artifact_id) : null),
-          once: p.once,
-        }));
+        const subscription = subscribeReply({ target, since: p.since, once: p.once });
         const label = p.thread_id
           ? `thread ${p.thread_id}`
           : p.artifact_id

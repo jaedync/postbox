@@ -199,6 +199,32 @@ test("a long replay failure keeps an older reply ahead of newer live replies", {
   assert.ok(errors.filter(([id]) => id === many.id).length <= 1, "one outage gives one report");
 });
 
+for (const status of [408, 200]) {
+  test(`a proxy page with status ${status} during an outage does not let a newer reply go first`, { timeout: 5000 }, async (t) => {
+    let stream;
+    let asked = 0;
+    const watcher = await fixture(t, (req, res) => {
+      if (req.url === "/api/events") {
+        stream = res;
+        return sse(res, 13);
+      }
+      asked++;
+      if (asked === 1) send(stream, reply(14));
+      if (asked <= 2) return res.writeHead(503).end();
+      if (asked <= 6) return res.writeHead(status, { "content-type": "text/html" }).end("<html>gateway</html>");
+      answer(res, reply(12));
+    });
+    const seen = [];
+    watcher.on("reply", (event) => seen.push(event.seq));
+    watcher.on("replay_error", () => {});
+    const matched = once(watcher, "reply");
+    watcher.subscribe({ target, since: 10 });
+    watcher.start();
+    await matched;
+    assert.deepEqual(seen, [12]);
+  });
+}
+
 test("a cancelled replay cannot consume the next subscription", { timeout: 5000 }, async (t) => {
   let stream;
   let wait;

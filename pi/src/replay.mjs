@@ -3,7 +3,7 @@ import { computeBackoffDelay } from "./connection.mjs";
 
 // Retain only a small live suffix. The journal covers a longer overlap.
 const MAX_PENDING = 128;
-const MAX_ATTEMPTS = 3;
+const OUTAGE_ATTEMPT = 3;
 const TIMEOUT_MS = 3000;
 const live = Object.freeze({ phase: "Live" });
 
@@ -93,26 +93,20 @@ export function transitionReplay(state, event) {
   return { state, ready: [] };
 }
 
-class UnreadableReplay extends Error {}
-
-/** retry: the hub still has the history. limited: try a few times. final: no history will come. */
-function replayFailure(err, status) {
-  if (err instanceof UnreadableReplay) return "limited";
-  const refused = typeof status === "number" && status >= 400 && status < 500 && ![408, 429].includes(status);
-  return refused ? "final" : "retry";
-}
+/** True when the hub refused the request, so no history will come. After any other failure it still has the history. */
+const isRefused = (status) => status >= 400 && status < 500 && ![408, 429].includes(status);
 
 async function readJson(response) {
   try {
     return await response.json();
   } catch (err) {
-    if (err instanceof SyntaxError) throw new UnreadableReplay("Invalid replay response");
+    if (err instanceof SyntaxError) throw new Error("Invalid replay response");
     throw err;
   }
 }
 
-// Read until the first overlap, not indefinitely. A transient failure must not let a newer live
-// event consume the subscription, so an outage lasts until the page comes or the caller aborts.
+// Read until the first overlap, not indefinitely. A failure or the page of a proxy must not let a newer
+// live event consume the subscription, so an outage lasts until the page comes or the caller aborts.
 // onOutage reports it once.
 export async function readReplayPage(url, token, signal, backoff, onOutage) {
   const headers = { Accept: "application/json" };
@@ -148,16 +142,15 @@ export async function readReplayPage(url, token, signal, backoff, onOutage) {
         if (response.status === 200 && result?.matched === true && Number.isSafeInteger(result.event?.seq) && result.event.seq > 0) {
           return result;
         }
-        throw new UnreadableReplay("Invalid replay response");
+        throw new Error("Invalid replay response");
       }
       await response.body?.cancel();
       const err = new Error("Replay HTTP " + response.status);
       err.status = response.status;
       throw err;
     } catch (err) {
-      const failure = replayFailure(err, err?.status ?? response?.status);
-      if (signal.aborted || failure === "final" || (failure === "limited" && attempt >= MAX_ATTEMPTS)) throw err;
-      if (attempt === MAX_ATTEMPTS) onOutage(err);
+      if (signal.aborted || isRefused(err?.status ?? response?.status)) throw err;
+      if (attempt === OUTAGE_ATTEMPT) onOutage(err);
       await delay(computeBackoffDelay(attempt, backoff), undefined, { signal });
     }
   }

@@ -265,7 +265,13 @@ test("the first watch on a published form starts at its publication", async () =
   await run("postbox_subscribe_reply", { artifact_id: "form-1" });
   await publish();
   await run("postbox_ask_human", { thread_id: "thr-1" });
-  assert.deepEqual(since, [["artifact", 7], ["artifact", 12], ["artifact", 7], ["artifact", null], ["human_thread", 12]]);
+  assert.deepEqual(since.splice(0), [["artifact", 7], ["artifact", 12], ["artifact", 7], ["artifact", null], ["human_thread", 12]]);
+
+  // A watch with its own cursor also uses the publication up. Otherwise the next watch gets the same answer again.
+  await publish();
+  await run("postbox_subscribe_reply", { artifact_id: "form-1", since: 7 });
+  await run("postbox_subscribe_reply", { artifact_id: "form-1" });
+  assert.deepEqual(since.splice(0), [["artifact", 7], ["artifact", null]]);
 });
 
 test("tools dispatch validated requests to PostboxClient", async () => {

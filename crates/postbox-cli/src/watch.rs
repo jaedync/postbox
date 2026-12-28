@@ -954,7 +954,13 @@ fn parse_wait_page(status: u16, body: &str) -> Result<(WaitPage, Value), String>
         seq.filter(|seq| *seq <= MAX_SAFE_SEQ)
     };
     let page = if status == 200 {
-        let seq = seq_at("/event/seq").ok_or_else(|| invalid("no event with a valid seq"))?;
+        if parsed["matched"] != true {
+            return Err(invalid("no match"));
+        }
+        // The hub counts events from 1. Only a cursor can be 0.
+        let seq = seq_at("/event/seq")
+            .filter(|seq| *seq > 0)
+            .ok_or_else(|| invalid("no event with a valid seq"))?;
         WaitPage::Matched { seq }
     } else {
         if parsed["timeout"] != true {
@@ -2194,6 +2200,9 @@ mod tests {
             "<html></html>",
             r#"{"matched":true}"#,
             r#"{"matched":true,"event":{"seq":"4"}}"#,
+            r#"{"matched":true,"event":{"seq":0}}"#,
+            r#"{"matched":false,"event":{"seq":4}}"#,
+            r#"{"event":{"seq":4}}"#,
             r#"{"timeout":true,"last_seq":4}"#,
         ] {
             assert!(page(200, body).is_err(), "{body}");
