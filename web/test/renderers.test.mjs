@@ -31,6 +31,21 @@ test("safeHref allows http, https, and relative paths, and blocks javascript/dat
   assert.equal(safeHref("vbscript:msgbox(1)"), null);
 });
 
+test("a task in a list shows a box with its state, and other text in brackets stays", () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const all = walkFake(renderMarkdownFragment("- [ ] open **one**\n- [x] done\n- [X] done too\n- [link](https://example.org)\n- [ ]\n- plain"));
+    const items = all.filter((n) => n.tagName === "LI").map((n) => [n.className ?? "", collectFakeText(n)]);
+    assert.deepEqual(items, [
+      ["md-task", "Open: open one"], ["md-task is-done", "Done: done"], ["md-task is-done", "Done: done too"],
+      ["", "link"], ["", "[ ]"], ["", "plain"],
+    ]);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
 test("safeImageSrc matches the server and never enables data links", () => {
   const table = new URL("../../crates/postbox-artifacts/tests/image_sources.json", import.meta.url);
   for (const [src, allowed] of JSON.parse(readFileSync(table))) {

@@ -546,6 +546,7 @@ button.reaction-pill:hover { background: var(--press); }
 .doc-tools:has(.find-status:not([hidden])) { position: sticky; top: 0; z-index: 2; margin-inline: -8px; padding: 8px; background: var(--bg); }
 /* The bar stays on top while a search runs, so a target that gets the focus stops below it. */
 .artifact:has(.find-status:not([hidden])) :is(.md-comment-btn, mark, a) { scroll-margin-top: 72px; }
+.artifact-diff > .artifact-find-bar { margin-bottom: 16px; }
 .artifact-find-input { flex: 1; min-width: 100px; border-color: transparent; background: var(--hover); }
 .find-status { white-space: nowrap; padding-inline: 8px; }
 .find-nav-btn { padding: 0 8px; }
@@ -569,6 +570,10 @@ h4.md-heading { font-size: 17px; letter-spacing: -0.01em; }
 .md-list { padding-left: 1.5em; }
 .md-list li + li { margin-top: 6px; }
 .md-list li::marker { color: var(--fg-3); }
+.md-task { position: relative; list-style: none; }
+.md-task::before { content: ""; position: absolute; top: 0.3em; left: -1.5em; box-sizing: border-box; width: 1em; height: 1em; border: 1.5px solid var(--keyline); border-radius: 4px; }
+.md-task.is-done::before { border-color: var(--accent-ink); background: var(--accent-ink); }
+.md-task.is-done::after { content: ""; position: absolute; top: 0.47em; left: -1.14em; width: 0.28em; height: 0.5em; border: solid var(--bg); border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .md-hr { border: 0; border-top: 1px solid var(--hair); margin: 32px 0; }
 .md-blockquote { margin: 0; max-width: 68ch; padding: 14px 18px; border-radius: var(--r-md); background: var(--stock); color: var(--fg-2); }
 .md-callout { margin: 0; max-width: 68ch; padding: 16px 18px; border-radius: var(--r-md); background: var(--stock); }
@@ -1089,6 +1094,8 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 @media (prefers-reduced-motion: no-preference) {
   :is(.btn, .nav-item, .mail-filter-pill, .mobile-tab-btn):active:not(:disabled) { scale: 0.96; transition-duration: 70ms; }
   :is(.choice-item:active, .thread-row-top-wrap:has(> .thread-row-main:active)) { scale: 0.985; transition-duration: 70ms; }
+  /* The pressed control is smaller than the place that a mouse pressed. This keeps the release at its edge inside it. */
+  :is(.btn, .nav-item, .mail-filter-pill, .mobile-tab-btn, .choice-item, .thread-row-main):active:not(:disabled)::before { content: ""; position: absolute; inset: -2.1%; }
 }
 .thread-list, .mail-filter-tabs, .sidebar { isolation: isolate; }
 .is-gliding { position: relative; background: transparent !important; box-shadow: none !important; transition: none; }
@@ -1097,7 +1104,7 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 
 /* A very short transition would still start, and layout reads would then lag one frame. */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
+  *, *::before, *::after, *::backdrop { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
 }
 
 /* ---- the library */

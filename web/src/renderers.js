@@ -408,6 +408,18 @@ function renderMermaidBlock(source) {
   return wrap;
 }
 
+/** An item that starts with "[ ]" or "[x]" is a task. It shows a box, and a screen reader says the state. */
+function renderListItem(item, view) {
+  const li = document.createElement("li");
+  const [mark, state] = /^\[([ xX])\]\s+(?=\S)/.exec(item) ?? [];
+  if (mark) {
+    li.className = state === " " ? "md-task" : "md-task is-done";
+    li.append(makeEl("span", "sr-only", state === " " ? "Open: " : "Done: "));
+  }
+  appendInline(li, mark ? item.slice(mark.length) : item, { view });
+  return li;
+}
+
 function renderMarkdownBlockContent(blk, depth = 0, view = null) {
   if (blk.type === "heading") {
     const h = document.createElement(`h${Math.min(4, Math.max(2, blk.level + 1))}`);
@@ -467,11 +479,7 @@ function renderMarkdownBlockContent(blk, depth = 0, view = null) {
   }
   if (blk.type === "list") {
     const ul = makeEl("ul", "md-list");
-    for (const item of blk.items) {
-      const li = document.createElement("li");
-      appendInline(li, item, { view });
-      ul.append(li);
-    }
+    for (const item of blk.items) ul.append(renderListItem(item, view));
     return ul;
   }
   if (blk.type === "table") {

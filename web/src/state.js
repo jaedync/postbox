@@ -1328,9 +1328,12 @@ function reduceWorkspace(state, action) {
       if (state.view.tag !== "Mail") return state;
       const list = visibleThreads(state);
       if (!list.length || !Number.isInteger(action.delta) || !action.delta) return state;
+      // An answered request can stay in the reader after it left this list. The next row then has its old place.
+      const gone = state.activeThreadId && !list.some((t) => t.id === state.activeThreadId);
+      const from = gone && action.delta > 0 ? state.selectedIndex - 1 : state.selectedIndex;
       const nextIdx = state.linkHold.tag === 'Held'
         ? (action.delta < 0 ? list.length - 1 : 0)
-        : clampIndex(state.selectedIndex + action.delta, list.length);
+        : clampIndex(from + action.delta, list.length);
       const activeThreadId = list[nextIdx]?.id || null;
       return {
         ...state,

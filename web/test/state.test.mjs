@@ -2022,3 +2022,20 @@ test('the request on screen stays in the split reader when another device answer
   const snoozed = sampleThreads().map(t => t.id === 't-1' ? { ...t, record: { ...t.record, state: { phase: 'snoozed' } } } : t);
   assert.notEqual(activeThreadOf(reduce(chosen, { type: 'THREADS_LOADED', threads: snoozed }))?.id, 't-1', 'Snooze moves on');
 });
+
+test('after an answered request leaves the list, j opens the row that took its place and k the row above', () => {
+  const [sample] = sampleThreads().filter(t => t.id === 't-1');
+  const rows = ['a', 'b', 'c', 'd'].map(id => ({ ...sample, id, record: { ...sample.record, id } }));
+  const answered = id => rows.map(t => t.id === id ? { ...t, record: { ...t.record, state: { phase: 'waiting_agent' }, approval: { pending: false } } } : t);
+  const order = visibleThreads(reduce(desktopMail(), { type: 'THREADS_LOADED', threads: rows })).map(t => t.id);
+  assert.equal(order.length, 4);
+  const press = (at, delta) => {
+    let s = reduce(desktopMail(), { type: 'THREADS_LOADED', threads: rows });
+    s = reduce(s, { type: 'SELECT_THREAD', id: order[at] });
+    s = reduce(s, { type: 'THREADS_LOADED', threads: answered(order[at]) });
+    assert.equal(s.activeThreadId, order[at], 'precondition: it stays in the reader');
+    return order.indexOf(reduce(s, { type: 'MOVE_SELECTION', delta }).activeThreadId);
+  };
+  assert.deepEqual([press(0, 1), press(1, 1), press(3, 1)], [1, 2, 2]);
+  assert.deepEqual([press(1, -1), press(3, -1)], [0, 1]);
+});
