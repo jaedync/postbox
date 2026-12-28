@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: daa1d4c256b22c05699e73029f9fd70ab256c01e (CLI, server and store).
+// Sync commit: e8baaede93f53d48eab877e311a948528d1a2d9b (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,7 +29,7 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at daa1d4c:
+  // TOCTOU and password setup checks at e8baaed:
   // - PB-FV01 (federation/auth.rs:339-378, federation/state.rs:262-264,542-575):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:530-587):
