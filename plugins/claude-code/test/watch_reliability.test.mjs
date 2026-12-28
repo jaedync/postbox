@@ -197,9 +197,15 @@ test("a read receipt and a state change do not end a thread reply watch on a rea
   };
   const deadline = Date.now() + 10_000;
   for (;;) {
-    const up = await fetch(`${serverUrl}/healthz`).then((r) => r.ok, () => false);
-    if (up) break;
-    assert.ok(Date.now() < deadline, "test hub did not become healthy");
+    let state;
+    try {
+      const res = await fetch(`${serverUrl}/healthz`);
+      if (res.ok) break;
+      state = `HTTP ${res.status}`;
+    } catch (err) {
+      state = err.cause?.code ?? err.message;
+    }
+    assert.ok(Date.now() < deadline, `test hub did not become healthy: ${state}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const { token } = await api(ownerToken, "POST", "/api/tokens", {

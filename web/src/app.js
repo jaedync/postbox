@@ -1592,14 +1592,14 @@ function startArtifactParts(id, kind) {
   const parts = kind === "form"
     ? { answers: api.getArtifactAnswers(id) }
     : { comments: api.getArtifactComments(id), revisions: api.getArtifactRevisions(id) };
-  // hydrateNormalizedArtifact reads the errors. The artifact can fail first.
-  for (const part of Object.values(parts)) part.catch(() => {});
+  // hydrateNormalizedArtifact reads the errors. The artifact can fail first, and then nothing reads them.
+  void Promise.allSettled(Object.values(parts));
   return parts;
 }
 
 // An answer can land between the two requests, and the early one can fail. Then the answers load after the form.
 async function answersOf(raw, early) {
-  const envelope = await early?.catch(() => null);
+  const [{ value: envelope }] = await Promise.allSettled([early]);
   const current = envelope && envelope.server_rev === (raw.artifact?.server_rev ?? raw.server_rev);
   return current ? envelope : api.getArtifactAnswers(raw.artifact?.id ?? raw.id);
 }
