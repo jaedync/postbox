@@ -9,7 +9,7 @@ use postbox_store::Store;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-async fn req(app: &axum::Router, method: &str, uri: &str, tok: &str, body: Option<Value>) -> (StatusCode, Value) {
+pub(crate) async fn req(app: &axum::Router, method: &str, uri: &str, tok: &str, body: Option<Value>) -> (StatusCode, Value) {
     let mut b = Request::builder()
         .method(method)
         .uri(uri)

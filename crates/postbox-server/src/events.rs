@@ -729,17 +729,35 @@ pub trait EventSeqPersister: Send + Sync {
     fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String>;
 }
 
+/// The database could not give the answers that are older than the ring. A page without them would
+/// move the reader's cursor past replies that it never got, so the caller must ask again.
+#[derive(Debug)]
+struct HistoryUnavailable;
+
+impl HistoryUnavailable {
+    fn response(self) -> (StatusCode, Json<serde_json::Value>) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "The reply history is not available. Try again with the same cursor." })),
+        )
+    }
+}
+
 fn earlier_answers(
     store: &Mutex<postbox_store::Store>, target: &SubscriptionTarget, since: u64, through: u64, limit: usize,
-) -> Result<Vec<SequencedEvent>, String> {
+) -> Result<Vec<SequencedEvent>, HistoryUnavailable> {
     use postbox_store::artifacts::AnswerTarget;
     let filter = match target {
         SubscriptionTarget::Artifact { artifact_id } => AnswerTarget::Artifact(artifact_id),
         SubscriptionTarget::Thread { thread_id } => AnswerTarget::Thread(thread_id),
         _ => return Ok(Vec::new()),
     };
-    let rows = store.lock().map_err(|_| "store mutex poisoned".to_string())?
-        .replay_answers(filter, since, through, limit).map_err(|err| err.to_string())?;
+    let rows = store.lock().map_err(|_| "store mutex poisoned".to_string())
+        .and_then(|store| store.replay_answers(filter, since, through, limit).map_err(|err| err.to_string()))
+        .map_err(|error| {
+            tracing::error!(%error, "failed to recover form answer history");
+            HistoryUnavailable
+        })?;
     Ok(rows.into_iter().map(|row| {
         let answer = row.answer;
         SequencedEvent {
@@ -1145,6 +1163,17 @@ impl EventJournal {
         at: u64,
         f: impl FnOnce(&mut postbox_store::Store) -> Result<(T, Vec<ResponseEventKind>), E>,
     ) -> Result<Result<(T, Vec<SequencedEvent>), E>, postbox_store::StoreError> {
+        self.commit_with_events_then(at, f, |_| {})
+    }
+
+    /// [`Self::commit_with_events`], then `after_commit` while the store is still locked, for
+    /// work that must see exactly the committed state and must not run for a rollback.
+    pub(crate) fn commit_with_events_then<T, E>(
+        &self,
+        at: u64,
+        f: impl FnOnce(&mut postbox_store::Store) -> Result<(T, Vec<ResponseEventKind>), E>,
+        after_commit: impl FnOnce(&mut postbox_store::Store),
+    ) -> Result<Result<(T, Vec<SequencedEvent>), E>, postbox_store::StoreError> {
         enum CommitErr<E> {
             App(E),
             Store(postbox_store::StoreError),
@@ -1257,6 +1286,7 @@ impl EventJournal {
                 out_events.push(Arc::unwrap_or_clone(item.event));
             }
         }
+        after_commit(&mut store);
         drop(store);
         Ok(Ok((val, out_events)))
     }
@@ -1342,6 +1372,7 @@ impl EventJournal {
         since: Option<u64>,
     ) -> JournalSubscription {
         self.subscribe_with_limit(target, since, usize::MAX)
+            .expect("the reply history is readable")
     }
 
     fn subscribe_with_limit(
@@ -1349,7 +1380,7 @@ impl EventJournal {
         filter: impl Into<JournalFilter>,
         since: Option<u64>,
         limit: usize,
-    ) -> JournalSubscription {
+    ) -> Result<JournalSubscription, HistoryUnavailable> {
         let filter = filter.into();
         let inner = self.inner.lock().expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
@@ -1394,20 +1425,17 @@ impl EventJournal {
         if let (Some(cursor), JournalStorage::Wal(store)) = (since, &self.storage)
             && cursor < through
         {
-            match earlier_answers(store, &filter.target, cursor, through, capacity) {
-                Ok(earlier) if !earlier.is_empty() => {
-                    initial_cursor = cursor;
-                    for event in earlier.into_iter().rev() {
-                        replayed.push_front(Arc::new(event));
-                    }
-                    replayed.truncate(limit);
+            let earlier = earlier_answers(store, &filter.target, cursor, through, capacity)?;
+            if !earlier.is_empty() {
+                initial_cursor = cursor;
+                for event in earlier.into_iter().rev() {
+                    replayed.push_front(Arc::new(event));
                 }
-                Ok(_) => {}
-                Err(err) => tracing::error!(error = %err, "failed to recover form answer history"),
+                replayed.truncate(limit);
             }
         }
 
-        JournalSubscription {
+        Ok(JournalSubscription {
             filter,
             replayed,
             replay_through: head,
@@ -1417,7 +1445,7 @@ impl EventJournal {
             rx,
             inner: Arc::clone(&self.inner),
             _ask_guard: ask_guard,
-        }
+        })
     }
 
     /// Wait for the next matching event (or immediately return a replayed match when `since` is set).
@@ -1427,7 +1455,10 @@ impl EventJournal {
         since: Option<u64>,
         timeout: Duration,
     ) -> WaitOutcome {
-        self.subscribe_with_limit(target, since, 1).wait(timeout).await
+        self.subscribe_with_limit(target, since, 1)
+            .expect("the reply history is readable")
+            .wait(timeout)
+            .await
     }
 }
 
@@ -1452,7 +1483,7 @@ impl EventJournal {
         filter: impl Into<JournalFilter>,
         since: Option<u64>,
         limit: usize,
-    ) -> ReplayBatch {
+    ) -> Result<ReplayBatch, HistoryUnavailable> {
         let filter = filter.into();
         let limit = limit.clamp(1, MAX_REPLAY_BATCH_LIMIT);
         let probe_limit = limit.saturating_add(1);
@@ -1474,16 +1505,10 @@ impl EventJournal {
         if let (Some(cursor), JournalStorage::Wal(store)) = (since, &self.storage)
             && cursor < through
         {
-            match earlier_answers(store, &filter.target, cursor, through, probe_limit) {
-                Ok(earlier) if !earlier.is_empty() => {
-                    for event in earlier.into_iter().rev() {
-                        replayed.push_front(Arc::new(event));
-                    }
-                    replayed.truncate(probe_limit);
-                }
-                Ok(_) => {}
-                Err(err) => tracing::error!(error = %err, "failed to recover form answer history"),
+            for event in earlier_answers(store, &filter.target, cursor, through, probe_limit)?.into_iter().rev() {
+                replayed.push_front(Arc::new(event));
             }
+            replayed.truncate(probe_limit);
         }
 
         let has_more = replayed.len() > limit;
@@ -1499,13 +1524,13 @@ impl EventJournal {
         } else {
             head
         };
-        ReplayBatch {
+        Ok(ReplayBatch {
             events,
             last_seq,
             has_more,
             cursor_reset,
             missed,
-        }
+        })
     }
 }
 
@@ -1756,7 +1781,10 @@ pub async fn replay_handler(
         _ => None,
     };
     let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth);
-    let batch = state.event_journal.replay_batch(filter, since, limit);
+    let batch = state
+        .event_journal
+        .replay_batch(filter, since, limit)
+        .map_err(HistoryUnavailable::response)?;
 
     // Mark any replayed form answers delivered for an agent caller ONLY on explicit
     // Thread or Artifact targets (PB-B02: never mutate delivery state on `All`).
@@ -1900,7 +1928,10 @@ pub async fn wait_handler(
         _ => None,
     };
     let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth);
-    let mut sub = state.event_journal.subscribe_with_limit(filter, since, 1);
+    let mut sub = state
+        .event_journal
+        .subscribe_with_limit(filter, since, 1)
+        .map_err(HistoryUnavailable::response)?;
     let outcome = sub.wait(Duration::from_millis(timeout_ms)).await;
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
@@ -2059,7 +2090,8 @@ pub async fn sse_events_handler(
     let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only, &auth);
     let mut journal_sub = state
         .event_journal
-        .subscribe_with_limit(filter, since, usize::MAX);
+        .subscribe_with_limit(filter, since, usize::MAX)
+        .map_err(HistoryUnavailable::response)?;
     // A reconnect can precede the first frame. The live head may already be
     // past unread events, so use the cursor captured by subscribe().
     let stream_cursor = journal_sub.last_seq();
@@ -2412,7 +2444,7 @@ mod tests {
             }
             assert_eq!(live.last_seq(), head);
             for cursor in start..=head + 1 {
-                let replay = journal.subscribe_with_limit(target.clone(), Some(cursor), 1);
+                let replay = journal.subscribe_with_limit(target.clone(), Some(cursor), 1).unwrap();
                 assert_eq!(replay.missed, floor.saturating_sub(cursor));
                 assert_eq!(replay.cursor_reset(), cursor > head);
                 assert_eq!(replay.replayed.front().map(|ev| ev.seq), expected.iter().copied().find(|s| *s > cursor));
@@ -2886,7 +2918,7 @@ mod tests {
         };
 
         let before_sub = std::time::Instant::now();
-        let mut sub = journal.subscribe_with_limit(filter, None, 1);
+        let mut sub = journal.subscribe_with_limit(filter, None, 1).unwrap();
         let (until_at_sub, recorded_owner) = journal
             .ask_watcher_owners
             .lock()

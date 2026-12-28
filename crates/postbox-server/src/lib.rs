@@ -1318,86 +1318,88 @@ async fn post_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let (outcome, delivery_update, thread_title, synced_handle, activity_handle) = {
-        let mut store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let synced_handle = if let Principal::Agent { ref id } = effective {
-            if preferred_name.is_some()
-                || matches!(cmd, Command::AgentClaim { .. } | Command::AgentHandoff { .. })
-            {
-                Some(
-                    store
-                        .upsert_agent_handle(id, preferred_name.as_deref(), at)
-                        .map_err(map_store_err)?,
-                )
+    // One transaction holds the change and its events. A reply can come as soon as a request
+    // opens, so an event that is published later would get a cursor past that reply.
+    let (state_c, tid, effective_c) = (Arc::clone(&state), id.clone(), effective.clone());
+    let write = move || {
+        let (tid, cmd, effective) = (&tid, &cmd, &effective_c);
+        let committed = state_c.event_journal.commit_with_events_then(at, |store| -> Result<_, (StatusCode, String)> {
+            let synced_handle = if let Principal::Agent { id } = effective {
+                if preferred_name.is_some()
+                    || matches!(cmd, Command::AgentClaim { .. } | Command::AgentHandoff { .. })
+                {
+                    Some(
+                        store
+                            .upsert_agent_handle(id, preferred_name.as_deref(), at)
+                            .map_err(map_store_err)?,
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let outcome = store
-            .apply_command(&id, &cmd, &effective, at)
-            .map_err(map_store_err)?;
-        if let (Command::AgentAskHuman { .. }, Some(push)) = (&cmd, state.push.as_ref()) {
-            push.notify(&state, &mut store, push::Trigger::AskHuman(&id));
-        }
-        let delivery_update = if let Command::AgentClaim { ref agent } = cmd {
-            let handle = match synced_handle.as_deref() {
-                Some(h) => h.to_string(),
-                None => store
-                    .upsert_agent_handle(agent, preferred_name.as_deref(), at)
-                    .map_err(map_store_err)?,
             };
-            store
-                .mark_delivery_picked_up(&id, agent, &handle, at)
-                .map_err(map_store_err)?
-        } else {
-            None
-        };
-        let title = if matches!(cmd, Command::AgentClaim { .. } | Command::AgentHandoff { .. }) {
-            store.get_thread(&id).ok().map(|t| t.title)
-        } else {
-            None
-        };
-        let activity_handle = if let Principal::Agent { ref id } = effective {
-            let _ = store.record_principal_activity(id, at);
-            synced_handle
-                .clone()
-                .or_else(|| store.lookup_handle(id).ok().flatten())
-        } else {
-            None
-        };
-        (outcome, delivery_update, title, synced_handle, activity_handle)
+            let outcome = store
+                .apply_command(tid, cmd, effective, at)
+                .map_err(map_store_err)?;
+            let delivery_update = if let Command::AgentClaim { agent } = cmd {
+                let handle = match synced_handle.as_deref() {
+                    Some(h) => h.to_string(),
+                    None => store
+                        .upsert_agent_handle(agent, preferred_name.as_deref(), at)
+                        .map_err(map_store_err)?,
+                };
+                store
+                    .mark_delivery_picked_up(tid, agent, &handle, at)
+                    .map_err(map_store_err)?
+            } else {
+                None
+            };
+            let title = if matches!(cmd, Command::AgentClaim { .. } | Command::AgentHandoff { .. }) {
+                store.get_thread(tid).ok().map(|t| t.title)
+            } else {
+                None
+            };
+            let activity_handle = if let Principal::Agent { id } = effective {
+                let _ = store.record_principal_activity(id, at);
+                synced_handle
+                    .clone()
+                    .or_else(|| store.lookup_handle(id).ok().flatten())
+            } else {
+                None
+            };
+            let phase = serde_json::to_value(&outcome.next.state)
+                .ok()
+                .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from));
+            let mut kinds = vec![events::ResponseEventKind::ThreadStateChanged {
+                thread_id: tid.clone(),
+                phase: phase.clone().unwrap_or_else(|| "unknown".into()),
+                actor: principal_actor(effective),
+                deliveries: outcome.deliveries.clone(),
+            }];
+            if let Some(delivery) = delivery_update {
+                kinds.push(events::ResponseEventKind::DeliveryUpdated {
+                    thread_id: tid.clone(),
+                    artifact_id: delivery.artifact_id.clone(),
+                    delivery,
+                });
+            }
+            Ok(((outcome, phase, title, synced_handle, activity_handle), kinds))
+        }, |store| {
+            if let (Command::AgentAskHuman { .. }, Some(push)) = (cmd, state_c.push.as_ref()) {
+                push.notify(&state_c, store, push::Trigger::AskHuman(tid));
+            }
+        });
+        let (change, events) = committed.map_err(map_store_err)??;
+        let recorded = record_thread_command_activity(&state_c, tid, cmd, change.2.clone(), at);
+        Ok::<_, (StatusCode, String)>((change, events, recorded))
     };
+    let ((outcome, phase, _, synced_handle, activity_handle), events, recorded_activity) =
+        tokio::task::spawn_blocking(write)
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "blocking write task failed".into()))??;
     if let (Some(h), Some(owner_id)) = (synced_handle, raw_agent_id) {
         state.sync_registered_peer_handle(peer_header.as_deref(), owner_id, &h, at);
-    }
-    let phase = serde_json::to_value(&outcome.next.state)
-        .ok()
-        .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(String::from));
-    let recorded_activity =
-        record_thread_command_activity(&state, &id, &cmd, thread_title, at);
-    let ev = state.event_journal.publish(
-        events::ResponseEventKind::ThreadStateChanged {
-            thread_id: id.clone(),
-            phase: phase.clone().unwrap_or_else(|| "unknown".into()),
-            actor: principal_actor(&effective),
-            deliveries: outcome.deliveries.clone(),
-        },
-        at,
-    );
-    if let Some(delivery) = delivery_update {
-        state.event_journal.publish(
-            events::ResponseEventKind::DeliveryUpdated {
-                thread_id: id.clone(),
-                artifact_id: delivery.artifact_id.clone(),
-                delivery,
-            },
-            at,
-        );
     }
     let _ = state.events.send(HubEvent {
         kind: "thread_updated".into(),
@@ -1412,7 +1414,7 @@ async fn post_command(
     }
     let mut out = serde_json::to_value(&outcome).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
-        obj.insert("event_seq".into(), serde_json::json!(ev.seq));
+        obj.insert("event_seq".into(), serde_json::json!(events[0].seq));
     }
     Ok(Json(out))
 }
