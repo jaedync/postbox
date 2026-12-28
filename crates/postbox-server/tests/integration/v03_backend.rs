@@ -464,7 +464,7 @@ async fn artifact_revisions_completeness_and_privacy_boundary() {
     assert_eq!(pub_list[0]["rev"], 1);
     assert_eq!(pub_list[1]["rev"], 3);
 
-    // Fully private artifact rejects unauthenticated callers on /revisions with 403.
+    // Fully private artifact rejects unauthenticated callers on /revisions with 401.
     let (st, priv_art) = h
         .req(
             "POST",
@@ -484,7 +484,7 @@ async fn artifact_revisions_completeness_and_privacy_boundary() {
     let (st, _) = h
         .req("GET", &format!("/api/artifacts/{priv_id}/revisions"), None, None)
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

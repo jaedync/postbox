@@ -17,7 +17,8 @@ Token scopes:
 - `read`: read-only access; returns `403 Forbidden` on write routes.
 - `keep`: read access plus `/keep` and `/pin` routes; returns `403 Forbidden` on other writes.
 
-Invalid or revoked tokens return `401 Unauthorized` on all `/api/*` routes.
+Invalid or revoked tokens return `401 Unauthorized` on all `/api/*` routes. A protected read without a valid token or session also returns `401 Unauthorized`.
+A role or policy that denies the request returns `403 Forbidden`.
 
 ## Browser Sessions and Password
 

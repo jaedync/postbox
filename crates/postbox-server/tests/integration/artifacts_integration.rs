@@ -241,7 +241,7 @@ async fn adversarial_2_private_infra_blocks_public_and_allows_private() {
         let (unauth_status, _) = h
             .json_req("GET", &format!("/api/artifacts/{id}"), None, None)
             .await;
-        assert_eq!(unauth_status, StatusCode::FORBIDDEN);
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
     }
 }
 
@@ -886,12 +886,12 @@ async fn adversarial_6_h2_republish_ownership_and_sticky_per_revision_privacy() 
     let (pub_get1, _) = h
         .json_req("GET", &format!("/api/artifacts/{art_id}?rev=1"), None, None)
         .await;
-    assert_eq!(pub_get1, StatusCode::FORBIDDEN);
+    assert_eq!(pub_get1, StatusCode::UNAUTHORIZED);
 
     let (pub_exp1, _) = h
         .text_req("GET", &format!("/api/artifacts/{art_id}/export?rev=1"), None)
         .await;
-    assert_eq!(pub_exp1, StatusCode::FORBIDDEN);
+    assert_eq!(pub_exp1, StatusCode::UNAUTHORIZED);
 
     let (pub_revs_st, pub_revs) = h
         .json_req("GET", &format!("/api/artifacts/{art_id}/revisions"), None, None)

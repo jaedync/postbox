@@ -161,10 +161,12 @@ pub(crate) fn hide_session(principal: &Principal, artifact: &mut ArtifactRecord)
     }
 }
 
+/// `401` and not `403`: the caller has no session yet. A browser then asks for a LAN session or shows
+/// the sign-in screen, and opens the link after that.
 fn check_private_access(private: bool, principal: &Principal) -> Result<(), ApiError> {
     if private && matches!(principal, Principal::Public) {
         return Err(err_json(
-            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
             "private artifact requires authentication",
         ));
     }

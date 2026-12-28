@@ -196,6 +196,43 @@ async fn lan_session_is_a_real_human_session() {
     assert_eq!(Client::lan().send(&app, "GET", "/api/threads", None).await.status, StatusCode::UNAUTHORIZED);
 }
 
+/// A link to a private artifact is often the first page of a browser. The browser asks for a LAN session
+/// only after a `401`, so a read without a valid session must never answer with `403`.
+#[tokio::test]
+async fn a_cold_browser_reads_a_private_artifact_after_one_lan_session() {
+    let app = router(state_of(ServerMode::Local));
+    let owner = Client::lan().signed_in(&app).await;
+    let made = owner
+        .send(&app, "POST", "/api/artifacts", Some(json!({
+            "title": "Release gate",
+            "kind": "form",
+            "payload": { "fields": [{ "id": "go", "type": "confirm", "label": "Ship it?" }] },
+        })))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
+    let id = made.json()["artifact"]["id"].as_str().expect("artifact id").to_string();
+
+    let link = Client::lan().send(&app, "GET", &format!("/a/{id}"), None).await;
+    assert_eq!(link.status, StatusCode::FOUND);
+    assert_eq!(link.headers.get(header::LOCATION).unwrap(), &format!("/?artifact={id}"));
+
+    let reads = ["", "/revisions", "/export", "/comments", "/answers", "/card"]
+        .map(|part| format!("/api/artifacts/{id}{part}"));
+    let cold = Client::lan();
+    let ended = cold.with("cookie", "postbox_session=pbx_ended");
+    for client in [&cold, &ended] {
+        for read in &reads {
+            let reply = client.send(&app, "GET", read, None).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{read}: {}", reply.text);
+        }
+        let signed_in = client.signed_in(&app).await;
+        for read in &reads {
+            let reply = signed_in.send(&app, "GET", read, None).await;
+            assert_eq!(reply.status, StatusCode::OK, "{read}: {}", reply.text);
+        }
+    }
+}
+
 #[tokio::test]
 async fn lan_session_refuses_tokens_agents_and_cross_site_pages() {
     let store = Store::open_in_memory(Config::default()).unwrap();

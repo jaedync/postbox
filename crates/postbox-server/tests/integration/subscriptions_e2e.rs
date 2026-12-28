@@ -737,7 +737,7 @@ async fn test_5_watch_exec_claude_hook_artifact_reviews_and_private_auth() {
         let _ = axum::serve(listener, router(srv_state)).await;
     });
 
-    // 1. Private artifact wait rejects unauthenticated callers with 403.
+    // 1. Private artifact wait rejects unauthenticated callers with 401.
     let priv_pub = http_request(
         "POST",
         &format!("{server}/api/artifacts"),
