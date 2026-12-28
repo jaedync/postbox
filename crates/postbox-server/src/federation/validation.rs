@@ -129,11 +129,21 @@ pub fn require_relay_principal_with(
     }
 }
 
+/// Normalize whitespace around `@` in a peer reference (`"victim @ host"` -> `"victim@host"`).
+pub(super) fn normalize_peer_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((name, machine)) = trimmed.split_once('@') {
+        format!("{}@{}", name.trim(), machine.trim())
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Check whether an authenticated agent `principal_id` matches a peer or `from` value
 /// (exact match, or unqualified prefix before `@` when one side is unqualified).
 pub fn principal_matches_peer(principal_id: &str, peer_or_from: &str) -> bool {
-    let p = principal_id.trim();
-    let target = peer_or_from.trim();
+    let p = normalize_peer_ref(principal_id);
+    let target = normalize_peer_ref(peer_or_from);
     if p.is_empty() || target.is_empty() {
         return false;
     }
@@ -148,20 +158,42 @@ pub fn principal_matches_peer(principal_id: &str, peer_or_from: &str) -> bool {
     }
 }
 
-/// Look up a peer address's durable owner principal ID from SQLite (`peer_ownership`),
-/// using the read-only WAL pool when available. Caller must NOT hold `federation.inner`.
-pub(super) fn lookup_durable_peer_owner(
+/// Authorize `caller_principal_id` against an immutable recorded owner principal when present,
+/// falling back to direct `principal_matches_peer` only for pre-migration `None`-owner records.
+pub(super) fn principal_matches_recorded_owner(
+    caller_principal_id: &str,
+    recorded_owner: Option<&str>,
+    peer_addr: &str,
+) -> bool {
+    if let Some(owner) = recorded_owner {
+        return owner == caller_principal_id;
+    }
+    principal_matches_peer(caller_principal_id, peer_addr)
+}
+
+/// Return true if any live or durably owned peer with short name `short_name` belongs to
+/// a principal other than `caller_id`. Caller must NOT hold `federation.inner`.
+pub(super) fn has_foreign_peer_with_short_name(
     state: &AppState,
-    address: &str,
-) -> Result<Option<String>, (StatusCode, String)> {
-    let trimmed = address.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+    short_name: &str,
+    caller_id: &str,
+) -> Result<bool, (StatusCode, String)> {
+    let name = short_name.trim();
+    if name.is_empty() {
+        return Ok(false);
+    }
+    {
+        let inner = lock_inner(state)?;
+        if inner.peers.values().any(|rec| {
+            (rec.name == name || rec.address == name) && rec.owner_principal_id != caller_id
+        }) {
+            return Ok(true);
+        }
     }
     if let Some(ref pool) = state.read_pool {
         return pool
             .checkout()
-            .lookup_peer_owner(trimmed)
+            .has_foreign_peer_with_short_name(name, caller_id)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
     let store = state
@@ -169,14 +201,39 @@ pub(super) fn lookup_durable_peer_owner(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
     store
-        .lookup_peer_owner(trimmed)
+        .has_foreign_peer_with_short_name(name, caller_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Look up a peer address's durable owner principal ID from SQLite (`peer_ownership`),
+/// using the read-only WAL pool when available. Caller must NOT hold `federation.inner`.
+pub(super) fn lookup_durable_peer_owner(
+    state: &AppState,
+    address: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let normalized = normalize_peer_ref(address);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ref pool) = state.read_pool {
+        return pool
+            .checkout()
+            .lookup_peer_owner(&normalized)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store
+        .lookup_peer_owner(&normalized)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// Returns true when agent `caller_id` is authorized to act as `peer_or_from`:
-/// 1. If exact `peer_or_from` is registered in live `inner.peers`, its `owner_principal_id`
+/// 1. If exact normalized `peer_or_from` is registered in live `inner.peers`, its `owner_principal_id`
 ///    MUST equal `caller_id` unconditionally.
-/// 2. Otherwise, if exact `peer_or_from` has a durable owner in SQLite `peer_ownership`,
+/// 2. Otherwise, if exact normalized `peer_or_from` has a durable owner in SQLite `peer_ownership`,
 ///    that recorded `owner_principal_id` MUST equal `caller_id` unconditionally (prevents
 ///    cross-token squatting after offline pruning or hub restart, even if another token's
 ///    `principal_id` matches the short prefix).
@@ -187,41 +244,41 @@ pub fn principal_owns_peer(
     caller_id: &str,
     peer_or_from: &str,
 ) -> Result<bool, (StatusCode, String)> {
-    let target = peer_or_from.trim();
+    let target = normalize_peer_ref(peer_or_from);
     if target.is_empty() {
         return Ok(false);
     }
     {
         let inner = lock_inner(state)?;
-        if let Some(rec) = inner.peers.get(target) {
+        if let Some(rec) = inner.peers.get(&target) {
             return Ok(rec.owner_principal_id == caller_id);
         }
     }
-    if let Some(durable_owner) = lookup_durable_peer_owner(state, target)? {
+    if let Some(durable_owner) = lookup_durable_peer_owner(state, &target)? {
         return Ok(durable_owner == caller_id);
     }
-    Ok(principal_matches_peer(caller_id, target))
+    Ok(principal_matches_peer(caller_id, &target))
 }
 
 /// Resolve a registered peer address (`name@machine`) to its canonical effective principal key
 /// (`{owner_principal_id}::{address}`) so targeted handoffs match the recipient's `X-Postbox-Peer`
 /// claim identity, consulting durable `peer_ownership` when the peer is offline/pruned or after restart.
 pub fn resolve_peer_effective_key(state: &AppState, peer_addr: &str) -> Option<String> {
-    let trimmed = peer_addr.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_peer_ref(peer_addr);
+    if normalized.is_empty() {
         return None;
     }
     {
         let inner = lock_inner(state).ok()?;
-        if let Some(rec) = inner.peers.get(trimmed) {
+        if let Some(rec) = inner.peers.get(&normalized) {
             return Some(resolve_effective_principal_key(
                 &rec.owner_principal_id,
                 Some(&rec.address),
             ));
         }
     }
-    let durable_owner = lookup_durable_peer_owner(state, trimmed).ok().flatten()?;
-    Some(resolve_effective_principal_key(&durable_owner, Some(trimmed)))
+    let durable_owner = lookup_durable_peer_owner(state, &normalized).ok().flatten()?;
+    Some(resolve_effective_principal_key(&durable_owner, Some(&normalized)))
 }
 
 pub fn resolve_effective_principal_key(principal_id: &str, peer: Option<&str>) -> String {

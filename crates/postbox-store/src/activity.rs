@@ -547,7 +547,6 @@ pub struct AskPeers {
 
 #[derive(Debug)]
 struct StoredAskRow {
-    id: String,
     from_peer: String,
     from_handle: String,
     to_peer: Option<String>,
@@ -563,34 +562,32 @@ struct StoredAskRow {
 fn find_ask_row(conn: &Connection, correlation_id: &str) -> Result<Option<StoredAskRow>, StoreError> {
     let row = conn
         .query_row(
-            "SELECT id, from_peer, from_handle, to_peer, to_handle, thread_id, thread_title,
+            "SELECT from_peer, from_handle, to_peer, to_handle, thread_id, thread_title,
                     status, created_at, from_owner_principal_id, to_owner_principal_id
              FROM peer_traffic
              WHERE correlation_id = ?1 AND kind = 'ask'
-             ORDER BY created_at DESC, rowid DESC
+             ORDER BY created_at ASC, rowid ASC
              LIMIT 1",
             params![correlation_id],
             |r| {
-                let status_raw: String = r.get(7)?;
+                let status_raw: String = r.get(6)?;
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
                     status_raw,
-                    r.get::<_, i64>(8)?.max(0) as u64,
+                    r.get::<_, i64>(7)?.max(0) as u64,
+                    r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
                 ))
             },
         )
         .optional()?;
     match row {
         Some((
-            id,
             from_peer,
             from_handle,
             to_peer,
@@ -602,7 +599,6 @@ fn find_ask_row(conn: &Connection, correlation_id: &str) -> Result<Option<Stored
             from_owner_principal_id,
             to_owner_principal_id,
         )) => Ok(Some(StoredAskRow {
-            id,
             from_peer,
             from_handle,
             to_peer,
@@ -701,8 +697,9 @@ fn insert_reply(
                 return Ok(());
             };
             conn.execute(
-                "UPDATE peer_traffic SET status = ?1, latency_ms = ?2 WHERE id = ?3",
-                params![next_status.as_str(), latency_ms as i64, ask_row.id],
+                "UPDATE peer_traffic SET status = ?1, latency_ms = ?2
+                 WHERE correlation_id = ?3 AND kind = 'ask' AND status = 'pending'",
+                params![next_status.as_str(), latency_ms as i64, correlation_id],
             )?;
             (
                 Some(ask_row.from_peer),
@@ -749,6 +746,32 @@ impl Store {
     /// Look up the durable owner principal ID for a peer address (`name@machine`).
     pub fn lookup_peer_owner(&self, address: &str) -> Result<Option<String>, StoreError> {
         lookup_peer_owner_on_conn(&self.conn, address)
+    }
+
+    /// Return true when any durably claimed peer address matching `short_name` (exact or
+    /// `short_name@<machine>`) is owned by a principal other than `caller_principal_id`.
+    pub fn has_foreign_peer_with_short_name(
+        &self,
+        short_name: &str,
+        caller_principal_id: &str,
+    ) -> Result<bool, StoreError> {
+        let name = short_name.trim();
+        let caller = caller_principal_id.trim();
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM peer_ownership
+                WHERE owner_principal_id != ?2
+                  AND (address = ?1
+                       OR (instr(address, '@') > 0
+                           AND substr(address, 1, instr(address, '@') - 1) = ?1))
+             )",
+            params![name, caller],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     /// Atomically claim durable ownership of `address` for `owner_principal_id` inside `BEGIN IMMEDIATE`.
@@ -887,8 +910,9 @@ impl Store {
                 return Ok(());
             };
             tx.execute(
-                "UPDATE peer_traffic SET status = ?1 WHERE id = ?2",
-                params![next_status.as_str(), ask_row.id],
+                "UPDATE peer_traffic SET status = ?1
+                 WHERE correlation_id = ?2 AND kind = 'ask' AND status = 'pending'",
+                params![next_status.as_str(), correlation_id],
             )?;
             (
                 ask_row.from_peer,

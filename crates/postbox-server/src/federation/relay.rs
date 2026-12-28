@@ -26,9 +26,10 @@ use super::types::{
     RemoteReplyPhase,
 };
 use super::validation::{
-    ensure_outbound_host_allowed_with, lock_inner, principal_owns_peer,
-    require_relay_principal_with, resolve_effective_principal_key, resolve_peer_effective_key,
-    validate_endpoint_with, validate_text_body,
+    ensure_outbound_host_allowed_with, lock_inner, normalize_peer_ref, principal_matches_peer,
+    principal_matches_recorded_owner, principal_owns_peer, require_relay_principal_with,
+    resolve_effective_principal_key, resolve_peer_effective_key, validate_endpoint_with,
+    validate_text_body,
 };
 
 #[derive(Deserialize)]
@@ -197,6 +198,8 @@ fn enforce_agent_identity(
 }
 
 /// An agent may answer an ask only if it may also read it: the ask went to a peer that it owns.
+/// When the recorded ask has an immutable `to_owner_principal_id`, that owner MUST match the caller.
+/// For legacy `NULL`-owner qualified asks, only direct `principal_matches_peer` may answer (never a squatter).
 /// The human may answer any ask.
 pub(crate) fn enforce_ask_target(
     state: &AppState,
@@ -206,6 +209,32 @@ pub(crate) fn enforce_ask_target(
     let Principal::Agent { id } = principal else {
         return Ok(());
     };
+    if let Some(ask) = recorded_ask(state, ask_id)? {
+        if let Some(owner) = ask.to_owner_principal_id.as_deref() {
+            if owner != id {
+                let label = ask.target.as_deref().unwrap_or("another peer");
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("agent `{id}` cannot answer an ask that was sent to `{label}`"),
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(target) = ask.target {
+            let allowed = if target.contains('@') {
+                principal_matches_peer(id, &target)
+            } else {
+                answers_for(state, id, &target)?
+            };
+            if !allowed {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("agent `{id}` cannot answer an ask that was sent to `{target}`"),
+                ));
+            }
+            return Ok(());
+        }
+    }
     match ask_target(state, ask_id)? {
         Some(target) if !answers_for(state, id, &target)? => Err((
             StatusCode::FORBIDDEN,
@@ -244,21 +273,29 @@ pub(super) fn recorded_ask(
 
 /// An ask id belongs to its first asker, who can still wait for it after a restart of the hub.
 /// A second ask with the same id would move that wait to another target. The id stays with its
-/// asker after the ask ended, because the target can still answer the text that it read before.
+/// immutable recorded owner even after address transfer or on legacy NULL-owner rows.
 fn enforce_ask_id_owner(
     state: &AppState,
     principal: &Principal,
     ask_id: &str,
-    from: &str,
+    _from: &str,
 ) -> Result<(), (StatusCode, String)> {
     let Principal::Agent { id } = principal else {
         return Ok(());
     };
     match recorded_ask(state, ask_id)? {
-        Some(ask) if ask.asker != from && !principal_owns_peer(state, id, &ask.asker)? => Err((
-            StatusCode::CONFLICT,
-            format!("correlation_id `{ask_id}` belongs to an ask from another peer"),
-        )),
+        Some(ask)
+            if !principal_matches_recorded_owner(
+                id,
+                ask.from_owner_principal_id.as_deref(),
+                &ask.asker,
+            ) =>
+        {
+            Err((
+                StatusCode::CONFLICT,
+                format!("correlation_id `{ask_id}` belongs to an ask from another peer"),
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -338,9 +375,11 @@ pub(super) async fn peer_send(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
-    Json(body): Json<PeerSendBody>,
+    Json(mut body): Json<PeerSendBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
+    body.from = normalize_peer_ref(&body.from);
+    body.to = normalize_peer_ref(&body.to);
     enforce_agent_identity(&state, &principal, &body.from, "from")?;
     validate_text_body(&body.text, "text")?;
     let correlation_id = body
@@ -432,10 +471,12 @@ pub(super) async fn peer_ask(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
-    Json(body): Json<PeerAskBody>,
+    Json(mut body): Json<PeerAskBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let principal =
         require_relay_principal_with(&state, &headers, cached.as_ref()).map_err(map_text_err)?;
+    body.from = normalize_peer_ref(&body.from);
+    body.to = normalize_peer_ref(&body.to);
     enforce_agent_identity(&state, &principal, &body.from, "from").map_err(map_text_err)?;
     validate_text_body(&body.text, "text").map_err(map_text_err)?;
     let reply_endpoint = match body.reply_endpoint.as_deref() {
@@ -735,9 +776,10 @@ pub(super) async fn peer_reply(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
-    Json(body): Json<PeerReplyBody>,
+    Json(mut body): Json<PeerReplyBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
+    body.from = normalize_peer_ref(&body.from);
     enforce_agent_identity(&state, &principal, &body.from, "from")?;
     enforce_ask_target(&state, &principal, &body.correlation_id)?;
     validate_text_body(&body.text, "text")?;
@@ -962,6 +1004,7 @@ pub(super) async fn peer_inbox(
     AxumPath(peer): AxumPath<String>,
 ) -> Result<Json<Vec<RelayMessage>>, (StatusCode, String)> {
     let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
+    let peer = normalize_peer_ref(&peer);
     enforce_agent_identity(&state, &principal, &peer, "peer")?;
 
     let (mut messages, unix_msgs) = drain_inboxes(&state, &peer, InboxTransport::Http).await?;

@@ -276,6 +276,83 @@ impl FederationState {
             .unwrap_or_else(|_| raw.trim().to_string())
     }
 
+    /// Normalize whitespace around `@` in a peer reference (`"victim @ host"` -> `"victim@host"`).
+    pub(crate) fn normalize_peer_ref(raw: &str) -> String {
+        super::validation::normalize_peer_ref(raw)
+    }
+
+    /// Return true if any live or durably owned peer with short name `short_name` belongs to
+    /// a principal other than `caller_id`.
+    pub(crate) fn has_foreign_peer_with_short_name(
+        state: &crate::AppState,
+        short_name: &str,
+        caller_id: &str,
+    ) -> Result<bool, (StatusCode, String)> {
+        super::validation::has_foreign_peer_with_short_name(state, short_name, caller_id)
+    }
+
+    /// Validate and authorize an HTTP `POST /api/rpc` `RpcRequest::Register` call, claiming
+    /// durable ownership of the qualified `name@machine` address before updating `LocalBroker`.
+    /// Returns `(normalized_name, normalized_machine, owner_principal_id)`.
+    pub(crate) fn authorize_rpc_register(
+        state: &crate::AppState,
+        principal: &Principal,
+        raw_name: &str,
+        raw_machine: &str,
+        now: u64,
+    ) -> Result<(String, String, String), (StatusCode, String)> {
+        let (is_human, caller_id) = match principal {
+            Principal::Human { id } => (true, id.clone()),
+            Principal::Agent { id } => (false, id.clone()),
+            Principal::Public => {
+                return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+            }
+        };
+        let (norm_name, valid_machine, qualified) = if raw_name.contains('@') {
+            let (addr, _n, m) = super::validation::parse_peer_identity(Some(raw_name), None, None)?;
+            (addr.clone(), m, addr)
+        } else {
+            let n = super::validation::validate_identifier(raw_name, "name")?;
+            let m = super::validation::validate_identifier(raw_machine, "machine")?;
+            let q = format!("{n}@{m}");
+            (n, m, q)
+        };
+        if !is_human {
+            if !super::validation::principal_owns_peer(state, &caller_id, &qualified)? {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("agent `{caller_id}` cannot register peer `{qualified}`"),
+                ));
+            }
+            if !norm_name.contains('@')
+                && super::validation::has_foreign_peer_with_short_name(state, &norm_name, &caller_id)?
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("short peer name `{norm_name}` is owned by another principal"),
+                ));
+            }
+            let mut store = state
+                .store
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+            match store
+                .claim_peer_ownership(&qualified, &caller_id, false, now)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                postbox_store::ClaimPeerOutcome::Claimed
+                | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
+                postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("peer `{qualified}` is owned by another principal"),
+                    ));
+                }
+            }
+        }
+        Ok((norm_name, valid_machine, caller_id))
+    }
+
     /// Convert a verified [`StoredToken`] into its [`AuthContext`].
     pub(crate) fn auth_context_from_token(rec: StoredToken) -> Result<AuthContext, StatusCode> {
         let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;

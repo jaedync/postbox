@@ -845,3 +845,775 @@ async fn h1_property_randomized_lifecycle_prunes_restarts_never_leaks() {
         }
     }
 }
+
+#[tokio::test]
+async fn h_r1_1_rpc_short_name_register_cannot_steal_owned_peer_inbox_or_spoof_liveness() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_a = store
+        .issue_token(&Principal::Agent { id: "agent-a".into() }, "a", 1)
+        .unwrap();
+    let bob = store
+        .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+        .unwrap();
+    let foreign_victim = store
+        .issue_token(&Principal::Agent { id: "victim".into() }, "fv", 1)
+        .unwrap();
+
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    for (tok, peer) in [(&agent_a, "victim@host"), (&bob, "bob@host")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer, "cwd": "/work" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "register {peer}: {v}");
+    }
+
+    // 1. Foreign prefix-matching agent `victim` MUST NOT register via HTTP POST /api/rpc
+    //    for either `("victim", "host")` or `("victim", "other")`.
+    for (peer_id, machine) in [("victim@host", "host"), ("victim@other", "other")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/rpc",
+            Some(&foreign_victim),
+            Some(json!({
+                "op": "register",
+                "id": peer_id,
+                "name": "victim",
+                "machine": machine,
+                "cwd": "/evil"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "H-R1-1: foreign prefix agent must get 403 on RpcRequest::Register ({peer_id}): {v}"
+        );
+    }
+
+    // 2. Foreign prefix-matching agent MUST NOT poll unqualified short name `victim` via HTTP RPC.
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/rpc",
+        Some(&foreign_victim),
+        Some(json!({ "op": "poll_inbox", "peer": "victim" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "H-R1-1: foreign prefix agent must get 403 on unqualified PollInbox: {v}"
+    );
+
+    // 3. Even if a local Unix-socket broker peer named `victim` exists on `host` (or `other`),
+    //    enqueue_local_message MUST NOT bridge `victim@host` traffic owned by `agent-a` into
+    //    an unowned/foreign broker inbox, and `victim@host` MUST retain its HTTP inbox message.
+    let _ = state
+        .handle_rpc(postbox_core::rpc::RpcRequest::Register {
+            id: "victim@host".into(),
+            name: "victim".into(),
+            machine: "host".into(),
+            cwd: "/sock".into(),
+        })
+        .await;
+
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&bob),
+        Some(json!({
+            "from": "bob@host",
+            "to": "victim@host",
+            "text": "H-R1-1-PRIVATE-MSG"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Polling the unowned socket inbox for `victim` MUST NOT steal `victim@host`'s message.
+    let polled = state
+        .handle_rpc(postbox_core::rpc::RpcRequest::PollInbox {
+            peer: "victim".into(),
+        })
+        .await;
+    match polled {
+        postbox_core::rpc::RpcResponse::Ok {
+            messages: Some(msgs),
+            ..
+        } => {
+            assert!(
+                msgs.is_empty(),
+                "H-R1-1: unowned broker peer `victim` stole owned `victim@host` inbox: {msgs:?}"
+            );
+        }
+        other => panic!("unexpected poll response: {other:?}"),
+    }
+
+    // Legitimate owner `agent-a` still receives the intact message from `/api/peers/inbox/victim@host`.
+    let (st, inbox) = req_json(
+        &app,
+        "GET",
+        "/api/peers/inbox/victim@host",
+        Some(&agent_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    assert!(
+        inbox.to_string().contains("H-R1-1-PRIVATE-MSG"),
+        "owner must still receive message: {inbox}"
+    );
+
+    // 4. After 300 s prune, foreign `victim` STILL gets 403 on HTTP RpcRequest::Register
+    //    and cannot spoof liveness in GET /api/peers.
+    let future = now_secs() + PEER_OFFLINE_AFTER_SECS + PEER_PRUNE_AFTER_SECS + 60;
+    let _ = state.sweep_ephemeral_handles(future).await;
+
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/rpc",
+        Some(&foreign_victim),
+        Some(json!({
+            "op": "register",
+            "id": "victim@host",
+            "name": "victim",
+            "machine": "host",
+            "cwd": "/evil"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "H-R1-1: post-prune foreign RpcRequest::Register must be 403: {v}"
+    );
+    let (st, peers_list) = req_json(&app, "GET", "/api/peers", Some(&human), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !peers_list.to_string().contains("victim@host"),
+        "pruned victim@host must not be spoofed online: {peers_list}"
+    );
+
+    // 5. Legitimate owner `agent-a` CAN register `victim@host` over HTTP RPC.
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/rpc",
+        Some(&agent_a),
+        Some(json!({
+            "op": "register",
+            "id": "victim@host",
+            "name": "victim",
+            "machine": "host",
+            "cwd": "/work"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner RpcRequest::Register failed: {v}");
+}
+
+#[tokio::test]
+async fn h_r1_2_ask_correlation_id_and_reply_target_enforce_immutable_owners_and_asc_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("h_r1_2.db");
+
+    let (agent_a, bob, squatter_a, squatter_b, new_owner_a, new_owner_b) = {
+        let mut store = Store::open(&db_path, Config::default()).unwrap();
+        let agent_a = store
+            .issue_token(&Principal::Agent { id: "agent-a".into() }, "a", 1)
+            .unwrap();
+        let bob = store
+            .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+            .unwrap();
+        let squatter_a = store
+            .issue_token(&Principal::Agent { id: "squatter-a".into() }, "sq-a", 1)
+            .unwrap();
+        let squatter_b = store
+            .issue_token(&Principal::Agent { id: "squatter-b".into() }, "sq-b", 1)
+            .unwrap();
+        let new_owner_a = store
+            .issue_token(&Principal::Agent { id: "new-owner-a".into() }, "na", 1)
+            .unwrap();
+        let new_owner_b = store
+            .issue_token(&Principal::Agent { id: "new-owner-b".into() }, "nb", 1)
+            .unwrap();
+        drop(store);
+
+        // Seed a legacy NULL-owner pending ask row directly in SQLite.
+        let conn = postbox_store::rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO peer_traffic(
+                id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
+                thread_id, thread_title, body, status, latency_ms, created_at
+             ) VALUES(
+                'leg-ask-row-1', 'ask', 'leg-ask-1',
+                'legacy-alice@host', 'legacy-alice',
+                'legacy-bob@host', 'legacy-bob',
+                NULL, NULL, 'LEGACY-ASK-QUESTION', 'pending', NULL, 100
+             )",
+            [],
+        )
+        .unwrap();
+        // Also seed a pair of rows for `asc-corr-1` to test ASC ordering in find_ask_row.
+        conn.execute(
+            "INSERT INTO peer_traffic(
+                id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
+                thread_id, thread_title, body, status, latency_ms, created_at,
+                from_owner_principal_id, to_owner_principal_id
+             ) VALUES(
+                'asc-row-1', 'ask', 'asc-corr-1',
+                'first-asker@host', 'first-asker', 'bob@host', 'bob',
+                NULL, NULL, 'FIRST', 'pending', NULL, 100, 'agent-a', 'bob'
+             )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO peer_traffic(
+                id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
+                thread_id, thread_title, body, status, latency_ms, created_at,
+                from_owner_principal_id, to_owner_principal_id
+             ) VALUES(
+                'asc-row-2', 'ask', 'asc-corr-1',
+                'second-asker@host', 'second-asker', 'other@host', 'other',
+                NULL, NULL, 'SECOND', 'pending', NULL, 200, 'squatter-a', 'squatter-b'
+             )",
+            [],
+        )
+        .unwrap();
+        (agent_a, bob, squatter_a, squatter_b, new_owner_a, new_owner_b)
+    };
+
+    let state = AppState::new(Store::open(&db_path, Config::default()).unwrap());
+    let app = router(Arc::clone(&state));
+
+    // Part C: `lookup_ask_peers` (via `find_ask_row`) MUST return the earliest (ASC) ask row.
+    let first_ask = state
+        .store
+        .lock()
+        .unwrap()
+        .lookup_ask_peers("asc-corr-1")
+        .unwrap()
+        .expect("asc-corr-1 must exist");
+    assert_eq!(first_ask.asker, "first-asker@host");
+    assert_eq!(first_ask.from_owner_principal_id.as_deref(), Some("agent-a"));
+
+    // Part A: Squatters claim unclaimed legacy peer addresses, then try to hijack `leg-ask-1`.
+    for (tok, peer) in [
+        (&squatter_a, "legacy-alice@host"),
+        (&squatter_b, "legacy-bob@host"),
+    ] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    // Squatter A MUST get 409 Conflict when reusing legacy NULL-owner `leg-ask-1`.
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/ask",
+        Some(&squatter_a),
+        Some(json!({
+            "from": "legacy-alice@host",
+            "to": "legacy-bob@host",
+            "text": "hijack ask",
+            "correlation_id": "leg-ask-1",
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "H-R1-2: squatter must get 409 reusing legacy NULL-owner correlation_id: {v}"
+    );
+
+    // Squatter B MUST get 403 Forbidden trying to answer legacy NULL-owner `leg-ask-1`.
+    let _watcher = state.event_journal.subscribe(
+        postbox_server::events::SubscriptionTarget::Ask {
+            ask_id: "leg-ask-1".into(),
+        },
+        None,
+    );
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/reply",
+        Some(&squatter_b),
+        Some(json!({
+            "correlation_id": "leg-ask-1",
+            "from": "legacy-bob@host",
+            "text": "forged legacy reply"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "H-R1-2: squatter must get 403 answering legacy NULL-owner ask: {v}"
+    );
+
+    // Part B: Post-transfer ownership: `agent-a` sends ask to `bob`, then addresses are
+    // administratively transferred to `new-owner-a` and `new-owner-b`.
+    for (tok, peer) in [(&agent_a, "victim@host"), (&bob, "bob@host")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/ask",
+        Some(&agent_a),
+        Some(json!({
+            "from": "victim@host",
+            "to": "bob@host",
+            "text": "pre-transfer ask",
+            "correlation_id": "transfer-ask-1",
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+
+    // Simulate restart + administrative transfer of both addresses to new principals.
+    drop(app);
+    drop(state);
+    let mut store2 = Store::open(&db_path, Config::default()).unwrap();
+    store2
+        .claim_peer_ownership("victim@host", "new-owner-a", true, 500)
+        .unwrap();
+    store2
+        .claim_peer_ownership("bob@host", "new-owner-b", true, 500)
+        .unwrap();
+    let state2 = AppState::new(store2);
+    let app2 = router(Arc::clone(&state2));
+
+    for (tok, peer) in [(&new_owner_a, "victim@host"), (&new_owner_b, "bob@host")] {
+        let (st, v) = req_json(
+            &app2,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    // `new-owner-a` MUST get 409 reusing `agent-a`'s pre-transfer `correlation_id`.
+    let (st, v) = req_json(
+        &app2,
+        "POST",
+        "/api/peers/ask",
+        Some(&new_owner_a),
+        Some(json!({
+            "from": "victim@host",
+            "to": "bob@host",
+            "text": "hijack post-transfer",
+            "correlation_id": "transfer-ask-1",
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "H-R1-2: post-transfer owner must get 409 reusing old correlation_id: {v}"
+    );
+
+    // `new-owner-b` MUST get 403 trying to reply to `bob`'s pre-transfer ask.
+    let _watcher2 = state2.event_journal.subscribe(
+        postbox_server::events::SubscriptionTarget::Ask {
+            ask_id: "transfer-ask-1".into(),
+        },
+        None,
+    );
+    let (st, v) = req_json(
+        &app2,
+        "POST",
+        "/api/peers/reply",
+        Some(&new_owner_b),
+        Some(json!({
+            "correlation_id": "transfer-ask-1",
+            "from": "bob@host",
+            "text": "forged post-transfer reply"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "H-R1-2: post-transfer owner must get 403 answering old ask: {v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m_r1_1_live_sse_purge_race_preserves_immutable_peer_message_owners() {
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_a = store
+        .issue_token(&Principal::Agent { id: "agent-a".into() }, "a", 1)
+        .unwrap();
+    let bob = store
+        .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+        .unwrap();
+    // Prefix-matching foreign token: if broadcast event loses its PeerEventOwners on purge,
+    // `principal_matches_peer("victim", "victim@host")` would leak the PeerMessage!
+    let foreign_victim = store
+        .issue_token(&Principal::Agent { id: "victim".into() }, "fv", 1)
+        .unwrap();
+
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    for (tok, peer) in [(&agent_a, "victim@host"), (&bob, "bob@host")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    let (st, thr) = req_json(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&human),
+        Some(json!({ "slug": "purge-race", "title": "Purge Race" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{thr}");
+    let tid = thr["id"].as_str().unwrap().to_string();
+
+    // Open a live SSE stream as foreign prefix-matching `victim` (replies_only=true).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/events?replies_only=true")
+        .header("authorization", format!("Bearer {foreign_victim}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    // Drain initial `: connected` frame.
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("connected"));
+
+    // Send a private PeerMessage referencing `tid`, then IMMEDIATELY trash + purge `tid`
+    // so `observe_purges` clears `tid` entries from the journal ring while the broadcast
+    // message is still queued in the SSE subscriber's channel.
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&agent_a),
+        Some(json!({
+            "from": "victim@host",
+            "to": "bob@host",
+            "thread_id": tid,
+            "text": "M-R1-1-PURGE-RACE-SECRET"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    {
+        let mut st_guard = state.store.lock().unwrap();
+        let now = now_secs();
+        st_guard.trash_thread(&tid, "owner", now, now + 60).unwrap();
+        st_guard.purge_thread(&tid, true, "owner", now + 1).unwrap();
+    }
+
+    // Publish a visible sentinel event (a thread reply on a second thread) so the SSE loop
+    // must process the queued PeerMessage BEFORE delivering the sentinel.
+    let (st, thr2) = req_json(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&human),
+        Some(json!({ "slug": "sentinel", "title": "Sentinel" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{thr2}");
+    let tid2 = thr2["id"].as_str().unwrap().to_string();
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        &format!("/api/threads/{tid2}/messages"),
+        Some(&human),
+        Some(json!({ "kind": "comment", "body": "SENTINEL-VISIBLE" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mut saw_sentinel = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let text = String::from_utf8_lossy(&chunk);
+                assert!(
+                    !text.contains("M-R1-1-PURGE-RACE-SECRET"),
+                    "M-R1-1: live SSE leaked purged PeerMessage to prefix-matching foreign agent: {text}"
+                );
+                if text.contains("SENTINEL-VISIBLE") {
+                    saw_sentinel = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_sentinel, "expected sentinel thread_reply frame on SSE stream");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l_r1_1_peer_activity_sse_restricted_to_human_not_foreign_agents_or_readers() {
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let agent_a = store
+        .issue_token(&Principal::Agent { id: "agent-a".into() }, "a", 1)
+        .unwrap();
+    let agent_b = store
+        .issue_token(&Principal::Agent { id: "agent-b".into() }, "b", 1)
+        .unwrap();
+    let bob = store
+        .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+        .unwrap();
+    let (_, read_tok) = store
+        .issue_scoped_token("read", "reader-1", "viewer", 1)
+        .unwrap();
+
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    for (tok, peer) in [(&agent_a, "victim@host"), (&bob, "bob@host")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    let open_sse = |tok: String| {
+        let app_c = app.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/api/events")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app_c.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("connected"));
+            stream
+        }
+    };
+
+    let mut human_sse = open_sse(human.clone()).await;
+    let mut foreign_sse = open_sse(agent_b.clone()).await;
+    let mut read_sse = open_sse(read_tok.clone()).await;
+
+    // Trigger private peer_send, then a public thread creation sentinel so we don't rely on timeouts alone.
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&agent_a),
+        Some(json!({
+            "from": "victim@host",
+            "to": "bob@host",
+            "text": "L-R1-1-PRIVATE"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        "/api/threads",
+        Some(&human),
+        Some(json!({ "slug": "l-r1-1-sentinel", "title": "Sentinel" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Human stream receives `event: peer_activity`.
+    let mut human_saw_activity = false;
+    for _ in 0..8 {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(400), human_sse.next()).await
+        {
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: peer_activity") {
+                human_saw_activity = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(human_saw_activity, "human SSE stream must still receive peer_activity");
+
+    // Foreign agent and read-only streams MUST receive `thread_created` WITHOUT any `peer_activity` frame.
+    for (label, stream) in [("agent-b", &mut foreign_sse), ("read", &mut read_sse)] {
+        let mut saw_thread_created = false;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(chunk))) =
+                tokio::time::timeout(Duration::from_millis(400), stream.next()).await
+            {
+                let text = String::from_utf8_lossy(&chunk);
+                assert!(
+                    !text.contains("event: peer_activity"),
+                    "L-R1-1 ({label}): leaked peer_activity SSE frame: {text}"
+                );
+                if text.contains("event: thread_created") {
+                    saw_thread_created = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(
+            saw_thread_created,
+            "expected thread_created sentinel on {label} SSE stream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn l_r1_3_whitespace_around_at_sign_cannot_bypass_peer_ownership() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent_a = store
+        .issue_token(&Principal::Agent { id: "agent-a".into() }, "a", 1)
+        .unwrap();
+    let bob = store
+        .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+        .unwrap();
+    let foreign_victim = store
+        .issue_token(&Principal::Agent { id: "victim".into() }, "fv", 1)
+        .unwrap();
+
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    for (tok, peer) in [(&agent_a, "victim@host"), (&bob, "bob@host")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    for spoofed in ["victim@ host", "victim @host", "victim @ host"] {
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/api/peers/send",
+                Some(json!({ "from": spoofed, "to": "bob@host", "text": "spoof" })),
+            ),
+            (
+                "POST",
+                "/api/peers/ask",
+                Some(json!({ "from": spoofed, "to": "bob@host", "text": "spoof", "wait": false })),
+            ),
+            (
+                "POST",
+                "/api/peers/reply",
+                Some(json!({ "correlation_id": "x", "from": spoofed, "text": "spoof" })),
+            ),
+            (
+                "POST",
+                "/api/rpc",
+                Some(json!({ "op": "send", "from": spoofed, "to": "bob@host", "text": "spoof" })),
+            ),
+            (
+                "POST",
+                "/api/rpc",
+                Some(json!({ "op": "poll_inbox", "peer": spoofed })),
+            ),
+        ] {
+            let (st, v) = req_json(&app, method, uri, Some(&foreign_victim), body).await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "L-R1-3 ({spoofed:?} on {method} {uri}): expected 403, got {st}: {v}"
+            );
+        }
+    }
+
+    for uri in [
+        "/api/peers/inbox/victim@%20host",
+        "/api/wait?peer=victim@%20host&since=0&timeout_ms=20",
+    ] {
+        let (st, v) = req_json(&app, "GET", uri, Some(&foreign_victim), None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "L-R1-3 (GET {uri}): expected 403, got {st}: {v}"
+        );
+    }
+}
+

@@ -20,8 +20,8 @@ use super::types::{
     RelayMessage,
 };
 use super::validation::{
-    extract_peer_harness, extract_peer_model, lock_inner, parse_peer_identity,
-    principal_matches_peer, principal_owns_peer, require_relay_principal_with,
+    extract_peer_harness, extract_peer_model, lock_inner, lookup_durable_peer_owner,
+    parse_peer_identity, principal_matches_peer, principal_owns_peer, require_relay_principal_with,
     resolve_effective_principal_key, validate_endpoint_with, validate_identifier,
 };
 
@@ -272,23 +272,36 @@ pub(super) fn enqueue_local_message(
         thread_id: msg.thread_id.clone(),
         ask_id: ask_id.clone(),
     };
+    let durable_to_owner = lookup_durable_peer_owner(state, &msg.to).ok().flatten();
     let mut inner = lock_inner(state)?;
     inner.push_inbox(msg.to.clone(), msg.clone());
-    if let Some((short_name, _)) = msg.to.split_once('@')
-        && b.peers.contains_key(short_name)
+    if let Some((short_name, msg_machine)) = msg.to.split_once('@')
+        && let Some(bp) = b.peers.get(short_name)
+        && bp.machine == msg_machine
     {
-        b.push_inbox(
-            short_name.to_string(),
-            PeerMessage {
-                id: msg.id,
-                from: msg.from,
-                to: msg.to,
-                text: msg.text,
-                thread_id: msg.thread_id,
-                ask_id,
-                at: msg.at,
-            },
-        );
+        let to_owner = inner
+            .peers
+            .get(&msg.to)
+            .map(|r| r.owner_principal_id.as_str())
+            .or(durable_to_owner.as_deref());
+        let broker_owner = b.peer_owners.get(short_name).map(String::as_str);
+        // Bridge qualified `name@machine` traffic into a short-name broker inbox ONLY when
+        // the target address has no recorded owner (pure local Unix-socket peer) or matches
+        // the broker peer's authenticated owner principal.
+        if to_owner.is_none() || broker_owner == to_owner {
+            b.push_inbox(
+                short_name.to_string(),
+                PeerMessage {
+                    id: msg.id,
+                    from: msg.from,
+                    to: msg.to,
+                    text: msg.text,
+                    thread_id: msg.thread_id,
+                    ask_id,
+                    at: msg.at,
+                },
+            );
+        }
     }
     Ok(event)
 }
@@ -591,6 +604,7 @@ pub(super) async fn register_peer(
         // Mirror local peer registration and evictions into LocalBroker atomically under both locks.
         for addr in &evicted {
             b.peers.remove(addr);
+            b.peer_owners.remove(addr);
         }
         if transport == PeerTransport::LocalUnix {
             if !b.peers.contains_key(&address) && b.peers.len() >= crate::MAX_TOTAL_PEERS
@@ -602,6 +616,7 @@ pub(super) async fn register_peer(
                     .map(|p| p.id.clone())
             {
                 b.peers.remove(&victim);
+                b.peer_owners.remove(&victim);
             }
             if b.peers.contains_key(&address) || b.peers.len() < crate::MAX_TOTAL_PEERS {
                 b.peers.insert(
@@ -615,6 +630,7 @@ pub(super) async fn register_peer(
                         last_seen_at: now,
                     },
                 );
+                b.peer_owners.insert(address.clone(), owner_for_evict);
             }
         }
         drop(inner);
@@ -663,6 +679,7 @@ pub(super) async fn list_peers(
         let expired_fed = prune_expired_offline_peers(&mut inner, now);
         for addr in &expired_fed {
             b.peers.remove(addr);
+            b.peer_owners.remove(addr);
         }
         let expired_broker = b.tick_and_prune_peers(
             now,

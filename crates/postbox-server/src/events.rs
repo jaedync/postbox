@@ -855,6 +855,41 @@ enum JournalStorage {
     Wal(Arc<Mutex<postbox_store::Store>>),
 }
 
+/// Broadcast sender carrying immutable [`PeerEventOwners`] alongside each live event so
+/// subscribers never lose ownership metadata during concurrent purges or ring evictions (M-R1-1).
+#[derive(Clone)]
+struct JournalBroadcast(broadcast::Sender<(Arc<SequencedEvent>, PeerEventOwners)>);
+
+impl JournalBroadcast {
+    fn channel(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self(tx)
+    }
+
+    fn send(
+        &self,
+        event: Arc<SequencedEvent>,
+    ) -> Result<usize, broadcast::error::SendError<(Arc<SequencedEvent>, PeerEventOwners)>> {
+        self.0.send((event, PeerEventOwners::default()))
+    }
+
+    fn send_with_owners(
+        &self,
+        event: Arc<SequencedEvent>,
+        owners: PeerEventOwners,
+    ) -> Result<usize, broadcast::error::SendError<(Arc<SequencedEvent>, PeerEventOwners)>> {
+        self.0.send((event, owners))
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<(Arc<SequencedEvent>, PeerEventOwners)> {
+        self.0.subscribe()
+    }
+
+    fn receiver_count(&self) -> usize {
+        self.0.receiver_count()
+    }
+}
+
 /// Active subscription handle created by [`EventJournal::subscribe`].
 pub struct JournalSubscription {
     filter: JournalFilter,
@@ -863,7 +898,7 @@ pub struct JournalSubscription {
     last_seq: u64,
     cursor_reset: bool,
     missed: u64,
-    rx: broadcast::Receiver<Arc<SequencedEvent>>,
+    rx: broadcast::Receiver<(Arc<SequencedEvent>, PeerEventOwners)>,
     inner: Arc<Mutex<JournalInner>>,
     _ask_guard: Option<AskWatcherGuard>,
 }
@@ -900,27 +935,13 @@ impl JournalSubscription {
             // tail now counts as consumed, including at a timeout boundary.
             self.last_seq = self.last_seq.max(self.replay_through);
             match self.rx.recv().await {
-                Ok(ev) => {
+                Ok((ev, owners)) => {
                     if ev.seq <= self.last_seq {
                         continue;
                     }
                     self.last_seq = ev.seq;
-                    let owners = if matches!(
-                        ev.event,
-                        ResponseEventKind::PeerMessage { .. }
-                            | ResponseEventKind::AskReplied { .. }
-                            | ResponseEventKind::AskFailed { .. }
-                    ) {
-                        self.inner
-                            .lock()
-                            .expect("event journal mutex poisoned")
-                            .peer_owners_by_seq
-                            .get(&ev.seq)
-                            .cloned()
-                    } else {
-                        None
-                    };
-                    if self.filter.matches_live(&ev, owners.as_ref()) {
+                    let owners_ref = (!owners.is_empty()).then_some(&owners);
+                    if self.filter.matches_live(&ev, owners_ref) {
                         return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                     }
                 }
@@ -967,7 +988,7 @@ pub enum WaitOutcome {
 pub struct EventJournal {
     publish_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<JournalInner>>,
-    tx: broadcast::Sender<Arc<SequencedEvent>>,
+    tx: JournalBroadcast,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
     ask_watcher_grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     ask_watcher_owners: Arc<Mutex<HashMap<String, (std::time::Instant, String)>>>,
@@ -1079,7 +1100,7 @@ impl EventJournal {
         let cap = capacity.max(1);
         // A slow reader recovers from the bounded replay window. Do not retain
         // another full window of potentially large payloads in the live queue.
-        let (tx, _) = broadcast::channel(cap.min(32));
+        let tx = JournalBroadcast::channel(cap.min(32));
         let mut inner = JournalInner {
             next_seq: initial_head_seq.saturating_add(1),
             capacity: cap,
@@ -1559,9 +1580,9 @@ impl EventJournal {
         debug_assert_eq!(inner.next_seq, seq);
         inner.next_seq = seq.saturating_add(1);
         if visible {
-            inner.retain_event_with_owners(Arc::clone(&sequenced), owners, json.len(), keep_from);
+            inner.retain_event_with_owners(Arc::clone(&sequenced), owners.clone(), json.len(), keep_from);
             // Publish within the critical section to preserve the snapshot boundary.
-            let _ = self.tx.send(Arc::clone(&sequenced));
+            let _ = self.tx.send_with_owners(Arc::clone(&sequenced), owners);
         }
         drop(inner);
         drop(store);
@@ -2420,6 +2441,7 @@ pub async fn sse_events_handler(
                                 "peer_send"
                                     | "peer_ask"
                                     | "peer_reply"
+                                    | "peer_activity"
                                     | "federation_peer_send"
                                     | "federation_peer_ask"
                                     | "federation_peer_reply"
@@ -3219,6 +3241,89 @@ mod tests {
         assert!(
             ttl_at_timeout >= Duration::from_millis(MAX_WAIT_TIMEOUT_MS),
             "refreshed watcher ownership TTL ({ttl_at_timeout:?}) must cover MAX_WAIT_TIMEOUT_MS ({MAX_WAIT_TIMEOUT_MS} ms)"
+        );
+    }
+
+    #[tokio::test]
+    async fn m_r1_1_purge_before_next_item_does_not_leak_peer_message_to_prefix_agent() {
+        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
+        let tid = store
+            .create_thread("purge-m-r1-1", "Purge Race", postbox_store::Store::target_any(), [], 1)
+            .unwrap()
+            .id;
+        store
+            .claim_peer_ownership("victim@host", "agent-a", false, 1)
+            .unwrap();
+        store
+            .claim_peer_ownership("bob@host", "bob", false, 1)
+            .unwrap();
+        let state = AppState::new(store);
+
+        // Subscribe as prefix-matching foreign agent `victim` BEFORE the event is published.
+        let auth = crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Agent,
+            principal_id: "victim".into(),
+        };
+        let filter = JournalFilter::for_request(&state, SubscriptionTarget::All, false, &auth);
+        let mut sub = state
+            .event_journal
+            .subscribe_with_limit(filter, None, usize::MAX)
+            .unwrap();
+
+        // Publish a PeerMessage referencing `tid` owned by `agent-a` -> `bob`.
+        state.event_journal.publish(
+            ResponseEventKind::PeerMessage {
+                message_id: "m-r1-1-msg".into(),
+                from: "victim@host".into(),
+                from_handle: None,
+                from_label: None,
+                to: "bob@host".into(),
+                text: "M-R1-1-UNIT-SECRET".into(),
+                thread_id: Some(tid.clone()),
+                ask_id: None,
+            },
+            10,
+        );
+
+        // Purge `tid` BEFORE `sub.next_item()` runs so `observe_purges` clears `tid` from the ring.
+        {
+            let mut st = state.store.lock().unwrap();
+            st.trash_thread(&tid, "owner", 11, 100).unwrap();
+            st.purge_thread(&tid, true, "owner", 12).unwrap();
+        }
+
+        // Publish a sentinel event on a real thread visible to `victim` so `next_item()` must drain past seq 1 first.
+        let tid2 = state
+            .store
+            .lock()
+            .unwrap()
+            .create_thread("sentinel-m-r1-1", "Sentinel", postbox_store::Store::target_any(), [], 12)
+            .unwrap()
+            .id;
+        let sentinel = state.event_journal.publish(
+            ResponseEventKind::ThreadReply {
+                thread_id: tid2,
+                message_id: "sentinel-msg".into(),
+                actor: "owner".into(),
+                actor_handle: None,
+                via: Box::from("human"),
+                body: "SENTINEL".into(),
+                message_kind: Box::from("comment"),
+                notify_peer: None,
+                delivery_id: None,
+                rerouted: false,
+            },
+            13,
+        );
+
+        let item = tokio::time::timeout(Duration::from_secs(1), sub.next_item())
+            .await
+            .expect("must not time out")
+            .expect("must receive sentinel");
+        assert_eq!(
+            item,
+            JournalStreamItem::Event(sentinel),
+            "M-R1-1: purged PeerMessage must NEVER leak to prefix-matching foreign subscriber"
         );
     }
 }
