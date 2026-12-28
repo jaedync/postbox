@@ -1498,8 +1498,7 @@ function dispatch(action) {
     revealWorkspace();
   }
   finishReading(dom.detailPane, reading, followLatest);
-  const title = titleOfView();
-  if (document.title !== title) document.title = title;
+  attention.rename(titleOfView());
   if (prev.drawerOpen !== state.drawerOpen || prev.viewport !== state.viewport) {
     syncNavigationFocus(prev, focused);
   }

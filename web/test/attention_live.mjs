@@ -271,6 +271,14 @@ test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in
   await page.goto(h.origin);
   await waitForCount(page, 1, 3000);
   await page.waitForFunction(() => window.sources.length === 1);
+  const refreshed = page.waitForResponse('**/api/profile-photos');
+  await page.evaluate(() => window.sources[0].update());
+  await (await refreshed).finished();
+  assert.equal(await page.title(), '(1) Inbox · Postbox', 'a later refresh keeps the count');
+  await page.evaluate(() => { location.hash = '#/settings'; });
+  await page.waitForFunction(() => document.title === '(1) Settings · Postbox');
+  await page.goBack();
+  await page.waitForFunction(() => document.title === '(1) Inbox · Postbox');
   let lists = 0;
   await page.route('**/api/threads', route => {
     if (++lists === 1) return route.fulfill({ status: 401, json: {} });

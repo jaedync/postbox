@@ -46,6 +46,20 @@ test("a waiting request marks the title, the tab icon and the app badge, and cle
   assert.equal(doc.head.children.some(n => n.rel === "apple-touch-icon"), true, "the Home Screen icon stays");
 });
 
+test("the count stays in front of the name of each view", () => {
+  const doc = fakeDocument(), nav = fakeNavigator();
+  const attention = createAttention({ doc, nav, renderIcon: () => null });
+  attention.rename("Inbox · Postbox");
+  assert.equal(doc.title, "Inbox · Postbox", "no count before the first list");
+  attention.update(2);
+  assert.equal(doc.title, "(2) Inbox · Postbox");
+  attention.rename("Settings · Postbox");
+  assert.equal(doc.title, "(2) Settings · Postbox");
+  attention.update(0);
+  assert.equal(doc.title, "Settings · Postbox");
+  assert.deepEqual(nav.calls, [2, 0], "a new name does not touch the app badge");
+});
+
 test('the first empty list, resume and sign-out each clear an old push badge', () => {
   let badge = 7;
   const nav = { clearAppBadge() { badge = 0; } };
