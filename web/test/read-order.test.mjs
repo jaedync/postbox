@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createReadOrder } from '../src/read-order.js';
+import { createListRetry, createReadOrder } from '../src/read-order.js';
 
 test('a slow answer shows while newer reads still run, and never replaces a newer answer', () => {
   const reads = createReadOrder();
@@ -52,6 +52,85 @@ test('in each order of starts, answers and changes, the page shows the newest an
         reads.discard();
         changedAt = version;
       }
+    }
+  }
+});
+
+/** Timers that the test fires itself. */
+function fakeTimers() {
+  let last = 0;
+  const waiting = new Map();
+  return {
+    waiting,
+    delays: [],
+    setTimer(fn, ms) { waiting.set(++last, fn); this.delays.push(ms); return last; },
+    clearTimer(id) { waiting.delete(id); },
+    fire() { const [[id, fn]] = waiting; waiting.delete(id); fn(); },
+  };
+}
+
+function retryWith(run = () => {}) {
+  const timers = fakeTimers();
+  const retry = createListRetry({ run, setTimer: (fn, ms) => timers.setTimer(fn, ms), clearTimer: (id) => timers.clearTimer(id) });
+  return { retry, timers };
+}
+
+test('a failed list is read again with longer waits, up to one minute', () => {
+  let runs = 0;
+  const { retry, timers } = retryWith(() => { runs += 1; retry.started(); });
+  retry.started();
+  for (let i = 0; i < 7; i += 1) {
+    retry.failed();
+    assert.equal(timers.waiting.size, 1);
+    timers.fire();
+  }
+  assert.equal(runs, 7);
+  assert.deepEqual(timers.delays, [2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000]);
+});
+
+test('a list that answers ends the retry, and the next failure starts with the short wait', () => {
+  const { retry, timers } = retryWith();
+  retry.failed();
+  retry.started();
+  retry.failed();
+  retry.started();
+  retry.stop();
+  assert.equal(timers.waiting.size, 0);
+  retry.failed();
+  assert.deepEqual(timers.delays, [2000, 4000, 2000]);
+});
+
+test('a read that starts for another reason takes the place of the waiting retry', () => {
+  const { retry, timers } = retryWith(() => assert.fail('the timer was cleared'));
+  retry.failed();
+  retry.started();
+  assert.equal(timers.waiting.size, 0, 'the hub gets one list request, not two');
+  retry.failed();
+  retry.stop();
+  assert.equal(timers.waiting.size, 0, 'sign-out leaves no timer');
+});
+
+test('in each order of reads, failures, answers and stops, one retry waits at most, and only after a failure', () => {
+  let seed = 11;
+  const next = (limit) => { seed = (seed * 1103515245 + 12345) % 2147483648; return (seed >> 8) % limit; };
+  for (let round = 0; round < 300; round += 1) {
+    let runs = 0;
+    const { retry, timers } = retryWith(() => { runs += 1; });
+    let waits = false;
+    for (let turn = 0; turn < 40; turn += 1) {
+      const event = ['started', 'failed', 'failed', 'stop', 'fire'][next(5)];
+      const before = runs;
+      if (event === 'fire') {
+        if (timers.waiting.size) timers.fire();
+        assert.equal(runs, before + (waits ? 1 : 0));
+        waits = false;
+      } else {
+        retry[event]();
+        waits = event === 'failed';
+        assert.equal(runs, before);
+      }
+      assert.equal(timers.waiting.size, waits ? 1 : 0, `round ${round}, ${event}`);
+      assert.ok(timers.delays.every((ms) => ms >= 2000 && ms <= 60_000));
     }
   }
 });

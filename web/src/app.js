@@ -80,7 +80,7 @@ import {
 } from "./state.js";
 import { createPasswordSettings } from "./password-settings.js";
 import { initPush, mountPushSettings } from "./push.js";
-import { createReadOrder } from "./read-order.js";
+import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
@@ -870,6 +870,7 @@ let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
 let lastNoticeSig = "";
 const listReads = createReadOrder();
+const listRetry = createListRetry({ run: () => void refreshThreads({ live: true }) });
 const topicChanges = createTopicChanges();
 const trashReads = createReadOrder();
 const peerReads = createReadOrder();
@@ -2295,6 +2296,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     sseRefreshNeedsActivity = false;
   }
   const read = listReads.start();
+  listRetry.started();
   try {
     const rows = await api.listThreads();
     if (!read.isCurrent()) return;
@@ -2315,6 +2317,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     }
     const newest = read.isNewest();
     read.show();
+    if (newest) listRetry.stop();
     const { threads, kept } = topicChanges.merge(rows, read.number, state.threads);
     if (kept) scheduleSseRefresh(false);
     // The live update can beat both the snooze response and the row animation.
@@ -2375,6 +2378,8 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     } else if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
       // Keep the healthy SSE stream intact; surface a clickable sync error without triggering a reconnect loop.
       dispatch({ type: "SYNC_ERROR", error: err?.message || "Failed to load threads" });
+      // An open stream can stay quiet, and then no event asks for the list again.
+      listRetry.failed();
     } else if (state.sync.tag !== "Reconnecting" && state.sync.tag !== "Connecting") {
       dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
     }
@@ -2467,6 +2472,7 @@ let offlineVersionCheckTimer = null;
 function stopEvents() {
   unsubscribeEvents?.();
   unsubscribeEvents = null;
+  listRetry.stop();
   window.clearTimeout(sseRefreshTimer);
   window.clearTimeout(offlineVersionCheckTimer);
   window.clearTimeout(highlightAgentTimer);
