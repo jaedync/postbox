@@ -76,9 +76,12 @@ function open(anchor, node, { align, label, role, onKey }) {
     event.preventDefault();
     event.stopPropagation();
     closeOverlay();
-    const swallow = (click) => { click.preventDefault(); click.stopPropagation(); };
-    document.addEventListener('click', swallow, { capture: true, once: true });
-    setTimeout(() => document.removeEventListener('click', swallow, { capture: true }), 400);
+    // The press may give no click at all, and a click of the next press is a new choice.
+    const swallowed = new AbortController();
+    const once = { capture: true, once: true, signal: swallowed.signal };
+    document.addEventListener('click', (click) => { click.preventDefault(); click.stopPropagation(); }, once);
+    document.addEventListener('pointerdown', () => swallowed.abort(), once);
+    setTimeout(() => swallowed.abort(), 400);
   }, { capture: true });
   // A press inside a frame gives no pointer event here, only a loss of focus.
   on(window, 'blur', () => closeOverlay());
