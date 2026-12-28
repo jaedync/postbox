@@ -58,6 +58,16 @@ pub use trash::{
     TrashTransitionError, TrashedArtifact, TrashedThread, DEFAULT_TRASH_TTL_SECS,
 };
 
+/// Default lifetime (30 days) for browser session tokens (password login and LAN sessions).
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+pub(crate) fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 const SCHEMA: &str = r#"
 PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
@@ -72,7 +82,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     scope TEXT NOT NULL DEFAULT 'agent',
     label TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    revoked_at INTEGER
+    revoked_at INTEGER,
+    expires_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS threads (
@@ -212,6 +223,8 @@ pub struct StoredToken {
     pub label: String,
     pub created_at: u64,
     pub revoked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -661,6 +674,9 @@ fn migrate_tokens(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "expires_at") {
+        conn.execute("ALTER TABLE tokens ADD COLUMN expires_at INTEGER", [])?;
+    }
     Ok(())
 }
 
@@ -1021,7 +1037,7 @@ impl Store {
         Ok(events)
     }
 
-    /// Issue a durable scoped bearer token (`human`, `agent`, `read`, or `keep`) stored hashed in SQLite.
+    /// Issue a durable scoped bearer token (`human`, `agent`, `read`, `keep`, or `relay`) stored hashed in SQLite.
     pub fn issue_scoped_token(
         &mut self,
         scope: &str,
@@ -1029,13 +1045,36 @@ impl Store {
         label: &str,
         now: u64,
     ) -> Result<(StoredToken, String), StoreError> {
+        self.issue_scoped_token_with_expiry(scope, principal_id, label, now, None)
+    }
+
+    /// Issue a durable scoped bearer token with an optional Unix timestamp expiry (`expires_at`).
+    pub fn issue_scoped_token_with_expiry(
+        &mut self,
+        scope: &str,
+        principal_id: &str,
+        label: &str,
+        now: u64,
+        expires_at: Option<u64>,
+    ) -> Result<(StoredToken, String), StoreError> {
         let (canonical_scope, via) = normalize_scope(scope)?;
         let raw_secret = generate_token_secret();
         let id = Uuid::now_v7().to_string();
         let hash = hash_secret(&raw_secret);
+        let exp_sql = expires_at.map(|v| v.min(i64::MAX as u64) as i64);
         self.conn.execute(
-            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![id, hash, via, principal_id, canonical_scope, label, now as i64],
+            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                hash,
+                via,
+                principal_id,
+                canonical_scope,
+                label,
+                now as i64,
+                exp_sql
+            ],
         )?;
         let handle = forum::ensure_handle_on_conn(&self.conn, principal_id, via, now)?;
         Ok((
@@ -1047,6 +1086,7 @@ impl Store {
                 label: label.to_string(),
                 created_at: now,
                 revoked_at: None,
+                expires_at,
             },
             raw_secret,
         ))
@@ -1072,11 +1112,16 @@ impl Store {
         Ok(raw_secret)
     }
 
-    /// Resolve a bearer token into its durable scoped token record, failing closed if unknown or revoked.
-    pub fn authenticate_scoped(&self, raw_token: &str) -> Result<StoredToken, StoreError> {
+    /// Resolve a bearer token against an explicit clock timestamp `now`, failing closed if unknown,
+    /// revoked, or expired (`expires_at <= now`). Pre-migration `NULL`-expiry rows remain valid.
+    pub fn authenticate_scoped_at(
+        &self,
+        raw_token: &str,
+        now: u64,
+    ) -> Result<StoredToken, StoreError> {
         let hash = hash_secret(raw_token);
         let mut stmt = self.conn.prepare_cached(
-            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
              FROM tokens t
              LEFT JOIN handles h ON h.principal_id = t.principal_id
              WHERE t.hash = ?1",
@@ -1091,13 +1136,25 @@ impl Store {
                     label: r.get(4)?,
                     created_at: r.get::<_, i64>(5)? as u64,
                     revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 })
             })
             .optional()?;
         match row {
-            Some(tok) if tok.revoked_at.is_none() => Ok(tok),
+            Some(tok)
+                if tok.revoked_at.is_none()
+                    && tok.expires_at.is_none_or(|exp| now < exp) =>
+            {
+                Ok(tok)
+            }
             _ => Err(StoreError::Unauthorized),
         }
+    }
+
+    /// Resolve a bearer token into its durable scoped token record, failing closed if unknown,
+    /// revoked, or expired against wall-clock time.
+    pub fn authenticate_scoped(&self, raw_token: &str) -> Result<StoredToken, StoreError> {
+        self.authenticate_scoped_at(raw_token, current_unix_secs())
     }
 
     /// Resolve a bearer token into its server-enforced `Principal`.
@@ -1117,7 +1174,7 @@ impl Store {
     /// List all token metadata stored in SQLite (never returns hashes or plaintext secrets).
     pub fn list_tokens(&self) -> Result<Vec<StoredToken>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
              FROM tokens t
              LEFT JOIN handles h ON h.principal_id = t.principal_id
              ORDER BY t.created_at ASC, t.id ASC",
@@ -1132,6 +1189,7 @@ impl Store {
                     label: r.get(4)?,
                     created_at: r.get::<_, i64>(5)? as u64,
                     revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1145,7 +1203,7 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<StoredToken> = tx
             .query_row(
-                "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at
+                "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
                  FROM tokens t
                  LEFT JOIN handles h ON h.principal_id = t.principal_id
                  WHERE t.id = ?1",
@@ -1159,6 +1217,7 @@ impl Store {
                         label: r.get(4)?,
                         created_at: r.get::<_, i64>(5)? as u64,
                         revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                     })
                 },
             )
@@ -1275,11 +1334,15 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Return true if at least one non-revoked human token exists in SQLite.
+    /// Return true if at least one non-revoked, unexpired human token exists in SQLite.
     pub fn has_active_human_token(&self) -> Result<bool, StoreError> {
+        let now = current_unix_secs() as i64;
         let exists: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tokens WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL)",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM tokens
+             WHERE (scope = 'human' OR via = 'human')
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?1))",
+            params![now],
             |r| r.get(0),
         )?;
         Ok(exists != 0)
@@ -1300,8 +1363,11 @@ impl Store {
         if !force {
             let exists: i64 = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tokens
-                 WHERE (scope = 'human' OR via = 'human') AND revoked_at IS NULL AND label <> ?1)",
-                params![auth_settings::LAN_SESSION_LABEL],
+                 WHERE (scope = 'human' OR via = 'human')
+                   AND revoked_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?2)
+                   AND label <> ?1)",
+                params![auth_settings::LAN_SESSION_LABEL, now as i64],
                 |r| r.get(0),
             )?;
             if exists != 0 {
@@ -1312,7 +1378,7 @@ impl Store {
         let id = Uuid::now_v7().to_string();
         let hash = hash_secret(&raw_secret);
         tx.execute(
-            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at) VALUES(?1,?2,'human',?3,'human',?4,?5)",
+            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at) VALUES(?1,?2,'human',?3,'human',?4,?5,NULL)",
             params![id, hash, principal_id, label, now as i64],
         )?;
         let handle = forum::ensure_handle_on_conn(&tx, principal_id, "human", now)?;
@@ -1326,6 +1392,7 @@ impl Store {
                 label: label.to_string(),
                 created_at: now,
                 revoked_at: None,
+                expires_at: None,
             },
             raw_secret,
         ))
@@ -2426,6 +2493,18 @@ mod tests {
             reopened.revoke_token(&read_id, 21),
             Err(StoreError::TokenAlreadyRevoked(_))
         ));
+
+        // Expiring tokens enforce `now < expires_at`, while pre-migration NULL-expiry tokens stay valid.
+        let (exp_meta, exp_secret) = reopened
+            .issue_scoped_token_with_expiry("agent", "temp-agent", "ephemeral", 100, Some(200))
+            .unwrap();
+        assert_eq!(exp_meta.expires_at, Some(200));
+        assert!(reopened.authenticate_scoped_at(&exp_secret, 199).is_ok());
+        assert!(matches!(
+            reopened.authenticate_scoped_at(&exp_secret, 200),
+            Err(StoreError::Unauthorized)
+        ));
+        assert!(reopened.authenticate_scoped_at("pbx_legacy_human", 9_999_999_999).is_ok());
     }
 
     #[test]

@@ -8,15 +8,15 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "a950fd0582ec6205254bfea60d60389d4adb4a54",
+  "syncCommit": "9219d11abac708a544f1d2b5241bca1771810612",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
-      "what": "HTTPS cookie and proxy scheme checks (:379-399), login PB-BV02 and PB-FV02 CAS (:476-621), logout (:624-668), password_status (:672-688), change_password PB-FV03 (:752-817), check_removal_policy and remove_password (:820-863), ack_delivery (:866-980)"
+      "what": "HTTPS cookie and proxy scheme checks (:406-430), login PB-BV02 and PB-FV02 CAS (:511-665), logout (:668-712), password_status (:716-732), change_password PB-FV03 (:796-861), check_removal_policy and remove_password (:864-907), ack_delivery (:910-1024)"
     },
     {
       "path": "crates/postbox-server/src/lan_access.rs",
-      "what": "is_lan_ip (:61-78), end_lan_sessions_unless_open (:108-120), is_passwordless_lan_request (:148-154), lan_session (:178-225)"
+      "what": "is_lan_ip (:63-81), end_lan_sessions_unless_open (:110-122), is_passwordless_lan_request (:150-156), lan_session (:180-229)"
     },
     {
       "path": "crates/postbox-server/src/lan_access/policy.rs",
@@ -32,19 +32,19 @@
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
-      "what": "verify_password_against (:280-285), verify_caller_and_hash (:289-318), admin_password_status (:352-358), issue_lan_session (:371-414), revoke_lan_sessions (:417-431), clear_password_hash_atomic (:435-452), store_password_hash_local_atomic (:484-518), rotate_password_hash_atomic (:523-576)"
+      "what": "verify_password_against (:280-285), verify_caller_and_hash (:289-321), admin_password_status (:355-361), issue_lan_session and issue_lan_session_with_expiry (:374-431), revoke_lan_sessions (:434-448), clear_password_hash_atomic (:452-475), store_password_hash_local_atomic (:507-541), rotate_password_hash_atomic (:546-599)"
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "revoke_token, revoke_token_by_secret (:1142-1276), notify_token_revoked"
+      "what": "revoke_token, revoke_token_by_secret (:1200-1335), notify_token_revoked"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
-      "what": "request_host_matches and verify_cookie_csrf (:97-202), auth_scope_middleware (:234-336), mint_event_ticket PB-FV01 generation check (:339-378), revoke_token (:878-902)"
+      "what": "request_host_matches and verify_cookie_csrf (:97-237), auth_scope_middleware (:269-371), mint_event_ticket PB-FV01 generation check (:374-419), revoke_token (:935-959)"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:22-70), token_cache_generation (:262-264), mint_event_ticket (:624-655), resolve_event_ticket (:659-679)"
+      "what": "TokenAuthCache (:22-97), token_cache_generation (:288-290), mint_event_ticket (:648-684), resolve_event_ticket (:688-708)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -56,7 +56,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
-      "what": "federation_forward (:20-104), enforce_forward_sender (:110-147), relayed_answer_sender (:151-191)"
+      "what": "federation_forward (:211-318), enforce_forward_sender (:323-360), relayed_answer_sender (:364-410)"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -108,7 +108,7 @@
     {
       "name": "mutant-pw-initial-setup-non-human",
       "base": "faithful",
-      "mirrors": "password_auth.rs:757 and auth_settings.rs:309 allowing an agent token to call POST /api/auth/password during unconfigured Hub bootstrap",
+      "mirrors": "password_auth.rs:801 and auth_settings.rs:312 allowing an agent token to call POST /api/auth/password during unconfigured Hub bootstrap",
       "replace": [
         {
           "from": "pure val FIX_PW_REQUIRE_HUMAN = true",
@@ -122,7 +122,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:347-376 and federation/state.rs:636 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:383-417 and federation/state.rs:664 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -136,7 +136,7 @@
     {
       "name": "mutant-pb-fv02-login-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV02: password_auth.rs:571-587 omitting post-PBKDF2 admin_password_hash CAS under state.store.lock()",
+      "mirrors": "PB-FV02: password_auth.rs:606-632 omitting post-PBKDF2 admin_password_hash CAS under state.store.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV02_LOGIN_CAS = true",
@@ -150,7 +150,7 @@
     {
       "name": "mutant-pb-fv03-rotate-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV03: auth_settings.rs:523-576 omitting caller token non-revocation and password hash CAS inside IMMEDIATE transaction",
+      "mirrors": "PB-FV03: auth_settings.rs:546-599 omitting caller token non-revocation and password hash CAS inside IMMEDIATE transaction",
       "replace": [
         {
           "from": "pure val FIX_PB_FV03_ROTATE_CAS = true",
@@ -164,7 +164,7 @@
     {
       "name": "mutant-pb-bv02-default-password",
       "base": "faithful",
-      "mirrors": "PB-BV02: password_auth.rs:540-545 and auth_settings.rs:280-285 accepting a built-in password while no password is configured",
+      "mirrors": "PB-BV02: password_auth.rs:577-582 and auth_settings.rs:280-285 accepting a built-in password while no password is configured",
       "replace": [
         {
           "from": "val builtInPassword = false",
@@ -220,7 +220,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:668 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:697 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",
@@ -262,7 +262,7 @@
     {
       "name": "mutant-pb-b01-cross-machine-relay-spoof",
       "base": "faithful",
-      "mirrors": "PB-B01: federation/forward.rs:110-147 omitting relay bound-machine check (m2 relay spoofing m1)",
+      "mirrors": "PB-B01: federation/forward.rs:323-360 omitting relay bound-machine check (m2 relay spoofing m1)",
       "replace": [
         {
           "from": "val checkRelayMachineBinding = true",
@@ -276,7 +276,7 @@
     {
       "name": "mutant-lan-session-hub-default",
       "base": "faithful",
-      "mirrors": "lan_access.rs:208 omitting the passwordless_lan check, so a hub without --passwordless-lan mints a LAN session",
+      "mirrors": "lan_access.rs:210 omitting the passwordless_lan check, so a hub without --passwordless-lan mints a LAN session",
       "replace": [
         {
           "from": "val lanAccessOn = LAN_PASSWORDLESS",
@@ -304,7 +304,7 @@
     {
       "name": "mutant-lan-session-toctou",
       "base": "faithful-local",
-      "mirrors": "lan_access.rs:203-225 and auth_settings.rs:371-414 omitting the password check under the store lock and in the insert transaction",
+      "mirrors": "lan_access.rs:205-229 and auth_settings.rs:383-431 omitting the password check under the store lock and in the insert transaction",
       "replace": [
         {
           "from": "pure val FIX_LAN_SESSION_CAS = true",
@@ -318,7 +318,7 @@
     {
       "name": "mutant-password-remove-hub-mode",
       "base": "faithful",
-      "mirrors": "password_auth.rs:821 permits removal on a hub without --passwordless-lan",
+      "mirrors": "password_auth.rs:865 permits removal on a hub without --passwordless-lan",
       "replace": [
         {
           "from": "LAN_PASSWORDLESS and stored and not(env)",
@@ -332,7 +332,7 @@
     {
       "name": "mutant-password-remove-revoked-caller",
       "base": "faithful-local",
-      "mirrors": "auth_settings.rs:435-452 deleting the hash without verify_caller_and_hash inside the IMMEDIATE transaction",
+      "mirrors": "auth_settings.rs:452-475 deleting the hash without verify_caller_and_hash inside the IMMEDIATE transaction",
       "replace": [
         {
           "from": "val reverifyCallerAndHash = true",
@@ -416,7 +416,7 @@
     {
       "name": "mutant-password-remove-env",
       "base": "faithful-hub-lan",
-      "mirrors": "password_auth.rs:827 ignores the environment password",
+      "mirrors": "password_auth.rs:871 ignores the environment password",
       "replace": [
         {
           "from": "stored and not(env)",
@@ -430,7 +430,7 @@
     {
       "name": "mutant-password-remove-missing",
       "base": "faithful-hub-lan",
-      "mirrors": "password_auth.rs:679 permits removal without a stored hash",
+      "mirrors": "password_auth.rs:723 permits removal without a stored hash",
       "replace": [
         {
           "from": "stored and not(env)",

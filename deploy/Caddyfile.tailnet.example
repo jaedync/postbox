@@ -17,6 +17,12 @@ postbox.example.com {
     @tailnet {
         remote_ip 127.0.0.1 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48
     }
+    @embedded {
+        path /a/* /viewer/*
+    }
+    @not_embedded {
+        not path /a/* /viewer/*
+    }
 
     handle @tailnet {
         encode zstd gzip
@@ -24,9 +30,14 @@ postbox.example.com {
         header {
             Strict-Transport-Security "max-age=31536000; includeSubDomains"
             X-Content-Type-Options "nosniff"
-            X-Frame-Options "DENY"
             Referrer-Policy "no-referrer"
             Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        }
+        header @not_embedded {
+            X-Frame-Options "DENY"
+        }
+        header @embedded {
+            X-Frame-Options "SAMEORIGIN"
         }
 
         # Flush Server-Sent Events (/api/events) and /api/wait immediately without buffering.

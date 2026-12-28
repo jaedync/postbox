@@ -1,13 +1,16 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use postbox_core::{Principal, SubMode, Target, ThreadState};
+use postbox_store::Store;
 use uuid::Uuid;
 
 use crate::{now_secs, AppState, HubEvent};
 
+use super::http_client::{HEADER_FORWARD_NONCE, HEADER_FORWARD_TIMESTAMP};
 use super::peers::{deliver_local_message, enqueue_local_message};
 use super::relay::{ask_target, lookup_remote_target, recorded_ask};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
@@ -17,12 +20,205 @@ use super::validation::{
     validate_endpoint_with, validate_identifier, validate_text_body, ForwardCaller,
 };
 
+const MAX_FORWARD_CLOCK_SKEW_SECS: u64 = 300;
+const FORWARD_REPLAY_TTL_SECS: u64 = 2 * MAX_FORWARD_CLOCK_SKEW_SECS + 1;
+const MAX_FORWARD_REPLAY_ENTRIES: usize = 8192;
+const MAX_FORWARD_NONCE_LEN: usize = 128;
+const MAX_FORWARD_CORRELATION_ID_LEN: usize = 128;
+
+struct ReplayEntry {
+    store_alive: Weak<Mutex<Store>>,
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct ForwardReplayCache {
+    entries: HashMap<(usize, String, String), ReplayEntry>,
+}
+
+impl ForwardReplayCache {
+    fn sweep(&mut self, now: u64) {
+        self.entries
+            .retain(|_, entry| entry.store_alive.strong_count() > 0 && entry.expires_at > now);
+    }
+
+    fn claim(
+        &mut self,
+        state: &AppState,
+        caller_key: &str,
+        tokens: &[(&str, &'static str, u64)],
+        now: u64,
+    ) -> Result<(), (StatusCode, String)> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.sweep(now);
+        let store_ptr = Arc::as_ptr(&state.store) as usize;
+        for (token, conflict_msg, _) in tokens {
+            let key = (store_ptr, caller_key.to_string(), (*token).to_string());
+            if let Some(existing) = self.entries.get(&key)
+                && existing.store_alive.strong_count() > 0
+                && existing.expires_at > now
+            {
+                return Err((StatusCode::CONFLICT, (*conflict_msg).to_string()));
+            }
+        }
+        while self.entries.len().saturating_add(tokens.len()) > MAX_FORWARD_REPLAY_ENTRIES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        let weak = Arc::downgrade(&state.store);
+        for (token, _, expires_at) in tokens {
+            let key = (store_ptr, caller_key.to_string(), (*token).to_string());
+            self.entries.insert(
+                key,
+                ReplayEntry {
+                    store_alive: weak.clone(),
+                    expires_at: *expires_at,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn replay_cache() -> &'static Mutex<ForwardReplayCache> {
+    static CACHE: OnceLock<Mutex<ForwardReplayCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ForwardReplayCache::default()))
+}
+
+fn single_header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, (StatusCode, String)> {
+    let mut vals = headers.get_all(name).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("duplicate `{name}` header"),
+        ));
+    }
+    let s = first.to_str().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid `{name}` header"),
+        )
+    })?;
+    Ok(Some(s.trim()))
+}
+
+fn validate_replay_headers(
+    headers: &HeaderMap,
+    now: u64,
+) -> Result<Option<(u64, String)>, (StatusCode, String)> {
+    let ts_raw = single_header_str(headers, HEADER_FORWARD_TIMESTAMP)?;
+    let nonce_raw = single_header_str(headers, HEADER_FORWARD_NONCE)?;
+
+    match (ts_raw, nonce_raw) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err((
+            StatusCode::BAD_REQUEST,
+            "X-Postbox-Timestamp requires X-Postbox-Nonce".into(),
+        )),
+        (None, Some(_)) => Err((
+            StatusCode::BAD_REQUEST,
+            "X-Postbox-Nonce requires X-Postbox-Timestamp".into(),
+        )),
+        (Some(raw), Some(nonce)) => {
+            let ts = raw.parse::<u64>().map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid X-Postbox-Timestamp header".into(),
+                )
+            })?;
+            if now.abs_diff(ts) > MAX_FORWARD_CLOCK_SKEW_SECS {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "federation timestamp outside allowed replay window".into(),
+                ));
+            }
+            if nonce.is_empty()
+                || nonce.len() > MAX_FORWARD_NONCE_LEN
+                || !nonce.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid X-Postbox-Nonce header".into(),
+                ));
+            }
+            Ok(Some((ts, nonce.to_string())))
+        }
+    }
+}
+
+fn caller_replay_key(caller: &ForwardCaller) -> String {
+    match caller {
+        ForwardCaller::Human(id) => format!("human:{id}"),
+        ForwardCaller::Relay { machine } => format!("relay:{machine}"),
+    }
+}
+
+fn nonce_replay_expires_at(ts: u64) -> u64 {
+    ts.saturating_add(MAX_FORWARD_CLOCK_SKEW_SECS)
+        .saturating_add(1)
+}
+
+fn record_replay_tokens(
+    state: &AppState,
+    caller: &ForwardCaller,
+    replay_header: Option<(u64, &str)>,
+    peer_send_corr: Option<&str>,
+    now: u64,
+) -> Result<(), (StatusCode, String)> {
+    let mut keys: Vec<(String, &'static str, u64)> = Vec::new();
+    if let Some((ts, n)) = replay_header {
+        keys.push((
+            format!("nonce:{n}"),
+            "replayed federation request nonce",
+            nonce_replay_expires_at(ts),
+        ));
+    }
+    if let Some(corr) = peer_send_corr {
+        keys.push((
+            format!("send:{corr}"),
+            "replayed peer_send correlation_id",
+            now.saturating_add(FORWARD_REPLAY_TTL_SECS),
+        ));
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<(&str, &'static str, u64)> = keys
+        .iter()
+        .map(|(k, m, exp)| (k.as_str(), *m, *exp))
+        .collect();
+    let mut cache = replay_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.claim(state, &caller_replay_key(caller), &refs, now)
+}
+
 pub(super) async fn federation_forward(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(envelope): Json<ForwardEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let caller = require_federation_forward_caller(&state, &headers)?;
+    let now = now_secs();
+    let replay_header = validate_replay_headers(&headers, now)?;
+    let replay_ref = replay_header
+        .as_ref()
+        .map(|(ts, nonce)| (*ts, nonce.as_str()));
     if let ForwardEnvelope::PeerSend { from, .. } | ForwardEnvelope::PeerAsk { from, .. } = &envelope {
         enforce_forward_sender(&state, &caller, from)?;
     }
@@ -33,7 +229,21 @@ pub(super) async fn federation_forward(
             to,
             text,
             thread_id,
-        } => forward_peer_send(&state, correlation_id, from, to, text, thread_id).await,
+        } => {
+            validate_text_body(&text, "text")?;
+            let corr = correlation_id.trim();
+            if corr.is_empty()
+                || corr.len() > MAX_FORWARD_CORRELATION_ID_LEN
+                || corr.chars().any(char::is_control)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "peer_send correlation_id must be a non-empty identifier (1-128 chars)".into(),
+                ));
+            }
+            record_replay_tokens(&state, &caller, replay_ref, Some(corr), now)?;
+            forward_peer_send(&state, corr.to_string(), from, to, text, thread_id).await
+        }
         ForwardEnvelope::PeerAsk {
             correlation_id,
             from,
@@ -46,6 +256,7 @@ pub(super) async fn federation_forward(
                 ForwardCaller::Relay { machine } => Some(machine.as_str()),
                 ForwardCaller::Human(_) => None,
             };
+            record_replay_tokens(&state, &caller, replay_ref, None, now)?;
             forward_peer_ask(
                 &state,
                 relay_machine,
@@ -64,6 +275,7 @@ pub(super) async fn federation_forward(
             text,
         } => {
             let from = relayed_answer_sender(&state, &caller, &correlation_id, from)?;
+            record_replay_tokens(&state, &caller, replay_ref, None, now)?;
             forward_peer_reply(&state, correlation_id, from, text).await
         }
         ForwardEnvelope::ThreadHandoff {
@@ -90,6 +302,7 @@ pub(super) async fn federation_forward(
                     }
                 }
             };
+            record_replay_tokens(&state, &caller, replay_ref, None, now)?;
             forward_thread_handoff(
                 &state,
                 &principal,
@@ -453,4 +666,49 @@ fn forward_thread_handoff(
             "phase": "waiting_agent",
         })),
     ))
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use postbox_core::Config;
+
+    #[test]
+    fn r1_l1_replay_cache_covers_inclusive_clock_skew_boundary() {
+        let store = Store::open_in_memory(Config::default()).unwrap();
+        let state = AppState::new(store);
+        let mut cache = ForwardReplayCache::default();
+
+        // Request sent at `t0` carrying max future-skew timestamp `ts = t0 + 300`.
+        let t0 = 1_700_000_000u64;
+        let ts = t0 + MAX_FORWARD_CLOCK_SKEW_SECS;
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(HEADER_FORWARD_TIMESTAMP, ts.to_string().parse().unwrap());
+        hdrs.insert(HEADER_FORWARD_NONCE, "boundary-nonce".parse().unwrap());
+
+        let (parsed_ts, parsed_nonce) = validate_replay_headers(&hdrs, t0)
+            .expect("valid header pair")
+            .expect("header pair present");
+        let nonce_exp = nonce_replay_expires_at(parsed_ts);
+        let key = format!("nonce:{parsed_nonce}");
+        cache
+            .claim(&state, "relay:m9", &[(&key, "replayed", nonce_exp)], t0)
+            .expect("initial claim succeeds");
+
+        // At `boundary = ts + 300 = t0 + 600`, `validate_replay_headers` still accepts `ts`
+        // (`abs_diff == 300 <= 300`). The replay cache must STILL reject the same nonce!
+        let boundary = ts + MAX_FORWARD_CLOCK_SKEW_SECS;
+        assert!(validate_replay_headers(&hdrs, boundary).is_ok());
+        let err = cache
+            .claim(
+                &state,
+                "relay:m9",
+                &[(&key, "replayed", nonce_exp)],
+                boundary,
+            )
+            .expect_err("L1: replay at inclusive skew boundary must still return 409");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // One second later (`boundary + 1`), timestamp validation itself rejects the request.
+        assert!(validate_replay_headers(&hdrs, boundary + 1).is_err());
+    }
 }

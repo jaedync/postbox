@@ -12,6 +12,8 @@ use tokio::net::TcpStream;
 
 /// Maximum bytes read from a remote HTTP response (1 MiB) to bound memory usage (H6/M5).
 pub const MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024;
+pub(super) const HEADER_FORWARD_TIMESTAMP: &str = "x-postbox-timestamp";
+pub(super) const HEADER_FORWARD_NONCE: &str = "x-postbox-nonce";
 
 #[derive(Debug, Error)]
 pub enum HttpClientError {
@@ -196,6 +198,57 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
         raw_body.to_vec()
     };
 
+    let body = decode_response_body(&headers, unchunked)?;
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn is_federation_forward_path(path: &str) -> bool {
+    path.split('?')
+        .next()
+        .is_some_and(|p| p == "/api/federation/forward" || p.ends_with("/api/federation/forward"))
+}
+
+fn enrich_forward_headers(
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = extra_headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    if method.eq_ignore_ascii_case("POST") && is_federation_forward_path(path) {
+        if !out
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(HEADER_FORWARD_TIMESTAMP))
+        {
+            out.push((
+                "X-Postbox-Timestamp".to_string(),
+                crate::now_secs().to_string(),
+            ));
+        }
+        if !out
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(HEADER_FORWARD_NONCE))
+        {
+            out.push((
+                "X-Postbox-Nonce".to_string(),
+                uuid::Uuid::now_v7().to_string(),
+            ));
+        }
+    }
+    out
+}
+
+fn decode_response_body(
+    headers: &HashMap<String, String>,
+    raw_body: Vec<u8>,
+) -> Result<String, HttpClientError> {
     let is_gzip = headers.get("content-encoding").is_some_and(|v| {
         let tokens: Vec<&str> = v
             .split(',')
@@ -205,9 +258,9 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
         tokens.len() == 1
             && (tokens[0].eq_ignore_ascii_case("gzip") || tokens[0].eq_ignore_ascii_case("x-gzip"))
     });
-    let decoded = if is_gzip && !unchunked.is_empty() {
+    let decoded = if is_gzip && !raw_body.is_empty() {
         let mut decoder =
-            MultiGzDecoder::new(unchunked.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
+            MultiGzDecoder::new(raw_body.as_slice()).take(MAX_HTTP_RESPONSE_BYTES + 1);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).map_err(|e| {
             HttpClientError::MalformedResponse(format!("invalid gzip body: {e}"))
@@ -219,18 +272,129 @@ fn parse_http_response(raw_response: &[u8]) -> Result<HttpResponse, HttpClientEr
         }
         out
     } else {
-        unchunked
+        raw_body
     };
+    Ok(String::from_utf8_lossy(&decoded).to_string())
+}
 
+async fn http_request_pinned_https(
+    method: &str,
+    url: &str,
+    pinned_addrs: &[SocketAddr],
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body_bytes: Vec<u8>,
+    timeout: Duration,
+) -> Result<HttpResponse, HttpClientError> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(HttpClientError::InvalidUrl(
+            "URL must not contain whitespace or control characters".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| HttpClientError::InvalidUrl(format!("invalid HTTPS URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(HttpClientError::InvalidUrl(format!(
+            "unsupported scheme in `{url}`"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(HttpClientError::InvalidUrl(
+            "URL authority must not contain credentials".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| HttpClientError::InvalidUrl("empty host".into()))?;
+    let path = parsed.path();
+    let req_headers = enrich_forward_headers(method, path, extra_headers);
+
+    let req_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| HttpClientError::InvalidUrl(format!("invalid HTTP method `{method}`")))?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .resolve_to_addrs(host, pinned_addrs)
+        .build()
+        .map_err(|e| HttpClientError::Io(std::io::Error::other(e.to_string())))?;
+
+    let mut req = client.request(req_method, parsed);
+    if let Some(tok) = bearer_token {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let mut has_accept_encoding = false;
+    for (k, v) in &req_headers {
+        if k.eq_ignore_ascii_case("accept-encoding") {
+            has_accept_encoding = true;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !has_accept_encoding {
+        req = req.header("Accept-Encoding", "gzip");
+    }
+    if !body_bytes.is_empty() {
+        req = req
+            .header("Content-Type", "application/json")
+            .body(body_bytes);
+    }
+
+    let mut resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            HttpClientError::Timeout
+        } else {
+            HttpClientError::Io(std::io::Error::other(e.to_string()))
+        }
+    })?;
+
+    let status = resp.status().as_u16();
+    let mut headers = HashMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(val) = v.to_str() {
+            let key = k.as_str().to_ascii_lowercase();
+            let val = val.trim();
+            if key == "content-encoding" {
+                headers
+                    .entry(key)
+                    .and_modify(|cur: &mut String| {
+                        cur.push_str(", ");
+                        cur.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_string());
+            } else {
+                headers.insert(key, val.to_string());
+            }
+        }
+    }
+
+    let mut raw_body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            HttpClientError::Timeout
+        } else {
+            HttpClientError::Io(std::io::Error::other(e.to_string()))
+        }
+    })? {
+        if (raw_body.len() as u64).saturating_add(chunk.len() as u64) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(HttpClientError::MalformedResponse(format!(
+                "response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        raw_body.extend_from_slice(&chunk);
+    }
+
+    let body = decode_response_body(&headers, raw_body)?;
     Ok(HttpResponse {
         status,
         headers,
-        body: String::from_utf8_lossy(&decoded).to_string(),
+        body,
     })
 }
 
-/// Perform one HTTP/1.1 JSON request connecting directly to pre-verified `SocketAddr` entries
-/// (preventing DNS rebinding TOCTOU) while preserving the original `Host` header from `url`.
+/// Perform one HTTP/1.1 or HTTPS JSON request connecting directly to pre-verified `SocketAddr`
+/// entries (preventing DNS rebinding TOCTOU) while preserving the original `Host` header from `url`.
 pub async fn http_request_pinned(
     method: &str,
     url: &str,
@@ -245,7 +409,6 @@ pub async fn http_request_pinned(
             "pinned_addrs must contain at least one verified socket address".into(),
         ));
     }
-    let (host, port, path) = parse_http_url(url)?;
     if let Some(tok) = bearer_token
         && tok.chars().any(|c| c.is_control())
     {
@@ -268,13 +431,32 @@ pub async fn http_request_pinned(
             .map_err(|e| HttpClientError::MalformedResponse(e.to_string()))?,
         None => Vec::new(),
     };
+    if url.starts_with("https://") {
+        return http_request_pinned_https(
+            method,
+            url,
+            pinned_addrs,
+            bearer_token,
+            extra_headers,
+            body_bytes,
+            timeout,
+        )
+        .await;
+    }
+
+    let (host, port, path) = parse_http_url(url)?;
+    let enriched = enrich_forward_headers(method, &path, extra_headers);
+    let enriched_refs: Vec<(&str, &str)> = enriched
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let req = build_http_request(
         method,
         &host,
         port,
         &path,
         bearer_token,
-        extra_headers,
+        &enriched_refs,
         body_bytes.len(),
     );
     let addrs = pinned_addrs.to_vec();

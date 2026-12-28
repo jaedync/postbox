@@ -48,13 +48,16 @@ impl std::fmt::Debug for PushTarget {
 fn require_live_human_on_tx(
     tx: &rusqlite::Transaction<'_>,
     token: &StoredToken,
+    now: u64,
 ) -> Result<(), ArtifactStoreError> {
     let live: i64 = tx.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM tokens
-            WHERE id = ?1 AND scope = 'human' AND principal_id = ?2 AND revoked_at IS NULL
+            WHERE id = ?1 AND scope = 'human' AND principal_id = ?2
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ?3)
         )",
-        params![token.id, token.principal_id],
+        params![token.id, token.principal_id, now as i64],
         |r| r.get(0),
     )?;
     if live == 0 {
@@ -138,7 +141,10 @@ impl Store {
         token: &StoredToken,
         now: u64,
     ) -> Result<StoredPushSubscription, ArtifactStoreError> {
-        if token.scope != "human" || token.revoked_at.is_some() {
+        if token.scope != "human"
+            || token.revoked_at.is_some()
+            || token.expires_at.is_some_and(|exp| now >= exp)
+        {
             return Err(ArtifactStoreError::Forbidden(
                 "push subscriptions require a human login".into(),
             ));
@@ -157,7 +163,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_live_human_on_tx(&tx, token)?;
+        require_live_human_on_tx(&tx, token, now)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT id, principal_id FROM push_subscriptions WHERE endpoint = ?1",
@@ -204,7 +210,11 @@ impl Store {
         sub_id: &str,
         token: &StoredToken,
     ) -> Result<(), ArtifactStoreError> {
-        if token.scope != "human" || token.revoked_at.is_some() {
+        let now = crate::current_unix_secs();
+        if token.scope != "human"
+            || token.revoked_at.is_some()
+            || token.expires_at.is_some_and(|exp| now >= exp)
+        {
             return Err(ArtifactStoreError::Forbidden(
                 "push subscriptions require a human login".into(),
             ));
@@ -212,7 +222,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_live_human_on_tx(&tx, token)?;
+        require_live_human_on_tx(&tx, token, now)?;
         let owner: Option<String> = tx
             .query_row(
                 "SELECT principal_id FROM push_subscriptions WHERE id = ?1",
@@ -313,15 +323,18 @@ impl Store {
                 )?;
             }
         }
+        let now = crate::current_unix_secs() as i64;
         let ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT s.id FROM push_subscriptions s
                  JOIN tokens t ON t.id = s.token_id
                  WHERE s.principal_id = ?1 AND s.via = 'human'
-                   AND t.via = 'human' AND t.revoked_at IS NULL AND t.principal_id = s.principal_id
-                 ORDER BY s.created_at DESC, s.id DESC LIMIT ?2",
+                   AND t.via = 'human' AND t.revoked_at IS NULL
+                   AND (t.expires_at IS NULL OR t.expires_at > ?2)
+                   AND t.principal_id = s.principal_id
+                 ORDER BY s.created_at DESC, s.id DESC LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![principal_id, MAX_TARGETS], |r| r.get(0))?;
+            let rows = stmt.query_map(params![principal_id, now, MAX_TARGETS], |r| r.get(0))?;
             rows.collect::<Result<_, _>>()?
         };
         let mut jobs = Vec::new();
@@ -360,16 +373,19 @@ impl Store {
         if pending_request(&snapshot, &job.thread_id)?.as_ref() != Some(&job.request) {
             return Ok(None);
         }
+        let now = crate::current_unix_secs() as i64;
         let requests = requests_sql();
         let sql = format!(
             "SELECT s.endpoint, s.p256dh, s.auth_key, (SELECT COUNT(*) FROM ({requests} LIMIT 999))
              FROM push_subscriptions s JOIN tokens t ON t.id = s.token_id
              WHERE s.id = ?1 AND s.via = 'human'
-               AND t.via = 'human' AND t.revoked_at IS NULL AND t.principal_id = s.principal_id"
+               AND t.via = 'human' AND t.revoked_at IS NULL
+               AND (t.expires_at IS NULL OR t.expires_at > ?2)
+               AND t.principal_id = s.principal_id"
         );
         let target = snapshot
             .prepare_cached(&sql)?
-            .query_row(params![job.subscription_id], |r| {
+            .query_row(params![job.subscription_id, now], |r| {
                 Ok(PushTarget {
                     endpoint: r.get(0)?,
                     p256dh: r.get(1)?,

@@ -9,9 +9,10 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 const CDN_HOSTS: &str = "https://cdn.jsdelivr.net https://unpkg.com https://esm.sh \
      https://cdnjs.cloudflare.com https://fonts.googleapis.com https://fonts.gstatic.com";
 
-/// Never add allow-same-origin: it would give the page the origin of the hub.
+/// Never add allow-same-origin or allow-popups-to-escape-sandbox: untrusted pages stay
+/// inside an opaque sandboxed origin.
 const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-popups \
-     allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock";
+     allow-modals allow-downloads allow-pointer-lock";
 
 const MAX_HOST_BYTES: usize = 255;
 
@@ -83,6 +84,7 @@ pub fn apply(headers: &mut HeaderMap, origin: &str, cap: &str, mime: &str) {
     }
     for (name, value) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         (header::ACCESS_CONTROL_EXPOSE_HEADERS, "Accept-Ranges, Content-Length, Content-Range, ETag"),
@@ -131,12 +133,13 @@ mod tests {
     fn policy_keeps_the_sandbox_and_names_only_the_own_folder() {
         let csp = content_security_policy("https://hub.example", "CAP", "text/html");
         assert!(csp.starts_with(
-            "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox \
+            "sandbox allow-scripts allow-forms allow-popups \
              allow-modals allow-downloads allow-pointer-lock; \
              default-src https://hub.example/a/CAP/ data: blob:; script-src https://hub.example/a/CAP/ "
         ));
         assert!(csp.ends_with("form-action 'none'; frame-ancestors https://hub.example"));
         assert!(!csp.contains("allow-same-origin"));
+        assert!(!csp.contains("allow-popups-to-escape-sandbox"));
         assert!(!csp.contains("'self'"));
         assert!(!csp.contains("  "));
         for directive in csp.split("; ").filter(|d| d.contains("-src ")) {

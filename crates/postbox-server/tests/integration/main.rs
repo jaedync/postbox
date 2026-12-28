@@ -23,6 +23,7 @@ mod peer_replay;
 mod profile_photos;
 mod sec_hub_limits_and_fts;
 mod sec_peer_ownership_isolation;
+mod sec_proxy_csrf_ssrf_expiry;
 mod security_regressions;
 mod session_history;
 mod subscriptions_e2e;

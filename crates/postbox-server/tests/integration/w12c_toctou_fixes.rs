@@ -129,6 +129,7 @@ async fn pb_fv01_revoked_token_cannot_mint_live_event_ticket() {
         victim_rec.id.clone(),
         scope,
         principal_id,
+        victim_rec.expires_at,
         now + 1,
         gen_before,
     );
