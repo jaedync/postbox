@@ -2,9 +2,10 @@
 //! - `Secret` (non-overridable): refuses all publishes even with `private: true` and `allow_infra: true`.
 //! - `PrivateInfra` (`outside-reference`): refuses public publish unless `private: true` or `allow_infra: true`.
 
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::ArtifactError;
@@ -148,14 +149,43 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
     })
 }
 
+/// Maximum UTF-8 byte length kept for `PrivateInfra` finding snippets before appending `...` (R2 H-1).
+pub const MAX_INFRA_SNIPPET_BYTES: usize = 160;
+
+fn truncate_infra_snippet(raw: &str) -> String {
+    if raw.len() <= MAX_INFRA_SNIPPET_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_INFRA_SNIPPET_BYTES;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&raw[..end]);
+    out.push_str("...");
+    out
+}
+
 fn redact_secret(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.len() <= 8 {
+    let mut chars = raw.chars();
+    let mut head = String::with_capacity(16);
+    for _ in 0..4 {
+        match chars.next() {
+            Some(c) => head.push(c),
+            None => return "<redacted>".to_string(),
+        }
+    }
+    // Require more than 8 characters before revealing a short prefix and suffix.
+    if chars.clone().take(5).count() < 5 {
         return "<redacted>".to_string();
     }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 2..].iter().collect();
-    format!("{head}...{tail}")
+    let mut tail_rev = raw.chars().rev();
+    let last = tail_rev.next();
+    let prev = tail_rev.next();
+    match (prev, last) {
+        (Some(a), Some(b)) => format!("{head}...{a}{b}"),
+        _ => "<redacted>".to_string(),
+    }
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -318,29 +348,193 @@ fn is_private_ipv4(a: u8, b: u8) -> bool {
         || (a == 100 && (64..=127).contains(&b))
 }
 
+/// Maximum number of user-supplied `custom_infra_patterns` per publish (H3).
+pub const MAX_CUSTOM_INFRA_PATTERNS: usize = 32;
+/// Maximum UTF-8 byte length of one user-supplied `custom_infra_patterns` regex (H3).
+pub const MAX_CUSTOM_INFRA_PATTERN_BYTES: usize = 256;
+/// Maximum compiled regex NFA size for one custom pattern (64 KiB, H3).
+pub const MAX_CUSTOM_REGEX_SIZE_BYTES: usize = 64 * 1024;
+/// Maximum compiled regex DFA cache size for one custom pattern (64 KiB, H3).
+pub const MAX_CUSTOM_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
+/// Maximum compiled custom regexes retained in the bounded LRU cache.
+const MAX_CUSTOM_REGEX_CACHE_ENTRIES: usize = 512;
+/// Maximum findings emitted per tier (`Secret` or `PrivateInfra`) in one `scan` call (H-1).
+pub const MAX_SCAN_FINDINGS_PER_TIER: usize = 200;
+/// Monotonic version of built-in scanner rules for scan-result cache keys (H4).
+pub const SCANNER_RULE_VERSION: u32 = 1;
+
+struct CachedCustomRegex {
+    regex: Regex,
+    last_used: u64,
+    compilations: u64,
+}
+
+struct CustomRegexCache {
+    tick: u64,
+    entries: HashMap<String, CachedCustomRegex>,
+    lru: BTreeMap<u64, String>,
+}
+
+impl CustomRegexCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, pat: &str) -> Option<Regex> {
+        let entry = self.entries.get_mut(pat)?;
+        self.lru.remove(&entry.last_used);
+        self.tick = self.tick.saturating_add(1);
+        entry.last_used = self.tick;
+        self.lru.insert(self.tick, pat.to_string());
+        Some(entry.regex.clone())
+    }
+
+    fn insert(&mut self, pat: String, regex: Regex) {
+        let prev_compilations = if let Some(old) = self.entries.remove(&pat) {
+            self.lru.remove(&old.last_used);
+            old.compilations
+        } else {
+            0
+        };
+        while self.entries.len() >= MAX_CUSTOM_REGEX_CACHE_ENTRIES {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        self.lru.insert(tick, pat.clone());
+        self.entries.insert(
+            pat,
+            CachedCustomRegex {
+                regex,
+                last_used: tick,
+                compilations: prev_compilations.saturating_add(1),
+            },
+        );
+    }
+
+    fn compilations_for(&self, pat: &str) -> u64 {
+        self.entries.get(pat).map_or(0, |entry| entry.compilations)
+    }
+}
+
+fn custom_regex_cache() -> &'static Mutex<CustomRegexCache> {
+    static CACHE: OnceLock<Mutex<CustomRegexCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CustomRegexCache::new()))
+}
+
+fn compile_or_get_custom_regex(pat: &str) -> Result<Regex, ArtifactError> {
+    {
+        let mut cache = custom_regex_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(re) = cache.get(pat) {
+            return Ok(re);
+        }
+    }
+    let re = RegexBuilder::new(pat)
+        .size_limit(MAX_CUSTOM_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_CUSTOM_REGEX_DFA_SIZE_BYTES)
+        .build()
+        .map_err(|e| ArtifactError::InvalidPattern(e.to_string()))?;
+    if re.is_match("") {
+        return Err(ArtifactError::InvalidPattern(
+            "custom_infra_patterns entry must not match the empty string".into(),
+        ));
+    }
+    let mut cache = custom_regex_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(pat.to_string(), re.clone());
+    Ok(re)
+}
+
 /// Configurable scanner supporting built-in rules and custom private-infra regexes.
+#[derive(Debug)]
 pub struct PublishScanner {
     custom_infra: Vec<Regex>,
 }
 
 impl PublishScanner {
+    /// Construct a scanner using only the compiled-once built-in rules.
+    pub fn builtin() -> Self {
+        Self {
+            custom_infra: Vec::new(),
+        }
+    }
+
+    /// True when this scanner includes any caller-supplied `custom_infra_patterns`.
+    pub fn has_custom_infra(&self) -> bool {
+        !self.custom_infra.is_empty()
+    }
+
+    /// Number of times `pattern` was compiled into the custom regex cache (diagnostic/test helper).
+    pub fn custom_pattern_compilations(pattern: &str) -> u64 {
+        let cache = custom_regex_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.compilations_for(pattern)
+    }
+
+    /// Build a scanner enforcing H3 bounds (`<= 32` patterns, `<= 256` bytes each, `64 KiB` NFA/DFA).
+    /// Compiled custom `Regex` handles are reused from a bounded LRU cache so pre-compilation on
+    /// the blocking pool avoids recompiling under the global store write lock.
     pub fn new(custom_infra_patterns: &[String]) -> Result<Self, ArtifactError> {
+        if custom_infra_patterns.is_empty() {
+            return Ok(Self::builtin());
+        }
+        if custom_infra_patterns.len() > MAX_CUSTOM_INFRA_PATTERNS {
+            return Err(ArtifactError::InvalidPattern(format!(
+                "at most {MAX_CUSTOM_INFRA_PATTERNS} custom_infra_patterns are allowed (got {})",
+                custom_infra_patterns.len()
+            )));
+        }
+        for pat in custom_infra_patterns {
+            if pat.is_empty() {
+                return Err(ArtifactError::InvalidPattern(
+                    "custom_infra_patterns entry must not be empty".into(),
+                ));
+            }
+            if pat.len() > MAX_CUSTOM_INFRA_PATTERN_BYTES {
+                return Err(ArtifactError::InvalidPattern(format!(
+                    "custom_infra_patterns entry exceeds {MAX_CUSTOM_INFRA_PATTERN_BYTES} bytes (got {})",
+                    pat.len()
+                )));
+            }
+        }
         let mut custom_infra = Vec::with_capacity(custom_infra_patterns.len());
         for pat in custom_infra_patterns {
-            let re = Regex::new(pat).map_err(|e| ArtifactError::InvalidPattern(e.to_string()))?;
-            custom_infra.push(re);
+            custom_infra.push(compile_or_get_custom_regex(pat)?);
         }
         Ok(Self { custom_infra })
     }
 
-    /// Scan arbitrary text and return all findings in line order.
+    /// Scan arbitrary text and return findings in line order, capped per tier so a
+    /// `PrivateInfra` match flood cannot exhaust memory or mask a later `Secret` (H-1).
     pub fn scan(&self, text: &str) -> Vec<ScanFinding> {
         let patterns = builtin_patterns();
         let mut findings = Vec::new();
+        let mut secret_count = 0usize;
+        let mut infra_count = 0usize;
         for (idx, line_str) in text.lines().enumerate() {
             let line = idx + 1;
-            self.scan_secrets_line(patterns, line_str, line, &mut findings);
-            self.scan_infra_line(patterns, line_str, line, &mut findings);
+            if secret_count < MAX_SCAN_FINDINGS_PER_TIER {
+                self.scan_secrets_line(patterns, line_str, line, &mut findings, &mut secret_count);
+            }
+            if infra_count < MAX_SCAN_FINDINGS_PER_TIER {
+                self.scan_infra_line(patterns, line_str, line, &mut findings, &mut infra_count);
+            }
+            if secret_count >= MAX_SCAN_FINDINGS_PER_TIER
+                && infra_count >= MAX_SCAN_FINDINGS_PER_TIER
+            {
+                break;
+            }
         }
         findings
     }
@@ -515,14 +709,19 @@ fn scan_tokens(data: &str) -> Vec<ScanFinding> {
     let mut findings = Vec::new();
     let patterns = builtin_patterns();
     for (rule, re) in &patterns.secrets {
+        if findings.len() >= MAX_SCAN_FINDINGS_PER_TIER {
+            break;
+        }
         let re = if *rule == PRIVATE_KEY_RULE {
             &patterns.private_key_data
         } else {
             re
         };
+        let remaining = MAX_SCAN_FINDINGS_PER_TIER - findings.len();
         findings.extend(
             re.find_iter(data)
                 .filter(|m| is_token(m.as_str()))
+                .take(remaining)
                 .map(|m| ScanFinding {
                     tier: FindingTier::Secret,
                     rule: (*rule).to_string(),
@@ -553,9 +752,14 @@ impl PublishScanner {
         line_str: &str,
         line: usize,
         out: &mut Vec<ScanFinding>,
+        secret_count: &mut usize,
     ) {
         for (rule, re) in &patterns.secrets {
             for m in re.find_iter(line_str).filter(|m| is_token(m.as_str())) {
+                if *secret_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
+                *secret_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::Secret,
                     rule: (*rule).to_string(),
@@ -567,10 +771,14 @@ impl PublishScanner {
         }
         if line_str.len() < LONG_LINE_BYTES {
             for caps in patterns.secret_assignment.captures_iter(line_str) {
+                if *secret_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
                 if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3))
                     && !is_placeholder_value(val.as_str())
                     && !reads_a_value(patterns, line_str, val)
                 {
+                    *secret_count += 1;
                     out.push(ScanFinding {
                         tier: FindingTier::Secret,
                         rule: "secret-assignment".to_string(),
@@ -582,11 +790,15 @@ impl PublishScanner {
             }
         } else {
             for caps in patterns.long_line_assignment.captures_iter(line_str) {
+                if *secret_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
                 let word = caps.get(3).filter(|word| !is_code_name(line_str, *word));
                 if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or(word)
                     && !is_placeholder_value(val.as_str())
                     && !reads_a_value(patterns, line_str, val)
                 {
+                    *secret_count += 1;
                     out.push(ScanFinding {
                         tier: FindingTier::Secret,
                         rule: "secret-assignment".to_string(),
@@ -605,8 +817,12 @@ impl PublishScanner {
         line_str: &str,
         line: usize,
         out: &mut Vec<ScanFinding>,
+        infra_count: &mut usize,
     ) {
         for caps in patterns.ipv4.captures_iter(line_str) {
+            if *infra_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                return;
+            }
             let parsed = (
                 caps[1].parse::<u8>(),
                 caps[2].parse::<u8>(),
@@ -616,10 +832,11 @@ impl PublishScanner {
             if let (Ok(a), Ok(b), Ok(_), Ok(_)) = parsed
                 && is_private_ipv4(a, b)
             {
+                *infra_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
-                    snippet: caps[0].to_string(),
+                    snippet: truncate_infra_snippet(&caps[0]),
                     line,
                     file: None,
                 });
@@ -627,10 +844,14 @@ impl PublishScanner {
         }
         for re in [&patterns.private_host, &patterns.user_path] {
             for m in re.find_iter(line_str) {
+                if *infra_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
+                *infra_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
-                    snippet: m.as_str().to_string(),
+                    snippet: truncate_infra_snippet(m.as_str()),
                     line,
                     file: None,
                 });
@@ -638,10 +859,14 @@ impl PublishScanner {
         }
         for re in &self.custom_infra {
             for m in re.find_iter(line_str) {
+                if *infra_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
+                *infra_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
-                    snippet: m.as_str().to_string(),
+                    snippet: truncate_infra_snippet(m.as_str()),
                     line,
                     file: None,
                 });
@@ -920,5 +1145,135 @@ mod tests {
 
         let secret = scanner.evaluate(&synthetic_pem(), def);
         assert!(matches!(secret, ScanDecision::Refuse { .. }));
+    }
+
+    #[test]
+    fn h3_custom_infra_patterns_enforce_count_length_and_regex_size_caps() {
+        let ok_32: Vec<String> = (0..32).map(|i| format!(r"\bhost-{i}\.corp\b")).collect();
+        assert!(PublishScanner::new(&ok_32).is_ok());
+
+        let too_many: Vec<String> = (0..33).map(|i| format!(r"\bhost-{i}\.corp\b")).collect();
+        assert!(
+            PublishScanner::new(&too_many).is_err(),
+            "more than 32 custom patterns must be rejected"
+        );
+
+        let exact_256 = "a".repeat(256);
+        assert!(PublishScanner::new(&[exact_256]).is_ok());
+
+        let too_long = "a".repeat(257);
+        assert!(
+            PublishScanner::new(&[too_long]).is_err(),
+            "patterns longer than 256 bytes must be rejected"
+        );
+
+        let huge_nfa = r"(a{100}){100}".to_string();
+        assert!(huge_nfa.len() <= 256);
+        assert!(
+            PublishScanner::new(&[huge_nfa]).is_err(),
+            "regex exceeding 64 KiB NFA size must be rejected"
+        );
+    }
+
+    #[test]
+    fn h1_rejects_empty_matching_patterns_and_bounds_findings_without_masking_secrets() {
+        for bad in ["", "a?", "b*", "^", "$", "(?:)", "foo|"] {
+            assert!(
+                PublishScanner::new(&[bad.to_string()]).is_err(),
+                "empty-matching pattern {bad:?} must be rejected"
+            );
+        }
+
+        // 32 x "." over a multi-KB text must cap PrivateInfra findings without masking a
+        // Secret on a later line.
+        let dot_patterns: Vec<String> = (0..32).map(|_| ".".to_string()).collect();
+        let scanner = PublishScanner::new(&dot_patterns).unwrap();
+        let mut text = "x".repeat(4096);
+        text.push_str("\ndb_password = \"Sup3rS3cretAfterInfraFlood99\"\n");
+        let findings = scanner.scan(&text);
+        let infra_count = findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::PrivateInfra)
+            .count();
+        let secret_count = findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::Secret)
+            .count();
+        assert!(
+            infra_count <= 200,
+            "PrivateInfra findings must be capped at 200, got {infra_count}"
+        );
+        assert_eq!(
+            secret_count, 1,
+            "PrivateInfra flood must never mask a Secret on a later line"
+        );
+        assert!(
+            matches!(
+                scanner.evaluate(&text, PublishPolicy { private: true, allow_infra: true }),
+                ScanDecision::Refuse { .. }
+            ),
+            "Secret after PrivateInfra flood must still refuse even when private=true"
+        );
+    }
+
+    #[test]
+    fn r2_h1_truncates_oversized_infra_snippets_on_utf8_boundaries() {
+        let max_with_ellipsis = 160 + 3;
+
+        // 1. Multi-KB custom_infra match (`0.+`).
+        let custom_scanner = PublishScanner::new(&["0.+".to_string()]).unwrap();
+        let long_custom = format!("0{}", "x".repeat(8_192));
+        let custom_findings = custom_scanner.scan(&long_custom);
+        assert_eq!(custom_findings.len(), 1);
+        assert!(
+            custom_findings[0].snippet.len() <= max_with_ellipsis,
+            "custom_infra snippet must be bounded, got {} bytes",
+            custom_findings[0].snippet.len()
+        );
+        assert!(custom_findings[0].snippet.ends_with("..."));
+
+        // 2. Multi-KB built-in user_path match.
+        let builtin_scanner = PublishScanner::new(&[]).unwrap();
+        let long_path = format!("/home/alice/{}", "p".repeat(8_192));
+        let path_findings = builtin_scanner.scan(&long_path);
+        assert_eq!(path_findings.len(), 1);
+        assert!(
+            path_findings[0].snippet.len() <= max_with_ellipsis,
+            "user_path snippet must be bounded, got {} bytes",
+            path_findings[0].snippet.len()
+        );
+        assert!(path_findings[0].snippet.ends_with("..."));
+
+        // 3. Multi-KB built-in private_host match.
+        let long_host = format!("{}box.internal", "sub.".repeat(2_000));
+        let host_findings = builtin_scanner.scan(&long_host);
+        assert_eq!(host_findings.len(), 1);
+        assert!(
+            host_findings[0].snippet.len() <= max_with_ellipsis,
+            "private_host snippet must be bounded, got {} bytes",
+            host_findings[0].snippet.len()
+        );
+        assert!(host_findings[0].snippet.ends_with("..."));
+
+        // 4. Multi-byte UTF-8 straddling byte 160 must truncate cleanly without panicking.
+        for (pad_len, ch) in [(158, "😀"), (159, "😀"), (159, "é")] {
+            let line = format!("0{}{}{}", "a".repeat(pad_len - 1), ch, "z".repeat(500));
+            let findings = custom_scanner.scan(&line);
+            assert_eq!(findings.len(), 1);
+            assert!(
+                findings[0].snippet.len() <= max_with_ellipsis,
+                "UTF-8 custom_infra snippet must be bounded, got {} bytes",
+                findings[0].snippet.len()
+            );
+            assert!(findings[0].snippet.ends_with("..."));
+        }
+
+        // 5. Exact 160-byte snippet stays untruncated, and redact_secret stays O(1) and exact.
+        let exact_160 = format!("0{}", "a".repeat(MAX_INFRA_SNIPPET_BYTES - 1));
+        assert_eq!(custom_scanner.scan(&exact_160)[0].snippet, exact_160);
+        assert_eq!(redact_secret("12345678"), "<redacted>");
+        assert_eq!(redact_secret("123456789"), "1234...89");
+        let huge_secret = format!("abcd{}yz", "x".repeat(16_384));
+        assert_eq!(redact_secret(&huge_secret), "abcd...yz");
     }
 }
