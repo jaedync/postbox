@@ -329,6 +329,8 @@ pub const MAX_CUSTOM_REGEX_SIZE_BYTES: usize = 64 * 1024;
 pub const MAX_CUSTOM_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
 /// Maximum compiled custom regexes retained in the bounded LRU cache.
 const MAX_CUSTOM_REGEX_CACHE_ENTRIES: usize = 512;
+/// Maximum findings emitted per tier (`Secret` or `PrivateInfra`) in one `scan` call (H-1).
+pub const MAX_SCAN_FINDINGS_PER_TIER: usize = 200;
 /// Monotonic version of built-in scanner rules for scan-result cache keys (H4).
 pub const SCANNER_RULE_VERSION: u32 = 1;
 
@@ -412,6 +414,11 @@ fn compile_or_get_custom_regex(pat: &str) -> Result<Regex, ArtifactError> {
         .dfa_size_limit(MAX_CUSTOM_REGEX_DFA_SIZE_BYTES)
         .build()
         .map_err(|e| ArtifactError::InvalidPattern(e.to_string()))?;
+    if re.is_match("") {
+        return Err(ArtifactError::InvalidPattern(
+            "custom_infra_patterns entry must not match the empty string".into(),
+        ));
+    }
     let mut cache = custom_regex_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -420,6 +427,7 @@ fn compile_or_get_custom_regex(pat: &str) -> Result<Regex, ArtifactError> {
 }
 
 /// Configurable scanner supporting built-in rules and custom private-infra regexes.
+#[derive(Debug)]
 pub struct PublishScanner {
     custom_infra: Vec<Regex>,
 }
@@ -459,6 +467,11 @@ impl PublishScanner {
             )));
         }
         for pat in custom_infra_patterns {
+            if pat.is_empty() {
+                return Err(ArtifactError::InvalidPattern(
+                    "custom_infra_patterns entry must not be empty".into(),
+                ));
+            }
             if pat.len() > MAX_CUSTOM_INFRA_PATTERN_BYTES {
                 return Err(ArtifactError::InvalidPattern(format!(
                     "custom_infra_patterns entry exceeds {MAX_CUSTOM_INFRA_PATTERN_BYTES} bytes (got {})",
@@ -473,14 +486,26 @@ impl PublishScanner {
         Ok(Self { custom_infra })
     }
 
-    /// Scan arbitrary text and return all findings in line order.
+    /// Scan arbitrary text and return findings in line order, capped per tier so a
+    /// `PrivateInfra` match flood cannot exhaust memory or mask a later `Secret` (H-1).
     pub fn scan(&self, text: &str) -> Vec<ScanFinding> {
         let patterns = builtin_patterns();
         let mut findings = Vec::new();
+        let mut secret_count = 0usize;
+        let mut infra_count = 0usize;
         for (idx, line_str) in text.lines().enumerate() {
             let line = idx + 1;
-            self.scan_secrets_line(patterns, line_str, line, &mut findings);
-            self.scan_infra_line(patterns, line_str, line, &mut findings);
+            if secret_count < MAX_SCAN_FINDINGS_PER_TIER {
+                self.scan_secrets_line(patterns, line_str, line, &mut findings, &mut secret_count);
+            }
+            if infra_count < MAX_SCAN_FINDINGS_PER_TIER {
+                self.scan_infra_line(patterns, line_str, line, &mut findings, &mut infra_count);
+            }
+            if secret_count >= MAX_SCAN_FINDINGS_PER_TIER
+                && infra_count >= MAX_SCAN_FINDINGS_PER_TIER
+            {
+                break;
+            }
         }
         findings
     }
@@ -655,14 +680,19 @@ fn scan_tokens(data: &str) -> Vec<ScanFinding> {
     let mut findings = Vec::new();
     let patterns = builtin_patterns();
     for (rule, re) in &patterns.secrets {
+        if findings.len() >= MAX_SCAN_FINDINGS_PER_TIER {
+            break;
+        }
         let re = if *rule == PRIVATE_KEY_RULE {
             &patterns.private_key_data
         } else {
             re
         };
+        let remaining = MAX_SCAN_FINDINGS_PER_TIER - findings.len();
         findings.extend(
             re.find_iter(data)
                 .filter(|m| is_token(m.as_str()))
+                .take(remaining)
                 .map(|m| ScanFinding {
                     tier: FindingTier::Secret,
                     rule: (*rule).to_string(),
@@ -693,9 +723,14 @@ impl PublishScanner {
         line_str: &str,
         line: usize,
         out: &mut Vec<ScanFinding>,
+        secret_count: &mut usize,
     ) {
         for (rule, re) in &patterns.secrets {
             for m in re.find_iter(line_str).filter(|m| is_token(m.as_str())) {
+                if *secret_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
+                *secret_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::Secret,
                     rule: (*rule).to_string(),
@@ -707,10 +742,14 @@ impl PublishScanner {
         }
         if line_str.len() < LONG_LINE_BYTES {
             for caps in patterns.secret_assignment.captures_iter(line_str) {
+                if *secret_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
                 if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3))
                     && !is_placeholder_value(val.as_str())
                     && !reads_a_value(patterns, line_str, val)
                 {
+                    *secret_count += 1;
                     out.push(ScanFinding {
                         tier: FindingTier::Secret,
                         rule: "secret-assignment".to_string(),
@@ -722,11 +761,15 @@ impl PublishScanner {
             }
         } else {
             for caps in patterns.long_line_assignment.captures_iter(line_str) {
+                if *secret_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
                 let word = caps.get(3).filter(|word| !is_code_name(line_str, *word));
                 if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or(word)
                     && !is_placeholder_value(val.as_str())
                     && !reads_a_value(patterns, line_str, val)
                 {
+                    *secret_count += 1;
                     out.push(ScanFinding {
                         tier: FindingTier::Secret,
                         rule: "secret-assignment".to_string(),
@@ -745,8 +788,12 @@ impl PublishScanner {
         line_str: &str,
         line: usize,
         out: &mut Vec<ScanFinding>,
+        infra_count: &mut usize,
     ) {
         for caps in patterns.ipv4.captures_iter(line_str) {
+            if *infra_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                return;
+            }
             let parsed = (
                 caps[1].parse::<u8>(),
                 caps[2].parse::<u8>(),
@@ -756,6 +803,7 @@ impl PublishScanner {
             if let (Ok(a), Ok(b), Ok(_), Ok(_)) = parsed
                 && is_private_ipv4(a, b)
             {
+                *infra_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
@@ -767,6 +815,10 @@ impl PublishScanner {
         }
         for re in [&patterns.private_host, &patterns.user_path] {
             for m in re.find_iter(line_str) {
+                if *infra_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
+                *infra_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
@@ -778,6 +830,10 @@ impl PublishScanner {
         }
         for re in &self.custom_infra {
             for m in re.find_iter(line_str) {
+                if *infra_count >= MAX_SCAN_FINDINGS_PER_TIER {
+                    return;
+                }
+                *infra_count += 1;
                 out.push(ScanFinding {
                     tier: FindingTier::PrivateInfra,
                     rule: "outside-reference".to_string(),
@@ -1087,6 +1143,47 @@ mod tests {
         assert!(
             PublishScanner::new(&[huge_nfa]).is_err(),
             "regex exceeding 64 KiB NFA size must be rejected"
+        );
+    }
+
+    #[test]
+    fn h1_rejects_empty_matching_patterns_and_bounds_findings_without_masking_secrets() {
+        for bad in ["", "a?", "b*", "^", "$", "(?:)", "foo|"] {
+            assert!(
+                PublishScanner::new(&[bad.to_string()]).is_err(),
+                "empty-matching pattern {bad:?} must be rejected"
+            );
+        }
+
+        // 32 x "." over a multi-KB text must cap PrivateInfra findings without masking a
+        // Secret on a later line.
+        let dot_patterns: Vec<String> = (0..32).map(|_| ".".to_string()).collect();
+        let scanner = PublishScanner::new(&dot_patterns).unwrap();
+        let mut text = "x".repeat(4096);
+        text.push_str("\ndb_password = \"Sup3rS3cretAfterInfraFlood99\"\n");
+        let findings = scanner.scan(&text);
+        let infra_count = findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::PrivateInfra)
+            .count();
+        let secret_count = findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::Secret)
+            .count();
+        assert!(
+            infra_count <= 200,
+            "PrivateInfra findings must be capped at 200, got {infra_count}"
+        );
+        assert_eq!(
+            secret_count, 1,
+            "PrivateInfra flood must never mask a Secret on a later line"
+        );
+        assert!(
+            matches!(
+                scanner.evaluate(&text, PublishPolicy { private: true, allow_infra: true }),
+                ScanDecision::Refuse { .. }
+            ),
+            "Secret after PrivateInfra flood must still refuse even when private=true"
         );
     }
 }

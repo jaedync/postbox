@@ -389,7 +389,16 @@ pub(super) fn scan_publish_input(
     input: &PublishArtifactInput,
     bundle: &BundleInput,
 ) -> Result<Vec<ScanFinding>, ArtifactStoreError> {
-    let scanner = PublishScanner::new(&input.custom_infra_patterns)?;
+    // M-1: Reuse the pre-compiled scanner passed from intake so regex compilation never runs
+    // under the global store write lock, even if the bounded regex LRU cache evicted entries.
+    let compiled;
+    let scanner: &PublishScanner = match bundle.scanner.as_deref() {
+        Some(precompiled) => precompiled,
+        None => {
+            compiled = PublishScanner::new(&input.custom_infra_patterns)?;
+            &compiled
+        }
+    };
     let mut combined = String::new();
     combined.push_str(&input.title);
     combined.push('\n');

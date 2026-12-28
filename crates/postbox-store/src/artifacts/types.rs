@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use postbox_artifacts::bundle::BundleFile;
 use postbox_artifacts::diff::HunkReviewState;
 use postbox_artifacts::gallery::GalleryDecision;
-use postbox_artifacts::scanner::{PublishPolicy, ScanFinding};
+use postbox_artifacts::scanner::{PublishPolicy, PublishScanner, ScanFinding};
 use postbox_artifacts::{AnchorKind, ArtifactError, ArtifactKind};
 use postbox_core::Principal;
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,9 @@ pub struct BundleInput {
     pub search_text: String,
     /// Findings that the publish policy allows.
     pub warnings: Vec<ScanFinding>,
+    /// Pre-compiled scanner from intake so `scan_publish_input` never compiles regexes
+    /// under the global store write lock (H3 / M-1).
+    pub scanner: Option<Arc<PublishScanner>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

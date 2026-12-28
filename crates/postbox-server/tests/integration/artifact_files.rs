@@ -752,10 +752,13 @@ async fn m7_put_poster_checks_auth_before_storing_blob_and_strips_jpeg_exif() {
     assert!(!hub.state.blobs.as_ref().unwrap().path(&bad_sha).exists());
 }
 
+static REGEX_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn h3_custom_infra_patterns_compile_once_and_enforce_on_body_and_files() {
     use postbox_artifacts::scanner::PublishScanner;
 
+    let _cache_guard = REGEX_CACHE_TEST_LOCK.lock().await;
     let hub = Hub::new();
     let unique_pat = r"\bunique-h3-compile-once-8f92a\.corp\b".to_string();
     let sha = hub.upload(b"connect to unique-h3-compile-once-8f92a.corp").await;
@@ -1024,4 +1027,198 @@ async fn h4_scan_budget_and_concurrency_semaphore_fail_closed() {
         .await;
     assert_eq!(recovered.status, StatusCode::CREATED, "{}", recovered.json());
     assert_eq!(limiter.disk_scans(), 2);
+}
+
+#[tokio::test]
+async fn h1_http_rejects_empty_matching_patterns_and_caps_dot_flood_without_masking_secrets() {
+    let hub = Hub::new();
+    let ok_sha = hub.upload(b"clean text").await;
+
+    for bad_pat in ["", "a?", "b*", "^", "$"] {
+        for body in [
+            json!({
+                "kind": "markdown",
+                "title": "Empty Match Body",
+                "body": "hello world",
+                "custom_infra_patterns": [bad_pat],
+            }),
+            json!({
+                "kind": "files",
+                "title": "Empty Match File",
+                "files": [{ "path": "ok.txt", "sha256": ok_sha }],
+                "custom_infra_patterns": [bad_pat],
+            }),
+        ] {
+            let reply = hub.api_json("POST", "/api/artifacts", &hub.agent, body).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::BAD_REQUEST,
+                "empty-matching pattern {bad_pat:?} must return 400: {}",
+                reply.json()
+            );
+        }
+    }
+
+    // 32 x "." against a multi-KB body and file must bound findings without OOM.
+    let dot_patterns: Vec<String> = (0..32).map(|_| ".".to_string()).collect();
+    let big_clean = "a".repeat(8_192);
+    let big_clean_sha = hub.upload(big_clean.as_bytes()).await;
+    let allowed_private = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Bounded Dot Flood",
+                "body": big_clean,
+                "private": true,
+                "files": [{ "path": "big.txt", "sha256": big_clean_sha }],
+                "custom_infra_patterns": dot_patterns,
+            }),
+        )
+        .await;
+    assert_eq!(
+        allowed_private.status,
+        StatusCode::CREATED,
+        "{}",
+        allowed_private.json()
+    );
+    let warnings_len = allowed_private.json()["warnings"].as_array().unwrap().len();
+    assert!(
+        warnings_len <= 400,
+        "32 x '.' warnings must remain strictly bounded, got {warnings_len}"
+    );
+
+    // 32 x "." flood before a Secret on a later line must STILL refuse even with private + allow_infra.
+    let flooded_secret_body = format!(
+        "{}\ndb_password = \"Sup3rS3cretPastDotFlood99\"\n",
+        "x".repeat(4_096)
+    );
+    let refused_body = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "markdown",
+                "title": "Secret After Flood Body",
+                "body": flooded_secret_body,
+                "private": true,
+                "allow_infra": true,
+                "custom_infra_patterns": dot_patterns,
+            }),
+        )
+        .await;
+    assert_eq!(
+        (refused_body.status, &refused_body.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("secret_detected")),
+        "dot flood in body must never mask a later Secret: {}",
+        refused_body.json()
+    );
+
+    let flooded_secret_sha = hub.upload(flooded_secret_body.as_bytes()).await;
+    let refused_file = hub
+        .api_json(
+            "POST",
+            "/api/artifacts",
+            &hub.agent,
+            json!({
+                "kind": "files",
+                "title": "Secret After Flood File",
+                "private": true,
+                "allow_infra": true,
+                "files": [{ "path": "flood.txt", "sha256": flooded_secret_sha }],
+                "custom_infra_patterns": dot_patterns,
+            }),
+        )
+        .await;
+    assert_eq!(
+        (refused_file.status, &refused_file.json()["code"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("secret_detected")),
+        "dot flood in file must never mask a later Secret: {}",
+        refused_file.json()
+    );
+}
+
+#[tokio::test]
+async fn m1_precompiled_bundle_scanner_avoids_recompilation_under_lru_eviction() {
+    use postbox_artifacts::scanner::{PublishPolicy, PublishScanner};
+    use postbox_artifacts::ArtifactKind;
+    use postbox_core::Principal;
+    use postbox_server::artifact_files::intake;
+    use postbox_store::artifacts::{ArtifactStoreError, InitialThreadPhase, PublishArtifactInput};
+
+    let _cache_guard = REGEX_CACHE_TEST_LOCK.lock().await;
+    let hub = Hub::new();
+    let unique_pat = r"\bm1-eviction-proof-7c41d\.corp\b".to_string();
+    let policy = PublishPolicy {
+        private: false,
+        allow_infra: false,
+    };
+
+    // 1. intake::prepare compiles the scanner off the store lock and attaches it to BundleInput.
+    let bundle = intake::prepare(&hub.state, Vec::new(), None, policy, std::slice::from_ref(&unique_pat))
+        .await
+        .expect("intake::prepare must succeed");
+    assert!(
+        bundle.scanner.is_some(),
+        "intake::prepare must attach compiled Arc<PublishScanner> to BundleInput"
+    );
+    assert_eq!(PublishScanner::custom_pattern_compilations(&unique_pat), 1);
+
+    // 2. Evict the entire 512-entry LRU regex cache with 520 distinct patterns.
+    for batch in 0..20 {
+        let pats: Vec<String> = (0..26)
+            .map(|i| format!(r"\bm1-evict-{batch}-{i}\.corp\b"))
+            .collect();
+        PublishScanner::new(&pats).expect("eviction batch must compile");
+    }
+    assert_eq!(
+        PublishScanner::custom_pattern_compilations(&unique_pat),
+        0,
+        "unique_pat must be evicted from the bounded LRU cache before store.publish_from"
+    );
+
+    // 3. store.publish_from must reuse bundle.scanner directly without recompiling into the cache,
+    // while still enforcing the custom pattern on the body.
+    let input = PublishArtifactInput {
+        artifact_id: None,
+        slug: "m1-eviction-check".into(),
+        title: "M1 Eviction Check".into(),
+        kind: ArtifactKind::Markdown,
+        body: Some("connect to m1-eviction-proof-7c41d.corp".into()),
+        payload: None,
+        thread_id: None,
+        create_thread: false,
+        thread_slug: None,
+        initial_phase: InitialThreadPhase::WaitingAgent,
+        policy,
+        custom_infra_patterns: vec![unique_pat.clone()],
+    };
+    let agent = Principal::Agent {
+        id: "worker-1".into(),
+    };
+    let err = hub
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .publish_from(input, bundle, &agent, None, 100)
+        .expect_err("public publish matching custom pattern must be refused");
+    assert!(
+        matches!(
+            err,
+            ArtifactStoreError::ScanRefused {
+                secret_blocked: false,
+                ..
+            }
+        ),
+        "expected PrivateInfra ScanRefused, got {err:?}"
+    );
+    assert_eq!(
+        PublishScanner::custom_pattern_compilations(&unique_pat),
+        0,
+        "store.publish_from must never recompile custom_infra_patterns under the store lock"
+    );
 }

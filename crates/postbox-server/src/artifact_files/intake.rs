@@ -96,6 +96,17 @@ impl ScanResultCache {
         for finding in &mut scan.findings {
             finding.file = None;
         }
+        // L-1: Cap cached search text to SEARCH_BYTES on a UTF-8 char boundary and shrink capacity
+        // so large text files do not consume the 32 MiB cache in a handful of entries.
+        if let Some(ref mut text) = scan.text
+            && text.len() > SEARCH_BYTES
+        {
+            let mut end = SEARCH_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            *text = text[..end].to_string();
+        }
         let size_bytes = estimated_scan_bytes(&scan);
         if size_bytes > self.max_bytes || self.max_entries == 0 {
             return;
@@ -296,7 +307,11 @@ pub async fn prepare(
 ) -> Result<BundleInput, ApiError> {
     let scanner = compile_scanner_async(custom_infra_patterns).await?;
     if files.is_empty() {
-        return Ok(BundleInput { entry, ..BundleInput::default() });
+        return Ok(BundleInput {
+            entry,
+            scanner: Some(scanner),
+            ..BundleInput::default()
+        });
     }
     validate_paths(files.iter().map(|f| f.path.as_str())).map_err(|e| map_artifact_err(e.into()))?;
     if let Some(bad) = files.iter().find(|f| !is_sha256_hex(&f.sha256)) {
@@ -310,9 +325,13 @@ pub async fn prepare(
     let limiter = limiter_for(&blobs);
     let scan = scan_bundle_files(&blobs, &limiter, &scanner, &bundle).await?;
     match decide(scan.findings, policy) {
-        ScanDecision::Allow { warnings } => {
-            Ok(BundleInput { files: bundle, entry, search_text: scan.search_text, warnings })
-        }
+        ScanDecision::Allow { warnings } => Ok(BundleInput {
+            files: bundle,
+            entry,
+            search_text: scan.search_text,
+            warnings,
+            scanner: Some(scanner),
+        }),
         ScanDecision::Refuse { findings } => Err(map_artifact_err(ArtifactStoreError::ScanRefused {
             secret_blocked: findings.iter().any(|f| f.tier == FindingTier::Secret),
             findings,
@@ -415,12 +434,28 @@ fn scan_file_streaming(
         _ => None,
     };
 
-    let mut findings = initial.findings;
+    let mut findings = Vec::with_capacity(initial.findings.len().min(MAX_FINDINGS * 2));
+    let mut secret_count = 0usize;
+    let mut infra_count = 0usize;
+    let mut seen: HashSet<(usize, String, String)> = HashSet::new();
+    for finding in initial.findings {
+        let is_secret = finding.tier == FindingTier::Secret;
+        if (is_secret && secret_count >= MAX_FINDINGS)
+            || (!is_secret && infra_count >= MAX_FINDINGS)
+        {
+            continue;
+        }
+        let key = (finding.line, finding.rule.clone(), finding.snippet.clone());
+        if seen.insert(key) {
+            if is_secret {
+                secret_count += 1;
+            } else {
+                infra_count += 1;
+            }
+            findings.push(finding);
+        }
+    }
     let search_text = initial.text;
-    let mut seen: HashSet<(usize, String, String)> = findings
-        .iter()
-        .map(|f| (f.line, f.rule.clone(), f.snippet.clone()))
-        .collect();
 
     // Continue streaming in overlapping chunks so secrets placed past 2 MiB are always caught.
     let mut line_offset = first.iter().filter(|&&b| b == b'\n').count();
@@ -432,7 +467,7 @@ fn scan_file_streaming(
     let mut carry = first[overlap_start..].to_vec();
     let mut carry_lines = carry.iter().filter(|&&b| b == b'\n').count();
 
-    loop {
+    while secret_count < MAX_FINDINGS {
         let next = read_chunk(&mut file, SCAN_CHUNK_BYTES)?;
         if next.is_empty() {
             break;
@@ -448,10 +483,23 @@ fn scan_file_streaming(
         window.extend_from_slice(&next);
         let base_line = line_offset.saturating_sub(carry_lines);
         let chunk_scan = scanner.scan_file(logical_path, &window);
+        // H-1: Cap retained PrivateInfra and Secret findings independently across chunks so
+        // PrivateInfra warnings never grow unboundedly and never mask a later Secret.
         for mut finding in chunk_scan.findings {
+            let is_secret = finding.tier == FindingTier::Secret;
+            if (is_secret && secret_count >= MAX_FINDINGS)
+                || (!is_secret && infra_count >= MAX_FINDINGS)
+            {
+                continue;
+            }
             finding.line = finding.line.saturating_add(base_line);
             let key = (finding.line, finding.rule.clone(), finding.snippet.clone());
             if seen.insert(key) {
+                if is_secret {
+                    secret_count += 1;
+                } else {
+                    infra_count += 1;
+                }
                 findings.push(finding);
             }
         }
@@ -465,11 +513,6 @@ fn scan_file_streaming(
         );
         carry = data[next_overlap_start..].to_vec();
         carry_lines = carry.iter().filter(|&&b| b == b'\n').count();
-        if findings.len() >= MAX_FINDINGS * 2
-            && findings.iter().any(|f| f.tier == FindingTier::Secret)
-        {
-            break;
-        }
     }
 
     Ok(FileScan {
@@ -760,5 +803,60 @@ mod tests {
         small.insert(key("k2"), make_scan(&"y".repeat(200)));
         assert!(small.get(&key("k1")).is_none(), "byte cap must evict k1");
         assert!(small.get(&key("k2")).is_some());
+
+        // L-1: Large search text (> SEARCH_BYTES) is truncated on a UTF-8 char boundary on insert.
+        let mut l1_cache = ScanResultCache::new(10, MAX_SCAN_CACHE_BYTES);
+        let big_utf8 = "é".repeat(SEARCH_BYTES); // 2 MiB of 2-byte UTF-8 chars
+        l1_cache.insert(key("big"), make_scan(&big_utf8));
+        let cached = l1_cache.get(&key("big")).expect("big entry must be cached");
+        let cached_text = cached.text.expect("text must be present");
+        assert!(
+            cached_text.len() <= SEARCH_BYTES && cached_text.len() >= SEARCH_BYTES - 4,
+            "cached text must be truncated to <= SEARCH_BYTES on a UTF-8 boundary, got {}",
+            cached_text.len()
+        );
+        assert!(l1_cache.total_bytes <= SEARCH_BYTES + 1024);
+    }
+
+    #[test]
+    fn h1_streaming_scan_caps_private_infra_across_chunks_without_masking_later_secret() {
+        // Build a > 2 MiB file with 500 private-IP lines in chunk 1, 500 private-IP lines
+        // in chunk 2, and a secret assignment past 2 MiB in chunk 2.
+        let mut content = String::with_capacity(SCAN_CHUNK_BYTES + 32_768);
+        for _ in 0..500 {
+            content.push_str("host 192.168.1.50\n");
+        }
+        while content.len() < SCAN_CHUNK_BYTES {
+            content.push_str("padding line of clean ascii text\n");
+        }
+        for _ in 0..500 {
+            content.push_str("host 10.0.0.42\n");
+        }
+        content.push_str("db_password = \"SuperSecretInChunkTwo99\"\n");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("flood.txt");
+        std::fs::write(&file_path, content.as_bytes()).unwrap();
+
+        let scanner = PublishScanner::new(&[]).unwrap();
+        let scanned = scan_file_streaming(&file_path, "flood.txt", &scanner).unwrap();
+        let infra_count = scanned
+            .findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::PrivateInfra)
+            .count();
+        let secret_count = scanned
+            .findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::Secret)
+            .count();
+        assert!(
+            infra_count <= MAX_FINDINGS,
+            "streaming scan must cap PrivateInfra findings at {MAX_FINDINGS}, got {infra_count}"
+        );
+        assert_eq!(
+            secret_count, 1,
+            "PrivateInfra flood across chunks must never mask a Secret in chunk 2"
+        );
     }
 }
