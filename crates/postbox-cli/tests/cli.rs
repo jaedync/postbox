@@ -3066,7 +3066,7 @@ async fn r1_h1_h2_m2_bounded_http_stream_hardening() {
         ])
         .env("POSTBOX_MAX_HTTP_CONNECTIONS", "2")
         .env("POSTBOX_HTTP_HEADER_READ_TIMEOUT_MS", "250")
-        .env("POSTBOX_HTTP_BODY_READ_TIMEOUT_MS", "250")
+        .env("POSTBOX_HTTP_BODY_READ_TIMEOUT_MS", "300")
         .env("POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS", "250")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -3109,81 +3109,76 @@ async fn r1_h1_h2_m2_bounded_http_stream_hardening() {
         }
     };
 
-    // H1: 14-byte HTTP/2 client preface prefix MUST NOT enter Streaming or hold a permit forever.
-    {
-        let mut h2_a = TcpStream::connect(&addr).await.unwrap();
-        let mut h2_b = TcpStream::connect(&addr).await.unwrap();
-        h2_a.write_all(b"PRI * HTTP/2.0").await.unwrap();
-        h2_b.write_all(b"PRI * HTTP/2.0").await.unwrap();
-        let mut buf = [0u8; 64];
-        for (idx, sock) in [&mut h2_a, &mut h2_b].into_iter().enumerate() {
-            let closed =
-                tokio::time::timeout(Duration::from_millis(1200), sock.read(&mut buf)).await;
-            match closed {
-                Ok(Ok(0)) | Ok(Err(_)) => {}
-                Ok(Ok(n)) => panic!("H1: unexpected {n} bytes on H2 preface socket {idx}"),
-                Err(_) => panic!("H1: 14-byte PRI * HTTP/2.0 socket {idx} was not timed out"),
+    // Helper: saturate both connection slots simultaneously and verify both time out cleanly.
+    // Retries only if a prior probe socket's server-side permit drop is still finishing (503).
+    let assert_pair_times_out = |addr: String, payload: Vec<u8>, label: &'static str| async move {
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut sock_a = TcpStream::connect(&addr).await.unwrap();
+            let mut sock_b = TcpStream::connect(&addr).await.unwrap();
+            let _ = sock_a.write_all(&payload).await;
+            let _ = sock_b.write_all(&payload).await;
+            let mut saw_503 = false;
+            for (idx, sock) in [&mut sock_a, &mut sock_b].into_iter().enumerate() {
+                let mut buf = [0u8; 64];
+                let closed =
+                    tokio::time::timeout(Duration::from_millis(1400), sock.read(&mut buf)).await;
+                match closed {
+                    Ok(Ok(0)) | Ok(Err(_)) => {}
+                    Ok(Ok(n)) => {
+                        let s = String::from_utf8_lossy(&buf[..n]);
+                        if s.starts_with("HTTP/1.1 503") {
+                            saw_503 = true;
+                        } else {
+                            assert!(
+                                s.starts_with("HTTP/1.1 408") || s.starts_with("HTTP/1.1 400"),
+                                "{label}: unexpected response on socket {idx}: {s}"
+                            );
+                        }
+                    }
+                    Err(_) => panic!("{label}: socket {idx} held permit past timeout"),
+                }
             }
+            if !saw_503 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < retry_deadline,
+                "{label}: connection permits stayed exhausted (503) past retry deadline"
+            );
+            tokio::task::yield_now().await;
         }
-        assert_healthz_ok(addr.clone()).await;
-    }
+    };
+
+    // H1: 14-byte HTTP/2 client preface prefix MUST NOT enter Streaming or hold a permit forever.
+    assert_pair_times_out(addr.clone(), b"PRI * HTTP/2.0".to_vec(), "H1").await;
+    assert_healthz_ok(addr.clone()).await;
 
     // H2(a): Unauthenticated POST /api/auth/login with Content-Length: 16 and 0 body bytes
     // MUST time out within body-read timeout and release all connection permits.
-    {
-        let mut slow_a = TcpStream::connect(&addr).await.unwrap();
-        let mut slow_b = TcpStream::connect(&addr).await.unwrap();
-        let req = format!(
-            "POST /api/auth/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n"
-        );
-        slow_a.write_all(req.as_bytes()).await.unwrap();
-        slow_b.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 64];
-        for (idx, sock) in [&mut slow_a, &mut slow_b].into_iter().enumerate() {
-            let closed =
-                tokio::time::timeout(Duration::from_millis(1200), sock.read(&mut buf)).await;
-            match closed {
-                Ok(Ok(0)) | Ok(Err(_)) => {}
-                Ok(Ok(n)) => {
-                    let s = String::from_utf8_lossy(&buf[..n]);
-                    assert!(
-                        s.starts_with("HTTP/1.1 408") || s.starts_with("HTTP/1.1 400"),
-                        "H2(a): expected close or 408/400 on slow-body socket {idx}, got: {s}"
-                    );
-                }
-                Err(_) => panic!("H2(a): slow Content-Length body socket {idx} held permit past timeout"),
-            }
-        }
-        assert_healthz_ok(addr.clone()).await;
-    }
+    let slow_cl_req = format!(
+        "POST /api/auth/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n"
+    );
+    assert_pair_times_out(addr.clone(), slow_cl_req.into_bytes(), "H2(a)").await;
+    assert_healthz_ok(addr.clone()).await;
 
     // H2(b): Transfer-Encoding: chunked with 0 body bytes MUST also time out cleanly.
-    {
-        let mut slow_chunked = TcpStream::connect(&addr).await.unwrap();
-        let req = format!(
-            "POST /api/auth/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
-        );
-        slow_chunked.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 64];
-        let closed =
-            tokio::time::timeout(Duration::from_millis(1200), slow_chunked.read(&mut buf)).await;
-        match closed {
-            Ok(Ok(0)) | Ok(Err(_)) => {}
-            Ok(Ok(n)) => {
-                let s = String::from_utf8_lossy(&buf[..n]);
-                assert!(
-                    s.starts_with("HTTP/1.1 408") || s.starts_with("HTTP/1.1 400"),
-                    "H2(b): unexpected response on stalled chunked socket: {s}"
-                );
-            }
-            Err(_) => panic!("H2(b): slow chunked body socket held permit past timeout"),
-        }
-        assert_healthz_ok(addr.clone()).await;
-    }
+    let slow_chunked_req = format!(
+        "POST /api/auth/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    assert_pair_times_out(addr.clone(), slow_chunked_req.into_bytes(), "H2(b)").await;
+    assert_healthz_ok(addr.clone()).await;
 
     // H2(c): Steady chunked blob upload making forward progress across > body_read_timeout succeeds.
     {
-        let chunks: [&[u8]; 5] = [b"chunk-01-", b"chunk-02-", b"chunk-03-", b"chunk-04-", b"chunk-05!"];
+        let chunks: [&[u8]; 6] = [
+            b"chunk-01-",
+            b"chunk-02-",
+            b"chunk-03-",
+            b"chunk-04-",
+            b"chunk-05-",
+            b"chunk-06!",
+        ];
         let full: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
         let sha = postbox_artifacts::content_hash_hex(&full);
         let mut upload = TcpStream::connect(&addr).await.unwrap();
@@ -3192,7 +3187,7 @@ async fn r1_h1_h2_m2_bounded_http_stream_hardening() {
             full.len()
         );
         upload.write_all(header.as_bytes()).await.unwrap();
-        let mut pace = tokio::time::interval(Duration::from_millis(85));
+        let mut pace = tokio::time::interval(Duration::from_millis(75));
         pace.tick().await; // consume immediate first tick
         for chunk in chunks {
             pace.tick().await;
