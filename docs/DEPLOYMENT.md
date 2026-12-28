@@ -93,7 +93,7 @@ Remote laptops and servers connect to the hub over HTTPS with scoped bearer toke
 
    On a trusted LAN, `--passwordless-lan` enables the same browser access as local mode.
 
-   To run Postbox as a hardened systemd unit, copy [deploy/postbox.service.example](../deploy/postbox.service.example) and add `--mode hub` to `ExecStart`.
+   To run Postbox as a hardened systemd unit, copy [deploy/postbox.service.example](../deploy/postbox.service.example). That example already starts `postbox serve --mode hub`.
 
 ### Optional: Passwordless access through one tailnet proxy
 
@@ -263,7 +263,7 @@ Issue one `agent` token per agent identity.
 
 #### Option A: Mint a Token via CLI or Web Settings
 
-From the terminal:
+From the terminal (`POSTBOX_HUMAN_TOKEN` below is a shell placeholder variable, not read by `postbox`):
 
 ```sh
 postbox token create \
@@ -275,6 +275,7 @@ postbox token create \
 ```
 
 Or sign in to `https://postbox.example.com/` with your `human` token, open **Settings**, and use the **Create token** form.
+For all environment variables read by Postbox, see [Environment Variables Reference](API.md#environment-variables-reference).
 
 #### Option B: Device-Code Login from a Remote Client
 
@@ -356,7 +357,7 @@ When `POSTBOX_SERVER` or a remote `credentials.json` is present, the plugin conn
 
 ### Antigravity
 
-Use `postbox watch --once` in a background command against the remote hub:
+Install the native Antigravity plugin ([plugins/antigravity/README.md](../plugins/antigravity/README.md)), or run `postbox watch --once` in a background command against the remote hub:
 
 ```sh
 postbox --server https://postbox.example.com --token "$POSTBOX_TOKEN" \
@@ -364,6 +365,11 @@ postbox --server https://postbox.example.com --token "$POSTBOX_TOKEN" \
 ```
 
 When `--ask` is set without `--timeout`, `postbox watch` enforces a bounded 5-minute default timeout.
+
+### OpenAI Codex CLI
+
+Run `./plugins/codex/install.sh` (see [plugins/codex/README.md](../plugins/codex/README.md)).
+When `POSTBOX_SERVER` or a remote `credentials.json` is set, the Codex MCP server connects directly to `https://postbox.example.com` and skips local daemon startup.
 
 ## Deadlock Prevention and Liveness Guarantees
 

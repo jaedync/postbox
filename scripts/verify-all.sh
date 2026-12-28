@@ -45,6 +45,7 @@ fi
 
 command -v cargo >/dev/null 2>&1 || { echo "verify-all error: cargo is required" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "verify-all error: node is required" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "verify-all error: python3 is required" >&2; exit 1; }
 
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   TARGET_DIR="${CARGO_TARGET_DIR}"
@@ -142,7 +143,9 @@ if command -v agy >/dev/null 2>&1 && [[ -d plugins/antigravity ]]; then
   echo "Antigravity plugin strict validation: ok"
 fi
 
-step "8/8 Shell syntax and gitleaks secret scan"
+step "8/8 Docs guide gate, shell syntax, and gitleaks secret scan"
+python3 -I -B scripts/check_docs_guide.py --strict
+python3 -I -B -m unittest discover -s scripts -p 'test_check_docs_guide.py' -v
 sh -n scripts/install.sh
 bash -n scripts/verify-all.sh scripts/verify-formal-auth.sh scripts/verify-chaos-sigkill.sh deploy/postbox-backup.sh plugins/codex/install.sh .githooks/pre-push
 

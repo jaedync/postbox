@@ -59,7 +59,7 @@ The two deadlines use the last contact time, not the time of the next sweep. A m
 ## Local checks
 
 ```sh
-cargo test --offline -p postbox-server --test session_history
+cargo test --offline -p postbox-server --test integration session_history
 cargo test --offline -p postbox-server --lib federation::history
 cargo test --offline -p postbox-store --lib session_history
 node --test web/test/profile-popover.test.mjs web/test/api.test.mjs
@@ -68,3 +68,8 @@ node --test web/test/session_history_live.mjs
 ```
 
 The browser check uses Playwright WebKit and a disposable local hub. Set `PLAYWRIGHT_MODULE` and `WEBKIT_LAUNCHER` if they are not on the default paths.
+
+## See Also
+
+- [API Reference](API.md)
+- [Project Overview](../README.md)

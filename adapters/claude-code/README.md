@@ -54,7 +54,7 @@ On a matched reply, `postbox-watch.sh` prints one JSON object to stdout and exit
 {
   "hookSpecificOutput": {
     "hookEventName": "PostboxReply",
-    "additionalContext": "[seq=12] form_answered artifact=art-1 via=human rev=1 answers={\"ship\":true}"
+    "additionalContext": "Postbox form answered by Owner (via: human) [artifact: art-1, answer rev 1, #12]\n- ship: true"
   },
   "event": {
     "seq": 12,
@@ -75,3 +75,9 @@ Exit codes:
 - `124`: The `--timeout` duration expired without a match.
 - `125`: A watched ask failed (`peer_offline`, `peer_stale`, `timeout`, or `cycle_detected`).
 - `1`, `2`, or `127`: Invalid arguments, missing binary, or HTTP error.
+
+## See Also
+
+- [Adapters Index](../README.md)
+- [Claude Code Plugin Guide](../../docs/CLAUDE_CODE.md)
+- [Harness Integrations](../../docs/HARNESSES.md)

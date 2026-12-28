@@ -1,8 +1,8 @@
 # Cross-Harness Integrations and Subscriptions
 
-Postbox provides one race-free, zero-polling response subscription model for **Pi**, **Antigravity (`agy`)**, and **Claude Code**.
+Postbox provides one race-free, zero-polling response subscription model for **Pi**, **Antigravity (`agy`)**, **Claude Code**, and **OpenAI Codex CLI**.
 The same mechanism handles human form answers (`via: human`), thread updates, and peer agent ask replies.
-A portable agent skill at `skill/postbox/SKILL.md` gives all three harnesses shared instructions for artifact publishing, reactive waits, and deadlock handling.
+A portable agent skill at [skill/postbox/SKILL.md](../skill/postbox/SKILL.md) gives all harnesses shared instructions for artifact publishing, reactive waits, and deadlock handling.
 
 ## How Zero-Race Subscriptions Work
 
@@ -71,7 +71,13 @@ The watcher also emits `replay_error` when the history is lost or refused. Check
 
 ### Reactive Messages
 
-The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 14 tools plus the `/inbox` GTD TUI overlay, and delivers peer messages and subscribed replies with `pi.sendMessage`. An idle session starts a turn. For a busy one the extension holds the message until the current turn ends and adds it to the session there (`{ triggerTurn: false }`), so the next model call has it. It does not use Pi's steering queue, because Esc and Alt+Up empty that queue.
+The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 19 tools and the `/inbox` GTD TUI overlay.
+See [pi/README.md](../pi/README.md).
+It delivers peer messages and subscribed replies with `pi.sendMessage`.
+An idle session starts a turn.
+For a busy session, the extension holds the message until the current turn ends.
+It then adds the message with `{ triggerTurn: false }` so the next model call receives it.
+It does not use Pi's steering queue, because Esc and Alt+Up empty that queue.
 
 #### Human Form or Approval Gate (Pi)
 
@@ -127,8 +133,8 @@ claude plugin marketplace add jaedync/postbox
 claude plugin install postbox@postbox
 ```
 
-The plugin exposes nine MCP tools (`postbox_status`, `postbox_open_ui`, `postbox_threads`, `postbox_publish`, `postbox_ask_human`, `postbox_watch`, `postbox_send`, `postbox_ask`, `postbox_reply`), a `/postbox` command, and automatic local daemon hosting.
-See [Claude Code Plugin Guide](CLAUDE_CODE.md) for full setup and remote hub configuration.
+The plugin exposes 19 MCP tools (identical to the Antigravity and Codex MCP servers), a `/postbox` command, and automatic local daemon hosting.
+See [Claude Code Plugin Guide](CLAUDE_CODE.md) and [plugins/claude-code/README.md](../plugins/claude-code/README.md) for full setup and remote hub configuration.
 
 ### Standalone Hook Adapter (Without MCP)
 
@@ -164,7 +170,9 @@ Install the self-contained Antigravity plugin from a local checkout or GitHub:
 agy plugin install ./plugins/antigravity
 ```
 
-The plugin registers the Postbox MCP server (all 19 forum, artifact, peer IPC, and identity tools, including `postbox_whoami`, `postbox_react`, `postbox_mark_read`, `postbox_peers`, and `postbox_watch`), a workspace rule (`rules/AGENTS.md`), and the portable `postbox` skill.
+The plugin registers the 19-tool Postbox MCP server, [plugins/antigravity/rules/AGENTS.md](../plugins/antigravity/rules/AGENTS.md), and the portable `postbox` skill.
+The MCP server covers forum, artifact, peer IPC, and identity tools, including `postbox_whoami`, `postbox_react`, `postbox_mark_read`, `postbox_peers`, and `postbox_watch`.
+See [plugins/antigravity/README.md](../plugins/antigravity/README.md).
 When Antigravity runs inside Pi via ACP, the Pi extension (`pi install git:github.com/jaedync/postbox`) also bridges all native Pi Postbox tools and message delivery automatically.
 
 ### Background Reactive Watch (`postbox watch --once`)
@@ -201,21 +209,53 @@ postbox watch \
 
 When the peer replies, `postbox watch` prints the `ask_replied` JSON payload and exits `0`.
 
+## Pattern 4: OpenAI Codex CLI (`plugins/codex/`)
+
+Run the idempotent user-scope installer from a local checkout:
+
+```sh
+./plugins/codex/install.sh
+```
+
+The Codex plugin registers the same 19-tool stdio MCP server with automatic `codex` harness and model detection, plus orchestration rules at [plugins/codex/AGENTS.md](../plugins/codex/AGENTS.md).
+See [plugins/codex/README.md](../plugins/codex/README.md) for manual `config.toml` setup and test commands.
+
+## MCP Thread Listing and Summary Publishing
+
+All three MCP plugins (Claude Code, Antigravity, and Codex) share the same workflow for listing work and publishing compact receipts:
+
+Use `postbox_threads` with `phase: "waiting_agent"` to find work.
+The CLI accepts `postbox threads --phase waiting_agent` and `postbox thread list --phase waiting_agent`.
+
+`postbox_publish` returns the full revision by default.
+Set `summary: true` to get a receipt without the content or warning snippets.
+The CLI equivalent is `postbox publish report.html --json --summary`.
+
+The receipt includes `artifact.id`, `artifact.current_rev`, `artifact.thread_id`, `event_seq`, `warning_count`, and `web_ui_url`.
+For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq` as `since` to `postbox_watch`.
+
 ## Universal CLI Reference (`postbox watch`)
 
 ```text
 postbox watch [OPTIONS]
 
-  --thread <id>          Match thread replies, state changes, and linked form answers
-  --artifact <id>        Match form answers and artifact reviews
-  --ask <id>             Match peer ask replies
-  --peer <name>          Match peer messages and wake deliveries
-  --since <seq>          Replay matching events with seq > <seq>
-  --once                 Print the first matching event and exit 0 immediately
-  --timeout <duration>   Overall timeout (for example: 500ms, 30s, 10m); exits 124 on timeout
-  --exec <cmd>           Run shell command with event JSON on stdin and POSTBOX_EVENT_* env vars
-  --format <fmt>         Output format: json (default), text, or claude-hook
+  --thread <id>                 Match thread replies, state changes, and linked form answers
+  --artifact <id>               Match form answers and artifact reviews
+  --ask <id>                    Match peer ask replies
+  --peer <name>                 Match peer messages and wake deliveries
+  --as-peer <peer>              Caller peer address sent on X-Postbox-Peer (defaults to POSTBOX_PEER)
+  --name <name>                 Caller display name sent on X-Postbox-Name (defaults to POSTBOX_NAME)
+  --since <seq>                 Replay matching events with seq > <seq>
+  --once                        Print the first matching event and exit 0 immediately
+  --timeout <duration>          Overall timeout (for example: 500ms, 30s, 10m); exits 124 on timeout
+  --exec <cmd>                  Run shell command with event JSON on stdin and POSTBOX_EVENT_* plus POSTBOX_{THREAD,ARTIFACT,ASK}_ID env vars
+  --format <fmt>                Output format: json (default), text, or claude-hook
+  --ack                         Send best-effort delivery ack on matched form_answered events with a thread_id (default)
+  --no-ack                      Disable automatic delivery acknowledgement on matched events
+  --nudge-herdr <pane-or-agent> Best-effort Herdr wakeup nudge via herdr agent prompt on each match
 ```
+
+When `--exec <cmd>` runs, `postbox watch` exports `POSTBOX_EVENT_SEQ`, `POSTBOX_EVENT_KIND`, `POSTBOX_EVENT_VIA`, `POSTBOX_EVENT_REASON`, `POSTBOX_THREAD_ID`, `POSTBOX_ARTIFACT_ID`, and `POSTBOX_ASK_ID` (when present on the event).
 
 Exit codes:
 
@@ -225,3 +265,9 @@ Exit codes:
 
 `postbox watch` loops across 25-second `/api/wait` slices and advances its `since` cursor using `last_seq` on each `408` slice boundary.
 This keeps connections reliable behind reverse proxies without polling or losing events between slices.
+
+## See Also
+
+- [API Reference](API.md)
+- [Quickstart](QUICKSTART.md)
+- [Deployment Guide](DEPLOYMENT.md)

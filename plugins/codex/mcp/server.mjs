@@ -458,7 +458,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
       properties: {
         to: { type: "string", description: "Target peer name or `name@machine`." },
         text: { type: "string", description: "Message text." },
-        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        from: { type: "string", description: "Sender peer name (default: session peer address)." },
         thread_id: { type: "string", description: "Optional durable thread ID." },
       },
       required: ["to", "text"],
@@ -474,7 +474,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
       properties: {
         to: { type: "string", description: "Target peer name or `name@machine`." },
         text: { type: "string", description: "Question text." },
-        from: { type: "string", description: "Sender peer name (default: claude-code)." },
+        from: { type: "string", description: "Sender peer name (default: session peer address)." },
         timeout_ms: {
           type: "integer",
           minimum: 100,

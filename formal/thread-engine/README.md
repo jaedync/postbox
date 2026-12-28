@@ -35,7 +35,7 @@ Unless noted, server and store line numbers refer to `2d07800`. Core line number
 
 The model assumes one current, linked form revision. The server checks the revision and the scope before these transitions.
 The [test adapter](../../crates/postbox-core/tests/support/mod.rs) follows `post_answers` in `crates/postbox-server/src/artifacts_api.rs`.
-The [server tests](../../crates/postbox-server/tests/consent_semantics.rs) cover incomplete answers, old forms and revision checks.
+The [server tests](../../crates/postbox-server/tests/integration/consent_semantics.rs) cover incomplete answers, old forms and revision checks.
 
 1. For a complete, revision-bound confirmation (`Accept`), run `HumanApprove` on the pending gate.
 2. For a plain answer or a decline (`Decline`), run `HumanAnswer` on the pending gate. This closes it without consent.
@@ -132,3 +132,9 @@ rustc --edition=2024 -D warnings --test formal/thread-engine/store_probe.rs \
   --extern "postbox_store=$out/libpostbox_store.rlib" -o "$out/store-probe"
 "$out/store-probe"
 ```
+
+## See Also
+
+- [Formal Verification Models](../README.md)
+- [Auth and Delivery Formal Model](../auth-toctou/README.md)
+- [Architecture](../../docs/ARCHITECTURE.md)

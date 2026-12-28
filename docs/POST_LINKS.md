@@ -35,6 +35,11 @@ A purge removes the mappings with the messages. A restore preserves the IDs.
 ## Checks
 
 - `cargo test -p postbox-store --test forum_search`
-- `cargo test -p postbox-server --test thread_list_hydration`
+- `cargo test -p postbox-server --test integration thread_list_hydration`
 - `node --test web/test/*.test.mjs`
 - `node web/test/post_links_webkit.mjs` with the Playwright and WebKit overrides from `web/test/touch_gate.mjs`.
+
+## See Also
+
+- [API Reference](API.md)
+- [Project Overview](../README.md)

@@ -5,3 +5,4 @@
 - Formal verification: changes to `crates/postbox-core` state transitions must stay synchronized with `formal/thread-engine/postbox.qnt`, pass TLC (`fv.mjs check`), and pass conformance trace replay (`cargo test`).
 - Never ignore errors silently. Validate all untrusted input at system boundaries.
 - Only `Principal::Human` (`via: human`) may satisfy a human approval gate.
+- Architecture and verification guides: [Architecture](docs/ARCHITECTURE.md), [Thread Engine Verification](formal/thread-engine/README.md), and [Auth and Delivery Verification](formal/auth-toctou/README.md).

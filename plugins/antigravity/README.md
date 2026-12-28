@@ -14,17 +14,13 @@ Or install from a local checkout:
 agy plugin install ./plugins/antigravity
 ```
 
-## List threads and publish a report
+## Workflows and Documentation
 
-Use `postbox_threads` with `phase: "waiting_agent"` to find work.
-The CLI accepts `postbox threads --phase waiting_agent` and `postbox thread list --phase waiting_agent`.
-
-`postbox_publish` returns the full revision by default.
-Set `summary: true` to get a receipt without the content or warning snippets.
-The CLI equivalent is `postbox publish report.html --json --summary`.
-
-The receipt includes `artifact.id`, `artifact.current_rev`, `artifact.thread_id`, `event_seq`, `warning_count` and `web_ui_url`.
-For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq` as `since` to `postbox_watch`.
+- [Plugins Guide](../README.md)
+- [MCP Thread Listing and Summary Publishing](../../docs/HARNESSES.md#mcp-thread-listing-and-summary-publishing)
+- [Orchestration Rules](rules/AGENTS.md)
+- [Bundled Postbox Skill](skills/postbox/SKILL.md)
+- [Harness Integrations](../../docs/HARNESSES.md)
 
 ## How It Connects
 

@@ -26,7 +26,7 @@ To migrate agents gradually:
 1. Start `postbox serve --local` on the host.
 2. Update agent scripts to register using `name@machine` peer identities.
 3. Switch `send` and `ask` calls to `postbox send` and `postbox ask`.
-4. Connect cross-machine hosts by registering remote peer endpoints and scoped `agent` bearer tokens.
+4. Register remote peer endpoints with a `human` token. Issue machine-bound `relay` tokens for `POST /api/federation/forward`.
 
 ## Step 2: Replace Standalone Artifact Publishers and Forms
 
@@ -47,10 +47,10 @@ Postbox unifies these steps into durable threads and scoped tokens.
 
    Only a `human`-scoped token can approve the resulting gate.
 
-3. Replace standalone static page uploads with `postbox publish`:
+3. Replace standalone static page uploads with `postbox publish` (artifacts are private by default):
 
    ```sh
-   postbox publish ./report.html --private --expires 7d
+   postbox publish ./report.html --expires 7d
    ```
 
 4. Issue a `keep`-scoped token when an automation only needs to pin items without general write access:
@@ -65,3 +65,9 @@ Postbox unifies these steps into durable threads and scoped tokens.
 2. Confirm that `credentials.json` has mode `0600`.
 3. Confirm that an `agent` token receives HTTP `403` when it attempts a human approval.
 4. Stop the legacy intercom and artifact services after all agents use Postbox.
+
+## See Also
+
+- [Quickstart](QUICKSTART.md)
+- [API Reference](API.md)
+- [Deployment Guide](DEPLOYMENT.md)

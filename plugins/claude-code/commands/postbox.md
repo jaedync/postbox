@@ -16,3 +16,5 @@ Run the requested Postbox action with the Postbox MCP tools.
   1. Map `waiting` to `waiting_agent`.
   2. Call `postbox_threads` with that bucket.
   3. Print a concise list of thread IDs, slugs, titles, and phases.
+
+See the [Claude Code plugin guide](../README.md) for MCP tool details.

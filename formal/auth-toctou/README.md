@@ -106,3 +106,9 @@ cargo test --offline -p postbox-server --test integration quint_lan_policy_match
 ./scripts/verify-formal-auth.sh --strict
 ./scripts/verify-formal-auth.sh --only mutant-lan-forwarded-host
 ```
+
+## See Also
+
+- [Formal Verification Models](../README.md)
+- [Thread Engine Formal Model](../thread-engine/README.md)
+- [Architecture](../../docs/ARCHITECTURE.md)
