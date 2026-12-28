@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "d1018ea57183487df4b57fedaf152d3b88232eeb",
+  "syncCommit": "aea668f083ab308c91c76d1909bd22b4638f939b",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "revoke_token, revoke_token_by_secret (:1137-1271), notify_token_revoked"
+      "what": "revoke_token, revoke_token_by_secret (:1138-1272), notify_token_revoked"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -44,15 +44,15 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:23-70), token_cache_generation (:262-264), mint_event_ticket (:542-575), resolve_event_ticket (:577-601)"
+      "what": "TokenAuthCache (:22-70), token_cache_generation (:262-264), mint_event_ticket (:624-655), resolve_event_ticket (:659-679)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:314-323), resolve_auth_or_ticket_async (:427-449)"
+      "what": "on_token_revoked_ids wiring (:317-326), resolve_auth_or_ticket_async (:430-454)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:316-352), check_target_access (:1645-1745), replay_handler (:1753-1886)"
+      "what": "JournalFilter::allows_visibility (:366-422), check_target_access (:1898-2030), replay_handler (:2034-2177)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -122,7 +122,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:347-376 and federation/state.rs:554 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:347-376 and federation/state.rs:636 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -178,7 +178,7 @@
     {
       "name": "mutant-pb-b02-all-stream-leak",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:316-352 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:366-422 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
       "replace": [
         {
           "from": "val filterIsolatesAll = true",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:1775 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2056 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -206,7 +206,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:314-323 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:317-326 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",
@@ -220,7 +220,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:586 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:668 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",
