@@ -1436,15 +1436,9 @@ function dispatch(action) {
     forumReceipts?.clear();
     peerReads.discard();
     readMarkedFor = new Set();
-    if (mountedDetail || dom.mainContent.querySelector('.agent-forum-composer')) {
-      mountedDetail = null;
-      dom.mainContent.replaceChildren();
-    }
+    clearEditors();
   }
-  if (action.type === 'VIEWER_LOADED' && returnDrafts(writer => !viewerChanged(writer, state.viewer)) && mountedDetail) {
-    mountedDetail = null;
-    dom.mainContent.replaceChildren();
-  }
+  if (action.type === 'VIEWER_LOADED' && returnDrafts(writer => !viewerChanged(writer, state.viewer))) clearEditors();
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);
@@ -3939,6 +3933,13 @@ function buildAuditEventNodes(ev) {
 
 // Persistent mounted thread detail controller (surgical in-place patching across SSE bursts)
 let mountedDetail = null;
+
+// The next render builds each editor again from the drafts. Agents and a standalone form have no mountedDetail.
+function clearEditors() {
+  if (!mountedDetail && !dom.mainContent.querySelector('.agent-forum-composer, .standalone-artifact-detail .postbox-form')) return;
+  mountedDetail = null;
+  dom.mainContent.replaceChildren();
+}
 
 // The record holds a full address (principal::name@machine). A reader needs the name.
 const shortAgent = address => String(address).split("::").at(-1).split("@")[0];

@@ -315,6 +315,49 @@ for (const [name, options] of [
     await checkPost(page);
   });
 
+  // The editor can come back before the app knows who signed in.
+  for (const [place, address, editor, editorId] of [
+    ['a standalone form', '#/artifact/form', '.standalone-artifact-detail textarea', 'form'],
+    ['an Agents reply', '#/agents', '.agent-forum-input', 'review-0'],
+  ]) {
+    const openEditor = async page => {
+      const box = page.locator(editor).first();
+      const topic = page.locator(`[data-convo-key*="${editorId}"]`).first();
+      if (address === '#/agents' && await box.count() === 0) await topic.tap();
+      await box.waitFor();
+      return box;
+    };
+
+    scenario(`${place} returns after a sign-in when the profile comes last`, async ({ page, mock, url }) => {
+      await page.goto(url + address);
+      await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+      await (await openEditor(page)).fill('Not sent yet');
+      await endSession(page, '**/api/threads');
+      mock.emitSse('thread_updated', { thread_id: 'review-0', phase: 'inbox' });
+      const password = page.locator('#auth-password-input');
+      await password.waitFor();
+      const profile = Promise.withResolvers();
+      await page.route('**/api/me', async route => { await profile.promise; await route.fallback(); });
+      const asked = page.waitForRequest('**/api/me');
+      await password.fill('test');
+      await page.locator('.auth-submit-btn').tap();
+      await asked;
+      const box = await openEditor(page);
+      assert.equal(await box.inputValue(), '', 'the text waits until the writer is known');
+      profile.resolve();
+      await page.waitForFunction(selector => document.querySelector(selector)?.value === 'Not sent yet', editor);
+    });
+
+    scenario(`${place} is empty for the next person`, async ({ page, mock, url }) => {
+      await page.goto(url + address);
+      await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
+      await (await openEditor(page)).fill('Only for the first person');
+      await page.route('**/api/me', route => route.fulfill({ json: { principal_id: 'second', via: 'human', handle: 'second' } }));
+      mock.emitSse('thread_updated', { thread_id: 'review-0', phase: 'inbox' });
+      await page.waitForFunction(selector => document.querySelector(selector)?.value === '', editor);
+    });
+  }
+
   for (const status of [401, 503]) {
     scenario(`an old form error (${status}) cannot replace a newer post link`, async ({ page, url }) => {
       const delayed = await hold(page, '**/api/artifacts/form/answers', status);
