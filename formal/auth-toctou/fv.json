@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "41c75dc9398e84462524076691df3e0d51f0ab03",
+  "syncCommit": "9219d11abac708a544f1d2b5241bca1771810612",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -40,11 +40,11 @@
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
-      "what": "request_host_matches and verify_cookie_csrf (:97-222), auth_scope_middleware (:254-364), mint_event_ticket PB-FV01 generation check (:367-413), revoke_token (:929-953)"
+      "what": "request_host_matches and verify_cookie_csrf (:97-237), auth_scope_middleware (:269-371), mint_event_ticket PB-FV01 generation check (:374-419), revoke_token (:935-959)"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:22-70), token_cache_generation (:262-264), mint_event_ticket (:624-655), resolve_event_ticket (:659-679)"
+      "what": "TokenAuthCache (:22-97), token_cache_generation (:288-290), mint_event_ticket (:648-684), resolve_event_ticket (:688-708)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -56,7 +56,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
-      "what": "federation_forward (:197-297), enforce_forward_sender (:302-339), relayed_answer_sender (:343-389)"
+      "what": "federation_forward (:211-318), enforce_forward_sender (:323-360), relayed_answer_sender (:364-410)"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -122,7 +122,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:382-411 and federation/state.rs:636 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:383-417 and federation/state.rs:664 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -220,7 +220,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:668 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:697 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",
@@ -262,7 +262,7 @@
     {
       "name": "mutant-pb-b01-cross-machine-relay-spoof",
       "base": "faithful",
-      "mirrors": "PB-B01: federation/forward.rs:302-339 omitting relay bound-machine check (m2 relay spoofing m1)",
+      "mirrors": "PB-B01: federation/forward.rs:323-360 omitting relay bound-machine check (m2 relay spoofing m1)",
       "replace": [
         {
           "from": "val checkRelayMachineBinding = true",
