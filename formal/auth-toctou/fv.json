@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "8869f37ba9a5b824371d1ef3f14a851cdb08abf2",
+  "syncCommit": "80dfc860e4ff0d42bce9f17d482154e32b168faa",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -48,11 +48,11 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:317-326), resolve_auth_or_ticket_async (:430-454)"
+      "what": "on_token_revoked_ids wiring (:319-328), resolve_auth_or_ticket_async (:435-459)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:366-422), check_target_access (:1898-2030), replay_handler (:2034-2177)"
+      "what": "JournalFilter::allows_visibility (:374-430), check_target_access (:2147-2279), replay_handler (:2283-2426)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -178,7 +178,7 @@
     {
       "name": "mutant-pb-b02-all-stream-leak",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:366-422 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:374-430 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
       "replace": [
         {
           "from": "val filterIsolatesAll = true",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2056 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2321 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -206,7 +206,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:317-326 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:319-328 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",

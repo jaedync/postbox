@@ -1,6 +1,6 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `8869f37`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `80dfc86`. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
@@ -48,10 +48,10 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 - TLC checks caller revocation during verification. Rust tests concurrent password writes in `crates/postbox-server/tests/integration/w12c_toctou_fixes.rs`.
 - Rust tests header parsing, CSRF, cookie attributes, database operations from another process and cache updates outside the model.
   The HTTPS scheme check in `password_auth.rs:379-399` applies to cookies, artifacts and viewers.
-  See `artifact_files/policy.rs:44-52`, `artifact_files/serve.rs:438` and `viewer_assets.rs:61-73`.
+  See `artifact_files/policy.rs:44-52`, `artifact_files/serve.rs:453` and `viewer_assets.rs:61-73`.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
 - A replay in the model is a successful page. If the hub cannot read the reply history, it answers 503 without events and without a cursor.
-  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:817-826` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
+  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:974-983` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
   See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [thread model](../thread-engine/) covers consent withdrawal.
 
