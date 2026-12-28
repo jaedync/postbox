@@ -2037,5 +2037,5 @@ test('after an answered request leaves the list, j opens the row that took its p
     return order.indexOf(reduce(s, { type: 'MOVE_SELECTION', delta }).activeThreadId);
   };
   assert.deepEqual([press(0, 1), press(1, 1), press(3, 1)], [1, 2, 2]);
-  assert.deepEqual([press(1, -1), press(3, -1)], [0, 1]);
+  assert.deepEqual([press(1, -1), press(3, -1)], [0, 2]);
 });

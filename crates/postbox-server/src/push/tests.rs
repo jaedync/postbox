@@ -455,6 +455,9 @@ async fn revocation_or_decision_before_worker_runs_cancels_delivery() {
     for revoke in [true, false] {
         let mut f = Fixture::new(StatusCode::CREATED);
         f.enroll().await;
+        // The worker waits for a slot, so the decision comes before the delivery in each run.
+        let slots = Arc::clone(&f.state.push.as_ref().unwrap().slots);
+        let worker_paused = slots.acquire_many(MAX_BATCHES).await.unwrap();
         f.ask().await;
         {
             let mut store = f.state.store.lock().unwrap();
@@ -466,6 +469,7 @@ async fn revocation_or_decision_before_worker_runs_cancels_delivery() {
                 store.apply_command(&f.tid, &Command::HumanApprove { principal: human.clone() }, &human, now_secs()).unwrap();
             }
         }
+        drop(worker_paused);
         f.drain().await;
         assert!(f.sent.try_recv().is_err());
     }

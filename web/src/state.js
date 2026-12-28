@@ -510,7 +510,8 @@ function syncQueueSelection(next, preferActiveId = true) {
       const heldIdx = list.findIndex((t) => t.id === heldId);
       return enforceBulkInvariant({
         ...next,
-        selectedIndex: heldIdx >= 0 ? heldIdx : clampIndex(next.selectedIndex, list.length),
+        // A thread that was the last row keeps its place after the end, so "k" opens the row above it.
+        selectedIndex: heldIdx >= 0 ? heldIdx : clampIndex(next.selectedIndex, list.length + 1),
         activeThreadId: heldId,
       });
     }

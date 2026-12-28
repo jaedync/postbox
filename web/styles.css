@@ -1094,8 +1094,9 @@ th[aria-sort="descending"] .grid-head::after { content: " ↓"; color: var(--acc
 @media (prefers-reduced-motion: no-preference) {
   :is(.btn, .nav-item, .mail-filter-pill, .mobile-tab-btn):active:not(:disabled) { scale: 0.96; transition-duration: 70ms; }
   :is(.choice-item:active, .thread-row-top-wrap:has(> .thread-row-main:active)) { scale: 0.985; transition-duration: 70ms; }
-  /* The pressed control is smaller than the place that a mouse pressed. This keeps the release at its edge inside it. */
-  :is(.btn, .nav-item, .mail-filter-pill, .mobile-tab-btn, .choice-item, .thread-row-main):active:not(:disabled)::before { content: ""; position: absolute; inset: -2.1%; }
+  /* The pressed control is smaller than the place that a mouse pressed. This keeps the release at its edge inside it.
+     It is behind the content, so a link or a box in the control still gets its own press. */
+  :is(.btn, .nav-item, .mail-filter-pill, .mobile-tab-btn, .choice-item, .thread-row-main):active:not(:disabled)::before { content: ""; position: absolute; z-index: -1; inset: -2.1%; }
 }
 .thread-list, .mail-filter-tabs, .sidebar { isolation: isolate; }
 .is-gliding { position: relative; background: transparent !important; box-shadow: none !important; transition: none; }

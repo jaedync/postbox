@@ -107,6 +107,39 @@ test('reduced motion: a choice changes the screen at once', async (t) => {
   assert.equal(await page.locator('.is-gliding').count(), 0);
 });
 
+test('desktop: a press at the edge of a control and a press on what is in it both arrive', async (t) => {
+  const server = await startServer(t, '--mode', 'local');
+  const fields = [{ id: 'go', type: 'choice', label: 'Go ahead?', options: ['Yes', 'No'] }];
+  const made = await server.post('/api/artifacts', { title: 'Release', kind: 'form', create_thread: true, payload: { fields } });
+  const { page } = await freshBrowser(t, server, 'desktop', { path: `/a/${made.artifact.id}` });
+  const no = page.locator('.choice-item').filter({ hasText: 'No' });
+  await no.waitFor();
+  await atRest(page);
+  // The control under the mouse gets smaller during the press. The release must still be on it.
+  const pressEdge = async (control) => {
+    const { x, y, height } = await control.boundingBox();
+    await page.mouse.move(x + 1, y + height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(150);
+    await page.mouse.up();
+  };
+  await pressEdge(no);
+  assert.ok(await no.locator('input').isChecked());
+  // A link or a box in the control gets the press itself, and not the control around it.
+  const box = page.locator('.choice-item').filter({ hasText: 'Yes' }).locator('input');
+  const { x, y, width, height } = await box.boundingBox();
+  await page.mouse.move(x + width / 2, y + height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(150);
+  const under = await page.evaluate(([x, y]) => document.elementFromPoint(x, y).tagName, [x + width / 2, y + height / 2]);
+  await page.mouse.up();
+  assert.equal(under, 'INPUT');
+  assert.ok(await box.isChecked());
+  const submit = page.getByRole('button', { name: 'Submit', exact: true });
+  await pressEdge(submit);
+  await page.locator('.answer-receipt').waitFor();
+});
+
 test('the handle between the panes shows the focus', async (t) => {
   const { page } = await hub(t, 'desktop');
   await rowOf(page, 'First topic').locator('.thread-row-main').click();
