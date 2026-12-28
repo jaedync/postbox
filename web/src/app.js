@@ -3,6 +3,7 @@
 import {
   createApiClient,
   hunkStateFromAction,
+  isTransientError,
   loadStoredToken,
   normalizeArtifact,
   normalizePasswordStatus,
@@ -740,7 +741,8 @@ async function resolveThreadById(tid) {
     }
     return trashedList.find((t) => t.id === tid) || null;
   } catch (err) {
-    if (err?.status === 401) throw err;
+    // Only a session that may not read the Trash answers for it. Any other error says nothing about the thread.
+    if (err?.status !== 403) throw err;
     return null;
   }
 }
@@ -753,7 +755,28 @@ function describeDeepLinkError(kind, err) {
   if (err?.status === 403) {
     return `You do not have permission to view this ${label.toLowerCase()}.`;
   }
+  if (isTransientError(err)) {
+    return `Could not open this ${label.toLowerCase()}. The hub did not answer.`;
+  }
   return err?.message || `Unable to open this ${label.toLowerCase()}.`;
+}
+
+// A lost connection or a hub that restarts does not end a link. The link tries again after these waits, and
+// after each list that loads. Without a live connection it stays, so it opens when the connection is back.
+const LINK_RETRY_MS = [600, 1800];
+let linkTries = { target: null, count: 0 };
+function linkFailed(target, err) {
+  if (!isTransientError(err)) return failDeepLink(describeDeepLinkError(target.kind, err));
+  const count = linkTries.target === target ? linkTries.count : 0;
+  if (count >= LINK_RETRY_MS.length && state.sync.tag === 'Live') {
+    return failDeepLink(describeDeepLinkError(target.kind, err));
+  }
+  pendingDeepLink = target;
+  linkTries = { target, count: count + 1 };
+  if (count >= LINK_RETRY_MS.length) return;
+  window.setTimeout(() => {
+    if (pendingDeepLink === target) void applyPendingDeepLink();
+  }, LINK_RETRY_MS[count]);
 }
 
 async function applyPendingDeepLink() {
@@ -776,7 +799,7 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        failDeepLink(describeDeepLinkError("thread", err));
+        linkFailed(target, err);
         return;
       }
       if (pendingDeepLink !== target) return;
@@ -801,7 +824,7 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        failDeepLink(describeDeepLinkError("artifact", err));
+        linkFailed(target, err);
         return;
       }
       if (pendingDeepLink !== target) return;
@@ -845,7 +868,7 @@ async function applyPendingDeepLink() {
           dispatch({ type: "SYNC_AUTH_REQUIRED" });
           return;
         }
-        failDeepLink(describeDeepLinkError('artifact', err));
+        linkFailed(target, err);
       }
     }
   } finally {
@@ -1017,6 +1040,7 @@ const calm = createCalmController({
   paintingBaseUrl: "/paintings",
   demoMode,
   getToken: loadStoredToken,
+  withSession: api.withSession,
 });
 
 const profilePopover = createProfilePopoverController({
@@ -5720,6 +5744,20 @@ function handleSyncStatusClick() {
 dom.syncBadge.addEventListener("click", handleSyncStatusClick);
 dom.mobileSyncPill?.addEventListener("click", handleSyncStatusClick);
 
+// While this page shows the sign-in screen, another tab can sign in, or the hub can open to the LAN.
+async function resumeSession() {
+  try {
+    await api.getMe();
+  } catch (error) {
+    if (error?.status !== 401) console.warn('Could not check the session.', error?.status || error?.name);
+    return;
+  }
+  if (state.sync.tag !== 'AuthRequired') return;
+  dispatch({ type: 'NOTICE_CLEAR' });
+  reconnectEvents();
+  await refreshThreads();
+}
+
 if (!demoMode) {
   let hiddenAtMs = 0;
   window.addEventListener("offline", () => {
@@ -5728,7 +5766,7 @@ if (!demoMode) {
     dispatch({ type: "SYNC_OFFLINE", error: "Browser offline" });
   });
   window.addEventListener("online", () => {
-    if (state.sync.tag === "AuthRequired") return;
+    if (state.sync.tag === "AuthRequired") return void resumeSession();
     // Some browsers announce the initial network without an offline transition.
     if (state.sync.tag === 'Connecting' || (state.sync.tag === 'Live' && unsubscribeEvents?.checkLiveness?.())) return;
     dispatch({ type: "SYNC_RECONNECTING" });
@@ -5749,7 +5787,7 @@ if (!demoMode) {
     const hiddenForMs = restored ? Infinity : Date.now() - hiddenAtMs;
     hiddenAtMs = 0;
     syncAttention(true);
-    if (state.sync.tag === "AuthRequired") return;
+    if (state.sync.tag === "AuthRequired") return void resumeSession();
     void markOpenedReportRead();
     if (Date.now() - lastResumeMs < RESUME_DEBOUNCE_MS) return;
     lastResumeMs = Date.now();

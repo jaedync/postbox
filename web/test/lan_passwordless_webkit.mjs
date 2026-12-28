@@ -1,69 +1,20 @@
 // Passwordless LAN access and the password lifecycle on real servers, with touch on a phone and a tablet.
 //   cargo build -p postbox-cli && node --test web/test/lan_passwordless_webkit.mjs
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createServer as createHttpServer, request } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { join, resolve } from 'node:path';
-import { after, test } from 'node:test';
-import { loadPlaywright } from './ux_stability_gate.mjs';
-import { cancelledFetch } from './webkit-errors.mjs';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { freshBrowser, signInScreens, startServer } from './lan_hub.mjs';
 
-const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
-const binary = resolve(process.env.POSTBOX_BIN || join(target, 'debug/postbox'));
 const shots = process.env.LAN_SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
 
-const { webkit, devices } = await loadPlaywright();
-const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
-after(() => browser.close());
-
-const profiles = {
-  'iPhone 15': devices['iPhone 15'],
-  'iPad Pro 11': devices['iPad Pro 11'],
-  'iPad Pro 12.9': { ...devices['iPad Pro 11'], viewport: { width: 1024, height: 1366 } },
-};
 const FIRST = 'first-secret-11';
 const SECOND = 'second-secret-22';
-
-/** Starts a server with its own data, no password and one topic that an agent posted. */
-async function startServer(t, ...flags) {
-  const home = mkdtempSync(join(process.env.TMPDIR || target, 'lan-passwordless-'));
-  const data = ['--data-dir', join(home, 'data')];
-  const env = { HOME: home };
-  const boot = spawnSync(binary, [...data, 'token', 'bootstrap', '--principal', 'owner', '--label', 'seed'], { env, encoding: 'utf8' });
-  assert.equal(boot.status, 0, boot.stderr);
-  const socket = createServer().listen(0, '127.0.0.1');
-  await once(socket, 'listening');
-  const addr = `127.0.0.1:${socket.address().port}`;
-  await new Promise((done) => socket.close(done));
-  const child = spawn(binary, [...data, 'serve', '--addr', addr, ...flags], { env, stdio: ['ignore', 'pipe', 'ignore'] });
-  t.after(async () => {
-    child.kill();
-    await once(child, 'exit');
-    rmSync(home, { recursive: true, force: true });
-  });
-  await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
-  const origin = `http://${addr}`;
-  const headersFor = (token) => ({ authorization: `Bearer ${token}`, 'content-type': 'application/json' });
-  // A new password ends every other human token, so an agent writes the topics.
-  const made = await fetch(`${origin}/api/tokens`, {
-    method: 'POST', headers: headersFor(JSON.parse(boot.stdout).token), body: JSON.stringify({ scope: 'agent', label: 'writer', principal_id: 'writer' }),
-  });
-  assert.ok(made.ok, String(made.status));
-  const headers = headersFor((await made.json()).token);
-  const topic = async (title) => {
-    const answer = await fetch(`${origin}/api/threads`, {
-      method: 'POST', headers, body: JSON.stringify({ slug: `topic-${crypto.randomUUID()}`, title, initial_phase: 'inbox', body: title }),
-    });
-    assert.ok(answer.ok, String(answer.status));
-  };
-  await topic('Release gate');
-  return { origin, topic };
-}
 
 // Keep the example origin in WebKit. Only this test server receives the TLS connection.
 async function proxyHub(t, upstream) {
@@ -101,32 +52,7 @@ async function proxyHub(t, upstream) {
   return { origin: `https://${host}`, options: { proxy, ignoreHTTPSErrors: true } };
 }
 
-/** Opens the server in a new browser that has no cookie. The page records each sign-in screen that it draws. */
-async function freshBrowser(t, server, profile, options = {}) {
-  const context = await browser.newContext({ ...profiles[profile], serviceWorkers: 'block', ...options });
-  const page = await context.newPage();
-  page.setDefaultTimeout(12_000);
-  const errors = [];
-  page.on('pageerror', (error) => { if (!cancelledFetch(error)) errors.push(error.message); });
-  const lanSessions = [];
-  page.on('response', (answer) => {
-    if (new URL(answer.url()).pathname === '/api/auth/lan-session') lanSessions.push(answer.status());
-  });
-  t.after(async () => { await context.close(); assert.deepEqual(errors, []); });
-  await page.addInitScript(() => {
-    window.signInScreens = [];
-    const look = () => {
-      const screen = document.querySelector('.auth-gate, #password-input, input[type="password"]');
-      if (screen) window.signInScreens.push(screen.id || screen.className);
-    };
-    new MutationObserver(look).observe(document, { childList: true, subtree: true });
-  });
-  const answer = await page.goto(server.origin);
-  return { page, context, lanSessions, html: await answer.text() };
-}
-
 const inWorkspace = (page) => page.locator('.thread-row').first().waitFor();
-const signInScreens = (page) => page.evaluate(() => window.signInScreens);
 const landingPassword = (page) => page.locator('#password-input');
 const settings = async (page) => {
   // A narrow tablet keeps the sidebar off screen until the reader opens the menu.
@@ -169,7 +95,7 @@ const postStatus = (page, path, body) => page.evaluate(async ([to, json]) => {
   return answer.status;
 }, [path, body]);
 
-for (const profile of Object.keys(profiles)) {
+for (const profile of ['iPhone 15', 'iPad Pro 11', 'iPad Pro 12.9']) {
   const shot = (page, name) => (shots ? page.screenshot({ path: join(shots, `${profile.replaceAll(' ', '-')}-${name}.png`) }) : null);
 
   test(`${profile}: --mode local opens the workspace, and Settings sets, updates and removes the password`, async (t) => {
