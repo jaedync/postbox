@@ -312,7 +312,13 @@ pub fn allow_local_federation() -> bool {
 
 pub(super) fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
+    let is_this_network = o[0] == 0;
     let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_test_net = (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113);
     let is_reserved = o[0] >= 240;
     ip.is_loopback()
         || ip.is_private()
@@ -320,7 +326,11 @@ pub(super) fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || is_this_network
         || is_cgnat
+        || is_ietf_protocol
+        || is_benchmark
+        || is_test_net
         || is_reserved
 }
 
@@ -329,9 +339,45 @@ pub(super) fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_ipv4(v4);
     }
     let s = ip.segments();
+    let is_ipv4_compatible = s[..6] == [0, 0, 0, 0, 0, 0];
+    let is_ipv4_translated = s[..6] == [0, 0, 0, 0, 0xffff, 0];
+    let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    let is_nat64_well_known = s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+    let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    let is_6to4 = s[0] == 0x2002;
     let is_ula = (s[0] & 0xfe00) == 0xfc00;
     let is_link_local = (s[0] & 0xffc0) == 0xfe80;
-    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+    let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ipv4_compatible
+        || is_ipv4_translated
+        || is_discard
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_teredo
+        || is_documentation
+        || is_6to4
+        || is_ula
+        || is_link_local
+        || is_site_local
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim_end_matches('.');
+    clean.eq_ignore_ascii_case("localhost") || clean.parse::<IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 pub(super) fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -453,6 +499,21 @@ pub(super) fn validate_endpoint_with(
         return Err((StatusCode::BAD_REQUEST, "endpoint URL is invalid".into()));
     }
     let (host, port) = parse_endpoint_host_port(trimmed)?;
+    if trimmed.starts_with("http://") {
+        if !allow_local {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "federation endpoints must use https://".into(),
+            ));
+        }
+        if !is_loopback_host(&host) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cleartext http:// federation endpoints are only permitted on loopback targets"
+                    .into(),
+            ));
+        }
+    }
     if !allow_local {
         if is_blocked_hostname(&host) {
             return Err((
@@ -500,7 +561,23 @@ pub(super) async fn ensure_outbound_host_allowed_with(
     endpoint: &str,
     allow_local: bool,
 ) -> Result<Vec<SocketAddr>, (StatusCode, String)> {
+    let is_plain_http = endpoint.starts_with("http://");
     let (host, port) = parse_endpoint_host_port(endpoint)?;
+    if is_plain_http {
+        if !allow_local {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "federation endpoints must use https://".into(),
+            ));
+        }
+        if !is_loopback_host(&host) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "cleartext http:// federation endpoints are only permitted on loopback targets"
+                    .into(),
+            ));
+        }
+    }
     if !allow_local && is_blocked_hostname(&host) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -529,6 +606,12 @@ pub(super) async fn ensure_outbound_host_allowed_with(
         return Err((
             StatusCode::BAD_GATEWAY,
             "remote federation host resolved to zero addresses".into(),
+        ));
+    }
+    if is_plain_http && addrs.iter().any(|addr| !is_loopback_ip(addr.ip())) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cleartext http:// federation endpoints are only permitted on loopback targets".into(),
         ));
     }
     if !allow_local {

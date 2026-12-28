@@ -1,13 +1,16 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use postbox_core::{Principal, SubMode, Target, ThreadState};
+use postbox_store::Store;
 use uuid::Uuid;
 
 use crate::{now_secs, AppState, HubEvent};
 
+use super::http_client::{HEADER_FORWARD_NONCE, HEADER_FORWARD_TIMESTAMP};
 use super::peers::{deliver_local_message, enqueue_local_message};
 use super::relay::{ask_target, lookup_remote_target, recorded_ask};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
@@ -17,12 +20,188 @@ use super::validation::{
     validate_endpoint_with, validate_identifier, validate_text_body, ForwardCaller,
 };
 
+const MAX_FORWARD_CLOCK_SKEW_SECS: u64 = 300;
+const FORWARD_REPLAY_TTL_SECS: u64 = 600;
+const MAX_FORWARD_REPLAY_ENTRIES: usize = 8192;
+const MAX_FORWARD_NONCE_LEN: usize = 128;
+
+struct ReplayEntry {
+    store_alive: Weak<Mutex<Store>>,
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct ForwardReplayCache {
+    entries: HashMap<(usize, String, String), ReplayEntry>,
+}
+
+impl ForwardReplayCache {
+    fn sweep(&mut self, now: u64) {
+        self.entries
+            .retain(|_, entry| entry.store_alive.strong_count() > 0 && entry.expires_at > now);
+    }
+
+    fn claim(
+        &mut self,
+        state: &AppState,
+        caller_key: &str,
+        tokens: &[(&str, &'static str)],
+        now: u64,
+    ) -> Result<(), (StatusCode, String)> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.sweep(now);
+        let store_ptr = Arc::as_ptr(&state.store) as usize;
+        for (token, conflict_msg) in tokens {
+            let key = (store_ptr, caller_key.to_string(), (*token).to_string());
+            if let Some(existing) = self.entries.get(&key)
+                && existing.store_alive.strong_count() > 0
+                && existing.expires_at > now
+            {
+                return Err((StatusCode::CONFLICT, (*conflict_msg).to_string()));
+            }
+        }
+        while self.entries.len().saturating_add(tokens.len()) > MAX_FORWARD_REPLAY_ENTRIES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        let expires_at = now.saturating_add(FORWARD_REPLAY_TTL_SECS);
+        let weak = Arc::downgrade(&state.store);
+        for (token, _) in tokens {
+            let key = (store_ptr, caller_key.to_string(), (*token).to_string());
+            self.entries.insert(
+                key,
+                ReplayEntry {
+                    store_alive: weak.clone(),
+                    expires_at,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn replay_cache() -> &'static Mutex<ForwardReplayCache> {
+    static CACHE: OnceLock<Mutex<ForwardReplayCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ForwardReplayCache::default()))
+}
+
+fn single_header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, (StatusCode, String)> {
+    let mut vals = headers.get_all(name).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("duplicate `{name}` header"),
+        ));
+    }
+    let s = first.to_str().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid `{name}` header"),
+        )
+    })?;
+    Ok(Some(s.trim()))
+}
+
+fn validate_replay_headers(
+    headers: &HeaderMap,
+    now: u64,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let ts_raw = single_header_str(headers, HEADER_FORWARD_TIMESTAMP)?;
+    let nonce_raw = single_header_str(headers, HEADER_FORWARD_NONCE)?;
+
+    if let Some(raw) = ts_raw {
+        let ts = raw.parse::<u64>().map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid X-Postbox-Timestamp header".into(),
+            )
+        })?;
+        if now.abs_diff(ts) > MAX_FORWARD_CLOCK_SKEW_SECS {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "federation timestamp outside allowed replay window".into(),
+            ));
+        }
+    }
+
+    if let Some(nonce) = nonce_raw {
+        if ts_raw.is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "X-Postbox-Nonce requires X-Postbox-Timestamp".into(),
+            ));
+        }
+        if nonce.is_empty()
+            || nonce.len() > MAX_FORWARD_NONCE_LEN
+            || !nonce.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid X-Postbox-Nonce header".into(),
+            ));
+        }
+        return Ok(Some(nonce.to_string()));
+    }
+    Ok(None)
+}
+
+fn caller_replay_key(caller: &ForwardCaller) -> String {
+    match caller {
+        ForwardCaller::Human(id) => format!("human:{id}"),
+        ForwardCaller::Relay { machine } => format!("relay:{machine}"),
+    }
+}
+
+fn record_replay_tokens(
+    state: &AppState,
+    caller: &ForwardCaller,
+    nonce: Option<&str>,
+    peer_send_corr: Option<&str>,
+    now: u64,
+) -> Result<(), (StatusCode, String)> {
+    let mut keys: Vec<(String, &'static str)> = Vec::new();
+    if let Some(n) = nonce {
+        keys.push((format!("nonce:{n}"), "replayed federation request nonce"));
+    }
+    if let Some(corr) = peer_send_corr.map(str::trim).filter(|c| !c.is_empty()) {
+        keys.push((
+            format!("send:{corr}"),
+            "replayed peer_send correlation_id",
+        ));
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<(&str, &'static str)> = keys.iter().map(|(k, m)| (k.as_str(), *m)).collect();
+    let mut cache = replay_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.claim(state, &caller_replay_key(caller), &refs, now)
+}
+
 pub(super) async fn federation_forward(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(envelope): Json<ForwardEnvelope>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let caller = require_federation_forward_caller(&state, &headers)?;
+    let now = now_secs();
+    let replay_nonce = validate_replay_headers(&headers, now)?;
     if let ForwardEnvelope::PeerSend { from, .. } | ForwardEnvelope::PeerAsk { from, .. } = &envelope {
         enforce_forward_sender(&state, &caller, from)?;
     }
@@ -33,7 +212,17 @@ pub(super) async fn federation_forward(
             to,
             text,
             thread_id,
-        } => forward_peer_send(&state, correlation_id, from, to, text, thread_id).await,
+        } => {
+            validate_text_body(&text, "text")?;
+            record_replay_tokens(
+                &state,
+                &caller,
+                replay_nonce.as_deref(),
+                Some(&correlation_id),
+                now,
+            )?;
+            forward_peer_send(&state, correlation_id, from, to, text, thread_id).await
+        }
         ForwardEnvelope::PeerAsk {
             correlation_id,
             from,
@@ -46,6 +235,7 @@ pub(super) async fn federation_forward(
                 ForwardCaller::Relay { machine } => Some(machine.as_str()),
                 ForwardCaller::Human(_) => None,
             };
+            record_replay_tokens(&state, &caller, replay_nonce.as_deref(), None, now)?;
             forward_peer_ask(
                 &state,
                 relay_machine,
@@ -64,6 +254,7 @@ pub(super) async fn federation_forward(
             text,
         } => {
             let from = relayed_answer_sender(&state, &caller, &correlation_id, from)?;
+            record_replay_tokens(&state, &caller, replay_nonce.as_deref(), None, now)?;
             forward_peer_reply(&state, correlation_id, from, text).await
         }
         ForwardEnvelope::ThreadHandoff {
@@ -90,6 +281,7 @@ pub(super) async fn federation_forward(
                     }
                 }
             };
+            record_replay_tokens(&state, &caller, replay_nonce.as_deref(), None, now)?;
             forward_thread_handoff(
                 &state,
                 &principal,

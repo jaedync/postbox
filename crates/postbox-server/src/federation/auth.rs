@@ -94,32 +94,51 @@ fn extract_url_authority(raw: &str) -> Option<&str> {
     Some(authority)
 }
 
-fn request_host_matches(headers: &HeaderMap, candidate_authority: &str, trusted_https: bool) -> bool {
-    let host_matches = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(|h| {
-            // Browsers omit :443 from HTTPS origins. Compare the original Host, not a proxy alias.
-            if trusted_https {
-                h.strip_suffix(":443").unwrap_or(h).eq_ignore_ascii_case(
-                    candidate_authority.strip_suffix(":443").unwrap_or(candidate_authority),
-                )
-            } else {
-                h.eq_ignore_ascii_case(candidate_authority)
-            }
-        });
+fn request_host_matches(
+    headers: &HeaderMap,
+    candidate_authority: &str,
+    trusted_https: bool,
+    trust_proxy: bool,
+) -> bool {
+    let mut hosts = headers.get_all(axum::http::header::HOST).iter();
+    let host_matches = match (hosts.next(), hosts.next()) {
+        (Some(single), None) => single
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                // Browsers omit :443 from HTTPS origins. Compare the original Host, not a proxy alias.
+                if trusted_https {
+                    h.strip_suffix(":443").unwrap_or(h).eq_ignore_ascii_case(
+                        candidate_authority
+                            .strip_suffix(":443")
+                            .unwrap_or(candidate_authority),
+                    )
+                } else {
+                    h.eq_ignore_ascii_case(candidate_authority)
+                }
+            }),
+        (Some(_), Some(_)) => return false,
+        (None, _) => None,
+    };
     if trusted_https {
         return host_matches == Some(true);
     }
     if host_matches == Some(true) {
         return true;
     }
+    if !trust_proxy {
+        return false;
+    }
     let forwarded_matches = headers
-        .get("x-forwarded-host")
+        .get_all("x-forwarded-host")
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+        .and_then(|raw| raw.rsplit(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|h| h.eq_ignore_ascii_case(candidate_authority));
     forwarded_matches == Some(true)
 }
@@ -130,12 +149,13 @@ pub(crate) fn verify_cookie_csrf(
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
 ) -> Result<(), (StatusCode, String)> {
-    let trusted_https = state.passwordless_lan
-        && crate::lan_access::peer_ip(extensions).is_some_and(|ip| state.lan_policy.trusts(ip))
-        && crate::password_auth::forwarded_proto_is_https(headers);
+    let peer_ip = crate::lan_access::peer_ip(extensions);
+    let trust_proxy = crate::password_auth::should_trust_proxy_headers(peer_ip)
+        || peer_ip.is_some_and(|ip| state.lan_policy.trusts(ip));
+    let trusted_https = crate::password_auth::forwarded_https(state, headers, peer_ip);
     let matches_origin = |url: &str, authority: &str| {
         (!trusted_https || url.trim().starts_with("https://"))
-            && request_host_matches(headers, authority, trusted_https)
+            && request_host_matches(headers, authority, trusted_https, trust_proxy)
     };
     let mut saw_same_origin_proof = false;
 
@@ -244,6 +264,14 @@ pub async fn auth_scope_middleware(
 
     let is_public_auth_route = is_public_auth_route(&method, &path);
 
+    // Evict expired cached tokens before resolution so bounded session lifetimes take effect immediately.
+    if let Ok(Some(raw_tok)) = super::state::extract_credential_token(req.headers())
+        && let Some(cached) = state.federation.token_cache().get(&raw_tok)
+        && cached.expires_at.is_some_and(|exp| now_secs() >= exp)
+    {
+        state.federation.token_cache().invalidate_all();
+    }
+
     let auth = if is_event_stream_route(&method, &path) {
         let ticket = extract_query_param(req.uri().query(), "ticket");
         state
@@ -344,6 +372,12 @@ pub(super) async fn mint_event_ticket(
     // PB-FV01: Snapshot token_cache generation before resolving the token and verify it under
     // `event_tickets.lock()`. Retry once in case an unrelated token was revoked concurrently;
     // a revoked caller fails `resolve_token` with 401 on retry.
+    if let Ok(Some(raw_tok)) = super::state::extract_credential_token(&headers)
+        && let Some(cached) = state.federation.token_cache().get(&raw_tok)
+        && cached.expires_at.is_some_and(|exp| now_secs() >= exp)
+    {
+        state.federation.token_cache().invalidate_all();
+    }
     for attempt in 0..2 {
         let gen_before = state.federation.token_cache_generation();
         let tok = state
@@ -426,6 +460,8 @@ pub(super) struct CreateTokenBody {
     label: String,
     #[serde(default)]
     principal_id: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
 }
 
 /// Grace window after approval so a client polling near pending expiry can collect its one-time token.
@@ -827,7 +863,14 @@ pub(super) async fn create_token(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| format!("{}-{}", body.scope, label));
+    if matches!(body.expires_in, Some(0)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expires_in must be at least 1 second".into(),
+        ));
+    }
     let now = now_secs();
+    let expires_at = body.expires_in.map(|ttl| now.saturating_add(ttl));
 
     let (rec, plaintext) = {
         let mut store = state
@@ -835,21 +878,29 @@ pub(super) async fn create_token(
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         store
-            .issue_scoped_token(&body.scope.to_string(), &principal_id, &label, now)
+            .issue_scoped_token_with_expiry(
+                &body.scope.to_string(),
+                &principal_id,
+                &label,
+                now,
+                expires_at,
+            )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
 
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "id": rec.id,
-            "token": plaintext,
-            "scope": body.scope,
-            "principal_id": rec.principal_id,
-            "label": rec.label,
-            "created_at": rec.created_at,
-        })),
-    ))
+    let mut payload = serde_json::json!({
+        "id": rec.id,
+        "token": plaintext,
+        "scope": body.scope,
+        "principal_id": rec.principal_id,
+        "label": rec.label,
+        "created_at": rec.created_at,
+    });
+    if let Some(exp) = rec.expires_at {
+        payload["expires_at"] = serde_json::json!(exp);
+    }
+
+    Ok((StatusCode::CREATED, Json(payload)))
 }
 
 pub(super) async fn list_tokens(
