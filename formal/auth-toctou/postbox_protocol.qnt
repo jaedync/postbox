@@ -7,7 +7,7 @@ module postbox_protocol {
   // Bounds (named constants at top).
   pure val HUB_MODE = true
   pure val HUB_LAN_OPT_IN = false
-  pure val LAN_PASSWORDLESS = not(HUB_MODE) or HUB_LAN_OPT_IN  // postbox-cli/src/main.rs:431-440
+  pure val LAN_PASSWORDLESS = not(HUB_MODE) or HUB_LAN_OPT_IN  // postbox-cli/src/main.rs:432-441
   pure val MAX_TICKETS = 2
   pure val MAX_LOGIN_OPS = 1
   pure val MAX_REPLAY_OPS = 2

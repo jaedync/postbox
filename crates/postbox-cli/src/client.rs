@@ -259,6 +259,10 @@ pub fn precreate_private_file(path: &Path) -> std::io::Result<()> {
 
 /// Enforce `0600` permissions on `db_path` and its SQLite `-wal` and `-shm` sidecar files on Unix
 /// using `O_NOFOLLOW` and `fchmod`, refusing symlinks and non-regular files.
+///
+/// Call ONLY before opening SQLite on `db_path` in the current process: on POSIX/Linux, closing
+/// any file descriptor on an inode releases all `fcntl` WAL locks held by the current process on
+/// that inode. Once SQLite is open, call [`enforce_private_open_sqlite_permissions`] instead.
 pub fn enforce_private_sqlite_permissions(db_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -294,6 +298,122 @@ pub fn enforce_private_sqlite_permissions(db_path: &Path) -> std::io::Result<()>
             }
             if (meta.permissions().mode() & 0o077) != 0 {
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+    Ok(())
+}
+
+/// Enforce `0600` permissions on an open SQLite database and its `-wal`/`-shm` sidecars without
+/// opening or closing any SQLite file descriptor.
+///
+/// On POSIX/Linux, opening and closing any descriptor to an open SQLite `.db`, `-wal`, or `-shm`
+/// inode drops every `fcntl` lock held by the current process on that inode. Instead, this pins
+/// the parent directory via `O_DIRECTORY | O_NOFOLLOW`, verifies it is not group- or
+/// world-writable, inspects each file with `fstatat(..., AT_SYMLINK_NOFOLLOW)`, and tightens
+/// looser permissions with `fchmodat(dirfd, name, 0o600, 0)`.
+pub fn enforce_private_open_sqlite_permissions(db_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+        let parent_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base_name = db_path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("database path {} has no file name", db_path.display()),
+            )
+        })?;
+
+        let dir_fd = rustix::fs::open(
+            parent_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink data directory {}", parent_dir.display()),
+            ),
+            rustix::io::Errno::NOTDIR
+                if std::fs::symlink_metadata(parent_dir)
+                    .is_ok_and(|m| m.file_type().is_symlink()) =>
+            {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink data directory {}", parent_dir.display()),
+                )
+            }
+            other => std::io::Error::from(other),
+        })?;
+        let dir_stat = rustix::fs::fstat(&dir_fd).map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a directory", parent_dir.display()),
+            ));
+        }
+        let dir_mode = Mode::from_raw_mode(dir_stat.st_mode);
+        if dir_mode.intersects(Mode::WGRP | Mode::WOTH) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing open SQLite chmod in group- or world-writable directory {}",
+                    parent_dir.display()
+                ),
+            ));
+        }
+
+        let private_file_mode = Mode::RUSR | Mode::WUSR;
+        let non_owner_bits = Mode::RWXG | Mode::RWXO;
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut entry_name = base_name.to_os_string();
+            entry_name.push(suffix);
+            let candidate = parent_dir.join(&entry_name);
+
+            let st = match rustix::fs::statat(&dir_fd, &entry_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => return Err(std::io::Error::from(e)),
+            };
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile => {}
+                FileType::Symlink => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink database path {}", candidate.display()),
+                    ));
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing non-regular database path {}", candidate.display()),
+                    ));
+                }
+            }
+            if Mode::from_raw_mode(st.st_mode).intersects(non_owner_bits) {
+                // Linux fchmodat(2) rejects AT_SYMLINK_NOFOLLOW with ENOTSUP, and opening the
+                // target fd for fchmod(2) would drop POSIX fcntl WAL locks on close(2). The
+                // parent directory is pinned via O_NOFOLLOW and not group/world-writable, and the
+                // entry was verified as a RegularFile above via AT_SYMLINK_NOFOLLOW.
+                match rustix::fs::chmodat(
+                    &dir_fd,
+                    &entry_name,
+                    private_file_mode,
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => {}
+                    Err(rustix::io::Errno::NOENT) if !suffix.is_empty() => continue,
+                    Err(e) => return Err(std::io::Error::from(e)),
+                }
             }
         }
     }
@@ -778,6 +898,163 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
             0o644
+        );
+
+        let open_db_err =
+            enforce_private_open_sqlite_permissions(&db_dir.join("postbox.db")).unwrap_err();
+        assert_eq!(open_db_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let sym_parent_err =
+            enforce_private_open_sqlite_permissions(&sym_dir.join("postbox.db")).unwrap_err();
+        assert_eq!(sym_parent_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let writable_dir = root.path().join("group-writable-dir");
+        std::fs::create_dir_all(&writable_dir).unwrap();
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let writable_err =
+            enforce_private_open_sqlite_permissions(&writable_dir.join("postbox.db")).unwrap_err();
+        assert_eq!(writable_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_open_sqlite_permissions_preserve_wal_fcntl_locks_across_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_DB_ENV: &str = "POSTBOX_TEST_WAL_LOCK_CHILD_DB";
+        const CHILD_MODE_ENV: &str = "POSTBOX_TEST_WAL_LOCK_CHILD_MODE";
+        if let Some(child_db) = std::env::var_os(CHILD_DB_ENV) {
+            let mode = std::env::var(CHILD_MODE_ENV).unwrap_or_else(|_| "write".to_string());
+            let mut child_store =
+                postbox_store::Store::open(Path::new(&child_db), postbox_core::Config::default())
+                    .expect("child process open store");
+            if mode == "write" {
+                child_store
+                    .create_thread(
+                        "child-thread",
+                        "Child Thread",
+                        postbox_store::Store::target_any(),
+                        [],
+                        2,
+                    )
+                    .expect("child process write");
+                let _ = child_store.list_threads(None).expect("child process read");
+            } else {
+                let threads = child_store
+                    .list_threads(None)
+                    .expect("verify child process read");
+                assert_eq!(
+                    threads.len(),
+                    3,
+                    "external process must see parent write (not lost in unlinked orphan -wal); saw {} threads",
+                    threads.len()
+                );
+            }
+            drop(child_store);
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let db_dir = root.path().join("wal-lock-data");
+        ensure_private_dir(&db_dir).unwrap();
+        let db_path = db_dir.join("postbox.db");
+        precreate_private_file(&db_path).unwrap();
+        enforce_private_sqlite_permissions(&db_path).unwrap();
+
+        let mut store =
+            postbox_store::Store::open(&db_path, postbox_core::Config::default()).unwrap();
+        let read_store =
+            postbox_store::Store::open_read_only(&db_path, postbox_core::Config::default())
+                .unwrap();
+        store
+            .create_thread(
+                "parent-initial",
+                "Parent Initial",
+                postbox_store::Store::target_any(),
+                [],
+                1,
+            )
+            .unwrap();
+
+        let wal_path = db_dir.join("postbox.db-wal");
+        let shm_path = db_dir.join("postbox.db-shm");
+        assert!(wal_path.exists(), "expected -wal sidecar after WAL write");
+        assert!(shm_path.exists(), "expected -shm sidecar after WAL write");
+
+        // Simulate sidecars created under umask 0022 so the permission-tightening path executes.
+        std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Post-open tightening must never open/close the SQLite inodes or drop WAL fcntl locks.
+        enforce_private_open_sqlite_permissions(&db_path).unwrap();
+
+        for p in [&db_path, &wal_path, &shm_path] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be 0600, got {mode:04o}", p.display());
+        }
+
+        // Separate OS process opens, writes, reads, and closes the same SQLite database.
+        let child_out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_DB_ENV, &db_path)
+            .env(CHILD_MODE_ENV, "write")
+            .args([
+                "--exact",
+                "client::tests::post_open_sqlite_permissions_preserve_wal_fcntl_locks_across_child_process",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child sqlite process");
+        assert!(
+            child_out.status.success(),
+            "child sqlite process failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&child_out.stdout),
+            String::from_utf8_lossy(&child_out.stderr)
+        );
+
+        // Read-only connection reads, writer writes, then read-only connection reads again.
+        // When POSIX fcntl locks were dropped, child close unlinked -wal/-shm, parent writes to
+        // an unlinked orphan -wal, and the read-only connection fails with SQLITE_IOERR.
+        let _ = read_store
+            .list_threads(None)
+            .expect("read-only store query before parent write failed");
+        store
+            .create_thread(
+                "parent-after-child",
+                "Parent After Child",
+                postbox_store::Store::target_any(),
+                [],
+                3,
+            )
+            .expect("parent write after child process close must not fail with SQLITE_IOERR");
+        let ro_threads = read_store
+            .list_threads(None)
+            .expect("read-only store query after parent write must not fail with SQLITE_IOERR");
+        assert_eq!(ro_threads.len(), 3, "expected all 3 threads from read-only store");
+        assert!(
+            wal_path.exists() && shm_path.exists(),
+            "child process close must not unlink -wal/-shm while parent holds WAL locks"
+        );
+
+        // Verify a fresh external process also sees the parent's post-child write.
+        let verify_out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_DB_ENV, &db_path)
+            .env(CHILD_MODE_ENV, "verify")
+            .args([
+                "--exact",
+                "client::tests::post_open_sqlite_permissions_preserve_wal_fcntl_locks_across_child_process",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn verify child sqlite process");
+        assert!(
+            verify_out.status.success(),
+            "verify child sqlite process failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&verify_out.stdout),
+            String::from_utf8_lossy(&verify_out.stderr)
         );
     }
 

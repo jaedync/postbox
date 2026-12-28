@@ -21,8 +21,9 @@ use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppStat
 use postbox_store::Store;
 
 use crate::client::{
-    api_json, enforce_private_sqlite_permissions, ensure_private_dir, parse_duration_secs,
-    precreate_private_file, resolve_server, resolve_token, save_credentials, url_encode,
+    api_json, enforce_private_open_sqlite_permissions, enforce_private_sqlite_permissions,
+    ensure_private_dir, parse_duration_secs, precreate_private_file, resolve_server,
+    resolve_token, save_credentials, url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
 use crate::password::{PasswordCmd, run_password_cmd};
@@ -701,7 +702,7 @@ async fn run_serve(
     precreate_private_file(&db_path)?;
     enforce_private_sqlite_permissions(&db_path)?;
     let store = Store::open(&db_path, Config::default())?;
-    enforce_private_sqlite_permissions(&db_path)?;
+    enforce_private_open_sqlite_permissions(&db_path)?;
     let paintings_dir = std::env::var_os("POSTBOX_PAINTINGS_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -712,7 +713,7 @@ async fn run_serve(
     };
     let state =
         AppState::new_with_lan_policy(store, server_mode, Some(paintings_dir), passwordless_lan, policy);
-    enforce_private_sqlite_permissions(&db_path)?;
+    enforce_private_open_sqlite_permissions(&db_path)?;
 
     postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);
@@ -957,7 +958,7 @@ async fn run_token_cmd(
             precreate_private_file(&db_path)?;
             enforce_private_sqlite_permissions(&db_path)?;
             let mut store = Store::open(&db_path, Config::default())?;
-            enforce_private_sqlite_permissions(&db_path)?;
+            enforce_private_open_sqlite_permissions(&db_path)?;
             let (meta, raw_token) = match scope {
                 BootstrapScope::Human => {
                     let principal_id = principal
@@ -982,7 +983,7 @@ async fn run_token_cmd(
                     store.issue_scoped_token("agent", principal_id, label, now_secs())?
                 }
             };
-            enforce_private_sqlite_permissions(&db_path)?;
+            enforce_private_open_sqlite_permissions(&db_path)?;
             print_json(&serde_json::json!({
                 "id": meta.id,
                 "token": raw_token,
