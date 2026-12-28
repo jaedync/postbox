@@ -24,7 +24,7 @@
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
-      "what": "Resolve server mode and LAN policy at startup (:422-450)"
+      "what": "Resolve server mode and LAN policy at startup (:423-451)"
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",
