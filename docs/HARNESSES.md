@@ -56,7 +56,8 @@ pi install git:github.com/jaedync/postbox
 
 Pi starts its stream at the registration cursor. With an explicit `since` value, Pi replays earlier matches in sequence before newer live replies.
 Each subscription has its own cursor. Overlapping subscriptions receive the same event, but Pi sends one message and one acknowledgment.
-The watcher emits `replay_error` if it cannot recover the history. Check the inbox for the original replies.
+If the hub cannot give the history for a moment, Pi keeps the newer replies, tries again and emits `replay_error` once.
+The watcher also emits `replay_error` when the history is lost or refused. Check the inbox for the original replies.
 
 ### Zero-Config Credential Resolution
 

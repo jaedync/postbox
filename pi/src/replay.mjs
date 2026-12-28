@@ -93,9 +93,28 @@ export function transitionReplay(state, event) {
   return { state, ready: [] };
 }
 
-// Read until the first overlap, not indefinitely. A transient failure must
-// not let a newer live event consume the subscription while retrying.
-export async function readReplayPage(url, token, signal, backoff) {
+class UnreadableReplay extends Error {}
+
+/** retry: the hub still has the history. limited: try a few times. final: no history will come. */
+function replayFailure(err, status) {
+  if (err instanceof UnreadableReplay) return "limited";
+  const refused = typeof status === "number" && status >= 400 && status < 500 && ![408, 429].includes(status);
+  return refused ? "final" : "retry";
+}
+
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch (err) {
+    if (err instanceof SyntaxError) throw new UnreadableReplay("Invalid replay response");
+    throw err;
+  }
+}
+
+// Read until the first overlap, not indefinitely. A transient failure must not let a newer live
+// event consume the subscription, so an outage lasts until the page comes or the caller aborts.
+// onOutage reports it once.
+export async function readReplayPage(url, token, signal, backoff, onOutage) {
   const headers = { Accept: "application/json" };
   if (token) headers.Authorization = "Bearer " + token;
   for (let attempt = 1; ; attempt++) {
@@ -112,7 +131,7 @@ export async function readReplayPage(url, token, signal, backoff) {
           err.status = 404;
           throw err;
         }
-        const result = await response.json();
+        const result = await readJson(response);
         if (response.status === 408 && result?.timeout === true && Number.isSafeInteger(result.last_seq) && result.last_seq >= 0) {
           return result;
         }
@@ -129,17 +148,16 @@ export async function readReplayPage(url, token, signal, backoff) {
         if (response.status === 200 && result?.matched === true && Number.isSafeInteger(result.event?.seq) && result.event.seq > 0) {
           return result;
         }
-        throw new Error("Invalid replay response");
+        throw new UnreadableReplay("Invalid replay response");
       }
       await response.body?.cancel();
       const err = new Error("Replay HTTP " + response.status);
       err.status = response.status;
       throw err;
     } catch (err) {
-      const status = err?.status ?? response?.status;
-      const permanent = typeof status === "number" && status >= 400 && status < 500 &&
-        ![408, 429].includes(status);
-      if (signal.aborted || permanent || attempt >= MAX_ATTEMPTS) throw err;
+      const failure = replayFailure(err, err?.status ?? response?.status);
+      if (signal.aborted || failure === "final" || (failure === "limited" && attempt >= MAX_ATTEMPTS)) throw err;
+      if (attempt === MAX_ATTEMPTS) onOutage(err);
       await delay(computeBackoffDelay(attempt, backoff), undefined, { signal });
     }
   }

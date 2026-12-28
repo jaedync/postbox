@@ -64,7 +64,7 @@ class StdioMcpClient {
 
 test("PB-W03: postbox_ask_human validates thread_id, artifactId, threadId, and eventSeq before watch_command", async (t) => {
   let serverPayload = {
-    artifact: { id: "01950000-0000-7000-8000-000000000001" },
+    artifact: { id: "01950000-0000-7000-8000-000000000001", thread_id: "01950000-0000-7000-8000-000000000002" },
     thread_id: "01950000-0000-7000-8000-000000000002",
     event_seq: 7,
   };
@@ -83,6 +83,11 @@ test("PB-W03: postbox_ask_human validates thread_id, artifactId, threadId, and e
     if (req.url === "/api/artifacts" && req.method === "POST") {
       res.statusCode = 201;
       res.end(JSON.stringify(serverPayload));
+      return;
+    }
+    if (req.url.endsWith("/command")) {
+      // The owner can answer between the publication (7) and the request (12).
+      res.end(JSON.stringify({ ok: true, event_seq: 12 }));
       return;
     }
     res.end(JSON.stringify({ ok: true }));

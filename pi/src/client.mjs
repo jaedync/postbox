@@ -1089,7 +1089,8 @@ export class PostboxWatcher extends EventEmitter {
       const url = new URL((useBatched ? "/api/events/replay?" : "/api/wait?") + params, this.#baseUrl);
       let result;
       try {
-        result = await readReplayPage(url, this.#token, signal, this.#backoff);
+        result = await readReplayPage(url, this.#token, signal, this.#backoff,
+          (err) => this.emit("replay_error", err, entry.id));
       } catch (err) {
         if (signal.aborted) return;
         if (useBatched && (err?.status === 404 || err?.status === 405)) {

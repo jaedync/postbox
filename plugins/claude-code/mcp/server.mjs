@@ -1476,7 +1476,9 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           });
           if (asked.data?.event_seq !== undefined) {
             if (Number.isSafeInteger(asked.data.event_seq) && asked.data.event_seq >= 0) {
-              eventSeq = Math.max(eventSeq, asked.data.event_seq);
+              // The owner can answer the form before this request opens, so a watch on the
+              // form keeps the cursor of its publication.
+              if (!artifactId) eventSeq = Math.max(eventSeq, asked.data.event_seq);
             } else {
               eventSeqValid = false;
             }

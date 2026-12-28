@@ -529,6 +529,17 @@ function wrapTool(def, client, handler) {
  */
 export function createPostboxTools(client, options = {}) {
   const directory = options.directory ?? null;
+  // The owner can answer a form before the agent watches it. The first watch on an artifact
+  // starts at its publication, so that answer still arrives. Later watches start at the present.
+  const publishedAt = new Map();
+  const notePublication = (result) => {
+    if (result?.artifact?.id && Number.isSafeInteger(result.event_seq)) publishedAt.set(result.artifact.id, result.event_seq);
+  };
+  const takePublication = (artifactId) => {
+    const seq = publishedAt.get(artifactId) ?? null;
+    publishedAt.delete(artifactId);
+    return seq;
+  };
   const definitions = [
     wrapTool(
       {
@@ -830,7 +841,8 @@ export function createPostboxTools(client, options = {}) {
         const outcome = await client.sendCommand(p.thread_id, { action: "ask_human" });
         let subscription = null;
         if (p.subscribe && typeof options.subscribeReply === "function") {
-          const since = typeof outcome?.event_seq === "number" ? outcome.event_seq : null;
+          const asked = typeof outcome?.event_seq === "number" ? outcome.event_seq : null;
+          const since = (p.artifact_id ? takePublication(p.artifact_id) : null) ?? asked;
           const target = p.artifact_id
             ? { kind: "artifact", artifact_id: p.artifact_id }
             : { kind: "human_thread", thread_id: p.thread_id };
@@ -882,7 +894,7 @@ export function createPostboxTools(client, options = {}) {
               : { kind: "peer", peer: p.peer };
         const subscription = subscriptionSummary(options.subscribeReply({
           target,
-          since: p.since ?? null,
+          since: p.since ?? (target.kind === "artifact" ? takePublication(p.artifact_id) : null),
           once: p.once,
         }));
         const label = p.thread_id
@@ -949,6 +961,7 @@ export function createPostboxTools(client, options = {}) {
             },
           });
           directory?.seedArtifact?.(result);
+          notePublication(result);
           const { id, kind, current_rev: rev } = result.artifact;
           const link = `${client.baseUrl}/a/${encodeURIComponent(id)}`;
           const lines = [`Published ${kind} artifact ${id} (rev ${rev}): ${link}`, ...warnings.map((text) => `warning: ${text}`)];
@@ -967,6 +980,7 @@ export function createPostboxTools(client, options = {}) {
           ...(shouldCreateThread ? { createThread: true, initialPhase: "inbox" } : {}),
         });
         directory?.seedArtifact?.(res);
+        notePublication(res);
         const artifactId = res?.artifact?.id ?? "artifact";
         const rev = res?.revision?.rev ?? 1;
         return okResult(`Published ${p.kind} artifact ${artifactId} (rev ${rev}).`, res);

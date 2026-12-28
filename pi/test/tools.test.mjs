@@ -244,6 +244,30 @@ test("a Unix broker peer keeps its registered local name", async () => {
   assert.deepEqual(client.calls.at(-1)[2].next_target, { agent: "peer-1" });
 });
 
+test("the first watch on a published form starts at its publication", async () => {
+  const client = createStubClient();
+  client.publishArtifact = async () => ({ artifact: { id: "form-1" }, revision: { rev: 1 }, event_seq: 7 });
+  client.sendCommand = async () => ({ event_seq: 12 });
+  const since = [];
+  const subscribeReply = (opts) => {
+    since.push([opts.target.kind, opts.since]);
+    return { id: "sub", target: opts.target, since: opts.since, once: opts.once, state: { phase: "Active" } };
+  };
+  const tools = new Map(createPostboxTools(client, { subscribeReply }).map((t) => [t.name, t]));
+  const run = async (name, args) => assert.equal((await tools.get(name).execute("c", args)).isError, undefined);
+  const publish = () => run("postbox_publish", { kind: "form", title: "Ship?", thread_id: "thr-1", payload: { fields: [{ id: "go", type: "confirm", label: "Go?" }] } });
+  // The owner can answer at 8, before the request at 12 opens.
+  await publish();
+  await run("postbox_ask_human", { thread_id: "thr-1", artifact_id: "form-1" });
+  await run("postbox_ask_human", { thread_id: "thr-1", artifact_id: "form-1" });
+  await publish();
+  await run("postbox_subscribe_reply", { artifact_id: "form-1" });
+  await run("postbox_subscribe_reply", { artifact_id: "form-1" });
+  await publish();
+  await run("postbox_ask_human", { thread_id: "thr-1" });
+  assert.deepEqual(since, [["artifact", 7], ["artifact", 12], ["artifact", 7], ["artifact", null], ["human_thread", 12]]);
+});
+
 test("tools dispatch validated requests to PostboxClient", async () => {
   const client = createStubClient();
   const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));

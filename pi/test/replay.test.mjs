@@ -163,6 +163,42 @@ test("a transient replay error retries the same cursor before accepting live rep
   assert.equal(event.seq, 12);
 });
 
+test("a long replay failure keeps an older reply ahead of newer live replies", { timeout: 5000 }, async (t) => {
+  let stream;
+  const cursors = [];
+  const watcher = await fixture(t, (req, res) => {
+    if (req.url === "/api/events") {
+      stream = res;
+      return sse(res, 13);
+    }
+    const since = new URL(req.url, "http://localhost").searchParams.get("since");
+    cursors.push(since);
+    if (cursors.length === 1) send(stream, reply(14));
+    if (cursors.length === 12) send(stream, reply(15));
+    if (cursors.length <= 12) return res.writeHead(503).end();
+    if (since === "10") return answer(res, reply(12));
+    res.writeHead(408).end(JSON.stringify({ timeout: true, last_seq: 15 }));
+  });
+  const errors = [];
+  watcher.on("replay_error", (err, id) => errors.push([id, err.message]));
+  const seen = [];
+  watcher.on("reply", (event, sub) => seen.push([sub.id, event.seq]));
+  const one = watcher.subscribe({ target, since: 10 });
+  const many = watcher.subscribe({ target, since: 10, once: false });
+  const cancelled = watcher.subscribe({ target, since: 10, once: false });
+  watcher.on("event", ({ seq }) => { if (seq === 14) cancelled.unsubscribe(); });
+  const finished = new Promise((resolve) => watcher.on("reply", () => {
+    if (seen.some(([id]) => id === one.id) && seen.some(([id, seq]) => id === many.id && seq === 15)) resolve();
+  }));
+  watcher.start();
+  await finished;
+  const of = (sub) => seen.filter(([id]) => id === sub.id).map(([, seq]) => seq);
+  assert.deepEqual(of(one), [12]);
+  assert.deepEqual(of(many), [12, 14, 15]);
+  assert.deepEqual(of(cancelled), []);
+  assert.ok(errors.filter(([id]) => id === many.id).length <= 1, "one outage gives one report");
+});
+
 test("a cancelled replay cannot consume the next subscription", { timeout: 5000 }, async (t) => {
   let stream;
   let wait;
