@@ -19,12 +19,37 @@ use crate::{now_secs, AppState};
 
 /// A client that sends nothing for this time loses the hash lock.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard ceiling on one upload request duration so trickled 1-byte chunks cannot hold a slot forever.
+const MAX_UPLOAD_DURATION: Duration = Duration::from_secs(15 * 60);
+/// Bound total time spent draining a refused request body.
+const DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wait for another upload of the same hash before the client must retry.
 const LOCK_WAIT: Duration = Duration::from_secs(20);
 /// Read at most this much of a refused part, so that the client can read the answer.
 const DRAIN_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// Repeat the disk check after this many bytes of a body without a declared size.
 const SPACE_CHECK_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_CONCURRENT_UPLOADS_ENV: &str = "POSTBOX_MAX_CONCURRENT_UPLOADS";
+pub(crate) const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
+const MAX_CONCURRENT_UPLOADS_CAP: usize = 256;
+
+pub(crate) fn upload_concurrency_limit() -> usize {
+    match std::env::var(MAX_CONCURRENT_UPLOADS_ENV) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(MAX_CONCURRENT_UPLOADS_CAP))
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "{MAX_CONCURRENT_UPLOADS_ENV} is not a positive integer; using {DEFAULT_MAX_CONCURRENT_UPLOADS}"
+                );
+                DEFAULT_MAX_CONCURRENT_UPLOADS
+            }),
+        Err(_) => DEFAULT_MAX_CONCURRENT_UPLOADS,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UploadError {
@@ -40,6 +65,9 @@ pub(crate) enum UploadError {
     /// Another client sends the same file now.
     #[error("another upload of this file is active; continue at offset {offset} in a second")]
     Busy { offset: u64 },
+    /// The hub's bounded concurrent upload limit is saturated.
+    #[error("too many concurrent uploads; retry shortly")]
+    TooManyUploads,
     #[error("the part goes past the declared size of {size} bytes")]
     PastEnd { size: u64 },
     #[error("the upload stopped early; ask for the offset and continue")]
@@ -239,8 +267,9 @@ async fn admit_part(
 
 async fn drain(body: Body) {
     let mut stream = body.into_data_stream();
+    let deadline = tokio::time::Instant::now() + DRAIN_TOTAL_TIMEOUT;
     let mut left = DRAIN_LIMIT_BYTES;
-    while let Ok(Some(chunk)) = next_chunk(&mut stream).await {
+    while let Ok(Some(chunk)) = next_chunk(&mut stream, deadline).await {
         left = left.saturating_sub(chunk.len());
         if left == 0 {
             break;
@@ -256,6 +285,7 @@ async fn verify_smaller_candidate(
     part: &Part,
     existing_offset: u64,
     body: Body,
+    deadline: tokio::time::Instant,
 ) -> Result<BlobState, UploadError> {
     create_private_dir(&blobs.tmp_dir())?;
     let tmp = TempFile(blobs.tmp_dir().join(format!("{}.whole", Uuid::now_v7())));
@@ -269,7 +299,7 @@ async fn verify_smaller_candidate(
     let mut sha = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
     let mut written = 0u64;
-    while let Some(chunk) = next_chunk(&mut stream).await? {
+    while let Some(chunk) = next_chunk(&mut stream, deadline).await? {
         if chunk.len() as u64 > part.size - written {
             return Err(UploadError::PastEnd { size: part.size });
         }
@@ -312,7 +342,12 @@ pub(super) async fn put_part(
     part: Part,
     body: Body,
 ) -> Result<BlobState, UploadError> {
+    let permit = Arc::clone(&state.upload_limiter)
+        .try_acquire_owned()
+        .map_err(|_| UploadError::TooManyUploads)?;
     tokio::spawn(async move {
+        let upload_permit = permit;
+        let deadline = tokio::time::Instant::now() + MAX_UPLOAD_DURATION;
         let admitted = match lock_hash(&blobs, &part.sha256).await {
             Ok(guard) => admit_part(&state, &blobs, &part, &guard)
                 .await
@@ -320,7 +355,10 @@ pub(super) async fn put_part(
             Err(e) => Err(e),
         };
         let (_guard, decision) = match admitted {
-            Ok((_guard, AdmitDecision::AlreadyComplete(done))) => {
+            Ok((guard, AdmitDecision::AlreadyComplete(done))) => {
+                // Release the per-hash lock and upload slot before draining an untrusted body.
+                drop(guard);
+                drop(upload_permit);
                 if !part.waits_for_continue {
                     drain(body).await;
                 }
@@ -328,16 +366,26 @@ pub(super) async fn put_part(
             }
             Ok((guard, decision)) => (guard, decision),
             Err(e) => {
+                drop(upload_permit);
                 if !part.waits_for_continue {
                     drain(body).await;
                 }
                 return Err(e);
             }
         };
+        let _upload_permit = upload_permit;
         if let AdmitDecision::VerifySmallerCandidate { existing_offset } = decision {
-            return verify_smaller_candidate(&state, &blobs, &part, existing_offset, body).await;
+            return verify_smaller_candidate(
+                &state,
+                &blobs,
+                &part,
+                existing_offset,
+                body,
+                deadline,
+            )
+            .await;
         }
-        let end = append(&blobs, &part, body).await?;
+        let end = append(&blobs, &part, body, deadline).await?;
         if end < part.size {
             return Ok(BlobState::Partial { offset: end });
         }
@@ -354,8 +402,17 @@ pub(super) async fn put_part(
 
 async fn next_chunk(
     stream: &mut axum::body::BodyDataStream,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<Bytes>, UploadError> {
-    match tokio::time::timeout(BODY_IDLE_TIMEOUT, stream.next()).await {
+    let now = tokio::time::Instant::now();
+    let Some(remaining) = deadline.checked_duration_since(now) else {
+        return Err(UploadError::Interrupted);
+    };
+    let wait = BODY_IDLE_TIMEOUT.min(remaining);
+    if wait.is_zero() {
+        return Err(UploadError::Interrupted);
+    }
+    match tokio::time::timeout(wait, stream.next()).await {
         Ok(None) => Ok(None),
         Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
         Ok(Some(Err(_))) | Err(_) => Err(UploadError::Interrupted),
@@ -363,7 +420,12 @@ async fn next_chunk(
 }
 
 /// Write the body after `part.offset`. Bytes of an interrupted part stay for the resume.
-async fn append(blobs: &BlobStore, part: &Part, body: Body) -> Result<u64, UploadError> {
+async fn append(
+    blobs: &BlobStore,
+    part: &Part,
+    body: Body,
+    deadline: tokio::time::Instant,
+) -> Result<u64, UploadError> {
     create_private_dir(&blobs.tmp_dir())?;
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -376,7 +438,7 @@ async fn append(blobs: &BlobStore, part: &Part, body: Body) -> Result<u64, Uploa
     let mut stream = body.into_data_stream();
     let mut end = part.offset;
     let result = loop {
-        match next_chunk(&mut stream).await {
+        match next_chunk(&mut stream, deadline).await {
             Ok(None) => break Ok(end),
             Ok(Some(chunk)) => {
                 if chunk.len() as u64 > part.size - end {
@@ -414,7 +476,12 @@ pub(super) async fn ingest(
     body: Body,
 ) -> Result<(String, BlobRecord), UploadError> {
     blobs.ensure_size(declared.unwrap_or(0))?;
+    let permit = Arc::clone(&state.upload_limiter)
+        .try_acquire_owned()
+        .map_err(|_| UploadError::TooManyUploads)?;
     tokio::spawn(async move {
+        let _upload_permit = permit;
+        let deadline = tokio::time::Instant::now() + MAX_UPLOAD_DURATION;
         create_private_dir(&blobs.tmp_dir())?;
         blobs.ensure_space(declared.unwrap_or(0))?;
         let tmp = TempFile(blobs.tmp_dir().join(format!("{}.whole", Uuid::now_v7())));
@@ -428,7 +495,7 @@ pub(super) async fn ingest(
         let mut sha = Sha256::new();
         let mut crc = crc32fast::Hasher::new();
         let (mut size, mut next_check) = (0u64, SPACE_CHECK_BYTES);
-        while let Some(chunk) = next_chunk(&mut stream).await? {
+        while let Some(chunk) = next_chunk(&mut stream, deadline).await? {
             size += chunk.len() as u64;
             blobs.ensure_size(size)?;
             if declared.is_none() && size >= next_check {

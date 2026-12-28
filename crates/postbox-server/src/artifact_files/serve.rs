@@ -100,23 +100,21 @@ fn free_body_name(files: &[BundleFile]) -> String {
 }
 
 struct Lookup<'a> {
-    state: &'a AppState,
-    cap: &'a Capability,
+    store: &'a postbox_store::Store,
+    blobs: Option<&'a crate::blobs::BlobStore>,
+    artifact_id: &'a str,
+    rev: u64,
 }
 
 impl Lookup<'_> {
-    fn store(&self) -> Result<std::sync::MutexGuard<'_, postbox_store::Store>, ServeError> {
-        self.state.store.lock().map_err(|_| ServeError::Internal("store lock poisoned".into()))
-    }
-
     fn live(&self) -> Result<LiveRevision, ServeError> {
-        self.store()?
-            .live_revision(&self.cap.artifact_id, self.cap.rev)?
+        self.store
+            .live_revision(self.artifact_id, self.rev)?
             .ok_or(ServeError::NotFound)
     }
 
     fn blob_path(&self, sha256: &str) -> Result<PathBuf, ServeError> {
-        let blobs = self.state.blobs.as_ref().ok_or(ServeError::NotFound)?;
+        let blobs = self.blobs.ok_or(ServeError::NotFound)?;
         Ok(blobs.path(sha256))
     }
 
@@ -134,8 +132,8 @@ impl Lookup<'_> {
     }
 
     fn body(&self) -> Result<String, ServeError> {
-        self.store()?
-            .revision_body(&self.cap.artifact_id, self.cap.rev)?
+        self.store
+            .revision_body(self.artifact_id, self.rev)?
             .ok_or(ServeError::NotFound)
     }
 
@@ -156,7 +154,7 @@ impl Lookup<'_> {
         if path == INDEX_HTML && live.summary.has_inline_page() {
             return self.inline_page(live).map(Some);
         }
-        let file = self.store()?.revision_file(&self.cap.artifact_id, self.cap.rev, path)?;
+        let file = self.store.revision_file(self.artifact_id, self.rev, path)?;
         file.map(|file| self.found(file)).transpose()
     }
 
@@ -187,7 +185,7 @@ impl Lookup<'_> {
 
     /// The only file as it is, or an archive of all files.
     fn download(&self, live: &LiveRevision) -> Result<Target, ServeError> {
-        let files = self.store()?.revision_files(&self.cap.artifact_id, self.cap.rev)?;
+        let files = self.store.revision_files(self.artifact_id, self.rev)?;
         let inline_name = match live.summary.kind {
             ArtifactKind::Html if live.summary.has_inline_page() => Some(INDEX_HTML.to_string()),
             ArtifactKind::Markdown => Some(free_body_name(&files)),
@@ -215,9 +213,8 @@ impl Lookup<'_> {
                 source: Source::Bytes(bytes),
             });
         }
-        let store = self.store()?;
         for file in files {
-            let blob = store.blob(&file.sha256)?.ok_or(ServeError::NotFound)?;
+            let blob = self.store.blob(&file.sha256)?.ok_or(ServeError::NotFound)?;
             entries.push(Entry {
                 source: Source::File(self.blob_path(&file.sha256)?),
                 name: file.path,
@@ -402,7 +399,25 @@ async fn respond(
     is_get: bool,
     download: bool,
 ) -> Result<Response, ServeError> {
-    match (Lookup { state, cap }).target(path)? {
+    let artifact_id = cap.artifact_id.clone();
+    let rev = cap.rev;
+    let path_owned = path.to_string();
+    let blobs = state.blobs.clone();
+    let target = state
+        .run_read(
+            |msg| ServeError::Internal(msg.into()),
+            move |store| {
+                Lookup {
+                    store,
+                    blobs: blobs.as_deref(),
+                    artifact_id: &artifact_id,
+                    rev,
+                }
+                .target(&path_owned)
+            },
+        )
+        .await?;
+    match target {
         Target::File(found) => {
             let download = download || path == DOWNLOAD_PATH;
             let is_pdf = found.mime == PDF_MIME;

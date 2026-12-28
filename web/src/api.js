@@ -28,7 +28,7 @@ const LAN_SESSION_TIMEOUT_MS = 10_000;
 
 export function loadStoredToken() {
   try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
   } catch {
     return "";
   }
@@ -36,8 +36,14 @@ export function loadStoredToken() {
 
 export function saveStoredToken(token) {
   try {
-    if (token) window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
-    else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    // Scrub any legacy persisted token from localStorage so manual bearer tokens stay tab-scoped.
+    try {
+      window.localStorage?.removeItem(TOKEN_STORAGE_KEY);
+    } catch (err) {
+      console.warn("Could not clear legacy localStorage Postbox token:", err?.name || err);
+    }
+    if (token) window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     return true;
   } catch (err) {
     console.warn("Could not update stored Postbox token:", err?.name || err);

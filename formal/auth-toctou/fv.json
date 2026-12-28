@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "9219d11abac708a544f1d2b5241bca1771810612",
+  "syncCommit": "c9ec3b24767e51a9c9c5a09eb63eb16fc46ad227",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "revoke_token, revoke_token_by_secret (:1196-1331), notify_token_revoked"
+      "what": "revoke_token, revoke_token_by_secret (:1200-1335), notify_token_revoked"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -48,11 +48,11 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:317-326), resolve_auth_or_ticket_async (:430-454)"
+      "what": "on_token_revoked_ids wiring (:319-328), resolve_auth_or_ticket_async (:435-459)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:366-422), check_target_access (:1898-2030), replay_handler (:2034-2177)"
+      "what": "JournalFilter::allows_visibility (:374-430), check_target_access (:2147-2279), replay_handler (:2283-2426)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -64,7 +64,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:735-897)"
+      "what": "post_answers human gate (:750-912)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -72,7 +72,7 @@
     },
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "DeliveryStage::rank (:90-97), transition_delivery (:200-275), mark_delivery_delivered (:801-822)"
+      "what": "DeliveryStage::rank (:90-97), transition_delivery (:200-275), mark_delivery_delivered (:807-828)"
     }
   ],
   "checks": [
@@ -178,7 +178,7 @@
     {
       "name": "mutant-pb-b02-all-stream-leak",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:366-422 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:374-430 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
       "replace": [
         {
           "from": "val filterIsolatesAll = true",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2056 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2321 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -206,7 +206,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:317-326 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:319-328 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",

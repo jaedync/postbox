@@ -14,6 +14,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use futures::stream::Stream;
 use postbox_core::{DeliveryEvent, DeliveryKind};
 use postbox_store::{NewActivity, PeerActivity};
@@ -29,6 +30,13 @@ pub const DEFAULT_RING_CAPACITY: usize = 2048;
 pub const MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_MAX_CONCURRENT_SUBSCRIPTIONS: usize = 256;
+pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_PRINCIPAL: usize = 64;
+pub const MAX_CONCURRENT_SUBSCRIPTIONS_ENV: &str = "POSTBOX_MAX_EVENT_SUBSCRIPTIONS";
+pub const MAX_SUBSCRIPTIONS_PER_PRINCIPAL_ENV: &str = "POSTBOX_MAX_EVENT_SUBSCRIPTIONS_PER_PRINCIPAL";
+const MAX_CONCURRENT_SUBSCRIPTIONS_CAP: usize = 16_384;
+const SUBSCRIPTION_RETRY_AFTER_SECS: &str = "5";
+pub const MAX_ACTIVE_ASK_WATCHERS: usize = 2048;
 
 /// Closed target filter for response subscriptions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -784,10 +792,80 @@ const ASK_WATCHER_OWNER_TTL: Duration =
     Duration::from_millis(MAX_WAIT_TIMEOUT_MS + ASK_WATCHER_RECONNECT_GRACE_MS);
 const MAX_ASK_WATCHER_GRACE: usize = 2048;
 
+#[derive(Debug, Clone, Copy)]
+struct AskWatcherEntry {
+    count: usize,
+}
+
+fn parse_env_limit(name: &str, default: usize, cap: usize) -> usize {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(cap))
+            .unwrap_or_else(|| {
+                tracing::warn!("{name} is not a positive integer; using {default}");
+                default
+            }),
+        Err(_) => default,
+    }
+}
+
+struct SubscriptionLimiterState {
+    total: usize,
+    max_total: usize,
+    max_per_principal: usize,
+    by_principal: HashMap<String, usize>,
+}
+
+impl SubscriptionLimiterState {
+    fn from_env() -> Self {
+        let max_total = parse_env_limit(
+            MAX_CONCURRENT_SUBSCRIPTIONS_ENV,
+            DEFAULT_MAX_CONCURRENT_SUBSCRIPTIONS,
+            MAX_CONCURRENT_SUBSCRIPTIONS_CAP,
+        );
+        let max_per_principal = parse_env_limit(
+            MAX_SUBSCRIPTIONS_PER_PRINCIPAL_ENV,
+            DEFAULT_MAX_SUBSCRIPTIONS_PER_PRINCIPAL,
+            max_total,
+        )
+        .min(max_total);
+        Self {
+            total: 0,
+            max_total,
+            max_per_principal,
+            by_principal: HashMap::new(),
+        }
+    }
+}
+
+struct SubscriptionSlotGuard {
+    principal_id: String,
+    limiter: Arc<Mutex<SubscriptionLimiterState>>,
+}
+
+impl Drop for SubscriptionSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.limiter.lock() {
+            state.total = state.total.saturating_sub(1);
+            if let Some(count) = state.by_principal.get_mut(&self.principal_id) {
+                if *count <= 1 {
+                    state.by_principal.remove(&self.principal_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
 struct AskWatcherGuard {
     ask_id: String,
     owner_principal: Option<String>,
-    registry: Arc<Mutex<HashMap<String, usize>>>,
+    registry: Arc<Mutex<HashMap<String, AskWatcherEntry>>>,
     grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     owners: Arc<Mutex<HashMap<String, (std::time::Instant, String)>>>,
 }
@@ -795,12 +873,12 @@ struct AskWatcherGuard {
 impl Drop for AskWatcherGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.registry.lock()
-            && let Some(count) = map.get_mut(&self.ask_id)
+            && let Some(entry) = map.get_mut(&self.ask_id)
         {
-            if *count <= 1 {
+            if entry.count <= 1 {
                 map.remove(&self.ask_id);
             } else {
-                *count -= 1;
+                entry.count -= 1;
             }
         }
     }
@@ -809,6 +887,85 @@ impl Drop for AskWatcherGuard {
 /// Durable persistence hook for advancing the monotonic event journal sequence counter.
 pub trait EventSeqPersister: Send + Sync {
     fn persist_seq(&self, seq: u64, at: u64) -> Result<(), String>;
+}
+
+/// Closed error enum returned when opening a live or replayed journal subscription fails.
+#[derive(Debug)]
+enum SubscribeError {
+    HistoryUnavailable(HistoryUnavailable),
+    AskWatcherCapacityExceeded,
+}
+
+impl From<HistoryUnavailable> for SubscribeError {
+    fn from(err: HistoryUnavailable) -> Self {
+        Self::HistoryUnavailable(err)
+    }
+}
+
+/// Structured HTTP error for `/api/events` and `/api/wait` supporting `Retry-After` on 429.
+pub struct EventHttpError {
+    status: StatusCode,
+    retry_after: Option<&'static str>,
+    body: serde_json::Value,
+}
+
+impl EventHttpError {
+    fn json(status: StatusCode, body: serde_json::Value) -> Self {
+        Self {
+            status,
+            retry_after: None,
+            body,
+        }
+    }
+
+    fn too_many_subscriptions() -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(SUBSCRIPTION_RETRY_AFTER_SECS),
+            body: serde_json::json!({
+                "error": "too many active event subscriptions; retry later",
+                "code": "subscription_limit_exceeded",
+            }),
+        }
+    }
+
+    fn ask_watcher_capacity() -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(SUBSCRIPTION_RETRY_AFTER_SECS),
+            body: serde_json::json!({
+                "error": "too many active ask watchers; retry later",
+                "code": "ask_watcher_limit_exceeded",
+            }),
+        }
+    }
+
+    fn from_subscribe_err(err: SubscribeError) -> Self {
+        match err {
+            SubscribeError::HistoryUnavailable(h) => {
+                let (status, Json(body)) = h.response();
+                Self::json(status, body)
+            }
+            SubscribeError::AskWatcherCapacityExceeded => Self::ask_watcher_capacity(),
+        }
+    }
+}
+
+impl From<(StatusCode, Json<serde_json::Value>)> for EventHttpError {
+    fn from((status, Json(body)): (StatusCode, Json<serde_json::Value>)) -> Self {
+        Self::json(status, body)
+    }
+}
+
+impl IntoResponse for EventHttpError {
+    fn into_response(self) -> Response {
+        let mut resp = (self.status, Json(self.body)).into_response();
+        if let Some(secs) = self.retry_after {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static(secs));
+        }
+        resp
+    }
 }
 
 /// The database could not give the answers that are older than the ring. A page without them would
@@ -991,9 +1148,11 @@ pub struct EventJournal {
     publish_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<JournalInner>>,
     tx: JournalBroadcast,
-    ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
+    ask_watchers: Arc<Mutex<HashMap<String, AskWatcherEntry>>>,
     ask_watcher_grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     ask_watcher_owners: Arc<Mutex<HashMap<String, (std::time::Instant, String)>>>,
+    max_ask_watchers: Arc<std::sync::atomic::AtomicUsize>,
+    subscription_limiter: Arc<Mutex<SubscriptionLimiterState>>,
     storage: JournalStorage,
 }
 
@@ -1142,6 +1301,10 @@ impl EventJournal {
             ask_watchers: Arc::new(Mutex::new(HashMap::new())),
             ask_watcher_grace: Arc::new(Mutex::new(HashMap::new())),
             ask_watcher_owners: Arc::new(Mutex::new(HashMap::new())),
+            max_ask_watchers: Arc::new(std::sync::atomic::AtomicUsize::new(
+                MAX_ACTIVE_ASK_WATCHERS,
+            )),
+            subscription_limiter: Arc::new(Mutex::new(SubscriptionLimiterState::from_env())),
             storage,
         }
     }
@@ -1181,8 +1344,65 @@ impl EventJournal {
     pub fn has_ask_watcher(&self, ask_id: &str) -> bool {
         self.ask_watchers
             .lock()
-            .map(|map| map.get(ask_id).copied().unwrap_or(0) > 0)
+            .map(|map| map.get(ask_id).is_some_and(|e| e.count > 0))
             .unwrap_or(false)
+    }
+
+    /// Return the current number of active tracked `ask_id` keys in `ask_watchers`.
+    pub fn active_ask_watcher_count(&self) -> usize {
+        self.ask_watchers.lock().map(|map| map.len()).unwrap_or(0)
+    }
+
+    /// Override per-hub live subscription limits (for deterministic tests and runtime tuning).
+    pub fn set_subscription_limits(&self, max_total: usize, max_per_principal: usize) {
+        if let Ok(mut state) = self.subscription_limiter.lock() {
+            let total = max_total.clamp(1, MAX_CONCURRENT_SUBSCRIPTIONS_CAP);
+            state.max_total = total;
+            state.max_per_principal = max_per_principal.clamp(1, total);
+        }
+    }
+
+    /// Override the maximum number of distinct tracked `ask_id` entries in `ask_watchers`.
+    pub fn set_max_ask_watchers(&self, limit: usize) {
+        self.max_ask_watchers
+            .store(limit.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn try_acquire_subscription_slot(
+        &self,
+        principal_id: &str,
+    ) -> Result<SubscriptionSlotGuard, EventHttpError> {
+        let mut state = self
+            .subscription_limiter
+            .lock()
+            .map_err(|_| EventHttpError::too_many_subscriptions())?;
+        let current_for_principal = state.by_principal.get(principal_id).copied().unwrap_or(0);
+        if state.total >= state.max_total || current_for_principal >= state.max_per_principal {
+            return Err(EventHttpError::too_many_subscriptions());
+        }
+        state.total += 1;
+        *state
+            .by_principal
+            .entry(principal_id.to_string())
+            .or_insert(0) += 1;
+        Ok(SubscriptionSlotGuard {
+            principal_id: principal_id.to_string(),
+            limiter: Arc::clone(&self.subscription_limiter),
+        })
+    }
+
+    /// Evict expired grace/owner entries and zero-count/stale `ask_watchers` entries.
+    pub fn prune_expired_ask_watchers(&self) {
+        let now = std::time::Instant::now();
+        if let Ok(mut grace) = self.ask_watcher_grace.lock() {
+            grace.retain(|_, until| *until > now);
+        }
+        if let Ok(mut owners) = self.ask_watcher_owners.lock() {
+            owners.retain(|_, (until, _)| *until > now);
+        }
+        if let Ok(mut map) = self.ask_watchers.lock() {
+            map.retain(|_, entry| entry.count > 0);
+        }
     }
 
     /// Return the current number of active broadcast subscribers on this journal.
@@ -1609,14 +1829,37 @@ impl EventJournal {
         filter: impl Into<JournalFilter>,
         since: Option<u64>,
         limit: usize,
-    ) -> Result<JournalSubscription, HistoryUnavailable> {
+    ) -> Result<JournalSubscription, SubscribeError> {
         let filter = filter.into();
         let inner = self.inner.lock().expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
         // A reply that observes a watcher must also have a live receiver.
         let ask_guard = if let SubscriptionTarget::Ask { ref ask_id } = filter.target {
+            let now = std::time::Instant::now();
+            let max_watchers = self
+                .max_ask_watchers
+                .load(std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut map) = self.ask_watchers.lock() {
-                *map.entry(ask_id.clone()).or_insert(0) += 1;
+                if !map.contains_key(ask_id) && map.len() >= max_watchers {
+                    map.retain(|_, entry| entry.count > 0);
+                }
+                if let Some(entry) = map.get_mut(ask_id) {
+                    entry.count = entry.count.saturating_add(1);
+                } else if map.len() < max_watchers {
+                    map.insert(ask_id.clone(), AskWatcherEntry { count: 1 });
+                } else {
+                    return Err(SubscribeError::AskWatcherCapacityExceeded);
+                }
+            }
+            if let Ok(mut grace) = self.ask_watcher_grace.lock()
+                && grace.len() >= MAX_ASK_WATCHER_GRACE / 2
+            {
+                grace.retain(|_, until| *until > now);
+            }
+            if let Ok(mut owners) = self.ask_watcher_owners.lock()
+                && owners.len() >= MAX_ASK_WATCHER_GRACE / 2
+            {
+                owners.retain(|_, (until, _)| *until > now);
             }
             // H2: Claim watcher ownership immediately at subscribe time (never overwriting an
             // unexpired foreign owner) so concurrent streams cannot hijack watcher-only asks.
@@ -1781,10 +2024,16 @@ impl JournalSubscription {
                         if grace.len() >= MAX_ASK_WATCHER_GRACE {
                             grace.retain(|_, until| *until > now);
                         }
-                        if grace.len() < MAX_ASK_WATCHER_GRACE || grace.contains_key(&guard.ask_id)
+                        if grace.len() >= MAX_ASK_WATCHER_GRACE
+                            && !grace.contains_key(&guard.ask_id)
+                            && let Some(oldest_key) = grace
+                                .iter()
+                                .min_by_key(|(_, until)| *until)
+                                .map(|(k, _)| k.clone())
                         {
-                            grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
+                            grace.remove(&oldest_key);
                         }
+                        grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
                     }
                     if let Some(ref owner) = guard.owner_principal {
                         EventJournal::claim_or_refresh_watcher_owner(
@@ -2182,7 +2431,7 @@ pub async fn wait_handler(
     crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), EventHttpError> {
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
 
@@ -2193,6 +2442,14 @@ pub async fn wait_handler(
         &target,
         cached.as_ref(),
     )?;
+
+    let slot_principal = match &auth {
+        crate::federation::AuthContext::Scoped { principal_id, .. } => principal_id.as_str(),
+        crate::federation::AuthContext::Public => "public",
+    };
+    let _slot_guard = state
+        .event_journal
+        .try_acquire_subscription_slot(slot_principal)?;
 
     let since = resolve_since(q.since, &headers);
     let timeout_ms = q
@@ -2212,7 +2469,7 @@ pub async fn wait_handler(
     let mut sub = state
         .event_journal
         .subscribe_with_limit(filter, since, 1)
-        .map_err(HistoryUnavailable::response)?;
+        .map_err(EventHttpError::from_subscribe_err)?;
     let outcome = sub.wait(Duration::from_millis(timeout_ms)).await;
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
@@ -2345,10 +2602,7 @@ pub async fn sse_events_handler(
     crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
-) -> Result<
-    (HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>),
-    (StatusCode, Json<serde_json::Value>),
-> {
+) -> Result<(HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>), EventHttpError> {
     let target = SubscriptionTarget::from_query(q.thread_id, q.artifact_id, q.ask_id, q.peer)
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))))?;
 
@@ -2359,6 +2613,14 @@ pub async fn sse_events_handler(
         &target,
         cached.as_ref(),
     )?;
+
+    let slot_principal = match &auth {
+        crate::federation::AuthContext::Scoped { principal_id, .. } => principal_id.as_str(),
+        crate::federation::AuthContext::Public => "public",
+    };
+    let slot_guard = state
+        .event_journal
+        .try_acquire_subscription_slot(slot_principal)?;
 
     let is_human = matches!(
         auth,
@@ -2372,7 +2634,7 @@ pub async fn sse_events_handler(
     let mut journal_sub = state
         .event_journal
         .subscribe_with_limit(filter, since, usize::MAX)
-        .map_err(HistoryUnavailable::response)?;
+        .map_err(EventHttpError::from_subscribe_err)?;
     // A reconnect can precede the first frame. The live head may already be
     // past unread events, so use the cursor captured by subscribe().
     let stream_cursor = journal_sub.last_seq();
@@ -2389,6 +2651,7 @@ pub async fn sse_events_handler(
     }
     let heartbeat = q.heartbeat;
     tokio::spawn(async move {
+        let _slot_guard = slot_guard;
         // The first tick completes at once, so a page learns at connect time that beats arrive.
         let mut beat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

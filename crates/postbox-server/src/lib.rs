@@ -206,6 +206,8 @@ pub struct AppState {
     pub(crate) push: Option<push::Service>,
     /// Files of artifacts. `None` for a store without a data folder.
     pub blobs: Option<Arc<blobs::BlobStore>>,
+    /// Bounded semaphore capping concurrent blob/drop uploads on this hub.
+    pub(crate) upload_limiter: Arc<tokio::sync::Semaphore>,
     pub links: Arc<artifact_files::capability::LinkSigner>,
 }
 
@@ -356,6 +358,9 @@ impl AppState {
             blobs: data_dir
                 .as_ref()
                 .map(|dir| Arc::new(blobs::BlobStore::new(dir.join("blobs"), blob_config))),
+            upload_limiter: Arc::new(tokio::sync::Semaphore::new(
+                blobs::upload::upload_concurrency_limit(),
+            )),
             links,
         })
     }
@@ -989,7 +994,11 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
         | StoreError::HumanTokenAlreadyExists
         | StoreError::Trash(_) => (StatusCode::CONFLICT, err.to_string()),
         StoreError::Sql(_) | StoreError::Json(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            tracing::error!(error = %err, "store error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal storage error".into(),
+            )
         }
     }
 }
@@ -1670,7 +1679,8 @@ async fn search_threads(
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<SearchHit>>, (StatusCode, String)> {
     let query = q.q;
-    let limit = q.limit.unwrap_or(20).min(100);
+    postbox_store::validate_fts5_search_query(&query).map_err(map_store_err)?;
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
     let hits = state
         .run_read(
             |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),

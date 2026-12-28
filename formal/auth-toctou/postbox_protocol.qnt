@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 9219d11abac708a544f1d2b5241bca1771810612 (CLI, server and store).
+// Sync commit: c9ec3b24767e51a9c9c5a09eb63eb16fc46ad227 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,7 +29,7 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at 9219d11:
+  // TOCTOU and password setup checks at c9ec3b2:
   // - PB-FV01 (federation/auth.rs:374-419, federation/state.rs:288-290,648-684):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:565-632):
@@ -93,7 +93,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Auth & password state (auth_settings.rs:280-599, password_auth.rs:511-907, postbox-store/src/lib.rs:1196-1331)
+  // Auth & password state (auth_settings.rs:280-599, password_auth.rs:511-907, postbox-store/src/lib.rs:1200-1335)
   var hasConfiguredPassword: bool // SQLite admin_password_hash or POSTBOX_ADMIN_PASSWORD configured
   var pwEpoch: int                // increments each time admin_password_hash is rotated
   var tokenCacheGen: int          // TokenAuthCache.generation (federation/state.rs:23,288)
@@ -106,14 +106,14 @@ module postbox_protocol {
   var loginOps: int
   var pwOps: int
 
-  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:735-897, forms.rs:69-162, delivery.rs:200-275)
+  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:750-912, forms.rs:69-162, delivery.rs:200-275)
   var formPublished: bool
   var gatePending: bool
   var gateSatisfiedBy: str
   var deliveryStage: int
   var deliveryMaxStage: int
 
-  // Peer traffic & event journal state (events.rs:366-422, 1898-2177; federation/forward.rs:211-410)
+  // Peer traffic & event journal state (events.rs:374-430, 2147-2426; federation/forward.rs:211-410)
   var p1PrivateEventExists: bool
   var replayOps: int
 
@@ -489,7 +489,7 @@ module postbox_protocol {
   // Action 3b: POST /api/auth/password (initial Hub setup or rotation) - Segment 2:
   // re-lock store and run rotate_password_hash_atomic inside one IMMEDIATE SQLite transaction
   // verifying caller human liveness + expected password hash CAS (PB-FV03)
-  // (password_auth.rs:841-861; auth_settings.rs:546-599; lib.rs:317-326).
+  // (password_auth.rs:841-861; auth_settings.rs:546-599; lib.rs:319-328).
   // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly; concurrent dual-setup and
   // dual-rotation hash CAS are tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
   action pwRotateCommit = all {
@@ -660,7 +660,7 @@ module postbox_protocol {
   }
 
   // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:935-959) OR POST /api/auth/logout (password_auth.rs:668-712).
-  // Fires store.on_token_revoked_ids (lib.rs:317-326): increments tokenCacheGen and purges matching tickets.
+  // Fires store.on_token_revoked_ids (lib.rs:319-328): increments tokenCacheGen and purges matching tickets.
   action revokeOrLogoutToken(tid: str): bool = all {
     TOKENS.contains(tid),
     tokens.get(tid).exists,
@@ -824,7 +824,7 @@ module postbox_protocol {
   }
 
   // Action 8: Submit form answer via POST /api/artifacts/{id}/answers with token `tid`
-  // (artifacts_api.rs:735-897, forms.rs:69-162, require_human_principal).
+  // (artifacts_api.rs:750-912, forms.rs:69-162, require_human_principal).
   action submitFormAnswer(tid: str): bool = all {
     TOKENS.contains(tid),
     formPublished,
@@ -890,7 +890,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 10: GET /api/events/replay (events.rs:1898-2177, JournalFilter::allows_visibility :366-422).
+  // Action 10: GET /api/events/replay (events.rs:2147-2426, JournalFilter::allows_visibility :374-430).
   action eventsReplay(tid: str, target: str): bool = all {
     TOKENS.contains(tid),
     Set("all", "peer_p1", "thread_1").contains(target),
