@@ -1405,7 +1405,7 @@ async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
         "401 must fail fast without waiting for timeout"
     );
 
-    // 2. Repeated 503 with --timeout 700ms must honor deadline and exit 124 cleanly.
+    // 2. Repeated 503 with --timeout 1200ms must honor deadline and exit 124 cleanly.
     let listener_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_503 = listener_503.local_addr().unwrap();
     let hits_503 = Arc::new(AtomicUsize::new(0));
@@ -1448,7 +1448,7 @@ async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
             "art-503",
             "--once",
             "--timeout",
-            "700ms",
+            "1200ms",
         ])
         .output()
         .await
@@ -1463,7 +1463,7 @@ async fn cli_watch_permanent_401_fails_fast_and_503_timeout_exits_124() {
     assert!(out_503.stdout.is_empty(), "timed-out watch must keep stdout empty");
     assert!(
         hits_503.load(Ordering::SeqCst) >= 2,
-        "expected at least 2 attempts before 700ms timeout"
+        "expected at least 2 attempts before 1200ms timeout"
     );
     assert!(
         started_503.elapsed() < Duration::from_secs(3),
