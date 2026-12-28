@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: a3ae1950ad5884eef33d2d7a16675f59e80e2de9 (CLI, server and store).
+// Sync commit: daa1d4c256b22c05699e73029f9fd70ab256c01e (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,7 +29,7 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at a3ae195:
+  // TOCTOU and password setup checks at daa1d4c:
   // - PB-FV01 (federation/auth.rs:339-378, federation/state.rs:262-264,542-575):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:530-587):
@@ -106,14 +106,14 @@ module postbox_protocol {
   var loginOps: int
   var pwOps: int
 
-  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:733-895, forms.rs:69-162, delivery.rs:200-275)
+  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:735-897, forms.rs:69-162, delivery.rs:200-275)
   var formPublished: bool
   var gatePending: bool
   var gateSatisfiedBy: str
   var deliveryStage: int
   var deliveryMaxStage: int
 
-  // Peer traffic & event journal state (events.rs:316-352, 1612-1858; federation/forward.rs:20-191)
+  // Peer traffic & event journal state (events.rs:316-352, 1637-1886; federation/forward.rs:20-191)
   var p1PrivateEventExists: bool
   var replayOps: int
 
@@ -824,7 +824,7 @@ module postbox_protocol {
   }
 
   // Action 8: Submit form answer via POST /api/artifacts/{id}/answers with token `tid`
-  // (artifacts_api.rs:733-895, forms.rs:69-162, require_human_principal).
+  // (artifacts_api.rs:735-897, forms.rs:69-162, require_human_principal).
   action submitFormAnswer(tid: str): bool = all {
     TOKENS.contains(tid),
     formPublished,
@@ -890,7 +890,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 10: GET /api/events/replay (events.rs:1612-1858, JournalFilter::allows_visibility :316-352).
+  // Action 10: GET /api/events/replay (events.rs:1637-1886, JournalFilter::allows_visibility :316-352).
   action eventsReplay(tid: str, target: str): bool = all {
     TOKENS.contains(tid),
     Set("all", "peer_p1", "thread_1").contains(target),

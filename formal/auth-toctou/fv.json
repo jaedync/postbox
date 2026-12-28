@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "a3ae1950ad5884eef33d2d7a16675f59e80e2de9",
+  "syncCommit": "daa1d4c256b22c05699e73029f9fd70ab256c01e",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -28,7 +28,7 @@
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",
-      "what": "may_open_workspace (:190-193)"
+      "what": "may_open_workspace (:193-196)"
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
@@ -52,7 +52,7 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:316-352), check_target_access (:1620-1720), replay_handler (:1728-1858)"
+      "what": "JournalFilter::allows_visibility (:316-352), check_target_access (:1645-1745), replay_handler (:1753-1886)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -64,7 +64,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:733-895)"
+      "what": "post_answers human gate (:735-897)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:1750 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:1775 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
