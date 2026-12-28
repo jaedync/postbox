@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "aea668f083ab308c91c76d1909bd22b4638f939b",
+  "syncCommit": "8869f37ba9a5b824371d1ef3f14a851cdb08abf2",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
