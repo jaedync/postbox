@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "4b39eb45ae489c6cbbecfc60f73bcc074b31f632",
+  "syncCommit": "a950fd0582ec6205254bfea60d60389d4adb4a54",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "revoke_token, revoke_token_by_secret (:1138-1272), notify_token_revoked"
+      "what": "revoke_token, revoke_token_by_secret (:1142-1276), notify_token_revoked"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -64,7 +64,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:735-897)"
+      "what": "post_answers human gate (:750-912)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -72,7 +72,7 @@
     },
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "DeliveryStage::rank (:90-97), transition_delivery (:200-275), mark_delivery_delivered (:801-822)"
+      "what": "DeliveryStage::rank (:90-97), transition_delivery (:200-275), mark_delivery_delivered (:807-828)"
     }
   ],
   "checks": [

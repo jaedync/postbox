@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 4b39eb45ae489c6cbbecfc60f73bcc074b31f632 (CLI, server and store).
+// Sync commit: a950fd0582ec6205254bfea60d60389d4adb4a54 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,7 +29,7 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at 4b39eb4:
+  // TOCTOU and password setup checks at a950fd0:
   // - PB-FV01 (federation/auth.rs:339-378, federation/state.rs:262-264,624-655):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:530-587):
@@ -93,7 +93,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Auth & password state (auth_settings.rs:280-576, password_auth.rs:476-863, postbox-store/src/lib.rs:1138-1272)
+  // Auth & password state (auth_settings.rs:280-576, password_auth.rs:476-863, postbox-store/src/lib.rs:1142-1276)
   var hasConfiguredPassword: bool // SQLite admin_password_hash or POSTBOX_ADMIN_PASSWORD configured
   var pwEpoch: int                // increments each time admin_password_hash is rotated
   var tokenCacheGen: int          // TokenAuthCache.generation (federation/state.rs:23,262)
@@ -106,7 +106,7 @@ module postbox_protocol {
   var loginOps: int
   var pwOps: int
 
-  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:735-897, forms.rs:69-162, delivery.rs:200-275)
+  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:750-912, forms.rs:69-162, delivery.rs:200-275)
   var formPublished: bool
   var gatePending: bool
   var gateSatisfiedBy: str
@@ -824,7 +824,7 @@ module postbox_protocol {
   }
 
   // Action 8: Submit form answer via POST /api/artifacts/{id}/answers with token `tid`
-  // (artifacts_api.rs:735-897, forms.rs:69-162, require_human_principal).
+  // (artifacts_api.rs:750-912, forms.rs:69-162, require_human_principal).
   action submitFormAnswer(tid: str): bool = all {
     TOKENS.contains(tid),
     formPublished,
