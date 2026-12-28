@@ -841,3 +841,521 @@ async fn offline_peers_evict_under_capacity_and_never_trigger_429_when_slots_are
     assert_eq!(st_next, StatusCode::OK, "expected offline eviction instead of 429: {reg_next}");
     assert_eq!(reg_next["status"], "online");
 }
+
+async fn setup_full_active_peer_registry() -> (Arc<AppState>, axum::Router, String, String) {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, human_tok) = store
+        .issue_scoped_token("human", "owner", "owner-browser", 1_700_000_000)
+        .unwrap();
+    let (_, filler_tok) = store
+        .issue_scoped_token("agent", "agent-server", "filler-token", 1_700_000_001)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Fill the peer registry to MAX_TOTAL_PEERS (1024) with active peers.
+    for i in 0..1024 {
+        let peer = format!("active-{i}@devhost");
+        let (st_reg, body) = json_request(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(&filler_tok),
+            Some(&peer),
+            Some(serde_json::json!({ "peer": peer, "cwd": "/tmp" })),
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::OK, "register #{i} failed: {body}");
+    }
+
+    (state, app, human_tok, filler_tok)
+}
+
+#[tokio::test]
+async fn full_active_peer_registry_rejects_disconnect_without_sqlite_writes() {
+    let (state, app, human_tok, filler_tok) = setup_full_active_peer_registry().await;
+    let (ghost_disc_tok, ghost_unqual_tok, ghost_reg_tok) = {
+        let mut store = state.store.lock().unwrap();
+        let (_, t1) = store
+            .issue_scoped_token("agent", "ghost-disconnect", "ghost-disc-token", 1_700_000_002)
+            .unwrap();
+        let (_, t2) = store
+            .issue_scoped_token("agent", "ghost-unqual", "ghost-unqual-token", 1_700_000_003)
+            .unwrap();
+        let (_, t3) = store
+            .issue_scoped_token("agent", "ghost-register", "ghost-reg-token", 1_700_000_004)
+            .unwrap();
+        (t1, t2, t3)
+    };
+    let handles_before = state.store.lock().unwrap().list_handles().unwrap().len();
+
+    // Brand-new qualified disconnect must return 429 and write zero rows to peer_ownership or handles.
+    let (st_disc, disc_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&ghost_disc_tok),
+        Some("ghost-disconnect@m"),
+        Some(serde_json::json!({ "peer": "ghost-disconnect@m" })),
+    )
+    .await;
+    assert_eq!(
+        st_disc,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 on full disconnect: {disc_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.lookup_peer_owner("ghost-disconnect@m").unwrap(),
+            None,
+            "rejected disconnect must not claim peer_ownership"
+        );
+        assert_eq!(
+            store
+                .lookup_handle("ghost-disconnect::ghost-disconnect@m")
+                .unwrap(),
+            None,
+            "rejected disconnect must not insert a handle row"
+        );
+        assert_eq!(
+            store.list_handles().unwrap().len(),
+            handles_before,
+            "rejected disconnect must not add any row to handles"
+        );
+    }
+
+    // Unqualified disconnect for a new peer must also return 429 without SQLite writes.
+    let (st_unqual, unqual_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&ghost_unqual_tok),
+        None,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(
+        st_unqual,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 on unqualified disconnect: {unqual_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.lookup_peer_owner("ghost-unqual@local").unwrap(), None);
+        assert_eq!(
+            store
+                .lookup_handle("ghost-unqual::ghost-unqual@local")
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Human disconnect for a new peer must also return 429 without SQLite writes.
+    let (st_h, h_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&human_tok),
+        None,
+        Some(serde_json::json!({ "peer": "ghost-human-disc@m" })),
+    )
+    .await;
+    assert_eq!(
+        st_h,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 for human disconnect: {h_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.lookup_peer_owner("ghost-human-disc@m").unwrap(), None);
+        assert_eq!(
+            store.lookup_handle("owner::ghost-human-disc@m").unwrap(),
+            None
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Registering a new peer when all 1024 slots are active must also return 429 without SQLite writes.
+    let (st_reg_full, reg_full_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&ghost_reg_tok),
+        Some("ghost-register@m"),
+        Some(serde_json::json!({ "peer": "ghost-register@m", "cwd": "/tmp" })),
+    )
+    .await;
+    assert_eq!(
+        st_reg_full,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 on full register: {reg_full_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.lookup_peer_owner("ghost-register@m").unwrap(), None);
+        assert_eq!(
+            store
+                .lookup_handle("ghost-register::ghost-register@m")
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Existing active peer at capacity must still disconnect cleanly.
+    let (st_exist_disc, exist_disc_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&filler_tok),
+        Some("active-0@devhost"),
+        Some(serde_json::json!({ "peer": "active-0@devhost" })),
+    )
+    .await;
+    assert_eq!(
+        st_exist_disc,
+        StatusCode::OK,
+        "existing peer disconnect at cap failed: {exist_disc_body}"
+    );
+}
+
+#[tokio::test]
+async fn full_active_peer_registry_rejects_heartbeat_without_sqlite_writes() {
+    let (state, app, human_tok, filler_tok) = setup_full_active_peer_registry().await;
+    let (ghost_hb_tok, ghost_unqual_tok) = {
+        let mut store = state.store.lock().unwrap();
+        let (_, t1) = store
+            .issue_scoped_token("agent", "ghost-heartbeat", "ghost-hb-token", 1_700_000_002)
+            .unwrap();
+        let (_, t2) = store
+            .issue_scoped_token("agent", "ghost-unqual", "ghost-unqual-token", 1_700_000_003)
+            .unwrap();
+        (t1, t2)
+    };
+    let handles_before = state.store.lock().unwrap().list_handles().unwrap().len();
+
+    // Brand-new qualified heartbeat must return 429 and write zero rows to peer_ownership or handles.
+    let (st_hb, hb_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&ghost_hb_tok),
+        Some("ghost-heartbeat@m"),
+        Some(serde_json::json!({ "peer": "ghost-heartbeat@m" })),
+    )
+    .await;
+    assert_eq!(
+        st_hb,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 on full heartbeat: {hb_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.lookup_peer_owner("ghost-heartbeat@m").unwrap(),
+            None,
+            "rejected heartbeat must not claim peer_ownership"
+        );
+        assert_eq!(
+            store
+                .lookup_handle("ghost-heartbeat::ghost-heartbeat@m")
+                .unwrap(),
+            None,
+            "rejected heartbeat must not insert a handle row"
+        );
+        assert_eq!(
+            store.list_handles().unwrap().len(),
+            handles_before,
+            "rejected heartbeat must not add any row to handles"
+        );
+    }
+
+    // Unqualified heartbeat for a new peer must also return 429 without SQLite writes.
+    let (st_unqual, unqual_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&ghost_unqual_tok),
+        None,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(
+        st_unqual,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 on unqualified heartbeat: {unqual_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.lookup_peer_owner("ghost-unqual@local").unwrap(), None);
+        assert_eq!(
+            store
+                .lookup_handle("ghost-unqual::ghost-unqual@local")
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Human heartbeat for a new peer must also return 429 without SQLite writes.
+    let (st_h, h_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&human_tok),
+        None,
+        Some(serde_json::json!({ "peer": "ghost-human-hb@m" })),
+    )
+    .await;
+    assert_eq!(
+        st_h,
+        StatusCode::TOO_MANY_REQUESTS,
+        "expected 429 for human heartbeat: {h_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.lookup_peer_owner("ghost-human-hb@m").unwrap(), None);
+        assert_eq!(
+            store.lookup_handle("owner::ghost-human-hb@m").unwrap(),
+            None
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Existing active peer at capacity must still heartbeat cleanly.
+    let (st_exist_hb, exist_hb_body) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&filler_tok),
+        Some("active-0@devhost"),
+        Some(serde_json::json!({ "peer": "active-0@devhost" })),
+    )
+    .await;
+    assert_eq!(
+        st_exist_hb,
+        StatusCode::OK,
+        "existing peer heartbeat at cap failed: {exist_hb_body}"
+    );
+}
+
+#[tokio::test]
+async fn foreign_liveness_rejects_without_sqlite_writes_and_valid_liveness_persists() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, human_tok) = store
+        .issue_scoped_token("human", "owner", "owner-browser", 1_700_000_000)
+        .unwrap();
+    let (_, owner_agent_tok) = store
+        .issue_scoped_token("agent", "agent-owner", "owner-agent", 1_700_000_001)
+        .unwrap();
+    let (_, foreign_agent_tok) = store
+        .issue_scoped_token("agent", "agent-foreign", "foreign-agent", 1_700_000_002)
+        .unwrap();
+    let (_, victim_prefix_tok) = store
+        .issue_scoped_token("agent", "victim", "victim-prefix", 1_700_000_003)
+        .unwrap();
+    let (_, short_worker_tok) = store
+        .issue_scoped_token("agent", "worker", "worker-token", 1_700_000_004)
+        .unwrap();
+    let (_, fresh_disc_tok) = store
+        .issue_scoped_token("agent", "fresh-disc", "fresh-disc-token", 1_700_000_005)
+        .unwrap();
+    let (_, fresh_hb_tok) = store
+        .issue_scoped_token("agent", "fresh-hb", "fresh-hb-token", 1_700_000_006)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // Register victim@host-a owned by agent-owner, and worker@devhost owned by worker.
+    let (st, v) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&owner_agent_tok),
+        Some("victim@host-a"),
+        Some(serde_json::json!({ "peer": "victim@host-a", "cwd": "/work" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, v) = json_request(
+        &app,
+        "POST",
+        "/api/peers/register",
+        Some(&short_worker_tok),
+        Some("worker@devhost"),
+        Some(serde_json::json!({ "peer": "worker@devhost", "cwd": "/work" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let handles_before = state.store.lock().unwrap().list_handles().unwrap().len();
+
+    // Foreign agents (both distinct ID and short-name prefix) must get 403 on qualified and short-name
+    // disconnect and heartbeat without inserting any peer_ownership or handles rows.
+    for (tok_label, tok) in [
+        ("agent-foreign", &foreign_agent_tok),
+        ("victim-prefix", &victim_prefix_tok),
+    ] {
+        for (uri, peer) in [
+            ("/api/peers/disconnect", "victim@host-a"),
+            ("/api/peers/disconnect", "victim"),
+            ("/api/peers/heartbeat", "victim@host-a"),
+            ("/api/peers/heartbeat", "victim"),
+        ] {
+            let (st, resp) = json_request(
+                &app,
+                "POST",
+                uri,
+                Some(tok),
+                None,
+                Some(serde_json::json!({ "peer": peer })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "{tok_label} {uri} ({peer}) must return 403: {resp}"
+            );
+        }
+    }
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.lookup_peer_owner("victim@host-a").unwrap().as_deref(),
+            Some("agent-owner")
+        );
+        assert_eq!(store.lookup_peer_owner("victim@local").unwrap(), None);
+        assert_eq!(
+            store.lookup_handle("victim::victim@local").unwrap(),
+            None,
+            "rejected short-name liveness must not insert victim@local handle"
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Disconnecting an existing owned peer by short name must succeed and not insert a phantom @local handle.
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&short_worker_tok),
+        None,
+        Some(serde_json::json!({ "peer": "worker" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "short-name disconnect failed: {resp}");
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.lookup_handle("worker::worker@local").unwrap(),
+            None,
+            "short-name disconnect of existing peer must not insert a phantom worker@local handle"
+        );
+        assert_eq!(store.list_handles().unwrap().len(), handles_before);
+    }
+
+    // Valid heartbeat and disconnect for an existing peer succeed and preserve ownership and handle.
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&owner_agent_tok),
+        Some("victim@host-a"),
+        Some(serde_json::json!({ "peer": "victim@host-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner heartbeat failed: {resp}");
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&owner_agent_tok),
+        Some("victim@host-a"),
+        Some(serde_json::json!({ "peer": "victim@host-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner disconnect failed: {resp}");
+
+    // Human override can still heartbeat and disconnect an agent-owned peer while preserving its owner.
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&human_tok),
+        None,
+        Some(serde_json::json!({ "peer": "victim@host-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "human heartbeat override failed: {resp}");
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&human_tok),
+        None,
+        Some(serde_json::json!({ "peer": "victim@host-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "human disconnect override failed: {resp}");
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.lookup_peer_owner("victim@host-a").unwrap().as_deref(),
+            Some("agent-owner")
+        );
+    }
+
+    // Brand-new qualified disconnect and heartbeat under capacity succeed and persist ownership and handles.
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/disconnect",
+        Some(&fresh_disc_tok),
+        Some("fresh-disc@m"),
+        Some(serde_json::json!({ "peer": "fresh-disc@m" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "new peer disconnect under cap failed: {resp}");
+    assert_eq!(resp["status"], "offline");
+
+    let (st, resp) = json_request(
+        &app,
+        "POST",
+        "/api/peers/heartbeat",
+        Some(&fresh_hb_tok),
+        Some("fresh-hb@m"),
+        Some(serde_json::json!({ "peer": "fresh-hb@m" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "new peer heartbeat under cap failed: {resp}");
+    assert_eq!(resp["status"], "online");
+
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.lookup_peer_owner("fresh-disc@m").unwrap().as_deref(),
+            Some("fresh-disc")
+        );
+        assert!(
+            store
+                .lookup_handle("fresh-disc::fresh-disc@m")
+                .unwrap()
+                .is_some(),
+            "new peer disconnect under cap must persist handle"
+        );
+        assert_eq!(
+            store.lookup_peer_owner("fresh-hb@m").unwrap().as_deref(),
+            Some("fresh-hb")
+        );
+        assert!(
+            store
+                .lookup_handle("fresh-hb::fresh-hb@m")
+                .unwrap()
+                .is_some(),
+            "new peer heartbeat under cap must persist handle"
+        );
+    }
+}

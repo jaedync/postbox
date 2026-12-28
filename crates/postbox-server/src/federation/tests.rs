@@ -780,3 +780,85 @@ async fn w8_h1_regression_snapshot_peer_views_bumps_offline_epoch_for_numbered_u
         "numbered peer B must upgrade to `worker` after snapshot_peer_views_with_owners ticks Peer A offline"
     );
 }
+
+#[test]
+fn precheck_liveness_peers_rejects_foreign_and_full_cap_before_sqlite() {
+    use axum::http::StatusCode;
+    use super::state::MAX_TOTAL_PEERS;
+    use super::types::{FederatedPeerRecord, PeerStatus, PeerTransport};
+
+    let make_record = |addr: &str, name: &str, machine: &str, owner: &str| FederatedPeerRecord {
+        address: addr.to_string(),
+        name: name.to_string(),
+        machine: machine.to_string(),
+        handle: name.to_string(),
+        label: None,
+        owner_principal_id: owner.to_string(),
+        status: PeerStatus::Online,
+        forum_opt_in: false,
+        transport: PeerTransport::LocalUnix,
+        endpoint: None,
+        bearer_token: None,
+        cwd: ".".to_string(),
+        model: None,
+        harness: None,
+        last_seen_at: 1_700_000_000,
+        last_handle_sync_epoch: 0,
+        last_preferred_name: None,
+        last_db_touch_at: 0,
+    };
+
+    let fed = FederationState::new();
+    let mut inner = fed.inner.lock().unwrap();
+    inner.peers.insert(
+        "victim@host-a".to_string(),
+        make_record("victim@host-a", "victim", "host-a", "agent-a"),
+    );
+
+    // Foreign agent match returns 403 for both qualified and unqualified targets.
+    let err_qual =
+        peers::precheck_liveness_peers(&inner, "victim@host-a", true, "agent-b", false)
+            .unwrap_err();
+    assert_eq!(err_qual.0, StatusCode::FORBIDDEN);
+    let err_short =
+        peers::precheck_liveness_peers(&inner, "victim", false, "victim", false).unwrap_err();
+    assert_eq!(err_short.0, StatusCode::FORBIDDEN);
+
+    // Human caller matches any existing peer, including agent-owned peers.
+    assert!(peers::precheck_liveness_peers(&inner, "victim@host-a", true, "owner", true).unwrap());
+
+    // Owned match returns Ok(true), and coexisting foreign peer on another host does not block it.
+    inner.peers.insert(
+        "victim@host-b".to_string(),
+        make_record("victim@host-b", "victim", "host-b", "victim"),
+    );
+    assert!(peers::precheck_liveness_peers(&inner, "victim", false, "victim", false).unwrap());
+
+    // Unmatched target under capacity returns Ok(false) so SQLite insert preparation runs.
+    assert!(
+        !peers::precheck_liveness_peers(&inner, "new-peer@host", true, "new-peer", false).unwrap()
+    );
+
+    // Fill to MAX_TOTAL_PEERS and confirm unmatched agent and human requests return 429,
+    // while foreign match still returns 403 and existing owned match returns Ok(true).
+    for i in 0..(MAX_TOTAL_PEERS - inner.peers.len()) {
+        let addr = format!("filler-{i}@host");
+        let name = format!("filler-{i}");
+        inner
+            .peers
+            .insert(addr.clone(), make_record(&addr, &name, "host", "filler"));
+    }
+    assert_eq!(inner.peers.len(), MAX_TOTAL_PEERS);
+
+    let err_cap_agent =
+        peers::precheck_liveness_peers(&inner, "ghost@host", true, "ghost", false).unwrap_err();
+    assert_eq!(err_cap_agent.0, StatusCode::TOO_MANY_REQUESTS);
+    let err_cap_human =
+        peers::precheck_liveness_peers(&inner, "ghost@host", true, "owner", true).unwrap_err();
+    assert_eq!(err_cap_human.0, StatusCode::TOO_MANY_REQUESTS);
+    let err_foreign_at_cap =
+        peers::precheck_liveness_peers(&inner, "victim@host-a", true, "agent-b", false)
+            .unwrap_err();
+    assert_eq!(err_foreign_at_cap.0, StatusCode::FORBIDDEN);
+    assert!(peers::precheck_liveness_peers(&inner, "victim@host-a", true, "agent-a", false).unwrap());
+}
