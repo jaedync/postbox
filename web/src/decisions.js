@@ -13,9 +13,16 @@ export function dropDrafts(id) {
   replies = new Map();
 }
 
-/** A session ended. The form answers wait out of reach until `owner` signs in again. */
+function withoutConsent(draft) {
+  const isConsent = id => kindOf(JSON.parse(draft.fields.get(id) ?? '{}')) === 'confirm';
+  return { ...draft, values: Object.fromEntries(Object.entries(draft.values).filter(([id]) => !isConsent(id))) };
+}
+
+/** A session ended. The form answers and replies wait out of reach until `owner` signs in again, who then gives a consent again. */
 export function holdDrafts(owner) {
-  const waiting = drafts.size && owner != null ? { owner, drafts: new Map(drafts) } : held;
+  const texts = [...replies].map(([id, reply]) => [id, reply.state.text]).filter(([, text]) => text.trim());
+  const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
+  const waiting = forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
   dropDrafts();
   held = waiting;
 }
@@ -27,6 +34,7 @@ export function returnDrafts(isWriter) {
   held = null;
   if (!isWriter(waiting.owner)) return false;
   for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
+  for (const [id, text] of waiting.texts) if (!replies.has(id)) replies.set(id, { state: { tag: 'Editing', text } });
   return true;
 }
 

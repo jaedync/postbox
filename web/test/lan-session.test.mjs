@@ -188,3 +188,23 @@ test("password status maps each source, and an unknown answer asks for the curre
     assert.deepEqual(status(raw), { passwordSource: "stored", passwordlessLan: false, canRemovePassword: false });
   }
 });
+
+test("the page shows its own text for a lost connection and for the page of a proxy", async () => {
+  const { isTransientError } = await import("../src/api.js");
+  const text = "The hub did not answer. Try again.";
+  for (const [answer, status] of [
+    [() => { throw new TypeError("Load failed"); }, undefined],
+    [() => { throw new DOMException("The operation timed out.", "TimeoutError"); }, undefined],
+    [() => new Response("<html>502 Bad Gateway</html>", { status: 502 }), 502],
+  ]) {
+    const api = createApiClient({ getToken: () => "", fetchImpl: async () => answer() });
+    const err = await api.listThreads().catch((e) => e);
+    assert.equal(err.message, text);
+    assert.equal(err.status, status);
+    assert.equal(isTransientError(err), true);
+  }
+  const refused = createApiClient({ getToken: () => "", fetchImpl: async () => json(409, { error: "thread is already claimed" }) });
+  assert.equal((await refused.listThreads().catch((e) => e)).message, "thread is already claimed");
+  const busy = createApiClient({ getToken: () => "", fetchImpl: async () => json(500, { error: "disk full" }) });
+  assert.equal((await busy.listThreads().catch((e) => e)).message, "disk full", "an answer of the hub keeps its text");
+});

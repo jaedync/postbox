@@ -1986,3 +1986,39 @@ test("parseDeepLinkLocation gives hash routes precedence over ?artifact= and ign
   assert.equal(parseDeepLinkLocation("?artifact=../etc/passwd", ""), null);
   assert.equal(parseDeepLinkLocation("?artifact=a%20b", ""), null);
 });
+
+test('an opened link stays on its thread when another device answers it', () => {
+  for (const width of [390, 1280]) {
+    for (const visit of ['postVisit', 'linkVisit']) {
+      const opened = reduce(reduce(linkedMail(width), { type: 'OPEN_THREAD', id: 't-2', [visit]: true }), { type: 'LINK_OPENED' });
+      const answered = sampleThreads().map(t => t.id === 't-2' ? { ...t, record: { ...t.record, state: { phase: 'waiting_agent' }, approval: { pending: false } } } : t);
+      let s = reduce(opened, { type: 'THREADS_LOADED', threads: answered });
+      assert.equal(visibleThreads(s).some(t => t.id === 't-2'), false, 'precondition: it left the Inbox');
+      for (const action of [{ type: 'THREADS_LOADED', threads: answered }, { type: 'TRASH_LOADED', threads: sampleTrash() }, { type: 'VIEWPORT_CHANGED', width }]) {
+        s = reduce(s, action);
+        assert.equal(s.linkHold.tag, 'Bound', action.type);
+        assert.equal(s.activeThreadId, 't-2');
+        assert.equal(activeThreadOf(s)?.id, 't-2');
+        assert.equal(chosenThreadId(s), 't-2');
+      }
+      const trashed = reduce(s, { type: 'THREAD_TRASHED', id: 't-2' });
+      assert.equal(trashed.linkHold.tag, 'Held', 'a thread in the Trash is gone');
+      assert.equal(activeThreadOf(trashed), null);
+    }
+  }
+});
+
+test('the request on screen stays in the split reader when another device answers it', () => {
+  const answered = sampleThreads().map(t => t.id === 't-1' ? { ...t, record: { ...t.record, state: { phase: 'waiting_agent' }, approval: { pending: false } } } : t);
+  const loaded = { type: 'THREADS_LOADED', threads: answered };
+  const chosen = reduce(desktopMail(), { type: 'SELECT_THREAD', id: 't-1' });
+  const s = reduce(chosen, loaded);
+  assert.equal(visibleThreads(s).some(t => t.id === 't-1'), false, 'precondition: it left the Inbox');
+  assert.equal(activeThreadOf(s)?.id, 't-1');
+  assert.equal(activeThreadOf(reduce(s, loaded))?.id, 't-1', 'the next refresh keeps it');
+  assert.equal(activeThreadOf(reduce(s, { type: 'SELECT_THREAD', id: 't-2' }))?.id, 't-2', 'the reader moves');
+  assert.notEqual(activeThreadOf(reduce(s, { type: 'THREAD_TRASHED', id: 't-1' }))?.id, 't-1');
+  assert.notEqual(activeThreadOf(reduce(desktopMail(), loaded))?.id, 't-1', 'the default row was not chosen');
+  const snoozed = sampleThreads().map(t => t.id === 't-1' ? { ...t, record: { ...t.record, state: { phase: 'snoozed' } } } : t);
+  assert.notEqual(activeThreadOf(reduce(chosen, { type: 'THREADS_LOADED', threads: snoozed }))?.id, 't-1', 'Snooze moves on');
+});

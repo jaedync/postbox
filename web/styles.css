@@ -382,7 +382,12 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
 .notice-bar .btn { background: transparent; box-shadow: none; color: inherit; font-weight: 650; }
 .notice-bar .btn:hover:not(:disabled) { background: color-mix(in srgb, currentColor 16%, transparent); color: inherit; }
 .notice-bar.is-error { background: var(--err-bg); color: var(--err-fg); }
-@media (max-width: 767.98px) { .notice-bar { bottom: calc(76px + env(safe-area-inset-bottom)); } }
+@keyframes toast-down { from { opacity: 0; transform: translate(-50%, -16px) scale(0.96); } to { opacity: 1; transform: translate(-50%, 0); } }
+@media (max-width: 767.98px) {
+  .notice-bar { bottom: calc(76px + env(safe-area-inset-bottom)); }
+  /* Submit is at the bottom of a form, so the notice goes to the top. The keyboard does not hide it there. */
+  body:has(.form-actions) .notice-bar { top: calc(64px + env(safe-area-inset-top)); bottom: auto; animation-name: toast-down; }
+}
 
 .palette-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-start; justify-content: center; padding: 12vh 16px 16px; background: var(--veil); }
 .palette-modal { display: flex; flex-direction: column; width: min(640px, 100%); max-height: min(560px, calc(100dvh - 16vh)); border-radius: 18px; background: var(--raised); color: var(--fg); box-shadow: var(--shadow-pop); overflow: hidden; transform-origin: 50% 0; animation: unfold 200ms var(--spring); }

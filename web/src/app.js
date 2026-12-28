@@ -3632,18 +3632,34 @@ function renderArtifactForThread(thread) {
   });
 }
 
+// When the answer of the hub is lost, a person sends the form again. The conflict is then with their own
+// saved answer, so the page shows that receipt.
+async function savedAnswer(artifact, payload) {
+  const fresh = await loadNormalizedArtifact(artifact.id).catch((err) => {
+    console.warn("Could not compare with the saved answer; showing the conflict.", err?.status || err?.name);
+    return null;
+  });
+  if (!fresh?.submittedAt || fresh.artifact_rev !== artifact.artifact_rev) return null;
+  const same = (field) => JSON.stringify(fresh.answers[field.id] ?? null) === JSON.stringify(payload.answers[field.id] ?? null);
+  return artifact.fields.every(same) && fresh.feedback.trim() === (payload.feedback ?? "").trim() ? fresh : null;
+}
+
 async function submitStandaloneDecision(artifact, payload) {
   const id = artifact.id;
   if (standaloneFormSubmitsInFlight.has(id)) return;
   standaloneFormSubmitsInFlight.add(id);
   try {
     const result = await api.submitArtifactAnswers(id, payload);
-    if (state.view.tag !== "Artifact" || state.view.id !== id || state.sync.tag === "AuthRequired") return;
+    const left = () => state.view.tag !== "Artifact" || state.view.id !== id || state.sync.tag === "AuthRequired";
+    if (left()) return;
     if (result.conflict) {
+      const saved = await savedAnswer(artifact, payload);
+      if (left()) return;
+      if (saved) dropDrafts(id);
       dispatch({
         type: "ARTIFACT_LOADED",
         id,
-        artifact: { ...artifact, conflict: { server_rev: result.server_rev } },
+        artifact: saved ?? { ...artifact, conflict: { server_rev: result.server_rev } },
       });
       return;
     }

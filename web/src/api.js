@@ -1012,9 +1012,19 @@ export function isTransientError(err) {
   return err?.status == null ? err instanceof TypeError || err?.name === "TimeoutError" : isTransientStatus(err.status);
 }
 
+const NO_ANSWER = "The hub did not answer. Try again.";
+
+// Each browser has its own text for a lost connection ("Load failed" in Safari), and the page shows it.
+function namedNetworkError(err) {
+  if (!(err instanceof TypeError) && err?.name !== "TimeoutError") return err;
+  return Object.assign(new TypeError(NO_ANSWER), { cause: err });
+}
+
 async function parseErrorResponse(res) {
   const raw = await res.text().catch(() => res.statusText || "");
-  let message = raw || `HTTP ${res.status}`;
+  // A proxy answers with its own page while the hub is down.
+  const plain = res.status >= 500 ? NO_ANSWER : raw || `HTTP ${res.status}`;
+  let message = plain;
   let code = null;
   try {
     const parsed = JSON.parse(raw);
@@ -1028,7 +1038,7 @@ async function parseErrorResponse(res) {
     }
   } catch (err) {
     if (!(err instanceof SyntaxError)) throw err;
-    message = raw || `HTTP ${res.status}`;
+    message = plain;
   }
   const err = new Error(message);
   err.status = res.status;
@@ -1632,9 +1642,13 @@ export function createApiClient({
     };
   }
 
-  function doFetch(url, options) {
+  async function doFetch(url, options) {
     const fn = fetchImpl ?? globalThis.fetch;
-    return fn(url, options);
+    try {
+      return await fn(url, options);
+    } catch (err) {
+      throw namedNetworkError(err);
+    }
   }
 
   function authHeaders() {

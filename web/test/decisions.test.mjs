@@ -314,3 +314,28 @@ test('thread refresh invalidates cached data when a different request replaces i
     assert.ok(!refreshed.threads[0].artifact);
   }
 });
+
+test('a reply waits through a sign-in, and a consent does not', async () => {
+  const { bindReply } = await import('../src/decisions.js');
+  const mount = text => {
+    const handlers = {};
+    const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
+    bindReply({ addEventListener() {} }, input, {}, { threadId: 't-1', send: async () => {} });
+    if (text != null) { input.value = text; handlers.input(); }
+    return input;
+  };
+  const form = { id: 'held', artifact_rev: 1, server_rev: 0, fields: [{ id: 'why', kind: 'text' }, { id: 'ok', type: 'confirm' }] };
+  dropDrafts();
+  mount('Not sent yet');
+  holdDrafts('ana');
+  assert.equal(mount().value, '', 'nobody reads the reply before a sign-in');
+  assert.equal(returnDrafts(owner => owner === 'ana'), true, 'a reply alone also waits');
+  assert.equal(mount().value, 'Not sent yet');
+  dropDrafts();
+  saveDraft(form, { why: 'typed', ok: true });
+  holdDrafts('ana');
+  returnDrafts(() => true);
+  assert.deepEqual(draftFor(form).values, { why: 'typed' });
+  dropDrafts();
+  assert.equal(mount().value, '');
+});

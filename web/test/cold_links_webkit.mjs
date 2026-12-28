@@ -132,6 +132,21 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
   });
 }
 
+test('iPhone 15: a notice about a failed answer leaves Submit free', async (t) => {
+  const server = await startServer(t, '--mode', 'local');
+  const made = await publish(server, 'form', 'Release decision');
+  const { page } = await freshBrowser(t, server, 'iPhone 15', {
+    path: `/a/${made.artifact.id}`, prepare: (page) => page.route(ARTIFACTS('/answers'), (route) => (route.request().method() === 'POST' ? route.abort() : route.continue()), { times: 3 }),
+  });
+  await assertOpen(page, 'Release decision');
+  await page.getByText('Yes', { exact: true }).first().tap();
+  const send = page.locator('form button[type="submit"]').filter({ visible: true }).first();
+  await send.tap();
+  await page.getByText('The hub did not answer. Try again.').waitFor();
+  const [button, notice] = [await send.boundingBox(), await page.locator('#notice-bar').boundingBox()];
+  assert.ok(notice.y >= 0 && notice.y + notice.height <= button.y, JSON.stringify({ button, notice }));
+});
+
 test('a link that the hub cannot open says so, and does not blame a permission', async (t) => {
   const server = await startServer(t, '--mode', 'local');
   const made = await publish(server, 'markdown', 'Findings of today');

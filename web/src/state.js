@@ -490,6 +490,17 @@ function updateThreadById(threads, id, updater) {
   return threads.map((t) => (t.id === id ? updater(t) : t));
 }
 
+// Another device can answer the request that the reader chose, or an agent can take the thread. It then
+// leaves this list, but it stays in the reader until the reader moves.
+function holdChosenReader(state, threads, afterSend) {
+  if (afterSend.tag === 'Holding' || state.linkHold.tag !== 'None' || state.view.tag !== 'Mail' || state.viewport !== 'split') return afterSend;
+  const shown = activeThreadOf(state);
+  if (!shown || shown.id !== state.chosen) return afterSend;
+  const now = threads.find((t) => t.id === shown.id);
+  const left = now && now.trashed_at == null && mailFilterOfThread(now) === 'all' && activeMailFilter(state) !== 'all';
+  return left ? transitionAfterSend(afterSend, { type: 'AFTER_SEND_HOLD', threadId: shown.id }) : afterSend;
+}
+
 function syncQueueSelection(next, preferActiveId = true) {
   const list = visibleThreads(next);
   const heldId = heldThreadId(next);
@@ -610,7 +621,9 @@ function transitionLinkHold(state, action, next) {
       // A refresh can move the target out of this filter before its post loads.
       // Require a fresh selection of the target before a reveal can release it.
       // While a command on the bound thread runs, its result decides (READER_ACTED).
-      if (hold.tag === 'Bound' && !hold.acting && next.activeThreadId !== hold.threadId) return { tag: 'Held' };
+      // A thread that only left this filter (another device answered it) stays on screen.
+      if (hold.tag === 'Bound' && !hold.acting && next.activeThreadId !== hold.threadId &&
+          !next.threads.some(t => t.id === hold.threadId && t.trashed_at == null)) return { tag: 'Held' };
       if (hold.tag === 'Target' && (next.activeThreadId !== hold.threadId ||
           (action.type === 'THREAD_PHASE_CHANGED' && action.id === hold.threadId && action.state?.phase === 'snoozed'))) {
         return { tag: 'Held' };
@@ -726,8 +739,8 @@ function applyLinkHold(state, action, next) {
   if (linkHold.tag === 'Held') {
     return { ...next, linkHold, activeThreadId: null, selectedIndex: -1, agentsSelectedConversation: null };
   }
-  // While a command on the bound thread runs, no fallback row may take its place.
-  if (linkHold.tag === 'Bound' && linkHold.acting && next.activeThreadId !== linkHold.threadId) {
+  // While an opened link holds its thread, no fallback row may take its place.
+  if (linkHold.tag === 'Bound' && next.activeThreadId !== linkHold.threadId) {
     // Keep the queue position, so an accepted command advances to the next row.
     const index = visibleThreads(next).findIndex(t => t.id === linkHold.threadId);
     return { ...next, linkHold, activeThreadId: linkHold.threadId, selectedIndex: index >= 0 ? index : state.selectedIndex };
@@ -844,7 +857,7 @@ function reduceWorkspace(state, action) {
       const afterSend =
         heldId && !threads.some((t) => t.id === heldId && t.trashed_at == null)
           ? transitionAfterSend(state.afterSend, { type: "AFTER_SEND_CLEAR" })
-          : state.afterSend;
+          : holdChosenReader(state, threads, state.afterSend);
       const next = {
         ...state,
         threads,
