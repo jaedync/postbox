@@ -974,3 +974,576 @@ async fn l1_artifact_html_csp_omits_popups_to_escape_sandbox() {
         "L1: untrusted HTML artifact CSP must not grant allow-popups-to-escape-sandbox: {csp}"
     );
 }
+
+#[tokio::test]
+async fn r1_h1_expired_cached_token_rejected_on_web_assets_without_flushing_other_sessions() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    store.set_password("web-asset-secret", 100).unwrap();
+    let now = now_secs();
+    let short_exp = now + 2;
+    let (_, short_tok) = store
+        .issue_scoped_token_with_expiry("human", "owner", "short-web", now, Some(short_exp))
+        .unwrap();
+    let (_, active_tok) = store
+        .issue_scoped_token_with_expiry("human", "owner", "long-web", now, Some(now + 3600))
+        .unwrap();
+
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let short_cookie = format!("postbox_session={short_tok}");
+    let active_cookie = format!("postbox_session={active_tok}");
+
+    // Warm TokenAuthCache for both human sessions via GET / (non-/api/* route).
+    let (st, hdrs, _) = send_req(
+        &app,
+        "GET",
+        "/",
+        Some(loopback),
+        &[("cookie", &short_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ui_ver = hdrs
+        .get("x-postbox-ui-version")
+        .expect("authenticated workspace GET / must set x-postbox-ui-version")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let (st, active_hdrs, _) = send_req(
+        &app,
+        "GET",
+        "/",
+        Some(loopback),
+        &[("cookie", &active_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(active_hdrs.contains_key("x-postbox-ui-version"));
+
+    let app_js_path = format!("/ui/{ui_ver}/src/app.js");
+    let (st, _, _) = send_req(
+        &app,
+        "GET",
+        &app_js_path,
+        Some(loopback),
+        &[("cookie", &short_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = send_req(
+        &app,
+        "GET",
+        "/paintings/manifest.json",
+        Some(loopback),
+        &[("cookie", &short_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let gen_before = state.federation.token_cache_generation();
+
+    // Advance past short_tok's expires_at, then hit ONLY non-/api/* web_assets routes first.
+    while now_secs() < short_exp {
+        tokio::task::yield_now().await;
+    }
+
+    let (st, root_hdrs, root_body) = send_req(
+        &app,
+        "GET",
+        "/",
+        Some(loopback),
+        &[("cookie", &short_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !root_hdrs.contains_key("x-postbox-ui-version"),
+        "H1: expired cached token must receive landing page, not authenticated workspace"
+    );
+    assert_eq!(
+        root_hdrs
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY"),
+        "H1: landing page response must carry X-Frame-Options: DENY"
+    );
+    assert!(
+        root_body
+            .as_str()
+            .is_some_and(|html| html.contains("password-input")),
+        "H1: expired cached token on GET / must see sign-in landing HTML"
+    );
+
+    let (st, _, _) = send_req(
+        &app,
+        "GET",
+        &app_js_path,
+        Some(loopback),
+        &[("cookie", &short_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "H1: expired cached token must get 401 on /ui/<ver>/src/app.js without calling /api/*"
+    );
+
+    let (st, _, _) = send_req(
+        &app,
+        "GET",
+        "/paintings/manifest.json",
+        Some(loopback),
+        &[("cookie", &short_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "H1: expired cached token must get 401 on /paintings/manifest.json without calling /api/*"
+    );
+
+    // Evicting one expired token must NOT flush unrelated active sessions via invalidate_all().
+    assert_eq!(
+        state.federation.token_cache_generation(),
+        gen_before,
+        "H1: evicting a single expired token must not bump token_cache generation"
+    );
+
+    let (st, active_after_hdrs, _) = send_req(
+        &app,
+        "GET",
+        "/",
+        Some(loopback),
+        &[("cookie", &active_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        active_after_hdrs.contains_key("x-postbox-ui-version"),
+        "H1: unrelated active session must remain authenticated"
+    );
+}
+
+#[tokio::test]
+async fn r1_m2_pinned_https_client_ignores_proxy_env_vars() {
+    if let Ok(pinned_raw) = std::env::var("POSTBOX_R1_M2_PINNED_ADDR") {
+        let pinned_addr: SocketAddr = pinned_raw.parse().unwrap();
+        let url = format!(
+            "https://pinned.example.test:{}/api/federation/forward",
+            pinned_addr.port()
+        );
+        let _ = http_request_pinned(
+            "POST",
+            &url,
+            &[pinned_addr],
+            None,
+            &[],
+            Some(json!({"kind": "peer_send"})),
+            Duration::from_secs(2),
+        )
+        .await;
+        return;
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let pinned_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pinned_addr = pinned_listener.local_addr().unwrap();
+
+    let proxy_hit = Arc::new(AtomicBool::new(false));
+    let pinned_hit = Arc::new(AtomicBool::new(false));
+    let proxy_hit_c = Arc::clone(&proxy_hit);
+    let pinned_hit_c = Arc::clone(&pinned_hit);
+
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = proxy_listener.accept().await {
+            proxy_hit_c.store(true, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+    let pinned_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = pinned_listener.accept().await {
+            pinned_hit_c.store(true, Ordering::SeqCst);
+            drop(sock);
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("POSTBOX_R1_M2_PINNED_ADDR", pinned_addr.to_string())
+            .arg("sec_proxy_csrf_ssrf_expiry::r1_m2_pinned_https_client_ignores_proxy_env_vars")
+            .arg("--exact")
+            .arg("--nocapture")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child process did not run expected test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    proxy_task.abort();
+    pinned_task.abort();
+    assert!(
+        !proxy_hit.load(Ordering::SeqCst),
+        "M2: pinned HTTPS client must ignore HTTPS_PROXY/ALL_PROXY env vars"
+    );
+    assert!(
+        pinned_hit.load(Ordering::SeqCst),
+        "M2: pinned HTTPS client must connect directly to pinned_addrs"
+    );
+}
+
+#[tokio::test]
+async fn r1_m3_event_ticket_expiry_clamped_to_backing_token_expiry() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let now = now_secs();
+    let short_exp = now + 2;
+    let (_, short_tok) = store
+        .issue_scoped_token_with_expiry("human", "owner", "short-sse", now, Some(short_exp))
+        .unwrap();
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+    let auth = format!("Bearer {short_tok}");
+
+    let (st, _, body) = send_req(
+        &app,
+        "POST",
+        "/api/events/ticket",
+        None,
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "short-lived token must mint ticket: {body}");
+    let ticket_exp = body["expires_at"]
+        .as_u64()
+        .expect("ticket response must include expires_at");
+    assert!(
+        ticket_exp <= short_exp,
+        "M3: event ticket expires_at ({ticket_exp}) must not exceed token expires_at ({short_exp})"
+    );
+    let ticket_in = body["expires_in"]
+        .as_u64()
+        .expect("ticket response must include expires_in");
+    assert!(
+        ticket_in <= 2,
+        "M3: clamped ticket expires_in ({ticket_in}) must reflect clamped TTL"
+    );
+
+    // Once backing token expires, minting a new ticket must fail with 401.
+    while now_secs() < short_exp {
+        tokio::task::yield_now().await;
+    }
+    let (st, _, body) = send_req(
+        &app,
+        "POST",
+        "/api/events/ticket",
+        None,
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "M3: expired backing token must get 401 on POST /api/events/ticket, got {st}: {body}"
+    );
+}
+
+#[tokio::test]
+async fn r1_l1_forward_replay_header_symmetry_and_empty_correlation_id() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "owner", 100)
+        .unwrap();
+    let (_, relay_m9) = store
+        .issue_scoped_token("relay", "m9", "relay-m9", 100)
+        .unwrap();
+
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    state.federation.set_allow_local_federation(true);
+    let app = router(Arc::clone(&state));
+    let human_auth = format!("Bearer {human_tok}");
+    let relay_auth = format!("Bearer {relay_m9}");
+
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/peers/register",
+        None,
+        &[("authorization", &human_auth)],
+        Some(json!({"name": "local", "machine": "m1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/peers/register",
+        None,
+        &[("authorization", &human_auth)],
+        Some(json!({
+            "name": "far",
+            "machine": "m9",
+            "endpoint": "http://127.0.0.1:19999",
+            "bearer_token": "pbx_remote"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Timestamp without nonce must fail closed with 400 (header symmetry).
+    let fresh_ts = now_secs().to_string();
+    let (st, _, body) = send_req(
+        &app,
+        "POST",
+        "/api/federation/forward",
+        None,
+        &[
+            ("authorization", &relay_auth),
+            ("x-postbox-timestamp", &fresh_ts),
+        ],
+        Some(json!({
+            "kind": "peer_send",
+            "correlation_id": "sym-1",
+            "from": "far@m9",
+            "to": "local@m1",
+            "text": "ts-without-nonce"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "L1: X-Postbox-Timestamp without X-Postbox-Nonce must return 400, got {st}: {body}"
+    );
+
+    // Empty or whitespace PeerSend correlation_id must be rejected with 400 (cannot bypass dedup).
+    for bad_corr in ["", "   ", "\t\n"] {
+        let (st, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/federation/forward",
+            None,
+            &[("authorization", &relay_auth)],
+            Some(json!({
+                "kind": "peer_send",
+                "correlation_id": bad_corr,
+                "from": "far@m9",
+                "to": "local@m1",
+                "text": "empty-corr"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "L1: blank PeerSend correlation_id `{bad_corr:?}` must return 400, got {st}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r1_l2_list_tokens_exposes_expires_at_and_expired_status() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let now = now_secs();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "owner-legacy", now)
+        .unwrap();
+    let future_exp = now + 3600;
+    let past_exp = now.saturating_sub(60);
+    let (active_exp_rec, _) = store
+        .issue_scoped_token_with_expiry("agent", "bot-a", "active-exp", now, Some(future_exp))
+        .unwrap();
+    let (expired_rec, _) = store
+        .issue_scoped_token_with_expiry("agent", "bot-b", "expired-tok", now.saturating_sub(120), Some(past_exp))
+        .unwrap();
+
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+    let auth = format!("Bearer {human_tok}");
+
+    let (st, _, body) = send_req(
+        &app,
+        "GET",
+        "/api/tokens",
+        None,
+        &[("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "list tokens failed: {body}");
+    let items = body.as_array().expect("GET /api/tokens must return array");
+
+    let legacy = items
+        .iter()
+        .find(|t| t["label"] == "owner-legacy")
+        .expect("legacy token in list");
+    assert_eq!(legacy["status"], "active");
+    assert!(
+        legacy.get("expires_at").is_none(),
+        "L2: non-expiring token should omit expires_at: {legacy}"
+    );
+
+    let active_exp = items
+        .iter()
+        .find(|t| t["id"] == active_exp_rec.id)
+        .expect("active expiring token in list");
+    assert_eq!(active_exp["status"], "active");
+    assert_eq!(
+        active_exp["expires_at"].as_u64(),
+        Some(future_exp),
+        "L2: active expiring token must expose expires_at: {active_exp}"
+    );
+
+    let expired = items
+        .iter()
+        .find(|t| t["id"] == expired_rec.id)
+        .expect("expired unrevoked token in list");
+    assert_eq!(
+        expired["status"], "expired",
+        "L2: expired unrevoked token must report status=expired, got: {expired}"
+    );
+    assert_eq!(
+        expired["expires_at"].as_u64(),
+        Some(past_exp),
+        "L2: expired token must expose expires_at: {expired}"
+    );
+}
+
+#[tokio::test]
+async fn r1_l4_cookie_csrf_rejects_duplicate_or_non_utf8_sec_fetch_origin_referer() {
+    use axum::http::HeaderValue;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human_tok = store
+        .issue_token(&Principal::Human { id: "owner".into() }, "owner", 100)
+        .unwrap();
+    let state = AppState::new_with_config(store, ServerMode::Hub, None);
+    let app = router(Arc::clone(&state));
+    let cookie = format!("postbox_session={human_tok}");
+    let payload = json!({ "slug": "csrf-dup-test", "title": "CSRF dup test" }).to_string();
+
+    let send_raw = |mut req: Request<Body>| {
+        let app = app.clone();
+        async move {
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 51234))));
+            app.oneshot(req).await.unwrap().status()
+        }
+    };
+
+    // 1. Duplicate Sec-Fetch-Site headers (same-origin + cross-site).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/threads")
+        .header(header::COOKIE, &cookie)
+        .header(header::HOST, "hub.example")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-site", "cross-site")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.clone()))
+        .unwrap();
+    assert_eq!(
+        send_raw(req).await,
+        StatusCode::FORBIDDEN,
+        "L4: duplicate Sec-Fetch-Site must be rejected with 403"
+    );
+
+    // 2. Non-UTF-8 Sec-Fetch-Site header alongside valid Origin.
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/threads")
+        .header(header::COOKIE, &cookie)
+        .header(header::HOST, "hub.example")
+        .header(header::ORIGIN, "http://hub.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.clone()))
+        .unwrap();
+    req.headers_mut().insert(
+        "sec-fetch-site",
+        HeaderValue::from_bytes(b"same-\xfforigin").unwrap(),
+    );
+    assert_eq!(
+        send_raw(req).await,
+        StatusCode::FORBIDDEN,
+        "L4: non-UTF-8 Sec-Fetch-Site must be rejected with 403"
+    );
+
+    // 3. Duplicate Origin headers (valid + evil).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/threads")
+        .header(header::COOKIE, &cookie)
+        .header(header::HOST, "hub.example")
+        .header(header::ORIGIN, "http://hub.example")
+        .header(header::ORIGIN, "http://evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.clone()))
+        .unwrap();
+    assert_eq!(
+        send_raw(req).await,
+        StatusCode::FORBIDDEN,
+        "L4: duplicate Origin must be rejected with 403"
+    );
+
+    // 4. Duplicate Referer headers (valid + evil).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/threads")
+        .header(header::COOKIE, &cookie)
+        .header(header::HOST, "hub.example")
+        .header(header::REFERER, "http://hub.example/a")
+        .header(header::REFERER, "http://evil.example/b")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.clone()))
+        .unwrap();
+    assert_eq!(
+        send_raw(req).await,
+        StatusCode::FORBIDDEN,
+        "L4: duplicate Referer must be rejected with 403"
+    );
+
+    // 5. Non-UTF-8 Referer header even when Origin is valid.
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/threads")
+        .header(header::COOKIE, &cookie)
+        .header(header::HOST, "hub.example")
+        .header(header::ORIGIN, "http://hub.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload))
+        .unwrap();
+    req.headers_mut().insert(
+        header::REFERER,
+        HeaderValue::from_bytes(b"http://hub.example/\xff").unwrap(),
+    );
+    assert_eq!(
+        send_raw(req).await,
+        StatusCode::FORBIDDEN,
+        "L4: non-UTF-8 Referer must be rejected with 403"
+    );
+}

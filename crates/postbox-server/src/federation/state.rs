@@ -17,8 +17,8 @@ fn hash_token_bytes(raw: &str) -> [u8; 32] {
 /// Generation-guarded in-memory cache of active bearer/cookie tokens keyed by SHA-256 digest.
 /// Any revocation increments `generation` under the write lock and clears all entries so a
 /// concurrent DB read started before revocation can never re-populate a revoked token.
-/// Cached entries authorize by `(id, scope, principal_id, revoked_at)`; callers needing a
-/// freshly renamed display handle query `Store::lookup_handle` directly.
+/// Cached entries authorize by `(id, scope, principal_id, revoked_at, expires_at)`; callers
+/// needing a freshly renamed display handle query `Store::lookup_handle` directly.
 pub(crate) struct TokenAuthCache {
     generation: AtomicU64,
     entries: RwLock<HashMap<[u8; 32], StoredToken>>,
@@ -37,15 +37,41 @@ impl TokenAuthCache {
     }
 
     pub(crate) fn get(&self, raw_token: &str) -> Option<StoredToken> {
+        self.get_at(raw_token, crate::now_secs())
+    }
+
+    pub(crate) fn get_at(&self, raw_token: &str, now: u64) -> Option<StoredToken> {
         let key = hash_token_bytes(raw_token);
-        let guard = self
-            .entries
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(&key).cloned()
+        let entry = {
+            let guard = self
+                .entries
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&key).cloned()
+        };
+        match entry {
+            Some(tok) if tok.expires_at.is_some_and(|exp| now >= exp) => {
+                // Evict only the expired entry without bumping generation or flushing active sessions.
+                let mut guard = self
+                    .entries
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard
+                    .get(&key)
+                    .is_some_and(|cur| cur.expires_at.is_some_and(|exp| now >= exp))
+                {
+                    guard.remove(&key);
+                }
+                None
+            }
+            other => other,
+        }
     }
 
     pub(crate) fn insert_if_fresh(&self, raw_token: &str, tok: StoredToken, expected_gen: u64) {
+        if tok.expires_at.is_some_and(|exp| crate::now_secs() >= exp) {
+            return;
+        }
         let key = hash_token_bytes(raw_token);
         let mut guard = self
             .entries
@@ -372,6 +398,9 @@ impl FederationState {
 
     /// Convert a verified [`StoredToken`] into its [`AuthContext`].
     pub(crate) fn auth_context_from_token(rec: StoredToken) -> Result<AuthContext, StatusCode> {
+        if rec.expires_at.is_some_and(|exp| crate::now_secs() >= exp) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
         let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;
         Ok(AuthContext::Scoped {
             scope,
@@ -582,13 +611,7 @@ impl FederationState {
     ) -> Result<AuthContext, StatusCode> {
         match self.resolve_token(store_mutex, headers)? {
             None => Ok(AuthContext::Public),
-            Some(rec) => {
-                let scope = TokenScope::from_str(&rec.scope).map_err(|_| StatusCode::UNAUTHORIZED)?;
-                Ok(AuthContext::Scoped {
-                    scope,
-                    principal_id: rec.principal_id,
-                })
-            }
+            Some(rec) => Self::auth_context_from_token(rec),
         }
     }
 
@@ -620,15 +643,20 @@ impl FederationState {
 
     /// Mint a short-lived single-use SSE / `/api/wait` ticket bound to an authenticated token ID.
     /// Verifies under the `event_tickets` lock that no token revocation occurred since
-    /// `expected_gen` was snapshotted before authenticating the caller (PB-FV01).
+    /// `expected_gen` was snapshotted before authenticating the caller (PB-FV01), and caps
+    /// ticket lifetime at `token_expires_at` when the backing token expires.
     pub fn mint_event_ticket(
         &self,
         token_id: String,
         scope: TokenScope,
         principal_id: String,
+        token_expires_at: Option<u64>,
         now: u64,
         expected_gen: u64,
     ) -> Result<(String, u64), StatusCode> {
+        if token_expires_at.is_some_and(|exp| now >= exp) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
         let mut tickets = self
             .event_tickets
             .lock()
@@ -641,7 +669,8 @@ impl FederationState {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let ticket = generate_event_ticket();
-        let expires_at = now.saturating_add(EVENT_TICKET_TTL_SECS);
+        let default_exp = now.saturating_add(EVENT_TICKET_TTL_SECS);
+        let expires_at = token_expires_at.map_or(default_exp, |tok_exp| default_exp.min(tok_exp));
         tickets.insert(
             ticket.clone(),
             EventTicketRecord {

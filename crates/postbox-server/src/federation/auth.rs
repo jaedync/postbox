@@ -26,7 +26,7 @@ use serde::Deserialize;
 use crate::{now_secs, AppState};
 
 use super::crypto::{generate_device_code, generate_user_code};
-use super::state::{FederationInner, EVENT_TICKET_TTL_SECS};
+use super::state::FederationInner;
 use super::types::{
     transition_device_auth, AuthContext, DeviceAuthCommand, DeviceAuthError, DeviceAuthRecord,
     DeviceAuthState, TokenMetadata, TokenScope,
@@ -143,6 +143,30 @@ fn request_host_matches(
     forwarded_matches == Some(true)
 }
 
+fn single_csrf_header<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+    label: &str,
+) -> Result<Option<&'a str>, (StatusCode, String)> {
+    let mut vals = headers.get_all(name).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("duplicate {label} header on cookie request"),
+        ));
+    }
+    let val = first.to_str().map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("invalid {label} header on cookie request"),
+        )
+    })?;
+    Ok(Some(val))
+}
+
 /// Reject cross-site/cross-origin state-changing requests authenticated via the `postbox_session` cookie.
 pub(crate) fn verify_cookie_csrf(
     state: &AppState,
@@ -159,7 +183,7 @@ pub(crate) fn verify_cookie_csrf(
     };
     let mut saw_same_origin_proof = false;
 
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    if let Some(sfs) = single_csrf_header(headers, "sec-fetch-site", "Sec-Fetch-Site")? {
         let val = sfs.trim();
         if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
             return Err((
@@ -170,13 +194,10 @@ pub(crate) fn verify_cookie_csrf(
         saw_same_origin_proof = true;
     }
 
-    if let Some(origin_raw) = headers.get(axum::http::header::ORIGIN) {
-        let origin_str = origin_raw.to_str().map_err(|_| {
-            (
-                StatusCode::FORBIDDEN,
-                "invalid Origin header on cookie request".into(),
-            )
-        })?;
+    let origin_str = single_csrf_header(headers, "origin", "Origin")?;
+    let referer_str = single_csrf_header(headers, "referer", "Referer")?;
+
+    if let Some(origin_str) = origin_str {
         let Some(authority) = extract_url_authority(origin_str) else {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -190,13 +211,7 @@ pub(crate) fn verify_cookie_csrf(
             ));
         }
         saw_same_origin_proof = true;
-    } else if let Some(referer_raw) = headers.get(axum::http::header::REFERER) {
-        let referer_str = referer_raw.to_str().map_err(|_| {
-            (
-                StatusCode::FORBIDDEN,
-                "invalid Referer header on cookie request".into(),
-            )
-        })?;
+    } else if let Some(referer_str) = referer_str {
         let Some(authority) = extract_url_authority(referer_str) else {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -263,14 +278,6 @@ pub async fn auth_scope_middleware(
     }
 
     let is_public_auth_route = is_public_auth_route(&method, &path);
-
-    // Evict expired cached tokens before resolution so bounded session lifetimes take effect immediately.
-    if let Ok(Some(raw_tok)) = super::state::extract_credential_token(req.headers())
-        && let Some(cached) = state.federation.token_cache().get(&raw_tok)
-        && cached.expires_at.is_some_and(|exp| now_secs() >= exp)
-    {
-        state.federation.token_cache().invalidate_all();
-    }
 
     let auth = if is_event_stream_route(&method, &path) {
         let ticket = extract_query_param(req.uri().query(), "ticket");
@@ -372,12 +379,6 @@ pub(super) async fn mint_event_ticket(
     // PB-FV01: Snapshot token_cache generation before resolving the token and verify it under
     // `event_tickets.lock()`. Retry once in case an unrelated token was revoked concurrently;
     // a revoked caller fails `resolve_token` with 401 on retry.
-    if let Ok(Some(raw_tok)) = super::state::extract_credential_token(&headers)
-        && let Some(cached) = state.federation.token_cache().get(&raw_tok)
-        && cached.expires_at.is_some_and(|exp| now_secs() >= exp)
-    {
-        state.federation.token_cache().invalidate_all();
-    }
     for attempt in 0..2 {
         let gen_before = state.federation.token_cache_generation();
         let tok = state
@@ -394,14 +395,19 @@ pub(super) async fn mint_event_ticket(
             return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
         };
         let now = now_secs();
-        match state
-            .federation
-            .mint_event_ticket(tok.id, scope, principal_id, now, gen_before)
-        {
+        match state.federation.mint_event_ticket(
+            tok.id,
+            scope,
+            principal_id,
+            tok.expires_at,
+            now,
+            gen_before,
+        ) {
             Ok((ticket, expires_at)) => {
+                let expires_in = expires_at.saturating_sub(now);
                 return Ok(Json(serde_json::json!({
                     "ticket": ticket,
-                    "expires_in": EVENT_TICKET_TTL_SECS,
+                    "expires_in": expires_in,
                     "expires_at": expires_at,
                 })));
             }

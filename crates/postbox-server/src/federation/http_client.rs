@@ -313,6 +313,8 @@ async fn http_request_pinned_https(
     let req_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| HttpClientError::InvalidUrl(format!("invalid HTTP method `{method}`")))?;
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .resolve_to_addrs(host, pinned_addrs)
