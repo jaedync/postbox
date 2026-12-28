@@ -291,6 +291,23 @@ impl FederationState {
         super::validation::has_foreign_peer_with_short_name(state, short_name, caller_id)
     }
 
+    /// Return true if `LocalBroker` holds a peer keyed by `short_name` whose authenticated
+    /// owner principal differs from `caller_id`.
+    pub(crate) async fn has_foreign_broker_peer(
+        state: &crate::AppState,
+        short_name: &str,
+        caller_id: &str,
+    ) -> bool {
+        let name = short_name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let b = state.broker.lock().await;
+        b.peer_owners
+            .get(name)
+            .is_some_and(|owner| owner != caller_id)
+    }
+
     /// Validate and authorize an HTTP `POST /api/rpc` `RpcRequest::Register` call, claiming
     /// durable ownership of the qualified `name@machine` address before updating `LocalBroker`.
     /// Returns `(normalized_name, normalized_machine, owner_principal_id)`.

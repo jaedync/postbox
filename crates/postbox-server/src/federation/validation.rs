@@ -237,8 +237,10 @@ pub(super) fn lookup_durable_peer_owner(
 ///    that recorded `owner_principal_id` MUST equal `caller_id` unconditionally (prevents
 ///    cross-token squatting after offline pruning or hub restart, even if another token's
 ///    `principal_id` matches the short prefix).
-/// 3. Otherwise (never registered), only direct identity match (`principal_matches_peer`) is
-///    allowed; an unqualified target is NEVER authorized from a foreign `@machine` registration.
+/// 3. Otherwise, if `peer_or_from` is an unqualified short name (`!target.contains('@')`) and ANY
+///    live or durably owned peer with that short name belongs to another principal, deny (`false`).
+/// 4. Otherwise (never registered and no foreign peer holds that short name), only direct identity
+///    match (`principal_matches_peer`) is allowed.
 pub fn principal_owns_peer(
     state: &AppState,
     caller_id: &str,
@@ -256,6 +258,9 @@ pub fn principal_owns_peer(
     }
     if let Some(durable_owner) = lookup_durable_peer_owner(state, &target)? {
         return Ok(durable_owner == caller_id);
+    }
+    if !target.contains('@') && has_foreign_peer_with_short_name(state, &target, caller_id)? {
+        return Ok(false);
     }
     Ok(principal_matches_peer(caller_id, &target))
 }

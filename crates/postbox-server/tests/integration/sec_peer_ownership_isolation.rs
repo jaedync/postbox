@@ -1617,3 +1617,253 @@ async fn l_r1_3_whitespace_around_at_sign_cannot_bypass_peer_ownership() {
     }
 }
 
+#[tokio::test]
+async fn h_r2_1_short_name_peer_inbox_and_sibling_endpoints_block_foreign_prefix_agent() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent_a = store
+        .issue_token(&Principal::Agent { id: "agent-a".into() }, "a", 1)
+        .unwrap();
+    let bob = store
+        .issue_token(&Principal::Agent { id: "bob".into() }, "bob", 1)
+        .unwrap();
+    let foreign_victim = store
+        .issue_token(&Principal::Agent { id: "victim".into() }, "fv", 1)
+        .unwrap();
+
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+
+    // 1. `agent-a` registers `victim@host` via HTTP peer registration AND registers short name
+    //    `victim` on `host` via HTTP `/api/rpc`, while `bob` registers `bob@host`.
+    for (tok, peer) in [(&agent_a, "victim@host"), (&bob, "bob@host")] {
+        let (st, v) = req_json(
+            &app,
+            "POST",
+            "/api/peers/register",
+            Some(tok),
+            Some(json!({ "peer": peer })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/rpc",
+        Some(&agent_a),
+        Some(json!({
+            "op": "register",
+            "id": "victim@host",
+            "name": "victim",
+            "machine": "host",
+            "cwd": "/work"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner RPC register must succeed: {v}");
+    assert_eq!(v["status"], "ok", "{v}");
+
+    // 2. `bob@host` sends "H-R2-1-SECRET" to `victim@host` (bridged into `broker.inboxes["victim"]`).
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&bob),
+        Some(json!({
+            "from": "bob@host",
+            "to": "victim@host",
+            "text": "H-R2-1-SECRET"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // 3. Foreign prefix-matching agent `victim` MUST get 403 on BOTH GET and POST `/api/peers/inbox/victim`
+    //    and MUST NOT drain or delete the bridged secret.
+    for method in ["GET", "POST"] {
+        let (st, v) = req_json(
+            &app,
+            method,
+            "/api/peers/inbox/victim",
+            Some(&foreign_victim),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "H-R2-1 ({method} /api/peers/inbox/victim): foreign prefix agent must get 403, got {st}: {v}"
+        );
+    }
+
+    // 4. Legitimate owner `agent-a` MUST still receive "H-R2-1-SECRET" from `/api/peers/inbox/victim@host`.
+    let (st, inbox) = req_json(
+        &app,
+        "GET",
+        "/api/peers/inbox/victim@host",
+        Some(&agent_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    let texts: Vec<&str> = inbox
+        .as_array()
+        .expect("inbox must be an array")
+        .iter()
+        .filter_map(|m| m["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["H-R2-1-SECRET"],
+        "H-R2-1: legitimate owner must still receive H-R2-1-SECRET untouched: {inbox}"
+    );
+
+    // 5. Sibling short-name endpoints MUST also reject foreign prefix agent `victim` with 403.
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/peers/send",
+            Some(json!({ "from": "victim", "to": "bob@host", "text": "spoof" })),
+        ),
+        (
+            "POST",
+            "/api/peers/ask",
+            Some(json!({ "from": "victim", "to": "bob@host", "text": "spoof", "wait": false })),
+        ),
+        (
+            "POST",
+            "/api/peers/reply",
+            Some(json!({ "correlation_id": "nonexistent", "from": "victim", "text": "spoof" })),
+        ),
+        (
+            "POST",
+            "/api/peers/heartbeat",
+            Some(json!({ "peer": "victim" })),
+        ),
+        (
+            "POST",
+            "/api/peers/disconnect",
+            Some(json!({ "peer": "victim" })),
+        ),
+        (
+            "POST",
+            "/api/rpc",
+            Some(json!({ "op": "send", "from": "victim", "to": "bob@host", "text": "spoof" })),
+        ),
+    ] {
+        let (st, v) = req_json(&app, method, uri, Some(&foreign_victim), body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "H-R2-1 sibling ({method} {uri}): foreign prefix agent must get 403, got {st}: {v}"
+        );
+    }
+
+    for uri in [
+        "/api/events?peer=victim",
+        "/api/events/replay?peer=victim",
+        "/api/wait?peer=victim&since=0&timeout_ms=20",
+    ] {
+        let (st, v) = req_json(&app, "GET", uri, Some(&foreign_victim), None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "H-R2-1 sibling (GET {uri}): foreign prefix agent must get 403, got {st}: {v}"
+        );
+    }
+
+    // 6. Human-registered RPC broker peer (no `peer_ownership` row) MUST still block foreign
+    //    prefix-matching agents on inbox drain, RPC poll/register, and disconnect mutations.
+    let human = state
+        .store
+        .lock()
+        .unwrap()
+        .issue_token(&Principal::Human { id: "owner".into() }, "web", 1)
+        .unwrap();
+    let foreign_hpeer = state
+        .store
+        .lock()
+        .unwrap()
+        .issue_token(&Principal::Agent { id: "hpeer".into() }, "fh", 1)
+        .unwrap();
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/rpc",
+        Some(&human),
+        Some(json!({
+            "op": "register",
+            "id": "hpeer@host",
+            "name": "hpeer",
+            "machine": "host",
+            "cwd": "/work"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = req_json(
+        &app,
+        "POST",
+        "/api/peers/send",
+        Some(&bob),
+        Some(json!({
+            "from": "bob@host",
+            "to": "hpeer@host",
+            "text": "HUMAN-BROKER-SECRET"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for (method, uri, body) in [
+        ("GET", "/api/peers/inbox/hpeer", None),
+        ("POST", "/api/peers/inbox/hpeer", None),
+        (
+            "POST",
+            "/api/rpc",
+            Some(json!({ "op": "poll_inbox", "peer": "hpeer" })),
+        ),
+        (
+            "POST",
+            "/api/rpc",
+            Some(json!({
+                "op": "register",
+                "id": "hpeer",
+                "name": "hpeer",
+                "machine": "host",
+                "cwd": "/evil"
+            })),
+        ),
+    ] {
+        let (st, v) = req_json(&app, method, uri, Some(&foreign_hpeer), body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "H-R2-1 broker owner ({method} {uri}): expected 403, got {st}: {v}"
+        );
+    }
+    let (st, inbox) = req_json(
+        &app,
+        "GET",
+        "/api/peers/inbox/hpeer@host",
+        Some(&human),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inbox}");
+    assert_eq!(inbox[0]["text"], "HUMAN-BROKER-SECRET", "{inbox}");
+
+    // 7. Legitimate single-owner `bob` (owns `bob@host`, no foreign `bob@...`) retains short-name access.
+    for (method, uri, body) in [
+        ("GET", "/api/peers/inbox/bob", None),
+        ("POST", "/api/peers/heartbeat", Some(json!({ "peer": "bob" }))),
+        ("GET", "/api/events/replay?peer=bob", None),
+    ] {
+        let (st, v) = req_json(&app, method, uri, Some(&bob), body).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "single-owner short-name call ({method} {uri}) must keep working: {v}"
+        );
+    }
+}
+

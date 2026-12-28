@@ -1707,6 +1707,17 @@ async fn rpc_http(
         cwd,
     } = req
     {
+        if let Principal::Agent { ref id } = principal {
+            let trimmed = name.trim();
+            if !trimmed.contains('@')
+                && federation::FederationState::has_foreign_broker_peer(&state, trimmed, id).await
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("short peer name `{trimmed}` is owned by another principal"),
+                ));
+            }
+        }
         let (norm_name, valid_machine, owner_id) = federation::FederationState::authorize_rpc_register(
             &state,
             &principal,
@@ -1742,9 +1753,10 @@ async fn rpc_http(
                     ));
                 }
                 if !peer.contains('@')
-                    && federation::FederationState::has_foreign_peer_with_short_name(
+                    && (federation::FederationState::has_foreign_peer_with_short_name(
                         &state, peer, id,
-                    )?
+                    )? || federation::FederationState::has_foreign_broker_peer(&state, peer, id)
+                        .await)
                 {
                     return Err((
                         StatusCode::FORBIDDEN,

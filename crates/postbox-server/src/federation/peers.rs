@@ -1258,7 +1258,16 @@ pub(super) async fn heartbeat_peer(
                 },
             );
         }
-        for info in b.peers.values_mut() {
+        let broker = &mut *b;
+        for (key, info) in broker.peers.iter_mut() {
+            if !is_human
+                && broker
+                    .peer_owners
+                    .get(key)
+                    .is_some_and(|owner| owner != &caller_id)
+            {
+                continue;
+            }
             let matches = updated_addrs.contains(&info.id)
                 || (!exact_qualified
                     && (info.id == resolved
@@ -1427,7 +1436,16 @@ pub(super) async fn disconnect_peer(
             );
         }
         inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
-        for info in b.peers.values_mut() {
+        let broker = &mut *b;
+        for (key, info) in broker.peers.iter_mut() {
+            if !is_human
+                && broker
+                    .peer_owners
+                    .get(key)
+                    .is_some_and(|owner| owner != &caller_id)
+            {
+                continue;
+            }
             let matches = updated_addrs.contains(&info.id)
                 || (!exact_qualified
                     && (info.id == resolved

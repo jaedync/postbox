@@ -20,16 +20,16 @@ use crate::{now_secs, AppState, HubEvent};
 use super::auth::CachedAuth;
 use super::http_client::http_request_pinned;
 use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
-use super::state::REMOTE_REPLY_TTL_SECS;
+use super::state::{FederationState, REMOTE_REPLY_TTL_SECS};
 use super::types::{
     transition_remote_reply, FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyEvent,
     RemoteReplyPhase,
 };
 use super::validation::{
-    ensure_outbound_host_allowed_with, lock_inner, normalize_peer_ref, principal_matches_peer,
-    principal_matches_recorded_owner, principal_owns_peer, require_relay_principal_with,
-    resolve_effective_principal_key, resolve_peer_effective_key, validate_endpoint_with,
-    validate_text_body,
+    ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
+    normalize_peer_ref, principal_matches_peer, principal_matches_recorded_owner,
+    principal_owns_peer, require_relay_principal_with, resolve_effective_principal_key,
+    resolve_peer_effective_key, validate_endpoint_with, validate_text_body,
 };
 
 #[derive(Deserialize)]
@@ -1006,6 +1006,16 @@ pub(super) async fn peer_inbox(
     let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
     let peer = normalize_peer_ref(&peer);
     enforce_agent_identity(&state, &principal, &peer, "peer")?;
+    if let Principal::Agent { ref id } = principal
+        && !peer.contains('@')
+        && (has_foreign_peer_with_short_name(&state, &peer, id)?
+            || FederationState::has_foreign_broker_peer(&state, &peer, id).await)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("short peer name `{peer}` is owned by another principal"),
+        ));
+    }
 
     let (mut messages, unix_msgs) = drain_inboxes(&state, &peer, InboxTransport::Http).await?;
     for m in unix_msgs {

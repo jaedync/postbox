@@ -80,7 +80,9 @@ impl SubscriptionTarget {
         pick(ask_id, "ask_id", |id| SubscriptionTarget::Ask {
             ask_id: id,
         })?;
-        pick(peer, "peer", |p| SubscriptionTarget::Peer { peer: p })?;
+        pick(peer, "peer", |p| SubscriptionTarget::Peer {
+            peer: crate::federation::FederationState::normalize_peer_ref(&p),
+        })?;
 
         Ok(chosen.unwrap_or(SubscriptionTarget::All))
     }
