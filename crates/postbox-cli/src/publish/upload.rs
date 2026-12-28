@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client::resolve_cli_identity;
+use super::source::open_regular_nofollow;
 
 /// Part size. A proxy in front of a hub can limit the size of one request body.
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
@@ -57,6 +58,8 @@ pub struct LocalBlob {
     pub path: PathBuf,
     pub sha256: String,
     pub size: u64,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
 }
 
 /// The address and the name of the session that publishes.
@@ -233,27 +236,49 @@ fn retry_delay(tries: u32) -> Duration {
     Duration::from_millis(250 << tries.min(5))
 }
 
+enum ReadPartError {
+    Io(std::io::Error),
+    Changed,
+}
+
 async fn read_part(blob: &LocalBlob, offset: u64) -> Result<Vec<u8>, HubError> {
     let path = blob.path.clone();
     let want = PART_BYTES.min(blob.size.saturating_sub(offset));
-    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(path)?;
-        file.seek(SeekFrom::Start(offset))?;
+    #[cfg(unix)]
+    let expected_dev_ino = blob.dev_ino;
+    let read = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ReadPartError> {
+        let mut file = open_regular_nofollow(&path).map_err(ReadPartError::Io)?;
+        #[cfg(unix)]
+        if let Some(expected) = expected_dev_ino {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().map_err(ReadPartError::Io)?;
+            if (meta.dev(), meta.ino()) != expected {
+                return Err(ReadPartError::Changed);
+            }
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(ReadPartError::Io)?;
         let mut part = Vec::with_capacity(want as usize);
-        file.take(want).read_to_end(&mut part)?;
+        file.take(want).read_to_end(&mut part).map_err(ReadPartError::Io)?;
         Ok(part)
     });
     match read.await {
         Ok(Ok(part)) => Ok(part),
-        Ok(Err(source)) => Err(HubError::File { path: blob.path.clone(), source }),
+        Ok(Err(ReadPartError::Changed)) => Err(HubError::Changed(blob.path.display().to_string())),
+        Ok(Err(ReadPartError::Io(source))) => Err(HubError::File { path: blob.path.clone(), source }),
         Err(e) => Err(HubError::Other(format!("cannot read a file part: {e}"))),
     }
 }
 
-/// Hash a file without loading it into memory.
+/// Hash a file without loading it into memory, refusing symlinks and pinning the file identity.
 pub fn hash_file(path: &Path) -> Result<LocalBlob, HubError> {
     let fail = |source| HubError::File { path: path.to_path_buf(), source };
-    let mut file = std::fs::File::open(path).map_err(fail)?;
+    let mut file = open_regular_nofollow(path).map_err(fail)?;
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(fail)?;
+        Some((meta.dev(), meta.ino()))
+    };
     let mut sha = Sha256::new();
     let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
     let mut size = 0u64;
@@ -265,7 +290,13 @@ pub fn hash_file(path: &Path) -> Result<LocalBlob, HubError> {
         sha.update(&buffer[..read]);
         size += read as u64;
     }
-    Ok(LocalBlob { path: path.to_path_buf(), sha256: format!("{:x}", sha.finalize()), size })
+    Ok(LocalBlob {
+        path: path.to_path_buf(),
+        sha256: format!("{:x}", sha.finalize()),
+        size,
+        #[cfg(unix)]
+        dev_ino,
+    })
 }
 
 /// Progress on stderr, only on a terminal and only for an upload that a person can notice.
@@ -305,5 +336,66 @@ impl Progress {
         if self.visible {
             eprint!("\r\x1b[K");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::publish::source::FileSet;
+
+    #[tokio::test]
+    async fn hash_file_and_read_part_refuse_symlink_and_inode_swap_toctou() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("site");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let target_file = root.join("data.bin");
+        let secret_file = outside.join("secret.txt");
+        std::fs::write(&target_file, b"public-payload-01").unwrap();
+        std::fs::write(&secret_file, b"TOP_SECRET_OUTSIDE").unwrap();
+
+        // 1. Walk folder, then swap the file with a symlink before hashing.
+        let mut set = FileSet::default();
+        set.add_folder(&root, "").unwrap();
+        let walked_path = set.files.get("data.bin").unwrap().clone();
+        std::fs::remove_file(&walked_path).unwrap();
+        std::os::unix::fs::symlink(&secret_file, &walked_path).unwrap();
+
+        let hash_err = hash_file(&walked_path).unwrap_err();
+        assert!(
+            matches!(hash_err, HubError::File { .. }),
+            "hash_file must fail closed on symlink swap, got: {hash_err:?}"
+        );
+
+        // 2. Restore regular file, hash it, then swap with a symlink before read_part.
+        std::fs::remove_file(&walked_path).unwrap();
+        std::fs::write(&walked_path, b"public-payload-02").unwrap();
+        let blob = hash_file(&walked_path).unwrap();
+
+        std::fs::remove_file(&walked_path).unwrap();
+        std::os::unix::fs::symlink(&secret_file, &walked_path).unwrap();
+        let part_err = read_part(&blob, 0).await.unwrap_err();
+        assert!(
+            matches!(part_err, HubError::File { .. }),
+            "read_part must fail closed on symlink swap, got: {part_err:?}"
+        );
+
+        // 3. Restore regular file, hash it, then replace with a different regular file (new inode).
+        std::fs::remove_file(&walked_path).unwrap();
+        std::fs::write(&walked_path, b"public-payload-03").unwrap();
+        let blob2 = hash_file(&walked_path).unwrap();
+
+        let replacement = root.join(".replacement.tmp");
+        std::fs::write(&replacement, b"SWAPPED-DIFFERENT").unwrap();
+        std::fs::rename(&replacement, &walked_path).unwrap();
+
+        let swap_err = read_part(&blob2, 0).await.unwrap_err();
+        assert!(
+            matches!(swap_err, HubError::Changed(_)),
+            "read_part must detect inode swap as HubError::Changed, got: {swap_err:?}"
+        );
     }
 }

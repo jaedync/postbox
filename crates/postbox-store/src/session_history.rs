@@ -114,7 +114,9 @@ impl Store {
         if records.is_empty() && checkpoints.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // A checkpoint must not rewrite the event list or change the handle index order.
         if !checkpoints.is_empty() {
             let mut save = tx.prepare_cached(
@@ -201,6 +203,44 @@ mod tests {
                 .session_history(SessionLookup::Peer("worker-1@lab"))
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn save_session_histories_uses_begin_immediate() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+
+        thread_local! {
+            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event {
+                STMTS.with_borrow_mut(|all| all.push(sql.trim().to_ascii_uppercase()));
+            }
+        }
+
+        STMTS.with_borrow_mut(Vec::clear);
+        let mut store = Store::open_in_memory(Default::default()).unwrap();
+        store
+            .conn
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record));
+        let record_row = SessionHistory {
+            peer: "worker-imm@lab".into(),
+            handle: "worker".into(),
+            last_seen_at: Some(42),
+            events: VecDeque::from([SessionEvent {
+                kind: Fact::Registered,
+                at: 42,
+            }]),
+        };
+        store.save_session_histories(&[record_row], &[]).unwrap();
+        store.conn.trace_v2(TraceEventCodes::empty(), None);
+
+        let seen = STMTS.with_borrow(Clone::clone);
+        assert!(
+            seen.iter().any(|s| s == "BEGIN IMMEDIATE"),
+            "save_session_histories must open BEGIN IMMEDIATE transaction, saw: {seen:?}"
         );
     }
 }

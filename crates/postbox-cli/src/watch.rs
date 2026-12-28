@@ -658,12 +658,22 @@ pub fn validate_herdr_target(target: &str) -> Result<String, String> {
 }
 
 /// Build the exact argv list for `herdr agent prompt <target> <clean summary>` without shell interpolation.
+///
+/// `herdr agent prompt <TARGET> <TEXT> [OPTIONS]` parses `<TARGET>` and `<TEXT>` strictly by
+/// position and rejects `--` as an invalid extra argument, so `--` is intentionally omitted while
+/// both `<TARGET>` and `<TEXT>` are guarded against a leading `-`.
 pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
+    let summary = summarize_event_text(event);
+    let safe_summary = if summary.starts_with('-') {
+        format!("[Postbox] {summary}")
+    } else {
+        summary
+    };
     vec![
         "agent".to_string(),
         "prompt".to_string(),
         target.trim().to_string(),
-        summarize_event_text(event),
+        safe_summary,
     ]
 }
 
@@ -1423,6 +1433,28 @@ mod tests {
         assert_eq!(argv[1], "prompt");
         assert_eq!(argv[2], "w1:p2");
         assert!(argv[3].contains("Message from peer-a@host: check $(whoami) & `id`"));
+
+        // Verify option-like payloads across every event kind never produce a leading `-` summary
+        // or inject `--` (which `herdr agent prompt <TARGET> <TEXT>` rejects with exit code 2).
+        for adversarial in [
+            serde_json::json!({ "seq": 1, "kind": "form_answered", "from": "--wait", "artifact_id": "-a", "answers": { "-k": "--timeout" } }),
+            serde_json::json!({ "seq": 2, "kind": "ask_replied", "ask_id": "-1", "from": "--wait", "reply": "--timeout 1" }),
+            serde_json::json!({ "seq": 3, "kind": "ask_failed", "ask_id": "-1", "target": "-t", "reason": "--bad" }),
+            serde_json::json!({ "seq": 4, "kind": "thread_reply", "thread_id": "-t", "from": "-u", "body": "--wait" }),
+            serde_json::json!({ "seq": 5, "kind": "thread_state_changed", "thread_id": "-t", "phase": "--wait" }),
+            serde_json::json!({ "seq": 6, "kind": "peer_message", "from": "-a", "text": "--wait" }),
+            serde_json::json!({ "seq": 7, "kind": "artifact_reviewed", "artifact_id": "-a", "action": "--wait", "summary": "-s" }),
+            serde_json::json!({ "seq": 8, "kind": "-custom-flag-kind" }),
+        ] {
+            let args = build_herdr_nudge_args("w1:p2", &adversarial);
+            assert_eq!(args.len(), 4);
+            assert_eq!(&args[..3], ["agent", "prompt", "w1:p2"]);
+            assert!(
+                !args[3].starts_with('-'),
+                "herdr prompt text must never start with `-`, got: {:?}",
+                args[3]
+            );
+        }
     }
 
     #[test]

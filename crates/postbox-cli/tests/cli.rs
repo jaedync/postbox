@@ -2080,3 +2080,225 @@ fn cli_password_set_tty_sigint_and_eof_restore_terminal_echo() {
         );
     }
 }
+
+#[test]
+fn cli_token_bootstrap_agent_scope_stays_least_privilege_and_preserves_human_bootstrap() {
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-bootstrap-agent-test");
+
+    // 1. Bootstrap an agent-scoped token for local MCP without consuming human bootstrap.
+    let agent_out = Command::new(bin)
+        .args([
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--label",
+            "local-mcp",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agent_out.status.success(),
+        "agent bootstrap failed: {}",
+        String::from_utf8_lossy(&agent_out.stderr)
+    );
+    let agent_json: serde_json::Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(agent_json["scope"], "agent");
+    assert_eq!(agent_json["principal_id"], "local-agent");
+    assert_eq!(agent_json["label"], "local-mcp");
+    let agent_tok = agent_json["token"].as_str().unwrap();
+    assert!(agent_tok.starts_with("pbx_"));
+
+    // 2. Reject colliding `--scope agent --principal owner`.
+    let bad_owner = Command::new(bin)
+        .args([
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--principal",
+            "owner",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_owner.status.success(),
+        "agent bootstrap must reject reserved principal `owner`"
+    );
+
+    // 3. Operator human bootstrap without --force still succeeds afterwards.
+    let human_out = Command::new(bin)
+        .args([
+            "token",
+            "bootstrap",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        human_out.status.success(),
+        "human bootstrap after agent bootstrap failed: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_json: serde_json::Value = serde_json::from_slice(&human_out.stdout).unwrap();
+    assert_eq!(human_json["scope"], "human");
+    assert_eq!(human_json["principal_id"], "owner");
+    let human_tok = human_json["token"].as_str().unwrap();
+
+    // 4. Verify scoped authentication in SQLite.
+    let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+    let agent_rec = store.authenticate_scoped(agent_tok).unwrap();
+    assert_eq!(agent_rec.scope, "agent");
+    assert!(!store.authenticate(agent_tok).unwrap().is_human());
+
+    let human_rec = store.authenticate_scoped(human_tok).unwrap();
+    assert_eq!(human_rec.scope, "human");
+    assert!(store.authenticate(human_tok).unwrap().is_human());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_local_bootstrap_and_serve_enforce_private_dir_and_db_permissions_under_umask_0022() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let root = TempDir::new("postbox-l2-perms-test");
+
+    // 1. Fresh data_dir created by `postbox token bootstrap` under umask 0022 gets 0700, DB gets 0600.
+    let boot_dir = root.path().join("fresh-boot-data");
+    let boot = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--data-dir",
+            boot_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        boot.status.success(),
+        "bootstrap failed: {}",
+        String::from_utf8_lossy(&boot.stderr)
+    );
+    let boot_dir_mode = std::fs::metadata(&boot_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        boot_dir_mode, 0o700,
+        "fresh bootstrap data_dir must be 0700 under umask 0022, got {boot_dir_mode:04o}"
+    );
+    let boot_db = boot_dir.join("postbox.db");
+    let boot_db_mode = std::fs::metadata(&boot_db).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        boot_db_mode, 0o600,
+        "postbox.db must be 0600 under umask 0022, got {boot_db_mode:04o}"
+    );
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = boot_dir.join(format!("postbox.db{suffix}"));
+        if sidecar.exists() {
+            let mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "sidecar {suffix} must be 0600, got {mode:04o}");
+        }
+    }
+
+    // 2. Fresh data_dir created by `postbox serve --local` under umask 0022 gets 0700 and 0600 DB + WAL/SHM.
+    let serve_dir = root.path().join("fresh-serve-data");
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "serve",
+            "--local",
+            "--addr",
+            &addr.to_string(),
+            "--data-dir",
+            serve_dir.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let ready_line = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            line
+        }),
+    )
+    .await
+    .expect("serve --local did not print ready line in time")
+    .expect("ready line reader failed");
+    assert!(
+        ready_line.contains("postbox listening"),
+        "expected listening banner, got: {ready_line:?}"
+    );
+    let health_resp = reqwest::Client::new()
+        .get(format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .expect("healthz request failed");
+    assert!(health_resp.status().is_success(), "healthz returned {}", health_resp.status());
+
+    let serve_dir_mode = std::fs::metadata(&serve_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        serve_dir_mode, 0o700,
+        "serve data_dir must be 0700 under umask 0022, got {serve_dir_mode:04o}"
+    );
+    for name in ["postbox.db", "postbox.db-wal", "postbox.db-shm"] {
+        let p = serve_dir.join(name);
+        assert!(p.exists(), "expected active WAL file {} to exist", p.display());
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "{name} must be 0600 under umask 0022, got {mode:04o}"
+        );
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // 3. Pre-existing 0755 data_dir is tightened to 0700.
+    let loose_dir = root.path().join("loose-existing-dir");
+    std::fs::create_dir_all(&loose_dir).unwrap();
+    std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tighten = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$@\"",
+            "sh",
+            bin,
+            "token",
+            "bootstrap",
+            "--data-dir",
+            loose_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(tighten.status.success());
+    let tightened_mode = std::fs::metadata(&loose_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        tightened_mode, 0o700,
+        "pre-existing loose data_dir must be tightened to 0700, got {tightened_mode:04o}"
+    );
+}
