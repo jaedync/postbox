@@ -57,6 +57,7 @@ const MODULES: &[(&str, &str)] = modules![
     "forum-delivery.js",
     "forum-reading.js",
     "forum-receipts.js",
+    "glide.js",
     "layers.js",
     "library.js",
     "lightbox.js",

@@ -1,6 +1,8 @@
 // Menus and panels that float above the page. The browser top layer draws them, so no pane can clip
 // them and no content moves when one opens. On a phone the same content is a sheet at the bottom.
 
+import { leaveSurface } from './glide.js';
+
 const GAP = 6;
 const MARGIN = 8;
 const SHEET_BELOW = 640;
@@ -33,7 +35,7 @@ export function closeOverlay({ restoreFocus = false } = {}) {
   const { node, anchor, stop } = current;
   current = null;
   stop.abort();
-  node.remove();
+  leaveSurface(node);
   if (anchor.isConnected) {
     anchor.setAttribute('aria-expanded', 'false');
     if (restoreFocus) anchor.focus({ preventScroll: true });
@@ -61,8 +63,8 @@ function open(anchor, node, { align, label, role, onKey }) {
     node.classList.toggle('is-sheet', sheet);
     node.removeAttribute('style');
     if (sheet) return;
-    const box = node.getBoundingClientRect();
-    const at = placeFloating(anchor.getBoundingClientRect(), { width: Math.ceil(box.width), height: Math.ceil(node.scrollHeight + box.height - node.clientHeight) }, { width: innerWidth, height: innerHeight }, { align });
+    // The layout size: the opening animation scales the box that the screen shows.
+    const at = placeFloating(anchor.getBoundingClientRect(), { width: node.offsetWidth + 1, height: node.scrollHeight + node.offsetHeight - node.clientHeight + 1 }, { width: innerWidth, height: innerHeight }, { align });
     Object.assign(node.style, { left: `${at.left}px`, top: `${at.top}px`, maxHeight: `${at.maxHeight}px` });
     node.dataset.side = at.side;
   };

@@ -28,6 +28,7 @@ import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest }
 import { isPostAddress, leavesPost, nextPostLink, parsePostHash, permitsRead, postHref, revealPost, validLinkId } from './post-links.js';
 import { createCalmController } from "./calm.js";
 import { animateEnter, animateRowExit } from "./motion.js";
+import { enterScreen, trackPlates, trackRows } from "./glide.js";
 import { createPaletteController } from "./palette.js";
 import { createProfilePopoverController } from "./profile-popover.js";
 import {
@@ -275,7 +276,7 @@ function lineIcon(d) {
   path.setAttribute('stroke-linecap', 'round');
   path.setAttribute("fill", "none");
   path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-width", "1.5");
   path.setAttribute("stroke-linejoin", "round");
   svg.append(path);
   return svg;
@@ -1495,6 +1496,8 @@ function dispatch(action) {
 
   const focused = document.activeElement;
   const reading = viewChanged ? null : captureReading(dom.detailPane, postLink.tag === 'Linked');
+  const chosenMoved = viewChanged || prev.activeThreadId !== state.activeThreadId;
+  const settlePlates = chosenMoved ? trackPlates() : null;
   render();
   // Authentication and newer list responses can finish before the first request.
   if (action.type === 'THREADS_LOADED' || state.sync.tag === 'AuthRequired' || state.view.tag === 'Artifact') {
@@ -1512,6 +1515,8 @@ function dispatch(action) {
     for (const done of listWaiters.splice(0)) done();
   }
   syncAttention(action.type === 'THREADS_LOADED' || action.type === 'SYNC_AUTH_REQUIRED');
+  settlePlates?.();
+  if (viewChanged) moveScreen(prev, action);
 
   if (pendingScrollRestore) {
     const restore = pendingScrollRestore;
@@ -1963,6 +1968,29 @@ function readerAdvanced(token, route) {
   if (token && route === routeSeq) dispatch({ type: 'READER_ADVANCED', ...token });
 }
 
+const isReader = view => view.tag === 'Thread' || view.tag === 'Artifact';
+
+/** Only a press in the app moves a phone screen. A browser swipe has its own movement. */
+function moveScreen(prev, action) {
+  if (isWideViewport() || state.viewport !== prev.viewport || isReader(prev.view) === isReader(state.view)) return;
+  if (isReader(state.view)) {
+    if (action.type === 'OPEN_THREAD' && !action.linkVisit && !action.postVisit) enterScreen(dom.detailPane, 'forward');
+  } else if (action.type === 'CLOSE_OR_BACK' || performance.now() < pressedBack) {
+    enterScreen(dom.listPane.hidden ? dom.detailPane : dom.listPane, 'back');
+  }
+}
+
+/** The row leaves at once, during the request. A refused request brings it back. */
+function rowLeaving(threadId, direction) {
+  const row = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(threadId)}"]`);
+  const left = row ? animateRowExit(row, { direction, durationMs: 180 }) : Promise.resolve();
+  return {
+    left: () => left.then(() => { closeRowGap = true; }),
+    // A row that this list still shows must not stay invisible.
+    show: () => { if (row?.isConnected) row.getAnimations().forEach((move) => move.cancel()); },
+  };
+}
+
 async function runThreadCommand(threadId, action) {
   // The prediction includes the return to the list after a snooze in the open thread.
   const closes = state.view.tag === 'Thread' && state.view.id === threadId;
@@ -1971,21 +1999,18 @@ async function runThreadCommand(threadId, action) {
       ...(closes ? [{ type: 'CLOSE_OR_BACK' }] : [])]) : null;
   const visit = readerActing(threadId, action === 'snooze' ? 'snooze' : null);
   const route = routeSeq;
+  const row = action === 'snooze' ? rowLeaving(threadId, 'right') : null;
   try {
     let res;
     try {
       res = await api.sendCommand(threadId, action);
     } catch (err) {
+      row?.show();
       readerActed(threadId, false, visit);
       throw err;
     }
     readerActed(threadId, true, visit);
-    if (action === "snooze") {
-      const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(threadId)}"]`);
-      if (rowEl) {
-        await animateRowExit(rowEl, { direction: "right", durationMs: 200 });
-      }
-    }
+    await row?.left();
     const nextState =
       res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
     dispatch({
@@ -1996,6 +2021,7 @@ async function runThreadCommand(threadId, action) {
       // A newer visit (Back, Forward, a link) owns the view now; do not leave it.
       keepVisit: route !== routeSeq,
     });
+    row?.show();
     keepNewerPostVisit(threadId);
     if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
@@ -2069,21 +2095,18 @@ async function runTrashThreads(ids) {
   let lastError = null;
 
   for (const id of targets) {
+    const row = targets.length === 1 ? rowLeaving(id, 'left') : null;
     try {
       let res;
       try {
         res = await api.trashThread(id);
       } catch (err) {
+        row?.show();
         readerActed(id, false, visits.get(id));
         throw err;
       }
       readerActed(id, true, visits.get(id));
-      if (targets.length === 1) {
-        const rowEl = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(id)}"]`);
-        if (rowEl) {
-          await animateRowExit(rowEl, { direction: "left", durationMs: 200 });
-        }
-      }
+      await row?.left();
       dispatch({
         type: "THREAD_TRASHED",
         id,
@@ -2092,6 +2115,7 @@ async function runTrashThreads(ids) {
         // A newer visit (Back to a post, a link) keeps its address and state.
         keepVisit: route !== routeSeq,
       });
+      row?.show();
       readerAdvanced(tokens.get(id), route);
       trashedIds.push(id);
     } catch (err) {
@@ -3126,6 +3150,9 @@ function patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isS
   }
 }
 
+// The reader sent a row away. The next render moves the rows below it into the gap.
+let closeRowGap = false;
+
 function mailInsertAnchors(list, nextIds) {
   // Navigation restores its own position. At the top, show new arrivals.
   if (pendingScrollRestore || !threadRowMap.size || !list.some(t => !threadRowMap.has(t.id))) return [];
@@ -3187,6 +3214,8 @@ function renderThreadList(filter) {
   const requests = filter === "inbox" ? list.filter(isRequest).length : 0;
   const nextIds = new Set(list.map((t) => t.id));
   const anchors = mailInsertAnchors(list, nextIds);
+  const settleRows = closeRowGap ? trackRows([...threadListUl.children], dom.listContent) : null;
+  closeRowGap = false;
   for (const [id, entry] of threadRowMap) {
     if (!nextIds.has(id)) {
       entry.li.remove();
@@ -3227,6 +3256,7 @@ function renderThreadList(filter) {
     const delta = shifts[Math.floor(shifts.length / 2)];
     if (delta) dom.listContent.scrollTop += delta;
   }
+  settleRows?.();
 }
 
 /** The answers stay in the form. After a refused session they wait for the next sign-in. */
@@ -3268,7 +3298,9 @@ async function submitDecision(thread, artifact, payload) {
     } });
     if (here) {
       dom.detailPane.scrollTop = 0;
-      dom.mainContent.querySelector(".answer-receipt")?.focus({ preventScroll: true });
+      const receipt = dom.mainContent.querySelector(".answer-receipt");
+      receipt?.focus({ preventScroll: true });
+      void animateEnter(receipt, { variant: "fade-up", durationMs: 240 });
     }
     uiVersion.flushPendingIfIdle();
   } catch (err) {

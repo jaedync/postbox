@@ -136,7 +136,7 @@ export function createReactionSmileyIcon(more = false) {
       d: "M15.5 2.5v5M13 5h5",
       fill: "none",
       stroke: "currentColor",
-      "stroke-width": "1.6",
+      "stroke-width": "1.5",
       "stroke-linecap": "round",
     }),
   );
@@ -618,7 +618,7 @@ function makeBackIcon() {
   path.setAttribute("d", "M15 6l-6 6 6 6");
   path.setAttribute("fill", "none");
   path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-width", "1.5");
   path.setAttribute("stroke-linecap", "round");
   path.setAttribute("stroke-linejoin", "round");
   svg.append(path);
