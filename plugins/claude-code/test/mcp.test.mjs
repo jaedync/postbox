@@ -2930,3 +2930,113 @@ test("Q1: MCP daemon and Claude Code session hook keep saved token bound to its 
   assert.equal(hookSaved.serverUrl, "https://hub-a.example");
   assert.equal(hookSaved.token, "TOKEN-OF-HUB-A");
 });
+
+test("D2 / H13: MCP daemon honors saved loopback address and handles concurrent local starts without dead PIDs", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-d2-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. Saved loopback address in credentials.json is reused instead of spawning on port 7740.
+  const xdg1 = path.join(root, "xdg1");
+  const dataDir1 = path.join(xdg1, "postbox");
+  fs.mkdirSync(dataDir1, { recursive: true, mode: 0o700 });
+  const port1 = await getFreePort();
+  const hub1 = spawn(binPath, ["serve", "--local", "--addr", `127.0.0.1:${port1}`, "--data-dir", dataDir1], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    if (hub1.exitCode === null) {
+      hub1.kill("SIGTERM");
+    }
+  });
+  const deadline = Date.now() + 10_000;
+  let healthy = false;
+  let lastHealthErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port1}/healthz`);
+      if (r.ok) {
+        healthy = true;
+        break;
+      }
+      lastHealthErr = `HTTP ${r.status}`;
+    } catch (err) {
+      lastHealthErr = err?.cause?.code ?? err?.message ?? String(err);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(healthy, true, `hub1 did not become healthy (${lastHealthErr})`);
+  const boot = spawnSync(binPath, ["--data-dir", dataDir1, "token", "bootstrap"], { encoding: "utf8" });
+  assert.equal(boot.status, 0, boot.stderr);
+  const tok1 = JSON.parse(boot.stdout).token;
+  fs.writeFileSync(
+    path.join(dataDir1, "credentials.json"),
+    JSON.stringify({ server: `http://127.0.0.1:${port1}`, token: tok1, scope: "human" }),
+    { mode: 0o600 },
+  );
+
+  const fakeBin = path.join(root, "should-not-spawn.sh");
+  fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+  const reused = await ensurePostboxConnection({
+    env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg1 },
+    homedir: root,
+    binPath: fakeBin,
+    onWarning: () => {},
+  });
+  assert.equal(reused.mode, "local");
+  assert.equal(reused.serverUrl, `http://127.0.0.1:${port1}`);
+  assert.equal(reused.spawned, false);
+  assert.equal(reused.token, tok1);
+  hub1.kill("SIGTERM");
+
+  // 2. Concurrent ensurePostboxConnection calls on one cold dataDir both succeed and write a live PID.
+  const xdg2 = path.join(root, "xdg2");
+  const dataDir2 = path.join(xdg2, "postbox");
+  fs.mkdirSync(dataDir2, { recursive: true, mode: 0o700 });
+  const port2 = await getFreePort();
+  const boot2 = spawnSync(
+    binPath,
+    ["--data-dir", dataDir2, "token", "bootstrap", "--scope", "agent", "--principal", "local-agent"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot2.status, 0, boot2.stderr);
+  const tok2 = JSON.parse(boot2.stdout).token;
+  fs.writeFileSync(
+    path.join(dataDir2, "credentials.json"),
+    JSON.stringify({ server: `http://127.0.0.1:${port2}`, token: tok2, scope: "agent" }),
+    { mode: 0o600 },
+  );
+
+  t.after(async () => {
+    await stopManagedDaemon(dataDir2);
+  });
+
+  const [cA, cB, cC] = await Promise.all([
+    ensurePostboxConnection({
+      env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg2 },
+      homedir: root,
+      binPath,
+      onWarning: () => {},
+    }),
+    ensurePostboxConnection({
+      env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg2 },
+      homedir: root,
+      binPath,
+      onWarning: () => {},
+    }),
+    ensurePostboxConnection({
+      env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg2 },
+      homedir: root,
+      binPath,
+      onWarning: () => {},
+    }),
+  ]);
+  for (const c of [cA, cB, cC]) {
+    assert.equal(c.serverUrl, `http://127.0.0.1:${port2}`);
+  }
+  assert.equal([cA, cB, cC].filter((c) => c.spawned).length, 1, "exactly one starter owns the spawned daemon");
+  const pidObj = JSON.parse(fs.readFileSync(path.join(dataDir2, "postbox.pid"), "utf8"));
+  assert.ok(Number.isInteger(pidObj.pid) && pidObj.pid > 0);
+  // Process named in postbox.pid must be alive.
+  process.kill(pidObj.pid, 0);
+});

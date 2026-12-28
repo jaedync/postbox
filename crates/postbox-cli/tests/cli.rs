@@ -3753,3 +3753,225 @@ async fn q1_cli_never_sends_saved_token_to_different_server() {
         );
     }
 }
+
+#[tokio::test]
+async fn d2_single_data_dir_owner_safe_bind_order_and_initial_seq_fail_closed() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-d2-serve-lock");
+
+    // 1. Start Hub 1 on ephemeral port with local.sock.
+    let mut hub1 = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--local",
+            "--addr",
+            "127.0.0.1:0",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut lines = BufReader::new(hub1.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("hub1 did not print ready line")
+        .unwrap()
+        .expect("hub1 exited early");
+    let addr1 = ready
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("http://"))
+        .expect("missing http:// addr")
+        .to_string();
+
+    // Wait until local.sock responds to ping.
+    let sock_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ping = tokio::process::Command::new(bin)
+            .args(["--data-dir", dir.path().to_str().unwrap(), "ping"])
+            .output()
+            .await
+            .unwrap();
+        if ping.status.success() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sock_deadline,
+            "local.sock did not become ready"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let boot = tokio::process::Command::new(bin)
+        .args(["--data-dir", dir.path().to_str().unwrap(), "token", "bootstrap"])
+        .output()
+        .await
+        .unwrap();
+    assert!(boot.status.success());
+    let human_tok = serde_json::from_slice::<serde_json::Value>(&boot.stdout).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let http = reqwest::Client::new();
+    let reg = http
+        .post(format!("http://{addr1}/api/peers/register"))
+        .bearer_auth(&human_tok)
+        .header("content-type", "application/json")
+        .body(serde_json::json!({ "peer": "live@m1" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), reqwest::StatusCode::OK);
+
+    #[cfg(unix)]
+    let sock_ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir.path().join("local.sock")).unwrap().ino()
+    };
+
+    // 2. Second `serve` on the same data_dir and a DIFFERENT port must exit immediately via serve.lock.
+    let dup_other_port = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--local",
+            "--addr",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !dup_other_port.status.success(),
+        "second serve on same data_dir must fail"
+    );
+    let dup_stderr = String::from_utf8_lossy(&dup_other_port.stderr);
+    assert!(
+        dup_stderr.contains("already owns data directory"),
+        "expected serve.lock error, got: {dup_stderr}"
+    );
+
+    // 3. Second `serve` on the SAME occupied port (R4) must fail before touching SQLite or local.sock.
+    for _ in 0..3 {
+        let dup_same_port = tokio::process::Command::new(bin)
+            .args([
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "serve",
+                "--local",
+                "--addr",
+                &addr1,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(!dup_same_port.status.success());
+    }
+
+    // Also test a different data_dir binding the SAME occupied port: TCP bind fails BEFORE Store::open!
+    let other_dir = TempDir::new("postbox-d2-occupied-port");
+    let occupied_other_dir = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            other_dir.path().to_str().unwrap(),
+            "serve",
+            "--local",
+            "--addr",
+            &addr1,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!occupied_other_dir.status.success());
+    assert!(
+        !other_dir.path().join("postbox.db").exists(),
+        "failed TCP bind must not create or open postbox.db"
+    );
+    assert!(
+        !other_dir.path().join("local.sock").exists(),
+        "failed TCP bind must not create local.sock"
+    );
+
+    // Verify Hub 1's local.sock and session history are completely untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let sock_ino_after = std::fs::metadata(dir.path().join("local.sock")).unwrap().ino();
+        assert_eq!(sock_ino_before, sock_ino_after, "local.sock inode changed");
+    }
+    let ping_after = tokio::process::Command::new(bin)
+        .args(["--data-dir", dir.path().to_str().unwrap(), "ping"])
+        .output()
+        .await
+        .unwrap();
+    assert!(ping_after.status.success(), "local.sock ping failed after duplicate starts");
+
+    let hist = http
+        .get(format!("http://{addr1}/api/peers/history?peer=live@m1"))
+        .bearer_auth(&human_tok)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !hist.contains("hub_restarted"),
+        "failed starts must not record hub_restarted: {hist}"
+    );
+
+    let _ = hub1.kill().await;
+    let _ = hub1.wait().await;
+
+    // 4. Fail closed if reading persisted initial event_seq fails (corrupted event_journal_meta.last_seq).
+    let bad_dir = TempDir::new("postbox-d2-bad-seq");
+    let bad_boot = tokio::process::Command::new(bin)
+        .args(["--data-dir", bad_dir.path().to_str().unwrap(), "token", "bootstrap"])
+        .output()
+        .await
+        .unwrap();
+    assert!(bad_boot.status.success());
+    let corrupt = tokio::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE event_journal_meta SET last_seq = 'corrupt' WHERE id = 1\"); c.commit(); c.close()",
+            bad_dir.path().join("postbox.db").to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        corrupt.status.success(),
+        "failed to seed corrupt last_seq: {}",
+        String::from_utf8_lossy(&corrupt.stderr)
+    );
+    let bad_serve = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            bad_dir.path().to_str().unwrap(),
+            "serve",
+            "--local",
+            "--addr",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !bad_serve.status.success(),
+        "serve must fail closed when initial event_seq cannot be read"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_serve.stderr);
+    assert!(
+        bad_stderr.contains("failed to read persisted event sequence"),
+        "expected persisted event sequence error, got: {bad_stderr}"
+    );
+}

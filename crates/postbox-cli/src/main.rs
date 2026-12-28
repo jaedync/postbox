@@ -683,6 +683,78 @@ fn sweep_thread_events(store: &mut Store, now: u64) -> Vec<ResponseEventKind> {
     events
 }
 
+/// Exclusive advisory file lock guarding single-process ownership of a Postbox data directory.
+///
+/// The lock file (`<data_dir>/serve.lock`) stays on disk after exit so concurrent starters
+/// always contend on the same inode.
+struct ServeDirLock {
+    _file: std::fs::File,
+}
+
+impl ServeDirLock {
+    fn acquire(data_dir: &Path) -> Result<Self, String> {
+        let lock_path = data_dir.join("serve.lock");
+        #[cfg(unix)]
+        {
+            use rustix::fs::{FlockOperation, Mode, OFlags};
+            use std::os::unix::fs::PermissionsExt;
+
+            let fd = rustix::fs::open(
+                &lock_path,
+                OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|e| match e {
+                rustix::io::Errno::LOOP => {
+                    format!("refusing symlink lock file {}", lock_path.display())
+                }
+                other => format!("failed to open {}: {other}", lock_path.display()),
+            })?;
+            let file = std::fs::File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("failed to inspect {}: {e}", lock_path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular lock file {}",
+                    lock_path.display()
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        format!(
+                            "failed to tighten permissions on {}: {e}",
+                            lock_path.display()
+                        )
+                    })?;
+            }
+            rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+                if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN {
+                    format!(
+                        "another postbox serve process already owns data directory {} ({})",
+                        data_dir.display(),
+                        lock_path.display()
+                    )
+                } else {
+                    format!("failed to lock {}: {e}", lock_path.display())
+                }
+            })?;
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+            Ok(Self { _file: file })
+        }
+    }
+}
+
 async fn run_serve(
     data_dir: &Path,
     mode: ServeMode,
@@ -693,16 +765,29 @@ async fn run_serve(
     policy: LanPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_private_dir(data_dir)?;
+    let serve_lock = ServeDirLock::acquire(data_dir)?;
     let bind_addr = if force_loopback && mode == ServeMode::Local {
         format!("127.0.0.1:{}", addr.rsplit(':').next().unwrap_or("7740"))
     } else {
         addr
     };
+    // Bind TCP before touching SQLite or local.sock so a failed start on an occupied port
+    // leaves any live hub's database, session history, and Unix socket untouched.
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let bind_addr = listener.local_addr()?;
+
     let db_path = data_dir.join("postbox.db");
     precreate_private_file(&db_path)?;
     enforce_private_sqlite_permissions(&db_path)?;
     let store = Store::open(&db_path, Config::default())?;
     enforce_private_open_sqlite_permissions(&db_path)?;
+    // Fail closed if the persisted event sequence cannot be read instead of silently starting at 0.
+    let _initial_event_seq = store.get_event_seq().map_err(|e| {
+        format!(
+            "failed to read persisted event sequence from {}: {e}",
+            db_path.display()
+        )
+    })?;
     let paintings_dir = std::env::var_os("POSTBOX_PAINTINGS_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -775,8 +860,6 @@ async fn run_serve(
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    let bind_addr = listener.local_addr()?;
     match (mode, active_unix_socket) {
         (ServeMode::Local, Some(sock)) => {
             println!(
@@ -820,6 +903,7 @@ async fn run_serve(
         app.into_make_service_with_connect_info::<BoundedPeerAddr>(),
     )
     .await?;
+    drop(serve_lock);
     Ok(())
 }
 
@@ -2294,10 +2378,43 @@ fn is_safe_peer_flag(s: &str) -> bool {
 mod tests {
     use super::{
         BUSY_503_BODY, BodyFraming, ChunkedDecodeState, MAX_HTTP_BODY_TOTAL_DURATION,
-        RespHeaderKind, find_http_header_end, is_safe_peer_flag, is_safe_watch_id, loopback_url,
-        parse_request_headers, parse_response_headers,
+        RespHeaderKind, ServeDirLock, find_http_header_end, is_safe_peer_flag, is_safe_watch_id,
+        loopback_url, parse_request_headers, parse_response_headers,
     };
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_dir_lock_enforces_exclusive_0600_owner_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock1 = ServeDirLock::acquire(dir.path()).unwrap();
+        let lock_path = dir.path().join("serve.lock");
+        let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "serve.lock must have 0600 permissions");
+
+        let err = ServeDirLock::acquire(dir.path()).err().unwrap();
+        assert!(
+            err.contains("already owns data directory"),
+            "second lock must fail with owner error, got: {err}"
+        );
+
+        drop(lock1);
+        let lock2 = ServeDirLock::acquire(dir.path()).unwrap();
+        drop(lock2);
+
+        // Symlink lock path must be rejected via O_NOFOLLOW.
+        let sym_dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("target.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_dir.path().join("serve.lock")).unwrap();
+        let sym_err = ServeDirLock::acquire(sym_dir.path()).err().unwrap();
+        assert!(
+            sym_err.contains("symlink"),
+            "symlink serve.lock must fail closed, got: {sym_err}"
+        );
+    }
 
     #[test]
     fn only_a_server_on_all_interfaces_needs_another_address() {
