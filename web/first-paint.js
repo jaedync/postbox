@@ -124,6 +124,16 @@
       document.head.append(link);
     });
   }
+  // WebKit can use a sheet some milliseconds after its media change.
+  async function stylesApply() {
+    const styles = getComputedStyle(root);
+    const applied = key => styles.getPropertyValue(key).trim() === '1';
+    for (let asked = 0; asked < 40; asked++) {
+      if (['--postbox-styles','--postbox-agents'].every(applied)) return true;
+      await new Promise(done => setTimeout(done, 25));
+    }
+    return false;
+  }
   // Parser-blocking styles prevent even the retry control from painting. Start
   // the module only after the styles apply: it may send read receipts on render.
   async function launch() {
@@ -131,9 +141,7 @@
     try {
       const links = await Promise.all(Array.from(sheets, loadStyle));
       for (const link of links) link.media = 'all';
-      const styles = getComputedStyle(root);
-      const complete = ['--postbox-styles','--postbox-agents'].every(key => styles.getPropertyValue(key).trim() === '1');
-      if (!complete) return transition('error');
+      if (!(await stylesApply())) return transition('error');
       const script = document.createElement('script');
       script.type = 'module';
       script.src = document.querySelector('link[data-entry]').href;

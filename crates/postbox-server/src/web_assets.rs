@@ -1,6 +1,8 @@
 //! Embedded static Web PWA assets served directly from the single `postbox` binary,
 //! plus validated public-domain museum watercolor images from `<data_dir>/paintings`.
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Path as AxumPath, State};
@@ -290,9 +292,46 @@ async fn release_file(
         apply_private_auth_cache_headers(&mut resp, "no-store");
         return resp;
     };
-    let mut resp = static_bytes_response(body, content_type);
+    let compressed = if accepts_gzip(&headers) { compressed_body(&path, body) } else { None };
+    let mut resp = static_bytes_response(compressed.unwrap_or(body), content_type);
     apply_private_auth_cache_headers(&mut resp, "private, max-age=31536000, immutable");
+    resp.headers_mut().append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if compressed.is_some() {
+        resp.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     resp
+}
+
+/// The scripts and styles, each compressed at its first request. The fonts are compressed files already.
+fn compressed_body(path: &str, body: &'static [u8]) -> Option<&'static [u8]> {
+    static FILES: OnceLock<HashMap<String, OnceLock<Vec<u8>>>> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let scripts = MODULES.iter().map(|(name, _)| format!("src/{name}"));
+        let styles = ["styles.css", "agents.css"].map(String::from);
+        scripts.chain(styles).map(|name| (name, OnceLock::new())).collect()
+    });
+    let file = files.get(path)?.get_or_init(|| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(body).and_then(|()| encoder.finish()).expect("a Vec accepts each write")
+    });
+    Some(file)
+}
+
+/// True when the client names gzip in `Accept-Encoding` with a weight above zero.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let refused = |parameter: &str| {
+        let weight = parameter.trim().strip_prefix("q=").and_then(|q| q.trim().parse::<f32>().ok());
+        weight.is_some_and(|q| q <= 0.0)
+    };
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            parts.next().is_some_and(|name| name.trim().eq_ignore_ascii_case("gzip")) && !parts.any(refused)
+        })
 }
 
 fn release_body(path: &str) -> Option<(&'static [u8], &'static str)> {
@@ -667,6 +706,38 @@ mod tests {
         files.sort();
         let served: Vec<_> = MODULES.iter().map(|(name, _)| *name).collect();
         assert_eq!(served, files);
+    }
+
+    #[tokio::test]
+    async fn scripts_and_styles_are_compressed_for_a_browser_that_asks() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let app = crate::router(AppState::new(store));
+        let get = async |path: &str, encoding: Option<&str>| {
+            let mut request = local_get(&format!("/ui/{}/{path}", ui_version()));
+            if let Some(encoding) = encoding {
+                request.headers_mut().insert(header::ACCEPT_ENCODING, encoding.parse().unwrap());
+            }
+            let resp = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let vary: Vec<_> = resp.headers().get_all(header::VARY).iter().map(|v| v.to_str().unwrap()).collect();
+            assert!(vary.join(",").contains("Accept-Encoding"), "{vary:?}");
+            let gzip = resp.headers().get(header::CONTENT_ENCODING).is_some_and(|v| v == "gzip");
+            (gzip, axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap())
+        };
+        for path in ["src/app.js", "styles.css", "agents.css"] {
+            let (_, plain) = get(path, None).await;
+            let (gzip, small) = get(path, Some("br, GZIP;q=0.8")).await;
+            assert!(gzip && small.len() * 3 < plain.len(), "{path}: {} of {}", small.len(), plain.len());
+            let mut text = Vec::new();
+            flate2::read::GzDecoder::new(&small[..]).read_to_end(&mut text).unwrap();
+            assert_eq!(text, plain, "{path}");
+        }
+        for refused in [None, Some("br"), Some("gzip;q=0"), Some("gzip; q=0.0, br")] {
+            assert!(!get("styles.css", refused).await.0, "{refused:?}");
+        }
+        assert!(!get("fonts/instrument-sans-latin.woff2", Some("gzip")).await.0, "a font is compressed already");
     }
 
     #[tokio::test]

@@ -185,6 +185,8 @@ async function run(browser, profile, out) {
     if (narrow) await press(".thread-row-main");
     await page.waitForSelector(".artifact-markdown .data-table");
     await press(".thread-more-btn");
+    // The menu grows to its full size when it opens.
+    await page.locator(".menu-people").evaluate((el) => Promise.all(el.closest(".menu").getAnimations().map((a) => a.finished)));
     metric.detail = await page.evaluate(detailMetrics);
     await page.keyboard.press("Escape");
     if (!options.hasTouch) {
@@ -227,8 +229,10 @@ async function run(browser, profile, out) {
     const mark = page.locator("mark.is-current");
     const next = page.locator(".find-nav-btn").last();
     metric.find = [];
+    // WebKit sends the click some time after the tap.
+    const found = (text) => status.filter({ hasText: text }).waitFor();
     for (let i = 1; i <= 3; i++) {
-      assert.equal(await status.textContent(), `${i} of 3`);
+      await found(`${i} of 3`);
       const result = {
         nextVisible: await next.evaluate(visibleAtCenter),
         markVisible: await mark.evaluate(visibleAtCenter),
@@ -248,9 +252,9 @@ async function run(browser, profile, out) {
       if (i !== 2) await shot(`find-${i}`);
       await press(".find-nav-btn:last-child");
     }
-    check((await status.textContent()) === "1 of 3", "Find failed to wrap");
+    await found("1 of 3");
     await press(".find-nav-btn");
-    check((await status.textContent()) === "3 of 3", "Find failed to wrap backwards");
+    await found("3 of 3");
     if (!options.hasTouch) {
       await next.press("Enter");
       metric.detail.keyboardNext = await status.textContent();

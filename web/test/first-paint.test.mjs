@@ -51,6 +51,34 @@ test('delayed startup can finish but an error cannot reveal a partial interface'
   }
 });
 
+// WebKit can use a sheet some milliseconds after its media change.
+test('the app starts when the styles apply late, and stops when a sheet stays without its mark', async () => {
+  const launch = async (appliesAfter) => {
+    const root = {style:{setProperty(){}},dataset:{startup:'loading'},hasAttribute:()=>true};
+    const sheets = ['styles.css','agents.css'].map(href=>({href}));
+    const scripts = [];
+    let asked = 0;
+    let started;
+    script.runInNewContext({
+      document: {
+        documentElement: root, querySelector:()=>({href:'app.js'}), createElement:()=>({}),
+        querySelectorAll:selector=>selector.includes('as="style"') ? sheets : [],
+        addEventListener:(type, fn)=>{if (type==='DOMContentLoaded') started=fn;},
+        head: {append(node) {if (node.rel) node.onload(); else scripts.push(node.src);}},
+      },
+      window: {addEventListener(){},removeEventListener(){}},
+      getComputedStyle:()=>({getPropertyValue:()=>asked++ < appliesAfter ? '' : '1'}),
+      setTimeout:(fn, ms)=>{if (ms < 1000) queueMicrotask(fn);}, clearTimeout(){},
+      matchMedia:()=>({matches:false}),localStorage:{getItem:()=>null},
+    });
+    await started();
+    return {scripts, phase:root.dataset.startup};
+  };
+  assert.deepEqual(await launch(0), {scripts:['app.js'],phase:'loading'});
+  assert.deepEqual(await launch(5), {scripts:['app.js'],phase:'loading'});
+  assert.deepEqual(await launch(Infinity), {scripts:[],phase:'failed'});
+});
+
 // Notification clicks: the worker can message the page before app modules run, on
 // the sign-in page, or while a reload that the page started is in flight.
 function startClicks({ hash = '', reloading = false, router = false } = {}) {
