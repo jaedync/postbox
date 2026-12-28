@@ -516,3 +516,52 @@ async fn transport_error_and_disabled_service_send_nothing_twice() {
     let (status, _) = f.req(&f.human, "DELETE", &format!("/api/push/subscriptions/{id}"), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn r1_m1_expired_human_token_cannot_enroll_via_service_or_receive_delivery() {
+    let mut f = Fixture::new(StatusCode::CREATED);
+    let now = now_secs();
+
+    // 1. Service::may_enroll must reject an expired unrevoked human token.
+    let expired_tok = postbox_store::StoredToken {
+        id: "tok-expired".into(),
+        scope: "human".into(),
+        principal_id: "owner".into(),
+        handle: None,
+        label: "expired".into(),
+        created_at: now.saturating_sub(120),
+        revoked_at: None,
+        expires_at: Some(now.saturating_sub(5)),
+    };
+    assert!(
+        !f.state.push.as_ref().unwrap().may_enroll(&expired_tok),
+        "M1: Service::may_enroll must return false for expired human token"
+    );
+
+    // 2. Expiring a backing human token before delivery cancels delivery without revoking.
+    let short_exp = now + 2;
+    let short_human = {
+        let mut store = f.state.store.lock().unwrap();
+        let (_, secret) = store
+            .issue_scoped_token_with_expiry("human", "owner", "short-push", now, Some(short_exp))
+            .unwrap();
+        secret
+    };
+    let (status, _) = f
+        .req(&short_human, "POST", "/api/push/subscriptions", subscription(&f.device))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let slots = Arc::clone(&f.state.push.as_ref().unwrap().slots);
+    let worker_paused = slots.acquire_many(MAX_BATCHES).await.unwrap();
+    f.ask().await;
+    while now_secs() < short_exp {
+        tokio::task::yield_now().await;
+    }
+    drop(worker_paused);
+    f.drain().await;
+    assert!(
+        f.sent.try_recv().is_err(),
+        "M1: expired human token must not receive web push delivery"
+    );
+}

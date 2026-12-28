@@ -61,11 +61,58 @@ async fn forum_notification_checks_the_heartbeat_age_before_the_next_sweep() {
 #[test]
 fn token_lifecycle_transitions_are_closed() {
     let active = TokenStatus::Active;
+    let expired = transition_token(active, TokenCommand::Expire, 400).unwrap();
+    assert_eq!(expired, TokenStatus::Expired);
     let revoked = transition_token(active, TokenCommand::Revoke, 500).unwrap();
     assert_eq!(revoked, TokenStatus::Revoked { revoked_at: 500 });
     assert_eq!(
+        transition_token(expired, TokenCommand::Revoke, 500),
+        Ok(TokenStatus::Revoked { revoked_at: 500 })
+    );
+    assert_eq!(
         transition_token(revoked, TokenCommand::Revoke, 501),
         Err(TokenTransitionError::AlreadyRevoked)
+    );
+    assert_eq!(
+        transition_token(revoked, TokenCommand::Expire, 501),
+        Err(TokenTransitionError::AlreadyRevoked)
+    );
+}
+
+#[test]
+fn token_auth_cache_evicts_only_expired_entry_without_flushing_active_entries() {
+    let fed = FederationState::new();
+    let cache = fed.token_cache();
+    let gen0 = cache.generation();
+    let now = crate::now_secs();
+    let short = postbox_store::StoredToken {
+        id: "t-short".into(),
+        scope: "human".into(),
+        principal_id: "owner".into(),
+        handle: None,
+        label: "short".into(),
+        created_at: now,
+        revoked_at: None,
+        expires_at: Some(now + 10),
+    };
+    let long = postbox_store::StoredToken {
+        id: "t-long".into(),
+        scope: "human".into(),
+        principal_id: "owner".into(),
+        handle: None,
+        label: "long".into(),
+        created_at: now,
+        revoked_at: None,
+        expires_at: Some(now + 3600),
+    };
+    cache.insert_if_fresh("raw-short", short, gen0);
+    cache.insert_if_fresh("raw-long", long, gen0);
+    assert!(cache.get_at("raw-short", now + 9).is_some());
+    assert!(cache.get_at("raw-short", now + 10).is_none());
+    assert_eq!(cache.generation(), gen0, "evicting expired entry must not bump generation");
+    assert!(
+        cache.get_at("raw-long", now + 10).is_some(),
+        "unrelated active entry must remain cached"
     );
 }
 
@@ -227,17 +274,40 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
     // 1. SSE tickets cap at 2,048 and expired tickets are swept on mint.
     let token_gen = fed.token_cache_generation();
     for _ in 0..2048 {
-        fed.mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), 100, token_gen)
+        fed.mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), None, 100, token_gen)
             .expect("mint under cap");
     }
     assert_eq!(
-        fed.mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), 100, token_gen),
+        fed.mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), None, 100, token_gen),
         Err(axum::http::StatusCode::TOO_MANY_REQUESTS)
     );
     // After TTL (60s), minting sweeps expired tickets and succeeds.
     assert!(fed
-        .mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), 200, token_gen)
+        .mint_event_ticket("tok-1".into(), TokenScope::Read, "r1".into(), None, 200, token_gen)
         .is_ok());
+    // Backing token expiry clamps ticket expiry and rejects already-expired tokens.
+    let (_, clamped_exp) = fed
+        .mint_event_ticket(
+            "tok-exp".into(),
+            TokenScope::Read,
+            "r1".into(),
+            Some(205),
+            200,
+            token_gen,
+        )
+        .expect("unexpired token mints clamped ticket");
+    assert_eq!(clamped_exp, 205);
+    assert_eq!(
+        fed.mint_event_ticket(
+            "tok-exp".into(),
+            TokenScope::Read,
+            "r1".into(),
+            Some(205),
+            205,
+            token_gen,
+        ),
+        Err(axum::http::StatusCode::UNAUTHORIZED)
+    );
 
     // 2. Expired device codes (including approved/pending past expires_at) are swept immediately.
     {

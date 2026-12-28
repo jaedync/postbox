@@ -688,3 +688,118 @@ fn atomic_create_thread_leaves_zero_orphan_threads_on_scanner_or_validation_fail
     assert!(!report_thread.record.approval.pending);
     assert!(report_thread.delivery.is_none());
 }
+
+#[test]
+fn r1_m1_expired_human_token_cannot_enroll_or_receive_push_jobs() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let now = crate::current_unix_secs();
+    let (expired_tok, _) = store
+        .issue_scoped_token_with_expiry(
+            "human",
+            "owner",
+            "expired-push",
+            now.saturating_sub(120),
+            Some(now.saturating_sub(5)),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            store.upsert_push_subscription(
+                "https://push.example.org/sub/expired",
+                "p256dh-key",
+                "auth-secret",
+                None,
+                &expired_tok,
+                now,
+            ),
+            Err(ArtifactStoreError::Forbidden(_))
+        ),
+        "M1: expired human token must not enroll push subscription"
+    );
+
+    let (live_tok, _) = store
+        .issue_scoped_token_with_expiry("human", "owner", "live-push", now, Some(now + 3600))
+        .unwrap();
+    let sub = store
+        .upsert_push_subscription(
+            "https://push.example.org/sub/live",
+            "p256dh-key",
+            "auth-secret",
+            None,
+            &live_tok,
+            now,
+        )
+        .unwrap();
+
+    let agent = Principal::Agent { id: "worker".into() };
+    let t1 = store
+        .create_thread("push-exp-1", "Push Exp 1", Store::target_any(), [], now)
+        .unwrap();
+    store
+        .apply_command(
+            &t1.id,
+            &postbox_core::Command::AgentClaim { agent: "worker".into() },
+            &agent,
+            now,
+        )
+        .unwrap();
+    store
+        .apply_command(
+            &t1.id,
+            &postbox_core::Command::AgentAskHuman { agent: "worker".into() },
+            &agent,
+            now,
+        )
+        .unwrap();
+    let jobs = store.reserve_pushes(&t1.id, "owner").unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(store.push_target(&jobs[0]).unwrap().is_some());
+
+    // Expire the backing human token without revoking it.
+    store
+        .conn
+        .execute(
+            "UPDATE tokens SET expires_at = ?1 WHERE id = ?2",
+            rusqlite::params![now.saturating_sub(5) as i64, live_tok.id],
+        )
+        .unwrap();
+
+    assert!(
+        store.push_target(&jobs[0]).unwrap().is_none(),
+        "M1: push_target must return None once backing token expires"
+    );
+
+    let t2 = store
+        .create_thread("push-exp-2", "Push Exp 2", Store::target_any(), [], now)
+        .unwrap();
+    store
+        .apply_command(
+            &t2.id,
+            &postbox_core::Command::AgentClaim { agent: "worker".into() },
+            &agent,
+            now,
+        )
+        .unwrap();
+    store
+        .apply_command(
+            &t2.id,
+            &postbox_core::Command::AgentAskHuman { agent: "worker".into() },
+            &agent,
+            now,
+        )
+        .unwrap();
+    assert!(
+        store.reserve_pushes(&t2.id, "owner").unwrap().is_empty(),
+        "M1: reserve_pushes must not reserve jobs for expired human tokens"
+    );
+
+    let mut expired_live = live_tok.clone();
+    expired_live.expires_at = Some(now.saturating_sub(5));
+    assert!(
+        matches!(
+            store.delete_push_subscription(&sub.id, &expired_live),
+            Err(ArtifactStoreError::Forbidden(_))
+        ),
+        "M1: expired human token must not delete push subscriptions"
+    );
+}

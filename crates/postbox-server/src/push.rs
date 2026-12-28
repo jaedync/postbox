@@ -304,7 +304,10 @@ impl Service {
     }
 
     fn may_enroll(&self, token: &StoredToken) -> bool {
-        token.scope == "human" && token.revoked_at.is_none() && token.principal_id == self.keys.owner
+        token.scope == "human"
+            && token.revoked_at.is_none()
+            && !token.expires_at.is_some_and(|exp| now_secs() >= exp)
+            && token.principal_id == self.keys.owner
     }
 }
 
@@ -321,6 +324,9 @@ fn subscription_keys(p256dh: &str, auth: &str) -> Option<(PublicKey, [u8; 16])> 
 /// Resolve a live human login token. Public callers get 401, other scopes get 403.
 fn human_token(state: &AppState, headers: &HeaderMap) -> Result<StoredToken, ApiError> {
     match state.federation.resolve_token(&state.store, headers) {
+        Ok(Some(token)) if token.expires_at.is_some_and(|exp| now_secs() >= exp) => {
+            Err(err(StatusCode::UNAUTHORIZED, "authentication required"))
+        }
         Ok(Some(token)) if token.scope == "human" && token.revoked_at.is_none() => Ok(token),
         Ok(Some(_)) => Err(err(StatusCode::FORBIDDEN, "human login required")),
         Ok(None) | Err(StatusCode::UNAUTHORIZED) => Err(err(StatusCode::UNAUTHORIZED, "authentication required")),

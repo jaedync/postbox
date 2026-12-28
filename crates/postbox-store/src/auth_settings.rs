@@ -284,29 +284,32 @@ pub fn verify_password_against(stored_hash: Option<&str>, candidate: &str) -> bo
     }
 }
 
-/// PB-FV03: Inside the write transaction, re-verify that the caller's human token is unrevoked and
-/// that the password hash is still the one that was verified before PBKDF2 ran.
+/// PB-FV03: Inside the write transaction, re-verify that the caller's human token is unrevoked,
+/// unexpired, and that the password hash is still the one that was verified before PBKDF2 ran.
 fn verify_caller_and_hash(
     tx: &rusqlite::Transaction<'_>,
     caller_hash: &str,
     expected_principal_id: &str,
     expected_hash: Option<(&str, u64)>,
+    now: u64,
 ) -> Result<(), PasswordRotateError> {
-    let caller_row: Option<(String, String, Option<i64>)> = tx
+    let caller_row: Option<(String, String, Option<i64>, Option<i64>)> = tx
         .query_row(
             "SELECT CASE WHEN via = 'human' AND scope = 'agent' THEN 'human' ELSE scope END,
                     principal_id,
-                    revoked_at
+                    revoked_at,
+                    expires_at
              FROM tokens
              WHERE hash = ?1",
             params![caller_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((scope, principal_id, revoked_at)) = caller_row else {
+    let Some((scope, principal_id, revoked_at, expires_at)) = caller_row else {
         return Err(PasswordRotateError::CallerRevoked);
     };
-    if revoked_at.is_some() || scope != "human" || principal_id != expected_principal_id {
+    let expired = expires_at.is_some_and(|exp| now >= exp.max(0) as u64);
+    if revoked_at.is_some() || expired || scope != "human" || principal_id != expected_principal_id {
         return Err(PasswordRotateError::CallerRevoked);
     }
     let current_row = stored_password_hash(tx)?;
@@ -367,11 +370,21 @@ impl Store {
     ///
     /// The password check and the insert share one `IMMEDIATE` transaction, so a password that
     /// another process stores (`postbox password set --local-db`) cannot slip between them. At most
-    /// [`MAX_LAN_SESSIONS`] rows exist: revoked ones go first, then the oldest ones.
+    /// [`MAX_LAN_SESSIONS`] rows exist: revoked and expired ones go first, then the oldest ones.
     pub fn issue_lan_session(
         &mut self,
         principal_id: &str,
         now: u64,
+    ) -> Result<Option<String>, StoreError> {
+        self.issue_lan_session_with_expiry(principal_id, now, None)
+    }
+
+    /// Issue a bounded-lifetime human session for a LAN browser, or `None` when a password hash is stored.
+    pub fn issue_lan_session_with_expiry(
+        &mut self,
+        principal_id: &str,
+        now: u64,
+        expires_at: Option<u64>,
     ) -> Result<Option<String>, StoreError> {
         let raw_secret = crate::generate_token_secret();
         let tx = self
@@ -381,8 +394,10 @@ impl Store {
             return Ok(None);
         }
         tx.execute(
-            "DELETE FROM tokens WHERE label = ?1 AND scope = 'human' AND revoked_at IS NOT NULL",
-            params![LAN_SESSION_LABEL],
+            "DELETE FROM tokens
+             WHERE label = ?1 AND scope = 'human'
+               AND (revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= ?2))",
+            params![LAN_SESSION_LABEL, now as i64],
         )?;
         let ended: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -394,15 +409,17 @@ impl Store {
             let ids = stmt.query_map(params![LAN_SESSION_LABEL, (MAX_LAN_SESSIONS - 1) as i64], |r| r.get(0))?;
             ids.collect::<Result<_, _>>()?
         };
+        let exp_sql = expires_at.map(|v| v.min(i64::MAX as u64) as i64);
         tx.execute(
-            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at)
-             VALUES(?1, ?2, 'human', ?3, 'human', ?4, ?5)",
+            "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at)
+             VALUES(?1, ?2, 'human', ?3, 'human', ?4, ?5, ?6)",
             params![
                 uuid::Uuid::now_v7().to_string(),
                 crate::hash_secret(&raw_secret),
                 principal_id,
                 LAN_SESSION_LABEL,
-                now as i64
+                now as i64,
+                exp_sql
             ],
         )?;
         crate::forum::ensure_handle_on_conn(&tx, principal_id, "human", now)?;
@@ -442,7 +459,13 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        verify_caller_and_hash(&tx, &caller_hash, expected_principal_id, Some(expected_hash))?;
+        verify_caller_and_hash(
+            &tx,
+            &caller_hash,
+            expected_principal_id,
+            Some(expected_hash),
+            crate::current_unix_secs(),
+        )?;
         tx.execute(
             "DELETE FROM auth_settings WHERE key = ?1",
             params![ADMIN_PASSWORD_HASH_KEY],
@@ -533,7 +556,7 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        verify_caller_and_hash(&tx, &caller_hash, expected_principal_id, expected_hash)?;
+        verify_caller_and_hash(&tx, &caller_hash, expected_principal_id, expected_hash, now)?;
 
         tx.execute(
             "INSERT INTO auth_settings(key, value, updated_at)
@@ -854,6 +877,19 @@ mod tests {
         assert!(store.authenticate_scoped(&lan).is_err());
         assert!(store.authenticate_scoped(&caller).is_ok());
         assert!(store.authenticate_scoped(&agent).is_ok());
+
+        // Bounded-expiry LAN sessions expire at `expires_at` and cannot rotate passwords past expiry.
+        let expiring_lan = store
+            .issue_lan_session_with_expiry("owner", 2000, Some(2500))
+            .unwrap()
+            .unwrap();
+        assert!(store.authenticate_scoped_at(&expiring_lan, 2499).is_ok());
+        assert!(store.authenticate_scoped_at(&expiring_lan, 2500).is_err());
+        let new_hash = hash_password("after-expiry").unwrap();
+        assert!(matches!(
+            store.rotate_password_hash_atomic(&expiring_lan, "owner", None, &new_hash, 2500),
+            Err(PasswordRotateError::CallerRevoked)
+        ));
     }
 
     #[test]

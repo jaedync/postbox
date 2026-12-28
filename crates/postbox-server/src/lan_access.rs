@@ -20,7 +20,9 @@ use postbox_store::auth_settings::env_admin_password;
 use postbox_store::Store;
 
 use crate::federation::{extract_session_cookie, verify_cookie_csrf, AuthContext, TokenScope};
-use crate::password_auth::{build_session_cookie, json_err, normalize_ip, should_set_secure_cookie};
+use crate::password_auth::{
+    build_session_cookie, json_err, normalize_ip, should_set_secure_cookie, SESSION_MAX_AGE_SECS,
+};
 use crate::{now_secs, AppState};
 
 pub(crate) const LAN_SESSION_PATH: &str = "/api/auth/lan-session";
@@ -215,7 +217,9 @@ async fn lan_session(
     if still_valid {
         return lan_session_response(None);
     }
-    match store.issue_lan_session(OWNER_PRINCIPAL, now_secs()) {
+    let now = now_secs();
+    let expires_at = now.saturating_add(SESSION_MAX_AGE_SECS);
+    match store.issue_lan_session_with_expiry(OWNER_PRINCIPAL, now, Some(expires_at)) {
         Ok(Some(raw)) => {
             lan_session_response(Some((raw, should_set_secure_cookie(&state, &headers, peer_ip))))
         }

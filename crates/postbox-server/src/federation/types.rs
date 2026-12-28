@@ -77,12 +77,14 @@ impl FromStr for TokenScope {
 pub enum TokenStatus {
     Active,
     Revoked { revoked_at: u64 },
+    Expired,
 }
 
 /// Commands accepted by [`transition_token`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenCommand {
     Revoke,
+    Expire,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -98,8 +100,13 @@ pub fn transition_token(
     now: u64,
 ) -> Result<TokenStatus, TokenTransitionError> {
     match (current, cmd) {
-        (TokenStatus::Active, TokenCommand::Revoke) => Ok(TokenStatus::Revoked { revoked_at: now }),
-        (TokenStatus::Revoked { .. }, TokenCommand::Revoke) => {
+        (TokenStatus::Active | TokenStatus::Expired, TokenCommand::Revoke) => {
+            Ok(TokenStatus::Revoked { revoked_at: now })
+        }
+        (TokenStatus::Active | TokenStatus::Expired, TokenCommand::Expire) => {
+            Ok(TokenStatus::Expired)
+        }
+        (TokenStatus::Revoked { .. }, TokenCommand::Revoke | TokenCommand::Expire) => {
             Err(TokenTransitionError::AlreadyRevoked)
         }
     }
@@ -231,15 +238,22 @@ pub struct TokenMetadata {
     pub handle: Option<String>,
     pub label: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     #[serde(flatten)]
     pub status: TokenStatus,
 }
 
 impl TokenMetadata {
     pub fn from_stored(rec: postbox_store::StoredToken) -> Result<Self, String> {
+        Self::from_stored_at(rec, crate::now_secs())
+    }
+
+    pub fn from_stored_at(rec: postbox_store::StoredToken, now: u64) -> Result<Self, String> {
         let scope = TokenScope::from_str(&rec.scope)?;
         let status = match rec.revoked_at {
             Some(revoked_at) => TokenStatus::Revoked { revoked_at },
+            None if rec.expires_at.is_some_and(|exp| now >= exp) => TokenStatus::Expired,
             None => TokenStatus::Active,
         };
         Ok(Self {
@@ -249,6 +263,7 @@ impl TokenMetadata {
             handle: rec.handle,
             label: rec.label,
             created_at: rec.created_at,
+            expires_at: rec.expires_at,
             status,
         })
     }

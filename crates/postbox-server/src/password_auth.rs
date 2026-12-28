@@ -31,6 +31,8 @@ use crate::{map_store_err, now_secs, AppState, HubEvent};
 
 pub const MAX_LOGIN_FAILURES: usize = 5;
 pub const LOGIN_WINDOW_SECS: u64 = 60;
+/// Bounded lifetime (30 days) for browser session cookies (`Max-Age`) and backing tokens (`expires_at`).
+pub const SESSION_MAX_AGE_SECS: u64 = postbox_store::DEFAULT_SESSION_TTL_SECS;
 const MAX_TRACKED_KEYS: usize = 1024;
 const MAX_CONCURRENT_PBKDF2: usize = 4;
 const TRUST_PROXY_CIDRS_ENV: &str = "POSTBOX_TRUST_PROXY_CIDRS";
@@ -309,55 +311,80 @@ fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> bool {
     }
 }
 
-fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
-    let is_loopback = match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(|v4| v4.is_loopback())
-            .unwrap_or_else(|| v6.is_loopback()),
-    };
-    if is_loopback {
-        return true;
-    }
-    if let Ok(cidrs) = std::env::var(TRUST_PROXY_CIDRS_ENV) {
-        return cidrs.split(',').any(|entry| ip_matches_cidr(ip, entry));
-    }
-    false
+fn explicit_trust_proxy_cidrs() -> Option<String> {
+    std::env::var(TRUST_PROXY_CIDRS_ENV).ok()
 }
 
-/// PB-B08: Fail closed when `peer_ip` is absent (`None => false`) and trust proxy headers only
-/// when the TCP peer is loopback or matches an explicit `POSTBOX_TRUST_PROXY_CIDRS` allowlist.
-fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+    if let Some(cidrs) = explicit_trust_proxy_cidrs() {
+        return cidrs.split(',').any(|entry| ip_matches_cidr(ip, entry));
+    }
+    is_loopback_ip(ip)
+}
+
+/// PB-B08 / M6: Fail closed when `peer_ip` is absent (`None => false`). When
+/// `POSTBOX_TRUST_PROXY_CIDRS` is explicitly configured (even empty or non-loopback), trust ONLY
+/// peers matching that allowlist; otherwise default to loopback for local reverse-proxy setups.
+pub(crate) fn should_trust_proxy_headers(peer_ip: Option<IpAddr>) -> bool {
     match peer_ip {
         Some(ip) => is_trusted_proxy_peer(ip),
         None => false,
     }
 }
 
-/// PB-B08: Read every line from the right. A proxy can append to an existing field.
+/// PB-B08 / M6: Strict right-to-left `X-Forwarded-For` parser. Any malformed or empty trailing
+/// entry fails closed (`None`) instead of skipping into earlier client-supplied values. When
+/// `POSTBOX_TRUST_PROXY_CIDRS` is explicitly configured, intermediate trusted proxy hops are
+/// stripped right-to-left until the first untrusted client IP.
 fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    headers.get_all("x-forwarded-for").iter().rev()
-        .flat_map(|value| value.as_bytes().rsplit(|b| *b == b','))
-        .find_map(|part| std::str::from_utf8(part).ok()?.trim().parse().ok())
+    let explicit_cidrs = explicit_trust_proxy_cidrs();
+    let mut last_valid: Option<IpAddr> = None;
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let raw = value.to_str().ok()?;
+        for part in raw.rsplit(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let ip = normalize_ip(trimmed.parse::<IpAddr>().ok()?);
+            let is_trusted_hop = explicit_cidrs
+                .as_deref()
+                .is_some_and(|cidrs| cidrs.split(',').any(|entry| ip_matches_cidr(ip, entry)));
+            if !is_trusted_hop {
+                return Some(ip);
+            }
+            last_valid = Some(ip);
+        }
+    }
+    last_valid
 }
 
 fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
     if should_trust_proxy_headers(peer_ip) {
-        if let Some(ip) = forwarded_client_ip(headers) {
-            return ip.to_string();
-        }
-        let real_ip_headers: Vec<&HeaderValue> = headers.get_all("x-real-ip").iter().collect();
-        for hv in real_ip_headers.into_iter().rev() {
-            if let Ok(raw) = hv.to_str()
-                && let Ok(ip) = raw.trim().parse::<IpAddr>()
-            {
+        if headers.contains_key("x-forwarded-for") {
+            if let Some(ip) = forwarded_client_ip(headers) {
                 return ip.to_string();
             }
+        } else if let Some(ip) = headers
+            .get_all("x-real-ip")
+            .iter()
+            .next_back()
+            .and_then(|hv| hv.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+            .map(normalize_ip)
+        {
+            return ip.to_string();
         }
     }
     if let Some(ip) = peer_ip {
-        return ip.to_string();
+        return normalize_ip(ip).to_string();
     }
     "default".to_string()
 }
@@ -392,17 +419,25 @@ pub(crate) fn forwarded_https(state: &AppState, headers: &HeaderMap, peer_ip: Op
 }
 
 pub(crate) fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
-    headers.get_all("x-forwarded-proto").iter().next_back()
+    headers
+        .get_all("x-forwarded-proto")
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.rsplit(',').map(str::trim).find(|s| !s.is_empty()))
+        .and_then(|raw| raw.rsplit(',').next())
+        .map(str::trim)
         .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
 pub(crate) fn build_session_cookie(raw_token: &str, secure: bool) -> String {
     if secure {
-        format!("{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Secure")
+        format!(
+            "{SESSION_COOKIE_NAME}={raw_token}; Max-Age={SESSION_MAX_AGE_SECS}; HttpOnly; SameSite=Lax; Path=/; Secure"
+        )
     } else {
-        format!("{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/")
+        format!(
+            "{SESSION_COOKIE_NAME}={raw_token}; Max-Age={SESSION_MAX_AGE_SECS}; HttpOnly; SameSite=Lax; Path=/"
+        )
     }
 }
 
@@ -568,7 +603,7 @@ async fn login(
         Store(postbox_store::StoreError),
     }
 
-    let issued: Result<String, LoginIssueError> = {
+    let issued: Result<(String, u64), LoginIssueError> = {
         let Ok(mut store) = state.store.lock() else {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned");
         };
@@ -581,16 +616,24 @@ async fn login(
         if current_row != stored_row {
             Err(LoginIssueError::StalePassword)
         } else {
+            let issued_at = now_secs();
+            let expires_at = issued_at.saturating_add(SESSION_MAX_AGE_SECS);
             store
-                .issue_scoped_token("human", "owner", &label, now_secs())
-                .map(|(_, raw)| raw)
+                .issue_scoped_token_with_expiry(
+                    "human",
+                    "owner",
+                    &label,
+                    issued_at,
+                    Some(expires_at),
+                )
+                .map(|(_, raw)| (raw, expires_at))
                 .map_err(LoginIssueError::Store)
         }
     };
 
     let secure_cookie = should_set_secure_cookie(&state, &headers, peer_ip);
     match issued {
-        Ok(raw_token) => {
+        Ok((raw_token, expires_at)) => {
             attempt.mark_success();
             let cookie_val = build_session_cookie(&raw_token, secure_cookie);
             let mut resp = (
@@ -600,6 +643,7 @@ async fn login(
                     "scope": "human",
                     "principal_id": "owner",
                     "via": "human",
+                    "expires_at": expires_at,
                     "is_default_password": false,
                 })),
             )

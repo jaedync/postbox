@@ -15,17 +15,28 @@ postbox.example.com {
         }
     }
 
+    @embedded {
+        path /a/* /viewer/*
+    }
+    @not_embedded {
+        not path /a/* /viewer/*
+    }
+
     header {
         X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
         Referrer-Policy "no-referrer"
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    }
+    header @not_embedded {
+        X-Frame-Options "DENY"
+    }
+    header @embedded {
+        X-Frame-Options "SAMEORIGIN"
     }
 
     # Flush Server-Sent Events (/api/events) immediately without buffering.
     reverse_proxy 127.0.0.1:7740 {
         flush_interval -1
-        header_up Host {upstream_hostport}
-        header_up X-Forwarded-Proto {scheme}
+        # Keep the original Host and the default Caddy forwarding headers.
     }
 }

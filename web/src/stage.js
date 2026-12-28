@@ -7,9 +7,9 @@ import { renderMarkdownFragment } from './renderers.js';
 import { closeOverlay, openPanel } from './overlay.js';
 import { ICONS, createViewer, el, icon } from './viewers.js';
 
-const PAGE_SANDBOX = 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads allow-pointer-lock';
+const PAGE_SANDBOX = 'allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock';
 const FILE_SANDBOX = 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads';
-const PAGE_ALLOW = 'fullscreen; autoplay; clipboard-write; picture-in-picture; accelerometer; gyroscope; xr-spatial-tracking; screen-wake-lock';
+const PAGE_ALLOW = 'fullscreen; autoplay; picture-in-picture; accelerometer; gyroscope; xr-spatial-tracking; screen-wake-lock';
 
 export const STAGE_ICONS = {
   full: ['M12 3.5h4.5V8', 'M16.2 3.8 11.5 8.5', 'M8 16.5H3.5V12', 'M3.8 16.2l4.7-4.7'],
