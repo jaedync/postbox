@@ -950,7 +950,6 @@ impl axum::serve::Listener for BoundedTcpListener {
                     continue;
                 }
             };
-            let _ = stream.set_nodelay(true);
             match Arc::clone(&self.conn_limit).try_acquire_owned() {
                 Ok(permit) => {
                     let bounded = BoundedHttpStream::new(stream, permit, self.header_read_timeout);
@@ -1256,6 +1255,35 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
             }
             other => other,
         }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+            std::task::Poll::Ready(Ok(n)) => {
+                let mut remaining = n;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = remaining.min(slice.len());
+                    if take > 0 {
+                        this.observe_written(&slice[..take]);
+                        remaining -= take;
+                    }
+                }
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(
