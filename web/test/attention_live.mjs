@@ -91,7 +91,10 @@ async function signIn(page, origin, password) {
 }
 
 const iconState = page => page.evaluate(() => Array.from(document.head.querySelectorAll('link[rel~="icon"]'), l => l.href.slice(0, 22)));
-const waitForTitle = (page, title, timeout) => page.waitForFunction(t => document.title === t, title, { timeout });
+// The title starts with the number of open requests, for example "(1) Inbox · Postbox".
+const titleCount = async page => Number(/^\((\d+)\) /.exec(await page.title())?.[1] ?? 0);
+const waitForCount = (page, count, timeout) =>
+  page.waitForFunction(n => Number(/^\((\d+)\) /.exec(document.title)?.[1] ?? 0) === n, count, { timeout });
 
 async function background(page, ms) {
   await page.evaluate(() => {
@@ -151,12 +154,12 @@ for (const profile of ["iPhone 15", "iPad Pro 11"]) {
   test(profile + ": a live request marks the title, icon and rows, and answering clears them", async t => {
     const h = await hub(t);
     const page = await open(t, h, profile, false);
-    assert.equal(await page.title(), "Postbox");
+    assert.equal(await titleCount(page), 0);
     const plainIcons = await iconState(page);
     assert.ok(plainIcons.length >= 2 && plainIcons.every(href => !href.startsWith("data:")), String(plainIcons));
     const started = Date.now();
     await h.request();
-    await waitForTitle(page, "(1) Postbox", 3000);
+    await waitForCount(page, 1, 3000);
     const liveMs = Date.now() - started;
     await page.locator(".request-row").first().waitFor({ timeout: 2000 });
     assert.deepEqual(await iconState(page), ["data:image/png;base64,"]);
@@ -167,7 +170,7 @@ for (const profile of ["iPhone 15", "iPad Pro 11"]) {
     await form.getByText("Yes", { exact: true }).tap();
     await form.getByRole("button", { name: "Submit", exact: true }).tap();
     await page.locator(".answer-receipt").waitFor();
-    await waitForTitle(page, "Postbox", 3000);
+    await waitForCount(page, 0, 3000);
     assert.deepEqual(await iconState(page), plainIcons, "the original icons return");
     console.log(profile, "live request shown in " + liveMs + " ms");
   });
@@ -177,10 +180,10 @@ for (const profile of ["iPhone 15", "iPad Pro 11"]) {
     const page = await open(t, h, profile, true);
     await h.request();
     await page.waitForTimeout(1500);
-    assert.equal(await page.title(), "Postbox", "the silent stream delivered nothing (precondition)");
+    assert.equal(await titleCount(page), 0, "the silent stream delivered nothing (precondition)");
     const started = Date.now();
     await background(page, 3500);
-    await waitForTitle(page, "(1) Postbox", 3000);
+    await waitForCount(page, 1, 3000);
     await page.locator(".request-row").first().waitFor({ timeout: 2000 });
     console.log(profile, "shown " + (Date.now() - started - 3500) + " ms after return");
   });
@@ -217,7 +220,7 @@ test('a zero-post report and its revision remain unread until opened or marked r
   await page.goto(h.origin + '/#/mail/artifacts');
   await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
   const { artifact } = await h.report('First result');
-  const badge = page.locator('[data-mail-filter="artifacts"] .mail-filter-count');
+  const badge = page.locator('#mobile-tab-artifacts-badge');
   const row = page.locator('.thread-row-main');
   await row.waitFor();
   assert.equal(await badge.innerText(), '1');
@@ -254,10 +257,10 @@ test('the first stream reconciles requests made after the initial list read', as
   await page.locator('html[data-startup="ready"]').waitFor();
   const stream = await held.promise;
   await h.request();
-  assert.equal(await page.title(), 'Postbox');
+  assert.equal(await titleCount(page), 0);
   await stream.continue();
   await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
-  await waitForTitle(page, '(1) Postbox', 3000);
+  await waitForCount(page, 1, 3000);
   assert.equal(lists, 2);
 });
 
@@ -266,7 +269,7 @@ test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in
   await h.request();
   const page = await controlledPage(t, h, true);
   await page.goto(h.origin);
-  await waitForTitle(page, '(1) Postbox', 3000);
+  await waitForCount(page, 1, 3000);
   await page.waitForFunction(() => window.sources.length === 1);
   let lists = 0;
   await page.route('**/api/threads', route => {
@@ -278,7 +281,7 @@ test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in
   await page.evaluate(() => window.sources[0].update());
   // Advance beyond the 120 ms coalescing window.
   await page.waitForTimeout(250);
-  assert.equal(await page.title(), 'Postbox');
+  assert.equal(await titleCount(page), 0);
   assert.ok(await page.locator('#auth-password-input').isVisible());
   assert.ok(await page.evaluate(() => window.sources[0].closed));
   assert.equal(lists, 1);
@@ -391,9 +394,9 @@ test("iPhone 15: a stream that never answers is replaced without any reader acti
   const started = Date.now();
   await h.request();
   await page.waitForTimeout(2000);
-  assert.equal(await page.title(), "Postbox", "the request waits for the stream (precondition)");
+  assert.equal(await titleCount(page), 0, "the request waits for the stream (precondition)");
   silent = false;
-  await waitForTitle(page, "(1) Postbox", 60_000);
+  await waitForCount(page, 1, 60_000);
   const ms = Date.now() - started;
   assert.ok(ms > 40_000, "only the watchdog could deliver it, after " + ms + " ms");
   console.log("silent stream replaced; request shown after " + ms + " ms");

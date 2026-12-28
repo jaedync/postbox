@@ -565,7 +565,7 @@ test("An SSE revision clears an unsent confirmation without a page reload", asyn
   assert.equal((await publish(revised)).rev, 2);
   await page.getByText(revised.label, { exact: true }).waitFor();
   assert.equal(await page.locator(".postbox-form :checked").count(), 0);
-  assert.equal(await feedback.inputValue(), '');
+  assert.equal(await feedback.inputValue(), 'This note only applies to the summary.', 'the note stays and the consent does not');
   assert.ok(await submit.isEnabled());
   await submit.click();
   assert.ok(await page.getByRole('button', { name: 'Send anyway' }).isVisible());
