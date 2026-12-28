@@ -3975,3 +3975,146 @@ async fn d2_single_data_dir_owner_safe_bind_order_and_initial_seq_fail_closed() 
         "expected persisted event sequence error, got: {bad_stderr}"
     );
 }
+
+#[tokio::test]
+async fn q4_cli_thread_renew_and_claim_409_fallback() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-q4-cli-renew");
+
+    let mut hub = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--mode",
+            "hub",
+            "--addr",
+            "127.0.0.1:0",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut lines = BufReader::new(hub.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("hub ready line timeout")
+        .unwrap()
+        .expect("hub exited");
+    let addr = ready
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("http://"))
+        .expect("missing http:// addr")
+        .to_string();
+    let server = format!("http://{addr}");
+
+    let boot_a = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--principal",
+            "worker-a",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(boot_a.status.success());
+    let tok_a = serde_json::from_slice::<serde_json::Value>(&boot_a.stdout).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let boot_b = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+            "--principal",
+            "worker-b",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(boot_b.status.success());
+    let tok_b = serde_json::from_slice::<serde_json::Value>(&boot_b.stdout).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let created = tokio::process::Command::new(bin)
+        .args([
+            "--server",
+            &server,
+            "--token",
+            &tok_a,
+            "thread",
+            "create",
+            "--slug",
+            "renew-test",
+            "--title",
+            "Renew Test",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(created.status.success());
+    let tid = serde_json::from_slice::<serde_json::Value>(&created.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Initial claim succeeds.
+    let claim1 = tokio::process::Command::new(bin)
+        .args(["--server", &server, "--token", &tok_a, "thread", "claim", &tid])
+        .output()
+        .await
+        .unwrap();
+    assert!(claim1.status.success(), "{}", String::from_utf8_lossy(&claim1.stderr));
+
+    // 2. Explicit `postbox thread renew` succeeds for owner.
+    let renew = tokio::process::Command::new(bin)
+        .args(["--server", &server, "--token", &tok_a, "thread", "renew", &tid])
+        .output()
+        .await
+        .unwrap();
+    assert!(renew.status.success(), "{}", String::from_utf8_lossy(&renew.stderr));
+    let renew_json: serde_json::Value = serde_json::from_slice(&renew.stdout).unwrap();
+    assert_eq!(renew_json["next"]["state"]["phase"], "working");
+
+    // 3. Re-running `postbox thread claim` by owner falls back to renew on 409 and succeeds.
+    let claim2 = tokio::process::Command::new(bin)
+        .args(["--server", &server, "--token", &tok_a, "thread", "claim", &tid])
+        .output()
+        .await
+        .unwrap();
+    assert!(claim2.status.success(), "{}", String::from_utf8_lossy(&claim2.stderr));
+
+    // 4. Non-owner `claim` and `renew` both fail with HTTP 409.
+    let claim_b = tokio::process::Command::new(bin)
+        .args(["--server", &server, "--token", &tok_b, "thread", "claim", &tid])
+        .output()
+        .await
+        .unwrap();
+    assert!(!claim_b.status.success(), "non-owner claim must fail");
+    let renew_b = tokio::process::Command::new(bin)
+        .args(["--server", &server, "--token", &tok_b, "thread", "renew", &tid])
+        .output()
+        .await
+        .unwrap();
+    assert!(!renew_b.status.success(), "non-owner renew must fail");
+
+    let _ = hub.kill().await;
+    let _ = hub.wait().await;
+}

@@ -21,9 +21,10 @@ use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppStat
 use postbox_store::Store;
 
 use crate::client::{
-    api_json, enforce_private_open_sqlite_permissions, enforce_private_sqlite_permissions,
-    ensure_private_dir, parse_duration_secs, precreate_private_file, resolve_server_and_token,
-    save_credentials, url_encode,
+    api_json, api_json_response, enforce_private_open_sqlite_permissions,
+    enforce_private_sqlite_permissions, ensure_private_dir, parse_api_json_response,
+    parse_duration_secs, precreate_private_file, resolve_server_and_token, save_credentials,
+    url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
 use crate::password::{PasswordCmd, run_password_cmd};
@@ -340,8 +341,10 @@ enum ThreadCmd {
         #[arg(long, default_value = "note")]
         kind: String,
     },
-    /// Claim a waiting_agent thread as the authenticated agent.
+    /// Claim a waiting_agent thread as the authenticated agent, or renew your active lease.
     Claim { id: String },
+    /// Renew an active working lease owned by the authenticated agent.
+    Renew { id: String },
     /// Hand off a thread to any agent or a named agent ID.
     Handoff {
         id: String,
@@ -2172,12 +2175,36 @@ async fn run_thread_cmd(
         }
         ThreadCmd::Claim { id } => {
             let path = format!("/api/threads/{}/command", url_encode(&id));
-            let out = api_json(
+            let resp = api_json_response(
                 "POST",
                 server,
                 &path,
                 bearer,
                 Some(serde_json::json!({ "action": "claim" })),
+            )
+            .await?;
+            let out = if resp.status == 409 {
+                api_json(
+                    "POST",
+                    server,
+                    &path,
+                    bearer,
+                    Some(serde_json::json!({ "action": "renew" })),
+                )
+                .await?
+            } else {
+                parse_api_json_response("POST", &path, resp)?
+            };
+            print_json(&out)?;
+        }
+        ThreadCmd::Renew { id } => {
+            let path = format!("/api/threads/{}/command", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({ "action": "renew" })),
             )
             .await?;
             print_json(&out)?;

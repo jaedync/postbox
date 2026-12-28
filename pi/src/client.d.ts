@@ -411,6 +411,8 @@ export declare class PostboxClient extends EventEmitter {
     target?: string | { agent: string };
   }): Promise<ThreadSummary>;
   sendCommand(threadId: string, commandBody: ApiCommandBody): Promise<TransitionOutcome>;
+  renewThread(threadId: string): Promise<TransitionOutcome>;
+  claimThread(threadId: string): Promise<TransitionOutcome>;
   pickupNotifications(threadId: string, deliveryIds: readonly string[], batchId: string, recoverFor?: string): Promise<{ readonly accepted: readonly string[] }>;
   ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
   postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string }): Promise<StoredMessage>;

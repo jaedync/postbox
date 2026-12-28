@@ -530,17 +530,11 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "postbox_claim",
-    description: "Claim a thread exclusively for an agent with a bounded lease (agent principal only).",
+    description: "Claim a waiting_agent thread exclusively for an agent, or renew your active working lease (agent principal only).",
     inputSchema: {
       type: "object",
       properties: {
-        thread_id: { type: "string", description: "Thread ID to claim." },
-        lease_secs: {
-          type: "integer",
-          minimum: 10,
-          maximum: 86400,
-          description: "Lease duration in seconds (default: 300).",
-        },
+        thread_id: { type: "string", description: "Thread ID to claim or renew." },
       },
       required: ["thread_id"],
       additionalProperties: false,
@@ -548,7 +542,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "postbox_handoff",
-    description: "Hand off a thread to another peer agent or back to the inbox.",
+    description: "Hand off a claimed thread to another peer agent or to 'any'.",
     inputSchema: {
       type: "object",
       properties: {
@@ -834,7 +828,6 @@ export function validateToolArgs(name, rawArgs) {
     case "postbox_claim":
       return {
         thread_id: requireString(args, "thread_id"),
-        lease_secs: optionalInt(args, "lease_secs", { min: 10, max: 86400, fallback: 300 }),
       };
 
     case "postbox_handoff":
@@ -1522,15 +1515,31 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       let threadGateStatus = "not_requested";
 
       if (threadId) {
+        const commandRoute = `/api/threads/${encodeURIComponent(threadId)}/command`;
+        let humanTokenFallback = false;
         try {
           await req({
             method: "POST",
-            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            routePath: commandRoute,
             body: { action: "claim" },
           });
+        } catch (err) {
+          if (err?.status === 409) {
+            // Caller may already hold the working lease; continue and send ask_human
+            // so the hub opens the gate for the lease owner or rejects non-owners.
+          } else if (err?.status === 403) {
+            // Human tokens cannot run agent claim/ask_human commands; the form artifact still enforces via: human.
+            humanTokenFallback = true;
+            threadGateStatus = "form_live_without_agent_claim";
+          } else {
+            throw err;
+          }
+        }
+
+        if (!humanTokenFallback) {
           const asked = await req({
             method: "POST",
-            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            routePath: commandRoute,
             body: { action: "ask_human" },
           });
           if (asked.data?.event_seq !== undefined) {
@@ -1543,14 +1552,6 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
             }
           }
           threadGateStatus = "pending_human_approval";
-        } catch (err) {
-          // Local auto-hosted mode bootstraps a human token; claim/ask_human commands require an agent token,
-          // while the form artifact itself still enforces `via: human` submission authority.
-          if (err?.status === 403 || err?.status === 409) {
-            threadGateStatus = "form_live_without_agent_claim";
-          } else {
-            throw err;
-          }
         }
       }
 
@@ -1722,12 +1723,27 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     }
 
     case "postbox_claim": {
-      const resp = await req({
-        method: "POST",
-        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
-        body: { action: "claim" },
-      });
-      return toolJson(resp.data);
+      const routePath = `/api/threads/${encodeURIComponent(validated.thread_id)}/command`;
+      try {
+        const resp = await req({
+          method: "POST",
+          routePath,
+          body: { action: "claim" },
+        });
+        return toolJson(resp.data);
+      } catch (err) {
+        if (err?.status === 409) {
+          // If the caller already holds the working lease, renew extends it by 300 s;
+          // the hub still refuses non-owners and non-working threads with HTTP 409.
+          const renewed = await req({
+            method: "POST",
+            routePath,
+            body: { action: "renew" },
+          });
+          return toolJson(renewed.data);
+        }
+        throw err;
+      }
     }
 
     case "postbox_handoff": {

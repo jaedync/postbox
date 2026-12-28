@@ -1123,3 +1123,94 @@ test("postbox_publish defaults create_thread to true (inbox) when unthreaded and
   assert.equal(bodies[3].create_thread, undefined);
   assert.equal(bodies[3].initial_phase, undefined);
 });
+
+test("Q4: Pi postbox_claim and PostboxClient support lease renewal and claim-409 fallback", async (t) => {
+  const { PostboxClient } = await import("../src/client.mjs");
+  const http = await import("node:http");
+
+  const actions = [];
+  let owner = null;
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk.toString("utf8");
+    });
+    req.on("end", () => {
+      const body = JSON.parse(raw || "{}");
+      const caller = req.headers["x-postbox-peer"] || "unknown";
+      actions.push({ caller, action: body.action });
+      if (body.action === "claim") {
+        if (owner === null) {
+          owner = caller;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ next: { state: { phase: "working", owner, lease_until: 1300 } }, deliveries: [] }));
+          return;
+        }
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "already working" }));
+        return;
+      }
+      if (body.action === "renew") {
+        if (owner === caller) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ next: { state: { phase: "working", owner, lease_until: 1600 } }, deliveries: [] }));
+          return;
+        }
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not owner" }));
+        return;
+      }
+      res.writeHead(400).end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const clientA = new PostboxClient({ baseUrl, token: "tok-a", peer: "worker-a@m1", transport: "http" });
+  const clientB = new PostboxClient({ baseUrl, token: "tok-b", peer: "worker-b@m1", transport: "http" });
+  const toolsA = new Map(createPostboxTools(clientA).map((tool) => [tool.name, tool]));
+  const toolsB = new Map(createPostboxTools(clientB).map((tool) => [tool.name, tool]));
+
+  assert.throws(() => validateToolParams("postbox_claim", { thread_id: "thr-1", renew: "yes" }), /boolean/i);
+
+  // 1. Initial claim succeeds.
+  const c1 = await toolsA.get("postbox_claim").execute("t1", { thread_id: "thr-1" });
+  assert.equal(c1.isError, undefined, JSON.stringify(c1));
+  assert.match(c1.content[0].text, /Claimed thread thr-1/);
+
+  // 2. Second claim by owner falls back to renew on HTTP 409.
+  const c2 = await toolsA.get("postbox_claim").execute("t2", { thread_id: "thr-1" });
+  assert.equal(c2.isError, undefined, JSON.stringify(c2));
+  assert.match(c2.content[0].text, /Renewed lease on thread thr-1/);
+  assert.equal(c2.details.next.state.lease_until, 1600);
+
+  // 3. Direct renew: true skips claim and sends renew directly.
+  const c3 = await toolsA.get("postbox_claim").execute("t3", { thread_id: "thr-1", renew: true });
+  assert.equal(c3.isError, undefined, JSON.stringify(c3));
+  assert.match(c3.content[0].text, /Renewed lease on thread thr-1/);
+
+  // 4. Client helpers renewThread and claimThread work directly.
+  const directRenew = await clientA.renewThread("thr-1");
+  assert.equal(directRenew.next.state.lease_until, 1600);
+  const helperClaim = await clientA.claimThread("thr-1");
+  assert.equal(helperClaim.next.state.lease_until, 1600);
+
+  // 5. Non-owner claim/renew still fails with 409.
+  const bClaim = await toolsB.get("postbox_claim").execute("t4", { thread_id: "thr-1" });
+  assert.equal(bClaim.isError, true);
+  await assert.rejects(() => clientB.renewThread("thr-1"), /409/);
+
+  assert.deepEqual(actions, [
+    { caller: "worker-a@m1", action: "claim" },
+    { caller: "worker-a@m1", action: "claim" },
+    { caller: "worker-a@m1", action: "renew" },
+    { caller: "worker-a@m1", action: "renew" },
+    { caller: "worker-a@m1", action: "renew" },
+    { caller: "worker-a@m1", action: "claim" },
+    { caller: "worker-a@m1", action: "renew" },
+    { caller: "worker-b@m1", action: "claim" },
+    { caller: "worker-b@m1", action: "renew" },
+    { caller: "worker-b@m1", action: "renew" },
+  ]);
+});

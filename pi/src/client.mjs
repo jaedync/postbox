@@ -2110,6 +2110,29 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
+   * Renew an active working lease owned by this agent (`{ action: "renew" }`).
+   * @param {string} threadId
+   */
+  async renewThread(threadId) {
+    return this.sendCommand(threadId, { action: "renew" });
+  }
+
+  /**
+   * Claim a `waiting_agent` thread, or renew the active lease if this agent already owns it.
+   * @param {string} threadId
+   */
+  async claimThread(threadId) {
+    try {
+      return await this.sendCommand(threadId, { action: "claim" });
+    } catch (err) {
+      if (err?.status === 409) {
+        return this.sendCommand(threadId, { action: "renew" });
+      }
+      throw err;
+    }
+  }
+
+  /**
    * @param {string} threadId
    * @param {{ kind: string, body: string, notify_peer?: string }} message
    */

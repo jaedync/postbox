@@ -869,13 +869,13 @@ pub fn resolve_cli_peer(explicit: Option<&str>) -> Option<String> {
     None
 }
 
-pub async fn api_json(
+pub async fn api_json_response(
     method: &str,
     server: &str,
     path: &str,
     token: Option<&str>,
     body: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<HttpResponse, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
     let (peer, display_name) = resolve_cli_identity(None, None);
     let mut extra: Vec<(&str, &str)> = Vec::new();
@@ -885,9 +885,15 @@ pub async fn api_json(
     if let Some(ref n) = display_name {
         extra.push(("X-Postbox-Name", n.as_str()));
     }
-    let resp: HttpResponse =
-        http_or_https_request_with_headers(method, &url, token, &extra, body, DEFAULT_HTTP_TIMEOUT)
-            .await?;
+    http_or_https_request_with_headers(method, &url, token, &extra, body, DEFAULT_HTTP_TIMEOUT)
+        .await
+}
+
+pub fn parse_api_json_response(
+    method: &str,
+    path: &str,
+    resp: HttpResponse,
+) -> Result<Value, String> {
     if resp.status >= 400 {
         return Err(format!(
             "{method} {path} returned HTTP {}: {}",
@@ -899,6 +905,17 @@ pub async fn api_json(
     }
     serde_json::from_str(&resp.body)
         .map_err(|e| format!("invalid JSON response from {path}: {e} (body: {})", resp.body))
+}
+
+pub async fn api_json(
+    method: &str,
+    server: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let resp = api_json_response(method, server, path, token, body).await?;
+    parse_api_json_response(method, path, resp)
 }
 
 #[cfg(test)]

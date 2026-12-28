@@ -3040,3 +3040,125 @@ test("D2 / H13: MCP daemon honors saved loopback address and handles concurrent 
   // Process named in postbox.pid must be alive.
   process.kill(pidObj.pid, 0);
 });
+
+test("Q3 & Q4 / H11: MCP ask_human opens gate on owned lease, rejects non-owners, and postbox_claim renews active lease without lease_secs", async (t) => {
+  // Schema check: unimplemented lease_secs parameter is removed.
+  const claimDef = TOOL_DEFINITIONS.find((d) => d.name === "postbox_claim");
+  assert.ok(claimDef);
+  assert.equal("lease_secs" in claimDef.inputSchema.properties, false);
+  assert.deepEqual(validateToolArgs("postbox_claim", { thread_id: "thr-1" }), { thread_id: "thr-1" });
+
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-q3q4-"));
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const port = await getFreePort();
+  const hub = spawn(binPath, ["serve", "--mode", "hub", "--addr", `127.0.0.1:${port}`, "--data-dir", dataDir], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    if (hub.exitCode === null) hub.kill("SIGTERM");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 10_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      if ((await fetch(`${baseUrl}/healthz`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch (err) {
+      if (err?.code === "ERR_INVALID_URL") throw err;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(ready, true, "hub did not start");
+
+  const boot = spawnSync(binPath, ["--data-dir", dataDir, "token", "bootstrap"], { encoding: "utf8" });
+  assert.equal(boot.status, 0, boot.stderr);
+  const humanTok = JSON.parse(boot.stdout).token;
+
+  const api = async (tok, method, route, body) => {
+    const res = await fetch(`${baseUrl}${route}`, {
+      method,
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  const agentA = (await api(humanTok, "POST", "/api/tokens", { scope: "agent", label: "a", principal_id: "worker-a" })).data.token;
+  const agentB = (await api(humanTok, "POST", "/api/tokens", { scope: "agent", label: "b", principal_id: "worker-b" })).data.token;
+
+  const mcpA = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: root,
+    POSTBOX_SERVER: baseUrl,
+    POSTBOX_TOKEN: agentA,
+    POSTBOX_PEER: "worker-a@m1",
+  });
+  const mcpB = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: root,
+    POSTBOX_SERVER: baseUrl,
+    POSTBOX_TOKEN: agentB,
+    POSTBOX_PEER: "worker-b@m1",
+  });
+  t.after(async () => {
+    await mcpA.close();
+    await mcpB.close();
+  });
+
+  for (const client of [mcpA, mcpB]) {
+    await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "claude-code", version: "1.0.0" },
+    });
+  }
+
+  // Q4: claim -> claim again renews for owner; non-owner claim still fails with error.
+  const t1 = (await api(humanTok, "POST", "/api/threads", { slug: "lease-test", title: "Lease test" })).data;
+  const claim1 = await mcpA.request("tools/call", { name: "postbox_claim", arguments: { thread_id: t1.id } });
+  assert.equal(claim1.result.isError, undefined, JSON.stringify(claim1.result));
+  const claimRenew = await mcpA.request("tools/call", { name: "postbox_claim", arguments: { thread_id: t1.id } });
+  assert.equal(claimRenew.result.isError, undefined, JSON.stringify(claimRenew.result));
+  const renewData = JSON.parse(claimRenew.result.content[0].text);
+  assert.equal(renewData.next.state.phase, "working");
+
+  const claimNonOwner = await mcpB.request("tools/call", { name: "postbox_claim", arguments: { thread_id: t1.id } });
+  assert.equal(claimNonOwner.result.isError, true, "non-owner claim/renew must fail with 409");
+
+  // Q3 / H11: non-owner ask_human returns error; owner ask_human opens approval gate cleanly!
+  const askNonOwner = await mcpB.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      thread_id: t1.id,
+      title: "Hijack?",
+      fields: [{ type: "confirm", id: "go", label: "Hijack?", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(askNonOwner.result.isError, true, "non-owner ask_human must return an error");
+
+  const askOwner = await mcpA.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      thread_id: t1.id,
+      title: "Deploy?",
+      fields: [{ type: "confirm", id: "go", label: "Deploy?", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(askOwner.result.isError, undefined, JSON.stringify(askOwner.result));
+  const askData = JSON.parse(askOwner.result.content[0].text);
+  assert.equal(askData.thread_gate, "pending_human_approval");
+
+  const threads = (await api(humanTok, "GET", "/api/threads")).data;
+  const row = threads.find((x) => x.id === t1.id);
+  assert.equal(row.record.state.phase, "inbox");
+  assert.equal(row.record.approval.pending, true);
+});
