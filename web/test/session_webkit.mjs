@@ -297,9 +297,8 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await page.waitForResponse('**/api/activity');
     await page.waitForTimeout(300);
     assert.match(await hub.notice.innerText(), /disk full/);
-    await hub.notice.getByRole('button', { name: 'Dismiss' }).tap();
-    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
-    await hub.notice.getByText('A newer Postbox UI is ready.').waitFor();
+    // An error that nobody dismisses gives its place to the update after a moment.
+    await hub.notice.getByText('A newer Postbox UI is ready.').waitFor({ timeout: 12_000 });
   });
 
   scenario('the error of a refused answer stays on the page before an update', async (hub) => {

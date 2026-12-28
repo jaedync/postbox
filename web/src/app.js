@@ -97,7 +97,7 @@ import {
   resolveActiveTheme,
   saveCustomTheme,
 } from "./themes.js";
-import { createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
+import { RESULT_GRACE_MS, createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
 import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
 import { createLibrary } from './library.js';
@@ -305,8 +305,11 @@ const demoMode = params.get("demo") === "1";
 const forumDelivery = demoMode ? null : createForumDelivery();
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
-/** An error, or the button that takes a Trash back: neither a reload nor the notice of an update may take it away. */
-const showsResult = () => state.notice.tag === "Error" || state.notice.undo?.kind === "restore_threads";
+let noticeAt = 0;
+
+/** The button that takes a Trash back, or a new error. The notice of an update waits for it. */
+const showsResult = () => state.notice.undo?.kind === "restore_threads" ||
+  (state.notice.tag === "Error" && performance.now() - noticeAt < RESULT_GRACE_MS);
 
 const commandHold = createCommandHold({
   showsResult,
@@ -1414,6 +1417,7 @@ function dispatch(action) {
   if (moved) pendingDeepLink = null;
 
   state = next;
+  if (next.notice !== prev.notice) noticeAt = performance.now();
   noteTopicChanges(prev, action);
   if (readLimit && (activeThreadOf(state)?.id !== readLimit || action.type === 'READER_CHOSE' ||
       (['OPEN_THREAD', 'SELECT_THREAD'].includes(action.type) && !action.linkVisit && !action.postVisit))) readLimit = null;
