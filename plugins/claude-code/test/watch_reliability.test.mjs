@@ -479,3 +479,71 @@ test("a wait page needs a match with an event number above zero, or a timeout wi
     [408, { timeout: true, last_seq: -1 }],
   ]) assert.throws(() => parseWaitPage(status, page), { code: "ERR_INVALID_WAIT_PAGE" }, JSON.stringify(page));
 });
+
+test("Q6: MCP postbox_watch without since anchors head cursor and retains it across broken slices and 403 re-register", async (t) => {
+  const seen = [];
+  let waitAttempt = 0;
+  let registered = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/api/peers/register") {
+      registered += 1;
+      sendJson(res, 200, { address: "watcher@host", handle: "watcher" });
+      return;
+    }
+    if (url.pathname === "/api/peers/disconnect") {
+      sendJson(res, 200, { status: "offline", peer: "watcher@host", failed_asks: 0, at: 1 });
+      return;
+    }
+    seen.push(`${url.pathname}?${url.searchParams.toString()}`);
+    if (url.pathname === "/api/events/replay") {
+      sendJson(res, 200, { events: [], last_seq: 10, has_more: false, cursor_reset: true });
+      return;
+    }
+    if (url.pathname === "/api/wait") {
+      waitAttempt += 1;
+      if (waitAttempt === 1) {
+        // First slice breaks with 503.
+        sendJson(res, 503, { error: "busy" });
+        return;
+      }
+      if (waitAttempt === 2) {
+        // Second slice returns 403 (simulating hub restart forgetting peer) so tools/call re-registers and retries.
+        sendJson(res, 403, { error: "peer not registered" });
+        return;
+      }
+      sendJson(res, 200, {
+        matched: true,
+        event: { seq: 11, kind: "peer_message", from: "other@host", to: "watcher@host", text: "kept-cursor" },
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const port = await listen(server);
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const handler = createMcpRequestHandler({
+    env: {},
+    peer: "watcher@host",
+    ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${port}`, token: "tok" }),
+  });
+  t.after(async () => {
+    stderr.mock.restore();
+    await handler.shutdown();
+    await stop(server);
+  });
+
+  const result = await callTool(handler, "postbox_watch", { peer: "watcher@host", timeout_ms: 5_000 });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  assert.equal(toolData(result).event.seq, 11);
+  assert.equal(registered, 2, "expected initial register plus re-register after 403");
+
+  const replayReqs = seen.filter((u) => u.startsWith("/api/events/replay?"));
+  const waitReqs = seen.filter((u) => u.startsWith("/api/wait?"));
+  assert.equal(replayReqs.length, 1, `head probe should run once before anchoring: ${JSON.stringify(seen)}`);
+  assert.equal(waitReqs.length, 3, `expected 3 wait attempts: ${JSON.stringify(waitReqs)}`);
+  for (const w of waitReqs) {
+    assert.ok(w.includes("since=10"), `every wait and retry must retain anchored since=10, got: ${w}`);
+  }
+});

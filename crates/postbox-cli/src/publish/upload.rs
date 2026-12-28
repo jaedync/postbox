@@ -186,7 +186,7 @@ impl Hub {
         loop {
             let part = read_part(blob, offset).await?;
             let end = offset + part.len() as u64;
-            if part.is_empty() && blob.size > 0 {
+            if part.is_empty() && offset < blob.size {
                 return Err(HubError::Changed(blob.path.display().to_string()));
             }
             let path = format!("/api/blobs/{}?offset={offset}&size={}", blob.sha256, blob.size);
@@ -397,5 +397,83 @@ mod tests {
             matches!(swap_err, HubError::Changed(_)),
             "read_part must detect inode swap as HubError::Changed, got: {swap_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn q5_upload_resumes_cleanly_when_all_bytes_are_already_on_hub_and_rejects_truncated_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("photo.bin");
+        let bytes = vec![0xABu8; 4096];
+        std::fs::write(&file, &bytes).unwrap();
+        let blob = hash_file(&file).unwrap();
+
+        // Simulate a hub whose blobs/tmp/<sha>.part already contains all bytes (offset == size),
+        // returning 409 { offset: size } on the initial PUT and 200 { complete: true } on the empty final PUT.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let size = blob.size;
+        let seen_requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_requests);
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                seen_bg.lock().unwrap().push(req_line.clone());
+                let (status, body) = if req_line.starts_with("POST /api/blobs/check ") {
+                    ("200 OK", serde_json::json!({ "missing": [head_sha_from_check(&head)] }).to_string())
+                } else if req_line.contains("offset=0&") {
+                    ("409 Conflict", serde_json::json!({ "offset": size }).to_string())
+                } else if req_line.contains(&format!("offset={size}&")) {
+                    ("200 OK", serde_json::json!({ "offset": size, "complete": true }).to_string())
+                } else {
+                    ("400 Bad Request", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let hub = Hub::new(&format!("http://{addr}"), None).unwrap();
+        let progress = Progress::new(blob.size);
+        hub.upload(&blob, &progress).await.unwrap();
+        srv.abort();
+
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "expected offset=0 conflict then final empty PUT, got {reqs:?}");
+        assert!(reqs[0].contains("offset=0&"));
+        assert!(reqs[1].contains(&format!("offset={size}&")));
+
+        // Verify a genuinely truncated file (offset < blob.size with empty read) still errors as Changed.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let truncated_err = hub.upload(&blob, &progress).await.unwrap_err();
+        assert!(
+            matches!(truncated_err, HubError::Changed(_)),
+            "truncated file with offset < size must still report Changed, got: {truncated_err:?}"
+        );
+    }
+
+    fn head_sha_from_check(raw: &str) -> String {
+        raw.split("\r\n\r\n")
+            .nth(1)
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .and_then(|v| v["sha256"][0].as_str().map(str::to_string))
+            .unwrap_or_default()
     }
 }

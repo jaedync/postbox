@@ -922,6 +922,9 @@ const HTTP_BODY_READ_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_BODY_READ_TIMEOUT_MS";
 const DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 60_000;
 const MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 300_000;
 const HTTP_KEEPALIVE_IDLE_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS";
+const DEFAULT_HTTP_WRITE_TIMEOUT_MS: u64 = 60_000;
+const MAX_HTTP_WRITE_TIMEOUT_MS: u64 = 300_000;
+const HTTP_WRITE_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_WRITE_TIMEOUT_MS";
 const MAX_HTTP_BODY_TOTAL_DURATION: Duration = Duration::from_secs(900);
 const MAX_HTTP_NON_UPLOAD_BODY_DURATION: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BLOCK_BYTES: usize = 64 * 1024;
@@ -980,6 +983,7 @@ struct HttpStreamTimeouts {
     header_read: Duration,
     body_read: Duration,
     keepalive_idle: Duration,
+    write_progress: Duration,
 }
 
 struct BoundedTcpListener {
@@ -1012,6 +1016,11 @@ impl BoundedTcpListener {
             DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS,
             MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS,
         );
+        let write_timeout_ms = parse_positive_u64_env(
+            HTTP_WRITE_TIMEOUT_MS_ENV,
+            DEFAULT_HTTP_WRITE_TIMEOUT_MS,
+            MAX_HTTP_WRITE_TIMEOUT_MS,
+        );
         Self {
             listener,
             conn_limit: Arc::new(tokio::sync::Semaphore::new(max_connections)),
@@ -1021,6 +1030,7 @@ impl BoundedTcpListener {
                 header_read: Duration::from_millis(header_timeout_ms),
                 body_read: Duration::from_millis(body_timeout_ms),
                 keepalive_idle: Duration::from_millis(idle_timeout_ms),
+                write_progress: Duration::from_millis(write_timeout_ms),
             },
         }
     }
@@ -1224,20 +1234,64 @@ impl BodyFraming {
     }
 }
 
+/// Deadline timer that wakes a connection task at most once per expiry until reset.
+///
+/// Prevents a busy-spin loop when a read timer expires while hyper is flushing or awaiting
+/// a long response (`/api/wait`) without polling the read side.
+struct ArmedDeadline {
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    fired: bool,
+}
+
+impl ArmedDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+            fired: false,
+        }
+    }
+
+    fn reset(&mut self, timeout: Duration) {
+        self.sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+        self.fired = false;
+    }
+
+    fn poll_expired(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if std::future::Future::poll(self.sleep.as_mut(), cx).is_ready() {
+            self.fired = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn arm_once(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if self.fired {
+            return false;
+        }
+        if std::future::Future::poll(self.sleep.as_mut(), cx).is_ready() {
+            self.fired = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Closed lifecycle enum for the read side of an HTTP/1.1 connection.
 enum ReqReadState {
     Idle {
-        deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        deadline: ArmedDeadline,
     },
     ReadingHeaders {
-        deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        deadline: ArmedDeadline,
         buf: Vec<u8>,
         discarded_bytes: usize,
         pending_leading_cr: bool,
     },
     ReadingBody {
-        idle_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
-        total_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        idle_deadline: ArmedDeadline,
+        total_deadline: ArmedDeadline,
         framing: BodyFraming,
     },
     AwaitingResponse,
@@ -1268,6 +1322,7 @@ struct BoundedHttpStream {
     timeouts: HttpStreamTimeouts,
     read_state: ReqReadState,
     resp_state: RespWriteState,
+    write_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     pending_is_head: std::collections::VecDeque<bool>,
 }
 
@@ -1283,13 +1338,14 @@ impl BoundedHttpStream {
             timeouts,
             read_state: Self::reading_headers_state(timeouts.header_read),
             resp_state: RespWriteState::ReadingHeaders { buf: Vec::new() },
+            write_deadline: None,
             pending_is_head: std::collections::VecDeque::new(),
         }
     }
 
     fn reading_headers_state(timeout: Duration) -> ReqReadState {
         ReqReadState::ReadingHeaders {
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            deadline: ArmedDeadline::new(timeout),
             buf: Vec::new(),
             discarded_bytes: 0,
             pending_leading_cr: false,
@@ -1298,7 +1354,7 @@ impl BoundedHttpStream {
 
     fn idle_state(timeout: Duration) -> ReqReadState {
         ReqReadState::Idle {
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            deadline: ArmedDeadline::new(timeout),
         }
     }
 
@@ -1308,8 +1364,8 @@ impl BoundedHttpStream {
         framing: BodyFraming,
     ) -> ReqReadState {
         ReqReadState::ReadingBody {
-            idle_deadline: Box::pin(tokio::time::sleep(idle_timeout)),
-            total_deadline: Box::pin(tokio::time::sleep(total_timeout)),
+            idle_deadline: ArmedDeadline::new(idle_timeout),
+            total_deadline: ArmedDeadline::new(total_timeout),
             framing,
         }
     }
@@ -1373,7 +1429,7 @@ impl BoundedHttpStream {
                             }
                         }
                         if rest.is_empty() {
-                            if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                            if deadline.poll_expired(cx) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
                                     "HTTP header read timeout",
@@ -1439,7 +1495,7 @@ impl BoundedHttpStream {
                         ));
                     }
                     rest = &rest[cap_take..];
-                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                    if deadline.poll_expired(cx) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP header read timeout",
@@ -1451,8 +1507,7 @@ impl BoundedHttpStream {
                     total_deadline,
                     framing,
                 } => {
-                    let now = tokio::time::Instant::now();
-                    idle_deadline.as_mut().reset(now + self.timeouts.body_read);
+                    idle_deadline.reset(self.timeouts.body_read);
                     let (consumed, finished) = framing.feed(rest).map_err(|()| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -1464,7 +1519,7 @@ impl BoundedHttpStream {
                         self.finish_request_read();
                         continue;
                     }
-                    if std::future::Future::poll(total_deadline.as_mut(), cx).is_ready() {
+                    if total_deadline.poll_expired(cx) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP request body read timeout",
@@ -1488,19 +1543,20 @@ impl BoundedHttpStream {
     /// Registers the active read deadline with `cx`'s waker.
     /// Hyper may mark `read_blocked` while `AwaitingResponse` and skip calling `poll_read`
     /// again after flushing a response; polling the timer here ensures Tokio wakes the task
-    /// when `keepalive_idle` (or a reset `body_read` timer) expires.
+    /// at most once per expired deadline so an unread timer never spins.
     fn arm_read_timer(&mut self, cx: &mut std::task::Context<'_>) {
         let ready = match &mut self.read_state {
             ReqReadState::Idle { deadline } | ReqReadState::ReadingHeaders { deadline, .. } => {
-                std::future::Future::poll(deadline.as_mut(), cx).is_ready()
+                deadline.arm_once(cx)
             }
             ReqReadState::ReadingBody {
                 idle_deadline,
                 total_deadline,
                 ..
             } => {
-                std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready()
-                    || std::future::Future::poll(total_deadline.as_mut(), cx).is_ready()
+                let idle_ready = idle_deadline.arm_once(cx);
+                let total_ready = total_deadline.arm_once(cx);
+                idle_ready || total_ready
             }
             ReqReadState::AwaitingResponse | ReqReadState::Streaming => false,
         };
@@ -1509,11 +1565,29 @@ impl BoundedHttpStream {
         }
     }
 
+    /// Arms or checks the write-progress deadline whenever the underlying socket cannot accept
+    /// bytes, capping how long a stalled or non-reading client can hold a connection permit.
+    fn poll_write_stall(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let timeout = self.timeouts.write_progress;
+        let deadline = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+            self.write_deadline = None;
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP response write timeout",
+            )));
+        }
+        std::task::Poll::Pending
+    }
+
     fn observe_written(&mut self, mut rest: &[u8]) {
         if let ReqReadState::Idle { deadline } = &mut self.read_state {
-            deadline
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.timeouts.keepalive_idle);
+            deadline.reset(self.timeouts.keepalive_idle);
         }
         while !rest.is_empty() {
             match &mut self.resp_state {
@@ -1535,9 +1609,7 @@ impl BoundedHttpStream {
                                 if let ReqReadState::ReadingBody { idle_deadline, .. } =
                                     &mut self.read_state
                                 {
-                                    idle_deadline.as_mut().reset(
-                                        tokio::time::Instant::now() + self.timeouts.body_read,
-                                    );
+                                    idle_deadline.reset(self.timeouts.body_read);
                                 }
                                 buf.clear();
                             }
@@ -1790,7 +1862,7 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
             std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
             std::task::Poll::Pending => match &mut this.read_state {
                 ReqReadState::ReadingHeaders { deadline, .. } => {
-                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                    if deadline.poll_expired(cx) {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP header read timeout",
@@ -1804,9 +1876,9 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                     total_deadline,
                     ..
                 } => {
-                    if std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready()
-                        || std::future::Future::poll(total_deadline.as_mut(), cx).is_ready()
-                    {
+                    let idle_expired = idle_deadline.poll_expired(cx);
+                    let total_expired = total_deadline.poll_expired(cx);
+                    if idle_expired || total_expired {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP request body read timeout",
@@ -1816,7 +1888,7 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                     }
                 }
                 ReqReadState::Idle { deadline } => {
-                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                    if deadline.poll_expired(cx) {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP keep-alive idle timeout",
@@ -1843,12 +1915,20 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
                 if n > 0 {
+                    this.write_deadline = None;
                     this.observe_written(&buf[..n]);
                     this.arm_read_timer(cx);
                 }
                 std::task::Poll::Ready(Ok(n))
             }
-            other => other,
+            std::task::Poll::Pending => match this.poll_write_stall(cx) {
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                _ => std::task::Poll::Pending,
+            },
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -1860,6 +1940,9 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         let this = self.get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
             std::task::Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.write_deadline = None;
+                }
                 let mut remaining = n;
                 for slice in bufs {
                     if remaining == 0 {
@@ -1876,7 +1959,14 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
                 }
                 std::task::Poll::Ready(Ok(n))
             }
-            other => other,
+            std::task::Poll::Pending => match this.poll_write_stall(cx) {
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                _ => std::task::Poll::Pending,
+            },
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -1891,10 +1981,15 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         let this = self.get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
             std::task::Poll::Ready(Ok(())) => {
+                this.write_deadline = None;
                 this.arm_read_timer(cx);
                 std::task::Poll::Ready(Ok(()))
             }
-            other => other,
+            std::task::Poll::Pending => this.poll_write_stall(cx),
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -1902,7 +1997,18 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_shutdown(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Pending => this.poll_write_stall(cx),
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
+        }
     }
 }
 
@@ -2404,9 +2510,10 @@ fn is_safe_peer_flag(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_503_BODY, BodyFraming, ChunkedDecodeState, MAX_HTTP_BODY_TOTAL_DURATION,
-        RespHeaderKind, ServeDirLock, find_http_header_end, is_safe_peer_flag, is_safe_watch_id,
-        loopback_url, parse_request_headers, parse_response_headers,
+        ArmedDeadline, BUSY_503_BODY, BodyFraming, ChunkedDecodeState,
+        MAX_HTTP_BODY_TOTAL_DURATION, RespHeaderKind, ServeDirLock, find_http_header_end,
+        is_safe_peer_flag, is_safe_watch_id, loopback_url, parse_request_headers,
+        parse_response_headers,
     };
     use std::time::Duration;
 
@@ -2512,5 +2619,27 @@ mod tests {
             parse_response_headers(real_sse, false),
             RespHeaderKind::Streaming
         ));
+    }
+
+    #[tokio::test]
+    async fn q16_armed_deadline_fires_once_per_expiry_until_reset() {
+        let mut deadline = ArmedDeadline::new(Duration::from_secs(60));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        assert!(!deadline.arm_once(&mut cx), "must not fire before timeout");
+        deadline.reset(Duration::ZERO);
+        deadline.sleep.as_mut().await;
+        assert!(deadline.arm_once(&mut cx), "must fire once when expired");
+        assert!(!deadline.arm_once(&mut cx), "must not re-fire and spin before reset");
+        assert!(!deadline.arm_once(&mut cx), "must stay suppressed until reset");
+        assert!(deadline.poll_expired(&mut cx), "poll_expired still reports TimedOut on read");
+
+        deadline.reset(Duration::from_secs(60));
+        assert!(!deadline.arm_once(&mut cx), "reset clears fired state");
+        deadline.reset(Duration::ZERO);
+        deadline.sleep.as_mut().await;
+        assert!(deadline.arm_once(&mut cx), "fires once again after reset expires");
+        assert!(!deadline.arm_once(&mut cx), "suppressed again after second firing");
     }
 }

@@ -4118,3 +4118,121 @@ async fn q4_cli_thread_renew_and_claim_409_fallback() {
     let _ = hub.kill().await;
     let _ = hub.wait().await;
 }
+
+#[tokio::test]
+async fn q17_slow_reader_write_progress_timeout_releases_connection_permits() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-q17-slow-reader");
+
+    let mut hub = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--local",
+            "--addr",
+            "127.0.0.1:0",
+        ])
+        .env("POSTBOX_MAX_HTTP_CONNECTIONS", "2")
+        .env("POSTBOX_HTTP_HEADER_READ_TIMEOUT_MS", "500")
+        .env("POSTBOX_HTTP_BODY_READ_TIMEOUT_MS", "500")
+        .env("POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS", "500")
+        .env("POSTBOX_HTTP_WRITE_TIMEOUT_MS", "600")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut lines = BufReader::new(hub.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("hub ready line timeout")
+        .unwrap()
+        .expect("hub exited");
+    let addr = ready
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("http://"))
+        .expect("missing http:// addr")
+        .to_string();
+
+    // Find the largest static web asset served by the hub (no auth required) so pipelined
+    // requests fill the kernel socket buffer when the client never reads.
+    let http = reqwest::Client::new();
+    let index_html = http
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut best_path = "/".to_string();
+    let mut best_len = index_html.len();
+    for marker in ["src=\"", "href=\""] {
+        let mut rest = index_html.as_str();
+        while let Some(pos) = rest.find(marker) {
+            rest = &rest[pos + marker.len()..];
+            if let Some(end) = rest.find('"') {
+                let candidate = &rest[..end];
+                if candidate.starts_with('/') && !candidate.starts_with("//") {
+                    if let Ok(resp) = http.get(format!("http://{addr}{candidate}")).send().await
+                        && resp.status().is_success()
+                        && let Ok(bytes) = resp.bytes().await
+                        && bytes.len() > best_len
+                    {
+                        best_len = bytes.len();
+                        best_path = candidate.to_string();
+                    }
+                }
+            }
+        }
+    }
+    drop(http);
+
+    // Wait for our probing keep-alive connection to drain before filling both connection slots.
+    let repeat_count = (16_000_000usize / best_len.max(1)).clamp(1, 60);
+    let pipeline = format!("GET {best_path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").repeat(repeat_count);
+    let mut slow_clients = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(&addr).await.unwrap();
+        s.write_all(pipeline.as_bytes()).await.unwrap();
+        slow_clients.push(s);
+    }
+
+    // While the 2 non-reading clients stay open (never dropped!), the 600 ms write-progress
+    // timeout MUST evict them so /healthz returns 200 OK well within 5 seconds.
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while tokio::time::Instant::now() < recovery_deadline {
+        if let Ok(mut probe) = TcpStream::connect(&addr).await {
+            let _ = probe
+                .write_all(
+                    format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await;
+            let mut resp = String::new();
+            if tokio::time::timeout(Duration::from_millis(500), probe.read_to_string(&mut resp))
+                .await
+                .is_ok()
+                && resp.starts_with("HTTP/1.1 200")
+            {
+                recovered = true;
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    drop(slow_clients);
+    let _ = hub.kill().await;
+    let _ = hub.wait().await;
+    assert!(
+        recovered,
+        "hub never recovered /healthz 200 while slow readers held permits past write timeout"
+    );
+}
