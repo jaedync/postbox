@@ -1,6 +1,6 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `77c0e36`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `8869f37`. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
@@ -21,7 +21,7 @@ Password verification can run while a different request changes the password or 
 Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 
 1. **Tickets (PB-FV01).** The server reads the token generation before authentication. It checks that generation again under the ticket lock.
-   See `federation/auth.rs:339-378` and `federation/state.rs:262-264,542-575`.
+   See `federation/auth.rs:339-378` and `federation/state.rs:262-264,624-655`.
 2. **Login (PB-FV02, PB-BV02).** Login has no built-in password. After PBKDF2, the server checks the stored hash again under the store lock.
    See `password_auth.rs:530-587`.
 3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
@@ -51,7 +51,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
   See `artifact_files/policy.rs:44-52`, `artifact_files/serve.rs:438` and `viewer_assets.rs:61-73`.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
 - A replay in the model is a successful page. If the hub cannot read the reply history, it answers 503 without events and without a cursor.
-  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:732-745` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
+  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:817-826` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
   See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [thread model](../thread-engine/) covers consent withdrawal.
 

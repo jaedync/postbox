@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 77c0e3684da7c412d963406738163dbf156b2723 (CLI, server and store).
+// Sync commit: 8869f37ba9a5b824371d1ef3f14a851cdb08abf2 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,8 +29,8 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at 77c0e36:
-  // - PB-FV01 (federation/auth.rs:339-378, federation/state.rs:262-264,542-575):
+  // TOCTOU and password setup checks at 8869f37:
+  // - PB-FV01 (federation/auth.rs:339-378, federation/state.rs:262-264,624-655):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:530-587):
   //     re-check admin_password_hash under state.store.lock() after PBKDF2
@@ -93,7 +93,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Auth & password state (auth_settings.rs:280-576, password_auth.rs:476-863, postbox-store/src/lib.rs:1137-1271)
+  // Auth & password state (auth_settings.rs:280-576, password_auth.rs:476-863, postbox-store/src/lib.rs:1138-1272)
   var hasConfiguredPassword: bool // SQLite admin_password_hash or POSTBOX_ADMIN_PASSWORD configured
   var pwEpoch: int                // increments each time admin_password_hash is rotated
   var tokenCacheGen: int          // TokenAuthCache.generation (federation/state.rs:23,262)
@@ -113,7 +113,7 @@ module postbox_protocol {
   var deliveryStage: int
   var deliveryMaxStage: int
 
-  // Peer traffic & event journal state (events.rs:316-352, 1637-1886; federation/forward.rs:20-191)
+  // Peer traffic & event journal state (events.rs:366-422, 1898-2177; federation/forward.rs:20-191)
   var p1PrivateEventExists: bool
   var replayOps: int
 
@@ -489,7 +489,7 @@ module postbox_protocol {
   // Action 3b: POST /api/auth/password (initial Hub setup or rotation) - Segment 2:
   // re-lock store and run rotate_password_hash_atomic inside one IMMEDIATE SQLite transaction
   // verifying caller human liveness + expected password hash CAS (PB-FV03)
-  // (password_auth.rs:797-817; auth_settings.rs:523-576; lib.rs:314-323).
+  // (password_auth.rs:797-817; auth_settings.rs:523-576; lib.rs:317-326).
   // Note: MAX_PW_OPS = 1 models caller-revocation TOCTOU cleanly; concurrent dual-setup and
   // dual-rotation hash CAS are tested live in crates/postbox-server/tests/integration/w12c_toctou_fixes.rs.
   action pwRotateCommit = all {
@@ -660,7 +660,7 @@ module postbox_protocol {
   }
 
   // Action 4: DELETE /api/tokens/{id} (federation/auth.rs:878-902) OR POST /api/auth/logout (password_auth.rs:624-668).
-  // Fires store.on_token_revoked_ids (lib.rs:314-323): increments tokenCacheGen and purges matching tickets.
+  // Fires store.on_token_revoked_ids (lib.rs:317-326): increments tokenCacheGen and purges matching tickets.
   action revokeOrLogoutToken(tid: str): bool = all {
     TOKENS.contains(tid),
     tokens.get(tid).exists,
@@ -725,7 +725,7 @@ module postbox_protocol {
 
   // Action 5b: POST /api/events/ticket — Segment 2: FederationState::mint_event_ticket verifies
   // token_cache.generation() == expected_gen under event_tickets.lock() (PB-FV01)
-  // (federation/auth.rs:363-376, federation/state.rs:542-575).
+  // (federation/auth.rs:363-376, federation/state.rs:624-655).
   action ticketFinishMint = all {
     pendingMint.in_flight,
     val genStillFresh = (not(FIX_PB_FV01_MINT_GEN) or (pendingMint.gen_seen == tokenCacheGen))
@@ -772,7 +772,7 @@ module postbox_protocol {
   }
 
   // Action 6: Open GET /api/events or /api/events/replay with ?ticket=<tk>
-  // (federation/state.rs:577-601 resolve_event_ticket; auth.rs:247-253).
+  // (federation/state.rs:659-679 resolve_event_ticket; auth.rs:247-253).
   action openStreamWithTicket(tk: int): bool = all {
     Set(1, 2).contains(tk),
     val rec = tickets.get(tk)
@@ -890,7 +890,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 10: GET /api/events/replay (events.rs:1637-1886, JournalFilter::allows_visibility :316-352).
+  // Action 10: GET /api/events/replay (events.rs:1898-2177, JournalFilter::allows_visibility :366-422).
   action eventsReplay(tid: str, target: str): bool = all {
     TOKENS.contains(tid),
     Set("all", "peer_p1", "thread_1").contains(target),

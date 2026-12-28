@@ -99,6 +99,7 @@ pub(crate) fn broker_peer_status(raw: &str) -> federation::PeerStatus {
 
 pub(crate) struct LocalBroker {
     pub(crate) peers: HashMap<String, PeerInfo>,
+    pub(crate) peer_owners: HashMap<String, String>,
     pub(crate) inboxes: HashMap<String, VecDeque<PeerMessage>>,
 }
 
@@ -106,6 +107,7 @@ impl LocalBroker {
     fn new() -> Self {
         Self {
             peers: HashMap::new(),
+            peer_owners: HashMap::new(),
             inboxes: HashMap::new(),
         }
     }
@@ -158,6 +160,7 @@ impl LocalBroker {
             .collect();
         for key in &expired {
             self.peers.remove(key);
+            self.peer_owners.remove(key);
         }
         expired
     }
@@ -538,6 +541,52 @@ impl AppState {
         }
     }
 
+    async fn register_broker_peer(
+        &self,
+        id: String,
+        name: String,
+        machine: String,
+        cwd: String,
+        owner_principal_id: Option<String>,
+    ) -> RpcResponse {
+        let mut b = self.broker.lock().await;
+        if !b.peers.contains_key(&name) && b.peers.len() >= MAX_TOTAL_PEERS {
+            return RpcResponse::Err {
+                code: "peer_limit_reached".into(),
+                message: format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                cycle: None,
+            };
+        }
+        // The peer becomes visible when the broker lock is released.
+        let event_seq = self.event_journal.head_seq();
+        b.peers.insert(
+            name.clone(),
+            PeerInfo {
+                id,
+                name: name.clone(),
+                machine,
+                status: "idle".into(),
+                cwd,
+                last_seen_at: now_secs(),
+            },
+        );
+        match owner_principal_id {
+            Some(owner) => {
+                b.peer_owners.insert(name, owner);
+            }
+            None => {
+                b.peer_owners.remove(&name);
+            }
+        }
+        RpcResponse::Ok {
+            event_seq: Some(event_seq),
+            message_id: None,
+            reply: None,
+            peers: None,
+            messages: None,
+        }
+    }
+
     pub async fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
         match req {
             RpcRequest::Ping => RpcResponse::Ok {
@@ -552,36 +601,7 @@ impl AppState {
                 name,
                 machine,
                 cwd,
-            } => {
-                let mut b = self.broker.lock().await;
-                if !b.peers.contains_key(&name) && b.peers.len() >= MAX_TOTAL_PEERS {
-                    return RpcResponse::Err {
-                        code: "peer_limit_reached".into(),
-                        message: format!("peer registry full (max {MAX_TOTAL_PEERS})"),
-                        cycle: None,
-                    };
-                }
-                // The peer becomes visible when the broker lock is released.
-                let event_seq = self.event_journal.head_seq();
-                b.peers.insert(
-                    name.clone(),
-                    PeerInfo {
-                        id,
-                        name,
-                        machine,
-                        status: "idle".into(),
-                        cwd,
-                        last_seen_at: now_secs(),
-                    },
-                );
-                RpcResponse::Ok {
-                    event_seq: Some(event_seq),
-                    message_id: None,
-                    reply: None,
-                    peers: None,
-                    messages: None,
-                }
-            }
+            } => self.register_broker_peer(id, name, machine, cwd, None).await,
             RpcRequest::ListPeers => {
                 let mut b = self.broker.lock().await;
                 b.tick_and_prune_peers(
@@ -1664,9 +1684,52 @@ async fn rpc_http(
     State(state): State<Arc<AppState>>,
     federation::CachedAuth(cached): federation::CachedAuth,
     headers: HeaderMap,
-    Json(req): Json<RpcRequest>,
+    Json(mut req): Json<RpcRequest>,
 ) -> Result<Json<RpcResponse>, (StatusCode, String)> {
     let principal = federation::require_relay_principal_with(&state, &headers, cached.as_ref())?;
+    match &mut req {
+        RpcRequest::Send { from, to, .. } | RpcRequest::Ask { from, to, .. } => {
+            *from = federation::FederationState::normalize_peer_ref(from);
+            *to = federation::FederationState::normalize_peer_ref(to);
+        }
+        RpcRequest::Reply { from, .. } => {
+            *from = federation::FederationState::normalize_peer_ref(from);
+        }
+        RpcRequest::PollInbox { peer } => {
+            *peer = federation::FederationState::normalize_peer_ref(peer);
+        }
+        RpcRequest::Register { .. } | RpcRequest::Ping | RpcRequest::ListPeers => {}
+    }
+    if let RpcRequest::Register {
+        id: peer_id,
+        name,
+        machine,
+        cwd,
+    } = req
+    {
+        if let Principal::Agent { ref id } = principal {
+            let trimmed = name.trim();
+            if !trimmed.contains('@')
+                && federation::FederationState::has_foreign_broker_peer(&state, trimmed, id).await
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("short peer name `{trimmed}` is owned by another principal"),
+                ));
+            }
+        }
+        let (norm_name, valid_machine, owner_id) = federation::FederationState::authorize_rpc_register(
+            &state,
+            &principal,
+            &name,
+            &machine,
+            now_secs(),
+        )?;
+        let resp = state
+            .register_broker_peer(peer_id, norm_name, valid_machine, cwd, Some(owner_id))
+            .await;
+        return Ok(Json(resp));
+    }
     if let Principal::Agent { ref id } = principal {
         match &req {
             RpcRequest::Send { from, .. }
@@ -1689,15 +1752,19 @@ async fn rpc_http(
                         format!("agent `{id}` cannot poll inbox for `{peer}`"),
                     ));
                 }
-            }
-            RpcRequest::Register { name, .. } => {
-                if !federation::principal_owns_peer(&state, id, name)? {
+                if !peer.contains('@')
+                    && (federation::FederationState::has_foreign_peer_with_short_name(
+                        &state, peer, id,
+                    )? || federation::FederationState::has_foreign_broker_peer(&state, peer, id)
+                        .await)
+                {
                     return Err((
                         StatusCode::FORBIDDEN,
-                        format!("agent `{id}` cannot register peer `{name}`"),
+                        format!("short peer name `{peer}` is owned by another principal"),
                     ));
                 }
             }
+            RpcRequest::Register { .. } => unreachable!("handled above"),
             RpcRequest::Ping | RpcRequest::ListPeers => {}
         }
     }

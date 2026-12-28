@@ -14,7 +14,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use postbox_store::{
     candidate_agent_handle, ActiveLeaseSummary, ActivityFeed, ActivityFilter, ActivityGraphNode,
-    ActivityKind, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
+    ActivityKind, ActivityVisibility,
 };
 use serde::Deserialize;
 
@@ -204,21 +204,6 @@ fn is_private_peer_activity_kind(kind: ActivityKind) -> bool {
     )
 }
 
-fn agent_owns_peer_in_snapshot(
-    principal_id: &str,
-    peer_owners: &HashMap<String, String>,
-    peer_or_addr: &str,
-) -> bool {
-    let target = peer_or_addr.trim();
-    if target.is_empty() {
-        return false;
-    }
-    if let Some(owner) = peer_owners.get(target) {
-        return owner == principal_id;
-    }
-    principal_matches_peer(principal_id, target)
-}
-
 async fn get_activity(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
@@ -252,22 +237,12 @@ async fn get_activity(
         Some(raw) => Some(ActivityKind::from_str(raw).map_err(map_store_err)?),
         None => None,
     };
-    let requested_limit = q
-        .limit
-        .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
-        .clamp(1, MAX_ACTIVITY_LIMIT);
-    let exclude_private = matches!(scope, TokenScope::Read | TokenScope::Keep);
-    let query_limit = if scope == TokenScope::Agent {
-        Some(MAX_ACTIVITY_LIMIT)
-    } else {
-        q.limit
-    };
     let filter = ActivityFilter {
         peer: q.peer.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         pair: q.pair.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         kind,
         since: q.since,
-        limit: query_limit,
+        limit: q.limit,
     };
 
     let now = now_secs();
@@ -290,7 +265,11 @@ async fn get_activity(
     };
 
     // 3. Query durable activity + active thread leases + `handles.last_activity_at` on the RO pool.
+    // PB-BV01 & H1: Authorize historical private traffic strictly from immutable recorded owner
+    // principal columns in SQLite (`from_owner_principal_id` / `to_owner_principal_id`), never
+    // from mutable live `inner.peers`.
     let filter_c = filter.clone();
+    let caller_principal_c = caller_principal.clone();
     let live_addrs: std::collections::HashSet<String> = live_peers_with_owners
         .iter()
         .map(|(lp, _)| lp.address.clone())
@@ -299,8 +278,16 @@ async fn get_activity(
         .run_read(
             |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
             move |store| {
+                let visibility = match scope {
+                    TokenScope::Human => ActivityVisibility::All,
+                    TokenScope::Read | TokenScope::Keep => ActivityVisibility::ExcludePrivate,
+                    TokenScope::Agent => ActivityVisibility::Agent {
+                        principal_id: &caller_principal_c,
+                    },
+                    TokenScope::Relay => unreachable!("relay scope rejected above"),
+                };
                 let feed = store
-                    .query_activity_scoped(filter_c, exclude_private)
+                    .query_activity_with_visibility(filter_c, visibility)
                     .map_err(map_store_err)?;
                 let leases = store.list_active_thread_leases().map_err(map_store_err)?;
                 let activity_map = store.get_last_activity_map().unwrap_or_default();
@@ -353,11 +340,6 @@ async fn get_activity(
         )
         .await?;
 
-    let peer_owners: HashMap<String, String> = live_peers_with_owners
-        .iter()
-        .map(|(pv, owner)| (pv.address.clone(), owner.clone()))
-        .collect();
-
     let mut live_peers: Vec<PeerView> = live_peers_with_owners
         .into_iter()
         .map(|(mut pv, owner)| {
@@ -368,9 +350,9 @@ async fn get_activity(
         .collect();
     live_peers.extend(extra_broker_views);
 
-    // PB-BV01: Enforce principal isolation on private peer traffic rows, conversations, and edges.
+    // PB-BV01: Redact correlation IDs and double-check Read/Keep exclusion on non-private items.
     match scope {
-        TokenScope::Human => {}
+        TokenScope::Human | TokenScope::Agent => {}
         TokenScope::Read | TokenScope::Keep => {
             feed.items
                 .retain(|item| !is_private_peer_activity_kind(item.kind));
@@ -379,23 +361,6 @@ async fn get_activity(
             }
             feed.conversations
                 .retain(|conv| !is_private_peer_activity_kind(conv.last_kind));
-        }
-        TokenScope::Agent => {
-            let owns = |peer: &str| {
-                agent_owns_peer_in_snapshot(&caller_principal, &peer_owners, peer)
-            };
-            feed.items.retain(|item| {
-                if !is_private_peer_activity_kind(item.kind) {
-                    return true;
-                }
-                owns(&item.from_peer) || item.to_peer.as_deref().is_some_and(owns)
-            });
-            feed.items.truncate(requested_limit);
-            feed.conversations
-                .retain(|conv| owns(&conv.peer_a) || owns(&conv.peer_b));
-            feed.graph
-                .edges
-                .retain(|edge| owns(&edge.from) || owns(&edge.to));
         }
         TokenScope::Relay => unreachable!("relay scope rejected above"),
     }

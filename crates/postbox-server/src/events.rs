@@ -80,7 +80,9 @@ impl SubscriptionTarget {
         pick(ask_id, "ask_id", |id| SubscriptionTarget::Ask {
             ask_id: id,
         })?;
-        pick(peer, "peer", |p| SubscriptionTarget::Peer { peer: p })?;
+        pick(peer, "peer", |p| SubscriptionTarget::Peer {
+            peer: crate::federation::FederationState::normalize_peer_ref(&p),
+        })?;
 
         Ok(chosen.unwrap_or(SubscriptionTarget::All))
     }
@@ -138,49 +140,103 @@ impl SubscriptionTarget {
 
 pub use postbox_store::artifacts::GateDecision;
 
+/// Immutable recorded owner principals persisted alongside peer-scoped journal events.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PeerEventOwners {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_owner_principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_owner_principal_id: Option<String>,
+}
+
+impl PeerEventOwners {
+    fn is_empty(&self) -> bool {
+        self.from_owner_principal_id.is_none() && self.to_owner_principal_id.is_none()
+    }
+}
+
+/// Durable `event_replay` envelope preserving immutable peer ownership across hub restarts
+/// while remaining backward-compatible with pre-migration replay JSON rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedJournalEvent {
+    #[serde(flatten)]
+    event: SequencedEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_owner_principal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_owner_principal_id: Option<String>,
+}
+
+fn sender_owner_from_key(sender: &str, peer: &str) -> Option<String> {
+    let (owner, suffix) = sender.split_once("::")?;
+    let owner = owner.trim();
+    if !owner.is_empty() && suffix.trim() == peer.trim() {
+        Some(owner.to_string())
+    } else {
+        None
+    }
+}
+
+fn principal_matches_recorded_owner(
+    caller_principal_id: &str,
+    recorded_owner: Option<&str>,
+    peer_addr: &str,
+) -> bool {
+    if let Some(owner) = recorded_owner {
+        return owner == caller_principal_id;
+    }
+    crate::federation::principal_matches_peer(caller_principal_id, peer_addr)
+}
+
 #[derive(Clone)]
 enum PeerVisibility {
     /// Human callers (and internal journal unit tests) see all events.
     All,
     /// `Read`, `Keep`, and `Relay` callers never see private peer-scoped events.
     None,
-    /// `Agent` callers see peer-scoped events only for peers/asks they own.
+    /// `Agent` callers see peer-scoped events only when immutable recorded owner principals
+    /// match `principal_id` (or legacy `NULL`-owner records match `principal_matches_peer`).
     Agent {
         principal_id: String,
-        peer_owners: HashMap<String, String>,
-        ask_peers: HashMap<String, (String, String)>,
+        ask_peers: HashMap<String, postbox_store::activity::AskPeers>,
         explicit_ask_id: Option<String>,
         state: Option<Arc<AppState>>,
     },
 }
 
-fn agent_owns_peer_snapshot(
-    principal_id: &str,
-    peer_owners: &HashMap<String, String>,
-    peer_or_addr: &str,
-) -> bool {
-    let target = peer_or_addr.trim();
-    if target.is_empty() {
-        return false;
+fn lookup_durable_owner_opt(state: &AppState, peer: &str) -> Option<String> {
+    if let Some(ref pool) = state.read_pool {
+        return pool.checkout().lookup_peer_owner(peer).ok().flatten();
     }
-    if let Some(owner) = peer_owners.get(target) {
-        return owner == principal_id;
-    }
-    crate::federation::principal_matches_peer(principal_id, target)
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.lookup_peer_owner(peer).ok().flatten())
 }
 
-fn snapshot_all_ask_peers(state: &AppState) -> HashMap<String, (String, String)> {
+fn snapshot_all_ask_peers(state: &AppState) -> HashMap<String, postbox_store::activity::AskPeers> {
     let mut map = state
         .store
         .lock()
         .ok()
-        .and_then(|s| s.list_ask_peers().ok())
+        .and_then(|s| s.list_ask_peers_with_owners().ok())
         .unwrap_or_default();
-    for (id, pair) in state.liveness.snapshot_ask_peers() {
-        map.entry(id).or_insert(pair);
+    for (id, (asker, target)) in state.liveness.snapshot_ask_peers() {
+        map.entry(id).or_insert_with(|| postbox_store::activity::AskPeers {
+            from_owner_principal_id: lookup_durable_owner_opt(state, &asker),
+            to_owner_principal_id: lookup_durable_owner_opt(state, &target),
+            asker,
+            target: Some(target),
+        });
     }
-    for (id, pair) in state.federation.snapshot_pending_remote_reply_peers() {
-        map.entry(id).or_insert(pair);
+    for (id, (asker, target)) in state.federation.snapshot_pending_remote_reply_peers() {
+        map.entry(id).or_insert_with(|| postbox_store::activity::AskPeers {
+            from_owner_principal_id: lookup_durable_owner_opt(state, &asker),
+            to_owner_principal_id: lookup_durable_owner_opt(state, &target),
+            asker,
+            target: Some(target),
+        });
     }
     map
 }
@@ -235,7 +291,6 @@ impl JournalFilter {
             } => (
                 PeerVisibility::Agent {
                     principal_id: principal_id.clone(),
-                    peer_owners: state.federation.snapshot_peer_owners(),
                     ask_peers: snapshot_all_ask_peers(state),
                     explicit_ask_id,
                     state: Some(Arc::clone(state)),
@@ -253,17 +308,15 @@ impl JournalFilter {
         }
     }
 
-    /// Refresh peer-ownership and ask-participant snapshots outside `EventJournal::inner` lock
+    /// Refresh durable ask-participant snapshots outside `EventJournal::inner` lock
     /// (used only on broadcast lag recovery).
     fn refresh_snapshot(&mut self) {
         if let PeerVisibility::Agent {
-            peer_owners,
             ask_peers,
             state: Some(st),
             ..
         } = &mut self.visibility
         {
-            *peer_owners = st.federation.snapshot_peer_owners();
             *ask_peers = snapshot_all_ask_peers(st);
         }
     }
@@ -271,7 +324,6 @@ impl JournalFilter {
     /// M3: Lightweight per-event live refresh avoiding full `peer_traffic` scans on Tokio workers.
     fn refresh_live_for_event(&mut self, ev: &SequencedEvent) {
         let PeerVisibility::Agent {
-            peer_owners,
             ask_peers,
             state: Some(st),
             ..
@@ -279,42 +331,42 @@ impl JournalFilter {
         else {
             return;
         };
-        match &ev.event {
-            ResponseEventKind::PeerMessage { .. } | ResponseEventKind::AskFailed { .. } => {
-                *peer_owners = st.federation.snapshot_peer_owners();
-            }
-            ResponseEventKind::AskReplied { ask_id, .. } => {
-                *peer_owners = st.federation.snapshot_peer_owners();
-                if !ask_peers.contains_key(ask_id) {
-                    if let Some(pair) = st
-                        .liveness
-                        .ask_peers(ask_id)
-                        .or_else(|| st.federation.pending_remote_reply_peers(ask_id))
-                    {
-                        ask_peers.insert(ask_id.clone(), pair);
-                    } else if let Some(ref pool) = st.read_pool {
-                        if let Ok(Some(peers)) = pool.checkout().lookup_ask_peers(ask_id) {
-                            ask_peers.insert(
-                                ask_id.clone(),
-                                (peers.asker, peers.target.unwrap_or_default()),
-                            );
-                        }
-                    } else if let Ok(store) = st.store.lock()
-                        && let Ok(Some(peers)) = store.lookup_ask_peers(ask_id)
-                    {
-                        ask_peers.insert(
-                            ask_id.clone(),
-                            (peers.asker, peers.target.unwrap_or_default()),
-                        );
-                    }
+        if let ResponseEventKind::AskReplied { ask_id, .. } = &ev.event
+            && !ask_peers.contains_key(ask_id)
+        {
+            if let Some(ref pool) = st.read_pool {
+                if let Ok(Some(peers)) = pool.checkout().lookup_ask_peers(ask_id) {
+                    ask_peers.insert(ask_id.clone(), peers);
+                    return;
                 }
+            } else if let Ok(store) = st.store.lock()
+                && let Ok(Some(peers)) = store.lookup_ask_peers(ask_id)
+            {
+                ask_peers.insert(ask_id.clone(), peers);
+                return;
             }
-            _ => {}
+            if let Some((asker, target)) = st
+                .liveness
+                .ask_peers(ask_id)
+                .or_else(|| st.federation.pending_remote_reply_peers(ask_id))
+            {
+                ask_peers.insert(
+                    ask_id.clone(),
+                    postbox_store::activity::AskPeers {
+                        from_owner_principal_id: lookup_durable_owner_opt(st, &asker),
+                        to_owner_principal_id: lookup_durable_owner_opt(st, &target),
+                        asker,
+                        target: Some(target),
+                    },
+                );
+            }
         }
     }
 
-    fn allows_visibility(&self, ev: &SequencedEvent) -> bool {
+    fn allows_visibility(&self, ev: &SequencedEvent, owners: Option<&PeerEventOwners>) -> bool {
         use ResponseEventKind::*;
+        let from_owner = owners.and_then(|o| o.from_owner_principal_id.as_deref());
+        let to_owner = owners.and_then(|o| o.to_owner_principal_id.as_deref());
         match &self.visibility {
             PeerVisibility::All => true,
             PeerVisibility::None => !matches!(
@@ -323,26 +375,39 @@ impl JournalFilter {
             ),
             PeerVisibility::Agent {
                 principal_id,
-                peer_owners,
                 ask_peers,
                 explicit_ask_id,
                 state,
             } => match &ev.event {
                 PeerMessage { from, to, .. } => {
-                    agent_owns_peer_snapshot(principal_id, peer_owners, from)
-                        || agent_owns_peer_snapshot(principal_id, peer_owners, to)
+                    principal_matches_recorded_owner(principal_id, from_owner, from)
+                        || principal_matches_recorded_owner(principal_id, to_owner, to)
                 }
                 AskFailed { asker, target, .. } => {
-                    agent_owns_peer_snapshot(principal_id, peer_owners, asker)
-                        || agent_owns_peer_snapshot(principal_id, peer_owners, target)
+                    principal_matches_recorded_owner(principal_id, from_owner, asker)
+                        || principal_matches_recorded_owner(principal_id, to_owner, target)
                 }
                 AskReplied { ask_id, from, .. } => {
-                    if agent_owns_peer_snapshot(principal_id, peer_owners, from) {
+                    if principal_matches_recorded_owner(principal_id, from_owner, from) {
                         return true;
                     }
-                    if let Some((asker, target)) = ask_peers.get(ask_id) {
-                        return agent_owns_peer_snapshot(principal_id, peer_owners, asker)
-                            || agent_owns_peer_snapshot(principal_id, peer_owners, target);
+                    if let Some(asker_owner) = to_owner {
+                        return asker_owner == principal_id;
+                    }
+                    if let Some(ask) = ask_peers.get(ask_id) {
+                        let owns_asker = principal_matches_recorded_owner(
+                            principal_id,
+                            ask.from_owner_principal_id.as_deref(),
+                            &ask.asker,
+                        );
+                        let owns_target = ask.target.as_deref().is_some_and(|t| {
+                            principal_matches_recorded_owner(
+                                principal_id,
+                                ask.to_owner_principal_id.as_deref(),
+                                t,
+                            )
+                        });
+                        return owns_asker || owns_target;
                     }
                     // H2: For watcher-only asks with no recorded participants, verify that this
                     // principal is the recorded watcher owner rather than trusting explicit_ask_id blindly.
@@ -356,9 +421,9 @@ impl JournalFilter {
         }
     }
 
-    fn matches(&self, ev: &SequencedEvent) -> bool {
+    fn matches(&self, ev: &SequencedEvent, owners: Option<&PeerEventOwners>) -> bool {
         use ResponseEventKind::*;
-        if !self.allows_visibility(ev) {
+        if !self.allows_visibility(ev, owners) {
             return false;
         }
         if self.replies_only
@@ -386,9 +451,9 @@ impl JournalFilter {
 
     /// Match a live broadcast event (called outside `EventJournal::inner` lock), refreshing
     /// only lightweight in-memory / single-row lookups for peer-scoped events (M3).
-    fn matches_live(&mut self, ev: &SequencedEvent) -> bool {
+    fn matches_live(&mut self, ev: &SequencedEvent, owners: Option<&PeerEventOwners>) -> bool {
         self.refresh_live_for_event(ev);
-        self.matches(ev)
+        self.matches(ev, owners)
     }
 }
 
@@ -646,6 +711,7 @@ struct JournalInner {
     capacity: usize,
     bytes: usize,
     buffer: VecDeque<(Arc<SequencedEvent>, usize)>,
+    peer_owners_by_seq: HashMap<u64, PeerEventOwners>,
 }
 
 impl JournalInner {
@@ -663,7 +729,7 @@ impl JournalInner {
         let start = self.buffer.partition_point(|(ev, _)| ev.seq <= cursor);
         self.buffer
             .range(start..)
-            .filter(|(ev, _)| filter.matches(ev))
+            .filter(|(ev, _)| filter.matches(ev, self.peer_owners_by_seq.get(&ev.seq)))
             .take(limit)
             .map(|(ev, _)| Arc::clone(ev))
             .collect()
@@ -682,9 +748,25 @@ impl JournalInner {
     }
 
     fn retain_event(&mut self, event: Arc<SequencedEvent>, size: usize, keep_from: u64) {
+        self.retain_event_with_owners(event, PeerEventOwners::default(), size, keep_from);
+    }
+
+    fn retain_event_with_owners(
+        &mut self,
+        event: Arc<SequencedEvent>,
+        owners: PeerEventOwners,
+        size: usize,
+        keep_from: u64,
+    ) {
         while self.buffer.front().is_some_and(|(ev, _)| ev.seq < keep_from) {
             let (_, removed) = self.buffer.pop_front().expect("front was present");
             self.bytes -= removed;
+        }
+        // Keep a small tail beyond `keep_from` so live broadcast receivers still resolve owners.
+        let owners_floor = keep_from.saturating_sub(64);
+        self.peer_owners_by_seq.retain(|&seq, _| seq >= owners_floor);
+        if !owners.is_empty() {
+            self.peer_owners_by_seq.insert(event.seq, owners);
         }
         if event.seq >= keep_from {
             self.bytes += size;
@@ -775,6 +857,41 @@ enum JournalStorage {
     Wal(Arc<Mutex<postbox_store::Store>>),
 }
 
+/// Broadcast sender carrying immutable [`PeerEventOwners`] alongside each live event so
+/// subscribers never lose ownership metadata during concurrent purges or ring evictions (M-R1-1).
+#[derive(Clone)]
+struct JournalBroadcast(broadcast::Sender<(Arc<SequencedEvent>, PeerEventOwners)>);
+
+impl JournalBroadcast {
+    fn channel(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self(tx)
+    }
+
+    fn send(
+        &self,
+        event: Arc<SequencedEvent>,
+    ) -> Result<usize, broadcast::error::SendError<(Arc<SequencedEvent>, PeerEventOwners)>> {
+        self.0.send((event, PeerEventOwners::default()))
+    }
+
+    fn send_with_owners(
+        &self,
+        event: Arc<SequencedEvent>,
+        owners: PeerEventOwners,
+    ) -> Result<usize, broadcast::error::SendError<(Arc<SequencedEvent>, PeerEventOwners)>> {
+        self.0.send((event, owners))
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<(Arc<SequencedEvent>, PeerEventOwners)> {
+        self.0.subscribe()
+    }
+
+    fn receiver_count(&self) -> usize {
+        self.0.receiver_count()
+    }
+}
+
 /// Active subscription handle created by [`EventJournal::subscribe`].
 pub struct JournalSubscription {
     filter: JournalFilter,
@@ -783,7 +900,7 @@ pub struct JournalSubscription {
     last_seq: u64,
     cursor_reset: bool,
     missed: u64,
-    rx: broadcast::Receiver<Arc<SequencedEvent>>,
+    rx: broadcast::Receiver<(Arc<SequencedEvent>, PeerEventOwners)>,
     inner: Arc<Mutex<JournalInner>>,
     _ask_guard: Option<AskWatcherGuard>,
 }
@@ -820,12 +937,13 @@ impl JournalSubscription {
             // tail now counts as consumed, including at a timeout boundary.
             self.last_seq = self.last_seq.max(self.replay_through);
             match self.rx.recv().await {
-                Ok(ev) => {
+                Ok((ev, owners)) => {
                     if ev.seq <= self.last_seq {
                         continue;
                     }
                     self.last_seq = ev.seq;
-                    if self.filter.matches_live(&ev) {
+                    let owners_ref = (!owners.is_empty()).then_some(&owners);
+                    if self.filter.matches_live(&ev, owners_ref) {
                         return Some(JournalStreamItem::Event(Arc::unwrap_or_clone(ev)));
                     }
                 }
@@ -872,7 +990,7 @@ pub enum WaitOutcome {
 pub struct EventJournal {
     publish_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<JournalInner>>,
-    tx: broadcast::Sender<Arc<SequencedEvent>>,
+    tx: JournalBroadcast,
     ask_watchers: Arc<Mutex<HashMap<String, usize>>>,
     ask_watcher_grace: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     ask_watcher_owners: Arc<Mutex<HashMap<String, (std::time::Instant, String)>>>,
@@ -984,24 +1102,32 @@ impl EventJournal {
         let cap = capacity.max(1);
         // A slow reader recovers from the bounded replay window. Do not retain
         // another full window of potentially large payloads in the live queue.
-        let (tx, _) = broadcast::channel(cap.min(32));
+        let tx = JournalBroadcast::channel(cap.min(32));
         let mut inner = JournalInner {
             next_seq: initial_head_seq.saturating_add(1),
             capacity: cap,
             bytes: 0,
             buffer: VecDeque::with_capacity(cap.min(DEFAULT_RING_CAPACITY)),
+            peer_owners_by_seq: HashMap::new(),
         };
         if let JournalStorage::Wal(store) = &storage {
             let rows = store.lock().expect("store mutex poisoned").replay_window(cap, MAX_REPLAY_BYTES);
             match rows {
                 Ok(rows) => {
                     for row in rows {
-                        match serde_json::from_str::<SequencedEvent>(&row) {
-                            Ok(ev) if ev.seq <= initial_head_seq => {
+                        match serde_json::from_str::<PersistedJournalEvent>(&row) {
+                            Ok(persisted) if persisted.event.seq <= initial_head_seq => {
+                                let owners = PeerEventOwners {
+                                    from_owner_principal_id: persisted.from_owner_principal_id,
+                                    to_owner_principal_id: persisted.to_owner_principal_id,
+                                };
+                                if !owners.is_empty() {
+                                    inner.peer_owners_by_seq.insert(persisted.event.seq, owners);
+                                }
                                 inner.bytes += row.len();
-                                inner.buffer.push_back((Arc::new(ev), row.len()));
+                                inner.buffer.push_back((Arc::new(persisted.event), row.len()));
                             }
-                            Ok(ev) => tracing::warn!(seq = ev.seq, "event is ahead of the persisted head"),
+                            Ok(persisted) => tracing::warn!(seq = persisted.event.seq, "event is ahead of the persisted head"),
                             Err(err) => tracing::warn!(error = %err, "cannot restore replay event"),
                         }
                     }
@@ -1026,10 +1152,16 @@ impl EventJournal {
         let inner = Arc::clone(&self.inner);
         store.on_replay_purge(move |purge| {
             let mut inner = inner.lock().expect("event journal mutex poisoned");
-            let JournalInner { buffer, bytes, .. } = &mut *inner;
+            let JournalInner {
+                buffer,
+                bytes,
+                peer_owners_by_seq,
+                ..
+            } = &mut *inner;
             buffer.retain(|(ev, size)| {
                 if ev.event.purged_by(purge) {
                     *bytes -= size;
+                    peer_owners_by_seq.remove(&ev.seq);
                     return false;
                 }
                 true
@@ -1117,8 +1249,8 @@ impl EventJournal {
         }
     }
 
-    /// Look up `(asker, target)` from a buffered `AskFailed` event for `ask_id`, if present.
-    pub(crate) fn find_ask_failed_peers(&self, ask_id: &str) -> Option<(String, String)> {
+    /// Look up `(asker, target, recorded_owners)` from a buffered `AskFailed` event for `ask_id`, if present.
+    fn find_ask_failed_peers(&self, ask_id: &str) -> Option<(String, String, PeerEventOwners)> {
         let inner = self.inner.lock().ok()?;
         inner.buffer.iter().rev().find_map(|(ev, _)| match &ev.event {
             ResponseEventKind::AskFailed {
@@ -1126,18 +1258,32 @@ impl EventJournal {
                 asker,
                 target,
                 ..
-            } if aid == ask_id => Some((asker.clone(), target.clone())),
+            } if aid == ask_id => {
+                let owners = inner
+                    .peer_owners_by_seq
+                    .get(&ev.seq)
+                    .cloned()
+                    .unwrap_or_default();
+                Some((asker.clone(), target.clone(), owners))
+            }
             _ => None,
         })
     }
 
-    /// Look up the `from` peer of a buffered `AskReplied` event for `ask_id`, if present.
-    pub(crate) fn find_ask_replied_sender(&self, ask_id: &str) -> Option<String> {
+    /// Look up `(from, recorded_owners)` of a buffered `AskReplied` event for `ask_id`, if present.
+    fn find_ask_replied_sender(&self, ask_id: &str) -> Option<(String, PeerEventOwners)> {
         let inner = self.inner.lock().ok()?;
         inner.buffer.iter().rev().find_map(|(ev, _)| match &ev.event {
             ResponseEventKind::AskReplied {
                 ask_id: aid, from, ..
-            } if aid == ask_id => Some(from.clone()),
+            } if aid == ask_id => {
+                let owners = inner
+                    .peer_owners_by_seq
+                    .get(&ev.seq)
+                    .cloned()
+                    .unwrap_or_default();
+                Some((from.clone(), owners))
+            }
             _ => None,
         })
     }
@@ -1291,6 +1437,75 @@ impl EventJournal {
         Ok(Ok((val, out_events)))
     }
 
+    fn resolve_peer_event_owners(
+        &self,
+        store: Option<&postbox_store::Store>,
+        event: &ResponseEventKind,
+        traffic_sender: Option<&str>,
+    ) -> PeerEventOwners {
+        match event {
+            ResponseEventKind::PeerMessage { from, to, .. } => {
+                let from_owner = store
+                    .and_then(|s| s.lookup_peer_owner(from).ok().flatten())
+                    .or_else(|| traffic_sender.and_then(|s| sender_owner_from_key(s, from)));
+                let to_owner = store.and_then(|s| s.lookup_peer_owner(to).ok().flatten());
+                PeerEventOwners {
+                    from_owner_principal_id: from_owner,
+                    to_owner_principal_id: to_owner,
+                }
+            }
+            ResponseEventKind::AskReplied { ask_id, from, .. } => {
+                let ask = store.and_then(|s| s.lookup_ask_peers(ask_id).ok().flatten());
+                let from_owner = store
+                    .and_then(|s| s.lookup_peer_owner(from).ok().flatten())
+                    .or_else(|| traffic_sender.and_then(|s| sender_owner_from_key(s, from)))
+                    .or_else(|| {
+                        ask.as_ref().and_then(|a| {
+                            a.target
+                                .as_deref()
+                                .is_some_and(|tp| crate::federation::principal_matches_peer(from, tp))
+                                .then(|| a.to_owner_principal_id.clone())
+                                .flatten()
+                        })
+                    });
+                let to_owner = ask
+                    .as_ref()
+                    .and_then(|a| a.from_owner_principal_id.clone())
+                    .or_else(|| {
+                        ask.as_ref().and_then(|a| {
+                            store.and_then(|s| s.lookup_peer_owner(&a.asker).ok().flatten())
+                        })
+                    })
+                    .or_else(|| self.active_ask_watcher_owner(ask_id));
+                PeerEventOwners {
+                    from_owner_principal_id: from_owner,
+                    to_owner_principal_id: to_owner,
+                }
+            }
+            ResponseEventKind::AskFailed {
+                ask_id,
+                asker,
+                target,
+                ..
+            } => {
+                let ask = store.and_then(|s| s.lookup_ask_peers(ask_id).ok().flatten());
+                let from_owner = ask
+                    .as_ref()
+                    .and_then(|a| a.from_owner_principal_id.clone())
+                    .or_else(|| store.and_then(|s| s.lookup_peer_owner(asker).ok().flatten()));
+                let to_owner = ask
+                    .as_ref()
+                    .and_then(|a| a.to_owner_principal_id.clone())
+                    .or_else(|| store.and_then(|s| s.lookup_peer_owner(target).ok().flatten()));
+                PeerEventOwners {
+                    from_owner_principal_id: from_owner,
+                    to_owner_principal_id: to_owner,
+                }
+            }
+            _ => PeerEventOwners::default(),
+        }
+    }
+
     fn publish_recorded(
         &self,
         event: ResponseEventKind,
@@ -1311,7 +1526,6 @@ impl EventJournal {
             inner.next_seq
         };
         let sequenced = Arc::new(SequencedEvent { seq, at, event });
-        let json = serde_json::to_string(sequenced.as_ref()).expect("journal event is JSON");
         // A purge holds store -> inner. Keep this order, including the interval
         // between committing the replay row and making it visible in memory.
         let mut store = match &self.storage {
@@ -1323,6 +1537,21 @@ impl EventJournal {
                 None
             }
             JournalStorage::Memory => None,
+        };
+        let owners = self.resolve_peer_event_owners(
+            store.as_deref(),
+            &sequenced.event,
+            traffic.map(|(sender, _)| sender),
+        );
+        let json = if owners.is_empty() {
+            serde_json::to_string(sequenced.as_ref()).expect("journal event is JSON")
+        } else {
+            let persisted = PersistedJournalEvent {
+                event: (*sequenced).clone(),
+                from_owner_principal_id: owners.from_owner_principal_id.clone(),
+                to_owner_principal_id: owners.to_owner_principal_id.clone(),
+            };
+            serde_json::to_string(&persisted).expect("journal event is JSON")
         };
         let keep_from = self
             .inner
@@ -1353,9 +1582,9 @@ impl EventJournal {
         debug_assert_eq!(inner.next_seq, seq);
         inner.next_seq = seq.saturating_add(1);
         if visible {
-            inner.retain_event(Arc::clone(&sequenced), json.len(), keep_from);
+            inner.retain_event_with_owners(Arc::clone(&sequenced), owners.clone(), json.len(), keep_from);
             // Publish within the critical section to preserve the snapshot boundary.
-            let _ = self.tx.send(Arc::clone(&sequenced));
+            let _ = self.tx.send_with_owners(Arc::clone(&sequenced), owners);
         }
         drop(inner);
         drop(store);
@@ -1611,17 +1840,22 @@ fn resolve_since(query_since: Option<u64>, headers: &HeaderMap) -> Option<u64> {
 
 type EventJsonError = (StatusCode, Json<serde_json::Value>);
 
+enum AskAccessRecord {
+    /// Immutable historical ask record from SQLite `peer_traffic` or `EventJournal`.
+    Recorded {
+        asker: String,
+        target: String,
+        from_owner: Option<String>,
+        to_owner: Option<String>,
+    },
+    /// Active in-memory ask that does not have a durable `peer_traffic` row.
+    Live { asker: String, target: String },
+}
+
 fn lookup_ask_participants(
     state: &AppState,
     ask_id: &str,
-) -> Result<Option<(String, String)>, EventJsonError> {
-    if let Some(pair) = state.liveness.ask_peers(ask_id) {
-        return Ok(Some(pair));
-    }
-    // H2: Also check inbound federated asks held in `pending_remote_replies`.
-    if let Some(pair) = state.federation.pending_remote_reply_peers(ask_id) {
-        return Ok(Some(pair));
-    }
+) -> Result<Option<AskAccessRecord>, EventJsonError> {
     let from_store = {
         let store = state.store.lock().map_err(|_| {
             (
@@ -1637,9 +1871,28 @@ fn lookup_ask_participants(
         })?
     };
     if let Some(peers) = from_store {
-        return Ok(Some((peers.asker, peers.target.unwrap_or_default())));
+        return Ok(Some(AskAccessRecord::Recorded {
+            asker: peers.asker,
+            target: peers.target.unwrap_or_default(),
+            from_owner: peers.from_owner_principal_id,
+            to_owner: peers.to_owner_principal_id,
+        }));
     }
-    Ok(state.event_journal.find_ask_failed_peers(ask_id))
+    if let Some((asker, target)) = state.liveness.ask_peers(ask_id) {
+        return Ok(Some(AskAccessRecord::Live { asker, target }));
+    }
+    // H2: Also check inbound federated asks held in `pending_remote_replies`.
+    if let Some((asker, target)) = state.federation.pending_remote_reply_peers(ask_id) {
+        return Ok(Some(AskAccessRecord::Live { asker, target }));
+    }
+    Ok(state.event_journal.find_ask_failed_peers(ask_id).map(
+        |(asker, target, owners)| AskAccessRecord::Recorded {
+            asker,
+            target,
+            from_owner: owners.from_owner_principal_id,
+            to_owner: owners.to_owner_principal_id,
+        },
+    ))
 }
 
 fn check_target_access(
@@ -1685,14 +1938,36 @@ fn check_target_access(
                 }
             }
             SubscriptionTarget::Ask { ask_id } => {
-                if let Some((asker, ask_target)) = lookup_ask_participants(state, ask_id)? {
-                    let owns_asker =
-                        crate::federation::principal_owns_peer(state, principal_id, &asker)
-                            .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
-                    let owns_target =
-                        crate::federation::principal_owns_peer(state, principal_id, &ask_target)
-                            .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
-                    if !owns_asker && !owns_target {
+                if let Some(record) = lookup_ask_participants(state, ask_id)? {
+                    let allowed = match record {
+                        AskAccessRecord::Recorded {
+                            asker,
+                            target,
+                            from_owner,
+                            to_owner,
+                        } => {
+                            principal_matches_recorded_owner(
+                                principal_id,
+                                from_owner.as_deref(),
+                                &asker,
+                            ) || (!target.is_empty()
+                                && principal_matches_recorded_owner(
+                                    principal_id,
+                                    to_owner.as_deref(),
+                                    &target,
+                                ))
+                        }
+                        AskAccessRecord::Live { asker, target } => {
+                            let owns_asker =
+                                crate::federation::principal_owns_peer(state, principal_id, &asker)
+                                    .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                            let owns_target =
+                                crate::federation::principal_owns_peer(state, principal_id, &target)
+                                    .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                            owns_asker || owns_target
+                        }
+                    };
+                    if !allowed {
                         return Err((
                             StatusCode::FORBIDDEN,
                             Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
@@ -1708,11 +1983,17 @@ fn check_target_access(
                             Json(serde_json::json!({ "error": "cannot subscribe to another peer's ask" })),
                         ));
                     }
-                    if let Some(from) = state.event_journal.find_ask_replied_sender(ask_id) {
-                        let owns_from =
-                            crate::federation::principal_owns_peer(state, principal_id, &from)
-                                .map_err(|(s, m)| (s, Json(serde_json::json!({ "error": m }))))?;
+                    if let Some((from, owners)) = state.event_journal.find_ask_replied_sender(ask_id)
+                    {
+                        let owns_from = principal_matches_recorded_owner(
+                            principal_id,
+                            owners.from_owner_principal_id.as_deref(),
+                            &from,
+                        );
+                        let owns_to = owners.to_owner_principal_id.as_deref()
+                            == Some(principal_id.as_str());
                         if !owns_from
+                            && !owns_to
                             && !state.event_journal.is_ask_watcher_owner(ask_id, principal_id)
                         {
                             return Err((
@@ -2162,6 +2443,7 @@ pub async fn sse_events_handler(
                                 "peer_send"
                                     | "peer_ask"
                                     | "peer_reply"
+                                    | "peer_activity"
                                     | "federation_peer_send"
                                     | "federation_peer_ask"
                                     | "federation_peer_reply"
@@ -2961,6 +3243,89 @@ mod tests {
         assert!(
             ttl_at_timeout >= Duration::from_millis(MAX_WAIT_TIMEOUT_MS),
             "refreshed watcher ownership TTL ({ttl_at_timeout:?}) must cover MAX_WAIT_TIMEOUT_MS ({MAX_WAIT_TIMEOUT_MS} ms)"
+        );
+    }
+
+    #[tokio::test]
+    async fn m_r1_1_purge_before_next_item_does_not_leak_peer_message_to_prefix_agent() {
+        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
+        let tid = store
+            .create_thread("purge-m-r1-1", "Purge Race", postbox_store::Store::target_any(), [], 1)
+            .unwrap()
+            .id;
+        store
+            .claim_peer_ownership("victim@host", "agent-a", false, 1)
+            .unwrap();
+        store
+            .claim_peer_ownership("bob@host", "bob", false, 1)
+            .unwrap();
+        let state = AppState::new(store);
+
+        // Subscribe as prefix-matching foreign agent `victim` BEFORE the event is published.
+        let auth = crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Agent,
+            principal_id: "victim".into(),
+        };
+        let filter = JournalFilter::for_request(&state, SubscriptionTarget::All, false, &auth);
+        let mut sub = state
+            .event_journal
+            .subscribe_with_limit(filter, None, usize::MAX)
+            .unwrap();
+
+        // Publish a PeerMessage referencing `tid` owned by `agent-a` -> `bob`.
+        state.event_journal.publish(
+            ResponseEventKind::PeerMessage {
+                message_id: "m-r1-1-msg".into(),
+                from: "victim@host".into(),
+                from_handle: None,
+                from_label: None,
+                to: "bob@host".into(),
+                text: "M-R1-1-UNIT-SECRET".into(),
+                thread_id: Some(tid.clone()),
+                ask_id: None,
+            },
+            10,
+        );
+
+        // Purge `tid` BEFORE `sub.next_item()` runs so `observe_purges` clears `tid` from the ring.
+        {
+            let mut st = state.store.lock().unwrap();
+            st.trash_thread(&tid, "owner", 11, 100).unwrap();
+            st.purge_thread(&tid, true, "owner", 12).unwrap();
+        }
+
+        // Publish a sentinel event on a real thread visible to `victim` so `next_item()` must drain past seq 1 first.
+        let tid2 = state
+            .store
+            .lock()
+            .unwrap()
+            .create_thread("sentinel-m-r1-1", "Sentinel", postbox_store::Store::target_any(), [], 12)
+            .unwrap()
+            .id;
+        let sentinel = state.event_journal.publish(
+            ResponseEventKind::ThreadReply {
+                thread_id: tid2,
+                message_id: "sentinel-msg".into(),
+                actor: "owner".into(),
+                actor_handle: None,
+                via: Box::from("human"),
+                body: "SENTINEL".into(),
+                message_kind: Box::from("comment"),
+                notify_peer: None,
+                delivery_id: None,
+                rerouted: false,
+            },
+            13,
+        );
+
+        let item = tokio::time::timeout(Duration::from_secs(1), sub.next_item())
+            .await
+            .expect("must not time out")
+            .expect("must receive sentinel");
+        assert_eq!(
+            item,
+            JournalStreamItem::Event(sentinel),
+            "M-R1-1: purged PeerMessage must NEVER leak to prefix-matching foreign subscriber"
         );
     }
 }
