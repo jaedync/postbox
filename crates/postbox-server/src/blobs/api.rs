@@ -14,7 +14,10 @@ use serde::Deserialize;
 use super::upload::{blob_state, peek_blob_state, ingest, put_part, Part, UploadError};
 use super::{BlobError, BlobState, BlobStore};
 use crate::artifacts_api::{err_json, map_artifact_err, publish, ApiError, PublishArtifactBody};
+use crate::federation::{AuthContext, CachedAuth, TokenScope};
 use crate::AppState;
+
+const UPLOAD_RETRY_AFTER_SECS: &str = "2";
 
 pub(crate) fn blob_store(state: &AppState) -> Result<&Arc<BlobStore>, ApiError> {
     state.blobs.as_ref().ok_or_else(|| {
@@ -42,6 +45,9 @@ fn map_upload_err(err: UploadError) -> ApiError {
             StatusCode::CONFLICT, "upload_busy", message,
             serde_json::json!({ "offset": offset, "complete": false }),
         ),
+        UploadError::TooManyUploads => coded(
+            StatusCode::SERVICE_UNAVAILABLE, "too_many_uploads", message, none,
+        ),
         UploadError::PastEnd { .. } => coded(StatusCode::BAD_REQUEST, "past_end", message, none),
         UploadError::Interrupted => coded(StatusCode::BAD_REQUEST, "interrupted", message, none),
         UploadError::Blob(BlobError::TooLarge { max, .. }) => coded(
@@ -61,6 +67,18 @@ fn map_upload_err(err: UploadError) -> ApiError {
             err_json(StatusCode::INTERNAL_SERVER_ERROR, "the hub cannot store this file; see its log")
         }
     }
+}
+
+fn map_upload_response_err(err: UploadError) -> Response {
+    let add_retry_after = matches!(err, UploadError::TooManyUploads);
+    let mut resp = map_upload_err(err).into_response();
+    if add_retry_after {
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(UPLOAD_RETRY_AFTER_SECS),
+        );
+    }
+    resp
 }
 
 fn state_json(sha256: &str, state: BlobState) -> Json<serde_json::Value> {
@@ -108,8 +126,29 @@ async fn check_blobs(
 
 async fn blob_status(
     State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
+    headers: HeaderMap,
     AxumPath(sha256): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let auth = state
+        .federation
+        .resolve_auth_with(&state.store, &headers, cached.as_ref())
+        .map_err(|status| err_json(status, "invalid or revoked token"))?;
+    match auth {
+        AuthContext::Scoped {
+            scope: TokenScope::Human | TokenScope::Agent,
+            ..
+        } => {}
+        AuthContext::Public => {
+            return Err(err_json(StatusCode::UNAUTHORIZED, "authentication required"));
+        }
+        AuthContext::Scoped { .. } => {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "blob upload status requires human or agent scope",
+            ));
+        }
+    }
     check_sha256(&sha256)?;
     let found = peek_blob_state(&state, blob_store(&state)?, &sha256).await.map_err(map_upload_err)?;
     Ok(state_json(&sha256, found))
@@ -128,9 +167,9 @@ async fn put_blob(
     Query(query): Query<PartQuery>,
     headers: HeaderMap,
     body: Body,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    check_sha256(&sha256)?;
-    let blobs = Arc::clone(blob_store(&state)?);
+) -> Result<Json<serde_json::Value>, Response> {
+    check_sha256(&sha256).map_err(IntoResponse::into_response)?;
+    let blobs = Arc::clone(blob_store(&state).map_err(IntoResponse::into_response)?);
     let part = Part {
         sha256: sha256.clone(),
         offset: query.offset,
@@ -141,7 +180,7 @@ async fn put_blob(
     put_part(state, blobs, part, body)
         .await
         .map(|done| state_json(&sha256, done))
-        .map_err(map_upload_err)
+        .map_err(map_upload_response_err)
 }
 
 #[derive(Deserialize)]
@@ -164,17 +203,23 @@ async fn drop_file(
     Query(query): Query<DropQuery>,
     headers: HeaderMap,
     body: Body,
-) -> Result<Response, ApiError> {
+) -> Result<Response, Response> {
     if filename.contains('/') {
-        return Err(err_json(StatusCode::BAD_REQUEST, "the file name must not contain \"/\""));
+        return Err(
+            err_json(StatusCode::BAD_REQUEST, "the file name must not contain \"/\"")
+                .into_response(),
+        );
     }
-    validate_path(&filename).map_err(|e| map_artifact_err(e.into()))?;
-    let blobs = Arc::clone(blob_store(&state)?);
+    validate_path(&filename)
+        .map_err(|e| map_artifact_err(e.into()).into_response())?;
+    let blobs = Arc::clone(blob_store(&state).map_err(IntoResponse::into_response)?);
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
-    let (sha256, _) = ingest(Arc::clone(&state), blobs, declared, body).await.map_err(map_upload_err)?;
+    let (sha256, _) = ingest(Arc::clone(&state), blobs, declared, body)
+        .await
+        .map_err(map_upload_response_err)?;
     let stem = filename.rsplit_once('.').map_or(filename.as_str(), |(stem, _)| stem);
     let title = non_empty(query.title).unwrap_or_else(|| {
         if stem.is_empty() { filename.clone() } else { stem.to_string() }
@@ -192,8 +237,11 @@ async fn drop_file(
         "initial_phase": "inbox",
         "private": query.private.unwrap_or(true),
     }))
-    .map_err(|e| err_json(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(publish(&state, &headers, request).await?.into_response())
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
+    Ok(publish(&state, &headers, request)
+        .await
+        .map_err(IntoResponse::into_response)?
+        .into_response())
 }
 
 /// Store a small body, for example a poster. Returns its hash and size.

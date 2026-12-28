@@ -802,12 +802,475 @@ async fn run_serve(
     if let Some(url) = loopback_url(bind_addr) {
         println!("open {url} on this machine, or the LAN address of this machine from another one");
     }
+    let bounded_listener = BoundedTcpListener::from_env(listener);
+    let app = router(state).layer(axum::middleware::from_fn(
+        |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+            if let Some(axum::extract::ConnectInfo(BoundedPeerAddr(addr))) = req
+                .extensions()
+                .get::<axum::extract::ConnectInfo<BoundedPeerAddr>>()
+                .copied()
+            {
+                req.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+            }
+            next.run(req).await
+        },
+    ));
     axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        bounded_listener,
+        app.into_make_service_with_connect_info::<BoundedPeerAddr>(),
     )
     .await?;
     Ok(())
+}
+
+const DEFAULT_MAX_HTTP_CONNECTIONS: usize = 512;
+const MAX_HTTP_CONNECTIONS_CAP: usize = 65_536;
+const MAX_HTTP_CONNECTIONS_ENV: &str = "POSTBOX_MAX_HTTP_CONNECTIONS";
+const DEFAULT_HTTP_HEADER_READ_TIMEOUT_MS: u64 = 15_000;
+const MAX_HTTP_HEADER_READ_TIMEOUT_MS: u64 = 300_000;
+const HTTP_HEADER_READ_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_HEADER_READ_TIMEOUT_MS";
+const HTTP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HTTP_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_BUSY_REJECT_TASKS: usize = 64;
+const BUSY_REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const BUSY_503_BODY: &str = "{\"error\":\"server busy; too many active connections\"}\n";
+const HTTP2_CLIENT_PREFACE_PREFIX: &[u8] = b"PRI * HTTP/2.0";
+
+fn parse_positive_usize_env(name: &str, default: usize, cap: usize) -> usize {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(cap))
+            .unwrap_or_else(|| {
+                tracing::warn!("{name} is not a positive integer; using {default}");
+                default
+            }),
+        Err(_) => default,
+    }
+}
+
+fn parse_positive_u64_env(name: &str, default: u64, cap: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(cap))
+            .unwrap_or_else(|| {
+                tracing::warn!("{name} is not a positive integer; using {default}");
+                default
+            }),
+        Err(_) => default,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoundedPeerAddr(std::net::SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, BoundedTcpListener>>
+    for BoundedPeerAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, BoundedTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
+struct BoundedTcpListener {
+    listener: tokio::net::TcpListener,
+    conn_limit: Arc<tokio::sync::Semaphore>,
+    reject_limit: Arc<tokio::sync::Semaphore>,
+    max_connections: usize,
+    header_read_timeout: Duration,
+}
+
+impl BoundedTcpListener {
+    fn from_env(listener: tokio::net::TcpListener) -> Self {
+        let max_connections = parse_positive_usize_env(
+            MAX_HTTP_CONNECTIONS_ENV,
+            DEFAULT_MAX_HTTP_CONNECTIONS,
+            MAX_HTTP_CONNECTIONS_CAP,
+        );
+        let header_timeout_ms = parse_positive_u64_env(
+            HTTP_HEADER_READ_TIMEOUT_MS_ENV,
+            DEFAULT_HTTP_HEADER_READ_TIMEOUT_MS,
+            MAX_HTTP_HEADER_READ_TIMEOUT_MS,
+        );
+        Self {
+            listener,
+            conn_limit: Arc::new(tokio::sync::Semaphore::new(max_connections)),
+            reject_limit: Arc::new(tokio::sync::Semaphore::new(MAX_BUSY_REJECT_TASKS)),
+            max_connections,
+            header_read_timeout: Duration::from_millis(header_timeout_ms),
+        }
+    }
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+async fn write_busy_503(mut stream: tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+
+    let response = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        BUSY_503_BODY.len(),
+        BUSY_503_BODY
+    );
+    let _ = tokio::time::timeout(BUSY_REJECT_WRITE_TIMEOUT, async {
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
+}
+
+impl axum::serve::Listener for BoundedTcpListener {
+    type Io = BoundedHttpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = match self.listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !is_transient_accept_error(&err) {
+                        tracing::error!(error = %err, "HTTP accept error");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            match Arc::clone(&self.conn_limit).try_acquire_owned() {
+                Ok(permit) => {
+                    let bounded = BoundedHttpStream::new(stream, permit, self.header_read_timeout);
+                    return (bounded, addr);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        %addr,
+                        max_connections = self.max_connections,
+                        "HTTP connection concurrency cap reached; rejecting with 503"
+                    );
+                    if let Ok(reject_permit) = Arc::clone(&self.reject_limit).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _reject_permit = reject_permit;
+                            write_busy_503(stream).await;
+                        });
+                    } else {
+                        drop(stream);
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+/// Closed lifecycle enum for per-connection HTTP/1 header-read and keep-alive timeout tracking.
+enum HttpConnPhase {
+    ReadingHeaders {
+        deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        tail: [u8; 3],
+        tail_len: usize,
+        header_bytes: usize,
+        prefix: [u8; 14],
+        prefix_len: usize,
+    },
+    ActiveRequest {
+        resp_head: Vec<u8>,
+    },
+    Streaming,
+    AfterResponse {
+        idle_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    },
+}
+
+struct BoundedHttpStream {
+    inner: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    header_read_timeout: Duration,
+    phase: HttpConnPhase,
+}
+
+impl BoundedHttpStream {
+    fn new(
+        inner: tokio::net::TcpStream,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        header_read_timeout: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            _permit: permit,
+            header_read_timeout,
+            phase: Self::reading_headers_phase(header_read_timeout),
+        }
+    }
+
+    fn reading_headers_phase(timeout: Duration) -> HttpConnPhase {
+        HttpConnPhase::ReadingHeaders {
+            deadline: Box::pin(tokio::time::sleep(timeout)),
+            tail: [0; 3],
+            tail_len: 0,
+            header_bytes: 0,
+            prefix: [0; 14],
+            prefix_len: 0,
+        }
+    }
+
+    fn process_header_bytes(
+        &mut self,
+        newly_read: &[u8],
+        cx: &mut std::task::Context<'_>,
+    ) -> std::io::Result<()> {
+        let HttpConnPhase::ReadingHeaders {
+            deadline,
+            tail,
+            tail_len,
+            header_bytes,
+            prefix,
+            prefix_len,
+        } = &mut self.phase
+        else {
+            return Ok(());
+        };
+
+        if *prefix_len < prefix.len() {
+            let take = (prefix.len() - *prefix_len).min(newly_read.len());
+            prefix[*prefix_len..*prefix_len + take].copy_from_slice(&newly_read[..take]);
+            *prefix_len += take;
+            if *prefix_len == HTTP2_CLIENT_PREFACE_PREFIX.len()
+                && &prefix[..HTTP2_CLIENT_PREFACE_PREFIX.len()] == HTTP2_CLIENT_PREFACE_PREFIX
+            {
+                self.phase = HttpConnPhase::Streaming;
+                return Ok(());
+            }
+        }
+
+        if contains_http_header_end(&tail[..*tail_len], newly_read) {
+            self.phase = HttpConnPhase::ActiveRequest {
+                resp_head: Vec::new(),
+            };
+            return Ok(());
+        }
+
+        *header_bytes = header_bytes.saturating_add(newly_read.len());
+        if *header_bytes > MAX_HTTP_HEADER_BLOCK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP request header block exceeds limit",
+            ));
+        }
+        update_tail(tail, tail_len, newly_read);
+        if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP header read timeout",
+            ));
+        }
+        Ok(())
+    }
+
+    fn observe_written(&mut self, written: &[u8]) {
+        match &mut self.phase {
+            HttpConnPhase::ActiveRequest { resp_head } => {
+                const MAX_RESP_HEAD_INSPECT: usize = 2048;
+                if resp_head.len() < MAX_RESP_HEAD_INSPECT {
+                    let take = (MAX_RESP_HEAD_INSPECT - resp_head.len()).min(written.len());
+                    resp_head.extend_from_slice(&written[..take]);
+                }
+                loop {
+                    let Some(end) = find_crlf_crlf(resp_head) else {
+                        if resp_head.len() >= MAX_RESP_HEAD_INSPECT {
+                            self.phase = HttpConnPhase::AfterResponse {
+                                idle_deadline: Box::pin(tokio::time::sleep(
+                                    HTTP_KEEPALIVE_IDLE_TIMEOUT,
+                                )),
+                            };
+                        }
+                        break;
+                    };
+                    let head = &resp_head[..end];
+                    if head.starts_with(b"HTTP/1.1 100 ") || head.starts_with(b"HTTP/1.0 100 ") {
+                        // Interim 100-Continue response; keep reading the request body.
+                        resp_head.drain(..end);
+                        continue;
+                    }
+                    if head.starts_with(b"HTTP/1.1 101 ")
+                        || contains_ascii_case_insensitive(head, b"text/event-stream")
+                    {
+                        self.phase = HttpConnPhase::Streaming;
+                    } else {
+                        self.phase = HttpConnPhase::AfterResponse {
+                            idle_deadline: Box::pin(tokio::time::sleep(
+                                HTTP_KEEPALIVE_IDLE_TIMEOUT,
+                            )),
+                        };
+                    }
+                    break;
+                }
+            }
+            HttpConnPhase::AfterResponse { idle_deadline } => {
+                idle_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + HTTP_KEEPALIVE_IDLE_TIMEOUT);
+            }
+            HttpConnPhase::ReadingHeaders { .. } | HttpConnPhase::Streaming => {}
+        }
+    }
+}
+
+fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn contains_http_header_end(tail: &[u8], chunk: &[u8]) -> bool {
+    if chunk.windows(4).any(|w| w == b"\r\n\r\n") || chunk.windows(2).any(|w| w == b"\n\n") {
+        return true;
+    }
+    if tail.is_empty() || chunk.is_empty() {
+        return false;
+    }
+    let mut joined = [0u8; 6];
+    let t_len = tail.len().min(3);
+    let c_len = chunk.len().min(3);
+    joined[..t_len].copy_from_slice(&tail[tail.len() - t_len..]);
+    joined[t_len..t_len + c_len].copy_from_slice(&chunk[..c_len]);
+    let slice = &joined[..t_len + c_len];
+    slice.windows(4).any(|w| w == b"\r\n\r\n") || slice.windows(2).any(|w| w == b"\n\n")
+}
+
+fn update_tail(tail: &mut [u8; 3], tail_len: &mut usize, chunk: &[u8]) {
+    if chunk.len() >= 3 {
+        tail.copy_from_slice(&chunk[chunk.len() - 3..]);
+        *tail_len = 3;
+    } else if !chunk.is_empty() {
+        let mut combined = [0u8; 6];
+        combined[..*tail_len].copy_from_slice(&tail[..*tail_len]);
+        combined[*tail_len..*tail_len + chunk.len()].copy_from_slice(chunk);
+        let total = *tail_len + chunk.len();
+        let keep = total.min(3);
+        tail[..keep].copy_from_slice(&combined[total - keep..total]);
+        *tail_len = keep;
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+impl tokio::io::AsyncRead for BoundedHttpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before_len = buf.filled().len();
+        match std::pin::Pin::new(&mut this.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let newly_read = &buf.filled()[before_len..];
+                if newly_read.is_empty() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                match &mut this.phase {
+                    HttpConnPhase::ReadingHeaders { .. } => {
+                        if let Err(err) = this.process_header_bytes(newly_read, cx) {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                    }
+                    HttpConnPhase::AfterResponse { .. } => {
+                        this.phase = Self::reading_headers_phase(this.header_read_timeout);
+                        if let Err(err) = this.process_header_bytes(newly_read, cx) {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                    }
+                    HttpConnPhase::ActiveRequest { .. } | HttpConnPhase::Streaming => {}
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Pending => match &mut this.phase {
+                HttpConnPhase::ReadingHeaders { deadline, .. } => {
+                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                        std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP header read timeout",
+                        )))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+                HttpConnPhase::AfterResponse { idle_deadline } => {
+                    if std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready() {
+                        std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP keep-alive idle timeout",
+                        )))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+                HttpConnPhase::ActiveRequest { .. } | HttpConnPhase::Streaming => {
+                    std::task::Poll::Pending
+                }
+            },
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedHttpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.observe_written(&buf[..n]);
+                }
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 /// A server on all interfaces has no address that a browser can open, such as `http://0.0.0.0:7740`.
@@ -1140,6 +1603,15 @@ async fn run_thread_cmd(
     Ok(())
 }
 
+fn is_safe_watch_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 async fn run_ask_human(
     server: &str,
     bearer: Option<&str>,
@@ -1151,23 +1623,40 @@ async fn run_ask_human(
     let raw_form = std::fs::read_to_string(form_path)?;
     let form_json: serde_json::Value =
         serde_json::from_str(&raw_form).map_err(|e| format!("invalid JSON form file: {e}"))?;
+    if !form_json.is_object() {
+        return Err("invalid JSON form file: top-level value must be a JSON object".into());
+    }
 
     let thread_slug = slug.unwrap_or_else(|| slugify(title));
-    let created = api_json(
+    // Publish the interactive `kind: "form"` artifact with atomic server-side thread creation
+    // so invalid form schemas or scanner refusals never leave orphan threads behind.
+    let published = api_json(
         "POST",
         server,
-        "/api/threads",
+        "/api/artifacts",
         bearer,
         Some(serde_json::json!({
-            "slug": thread_slug,
             "title": title,
+            "slug": thread_slug,
+            "kind": "form",
+            "payload": form_json,
+            "create_thread": true,
+            "thread_slug": thread_slug,
+            "private": true,
         })),
     )
     .await?;
-    let tid = created["id"]
+    let artifact_id = published["artifact"]["id"]
+        .as_str()
+        .ok_or("server omitted artifact id")?
+        .to_string();
+    let tid = published["artifact"]["thread_id"]
         .as_str()
         .ok_or("server omitted thread id")?
         .to_string();
+    let event_seq = published["event_seq"]
+        .as_u64()
+        .ok_or("server omitted event_seq")?;
 
     if let Some(summary_body) = body {
         let msg_path = format!("/api/threads/{}/messages", url_encode(&tid));
@@ -1180,19 +1669,6 @@ async fn run_ask_human(
         )
         .await?;
     }
-
-    let msg_path = format!("/api/threads/{}/messages", url_encode(&tid));
-    let _ = api_json(
-        "POST",
-        server,
-        &msg_path,
-        bearer,
-        Some(serde_json::json!({
-            "kind": "form",
-            "body": serde_json::to_string(&form_json)?,
-        })),
-    )
-    .await?;
 
     let cmd_path = format!("/api/threads/{}/command", url_encode(&tid));
     let _ = api_json(
@@ -1212,18 +1688,52 @@ async fn run_ask_human(
     )
     .await?;
 
-    print_json(&serde_json::json!({
+    let web_ui_url = format!("{}/a/{}", server.trim_end_matches('/'), url_encode(&artifact_id));
+    let safe_peer_flag = std::env::var("POSTBOX_PEER")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-')
+                })
+        })
+        .map(|p| format!(" --as-peer {p}"))
+        .unwrap_or_default();
+    let watch_command = if is_safe_watch_id(&artifact_id) {
+        Some(format!(
+            "postbox watch --artifact {artifact_id} --since {event_seq}{safe_peer_flag} --once"
+        ))
+    } else if is_safe_watch_id(&tid) {
+        Some(format!(
+            "postbox watch --thread {tid} --since {event_seq}{safe_peer_flag} --once"
+        ))
+    } else {
+        None
+    };
+
+    let mut out = serde_json::json!({
         "thread_id": tid,
+        "artifact_id": artifact_id,
         "slug": thread_slug,
         "title": title,
+        "event_seq": event_seq,
+        "thread_gate": "pending_human_approval",
+        "web_ui_url": web_ui_url,
         "state": asked["next"]["state"],
-    }))?;
+    });
+    if let Some(cmd) = watch_command {
+        out["watch_command"] = serde_json::json!(cmd);
+    }
+    print_json(&out)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::loopback_url;
+    use super::{
+        BUSY_503_BODY, contains_http_header_end, is_safe_watch_id, loopback_url, update_tail,
+    };
 
     #[test]
     fn only_a_server_on_all_interfaces_needs_another_address() {
@@ -1232,5 +1742,20 @@ mod tests {
         assert_eq!(url("[::]:7741").as_deref(), Some("http://127.0.0.1:7741"));
         assert_eq!(url("127.0.0.1:7740"), None);
         assert_eq!(url("192.168.1.10:7740"), None);
+    }
+
+    #[test]
+    fn http_header_end_detects_split_crlf_boundaries() {
+        let mut tail = [0u8; 3];
+        let mut tail_len = 0usize;
+        for chunk in [b"GET / HTTP/1.1\r\nHost: x\r".as_slice(), b"\n\r".as_slice()] {
+            assert!(!contains_http_header_end(&tail[..tail_len], chunk));
+            update_tail(&mut tail, &mut tail_len, chunk);
+        }
+        assert!(contains_http_header_end(&tail[..tail_len], b"\n"));
+        assert!(contains_http_header_end(b"", b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!BUSY_503_BODY.is_empty());
+        assert!(is_safe_watch_id("art-01_ABC"));
+        assert!(!is_safe_watch_id("../bad"));
     }
 }

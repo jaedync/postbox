@@ -1817,12 +1817,8 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StoreError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Err(StoreError::InvalidSearchQuery(
-                "query must not be empty".into(),
-            ));
-        }
+        let trimmed = validate_fts5_search_query(query)?;
+        let lim = limit.clamp(1, 100) as i64;
         // Allocate the first slots across topics. FTS5 needs a live MATCH cursor
         // for snippet(), so only generate snippets for the selected rows.
         let mut stmt = self.conn.prepare_cached(
@@ -1840,7 +1836,7 @@ impl Store {
              WHERE fts_search MATCH ?1 ORDER BY ranked.turn, ranked.hit DESC",
         )?;
         let rows = stmt
-            .query_map(params![trimmed, limit as i64], |r| {
+            .query_map(params![trimmed, lim], |r| {
                 Ok(SearchHit {
                     thread_id: r.get(0)?,
                     title: r.get(1)?,
@@ -1979,6 +1975,163 @@ impl Store {
         self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
         Ok(())
     }
+}
+
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+pub const MAX_SEARCH_QUERY_TOKENS: usize = 16;
+const MAX_SEARCH_WILDCARDS: usize = 4;
+const MAX_SEARCH_PAREN_DEPTH: i32 = 4;
+
+/// Quote-aware FTS5 syntax and resource-bound validator for `Store::search` and `GET /api/search`.
+/// Enforces byte length, token count, wildcard limits, operator placement, balanced delimiters,
+/// and `title`/`body` column prefixes outside quoted phrases.
+pub fn validate_fts5_search_query(query: &str) -> Result<&str, StoreError> {
+    #[derive(Clone)]
+    struct FtsToken {
+        text: String,
+        quoted: bool,
+    }
+
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(StoreError::InvalidSearchQuery(format!(
+            "search query must be 1..={MAX_SEARCH_QUERY_BYTES} bytes"
+        )));
+    }
+
+    let mut tokens: Vec<FtsToken> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut paren_depth: i32 = 0;
+
+    for ch in trimmed.chars() {
+        if in_quotes {
+            cur.push(ch);
+            if ch == '"' {
+                in_quotes = false;
+                tokens.push(FtsToken {
+                    text: std::mem::take(&mut cur),
+                    quoted: true,
+                });
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                if !cur.is_empty() {
+                    tokens.push(FtsToken {
+                        text: std::mem::take(&mut cur),
+                        quoted: false,
+                    });
+                }
+                in_quotes = true;
+                cur.push('"');
+            }
+            '(' => {
+                paren_depth += 1;
+                if paren_depth > MAX_SEARCH_PAREN_DEPTH {
+                    return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+                }
+                if !cur.is_empty() {
+                    tokens.push(FtsToken {
+                        text: std::mem::take(&mut cur),
+                        quoted: false,
+                    });
+                }
+            }
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+                }
+                if !cur.is_empty() {
+                    tokens.push(FtsToken {
+                        text: std::mem::take(&mut cur),
+                        quoted: false,
+                    });
+                }
+            }
+            '{' | '}' => {
+                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(FtsToken {
+                        text: std::mem::take(&mut cur),
+                        quoted: false,
+                    });
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    if in_quotes || paren_depth != 0 {
+        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+    }
+    if !cur.is_empty() {
+        tokens.push(FtsToken {
+            text: cur,
+            quoted: false,
+        });
+    }
+    if tokens.is_empty() {
+        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+    }
+    if tokens.len() > MAX_SEARCH_QUERY_TOKENS {
+        return Err(StoreError::InvalidSearchQuery(format!(
+            "search query may contain at most {MAX_SEARCH_QUERY_TOKENS} terms"
+        )));
+    }
+
+    let is_op = |t: &FtsToken| !t.quoted && matches!(t.text.as_str(), "AND" | "OR" | "NOT");
+    if tokens.first().is_some_and(is_op) || tokens.last().is_some_and(is_op) {
+        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+    }
+    if tokens.windows(2).any(|w| is_op(&w[0]) && is_op(&w[1])) {
+        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+    }
+
+    let mut wildcard_count: usize = 0;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.quoted {
+            if tok.text == "\"\"" {
+                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+            }
+            continue;
+        }
+        if tok.text == "NEAR" || tok.text.starts_with("NEAR/") {
+            return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+        }
+        let body_part = if let Some((col, rest)) = tok.text.split_once(':') {
+            if !matches!(col, "title" | "body") || rest.contains(':') {
+                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+            }
+            if rest.is_empty() {
+                // Allow `title:"quoted phrase"` where the quoted phrase is the immediately following token.
+                if tokens.get(idx + 1).is_some_and(|next| next.quoted) {
+                    continue;
+                }
+                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+            }
+            rest
+        } else {
+            tok.text.as_str()
+        };
+        if body_part == "*" || body_part.starts_with('*') || body_part.contains("**") {
+            return Err(StoreError::InvalidSearchQuery(
+                "leading or bare wildcard queries are not allowed".into(),
+            ));
+        }
+        if body_part.contains('*') {
+            wildcard_count += 1;
+            if wildcard_count > MAX_SEARCH_WILDCARDS {
+                return Err(StoreError::InvalidSearchQuery(format!(
+                    "search query may contain at most {MAX_SEARCH_WILDCARDS} wildcards"
+                )));
+            }
+        }
+    }
+    Ok(trimmed)
 }
 
 #[cfg(test)]
