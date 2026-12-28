@@ -3673,3 +3673,83 @@ async fn r2_h1_leading_empty_lines_timeout_and_keepalive_head_framing() {
     let _ = daemon.kill().await;
     let _ = daemon.wait().await;
 }
+
+#[tokio::test]
+async fn q1_cli_never_sends_saved_token_to_different_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-q1-token-binding");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let received_bg = std::sync::Arc::clone(&received_auth);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                received_bg.lock().unwrap().push(req);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await;
+        }
+    });
+
+    std::fs::write(
+        dir.path().join("credentials.json"),
+        serde_json::json!({
+            "server": "http://hub-a.example",
+            "token": "TOKEN-OF-HUB-A",
+            "scope": "human",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Explicit `--server` for a different hub must never send hub A's saved token.
+    let out_approve = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--server",
+            &format!("http://{addr}"),
+            "approve",
+            "ABCD-1234",
+            "--yes",
+        ])
+        .env_remove("POSTBOX_SERVER")
+        .env_remove("POSTBOX_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(!out_approve.status.success());
+
+    // 2. `POSTBOX_SERVER` for a different hub on another route (threads) must also omit hub A's token.
+    let out_threads = tokio::process::Command::new(bin)
+        .args(["--data-dir", dir.path().to_str().unwrap(), "threads"])
+        .env("POSTBOX_SERVER", format!("http://{addr}"))
+        .env_remove("POSTBOX_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(!out_threads.status.success());
+
+    srv.abort();
+    let reqs = received_auth.lock().unwrap();
+    assert!(
+        !reqs.is_empty(),
+        "expected unauthenticated threads request to reach server B"
+    );
+    for req in reqs.iter() {
+        assert!(
+            !req.contains("TOKEN-OF-HUB-A"),
+            "saved token for hub A leaked to server B:\n{req}"
+        );
+    }
+}

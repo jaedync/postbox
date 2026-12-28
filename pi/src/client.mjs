@@ -147,6 +147,31 @@ export class PostboxRpcError extends Error {
 }
 
 /**
+ * Return true when two server URLs refer to the same origin and path after
+ * scheme, host, default-port, and trailing-slash normalization.
+ * @param {unknown} a
+ * @param {unknown} b
+ */
+export function serversMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const norm = (raw) => {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+      const pathname = parsed.pathname.replace(/\/+$/, "");
+      return `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${port}${pathname}`;
+    } catch {
+      return null;
+    }
+  };
+  const na = norm(a);
+  const nb = norm(b);
+  if (na !== null && nb !== null) return na === nb;
+  return a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+}
+
+/**
  * Return true when `baseUrl` points to a non-loopback or HTTPS remote Postbox hub.
  * @param {string} baseUrl
  */
@@ -516,11 +541,13 @@ export function resolveClientConfig(options = {}, runtime = {}) {
   const optBaseUrl = nonEmptyTrimmed(options.baseUrl);
   const envBaseUrl = nonEmptyTrimmed(env.POSTBOX_URL) ?? nonEmptyTrimmed(env.POSTBOX_SERVER);
 
+  const explicitServer = optBaseUrl ?? envBaseUrl ?? null;
+
   const hasExplicitToken = options.token !== undefined;
   const optToken = options.token === null ? null : nonEmptyTrimmed(options.token);
   const envToken = nonEmptyTrimmed(env.POSTBOX_TOKEN);
 
-  const needsCreds = (!optBaseUrl && !envBaseUrl) || (!hasExplicitToken && !envToken);
+  const needsCreds = !explicitServer || (!hasExplicitToken && !envToken);
   const saved =
     needsCreds && options.credentialsPath !== null
       ? loadSavedCredentials({
@@ -531,8 +558,12 @@ export function resolveClientConfig(options = {}, runtime = {}) {
         })
       : null;
 
-  const baseUrl = (optBaseUrl ?? envBaseUrl ?? saved?.server ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
-  const token = hasExplicitToken ? optToken : (envToken ?? saved?.token ?? null);
+  const baseUrl = (explicitServer ?? saved?.server ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const savedTokenMatches =
+    Boolean(saved?.token) &&
+    (!explicitServer || (Boolean(saved?.server) && serversMatch(saved.server, baseUrl)));
+  const token = hasExplicitToken ? optToken : (envToken ?? (savedTokenMatches ? saved.token : null));
+  const usedSavedCredentials = !explicitServer || (!hasExplicitToken && !envToken && savedTokenMatches);
   const socketPath =
     options.socketPath === null
       ? null
@@ -580,7 +611,7 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     model,
     harness,
     transport,
-    credentialsPath: saved?.path ?? null,
+    credentialsPath: usedSavedCredentials ? (saved?.path ?? null) : null,
   });
 }
 

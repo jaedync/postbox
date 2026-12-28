@@ -14,9 +14,11 @@ import {
   detectModel,
   ensurePostboxConnection,
   httpJsonRequest,
+  serversMatch,
   stopManagedDaemon,
   transitionDaemonState,
 } from "../mcp/daemon.mjs";
+import { resolveConfiguredTarget } from "../hooks/session-hook.mjs";
 import {
   backoffDelayMs,
   createMcpRequestHandler,
@@ -2865,4 +2867,66 @@ test("L3: MCP publish_files rejects symlink swap between walk/hash and chunk upl
     (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link/i.test(err.message),
   );
   assert.equal(putBodies.length, 0, "symlink target bytes must never reach the hub");
+});
+
+test("Q1: MCP daemon and Claude Code session hook keep saved token bound to its saved server", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-q1-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(dataDir, "credentials.json"),
+    JSON.stringify({ server: "https://hub-a.example/", token: "TOKEN-OF-HUB-A", scope: "agent" }),
+    { mode: 0o600 },
+  );
+
+  assert.equal(serversMatch("https://hub-a.example", "https://HUB-A.EXAMPLE:443/"), true);
+  assert.equal(serversMatch("https://hub-a.example", "http://hub-a.example"), false);
+  assert.equal(serversMatch("http://127.0.0.1:7740", "http://127.0.0.1:18090"), false);
+
+  // Explicit POSTBOX_SERVER for hub B must NOT inherit hub A's saved token.
+  const connOther = await ensurePostboxConnection({
+    env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://hub-b.example" },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(connOther.serverUrl, "https://hub-b.example");
+  assert.equal(connOther.token, null);
+
+  // Normalized matching POSTBOX_SERVER for hub A inherits hub A's saved token.
+  const connSame = await ensurePostboxConnection({
+    env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://HUB-A.EXAMPLE:443/" },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(connSame.serverUrl, "https://HUB-A.EXAMPLE:443");
+  assert.equal(connSame.token, "TOKEN-OF-HUB-A");
+
+  // Explicit POSTBOX_TOKEN always applies to hub B.
+  const connExplicit = await ensurePostboxConnection({
+    env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://hub-b.example", POSTBOX_TOKEN: "TOKEN-OF-HUB-B" },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(connExplicit.token, "TOKEN-OF-HUB-B");
+
+  // Session hook follows the exact same server-binding rule.
+  const hookOther = resolveConfiguredTarget(
+    { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://hub-b.example" },
+    { homedir: root },
+  );
+  assert.equal(hookOther.serverUrl, "https://hub-b.example");
+  assert.equal(hookOther.token, null);
+
+  const hookSame = resolveConfiguredTarget(
+    { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://HUB-A.EXAMPLE:443/" },
+    { homedir: root },
+  );
+  assert.equal(hookSame.token, "TOKEN-OF-HUB-A");
+
+  const hookSaved = resolveConfiguredTarget({ XDG_DATA_HOME: xdgDir }, { homedir: root });
+  assert.equal(hookSaved.serverUrl, "https://hub-a.example");
+  assert.equal(hookSaved.token, "TOKEN-OF-HUB-A");
 });

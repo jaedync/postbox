@@ -140,6 +140,31 @@ function nonEmpty(val) {
 }
 
 /**
+ * Return true when two server URLs refer to the same origin and path after
+ * scheme, host, default-port, and trailing-slash normalization.
+ * @param {unknown} a
+ * @param {unknown} b
+ */
+export function serversMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const norm = (raw) => {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+      const pathname = parsed.pathname.replace(/\/+$/, "");
+      return `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${port}${pathname}`;
+    } catch {
+      return null;
+    }
+  };
+  const na = norm(a);
+  const nb = norm(b);
+  if (na !== null && nb !== null) return na === nb;
+  return a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+}
+
+/**
  * Return true if `urlStr` points to a remote (HTTPS or non-loopback) Postbox hub.
  * @param {string} urlStr
  */
@@ -1084,7 +1109,7 @@ export async function ensurePostboxConnection(options = {}) {
     let token = explicitToken;
     if (!token) {
       const saved = loadSavedCredentials({ env, homedir, onWarning });
-      if (saved?.token) {
+      if (saved?.token && saved.server && serversMatch(saved.server, serverUrl)) {
         token = saved.token;
       }
     }

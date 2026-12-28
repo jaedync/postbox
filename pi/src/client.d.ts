@@ -161,6 +161,7 @@ export class PostboxRpcError extends Error {
   constructor(code: string, message: string, cycle?: string[] | null);
 }
 
+export function serversMatch(a: unknown, b: unknown): boolean;
 export function isRemoteBaseUrl(baseUrl: string): boolean;
 
 export class PostboxHttpError extends Error {

@@ -18,7 +18,7 @@ use postbox_store::Store;
 use crate::client::{
     api_json, enforce_private_open_sqlite_permissions, enforce_private_sqlite_permissions,
     ensure_private_dir, load_credentials, load_credentials_file, precreate_private_file,
-    SavedCredentials, DEFAULT_SERVER_URL,
+    servers_match, SavedCredentials, DEFAULT_SERVER_URL,
 };
 
 /// Upper bound for `--password-stdin` reads so an unbounded stream cannot exhaust memory.
@@ -96,22 +96,6 @@ fn is_human_creds(creds: &SavedCredentials) -> bool {
             .scope
             .as_deref()
             .is_none_or(|scope| scope.eq_ignore_ascii_case("human"))
-}
-
-/// Compare two server URLs after scheme/host/default-port/trailing-slash normalization.
-fn servers_match(a: &str, b: &str) -> bool {
-    let norm = |raw: &str| -> Option<(String, String, Option<u16>, String)> {
-        let parsed = reqwest::Url::parse(raw.trim()).ok()?;
-        let scheme = parsed.scheme().to_ascii_lowercase();
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        let port = parsed.port_or_known_default();
-        let path = parsed.path().trim_end_matches('/').to_string();
-        Some((scheme, host, port, path))
-    };
-    match (norm(a), norm(b)) {
-        (Some(na), Some(nb)) => na == nb,
-        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
-    }
 }
 
 /// Resolve the server URL and bearer token for human-only password commands.

@@ -22,8 +22,8 @@ use postbox_store::Store;
 
 use crate::client::{
     api_json, enforce_private_open_sqlite_permissions, enforce_private_sqlite_permissions,
-    ensure_private_dir, parse_duration_secs, precreate_private_file, resolve_server,
-    resolve_token, save_credentials, url_encode,
+    ensure_private_dir, parse_duration_secs, precreate_private_file, resolve_server_and_token,
+    save_credentials, url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
 use crate::password::{PasswordCmd, run_password_cmd};
@@ -413,8 +413,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_data_dir = cli.data_dir.is_some();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     let sock_path = data_dir.join("local.sock");
-    let server_url = resolve_server(cli.server.as_deref(), &data_dir);
-    let bearer = resolve_token(cli.token.as_deref(), &data_dir);
+    let (server_url, bearer) =
+        resolve_server_and_token(cli.server.as_deref(), cli.token.as_deref(), &data_dir);
 
     match cli.cmd {
         Cmd::Serve {
@@ -1907,9 +1907,12 @@ async fn run_approve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
 
+    let bearer = bearer.ok_or(
+        "human bearer token required for approve; pass --token, set POSTBOX_TOKEN, or save matching credentials",
+    )?;
     let normalized = user_code.trim().to_ascii_uppercase();
     let pending_path = format!("/api/auth/device/pending/{}", url_encode(&normalized));
-    let pending = api_json("GET", server, &pending_path, bearer, None).await?;
+    let pending = api_json("GET", server, &pending_path, Some(bearer), None).await?;
 
     let requested_scope = pending["requested_scope"].as_str().unwrap_or("agent");
     let granted_scope = scope
@@ -1940,7 +1943,7 @@ async fn run_approve(
     if let Some(pid) = principal {
         payload["principal_id"] = serde_json::json!(pid);
     }
-    let out = api_json("POST", server, "/api/auth/device/approve", bearer, Some(payload)).await?;
+    let out = api_json("POST", server, "/api/auth/device/approve", Some(bearer), Some(payload)).await?;
     print_json(&out)?;
     Ok(())
 }

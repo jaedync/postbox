@@ -3,7 +3,10 @@
  * Non-blocking Claude Code SessionStart / Stop hook for Postbox.
  * Never spawns a daemon, never blocks session lifecycle, and never logs credentials.
  */
-import { checkHealthz, httpJsonRequest, loadSavedCredentials } from "../mcp/daemon.mjs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { checkHealthz, httpJsonRequest, loadSavedCredentials, serversMatch } from "../mcp/daemon.mjs";
 
 const EVENT = process.argv[2] ?? "session-start";
 
@@ -14,12 +17,14 @@ function formatSanitizedError(err) {
   return "unexpected_error";
 }
 
-function resolveConfiguredTarget() {
-  const envUrl = (process.env.POSTBOX_URL || process.env.POSTBOX_SERVER || "").trim();
-  const envToken = (process.env.POSTBOX_TOKEN || "").trim();
-  const saved = loadSavedCredentials({ onWarning: () => {} });
+export function resolveConfiguredTarget(env = process.env, opts = {}) {
+  const envUrl = (env.POSTBOX_URL || env.POSTBOX_SERVER || "").trim();
+  const envToken = (env.POSTBOX_TOKEN || "").trim();
+  const saved = loadSavedCredentials({ env, homedir: opts.homedir, onWarning: () => {} });
   const serverUrl = (envUrl || saved?.server || "http://127.0.0.1:7740").replace(/\/+$/, "");
-  const token = envToken || saved?.token || null;
+  const savedMatches =
+    Boolean(saved?.token) && (!envUrl || (Boolean(saved?.server) && serversMatch(saved.server, serverUrl)));
+  const token = envToken || (savedMatches ? saved.token : null);
   const mode = envUrl ? "remote" : saved?.server ? "configured" : "local-default";
   return { serverUrl, token, mode };
 }
@@ -79,10 +84,16 @@ async function main() {
   }
 }
 
-main()
-  .catch((err) => {
-    process.stderr.write(`[postbox-hook] ${EVENT} hook failed: ${formatSanitizedError(err)}\n`);
-  })
-  .finally(() => {
-    process.exit(0);
-  });
+const isEntrypoint =
+  typeof process.argv[1] === "string" &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  main()
+    .catch((err) => {
+      process.stderr.write(`[postbox-hook] ${EVENT} hook failed: ${formatSanitizedError(err)}\n`);
+    })
+    .finally(() => {
+      process.exit(0);
+    });
+}

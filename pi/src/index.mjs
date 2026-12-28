@@ -55,6 +55,7 @@ export {
   sanitizeDisplayName,
   sanitizeHarnessName,
   sanitizeModelName,
+  serversMatch,
   transitionReplySubscription,
 } from "./client.mjs";
 export {
