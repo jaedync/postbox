@@ -11,9 +11,9 @@ The code avoids loose booleans and untyped string flags.
 | Lifecycle | Enum | Transition Function | Location |
 |---|---|---|---|
 | Thread state | `ThreadState` | `postbox_core::apply` | `crates/postbox-core/src/machine.rs` |
-| Device login | `DeviceAuthState` | `transition_device_auth` | `crates/postbox-server/src/federation.rs` |
-| Token lifecycle | `TokenStatus` | `transition_token` | `crates/postbox-server/src/federation.rs` |
-| Peer presence | `PeerStatus` | `transition_peer_status` | `crates/postbox-server/src/federation.rs` |
+| Device login | `DeviceAuthState` | `transition_device_auth` | `crates/postbox-server/src/federation/types.rs` |
+| Token lifecycle | `TokenStatus` | `transition_token` | `crates/postbox-server/src/federation/types.rs` |
+| Peer presence | `PeerStatus` | `transition_peer_status` | `crates/postbox-server/src/federation/types.rs` |
 
 ## Formal Verification
 
@@ -61,7 +61,7 @@ The live stream reports a gap when the cursor predates the retained window. See 
 The bytes of artifact files are in `<data-dir>/blobs/<first two characters>/<sha256>`, not in SQLite. SQLite holds the paths, sizes and types of each revision.
 
 1. **Upload:** parts go to `blobs/tmp`. The hub hashes the complete file, then moves it to its final name. One lock for each hash orders uploads and deletions.
-2. **Publish:** the hub checks the paths, scans the start of each file for secrets and stores the list in one transaction.
+2. **Publish:** the hub checks the paths and stores the file list in one transaction. It scans each complete file in 2 MiB chunks with 4 KiB overlap.
 3. **Serve:** the hub reads a file in parts of 128 KiB, so memory use does not depend on the file size.
 4. **Collect:** a pass each day, and one after a purge, deletes files that no revision uses. A file stays for at least 24 hours after its last upload or publish.
 
@@ -71,20 +71,22 @@ Without this file the hub makes a new key, and old links end.
 Pages of agents are untrusted. Each answer below `/a/{link}/` has a Content Security Policy with `sandbox` and without `allow-same-origin`.
 The page gets an opaque origin: it cannot use the session of the reader, call the API or read another artifact.
 Only the hub can put a page in a frame. A page cannot frame another page of its own artifact, because browsers do not match an opaque origin with `frame-ancestors`.
-A PDF has the same policy without `sandbox`, because Chromium does not start its PDF reader in a sandboxed document.
-When a PDF opens in a tab, the hub sends the reader to `/viewer/pdf.html`, which has a sandbox.
+Every `application/pdf` response sends a strict `sandbox; default-src 'none'; base-uri 'none'; form-action 'none'` CSP.
+When a browser opens a PDF in a document, iframe, object, embed, or HTML-accepting navigation, the hub redirects with HTTP `303` to `/viewer/pdf.html`.
+`/viewer/pdf.html` fetches the raw PDF bytes inside its own sandbox.
 
 ## Trust Boundaries and Scoped Tokens
 
 The server stamps `Principal` from the authenticated bearer token on every request.
 Clients cannot forge `via: human` in a request body.
 
-Tokens are hashed with SHA-256 before storage and use four closed scopes:
+Tokens are hashed with SHA-256 before storage and use five closed scopes:
 
-- `human`: full access, including approval gates, device-code approval, and token lifecycle management.
-- `agent`: creates threads, claims leases, posts messages, and relays peer or federation messages; cannot approve human gates or mint tokens.
+- `human`: full access, including approval gates, remote peer endpoints, device-code approval, and token lifecycle management.
+- `agent`: creates threads, claims leases, posts messages, and relays peers via `/api/peers/*`; cannot approve human gates, mint tokens, or call `/api/federation/forward`.
 - `read`: reads threads, search results, peers, and SSE streams; rejected with HTTP `403` on writes.
-- `keep`: reads resources and keeps or pins items; rejected with HTTP `403` on all other writes.
+- `keep`: reads resources and calls `POST /api/threads/{id}/keep`; rejected with HTTP `403` on all other writes.
+- `relay`: machine-bound scope for `POST /api/federation/forward`; cannot impersonate local peers or other machines.
 
 Revoked tokens fail immediately with HTTP `401` on all API routes.
 
@@ -94,3 +96,11 @@ Peers register with canonical `name@machine` addresses and heartbeat timestamps.
 When a peer calls `POST /api/peers/send` or `POST /api/peers/ask` for a remote peer, the local daemon forwards an authenticated envelope to the remote daemon's `POST /api/federation/forward` endpoint.
 Replies follow the correlation ID back to the waiting caller or time out with HTTP `504`.
 Durable thread handoffs create a persisted `WaitingAgent` thread on the target daemon and emit a live SSE event.
+
+## See Also
+
+- [Documentation Index](README.md)
+- [API Reference](API.md)
+- [Auth and Delivery Formal Model](../formal/auth-toctou/README.md)
+- [Thread Engine Formal Model](../formal/thread-engine/README.md)
+- [Project Overview](../README.md)

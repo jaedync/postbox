@@ -52,3 +52,8 @@ To remove the photo, use `DELETE /api/me/photo` with the same authorization and 
 - Writes need human or agent scope. Cookie requests also need same-origin proof. `X-Postbox-Photo-For: human:owner` is an optional identity check, not a selector.
 - A failed upload leaves the previous image intact. The server returns `400` for an invalid PNG, `413` for excess bytes and `415` for an unsupported type.
 - A replacement or removal retires the old revision. Later reads of that revision return `404`. Other open clients update on their next profile refresh.
+
+## See Also
+
+- [API Reference](API.md)
+- [Project Overview](../README.md)

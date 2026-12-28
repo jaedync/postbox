@@ -1,6 +1,6 @@
 {
   "name": "postbox",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "State-machine-first human and agent inbox, interactive forms, artifact publishing, and peer IPC with automatic local hosting.",
   "license": "Apache-2.0",
   "keywords": [

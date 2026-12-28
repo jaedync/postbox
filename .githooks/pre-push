@@ -41,6 +41,7 @@ has_rust=0
 has_plugins=0
 has_workflows=0
 has_shell=0
+has_docs=0
 
 for f in "${CHANGED[@]}"; do
   case "$f" in
@@ -49,6 +50,10 @@ for f in "${CHANGED[@]}"; do
     plugins/*|pi/src/publish_files.mjs|skill/postbox/SKILL.md) has_plugins=1 ;;
     .github/workflows/*) has_workflows=1 ;;
     *.sh|.githooks/*) has_shell=1 ;;
+  esac
+  case "$f" in
+    *.md|Cargo.toml|package.json|pi/package.json|.claude-plugin/*|plugins/*|pi/src/tools.mjs|crates/postbox-server/src/*|crates/postbox-cli/src/*|crates/*/tests/*|crates/*/Cargo.toml|scripts/check_docs_guide.py|scripts/test_check_docs_guide.py|scripts/docs_guide_baseline.tsv|scripts/install-local.sh)
+      has_docs=1 ;;
   esac
 done
 
@@ -69,6 +74,11 @@ fi
 
 if [[ "$has_workflows" == "1" ]] && command -v actionlint >/dev/null 2>&1; then
   actionlint .github/workflows/*.yml
+fi
+
+if [[ "$has_docs" == "1" ]]; then
+  python3 -I -B scripts/check_docs_guide.py --strict
+  python3 -I -B -m unittest discover -s scripts -p 'test_check_docs_guide.py' -v
 fi
 
 if [[ "$has_web" == "1" ]]; then

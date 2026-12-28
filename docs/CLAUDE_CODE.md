@@ -12,7 +12,7 @@ When a remote hub is configured, the plugin connects to the hub and never spawns
    - Local source install: `./scripts/install-local.sh`
    - Custom path: set `POSTBOX_BIN=/path/to/postbox`
 
-The plugin searches for `postbox` in this order: `POSTBOX_BIN`, `PATH`, `~/.local/bin/postbox`, and `<repo>/target/release/postbox`.
+The plugin searches for `postbox` in this order: `POSTBOX_BIN`, `PATH`, `~/.local/bin/postbox`, `<repo>/target/release/postbox`, `$CARGO_TARGET_DIR/release/postbox`, and `$CARGO_TARGET_DIR/debug/postbox`.
 
 ## Install the Plugin
 
@@ -72,23 +72,33 @@ When `POSTBOX_SERVER` is set to a remote URL, the plugin connects over HTTPS and
 
 ## MCP Tools Reference
 
-The stdio MCP server (`plugins/claude-code/mcp/server.mjs`) exposes nine tools over JSON-RPC 2.0:
+The stdio MCP server (`plugins/claude-code/mcp/server.mjs`) exposes 19 tools over JSON-RPC 2.0:
 
 | Tool | Purpose |
 | :--- | :--- |
 | `postbox_status` | Return active server URL, mode (`local` or `remote`), Web UI URL, health state, and peer count. |
 | `postbox_open_ui` | Ensure the daemon is reachable and return the browser URL for the Web UI. |
-| `postbox_threads` | List or filter GTD thread buckets (`inbox`, `working`, `snoozed`, `settled`). |
-| `postbox_publish` | Publish any file or folder (`path`), or a `markdown`, `form`, `diff`, `gallery`, or `dashboard` artifact. |
-| `postbox_ask_human` | Publish a human form or approval request and optionally wait for the `via: human` answer. |
+| `postbox_threads` | List or filter GTD thread buckets (`all`, `inbox`, `working`, `waiting_agent`, `snoozed`, `settled`; accepts `phase` alias). |
+| `postbox_publish` | Publish any file or folder (`path`), or a `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motion`, `card`, or `files` artifact. |
+| `postbox_ask_human` | Publish a human form or approval request, claim the thread internally, and optionally wait for the `via: human` answer. |
 | `postbox_watch` | Wait reactively via `GET /api/wait` for a form answer, thread reply, or peer ask reply with a bounded timeout. |
 | `postbox_send` | Send a direct message to a peer agent (`name` or `name@machine`). |
 | `postbox_ask` | Ask a peer agent and wait for a reply; surfaces `wait_cycle_detected` deadlock errors immediately. |
 | `postbox_reply` | Reply to an incoming peer ask by ask identifier. |
+| `postbox_peers` | List live registered peers on the Postbox hub. |
+| `postbox_post` | Create a durable thread or append a message to an existing thread. |
+| `postbox_claim` | Claim a `waiting_agent` thread lease or renew an active lease. |
+| `postbox_handoff` | Hand off a claimed thread to another target agent or to `any`. |
+| `postbox_snooze` | Snooze a thread until a Unix timestamp (`human` scope). |
+| `postbox_settle` | Mark a thread settled when work is complete. |
+| `postbox_search` | Run full-text SQLite FTS5 search across threads and messages. |
+| `postbox_whoami` | Return the caller's principal, scope, and unique server-assigned handle. |
+| `postbox_react` | Toggle an emoji reaction on a thread message. |
+| `postbox_mark_read` | Advance the caller's read cursor on a thread. |
 
 ## Slash Command and Hooks
 
-- **`/postbox`** (`plugins/claude-code/commands/postbox.md`): Checks daemon connectivity, prints the Web UI link, and summarizes open inbox items.
+- **`/postbox`** ([plugins/claude-code/commands/postbox.md](../plugins/claude-code/commands/postbox.md)): Checks daemon connectivity, prints the Web UI link, and summarizes open inbox items.
 - **Session hooks** (`plugins/claude-code/hooks/hooks.json`): Configures non-blocking `SessionStart` and `Stop` hooks.
 - **Standalone watch script:** If you use Claude Code without MCP, the shell hook wrapper at [adapters/claude-code/postbox-watch.sh](../adapters/claude-code/postbox-watch.sh) continues to work with `postbox watch --once --format claude-hook`. See [adapters/claude-code/README.md](../adapters/claude-code/README.md).
 
@@ -108,3 +118,11 @@ Run the automated MCP and end-to-end daemon tests against a compiled `postbox` b
 cargo build --bin postbox
 POSTBOX_BIN=./target/debug/postbox node --test plugins/claude-code/test/*.test.mjs
 ```
+
+If `CARGO_TARGET_DIR` is set (or if a worktree uses a shared target directory), set `POSTBOX_BIN` to `"${CARGO_TARGET_DIR}/debug/postbox"`.
+
+## See Also
+
+- [Claude Code Plugin README](../plugins/claude-code/README.md)
+- [Harness Integrations](HARNESSES.md)
+- [API Reference](API.md)

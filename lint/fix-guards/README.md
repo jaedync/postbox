@@ -18,3 +18,8 @@ fixguard --update --root .
 The ratchet exits `0` when every rule count stays at or below `baseline.json`.
 It exits `1` when a change adds a new violation or alters an active rule without updating the baseline.
 When a change removes old sites, run `fixguard --update --root .` in the same commit to lock the lower count.
+
+## See Also
+
+- [Lint Rules Index](../README.md)
+- [Project Overview](../../README.md)

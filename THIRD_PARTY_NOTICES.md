@@ -7,7 +7,7 @@ This document lists each third-party component, its upstream source, its copyrig
 
 | Theme Family | Built-In Scheme IDs | License (SPDX) | Copyright / Author | Upstream Repository |
 | --- | --- | --- | --- | --- |
-| Postbox Letterpress, Carbon and Cassis | `letterpress-light`, `letterpress-dark`, `carbon-light`, `carbon-dark`, `cassis-light`, `cassis-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palettes) |
+| Postbox Airmail, Letterpress, Carbon and Cassis | `airmail-light`, `airmail-dark`, `letterpress-light`, `letterpress-dark`, `carbon-light`, `carbon-dark`, `cassis-light`, `cassis-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palettes) |
 | Postbox Postmark, Harbor, Honey, Ink and Warm Paper | `postmark-light`, `postmark-dark`, `harbor-light`, `harbor-dark`, `honey-light`, `honey-dark`, `ink-light`, `ink-dark`, `warm-paper-light`, `warm-paper-dark` | MIT | Copyright (c) Postbox Contributors | Postbox (original palette) |
 | Catppuccin | `catppuccin-latte`, `catppuccin-mocha` | MIT | Copyright (c) 2021 Catppuccin | https://github.com/catppuccin/palette |
 | Tokyo Night | `tokyo-night` | MIT | Copyright (c) 2018-present Enkia | https://github.com/enkia/tokyo-night-vscode-theme |
@@ -20,11 +20,11 @@ This document lists each third-party component, its upstream source, its copyrig
 
 ### Component Attributions
 
-#### Postbox Ink and Warm Paper
-- Built-in IDs: `warm-paper-light`, `warm-paper-dark`
+#### Postbox Original Palettes (Airmail, Ink, Warm Paper, and Related)
+- Built-in IDs: `airmail-light`, `airmail-dark`, `letterpress-light`, `letterpress-dark`, `carbon-light`, `carbon-dark`, `cassis-light`, `cassis-dark`, `postmark-light`, `postmark-dark`, `harbor-light`, `harbor-dark`, `honey-light`, `honey-dark`, `ink-light`, `ink-dark`, `warm-paper-light`, `warm-paper-dark`
 - License: MIT
 - Notice: `Copyright (c) Postbox Contributors`
-- Source: Original Postbox palette.
+- Source: Original Postbox palettes.
 
 #### Catppuccin
 - Built-in IDs: `catppuccin-latte`, `catppuccin-mocha`
@@ -430,3 +430,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## See Also
+
+- [Project Overview](README.md)

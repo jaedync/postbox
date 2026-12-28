@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "State-machine-first human and agent inbox, interactive forms, artifact publishing, and peer IPC for Claude Code.",
-    "version": "0.3.0"
+    "version": "0.5.0"
   },
   "plugins": [
     {
       "name": "postbox",
       "source": "./plugins/claude-code",
       "description": "Zero-setup Postbox MCP server, /postbox command, and non-blocking session hooks with automatic local hosting or remote hub connection.",
-      "version": "0.3.0",
+      "version": "0.5.0",
       "license": "Apache-2.0",
       "keywords": [
         "postbox",

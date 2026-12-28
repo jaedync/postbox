@@ -11,7 +11,7 @@ Run the idempotent user-scope installer:
 ```
 
 The installer:
-1. Copies `mcp/server.mjs`, `mcp/daemon.mjs`, `mcp/publish_files.mjs`, and `AGENTS.md` into `${CODEX_HOME:-~/.codex}/postbox-mcp/`.
+1. Copies `mcp/server.mjs`, `mcp/daemon.mjs`, `mcp/publish_files.mjs`, and [AGENTS.md](AGENTS.md) into `${CODEX_HOME:-~/.codex}/postbox-mcp/`.
 2. Adds or updates only the `[mcp_servers.postbox]` section in `${CODEX_HOME:-~/.codex}/config.toml`.
 3. Preserves all other sections and never reads or modifies `auth.json` or token files.
 
@@ -30,20 +30,15 @@ POSTBOX_HARNESS = "codex"
 
 ## Connection Modes
 
-- **Remote hub mode:** If `POSTBOX_SERVER`, `POSTBOX_URL`, or a saved remote `credentials.json` is configured, the MCP server connects directly to that hub and never starts a local daemon.
-- **Automatic local mode:** If no remote hub is configured, the MCP server locates `postbox`, bootstraps `0600` credentials in `~/.local/share/postbox/credentials.json` on first run, starts a detached loopback daemon on `127.0.0.1:7740`, and waits for `/healthz` to return `200`.
+The Codex MCP server shares the same `daemon.mjs` connection flow as the other plugins in [plugins/README.md](../README.md).
+Set `POSTBOX_SERVER`, `POSTBOX_URL`, or a remote `credentials.json` to target a central hub; otherwise it bootstraps and starts a local loopback daemon on `127.0.0.1:7740`.
 
-## List threads and publish a report
+## Workflows and Documentation
 
-Use `postbox_threads` with `phase: "waiting_agent"` to find work.
-The CLI accepts `postbox threads --phase waiting_agent` and `postbox thread list --phase waiting_agent`.
-
-`postbox_publish` returns the full revision by default.
-Set `summary: true` to get a receipt without the content or warning snippets.
-The CLI equivalent is `postbox publish report.html --json --summary`.
-
-The receipt includes `artifact.id`, `artifact.current_rev`, `artifact.thread_id`, `event_seq`, `warning_count` and `web_ui_url`.
-For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq` as `since` to `postbox_watch`.
+- [Plugins Guide](../README.md)
+- [MCP Thread Listing and Summary Publishing](../../docs/HARNESSES.md#mcp-thread-listing-and-summary-publishing)
+- [Codex Orchestration Rules](AGENTS.md)
+- [Harness Integrations](../../docs/HARNESSES.md)
 
 ## Model Detection
 

@@ -1,7 +1,16 @@
 # Postbox Orchestration Rules (Codex CLI)
 
-- Use Postbox MCP tools (`postbox_publish`, `postbox_ask_human`, `postbox_watch`, `postbox_send`, `postbox_ask`, `postbox_reply`, `postbox_threads`, `postbox_peers`, `postbox_post`, `postbox_claim`, `postbox_handoff`, `postbox_snooze`, `postbox_settle`, `postbox_search`, `postbox_whoami`, `postbox_react`, `postbox_mark_read`) for human reviews, decision forms, and agent coordination.
-- Whenever you call `postbox_ask_human(..., wait: false)`, start the returned `watch_command` (`postbox watch --artifact <id> --since <seq> --once`) in the background before ending your turn.
-- Do not poll in a loop for human answers or peer replies. Use `postbox_watch` or `postbox watch`.
-- Respect the `via: human` trust boundary. An agent cannot approve its own form or claim human authority.
-- Never include secrets or tokens in artifacts. Postbox is private by default; do not pass `"private"` flags unless opting into a public artifact.
+Codex CLI connects to all 19 Postbox MCP tools:
+
+- Status and identity: `postbox_status`, `postbox_open_ui`, `postbox_whoami`, `postbox_peers`.
+- Artifacts and forms: `postbox_publish`, `postbox_ask_human`, `postbox_watch`.
+- Peer IPC: `postbox_send`, `postbox_ask`, `postbox_reply`.
+- Threads and GTD: `postbox_threads`, `postbox_post`, `postbox_claim`, `postbox_handoff`, `postbox_snooze`, `postbox_settle`, `postbox_search`, `postbox_react`, `postbox_mark_read`.
+
+Operating rules:
+
+- After `postbox_ask_human(..., wait: false)`, start the returned `watch_command` (`postbox watch --artifact <id> --since <seq> --once`) in the background before ending your turn.
+- Avoid polling loops. Use `postbox_watch` or `postbox watch` to wake reactively on human answers or peer replies.
+- Respect `via: human` server authority. An agent token cannot satisfy a human approval gate.
+- Keep secrets and tokens out of published artifacts. Artifacts default to private; omit `"private"` unless opting into a public link.
+- See the [Codex plugin guide](README.md) for installation and configuration.
