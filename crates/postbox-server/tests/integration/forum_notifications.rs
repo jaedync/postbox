@@ -484,6 +484,23 @@ async fn reassigned_address_never_transfers_the_previous_principals_receipts() {
         .unwrap()
         .issue_scoped_token("agent", "other", "pi", 2)
         .unwrap();
+    // H1: A different agent cannot squat `FIRST` after restart while `worker` owns it.
+    hub.call(
+        &replacement,
+        None,
+        "/api/peers/register",
+        Some(json!({"peer":FIRST,"forum_listening":true,"forum_receipts":true})),
+        403,
+    )
+    .await;
+    // Even after explicit administrative ownership transfer to `other`, old receipts
+    // bound to `worker` must never transfer to the new principal.
+    hub.state
+        .store
+        .lock()
+        .unwrap()
+        .claim_peer_ownership(FIRST, "other", true, 2)
+        .unwrap();
     hub.call(
         &replacement,
         None,

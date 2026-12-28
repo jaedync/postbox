@@ -416,13 +416,29 @@ pub(super) async fn register_peer(
     // Snapshot active & explicitly offline peers under `federation.inner`, drop, then include live broker peers before locking `store`.
     let (mut active_principals, offline_principals) = {
         let inner = lock_inner(&state)?;
-        if let Some(existing) = inner.peers.get(&address)
-            && !is_human
-            && existing.owner_principal_id != caller_id
+        if let Some(existing) = inner.peers.get(&address) {
+            if !is_human && existing.owner_principal_id != caller_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("peer `{address}` is owned by another principal"),
+                ));
+            }
+        } else if inner.peers.len() >= MAX_TOTAL_PEERS
+            && !inner.peers.values().any(|rec| {
+                transition_peer_status(
+                    rec.status,
+                    PeerEvent::Tick {
+                        last_seen_at: rec.last_seen_at,
+                        stale_after: PEER_STALE_AFTER_SECS,
+                        offline_after: PEER_OFFLINE_AFTER_SECS,
+                    },
+                    now,
+                ) == PeerStatus::Offline
+            })
         {
             return Err((
-                StatusCode::FORBIDDEN,
-                format!("peer `{address}` is owned by another principal"),
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("peer registry full (max {MAX_TOTAL_PEERS})"),
             ));
         }
         let (mut active, mut offline) = collect_active_and_offline_principals(&inner, now);
@@ -432,10 +448,24 @@ pub(super) async fn register_peer(
     };
     append_active_broker_principals(&state, &mut active_principals, now).await;
     let (assigned_handle, existing_last_activity) = {
-        let store = state
+        let mut store = state
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        // Atomically enforce durable peer-address ownership BEFORE mutating handles or live registry.
+        match store
+            .claim_peer_ownership(&address, &caller_id, is_human, now)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            postbox_store::ClaimPeerOutcome::Claimed
+            | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
+            postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("peer `{address}` is owned by another principal"),
+                ));
+            }
+        }
         let h = store
             .upsert_agent_handle_reclaiming_with_offline(
                 &handle_key,
@@ -785,21 +815,23 @@ fn resolve_liveness_peer(
         caller_id.to_string()
     };
 
-    if !is_human && !principal_owns_peer(state, caller_id, &target_raw)? {
+    let (resolved, short_name, machine) = if let Some((n, m)) = target_raw.split_once('@') {
+        let valid_n = validate_identifier(n, "peer name")?;
+        let valid_m = validate_identifier(m, "peer machine")?;
+        (format!("{valid_n}@{valid_m}"), valid_n, valid_m)
+    } else {
+        let valid_n = validate_identifier(&target_raw, "peer")?;
+        (valid_n.clone(), valid_n, "local".to_string())
+    };
+
+    if !is_human && !principal_owns_peer(state, caller_id, &resolved)? {
         return Err((
             StatusCode::FORBIDDEN,
-            format!("agent `{caller_id}` cannot update liveness for peer `{target_raw}`"),
+            format!("agent `{caller_id}` cannot update liveness for peer `{resolved}`"),
         ));
     }
 
-    if let Some((n, m)) = target_raw.split_once('@') {
-        let valid_n = validate_identifier(n, "peer name")?;
-        let valid_m = validate_identifier(m, "peer machine")?;
-        Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m))
-    } else {
-        let valid_n = validate_identifier(&target_raw, "peer")?;
-        Ok((valid_n.clone(), valid_n, "local".to_string()))
-    }
+    Ok((resolved, short_name, machine))
 }
 
 /// `POST /api/peers/heartbeat` (authenticated): refreshes `last_seen_at` and marks peer `Online`.
@@ -949,8 +981,10 @@ pub(super) async fn heartbeat_peer(
         .map(|(addr, _)| addr.clone())
         .collect();
 
-    let (resolved_handles, precomputed_handle, did_db_sync): (
+    let (resolved_handles, precomputed_handle, did_db_sync, insert_owner_for_new, claimed_insert_addr): (
         HashMap<String, String>,
+        String,
+        bool,
         String,
         bool,
     ) = if snapshot.can_fast_path {
@@ -960,7 +994,7 @@ pub(super) async fn heartbeat_peer(
             .or_else(|| snapshot.fast_handles.values().next())
             .cloned()
             .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
-        (snapshot.fast_handles, fallback, false)
+        (snapshot.fast_handles, fallback, false, caller_id.clone(), false)
     } else {
         append_active_broker_principals(&state, &mut snapshot.active_principals, now).await;
 
@@ -973,10 +1007,36 @@ pub(super) async fn heartbeat_peer(
         let preferred_for_db = preferred_name.clone();
         let insert_addr_for_db = insert_addr.clone();
         let insert_key_for_db = insert_handle_key.clone();
-        let (map, fallback) = tokio::task::spawn_blocking(move || {
-            let store = store_arc
+        let caller_id_for_db = caller_id.clone();
+        let (map, fallback, insert_owner, claimed_insert) = tokio::task::spawn_blocking(move || {
+            let mut store = store_arc
                 .lock()
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+            let (insert_owner, claimed_insert) = if matched_targets.is_empty() {
+                if !is_human {
+                    match store
+                        .claim_peer_ownership(&insert_addr_for_db, &caller_id_for_db, false, now)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    {
+                        postbox_store::ClaimPeerOutcome::Claimed
+                        | postbox_store::ClaimPeerOutcome::AlreadyOwned => (caller_id_for_db.clone(), true),
+                        postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                format!("peer `{insert_addr_for_db}` is owned by another principal"),
+                            ));
+                        }
+                    }
+                } else {
+                    let preserved = store
+                        .lookup_peer_owner(&insert_addr_for_db)
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                        .unwrap_or_else(|| caller_id_for_db.clone());
+                    (preserved, false)
+                }
+            } else {
+                (caller_id_for_db.clone(), false)
+            };
             let mut map = HashMap::new();
             for (addr, owner) in &matched_targets {
                 let key = resolve_effective_principal_key(owner, Some(addr));
@@ -994,9 +1054,11 @@ pub(super) async fn heartbeat_peer(
             let fallback = if let Some(existing) = map.get(&insert_addr_for_db) {
                 existing.clone()
             } else if matched_targets.is_empty() {
+                let effective_insert_key =
+                    resolve_effective_principal_key(&insert_owner, Some(&insert_addr_for_db));
                 store
                     .upsert_agent_handle_reclaiming_with_offline(
-                        &insert_key_for_db,
+                        &effective_insert_key,
                         preferred_for_db.as_deref(),
                         &active_principals,
                         &offline_principals,
@@ -1008,11 +1070,16 @@ pub(super) async fn heartbeat_peer(
                     postbox_store::candidate_agent_handle(&insert_key_for_db, 0)
                 })
             };
-            Ok::<(HashMap<String, String>, String), (StatusCode, String)>((map, fallback))
+            Ok::<(HashMap<String, String>, String, String, bool), (StatusCode, String)>((
+                map,
+                fallback,
+                insert_owner,
+                claimed_insert,
+            ))
         })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("heartbeat sync task failed: {e}")))??;
-        (map, fallback, true)
+        (map, fallback, true, insert_owner, claimed_insert)
     };
 
     let mut updated_addrs: Vec<String> = Vec::new();
@@ -1121,6 +1188,12 @@ pub(super) async fn heartbeat_peer(
             ));
         }
         if !updated {
+            if !is_human && !exact_qualified && !claimed_insert_addr {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("peer `{insert_addr}` is owned by another principal"),
+                ));
+            }
             if inner.peers.len() >= MAX_TOTAL_PEERS {
                 return Err((
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1146,7 +1219,7 @@ pub(super) async fn heartbeat_peer(
                     machine: machine.clone(),
                     handle: precomputed_handle,
                     label: incoming_label,
-                    owner_principal_id: caller_id,
+                    owner_principal_id: insert_owner_for_new,
                     status: PeerStatus::Online,
                     forum_opt_in,
                     transport: PeerTransport::LocalUnix,
@@ -1229,15 +1302,46 @@ pub(super) async fn disconnect_peer(
     } else {
         format!("{short_name}@{machine}")
     };
-    let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
-    let precomputed_handle = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|st| st.ensure_handle(&insert_handle_key, "agent", now).ok())
-        .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
-
     let exact_qualified = resolved.contains('@');
+    let (precomputed_handle, insert_owner_for_new, insert_addr_owned_by_other) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        let existing_owner = store
+            .lookup_peer_owner(&insert_addr)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let owned_by_other = !is_human
+            && existing_owner
+                .as_deref()
+                .is_some_and(|owner| owner != caller_id);
+        if !is_human && exact_qualified {
+            match store
+                .claim_peer_ownership(&insert_addr, &caller_id, false, now)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                postbox_store::ClaimPeerOutcome::Claimed
+                | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
+                postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("peer `{insert_addr}` is owned by another principal"),
+                    ));
+                }
+            }
+        }
+        let insert_owner = if is_human {
+            existing_owner.unwrap_or_else(|| caller_id.clone())
+        } else {
+            caller_id.clone()
+        };
+        let insert_handle_key = resolve_effective_principal_key(&insert_owner, Some(&insert_addr));
+        let handle = store
+            .ensure_handle(&insert_handle_key, "agent", now)
+            .unwrap_or_else(|_| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
+        (handle, insert_owner, owned_by_other)
+    };
+
     let mut updated_addrs: Vec<String> = Vec::new();
     let mut listener_removed = false;
     {
@@ -1267,7 +1371,7 @@ pub(super) async fn disconnect_peer(
                 updated = true;
             }
         }
-        if !updated && foreign_match {
+        if !updated && (foreign_match || insert_addr_owned_by_other) {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("peer `{resolved}` is owned by another principal"),
@@ -1289,7 +1393,7 @@ pub(super) async fn disconnect_peer(
                     machine,
                     handle: precomputed_handle,
                     label: None,
-                    owner_principal_id: caller_id,
+                    owner_principal_id: insert_owner_for_new,
                     status: PeerStatus::Offline,
                     forum_opt_in: false,
                     transport: PeerTransport::LocalUnix,

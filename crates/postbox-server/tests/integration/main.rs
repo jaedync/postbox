@@ -21,6 +21,7 @@ mod liveness_deadlock;
 mod peer_events;
 mod peer_replay;
 mod profile_photos;
+mod sec_peer_ownership_isolation;
 mod security_regressions;
 mod session_history;
 mod subscriptions_e2e;

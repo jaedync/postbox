@@ -437,18 +437,6 @@ impl FederationState {
         false
     }
 
-    /// Snapshot `peer_address -> owner_principal_id` without ticking TTLs or nesting locks.
-    pub(crate) fn snapshot_peer_owners(&self) -> HashMap<String, String> {
-        let Ok(inner) = self.inner.lock() else {
-            return HashMap::new();
-        };
-        inner
-            .peers
-            .iter()
-            .map(|(addr, rec)| (addr.clone(), rec.owner_principal_id.clone()))
-            .collect()
-    }
-
     /// Return `(reply_to_peer, asked_peer)` for an inbound federated ask, if present.
     pub(crate) fn pending_remote_reply_peers(&self, ask_id: &str) -> Option<(String, String)> {
         let inner = self.inner.lock().ok()?;

@@ -35,8 +35,9 @@ pub use rusqlite;
 pub use activity::{
     canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
     ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
-    ActivityItem, ActivityKind, ActivityStatus, ConversationSummary, NewActivity, PeerActivity,
-    ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
+    ActivityItem, ActivityKind, ActivityStatus, ActivityVisibility, ClaimPeerOutcome,
+    ConversationSummary, NewActivity, PeerActivity, ACTIVITY_PRUNE_THRESHOLD,
+    ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
 };
 pub use auth_settings::{
     hash_password, pbkdf2_hmac_sha256, verify_password_against, verify_stored_hash, PasswordStatus,
@@ -971,7 +972,7 @@ impl Store {
                 Self::insert_answer_event(tx, seq, id, rev, answer.gate_decision)?;
             }
             if let Some((sender, activity)) = traffic {
-                activity.insert(tx, at)?;
+                activity.insert(tx, sender, at)?;
                 forum::record_activity_on_conn(tx, sender, at)?;
             }
             tx.execute(

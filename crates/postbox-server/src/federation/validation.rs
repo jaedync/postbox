@@ -148,13 +148,40 @@ pub fn principal_matches_peer(principal_id: &str, peer_or_from: &str) -> bool {
     }
 }
 
+/// Look up a peer address's durable owner principal ID from SQLite (`peer_ownership`),
+/// using the read-only WAL pool when available. Caller must NOT hold `federation.inner`.
+pub(super) fn lookup_durable_peer_owner(
+    state: &AppState,
+    address: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ref pool) = state.read_pool {
+        return pool
+            .checkout()
+            .lookup_peer_owner(trimmed)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store
+        .lookup_peer_owner(trimmed)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 /// Returns true when agent `caller_id` is authorized to act as `peer_or_from`:
-/// 1. If exact `peer_or_from` is registered in `inner.peers`, its `owner_principal_id`
-///    MUST equal `caller_id` unconditionally (prevents cross-token hijacking even when
-///    another token's `principal_id` matches the short prefix).
-/// 2. Otherwise, only direct identity match (`principal_matches_peer`) is allowed;
-///    an unqualified target is NEVER authorized from a foreign `@machine` registration
-///    (prevents cross-token name squatting).
+/// 1. If exact `peer_or_from` is registered in live `inner.peers`, its `owner_principal_id`
+///    MUST equal `caller_id` unconditionally.
+/// 2. Otherwise, if exact `peer_or_from` has a durable owner in SQLite `peer_ownership`,
+///    that recorded `owner_principal_id` MUST equal `caller_id` unconditionally (prevents
+///    cross-token squatting after offline pruning or hub restart, even if another token's
+///    `principal_id` matches the short prefix).
+/// 3. Otherwise (never registered), only direct identity match (`principal_matches_peer`) is
+///    allowed; an unqualified target is NEVER authorized from a foreign `@machine` registration.
 pub fn principal_owns_peer(
     state: &AppState,
     caller_id: &str,
@@ -164,27 +191,37 @@ pub fn principal_owns_peer(
     if target.is_empty() {
         return Ok(false);
     }
-    let inner = lock_inner(state)?;
-    if let Some(rec) = inner.peers.get(target) {
-        return Ok(rec.owner_principal_id == caller_id);
+    {
+        let inner = lock_inner(state)?;
+        if let Some(rec) = inner.peers.get(target) {
+            return Ok(rec.owner_principal_id == caller_id);
+        }
+    }
+    if let Some(durable_owner) = lookup_durable_peer_owner(state, target)? {
+        return Ok(durable_owner == caller_id);
     }
     Ok(principal_matches_peer(caller_id, target))
 }
 
 /// Resolve a registered peer address (`name@machine`) to its canonical effective principal key
 /// (`{owner_principal_id}::{address}`) so targeted handoffs match the recipient's `X-Postbox-Peer`
-/// claim identity.
+/// claim identity, consulting durable `peer_ownership` when the peer is offline/pruned or after restart.
 pub fn resolve_peer_effective_key(state: &AppState, peer_addr: &str) -> Option<String> {
     let trimmed = peer_addr.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let inner = lock_inner(state).ok()?;
-    let rec = inner.peers.get(trimmed)?;
-    Some(resolve_effective_principal_key(
-        &rec.owner_principal_id,
-        Some(&rec.address),
-    ))
+    {
+        let inner = lock_inner(state).ok()?;
+        if let Some(rec) = inner.peers.get(trimmed) {
+            return Some(resolve_effective_principal_key(
+                &rec.owner_principal_id,
+                Some(&rec.address),
+            ));
+        }
+    }
+    let durable_owner = lookup_durable_peer_owner(state, trimmed).ok().flatten()?;
+    Some(resolve_effective_principal_key(&durable_owner, Some(trimmed)))
 }
 
 pub fn resolve_effective_principal_key(principal_id: &str, peer: Option<&str>) -> String {
