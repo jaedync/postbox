@@ -587,3 +587,367 @@ async fn m1_event_subscriptions_enforce_global_cap_and_ask_watchers_bound() {
     drop(sse_a2_1);
     state.event_journal.prune_expired_ask_watchers();
 }
+
+#[tokio::test]
+async fn r1_h3_h4_m1_unified_fts5_validator_blocks_near_wildcards_controls_and_bad_parens() {
+    let hub = Hub::new();
+    let agent = Principal::Agent {
+        id: "r1-fts-worker".into(),
+    };
+    {
+        let mut store = hub.state.store.lock().unwrap();
+        let thread = store
+            .create_thread(
+                "release-notes",
+                "Release Notes v2",
+                Store::target_any(),
+                [],
+                10,
+            )
+            .unwrap();
+        store
+            .append_message(
+                &thread.id,
+                &agent,
+                "note",
+                "Unique alpha bravo phrase foo-bar c++",
+                11,
+            )
+            .unwrap();
+    }
+
+    // Publish a public artifact so unauthenticated /api/artifacts?q=... hits FTS5 unless validated.
+    let pub_reply = hub
+        .api(
+            "POST",
+            "/api/artifacts",
+            &hub.human,
+            json!({
+                "kind": "markdown",
+                "title": "Public Release Report",
+                "body": "Unique alpha bravo phrase foo-bar c++",
+                "private": false,
+                "create_thread": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(pub_reply.status, StatusCode::CREATED, "{}", pub_reply.json());
+
+    // H3 (column-prefixed NEAR + /api/artifacts parity), H4 (wildcard/term bypasses),
+    // and M1 (NUL/control bytes + invalid parens/operators).
+    let bad_queries = [
+        // H3: NEAR and column-prefixed NEAR / operators
+        "title:NEAR(a+b,+abc)",
+        "title:NEAR(a*+b*,+999999)",
+        "NEAR(a+b,+abc)",
+        "NEAR/5",
+        "title:NEAR",
+        "title:AND",
+        "title:OR",
+        "title:NOT",
+        "body:NEAR(a+b,+5)",
+        // H4: `*` / `+`-joined wildcard and term-count bypasses
+        "a*b*c*d*e*f*g*h*",
+        "a*%2Bb*%2Bc*%2Bd*%2Be*%2Bf*%2Bg*",
+        "w1%2Bw2%2Bw3%2Bw4%2Bw5%2Bw6%2Bw7%2Bw8%2Bw9%2Bw10%2Bw11%2Bw12%2Bw13%2Bw14%2Bw15%2Bw16%2Bw17",
+        "a**",
+        "a*b",
+        "title:a*b",
+        "^alpha",
+        "-title:alpha",
+        "%22t1+t2+t3+t4+t5+t6+t7+t8+t9+t10+t11+t12+t13+t14+t15+t16+t17%22",
+        // M1: NUL, control characters, and broken paren/operator grammar
+        "alpha%00notpresent",
+        "%01",
+        "alpha%01bravo",
+        "alpha+()",
+        "alpha+(AND+bravo)",
+        "(alpha+AND)+bravo",
+        "alpha+(NOT+bravo)",
+        "(title:)+%22alpha%22",
+        "%22%22",
+    ];
+
+    for bad_q in bad_queries {
+        // Check /api/search (authenticated).
+        let search_reply = hub
+            .api("GET", &format!("/api/search?q={bad_q}"), &hub.human, "")
+            .await;
+        let search_body = String::from_utf8_lossy(&search_reply.bytes).to_ascii_lowercase();
+        assert_eq!(
+            search_reply.status,
+            StatusCode::BAD_REQUEST,
+            "GET /api/search?q={bad_q} must return 400, got {}: {search_body}",
+            search_reply.status
+        );
+        assert!(
+            !search_body.contains("sqlite")
+                && !search_body.contains("fts5")
+                && !search_body.contains("expected integer"),
+            "GET /api/search?q={bad_q} leaked SQLite internals: {search_body}"
+        );
+
+        // Check /api/artifacts?q=... for BOTH unauthenticated (public) AND authenticated callers.
+        for tok in [None, Some(hub.human.as_str())] {
+            let art_reply = match tok {
+                Some(t) => {
+                    hub.api("GET", &format!("/api/artifacts?q={bad_q}"), t, "")
+                        .await
+                }
+                None => {
+                    hub.request("GET", &format!("/api/artifacts?q={bad_q}"), &[])
+                        .await
+                }
+            };
+            let art_body = String::from_utf8_lossy(&art_reply.bytes).to_ascii_lowercase();
+            assert_eq!(
+                art_reply.status,
+                StatusCode::BAD_REQUEST,
+                "GET /api/artifacts?q={bad_q} (auth={}) must return 400, got {}: {art_body}",
+                tok.is_some(),
+                art_reply.status
+            );
+            assert!(
+                !art_body.contains("sqlite")
+                    && !art_body.contains("fts5")
+                    && !art_body.contains("expected integer")
+                    && !art_body.contains("storage error"),
+                "GET /api/artifacts?q={bad_q} leaked storage/SQLite error: {art_body}"
+            );
+        }
+    }
+
+    // Legitimate queries MUST continue matching on BOTH /api/search and /api/artifacts?q=...
+    for valid_q in [
+        "alpha+bravo",
+        "%22alpha+bravo%22",
+        "title:Release",
+        "alpha*+AND+bravo*",
+        "%22foo-bar%22",
+        "%22c%2B%2B%22",
+        "(alpha+OR+missing)+AND+title:Release",
+    ] {
+        let s_reply = hub
+            .api("GET", &format!("/api/search?q={valid_q}"), &hub.human, "")
+            .await;
+        assert_eq!(
+            s_reply.status,
+            StatusCode::OK,
+            "valid /api/search?q={valid_q} failed: {}",
+            String::from_utf8_lossy(&s_reply.bytes)
+        );
+        assert!(
+            !s_reply.json().as_array().unwrap().is_empty(),
+            "valid /api/search?q={valid_q} returned zero hits"
+        );
+
+        let a_reply = hub
+            .request("GET", &format!("/api/artifacts?q={valid_q}"), &[])
+            .await;
+        assert_eq!(
+            a_reply.status,
+            StatusCode::OK,
+            "valid /api/artifacts?q={valid_q} failed: {}",
+            String::from_utf8_lossy(&a_reply.bytes)
+        );
+        assert!(
+            !a_reply.json()["hits"].as_array().unwrap().is_empty(),
+            "valid /api/artifacts?q={valid_q} returned zero hits"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() {
+    let hub = Arc::new(Hub::new());
+    let created = hub.publish(&[("m.glb", b"glTF")], json!({})).await;
+    let artifact_id = created["artifact"]["id"].as_str().unwrap().to_string();
+
+    // Pre-upload a completed blob to exercise `AlreadyComplete` early return with body drain.
+    let done_bytes = b"already-complete-blob-payload";
+    let done_sha = hub.upload(done_bytes).await;
+
+    // Occupy 15 of the 16 concurrent upload slots with paused streaming uploads.
+    let release_15 = Arc::new(Notify::new());
+    let all_15_started = Arc::new(Notify::new());
+    let started_15 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut active_15 = Vec::new();
+    for i in 0..15usize {
+        let payload = format!("l3-slot-{i:04}-payload").into_bytes();
+        let sha = content_hash_hex(&payload);
+        let uri = format!("/api/blobs/{sha}?offset=0&size={}", payload.len());
+        let hub_c = Arc::clone(&hub);
+        let release_c = Arc::clone(&release_15);
+        let all_c = Arc::clone(&all_15_started);
+        let started_c = Arc::clone(&started_15);
+        active_15.push(tokio::spawn(async move {
+            let stream = futures::stream::once(async move {
+                if started_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 15 {
+                    all_c.notify_waiters();
+                }
+                release_c.notified().await;
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(payload))
+            });
+            let req = Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header("authorization", format!("Bearer {}", hub_c.agent))
+                .body(Body::from_stream(stream))
+                .unwrap();
+            hub_c.send(req).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while started_15.load(std::sync::atomic::Ordering::SeqCst) < 15 {
+            all_15_started.notified().await;
+        }
+    })
+    .await
+    .expect("expected 15 active uploads");
+
+    // Start a 16th upload targeting the ALREADY-COMPLETE blob whose body pauses during drain().
+    // Because `put_part` must drop both the hash lock and the upload semaphore permit BEFORE
+    // calling `drain(body).await`, the 16th slot MUST become available immediately once draining starts.
+    let drain_started = Arc::new(Notify::new());
+    let drain_release = Arc::new(Notify::new());
+    let drain_task = {
+        let hub_c = Arc::clone(&hub);
+        let started_c = Arc::clone(&drain_started);
+        let release_c = Arc::clone(&drain_release);
+        let sha = done_sha.clone();
+        let len = done_bytes.len();
+        tokio::spawn(async move {
+            let stream = futures::stream::once(async move {
+                started_c.notify_waiters();
+                release_c.notified().await;
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(done_bytes))
+            });
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/api/blobs/{sha}?offset=0&size={len}"))
+                .header("authorization", format!("Bearer {}", hub_c.agent))
+                .body(Body::from_stream(stream))
+                .unwrap();
+            hub_c.send(req).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), drain_started.notified())
+        .await
+        .expect("AlreadyComplete handler should start draining body");
+
+    // While the AlreadyComplete body drain is stalled, a new upload MUST acquire the 16th slot
+    // (NOT fail with 503 TooManyUploads) AND a second upload for the same hash with Expect must not
+    // block on the per-hash lock.
+    let fresh_bytes = b"fresh-upload-during-drain";
+    let fresh_sha = content_hash_hex(fresh_bytes);
+    let fresh_reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.api(
+            "PUT",
+            &format!("/api/blobs/{fresh_sha}?offset=0&size={}", fresh_bytes.len()),
+            &hub.agent,
+            fresh_bytes.to_vec(),
+        ),
+    )
+    .await
+    .expect("fresh upload must succeed while AlreadyComplete is only draining")
+    ;
+    assert_eq!(
+        fresh_reply.status,
+        StatusCode::OK,
+        "upload permit must be dropped before drain(body): {}",
+        fresh_reply.json()
+    );
+
+    // Same check for `OffsetMismatch` early error path with a stalled drain(body).
+    let mismatch_started = Arc::new(Notify::new());
+    let mismatch_release = Arc::new(Notify::new());
+    let mismatch_task = {
+        let hub_c = Arc::clone(&hub);
+        let started_c = Arc::clone(&mismatch_started);
+        let release_c = Arc::clone(&mismatch_release);
+        let missing_sha = content_hash_hex(b"offset-mismatch-drain-check");
+        tokio::spawn(async move {
+            let stream = futures::stream::once(async move {
+                started_c.notify_waiters();
+                release_c.notified().await;
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"ignored"))
+            });
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("/api/blobs/{missing_sha}?offset=5&size=12"))
+                .header("authorization", format!("Bearer {}", hub_c.agent))
+                .body(Body::from_stream(stream))
+                .unwrap();
+            hub_c.send(req).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), mismatch_started.notified())
+        .await
+        .expect("OffsetMismatch handler should start draining body");
+
+    // Now fill the 16th slot with a real active upload to test `PUT /api/artifacts/{id}/poster`
+    // returning 503 + `Retry-After: 2` when all 16 upload permits are genuinely occupied.
+    let slot16_started = Arc::new(Notify::new());
+    let slot16_release = Arc::new(Notify::new());
+    let slot16_task = {
+        let hub_c = Arc::clone(&hub);
+        let started_c = Arc::clone(&slot16_started);
+        let release_c = Arc::clone(&slot16_release);
+        let payload = b"slot-16-poster-saturation".to_vec();
+        let sha = content_hash_hex(&payload);
+        let uri = format!("/api/blobs/{sha}?offset=0&size={}", payload.len());
+        tokio::spawn(async move {
+            let stream = futures::stream::once(async move {
+                started_c.notify_waiters();
+                release_c.notified().await;
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(payload))
+            });
+            let req = Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header("authorization", format!("Bearer {}", hub_c.agent))
+                .body(Body::from_stream(stream))
+                .unwrap();
+            hub_c.send(req).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), slot16_started.notified())
+        .await
+        .expect("16th active upload should acquire permit even while OffsetMismatch is draining");
+
+    // With all 16 permits held, `PUT /api/artifacts/{id}/poster` (`store_bytes`) MUST return 503 + Retry-After: 2.
+    let png = b"\x89PNG\r\n\x1a\nposter-saturation-check";
+    let poster_reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        hub.api(
+            "PUT",
+            &format!("/api/artifacts/{artifact_id}/poster?rev=1"),
+            &hub.agent,
+            png.to_vec(),
+        ),
+    )
+    .await
+    .expect("poster upload must fail fast when upload semaphore is saturated");
+    assert_eq!(poster_reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        poster_reply.header("retry-after"),
+        "2",
+        "poster 503 TooManyUploads must include Retry-After: 2"
+    );
+    assert_eq!(poster_reply.json()["code"], "too_many_uploads");
+
+    // Cleanly release all paused tasks.
+    drain_release.notify_waiters();
+    mismatch_release.notify_waiters();
+    slot16_release.notify_waiters();
+    release_15.notify_waiters();
+
+    assert_eq!(drain_task.await.unwrap().status, StatusCode::OK);
+    assert_eq!(mismatch_task.await.unwrap().status, StatusCode::CONFLICT);
+    assert_eq!(slot16_task.await.unwrap().status, StatusCode::OK);
+    for h in active_15 {
+        assert_eq!(h.await.unwrap().status, StatusCode::OK);
+    }
+}

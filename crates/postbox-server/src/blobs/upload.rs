@@ -346,7 +346,7 @@ pub(super) async fn put_part(
         .try_acquire_owned()
         .map_err(|_| UploadError::TooManyUploads)?;
     tokio::spawn(async move {
-        let _upload_permit = permit;
+        let upload_permit = permit;
         let deadline = tokio::time::Instant::now() + MAX_UPLOAD_DURATION;
         let admitted = match lock_hash(&blobs, &part.sha256).await {
             Ok(guard) => admit_part(&state, &blobs, &part, &guard)
@@ -355,7 +355,10 @@ pub(super) async fn put_part(
             Err(e) => Err(e),
         };
         let (_guard, decision) = match admitted {
-            Ok((_guard, AdmitDecision::AlreadyComplete(done))) => {
+            Ok((guard, AdmitDecision::AlreadyComplete(done))) => {
+                // Release the per-hash lock and upload slot before draining an untrusted body.
+                drop(guard);
+                drop(upload_permit);
                 if !part.waits_for_continue {
                     drain(body).await;
                 }
@@ -363,12 +366,14 @@ pub(super) async fn put_part(
             }
             Ok((guard, decision)) => (guard, decision),
             Err(e) => {
+                drop(upload_permit);
                 if !part.waits_for_continue {
                     drain(body).await;
                 }
                 return Err(e);
             }
         };
+        let _upload_permit = upload_permit;
         if let AdmitDecision::VerifySmallerCandidate { existing_offset } = decision {
             return verify_smaller_candidate(
                 &state,

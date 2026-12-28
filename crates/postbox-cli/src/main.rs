@@ -829,12 +829,21 @@ const MAX_HTTP_CONNECTIONS_ENV: &str = "POSTBOX_MAX_HTTP_CONNECTIONS";
 const DEFAULT_HTTP_HEADER_READ_TIMEOUT_MS: u64 = 15_000;
 const MAX_HTTP_HEADER_READ_TIMEOUT_MS: u64 = 300_000;
 const HTTP_HEADER_READ_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_HEADER_READ_TIMEOUT_MS";
-const HTTP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_HTTP_BODY_READ_TIMEOUT_MS: u64 = 15_000;
+const MAX_HTTP_BODY_READ_TIMEOUT_MS: u64 = 300_000;
+const HTTP_BODY_READ_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_BODY_READ_TIMEOUT_MS";
+const DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 60_000;
+const MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 300_000;
+const HTTP_KEEPALIVE_IDLE_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS";
+const MAX_HTTP_BODY_TOTAL_DURATION: Duration = Duration::from_secs(600);
+const MAX_HTTP_NON_UPLOAD_BODY_DURATION: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_RESP_HEAD_INSPECT: usize = 16 * 1024;
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8 * 1024;
+const MAX_PIPELINED_REQUESTS: usize = 64;
 const MAX_BUSY_REJECT_TASKS: usize = 64;
 const BUSY_REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const BUSY_503_BODY: &str = "{\"error\":\"server busy; too many active connections\"}\n";
-const HTTP2_CLIENT_PREFACE_PREFIX: &[u8] = b"PRI * HTTP/2.0";
 
 fn parse_positive_usize_env(name: &str, default: usize, cap: usize) -> usize {
     match std::env::var(name) {
@@ -879,12 +888,19 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Boun
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HttpStreamTimeouts {
+    header_read: Duration,
+    body_read: Duration,
+    keepalive_idle: Duration,
+}
+
 struct BoundedTcpListener {
     listener: tokio::net::TcpListener,
     conn_limit: Arc<tokio::sync::Semaphore>,
     reject_limit: Arc<tokio::sync::Semaphore>,
     max_connections: usize,
-    header_read_timeout: Duration,
+    timeouts: HttpStreamTimeouts,
 }
 
 impl BoundedTcpListener {
@@ -899,12 +915,26 @@ impl BoundedTcpListener {
             DEFAULT_HTTP_HEADER_READ_TIMEOUT_MS,
             MAX_HTTP_HEADER_READ_TIMEOUT_MS,
         );
+        let body_timeout_ms = parse_positive_u64_env(
+            HTTP_BODY_READ_TIMEOUT_MS_ENV,
+            DEFAULT_HTTP_BODY_READ_TIMEOUT_MS,
+            MAX_HTTP_BODY_READ_TIMEOUT_MS,
+        );
+        let idle_timeout_ms = parse_positive_u64_env(
+            HTTP_KEEPALIVE_IDLE_TIMEOUT_MS_ENV,
+            DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS,
+            MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS,
+        );
         Self {
             listener,
             conn_limit: Arc::new(tokio::sync::Semaphore::new(max_connections)),
             reject_limit: Arc::new(tokio::sync::Semaphore::new(MAX_BUSY_REJECT_TASKS)),
             max_connections,
-            header_read_timeout: Duration::from_millis(header_timeout_ms),
+            timeouts: HttpStreamTimeouts {
+                header_read: Duration::from_millis(header_timeout_ms),
+                body_read: Duration::from_millis(body_timeout_ms),
+                keepalive_idle: Duration::from_millis(idle_timeout_ms),
+            },
         }
     }
 }
@@ -952,7 +982,7 @@ impl axum::serve::Listener for BoundedTcpListener {
             };
             match Arc::clone(&self.conn_limit).try_acquire_owned() {
                 Ok(permit) => {
-                    let bounded = BoundedHttpStream::new(stream, permit, self.header_read_timeout);
+                    let bounded = BoundedHttpStream::new(stream, permit, self.timeouts);
                     return (bounded, addr);
                 }
                 Err(_) => {
@@ -979,155 +1009,429 @@ impl axum::serve::Listener for BoundedTcpListener {
     }
 }
 
-/// Closed lifecycle enum for per-connection HTTP/1 header-read and keep-alive timeout tracking.
-enum HttpConnPhase {
+/// Closed decoder state machine for RFC 9112 `Transfer-Encoding: chunked` bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChunkedDecodeState {
+    SizeLine { line: Vec<u8> },
+    Data { remaining: u64 },
+    DataCrlf { saw_cr: bool },
+    Trailers { line_len: usize, total_bytes: usize },
+}
+
+impl ChunkedDecodeState {
+    fn new() -> Self {
+        Self::SizeLine { line: Vec::new() }
+    }
+
+    /// Consumes bytes from `input`. Returns `Ok((bytes_consumed, finished))` or `Err(())` on
+    /// malformed or oversized chunk framing.
+    fn feed(&mut self, mut input: &[u8]) -> Result<(usize, bool), ()> {
+        let mut consumed = 0usize;
+        while !input.is_empty() {
+            match self {
+                Self::SizeLine { line } => {
+                    if let Some(nl) = input.iter().position(|&b| b == b'\n') {
+                        if line.len() + nl + 1 > MAX_CHUNK_SIZE_LINE_BYTES {
+                            return Err(());
+                        }
+                        line.extend_from_slice(&input[..=nl]);
+                        consumed += nl + 1;
+                        input = &input[nl + 1..];
+                        let trimmed = line
+                            .strip_suffix(b"\n")
+                            .unwrap_or(line)
+                            .strip_suffix(b"\r")
+                            .unwrap_or(line.strip_suffix(b"\n").unwrap_or(line));
+                        let size_part = trimmed.split(|&b| b == b';').next().unwrap_or(&[]);
+                        let hex_str = std::str::from_utf8(size_part).map_err(|_| ())?.trim();
+                        if hex_str.is_empty()
+                            || hex_str.len() > 16
+                            || !hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            return Err(());
+                        }
+                        let chunk_size = u64::from_str_radix(hex_str, 16).map_err(|_| ())?;
+                        *self = if chunk_size == 0 {
+                            Self::Trailers {
+                                line_len: 0,
+                                total_bytes: 0,
+                            }
+                        } else {
+                            Self::Data {
+                                remaining: chunk_size,
+                            }
+                        };
+                    } else {
+                        if line.len() + input.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+                            return Err(());
+                        }
+                        line.extend_from_slice(input);
+                        consumed += input.len();
+                        break;
+                    }
+                }
+                Self::Data { remaining } => {
+                    let take = (input.len() as u64).min(*remaining) as usize;
+                    *remaining -= take as u64;
+                    consumed += take;
+                    input = &input[take..];
+                    if *remaining == 0 {
+                        *self = Self::DataCrlf { saw_cr: false };
+                    }
+                }
+                Self::DataCrlf { saw_cr } => {
+                    let b = input[0];
+                    consumed += 1;
+                    input = &input[1..];
+                    if b == b'\n' {
+                        *self = Self::SizeLine { line: Vec::new() };
+                    } else if b == b'\r' && !*saw_cr {
+                        *saw_cr = true;
+                    } else {
+                        return Err(());
+                    }
+                }
+                Self::Trailers {
+                    line_len,
+                    total_bytes,
+                } => {
+                    let b = input[0];
+                    consumed += 1;
+                    input = &input[1..];
+                    *total_bytes = total_bytes.saturating_add(1);
+                    if *total_bytes > MAX_HTTP_HEADER_BLOCK_BYTES {
+                        return Err(());
+                    }
+                    if b == b'\n' {
+                        if *line_len == 0 {
+                            return Ok((consumed, true));
+                        }
+                        *line_len = 0;
+                    } else if b != b'\r' {
+                        *line_len += 1;
+                    }
+                }
+            }
+        }
+        Ok((consumed, false))
+    }
+}
+
+/// Closed framing state for an HTTP/1.1 message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BodyFraming {
+    ContentLength { remaining: u64 },
+    Chunked(ChunkedDecodeState),
+}
+
+impl BodyFraming {
+    fn feed(&mut self, input: &[u8]) -> Result<(usize, bool), ()> {
+        match self {
+            Self::ContentLength { remaining } => {
+                let take = (input.len() as u64).min(*remaining) as usize;
+                *remaining -= take as u64;
+                Ok((take, *remaining == 0))
+            }
+            Self::Chunked(dec) => dec.feed(input),
+        }
+    }
+}
+
+/// Closed lifecycle enum for the read side of an HTTP/1.1 connection.
+enum ReqReadState {
+    Idle {
+        deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    },
     ReadingHeaders {
         deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
-        tail: [u8; 3],
-        tail_len: usize,
-        header_bytes: usize,
-        prefix: [u8; 14],
-        prefix_len: usize,
+        buf: Vec<u8>,
     },
-    ActiveRequest {
-        resp_head: Vec<u8>,
-    },
-    Streaming,
-    AfterResponse {
+    ReadingBody {
         idle_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        total_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        framing: BodyFraming,
+    },
+    AwaitingResponse,
+    Streaming,
+}
+
+/// Closed lifecycle enum for inspecting written HTTP/1.1 responses.
+enum RespWriteState {
+    ReadingHeaders { buf: Vec<u8> },
+    ReadingBody { framing: BodyFraming },
+    Streaming,
+    UntilClose,
+}
+
+enum RespHeaderKind {
+    InterimContinue,
+    InterimOther,
+    Streaming,
+    Final {
+        framing: Option<BodyFraming>,
+        until_close: bool,
     },
 }
 
 struct BoundedHttpStream {
     inner: tokio::net::TcpStream,
     _permit: tokio::sync::OwnedSemaphorePermit,
-    header_read_timeout: Duration,
-    phase: HttpConnPhase,
+    timeouts: HttpStreamTimeouts,
+    read_state: ReqReadState,
+    resp_state: RespWriteState,
+    pending_is_head: std::collections::VecDeque<bool>,
 }
 
 impl BoundedHttpStream {
     fn new(
         inner: tokio::net::TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
-        header_read_timeout: Duration,
+        timeouts: HttpStreamTimeouts,
     ) -> Self {
         Self {
             inner,
             _permit: permit,
-            header_read_timeout,
-            phase: Self::reading_headers_phase(header_read_timeout),
+            timeouts,
+            read_state: Self::reading_headers_state(timeouts.header_read),
+            resp_state: RespWriteState::ReadingHeaders { buf: Vec::new() },
+            pending_is_head: std::collections::VecDeque::new(),
         }
     }
 
-    fn reading_headers_phase(timeout: Duration) -> HttpConnPhase {
-        HttpConnPhase::ReadingHeaders {
+    fn reading_headers_state(timeout: Duration) -> ReqReadState {
+        ReqReadState::ReadingHeaders {
             deadline: Box::pin(tokio::time::sleep(timeout)),
-            tail: [0; 3],
-            tail_len: 0,
-            header_bytes: 0,
-            prefix: [0; 14],
-            prefix_len: 0,
+            buf: Vec::new(),
         }
     }
 
-    fn process_header_bytes(
+    fn idle_state(timeout: Duration) -> ReqReadState {
+        ReqReadState::Idle {
+            deadline: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    fn reading_body_state(
+        idle_timeout: Duration,
+        total_timeout: Duration,
+        framing: BodyFraming,
+    ) -> ReqReadState {
+        ReqReadState::ReadingBody {
+            idle_deadline: Box::pin(tokio::time::sleep(idle_timeout)),
+            total_deadline: Box::pin(tokio::time::sleep(total_timeout)),
+            framing,
+        }
+    }
+
+    fn finish_request_read(&mut self) {
+        self.read_state = if self.pending_is_head.is_empty() {
+            Self::idle_state(self.timeouts.keepalive_idle)
+        } else {
+            ReqReadState::AwaitingResponse
+        };
+    }
+
+    fn process_incoming_bytes(
         &mut self,
-        newly_read: &[u8],
+        mut rest: &[u8],
         cx: &mut std::task::Context<'_>,
     ) -> std::io::Result<()> {
-        let HttpConnPhase::ReadingHeaders {
-            deadline,
-            tail,
-            tail_len,
-            header_bytes,
-            prefix,
-            prefix_len,
-        } = &mut self.phase
-        else {
-            return Ok(());
-        };
+        while !rest.is_empty() {
+            match &mut self.read_state {
+                ReqReadState::Streaming => return Ok(()),
+                ReqReadState::Idle { .. } | ReqReadState::AwaitingResponse => {
+                    self.read_state = Self::reading_headers_state(self.timeouts.header_read);
+                }
+                ReqReadState::ReadingHeaders { deadline, buf } => {
+                    let prev_len = buf.len();
+                    let cap_take = (MAX_HTTP_HEADER_BLOCK_BYTES + 1)
+                        .saturating_sub(prev_len)
+                        .min(rest.len());
+                    buf.extend_from_slice(&rest[..cap_take]);
 
-        if *prefix_len < prefix.len() {
-            let take = (prefix.len() - *prefix_len).min(newly_read.len());
-            prefix[*prefix_len..*prefix_len + take].copy_from_slice(&newly_read[..take]);
-            *prefix_len += take;
-            if *prefix_len == HTTP2_CLIENT_PREFACE_PREFIX.len()
-                && &prefix[..HTTP2_CLIENT_PREFACE_PREFIX.len()] == HTTP2_CLIENT_PREFACE_PREFIX
-            {
-                self.phase = HttpConnPhase::Streaming;
-                return Ok(());
+                    if let Some(end) = find_http_header_end(buf) {
+                        if end > MAX_HTTP_HEADER_BLOCK_BYTES {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "HTTP request header block exceeds limit",
+                            ));
+                        }
+                        if self.pending_is_head.len() >= MAX_PIPELINED_REQUESTS {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "too many pipelined HTTP requests",
+                            ));
+                        }
+                        let consumed_from_rest = end.saturating_sub(prev_len);
+                        let (is_head, is_large_upload, body_framing) =
+                            parse_request_headers(&buf[..end]);
+                        rest = &rest[consumed_from_rest..];
+                        self.pending_is_head.push_back(is_head);
+                        match body_framing {
+                            Some(framing) => {
+                                let total_timeout = if is_large_upload {
+                                    MAX_HTTP_BODY_TOTAL_DURATION
+                                } else {
+                                    self.timeouts
+                                        .body_read
+                                        .saturating_mul(4)
+                                        .min(MAX_HTTP_NON_UPLOAD_BODY_DURATION)
+                                };
+                                self.read_state = Self::reading_body_state(
+                                    self.timeouts.body_read,
+                                    total_timeout,
+                                    framing,
+                                );
+                            }
+                            None => {
+                                self.finish_request_read();
+                            }
+                        }
+                        continue;
+                    }
+
+                    if buf.len() > MAX_HTTP_HEADER_BLOCK_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "HTTP request header block exceeds limit",
+                        ));
+                    }
+                    rest = &rest[cap_take..];
+                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP header read timeout",
+                        ));
+                    }
+                }
+                ReqReadState::ReadingBody {
+                    idle_deadline,
+                    total_deadline,
+                    framing,
+                } => {
+                    let now = tokio::time::Instant::now();
+                    idle_deadline.as_mut().reset(now + self.timeouts.body_read);
+                    let (consumed, finished) = framing.feed(rest).map_err(|()| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid HTTP request body framing",
+                        )
+                    })?;
+                    rest = &rest[consumed..];
+                    if finished {
+                        self.finish_request_read();
+                        continue;
+                    }
+                    if std::future::Future::poll(total_deadline.as_mut(), cx).is_ready() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP request body read timeout",
+                        ));
+                    }
+                }
             }
-        }
-
-        if contains_http_header_end(&tail[..*tail_len], newly_read) {
-            self.phase = HttpConnPhase::ActiveRequest {
-                resp_head: Vec::new(),
-            };
-            return Ok(());
-        }
-
-        *header_bytes = header_bytes.saturating_add(newly_read.len());
-        if *header_bytes > MAX_HTTP_HEADER_BLOCK_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP request header block exceeds limit",
-            ));
-        }
-        update_tail(tail, tail_len, newly_read);
-        if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "HTTP header read timeout",
-            ));
         }
         Ok(())
     }
 
-    fn observe_written(&mut self, written: &[u8]) {
-        match &mut self.phase {
-            HttpConnPhase::ActiveRequest { resp_head } => {
-                const MAX_RESP_HEAD_INSPECT: usize = 2048;
-                if resp_head.len() < MAX_RESP_HEAD_INSPECT {
-                    let take = (MAX_RESP_HEAD_INSPECT - resp_head.len()).min(written.len());
-                    resp_head.extend_from_slice(&written[..take]);
-                }
-                loop {
-                    let Some(end) = find_crlf_crlf(resp_head) else {
-                        if resp_head.len() >= MAX_RESP_HEAD_INSPECT {
-                            self.phase = HttpConnPhase::AfterResponse {
-                                idle_deadline: Box::pin(tokio::time::sleep(
-                                    HTTP_KEEPALIVE_IDLE_TIMEOUT,
-                                )),
-                            };
+    fn finish_response_write(&mut self) {
+        let _ = self.pending_is_head.pop_front();
+        self.resp_state = RespWriteState::ReadingHeaders { buf: Vec::new() };
+        if self.pending_is_head.is_empty() && matches!(self.read_state, ReqReadState::AwaitingResponse)
+        {
+            self.read_state = Self::idle_state(self.timeouts.keepalive_idle);
+        }
+    }
+
+    fn observe_written(&mut self, mut rest: &[u8]) {
+        if let ReqReadState::Idle { deadline } = &mut self.read_state {
+            deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + self.timeouts.keepalive_idle);
+        }
+        while !rest.is_empty() {
+            match &mut self.resp_state {
+                RespWriteState::Streaming | RespWriteState::UntilClose => return,
+                RespWriteState::ReadingHeaders { buf } => {
+                    let prev_len = buf.len();
+                    let cap_take = MAX_RESP_HEAD_INSPECT
+                        .saturating_sub(prev_len)
+                        .min(rest.len());
+                    buf.extend_from_slice(&rest[..cap_take]);
+
+                    if let Some(end) = find_crlf_crlf(buf) {
+                        let consumed_from_rest = end.saturating_sub(prev_len);
+                        let is_head_req = self.pending_is_head.front().copied().unwrap_or(false);
+                        let kind = parse_response_headers(&buf[..end], is_head_req);
+                        rest = &rest[consumed_from_rest..];
+                        match kind {
+                            RespHeaderKind::InterimContinue => {
+                                if let ReqReadState::ReadingBody { idle_deadline, .. } =
+                                    &mut self.read_state
+                                {
+                                    idle_deadline.as_mut().reset(
+                                        tokio::time::Instant::now() + self.timeouts.body_read,
+                                    );
+                                }
+                                buf.clear();
+                            }
+                            RespHeaderKind::InterimOther => {
+                                buf.clear();
+                            }
+                            RespHeaderKind::Streaming => {
+                                self.read_state = ReqReadState::Streaming;
+                                self.resp_state = RespWriteState::Streaming;
+                                return;
+                            }
+                            RespHeaderKind::Final {
+                                framing: Some(framing),
+                                until_close: false,
+                            } => {
+                                self.resp_state = RespWriteState::ReadingBody { framing };
+                            }
+                            RespHeaderKind::Final {
+                                framing: None,
+                                until_close: false,
+                            } => {
+                                self.finish_response_write();
+                            }
+                            RespHeaderKind::Final {
+                                until_close: true, ..
+                            } => {
+                                let _ = self.pending_is_head.pop_front();
+                                self.resp_state = RespWriteState::UntilClose;
+                                return;
+                            }
                         }
-                        break;
-                    };
-                    let head = &resp_head[..end];
-                    if head.starts_with(b"HTTP/1.1 100 ") || head.starts_with(b"HTTP/1.0 100 ") {
-                        // Interim 100-Continue response; keep reading the request body.
-                        resp_head.drain(..end);
                         continue;
                     }
-                    if head.starts_with(b"HTTP/1.1 101 ")
-                        || contains_ascii_case_insensitive(head, b"text/event-stream")
-                    {
-                        self.phase = HttpConnPhase::Streaming;
-                    } else {
-                        self.phase = HttpConnPhase::AfterResponse {
-                            idle_deadline: Box::pin(tokio::time::sleep(
-                                HTTP_KEEPALIVE_IDLE_TIMEOUT,
-                            )),
-                        };
+
+                    rest = &rest[cap_take..];
+                    if buf.len() >= MAX_RESP_HEAD_INSPECT {
+                        if contains_ascii_case_insensitive(buf, b"text/event-stream") {
+                            self.read_state = ReqReadState::Streaming;
+                            self.resp_state = RespWriteState::Streaming;
+                        } else {
+                            let _ = self.pending_is_head.pop_front();
+                            self.resp_state = RespWriteState::UntilClose;
+                        }
+                        return;
                     }
-                    break;
                 }
+                RespWriteState::ReadingBody { framing } => match framing.feed(rest) {
+                    Ok((consumed, finished)) => {
+                        rest = &rest[consumed..];
+                        if finished {
+                            self.finish_response_write();
+                        }
+                    }
+                    Err(()) => {
+                        let _ = self.pending_is_head.pop_front();
+                        self.resp_state = RespWriteState::UntilClose;
+                        return;
+                    }
+                },
             }
-            HttpConnPhase::AfterResponse { idle_deadline } => {
-                idle_deadline
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + HTTP_KEEPALIVE_IDLE_TIMEOUT);
-            }
-            HttpConnPhase::ReadingHeaders { .. } | HttpConnPhase::Streaming => {}
         }
     }
 }
@@ -1139,34 +1443,128 @@ fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-fn contains_http_header_end(tail: &[u8], chunk: &[u8]) -> bool {
-    if chunk.windows(4).any(|w| w == b"\r\n\r\n") || chunk.windows(2).any(|w| w == b"\n\n") {
-        return true;
+fn find_http_header_end(bytes: &[u8]) -> Option<usize> {
+    let crlf = find_crlf_crlf(bytes);
+    let lf = bytes.windows(2).position(|w| w == b"\n\n").map(|pos| pos + 2);
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-    if tail.is_empty() || chunk.is_empty() {
-        return false;
-    }
-    let mut joined = [0u8; 6];
-    let t_len = tail.len().min(3);
-    let c_len = chunk.len().min(3);
-    joined[..t_len].copy_from_slice(&tail[tail.len() - t_len..]);
-    joined[t_len..t_len + c_len].copy_from_slice(&chunk[..c_len]);
-    let slice = &joined[..t_len + c_len];
-    slice.windows(4).any(|w| w == b"\r\n\r\n") || slice.windows(2).any(|w| w == b"\n\n")
 }
 
-fn update_tail(tail: &mut [u8; 3], tail_len: &mut usize, chunk: &[u8]) {
-    if chunk.len() >= 3 {
-        tail.copy_from_slice(&chunk[chunk.len() - 3..]);
-        *tail_len = 3;
-    } else if !chunk.is_empty() {
-        let mut combined = [0u8; 6];
-        combined[..*tail_len].copy_from_slice(&tail[..*tail_len]);
-        combined[*tail_len..*tail_len + chunk.len()].copy_from_slice(chunk);
-        let total = *tail_len + chunk.len();
-        let keep = total.min(3);
-        tail[..keep].copy_from_slice(&combined[total - keep..total]);
-        *tail_len = keep;
+fn parse_header_framing(head: &[u8]) -> (bool, Option<u64>) {
+    let mut has_chunked = false;
+    let mut content_length: Option<u64> = None;
+    let mut content_length_invalid = false;
+
+    let mut lines = head.split(|&b| b == b'\n');
+    let _first_line = lines.next();
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let val = &line[colon + 1..];
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if contains_ascii_case_insensitive(val, b"chunked") {
+                has_chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            match std::str::from_utf8(val)
+                .ok()
+                .map(str::trim)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                Some(n) => {
+                    if let Some(prev) = content_length {
+                        if prev != n {
+                            content_length_invalid = true;
+                        }
+                    } else {
+                        content_length = Some(n);
+                    }
+                }
+                None => content_length_invalid = true,
+            }
+        }
+    }
+
+    (
+        has_chunked,
+        if content_length_invalid {
+            None
+        } else {
+            content_length
+        },
+    )
+}
+
+fn parse_request_headers(head: &[u8]) -> (bool, bool, Option<BodyFraming>) {
+    let first_line = head.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let is_head = first_line.starts_with(b"HEAD ");
+    let target = first_line.split(|&b| b == b' ').nth(1).unwrap_or(&[]);
+    let is_large_upload = target.starts_with(b"/api/blobs/") || target.starts_with(b"/api/drop/");
+    let (has_chunked, content_length) = parse_header_framing(head);
+    let framing = if has_chunked {
+        Some(BodyFraming::Chunked(ChunkedDecodeState::new()))
+    } else {
+        content_length
+            .filter(|&n| n > 0)
+            .map(|len| BodyFraming::ContentLength { remaining: len })
+    };
+    (is_head, is_large_upload, framing)
+}
+
+fn parse_response_status(head: &[u8]) -> Option<u16> {
+    let first_line = head.split(|&b| b == b'\n').next()?;
+    let after_ver = first_line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| first_line.strip_prefix(b"HTTP/1.0 "))?;
+    if after_ver.len() < 3 {
+        return None;
+    }
+    std::str::from_utf8(&after_ver[..3]).ok()?.parse().ok()
+}
+
+fn parse_response_headers(head: &[u8], is_head_req: bool) -> RespHeaderKind {
+    let status = parse_response_status(head);
+    if status == Some(100) {
+        return RespHeaderKind::InterimContinue;
+    }
+    if status == Some(101) || contains_ascii_case_insensitive(head, b"text/event-stream") {
+        return RespHeaderKind::Streaming;
+    }
+    if status.is_some_and(|s| (100..200).contains(&s)) {
+        return RespHeaderKind::InterimOther;
+    }
+    if is_head_req || matches!(status, Some(204 | 304)) {
+        return RespHeaderKind::Final {
+            framing: None,
+            until_close: false,
+        };
+    }
+    let (has_chunked, content_length) = parse_header_framing(head);
+    if has_chunked {
+        RespHeaderKind::Final {
+            framing: Some(BodyFraming::Chunked(ChunkedDecodeState::new())),
+            until_close: false,
+        }
+    } else if let Some(len) = content_length {
+        RespHeaderKind::Final {
+            framing: (len > 0).then_some(BodyFraming::ContentLength { remaining: len }),
+            until_close: false,
+        }
+    } else {
+        RespHeaderKind::Final {
+            framing: None,
+            until_close: true,
+        }
     }
 }
 
@@ -1193,25 +1591,14 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                 if newly_read.is_empty() {
                     return std::task::Poll::Ready(Ok(()));
                 }
-                match &mut this.phase {
-                    HttpConnPhase::ReadingHeaders { .. } => {
-                        if let Err(err) = this.process_header_bytes(newly_read, cx) {
-                            return std::task::Poll::Ready(Err(err));
-                        }
-                    }
-                    HttpConnPhase::AfterResponse { .. } => {
-                        this.phase = Self::reading_headers_phase(this.header_read_timeout);
-                        if let Err(err) = this.process_header_bytes(newly_read, cx) {
-                            return std::task::Poll::Ready(Err(err));
-                        }
-                    }
-                    HttpConnPhase::ActiveRequest { .. } | HttpConnPhase::Streaming => {}
+                if let Err(err) = this.process_incoming_bytes(newly_read, cx) {
+                    return std::task::Poll::Ready(Err(err));
                 }
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
-            std::task::Poll::Pending => match &mut this.phase {
-                HttpConnPhase::ReadingHeaders { deadline, .. } => {
+            std::task::Poll::Pending => match &mut this.read_state {
+                ReqReadState::ReadingHeaders { deadline, .. } => {
                     if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -1221,8 +1608,24 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                         std::task::Poll::Pending
                     }
                 }
-                HttpConnPhase::AfterResponse { idle_deadline } => {
-                    if std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready() {
+                ReqReadState::ReadingBody {
+                    idle_deadline,
+                    total_deadline,
+                    ..
+                } => {
+                    if std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready()
+                        || std::future::Future::poll(total_deadline.as_mut(), cx).is_ready()
+                    {
+                        std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP request body read timeout",
+                        )))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+                ReqReadState::Idle { deadline } => {
+                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP keep-alive idle timeout",
@@ -1231,7 +1634,7 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                         std::task::Poll::Pending
                     }
                 }
-                HttpConnPhase::ActiveRequest { .. } | HttpConnPhase::Streaming => {
+                ReqReadState::AwaitingResponse | ReqReadState::Streaming => {
                     std::task::Poll::Pending
                 }
             },
@@ -1655,6 +2058,17 @@ async fn run_ask_human(
         return Err("invalid JSON form file: top-level value must be a JSON object".into());
     }
 
+    // Verify caller scope before publishing so non-agent tokens (such as human tokens that
+    // cannot claim a thread) fail cleanly without leaving an orphan thread behind.
+    let me = api_json("GET", server, "/api/me", bearer, None).await?;
+    let caller_scope = me["scope"].as_str().unwrap_or("unknown");
+    if caller_scope != "agent" {
+        return Err(format!(
+            "ask-human requires an agent token (caller scope is `{caller_scope}`)"
+        )
+        .into());
+    }
+
     let thread_slug = slug.unwrap_or_else(|| slugify(title));
     // Publish the interactive `kind: "form"` artifact with atomic server-side thread creation
     // so invalid form schemas or scanner refusals never leave orphan threads behind.
@@ -1717,15 +2131,8 @@ async fn run_ask_human(
     .await?;
 
     let web_ui_url = format!("{}/a/{}", server.trim_end_matches('/'), url_encode(&artifact_id));
-    let safe_peer_flag = std::env::var("POSTBOX_PEER")
-        .ok()
-        .map(|p| p.trim().to_string())
-        .filter(|p| {
-            !p.is_empty()
-                && p.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-')
-                })
-        })
+    let safe_peer_flag = crate::client::resolve_cli_peer(None)
+        .filter(|p| is_safe_peer_flag(p))
         .map(|p| format!(" --as-peer {p}"))
         .unwrap_or_default();
     let watch_command = if is_safe_watch_id(&artifact_id) {
@@ -1757,10 +2164,19 @@ async fn run_ask_human(
     Ok(())
 }
 
+fn is_safe_peer_flag(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_503_BODY, contains_http_header_end, is_safe_watch_id, loopback_url, update_tail,
+        BUSY_503_BODY, BodyFraming, ChunkedDecodeState, find_http_header_end, is_safe_peer_flag,
+        is_safe_watch_id, loopback_url, parse_request_headers,
     };
 
     #[test]
@@ -1773,17 +2189,35 @@ mod tests {
     }
 
     #[test]
-    fn http_header_end_detects_split_crlf_boundaries() {
-        let mut tail = [0u8; 3];
-        let mut tail_len = 0usize;
-        for chunk in [b"GET / HTTP/1.1\r\nHost: x\r".as_slice(), b"\n\r".as_slice()] {
-            assert!(!contains_http_header_end(&tail[..tail_len], chunk));
-            update_tail(&mut tail, &mut tail_len, chunk);
-        }
-        assert!(contains_http_header_end(&tail[..tail_len], b"\n"));
-        assert!(contains_http_header_end(b"", b"GET / HTTP/1.1\r\n\r\n"));
+    fn http_header_end_and_framing_helpers_work_cleanly() {
+        assert_eq!(
+            find_http_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nextra"),
+            Some(27)
+        );
+        assert_eq!(find_http_header_end(b"GET / HTTP/1.1\n\nextra"), Some(16));
+        assert_eq!(find_http_header_end(b"GET / HTTP/1.1\r\nHost: x\r\n"), None);
+
+        let (is_head, is_large_upload, framing) =
+            parse_request_headers(b"POST /api/auth/login HTTP/1.1\r\nContent-Length: 16\r\n\r\n");
+        assert!(!is_head);
+        assert!(!is_large_upload);
+        assert_eq!(framing, Some(BodyFraming::ContentLength { remaining: 16 }));
+
+        let (is_head, is_large_upload, framing) = parse_request_headers(
+            b"PUT /api/blobs/abc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        assert!(!is_head);
+        assert!(is_large_upload);
+        assert!(matches!(framing, Some(BodyFraming::Chunked(_))));
+
+        let mut dec = ChunkedDecodeState::new();
+        assert_eq!(dec.feed(b"5\r\nhello\r\n0\r\n\r\nnext"), Ok((15, true)));
+
         assert!(!BUSY_503_BODY.is_empty());
         assert!(is_safe_watch_id("art-01_ABC"));
         assert!(!is_safe_watch_id("../bad"));
+        assert!(is_safe_peer_flag("worker-1@host:0"));
+        assert!(!is_safe_peer_flag("-evil-flag"));
+        assert!(!is_safe_peer_flag("bad peer"));
     }
 }

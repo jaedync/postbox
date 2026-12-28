@@ -288,7 +288,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     if !versioned {
         // Old rows could retain the first pickup across edits. Only carry it
         // forward when exactly one answer could have received that pickup.
-        let tx = conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         tx.execute_batch(
             "ALTER TABLE form_deliveries ADD COLUMN server_rev INTEGER NOT NULL DEFAULT 0;
              UPDATE form_deliveries AS d SET server_rev = (
@@ -563,7 +566,10 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         return Ok(0);
     }
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
     let mut modified = 0usize;
     for item in work_items {
         if let Some((next_json, next_phase)) = item.thread_update {
@@ -1325,6 +1331,91 @@ mod tests {
         drop(store);
         let reopened = Store::open(&db_path, postbox_core::Config::default()).unwrap();
         assert_eq!(backfill_answered_forms(&reopened.conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn r1_l1_init_schema_and_backfill_use_begin_immediate_transactions() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static BEGINS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn trace_begin(ev: rusqlite::trace::TraceEvent<'_>) {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = ev {
+                let upper = sql.trim().to_ascii_uppercase();
+                if upper.starts_with("BEGIN") {
+                    BEGINS.with(|b| b.borrow_mut().push(upper));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("l1_begin_immediate.db");
+        {
+            let store = Store::open(&db_path, postbox_core::Config::default()).unwrap();
+            // Drop and recreate form_deliveries WITHOUT `server_rev` to trigger legacy migration in init_schema.
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE form_deliveries;
+                     CREATE TABLE form_deliveries (
+                         thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+                         artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+                         stage TEXT NOT NULL,
+                         answered_at INTEGER,
+                         delivered_at INTEGER,
+                         delivered_to TEXT,
+                         delivered_to_handle TEXT,
+                         picked_up_at INTEGER,
+                         picked_up_by TEXT,
+                         picked_up_by_handle TEXT,
+                         updated_at INTEGER NOT NULL
+                     );",
+                )
+                .unwrap();
+            seed_legacy_answered_form(
+                &store.conn,
+                "thr-l1",
+                "art-l1",
+                r#"{"fields":[{"type":"confirm","id":"go","label":"Go?","required":true}]}"#,
+                r#"{"go":true}"#,
+                500,
+                None,
+            );
+        }
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        BEGINS.with(|b| b.borrow_mut().clear());
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_begin),
+        );
+
+        init_schema(&conn).unwrap();
+        let init_begins = BEGINS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        assert!(
+            init_begins.iter().any(|s| s.starts_with("BEGIN IMMEDIATE")),
+            "L1: delivery::init_schema must use BEGIN IMMEDIATE, saw: {init_begins:?}"
+        );
+        assert!(
+            !init_begins.iter().any(|s| s == "BEGIN" || s.starts_with("BEGIN DEFERRED")),
+            "L1: delivery::init_schema must not use DEFERRED transaction, saw: {init_begins:?}"
+        );
+
+        assert_eq!(backfill_answered_forms(&conn).unwrap(), 1);
+        let backfill_begins = BEGINS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        assert!(
+            backfill_begins
+                .iter()
+                .any(|s| s.starts_with("BEGIN IMMEDIATE")),
+            "L1: delivery::backfill_answered_forms must use BEGIN IMMEDIATE, saw: {backfill_begins:?}"
+        );
+        assert!(
+            !backfill_begins
+                .iter()
+                .any(|s| s == "BEGIN" || s.starts_with("BEGIN DEFERRED")),
+            "L1: delivery::backfill_answered_forms must not use DEFERRED transaction, saw: {backfill_begins:?}"
+        );
     }
 
     #[test]

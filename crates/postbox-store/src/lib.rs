@@ -476,14 +476,18 @@ pub(crate) fn insert_thread_on_tx(
     Ok((id, rec))
 }
 
-fn map_fts5_err(err: rusqlite::Error) -> StoreError {
+pub(crate) fn is_fts5_query_error(err: &rusqlite::Error) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("fts5: syntax error")
+    msg.contains("fts5:")
+        || msg.contains("expected integer, got")
         || msg.contains("unterminated string")
         || msg.contains("no such column")
         || msg.contains("unknown special query")
         || msg.contains("malformed match expression")
-    {
+}
+
+fn map_fts5_err(err: rusqlite::Error) -> StoreError {
+    if is_fts5_query_error(&err) {
         StoreError::InvalidSearchQuery("invalid search query".into())
     } else {
         StoreError::Sql(err)
@@ -1980,158 +1984,314 @@ impl Store {
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
 pub const MAX_SEARCH_QUERY_TOKENS: usize = 16;
 const MAX_SEARCH_WILDCARDS: usize = 4;
-const MAX_SEARCH_PAREN_DEPTH: i32 = 4;
+const MAX_SEARCH_PAREN_DEPTH: usize = 4;
+pub const FTS_SEARCH_COLUMNS: &[&str] = &["title", "body"];
+pub const FTS_ARTIFACT_COLUMNS: &[&str] = &["title", "body"];
 
-/// Quote-aware FTS5 syntax and resource-bound validator for `Store::search` and `GET /api/search`.
-/// Enforces byte length, token count, wildcard limits, operator placement, balanced delimiters,
-/// and `title`/`body` column prefixes outside quoted phrases.
-pub fn validate_fts5_search_query(query: &str) -> Result<&str, StoreError> {
-    #[derive(Clone)]
-    struct FtsToken {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FtsLex {
+    LParen,
+    RParen,
+    Colon,
+    Op,
+    Word {
         text: String,
-        quoted: bool,
+        trailing_wildcard: bool,
+    },
+    Quoted {
+        term_count: usize,
+    },
+}
+
+fn is_fts5_bareword_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_control() && !ch.is_whitespace())
+}
+
+fn is_fts5_ascii_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
+}
+
+fn is_fts5_token_boundary(next: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(c) => is_fts5_ascii_ws(c) || c == ')',
     }
+}
 
-    let trimmed = query.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SEARCH_QUERY_BYTES {
-        return Err(StoreError::InvalidSearchQuery(format!(
-            "search query must be 1..={MAX_SEARCH_QUERY_BYTES} bytes"
-        )));
-    }
+fn lex_fts5_query(trimmed: &str) -> Result<Vec<FtsLex>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    let mut prev: Option<char> = None;
 
-    let mut tokens: Vec<FtsToken> = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut paren_depth: i32 = 0;
-
-    for ch in trimmed.chars() {
-        if in_quotes {
-            cur.push(ch);
-            if ch == '"' {
-                in_quotes = false;
-                tokens.push(FtsToken {
-                    text: std::mem::take(&mut cur),
-                    quoted: true,
-                });
-            }
+    while let Some(ch) = chars.next() {
+        if is_fts5_ascii_ws(ch) {
+            prev = Some(ch);
             continue;
         }
         match ch {
-            '"' => {
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
-                in_quotes = true;
-                cur.push('"');
-            }
             '(' => {
-                paren_depth += 1;
-                if paren_depth > MAX_SEARCH_PAREN_DEPTH {
-                    return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+                if !matches!(prev, None | Some('(')) && !prev.is_some_and(is_fts5_ascii_ws) {
+                    return Err("invalid search query".into());
                 }
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
+                tokens.push(FtsLex::LParen);
+                prev = Some('(');
             }
             ')' => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+                if !is_fts5_token_boundary(chars.peek().copied()) {
+                    return Err("invalid search query".into());
                 }
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
+                tokens.push(FtsLex::RParen);
+                prev = Some(')');
+            }
+            ':' => {
+                tokens.push(FtsLex::Colon);
+                prev = Some(':');
+            }
+            '"' => {
+                if !matches!(prev, None | Some('(') | Some(':'))
+                    && !prev.is_some_and(is_fts5_ascii_ws)
+                {
+                    return Err("invalid search query".into());
+                }
+                let mut has_non_ws = false;
+                let mut word_runs: usize = 0;
+                let mut in_word = false;
+                let mut closed = false;
+                while let Some(qch) = chars.next() {
+                    if qch == '"' {
+                        if chars.peek() == Some(&'"') {
+                            let _ = chars.next();
+                            has_non_ws = true;
+                            in_word = false;
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    if !qch.is_whitespace() {
+                        has_non_ws = true;
+                    }
+                    if is_fts5_bareword_char(qch) {
+                        if !in_word {
+                            word_runs += 1;
+                            in_word = true;
+                        }
+                    } else {
+                        in_word = false;
+                    }
+                }
+                if !closed || !has_non_ws || !is_fts5_token_boundary(chars.peek().copied()) {
+                    return Err("invalid search query".into());
+                }
+                tokens.push(FtsLex::Quoted {
+                    term_count: word_runs.max(1),
+                });
+                prev = Some('"');
+            }
+            '*' => {
+                return Err("leading or bare wildcard queries are not allowed".into());
+            }
+            c if is_fts5_bareword_char(c) => {
+                let mut word = String::new();
+                word.push(c);
+                while let Some(&next) = chars.peek() {
+                    if is_fts5_bareword_char(next) {
+                        word.push(next);
+                        let _ = chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if word == "NEAR" {
+                    return Err("invalid search query".into());
+                }
+                let trailing_wildcard = if chars.peek() == Some(&'*') {
+                    let _ = chars.next();
+                    if !is_fts5_token_boundary(chars.peek().copied()) {
+                        return Err("invalid search query".into());
+                    }
+                    true
+                } else {
+                    false
+                };
+                let is_keyword = matches!(word.as_str(), "AND" | "OR" | "NOT");
+                if trailing_wildcard {
+                    if is_keyword {
+                        return Err("invalid search query".into());
+                    }
+                    tokens.push(FtsLex::Word {
+                        text: word,
+                        trailing_wildcard: true,
+                    });
+                    prev = Some('*');
+                } else if is_keyword {
+                    tokens.push(FtsLex::Op);
+                    prev = Some('A');
+                } else {
+                    prev = word.chars().last();
+                    tokens.push(FtsLex::Word {
+                        text: word,
+                        trailing_wildcard: false,
                     });
                 }
             }
-            '{' | '}' => {
-                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
+            _ => {
+                return Err("invalid search query".into());
             }
-            c if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
-            }
-            other => cur.push(other),
         }
     }
-    if in_quotes || paren_depth != 0 {
-        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-    }
-    if !cur.is_empty() {
-        tokens.push(FtsToken {
-            text: cur,
-            quoted: false,
-        });
-    }
-    if tokens.is_empty() {
-        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-    }
-    if tokens.len() > MAX_SEARCH_QUERY_TOKENS {
-        return Err(StoreError::InvalidSearchQuery(format!(
-            "search query may contain at most {MAX_SEARCH_QUERY_TOKENS} terms"
-        )));
-    }
+    Ok(tokens)
+}
 
-    let is_op = |t: &FtsToken| !t.quoted && matches!(t.text.as_str(), "AND" | "OR" | "NOT");
-    if tokens.first().is_some_and(is_op) || tokens.last().is_some_and(is_op) {
-        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-    }
-    if tokens.windows(2).any(|w| is_op(&w[0]) && is_op(&w[1])) {
-        return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-    }
+struct FtsParser<'a> {
+    tokens: &'a [FtsLex],
+    pos: usize,
+    allowed_columns: &'a [&'a str],
+    token_budget: usize,
+    wildcard_count: usize,
+}
 
-    let mut wildcard_count: usize = 0;
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok.quoted {
-            if tok.text == "\"\"" {
-                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-            }
-            continue;
-        }
-        if tok.text == "NEAR" || tok.text.starts_with("NEAR/") {
-            return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-        }
-        let body_part = if let Some((col, rest)) = tok.text.split_once(':') {
-            if !matches!(col, "title" | "body") || rest.contains(':') {
-                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-            }
-            if rest.is_empty() {
-                // Allow `title:"quoted phrase"` where the quoted phrase is the immediately following token.
-                if tokens.get(idx + 1).is_some_and(|next| next.quoted) {
-                    continue;
-                }
-                return Err(StoreError::InvalidSearchQuery("invalid search query".into()));
-            }
-            rest
-        } else {
-            tok.text.as_str()
-        };
-        if body_part == "*" || body_part.starts_with('*') || body_part.contains("**") {
-            return Err(StoreError::InvalidSearchQuery(
-                "leading or bare wildcard queries are not allowed".into(),
+impl<'a> FtsParser<'a> {
+    fn charge_terms(&mut self, count: usize) -> Result<(), String> {
+        self.token_budget = self.token_budget.saturating_add(count);
+        if self.token_budget > MAX_SEARCH_QUERY_TOKENS {
+            return Err(format!(
+                "search query may contain at most {MAX_SEARCH_QUERY_TOKENS} terms"
             ));
         }
-        if body_part.contains('*') {
-            wildcard_count += 1;
-            if wildcard_count > MAX_SEARCH_WILDCARDS {
-                return Err(StoreError::InvalidSearchQuery(format!(
-                    "search query may contain at most {MAX_SEARCH_WILDCARDS} wildcards"
-                )));
+        Ok(())
+    }
+
+    fn charge_wildcard(&mut self) -> Result<(), String> {
+        self.wildcard_count += 1;
+        if self.wildcard_count > MAX_SEARCH_WILDCARDS {
+            return Err(format!(
+                "search query may contain at most {MAX_SEARCH_WILDCARDS} wildcards"
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_expr(&mut self, depth: usize) -> Result<(), String> {
+        self.parse_factor(depth)?;
+        while let Some(tok) = self.tokens.get(self.pos) {
+            match tok {
+                FtsLex::Op => {
+                    self.pos += 1;
+                    self.charge_terms(1)?;
+                    self.parse_factor(depth)?;
+                }
+                FtsLex::LParen | FtsLex::Word { .. } | FtsLex::Quoted { .. } => {
+                    self.parse_factor(depth)?;
+                }
+                FtsLex::RParen | FtsLex::Colon => break,
             }
         }
+        Ok(())
+    }
+
+    fn parse_primary(&mut self) -> Result<(), String> {
+        match self.tokens.get(self.pos) {
+            Some(FtsLex::Word {
+                trailing_wildcard, ..
+            }) => {
+                self.pos += 1;
+                self.charge_terms(1)?;
+                if *trailing_wildcard {
+                    self.charge_wildcard()?;
+                }
+                Ok(())
+            }
+            Some(FtsLex::Quoted { term_count }) => {
+                self.pos += 1;
+                self.charge_terms(*term_count)?;
+                Ok(())
+            }
+            _ => Err("invalid search query".into()),
+        }
+    }
+
+    fn parse_factor(&mut self, depth: usize) -> Result<(), String> {
+        match self.tokens.get(self.pos) {
+            Some(FtsLex::LParen) => {
+                if depth + 1 > MAX_SEARCH_PAREN_DEPTH {
+                    return Err("invalid search query".into());
+                }
+                self.pos += 1;
+                self.parse_expr(depth + 1)?;
+                if self.tokens.get(self.pos) != Some(&FtsLex::RParen) {
+                    return Err("invalid search query".into());
+                }
+                self.pos += 1;
+                Ok(())
+            }
+            Some(FtsLex::Word {
+                text,
+                trailing_wildcard,
+            }) if self.tokens.get(self.pos + 1) == Some(&FtsLex::Colon) => {
+                if *trailing_wildcard || !self.allowed_columns.contains(&text.as_str()) {
+                    return Err("invalid search query".into());
+                }
+                self.pos += 2;
+                self.parse_primary()?;
+                // Reject chained column prefixes such as `title:body:foo`.
+                if self.tokens.get(self.pos) == Some(&FtsLex::Colon) {
+                    return Err("invalid search query".into());
+                }
+                Ok(())
+            }
+            Some(FtsLex::Word { .. } | FtsLex::Quoted { .. }) => self.parse_primary(),
+            _ => Err("invalid search query".into()),
+        }
+    }
+}
+
+/// Shared structural FTS5 validator used by `Store::search`, `GET /api/search`,
+/// `Store::search_artifacts`, and `GET /api/artifacts?q=...`.
+pub fn validate_fts5_query<'a>(
+    query: &'a str,
+    allowed_columns: &[&str],
+) -> Result<&'a str, String> {
+    if query.chars().any(|ch| ch == '\0' || (ch.is_control() && ch != '\t')) {
+        return Err("invalid search query".into());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(format!(
+            "search query must be 1..={MAX_SEARCH_QUERY_BYTES} bytes"
+        ));
+    }
+
+    let tokens = lex_fts5_query(trimmed)?;
+    if tokens.is_empty() {
+        return Err("invalid search query".into());
+    }
+    let mut parser = FtsParser {
+        tokens: &tokens,
+        pos: 0,
+        allowed_columns,
+        token_budget: 0,
+        wildcard_count: 0,
+    };
+    parser.parse_expr(0)?;
+    if parser.pos != tokens.len() {
+        return Err("invalid search query".into());
     }
     Ok(trimmed)
+}
+
+/// Hardened FTS5 syntax and resource-bound validator for `Store::search` and `GET /api/search`.
+pub fn validate_fts5_search_query(query: &str) -> Result<&str, StoreError> {
+    validate_fts5_query(query, FTS_SEARCH_COLUMNS).map_err(StoreError::InvalidSearchQuery)
+}
+
+/// Hardened FTS5 syntax and resource-bound validator for `Store::search_artifacts`
+/// and `GET /api/artifacts?q=...`.
+pub fn validate_fts5_artifact_query(
+    query: &str,
+) -> Result<&str, postbox_artifacts::ArtifactError> {
+    validate_fts5_query(query, FTS_ARTIFACT_COLUMNS)
+        .map_err(postbox_artifacts::ArtifactError::Validation)
 }
 
 #[cfg(test)]

@@ -450,6 +450,21 @@ async fn list_artifacts(
     let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let include_private = !matches!(principal, Principal::Public);
     let limit = q.limit.unwrap_or(50).min(200);
+    // Validate FTS5 queries before acquiring a ReadPool connection so malformed or abusive
+    // queries fail fast with HTTP 400 without touching SQLite.
+    let thread_filter_pre = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    if let Some(ref query) = q.q
+        && !query.trim().is_empty()
+    {
+        if thread_filter_pre.is_some() {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "q and thread_id cannot be combined".to_string(),
+            ));
+        }
+        postbox_store::validate_fts5_artifact_query(query)
+            .map_err(|e| map_artifact_err(e.into()))?;
+    }
     let state_c = Arc::clone(&state);
     let out = state
         .run_read(

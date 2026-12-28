@@ -325,128 +325,8 @@ fn write_artifact_rows(
     Ok(())
 }
 
-/// Quote-aware FTS5 syntax & safety validator: checks balanced quotes/parens, operator
-/// placement, leading/bare wildcards, and column prefixes ONLY outside quoted phrases (M2).
-fn validate_fts5_query_basic(query: &str, max_tokens: usize) -> Result<(), ArtifactStoreError> {
-    #[derive(Clone)]
-    struct FtsToken {
-        text: String,
-        quoted: bool,
-    }
-
-    let mut tokens: Vec<FtsToken> = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut paren_depth: i32 = 0;
-
-    for ch in query.chars() {
-        if in_quotes {
-            cur.push(ch);
-            if ch == '"' {
-                in_quotes = false;
-                tokens.push(FtsToken {
-                    text: std::mem::take(&mut cur),
-                    quoted: true,
-                });
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
-                in_quotes = true;
-                cur.push('"');
-            }
-            '(' => {
-                paren_depth += 1;
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
-            }
-            ')' => {
-                paren_depth -= 1;
-                if paren_depth < 0 {
-                    return Err(ArtifactError::Validation("invalid search query".into()).into());
-                }
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
-            }
-            c if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    tokens.push(FtsToken {
-                        text: std::mem::take(&mut cur),
-                        quoted: false,
-                    });
-                }
-            }
-            other => cur.push(other),
-        }
-    }
-    if in_quotes || paren_depth != 0 {
-        return Err(ArtifactError::Validation("invalid search query".into()).into());
-    }
-    if !cur.is_empty() {
-        tokens.push(FtsToken {
-            text: cur,
-            quoted: false,
-        });
-    }
-    if tokens.is_empty() {
-        return Err(ArtifactError::Validation("invalid search query".into()).into());
-    }
-    if tokens.len() > max_tokens {
-        return Err(ArtifactError::Validation(format!(
-            "search query may contain at most {max_tokens} terms"
-        ))
-        .into());
-    }
-
-    let is_op = |t: &FtsToken| !t.quoted && matches!(t.text.as_str(), "AND" | "OR" | "NOT");
-    if tokens.first().is_some_and(is_op) || tokens.last().is_some_and(is_op) {
-        return Err(ArtifactError::Validation("invalid search query".into()).into());
-    }
-    if tokens.windows(2).any(|w| is_op(&w[0]) && is_op(&w[1])) {
-        return Err(ArtifactError::Validation("invalid search query".into()).into());
-    }
-    for tok in &tokens {
-        if tok.quoted {
-            continue;
-        }
-        if tok.text == "*" || tok.text.starts_with('*') {
-            return Err(ArtifactError::Validation(
-                "leading or bare wildcard queries are not allowed".into(),
-            )
-            .into());
-        }
-        if let Some((col, rest)) = tok.text.split_once(':')
-            && (!matches!(col, "title" | "body") || rest.contains(':'))
-        {
-            return Err(ArtifactError::Validation("invalid search query".into()).into());
-        }
-    }
-    Ok(())
-}
-
 fn map_artifact_fts5_err(err: rusqlite::Error) -> ArtifactStoreError {
-    let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("fts5:")
-        || msg.contains("unterminated string")
-        || msg.contains("no such column")
-        || msg.contains("unknown special query")
-        || msg.contains("malformed match expression")
-    {
+    if crate::is_fts5_query_error(&err) {
         ArtifactError::Validation("invalid search query".into()).into()
     } else {
         ArtifactStoreError::Sql(err)
@@ -662,20 +542,9 @@ impl Store {
         include_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactSearchHit>, ArtifactStoreError> {
-        const MAX_QUERY_BYTES: usize = 256;
-        const MAX_QUERY_TOKENS: usize = 16;
-
-        let trimmed = query.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_QUERY_BYTES {
-            return Err(ArtifactError::Validation(format!(
-                "search query must be 1..={MAX_QUERY_BYTES} bytes"
-            ))
-            .into());
-        }
-
-        // Validate FTS5 syntax strictly (quote-aware) before any public-row short-circuit so
-        // malformed queries always return 400 without scanning private rows or breaking phrases.
-        validate_fts5_query_basic(trimmed, MAX_QUERY_TOKENS)?;
+        // Enforce the unified structural FTS5 validator before any public-row short-circuit so
+        // malformed or abusive queries always return 400 without scanning private rows.
+        let trimmed = crate::validate_fts5_artifact_query(query)?;
 
         // PB-B05: Short-circuit unauthenticated searches when zero public artifacts exist
         // so anonymous callers cannot trigger full FTS5 scans across private rows.

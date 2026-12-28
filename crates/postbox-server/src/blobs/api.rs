@@ -248,12 +248,12 @@ async fn drop_file(
 pub(crate) async fn store_bytes(
     state: &Arc<AppState>,
     bytes: axum::body::Bytes,
-) -> Result<(String, u64), ApiError> {
-    let blobs = Arc::clone(blob_store(state)?);
+) -> Result<(String, u64), Response> {
+    let blobs = Arc::clone(blob_store(state).map_err(IntoResponse::into_response)?);
     let size = bytes.len() as u64;
     let (sha256, record) = ingest(Arc::clone(state), blobs, Some(size), Body::from(bytes))
         .await
-        .map_err(map_upload_err)?;
+        .map_err(map_upload_response_err)?;
     Ok((sha256, record.size))
 }
 

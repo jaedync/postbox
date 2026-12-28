@@ -994,7 +994,11 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
         | StoreError::HumanTokenAlreadyExists
         | StoreError::Trash(_) => (StatusCode::CONFLICT, err.to_string()),
         StoreError::Sql(_) | StoreError::Json(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            tracing::error!(error = %err, "store error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal storage error".into(),
+            )
         }
     }
 }
