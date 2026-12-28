@@ -4179,15 +4179,15 @@ async fn q17_slow_reader_write_progress_timeout_releases_connection_permits() {
             rest = &rest[pos + marker.len()..];
             if let Some(end) = rest.find('"') {
                 let candidate = &rest[..end];
-                if candidate.starts_with('/') && !candidate.starts_with("//") {
-                    if let Ok(resp) = http.get(format!("http://{addr}{candidate}")).send().await
-                        && resp.status().is_success()
-                        && let Ok(bytes) = resp.bytes().await
-                        && bytes.len() > best_len
-                    {
-                        best_len = bytes.len();
-                        best_path = candidate.to_string();
-                    }
+                if candidate.starts_with('/')
+                    && !candidate.starts_with("//")
+                    && let Ok(resp) = http.get(format!("http://{addr}{candidate}")).send().await
+                    && resp.status().is_success()
+                    && let Ok(bytes) = resp.bytes().await
+                    && bytes.len() > best_len
+                {
+                    best_len = bytes.len();
+                    best_path = candidate.to_string();
                 }
             }
         }

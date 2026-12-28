@@ -450,10 +450,12 @@ mod tests {
         hub.upload(&blob, &progress).await.unwrap();
         srv.abort();
 
-        let reqs = seen_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 2, "expected offset=0 conflict then final empty PUT, got {reqs:?}");
-        assert!(reqs[0].contains("offset=0&"));
-        assert!(reqs[1].contains(&format!("offset={size}&")));
+        {
+            let reqs = seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2, "expected offset=0 conflict then final empty PUT, got {reqs:?}");
+            assert!(reqs[0].contains("offset=0&"));
+            assert!(reqs[1].contains(&format!("offset={size}&")));
+        }
 
         // Verify a genuinely truncated file (offset < blob.size with empty read) still errors as Changed.
         std::fs::OpenOptions::new()
