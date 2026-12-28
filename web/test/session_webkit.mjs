@@ -289,4 +289,49 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await hub.reloaded();
     await page.locator('.answer-receipt').getByText('From the phone').waitFor();
   });
+
+  scenario('a second press on Trash while it runs sends no second request', async (hub) => {
+    const { page } = hub;
+    const slow = Promise.withResolvers();
+    hub.answers.set('/api/threads/review-2/trash', async () => { await slow.promise; return null; });
+    await hub.openTopic('review-2');
+    const trash = page.locator('.thread-trash-btn');
+    await trash.evaluate((button) => { button.click(); button.click(); });
+    slow.resolve();
+    await hub.notice.getByText('Moved to Trash.').waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(hub.sentTo('/trash').length, 1);
+    assert.match(await hub.notice.innerText(), /Moved to Trash\./);
+  });
+
+  scenario('the card for decision alerts goes with the session and comes back with a token', async (hub) => {
+    const { page } = hub;
+    await hub.settings();
+    const card = page.getByRole('heading', { name: 'Decision alerts' });
+    await card.waitFor();
+    hub.ended = true;
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await card.waitFor({ state: 'detached' });
+    hub.ended = false;
+    await page.getByLabel('Bearer token').fill('a-token');
+    await page.locator('.token-form').getByRole('button', { name: 'Save' }).tap();
+    await card.waitFor();
+    assert.equal(await card.count(), 1);
+    await hub.shot('settings-after-sign-in');
+  });
+
+  scenario('a new token in Settings ends the highlight of an agent that worked', async (hub) => {
+    const { page } = hub;
+    await hub.settings();
+    hub.mock.emitSse('peer_activity', { actor_handle: 'reviewer-1' });
+    await page.waitForResponse('**/api/activity');
+    await page.getByLabel('Bearer token').fill('another-token');
+    await page.locator('.token-form').getByRole('button', { name: 'Save' }).tap();
+    await hub.notice.getByText('Token saved.').waitFor();
+    await page.waitForTimeout(4000);
+    await page.evaluate(() => { location.hash = '#/agents'; });
+    await page.locator('[data-agent-handle="reviewer-1"]').first().waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('.is-activity-pulse').count(), 0);
+  });
 }

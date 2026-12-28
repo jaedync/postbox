@@ -2505,6 +2505,8 @@ function stopEvents() {
   window.clearTimeout(highlightAgentTimer);
   sseRefreshTimer = offlineVersionCheckTimer = highlightAgentTimer = null;
   pendingSseRefresh = pendingSseNeedsActivity = sseRefreshNeedsActivity = false;
+  // Its timer is gone, so nothing else ends the highlight.
+  if (state.highlightedAgent !== null) dispatch({ type: "HIGHLIGHT_AGENT", handle: null });
 }
 
 /** A file that is open without its thread gets its new revision here. */
@@ -3459,8 +3461,11 @@ function stageFor(art) {
 }
 
 function dropStage() {
-  activeStage?.stage.dispose();
+  if (!activeStage) return;
+  activeStage.stage.dispose();
   activeStage = null;
+  // A revision that still loads was for the stage that closed.
+  revisionChoice += 1;
 }
 
 function dropHiddenStage() {
@@ -5404,6 +5409,22 @@ function renderSessionToken() {
   return tokenSection;
 }
 
+/** Shows the card for decision alerts above the password while someone is signed in. */
+function syncPushSettings() {
+  const { section } = passwordSettings;
+  const card = section.parentElement.querySelector(":scope > .push-settings");
+  if (demoMode || isSignedOut(state)) {
+    card?.remove();
+    return;
+  }
+  if (card) return;
+  const push = el("section", "settings-card push-settings");
+  const controls = el("div", "push-controls");
+  push.append(el("h3", "section-heading", "Decision alerts"), controls);
+  section.before(push);
+  mountPushSettings(controls, { api });
+}
+
 function renderSettingsView() {
   dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
@@ -5432,20 +5453,13 @@ function renderSettingsView() {
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     passwordSettings.sync(state);
+    syncPushSettings();
     renderSettingsAdminSlots();
     return;
   }
 
   lastDetailSig = "settings";
   const wrap = el("div", "settings-view");
-  if (!demoMode && !isSignedOut(state)) {
-    const push = el("section", "settings-card");
-    const controls = el("div", "push-controls");
-    push.append(el("h3", "section-heading", "Decision alerts"), controls);
-    wrap.append(push);
-    mountPushSettings(controls, { api });
-  }
-
   if (profilePhotos) wrap.prepend(profilePhotos.settings());
 
   // 1. Password
@@ -5453,6 +5467,7 @@ function renderSettingsView() {
   passwordSettings.reset();
   passwordSettings.sync(state);
   wrap.append(pwSection);
+  syncPushSettings();
 
   // 2. Appearance & Terminal Color Schemes
   const themeSection = el("section", "settings-card");

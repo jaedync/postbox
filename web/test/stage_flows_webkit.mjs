@@ -145,6 +145,33 @@ for (const profile of Object.keys(devicesUnderTest)) {
     await word(page, 'two');
   });
 
+  test(`${profile}: a slow older revision does not replace a file that was opened again`, async (t) => {
+    const { page } = await signedIn(t, profile);
+    const made = publish('site', pageWith('one'));
+    publish('site', pageWith('two'), '--update', made.id);
+    await open(page, made.id);
+    await word(page, 'two');
+    const slow = Promise.withResolvers();
+    const asked = Promise.withResolvers();
+    await page.route((url) => url.pathname === `/api/artifacts/${made.id}` && url.searchParams.get('rev') === '1', async (route) => {
+      asked.resolve();
+      await slow.promise;
+      await route.fallback();
+    });
+    await page.locator('.thread-more-btn').filter({ visible: true }).tap();
+    await page.getByRole('menuitemradio', { name: 'Revision 1' }).tap();
+    await asked.promise;
+    await page.evaluate(() => { location.hash = '#/settings'; });
+    await page.locator('.stage').waitFor({ state: 'detached' });
+    await open(page, made.id);
+    await word(page, 'two');
+    const answered = page.waitForResponse((res) => new URL(res.url()).searchParams.get('rev') === '1');
+    slow.resolve();
+    await (await answered).finished();
+    await page.waitForTimeout(500);
+    await word(page, 'two');
+  });
+
   test(`${profile}: a new revision waits while the file is in full screen`, async (t) => {
     const { page, shot } = await signedIn(t, profile);
     const made = publish('site', pageWith('one'));
