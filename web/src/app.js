@@ -337,6 +337,7 @@ const uiVersion = createUiVersionController({
 const api = createApiClient({
   demoMode,
   onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
+  onSessionEnded: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
   clearToken() {
     saveStoredToken("");
     redrawSessionToken();
@@ -796,10 +797,6 @@ async function applyPendingDeepLink() {
         thread = await resolveThreadById(target.id);
       } catch (err) {
         if (pendingDeepLink !== target) return;
-        if (err?.status === 401) {
-          dispatch({ type: "SYNC_AUTH_REQUIRED" });
-          return;
-        }
         linkFailed(target, err);
         return;
       }
@@ -821,10 +818,6 @@ async function applyPendingDeepLink() {
         raw = await api.getArtifact(target.id);
       } catch (err) {
         if (pendingDeepLink !== target) return;
-        if (err?.status === 401) {
-          dispatch({ type: "SYNC_AUTH_REQUIRED" });
-          return;
-        }
         linkFailed(target, err);
         return;
       }
@@ -864,11 +857,6 @@ async function applyPendingDeepLink() {
         dispatch({ type: 'LINK_OPENED' });
       } catch (err) {
         if (!currentVisit()) return;
-        if (err?.status === 401) {
-          pendingDeepLink = target;
-          dispatch({ type: "SYNC_AUTH_REQUIRED" });
-          return;
-        }
         linkFailed(target, err);
       }
     }
@@ -1348,6 +1336,12 @@ function noteTopicChanges(prev, action) {
   if (state.trashedThreads !== prev.trashedThreads && trashReads.discard()) scheduleSseRefresh(false);
 }
 
+/** An ended session has its own screen, and an error of an older sign-in has no place on this page. */
+function noticeFailure(error, fallback) {
+  if (error?.sessionEnded) return;
+  dispatch({ type: "NOTICE_ERROR", text: error?.message || fallback });
+}
+
 function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
@@ -1701,7 +1695,6 @@ async function markOpenedReportRead() {
   } catch (error) {
     if (seen !== readMarkedFor) return;
     seen.delete(key);
-    if (error?.status === 401) return dispatch({ type: 'SYNC_AUTH_REQUIRED' });
     console.warn('Could not mark the report as read.', error?.status);
   }
 }
@@ -1746,7 +1739,6 @@ async function markActiveThreadRead(thread, conversation = null) {
   } catch (err) {
     if (seen !== readMarkedFor) return;
     seen.delete(key);
-    if (err?.status === 401) return dispatch({ type: 'SYNC_AUTH_REQUIRED' });
     console.warn('Could not mark the visible post as read.', err?.status);
   }
 }
@@ -1789,12 +1781,8 @@ async function markAllArtifactsRead() {
           readMarkedFor.add(`${id}:${last.id}`);
         }
         saved.add(id);
-      } catch (error) {
+      } catch {
         if (state.artifactReads !== batch) return;
-        if (error?.status === 401) {
-          dispatch({ type: 'SYNC_AUTH_REQUIRED' });
-          return;
-        }
         failed = true;
       }
     }
@@ -1821,19 +1809,16 @@ async function ensureThreadArtifact(threadId) {
   const visitAtStart = postLink.target;
   try {
     const timelinePromise = needsMessages ? api.getThreadTimeline(threadId).catch(error => {
-      if (error?.status === 401 || error?.status === 403) {
-        dispatch({ type: 'SYNC_AUTH_REQUIRED' });
-        return null;
-      }
+      if (error?.sessionEnded) return null;
       messagesFailedFor.add(threadId);
-      dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
+      noticeFailure(error, 'Could not refresh the discussion.');
       return null;
     }) : Promise.resolve(null);
 
     const artifactId = current.artifact_id;
     // The posts still show when the artifact does not load.
     let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId, undefined, current.artifact_kind).catch(error => {
-      dispatch({ type: "NOTICE_ERROR", text: error?.message || "Failed to load thread details." });
+      noticeFailure(error, "Failed to load thread details.");
       return null;
     }) : current.artifact;
 
@@ -1884,7 +1869,7 @@ async function ensureThreadArtifact(threadId) {
       },
     });
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to load thread details." });
+    noticeFailure(err, "Failed to load thread details.");
   } finally {
     artifactLoadsInFlight.delete(threadId);
     if (retryCurrent) void ensureThreadArtifact(threadId);
@@ -2011,6 +1996,7 @@ async function runThreadCommand(threadId, action) {
       ...(closes ? [{ type: 'CLOSE_OR_BACK' }] : [])]) : null;
   const visit = readerActing(threadId, action === 'snooze' ? 'snooze' : null);
   const route = routeSeq;
+  const signedIn = api.trackSession();
   const row = action === 'snooze' ? rowLeaving(threadId, 'right') : null;
   try {
     let res;
@@ -2023,6 +2009,7 @@ async function runThreadCommand(threadId, action) {
     }
     readerActed(threadId, true, visit);
     await row?.left();
+    if (!signedIn()) return;
     const nextState =
       res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
     dispatch({
@@ -2046,7 +2033,7 @@ async function runThreadCommand(threadId, action) {
       dispatch({ type: "NOTICE_INFO", text: COMMAND_NOTICE_LABELS[action] || "Updated thread." });
     }
   } catch (err) {
-    if (state.notice.text !== POST_UNAVAILABLE) dispatch({ type: "NOTICE_ERROR", text: err?.message || "Command failed." });
+    if (state.notice.text !== POST_UNAVAILABLE) noticeFailure(err, "Command failed.");
   }
 }
 
@@ -2058,15 +2045,22 @@ async function runBulkCommand(ids, action) {
     return;
   }
   const route = routeSeq;
+  const signedIn = api.trackSession();
   let okCount = 0;
   let lastError = null;
   const tokens = new Map(action === 'snooze' ? targets.map(id =>
     [id, advanceToken(state, id, { type: 'THREAD_PHASE_CHANGED', id, state: { phase: 'snoozed' } })]) : []);
   const visits = new Map(targets.map(id => [id, readerActing(id, action === 'snooze' ? 'snooze' : null)]));
   for (const id of targets) {
+    // The rest must not run for the next person who signs in.
+    if (!signedIn()) {
+      readerActed(id, false, visits.get(id));
+      continue;
+    }
     try {
       const res = await api.sendCommand(id, action);
       readerActed(id, true, visits.get(id));
+      if (!signedIn()) continue;
       const nextState =
         res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
       dispatch({
@@ -2084,6 +2078,7 @@ async function runBulkCommand(ids, action) {
       lastError = err;
     }
   }
+  if (!signedIn()) return;
   dispatch({ type: "BULK_CLEAR" });
   if (lastError && okCount === 0) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
@@ -2103,10 +2098,15 @@ async function runTrashThreads(ids) {
   const tokens = new Map(targets.map(id => [id, advanceToken(state, id, { type: 'THREAD_TRASHED', id })]));
   const visits = new Map(targets.map(id => [id, readerActing(id, 'trash')]));
   const route = routeSeq;
+  const signedIn = api.trackSession();
   const trashedIds = [];
   let lastError = null;
 
   for (const id of targets) {
+    if (!signedIn()) {
+      readerActed(id, false, visits.get(id));
+      continue;
+    }
     const row = targets.length === 1 ? rowLeaving(id, 'left') : null;
     try {
       let res;
@@ -2119,6 +2119,7 @@ async function runTrashThreads(ids) {
       }
       readerActed(id, true, visits.get(id));
       await row?.left();
+      if (!signedIn()) continue;
       dispatch({
         type: "THREAD_TRASHED",
         id,
@@ -2135,6 +2136,7 @@ async function runTrashThreads(ids) {
     }
   }
 
+  if (!signedIn()) return;
   dispatch({ type: "BULK_CLEAR" });
   if (trashedIds.length === 0 && lastError) {
     // "Post unavailable" explains a rejected Trash of a lost post better than its error.
@@ -2154,13 +2156,19 @@ async function runTrashThreads(ids) {
 async function runRestoreThreads(ids) {
   const targets = [...new Set(ids || [])];
   if (targets.length === 0) return;
+  const signedIn = api.trackSession();
   let okCount = 0;
   let lastError = null;
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
   for (const id of targets) {
+    if (!signedIn()) {
+      readerActed(id, false, visits.get(id));
+      continue;
+    }
     try {
       await api.restoreThread(id);
       readerActed(id, true, visits.get(id));
+      if (!signedIn()) continue;
       dispatch({ type: "THREAD_RESTORED", id });
       okCount += 1;
     } catch (err) {
@@ -2168,6 +2176,7 @@ async function runRestoreThreads(ids) {
       lastError = err;
     }
   }
+  if (!signedIn()) return;
   if (okCount === 0 && lastError) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Restore failed." });
   } else if (okCount > 0) {
@@ -2183,6 +2192,7 @@ async function runPurgeThread(id) {
   const token = advanceToken(state, id, { type: 'THREAD_PURGED', id });
   const visit = readerActing(id, 'trash');
   const route = routeSeq;
+  const signedIn = api.trackSession();
   try {
     try {
       await api.purgeThread(id);
@@ -2191,12 +2201,13 @@ async function runPurgeThread(id) {
       throw err;
     }
     readerActed(id, true, visit);
+    if (!signedIn()) return;
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id, keepVisit: route !== routeSeq });
     readerAdvanced(token, route);
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Permanent delete failed." });
+    noticeFailure(err, "Permanent delete failed.");
   }
 }
 
@@ -2357,10 +2368,9 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     void refreshPasswordStatus();
     void applyPendingDeepLink();
   } catch (err) {
-    if (!read.isCurrent()) return;
-    if (err?.status === 401 || err?.status === 403) {
-      dispatch({ type: "SYNC_AUTH_REQUIRED" });
-    } else if (!read.isNewest()) {
+    // The API client ended a refused session before this, and its lists with it.
+    if (err?.sessionEnded || !read.isCurrent()) return;
+    if (!read.isNewest()) {
       // The list that runs now reports the state of the connection.
     } else if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
       // Keep the healthy SSE stream intact; surface a clickable sync error without triggering a reconnect loop.
@@ -2502,7 +2512,6 @@ function reconnectEvents() {
         void uiVersion.checkServerVersionNow();
       }
     },
-    onAuthRequired: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
     onOffline: (error) => {
       dispatch({ type: "SYNC_OFFLINE", error });
       if (!demoMode && offlineVersionCheckTimer === null) {
@@ -2540,6 +2549,13 @@ function reconnectEvents() {
       scheduleSseRefresh(needsActivity);
     },
   });
+}
+
+/** The credentials changed or came back. From here, the answers to older requests say nothing about the session. */
+function startSession() {
+  api.beginSession();
+  reconnectEvents();
+  return refreshThreads();
 }
 
 function showCount(badge, count, context) {
@@ -3271,12 +3287,6 @@ function renderThreadList(filter) {
   settleRows?.();
 }
 
-/** The answers stay in the form. After a refused session they wait for the next sign-in. */
-function answerNotSent(err) {
-  if (err?.status === 401) return dispatch({ type: "SYNC_AUTH_REQUIRED" });
-  dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
-}
-
 async function submitDecision(thread, artifact, payload) {
   if (formSubmitsInFlight.has(thread.id)) return;
   const id = artifact.id;
@@ -3316,7 +3326,8 @@ async function submitDecision(thread, artifact, payload) {
     }
     uiVersion.flushPendingIfIdle();
   } catch (err) {
-    answerNotSent(err);
+    // The answers stay in the form. After a refused session they wait for the next sign-in.
+    noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
     inFlight.delete(thread.id);
     if (inFlight === formSubmitsInFlight && !inFlight.size) {
@@ -3360,7 +3371,7 @@ function renderDecision(thread, art) {
         if (!fresh) throw new Error("The request is unavailable. Open the inbox and try again.");
         update({ ...fresh, reloaded: true });
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err.message });
+        noticeFailure(err, "Could not load the request again.");
       }
     },
   });
@@ -3493,7 +3504,7 @@ async function openRevision(art, rev) {
     olderRevision = rev < (art.current_rev ?? rev) ? { threadId, artifact: next } : null;
     render();
   } catch (error) {
-    if (choice === revisionChoice) dispatch({ type: "NOTICE_ERROR", text: error?.message || "This revision is not available." });
+    if (choice === revisionChoice) noticeFailure(error, "This revision is not available.");
   }
 }
 
@@ -3546,7 +3557,7 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
           dispatch({ type: "NOTICE_CLEAR" });
           return true;
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to post comment." });
+          noticeFailure(err, "Failed to post comment.");
           return false;
         }
       },
@@ -3572,7 +3583,7 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
           dispatch({ type: "NOTICE_CLEAR" });
           return persistedState;
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Hunk review failed." });
+          noticeFailure(err, "Hunk review failed.");
           return false;
         }
       },
@@ -3598,7 +3609,7 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
           dispatch({ type: "NOTICE_CLEAR" });
           return true;
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Gallery decision failed." });
+          noticeFailure(err, "Gallery decision failed.");
           return false;
         }
       },
@@ -3690,7 +3701,7 @@ async function submitStandaloneDecision(artifact, payload) {
     dispatch({ type: "ARTIFACT_LOADED", id, artifact: saved });
     uiVersion.flushPendingIfIdle();
   } catch (err) {
-    answerNotSent(err);
+    noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
     standaloneFormSubmitsInFlight.delete(id);
   }
@@ -3717,7 +3728,7 @@ function renderStandaloneForm(art) {
         if (!fresh) throw new Error("This artifact is unavailable. Open the inbox and try again.");
         update({ ...fresh, reloaded: true });
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to reload artifact." });
+        noticeFailure(err, "Failed to reload artifact.");
       }
     },
   });
@@ -4499,7 +4510,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
         thread: { ...latest, messages: nextMsgs },
       });
     } catch (err) {
-      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
+      noticeFailure(err, "Reaction failed.");
     }
   };
 
@@ -4552,7 +4563,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     bindReply(composer, replyInput, replyBtn, {
       threadId: thread.id,
       send: text => postThreadReply(thread.id, text),
-      onError: err => dispatch({ type:'NOTICE_ERROR', text:err.message || 'Could not send the reply.' }),
+      onError: err => noticeFailure(err, 'Could not send the reply.'),
       onSaved: () => uiVersion.flushPendingIfIdle(),
     });
     discussion.append(composer);
@@ -4648,7 +4659,7 @@ function renderAgentsView() {
         dispatch({type:'THREAD_UPSERT',thread:{...thread,following:result.following}});
         void refreshThreads({withFleet:false});
       } catch (error) {
-        dispatch({type:'NOTICE_ERROR',text:error.message || 'Could not update Following.'});
+        noticeFailure(error, 'Could not update Following.');
       }
     },
     selectedAgent: state.agentsFilterHandle,
@@ -4666,7 +4677,7 @@ function renderAgentsView() {
         const messages = await api.listMessages(threadId);
         dispatch({ type: 'THREAD_MESSAGES_LOADED', threadId, expected, messages });
       } catch (error) {
-        dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
+        noticeFailure(error, 'Could not refresh the discussion.');
         throw error;
       }
     },
@@ -4685,7 +4696,7 @@ function renderAgentsView() {
           });
         }
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
+        noticeFailure(err, "Reaction failed.");
       }
     },
     onOpenThread: (threadId) => {
@@ -4754,10 +4765,13 @@ function renderAuthGate() {
         saveStoredToken("");
       }
       dispatch({ type: "NOTICE_CLEAR" });
-      if (demoMode) dispatch({ type: "SYNC_CONNECTING" });
-      else reconnectEvents();
-      await refreshThreads();
-      if (demoMode) dispatch({ type: "SYNC_LIVE", cursor: 1 });
+      if (demoMode) {
+        dispatch({ type: "SYNC_CONNECTING" });
+        await refreshThreads();
+        dispatch({ type: "SYNC_LIVE", cursor: 1 });
+      } else {
+        await startSession();
+      }
     } catch (err) {
       showError(err?.message || "Invalid password.", pwInput);
     } finally {
@@ -4794,8 +4808,7 @@ function renderAuthGate() {
     dispatch({ type: "NOTICE_CLEAR" });
     errorBox.hidden = true;
     if (!demoMode) {
-      reconnectEvents();
-      void refreshThreads().then(() => {
+      void startSession().then(() => {
         if (state.sync.tag === "AuthRequired") showError("The hub refused this token.", tokenInput);
       });
     }
@@ -5060,7 +5073,7 @@ function renderDevicesSlot(slot) {
         dispatch({ type: "NOTICE_INFO", text: `Approved device ${dev.user_code}.` });
         await loadAdminConsoleData();
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Device approval failed." });
+        noticeFailure(err, "Device approval failed.");
         approveBtn.disabled = false;
       }
     });
@@ -5074,7 +5087,7 @@ function renderDevicesSlot(slot) {
         dispatch({ type: "NOTICE_INFO", text: `Denied device ${dev.user_code}.` });
         await loadAdminConsoleData();
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Device denial failed." });
+        noticeFailure(err, "Device denial failed.");
         denyBtn.disabled = false;
       }
     });
@@ -5152,7 +5165,7 @@ function renderTokensSlot(slot) {
           dispatch({ type: "NOTICE_INFO", text: `Revoked token ${tok.label || tok.id}.` });
           await loadAdminConsoleData();
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Token revoke failed." });
+          noticeFailure(err, "Token revoke failed.");
           revokeBtn.disabled = false;
         }
       });
@@ -5306,10 +5319,7 @@ function renderSessionToken() {
       saveStoredToken("");
       redrawSessionToken({ focus: true });
       dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
-      if (!demoMode) {
-        reconnectEvents();
-        void refreshThreads();
-      }
+      if (!demoMode) void startSession();
     });
     tokenForm.append(clearBtn);
   }
@@ -5322,8 +5332,7 @@ function renderSessionToken() {
     redrawSessionToken({ focus: true });
     dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
     if (!demoMode) {
-      reconnectEvents();
-      void refreshThreads();
+      void startSession();
       void loadAdminConsoleData();
     }
   });
@@ -5336,13 +5345,17 @@ function renderSessionToken() {
   signOutBtn.id = "settings-signout-btn";
   signOutBtn.addEventListener("click", async () => {
     signOutBtn.disabled = true;
-    profilePhotos?.clear();
-    viewerReads.discard();
     try {
       await api.logout();
     } catch (err) {
-      console.warn("Server logout failed; clearing local session.", err?.status || err?.name || err);
+      // The session cookie can still be valid, so the page must not show that the session ended.
+      console.warn("The hub did not confirm the sign-out.", err?.status || err?.name || err);
+      signOutBtn.disabled = false;
+      dispatch({ type: "NOTICE_ERROR", text: "Could not sign out. You are still signed in. Try again." });
+      return;
     }
+    profilePhotos?.clear();
+    viewerReads.discard();
     saveStoredToken("");
     dispatch({ type: "SYNC_AUTH_REQUIRED", signedOut: true });
     if (demoMode) {
@@ -5606,7 +5619,7 @@ function renderSettingsView() {
       dispatch({ type: "NOTICE_INFO", text: "Access token created." });
       await loadAdminConsoleData();
     } catch (err) {
-      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to create token." });
+      noticeFailure(err, "Failed to create token.");
     } finally {
       createBtn.disabled = false;
     }
@@ -5827,13 +5840,12 @@ async function resumeSession() {
   try {
     await api.getMe();
   } catch (error) {
-    if (error?.status !== 401) console.warn('Could not check the session.', error?.status || error?.name);
+    if (!error?.sessionEnded) console.warn('Could not check the session.', error?.status || error?.name);
     return;
   }
   if (state.sync.tag !== 'AuthRequired') return;
   dispatch({ type: 'NOTICE_CLEAR' });
-  reconnectEvents();
-  await refreshThreads();
+  await startSession();
 }
 
 if (!demoMode) {
