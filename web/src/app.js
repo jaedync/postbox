@@ -82,7 +82,7 @@ import { initPush, mountPushSettings } from "./push.js";
 import { createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
-import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, supersededLoad, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -1429,7 +1429,8 @@ function dispatch(action) {
     library?.destroy();
     library = null;
     profilePhotos?.clear();
-    dropDrafts();
+    if (action.type === 'SYNC_AUTH_REQUIRED' && !action.signedOut) holdDrafts(prev.viewer);
+    else dropDrafts();
     forumDelivery?.clear();
     forumReceipts?.clear();
     peerReads.discard();
@@ -1438,6 +1439,10 @@ function dispatch(action) {
       mountedDetail = null;
       dom.mainContent.replaceChildren();
     }
+  }
+  if (action.type === 'VIEWER_LOADED' && returnDrafts(writer => !viewerChanged(writer, state.viewer)) && mountedDetail) {
+    mountedDetail = null;
+    dom.mainContent.replaceChildren();
   }
 
   if (state.theme !== prev.theme) {
@@ -3224,6 +3229,12 @@ function renderThreadList(filter) {
   }
 }
 
+/** The answers stay in the form. After a refused session they wait for the next sign-in. */
+function answerNotSent(err) {
+  if (err?.status === 401) return dispatch({ type: "SYNC_AUTH_REQUIRED" });
+  dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
+}
+
 async function submitDecision(thread, artifact, payload) {
   if (formSubmitsInFlight.has(thread.id)) return;
   const id = artifact.id;
@@ -3261,7 +3272,7 @@ async function submitDecision(thread, artifact, payload) {
     }
     uiVersion.flushPendingIfIdle();
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
+    answerNotSent(err);
   } finally {
     inFlight.delete(thread.id);
     if (inFlight === formSubmitsInFlight && !inFlight.size) {
@@ -3619,7 +3630,7 @@ async function submitStandaloneDecision(artifact, payload) {
     dispatch({ type: "ARTIFACT_LOADED", id, artifact: saved });
     uiVersion.flushPendingIfIdle();
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
+    answerNotSent(err);
   } finally {
     standaloneFormSubmitsInFlight.delete(id);
   }
@@ -5266,7 +5277,7 @@ function renderSessionToken() {
       console.warn("Server logout failed; clearing local session.", err?.status || err?.name || err);
     }
     saveStoredToken("");
-    dispatch({ type: "SYNC_AUTH_REQUIRED" });
+    dispatch({ type: "SYNC_AUTH_REQUIRED", signedOut: true });
     if (demoMode) {
       dispatch({ type: "NOTICE_INFO", text: "Signed out." });
       signOutBtn.disabled = false;

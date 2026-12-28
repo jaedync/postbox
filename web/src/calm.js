@@ -42,6 +42,8 @@ export function createCalmController({
   withSession = (send) => send(),
 }) {
   let activeTurn = 0;
+  // The turn that still waits for its painting. sync() runs on each change of the workspace.
+  let waitingTurn = 0;
   let activeSlotKey = "";
   let renderedSignature = "";
 
@@ -102,8 +104,10 @@ export function createCalmController({
 
   async function paint() {
     const mine = ++activeTurn;
+    waitingTurn = mine;
     const resolved = await resolveUniversalPainting();
     if (mine !== activeTurn) return;
+    waitingTurn = 0;
     activeSlotKey = resolved.slotKey;
 
     if (!resolved.painting || !resolved.url) {
@@ -126,6 +130,10 @@ export function createCalmController({
   return {
     sync(shouldShow, currentCalmTag) {
       if (!shouldShow) {
+        if (waitingTurn) {
+          activeTurn += 1;
+          waitingTurn = 0;
+        }
         if (currentCalmTag !== "Hidden") {
           activeTurn += 1;
           renderedSignature = "";
@@ -134,7 +142,7 @@ export function createCalmController({
         return;
       }
       const nextKey = localSlotKey();
-      if (currentCalmTag === "Hidden" || (activeSlotKey && nextKey !== activeSlotKey && demoMode)) {
+      if ((currentCalmTag === "Hidden" && !waitingTurn) || (activeSlotKey && nextKey !== activeSlotKey && demoMode)) {
         void paint();
       }
     },

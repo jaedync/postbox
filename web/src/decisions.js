@@ -1,18 +1,37 @@
 // Drafts live only in this tab. A different user or a different request must never inherit consent.
 const drafts = new Map();
 let replies = new Map();
+let held = null;
 const revisionOf = form => form.artifact_rev ?? form.rev ?? 1;
 const kindOf = field => field.kind ?? field.type;
 
 export function dropDrafts(id) {
   if (id != null) return drafts.delete(id);
   drafts.clear();
+  held = null;
   replies.clear();
   replies = new Map();
 }
 
+/** A session ended. The form answers wait out of reach until `owner` signs in again. */
+export function holdDrafts(owner) {
+  const waiting = drafts.size && owner != null ? { owner, drafts: new Map(drafts) } : held;
+  dropDrafts();
+  held = waiting;
+}
+
+/** Someone signed in. Returns true when that is the writer, and the form answers are back. */
+export function returnDrafts(isWriter) {
+  if (!held) return false;
+  const waiting = held;
+  held = null;
+  if (!isWriter(waiting.owner)) return false;
+  for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
+  return true;
+}
+
 export function hasDrafts() {
-  return drafts.size > 0 || replies.size > 0;
+  return drafts.size > 0 || replies.size > 0 || held != null;
 }
 
 /** `boxOpen` says that the form shows its own box for feedback, also when the reader emptied it. */

@@ -81,6 +81,38 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
     assert.deepEqual(await signInScreens(page), []);
   });
 
+  test(`${profile}: a password that comes during an answer asks for a sign-in and keeps the answer`, async (t) => {
+    const server = await startServer(t, '--mode', 'local');
+    const secret = 'first-secret-11';
+    const payload = { fields: [{ id: 'why', type: 'text', label: 'Why?' }] };
+    const own = await server.post('/api/artifacts', { title: 'Standalone question', kind: 'form', payload });
+    const linked = await server.post('/api/artifacts', { title: 'Question on a thread', kind: 'form', create_thread: true, payload });
+    const pages = [];
+    for (const [made, text] of [[own, 'Standalone question'], [linked, 'Question on a thread']]) {
+      const { page } = await freshBrowser(t, server, profile, { path: `/a/${made.artifact.id}` });
+      const box = page.getByLabel('Why?').filter({ visible: true }).first();
+      await box.fill('The tests pass.');
+      pages.push({ page, box, text });
+    }
+    const { page: owner } = await freshBrowser(t, server, 'desktop');
+    await owner.locator('.thread-row').first().waitFor();
+    assert.equal(await owner.evaluate(async (json) => (await fetch('/api/auth/password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(json),
+    })).status, { new_password: secret }), 200);
+    for (const { page, box, text } of pages) {
+      const send = page.locator('form button[type="submit"]').filter({ visible: true }).first();
+      if (await page.locator('.auth-gate').count() === 0) await press(send);
+      await page.locator('.auth-gate').waitFor();
+      await page.locator('#auth-password-input').fill(secret);
+      await press(page.getByRole('button', { name: 'Sign in' }));
+      await page.getByText(text).filter({ visible: true }).first().waitFor();
+      await page.waitForFunction(() => [...document.querySelectorAll('form textarea, form input')].some((n) => n.value === 'The tests pass.'));
+      await press(send);
+      await page.locator('.answer-receipt').filter({ visible: true }).first().waitFor();
+      assert.equal(await box.count(), 0, 'the receipt takes the place of the form');
+    }
+  });
+
   test(`${profile}: a link waits for a hub that restarts, and shows no sign-in screen`, async (t) => {
     const server = await startServer(t, '--mode', 'local');
     const made = await publish(server, 'markdown', 'Findings of today');

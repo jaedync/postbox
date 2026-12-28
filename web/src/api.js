@@ -2107,6 +2107,7 @@ export function createApiClient({
         method: "POST",
         body: JSON.stringify(body),
       });
+      notifyUiVersionFromResponse(res);
       if (res.status === 409) {
         const data = await readJsonOrEmpty(res);
         return {

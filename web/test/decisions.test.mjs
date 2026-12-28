@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createInitialState, reduce, visibleThreads, isRequest, nextRequest } from "../src/state.js";
 import { normalizeArtifact } from "../src/api.js";
 import { validateFormSubmission } from "../src/renderers.js";
-import { answerRows, draftFor, saveDraft, dropDrafts } from "../src/decisions.js";
+import { answerRows, draftFor, saveDraft, dropDrafts, hasDrafts, holdDrafts, returnDrafts } from "../src/decisions.js";
 
 const thread = (n, pending = n >= 32) => ({
   id: 't-' + n, updated_at: 1000 - n,
@@ -171,6 +171,30 @@ test('a submit override covers only unanswered required fields, never approval',
   assert.equal(full.payload.allow_partial,undefined);
   assert.equal(full.payload.feedback,undefined);
   assert.equal(full.payload.human_confirmed,true);
+});
+
+test('answers wait through a sign-in for the same person and for nobody else', () => {
+  const form = { id: 'held', artifact_rev: 1, server_rev: 0, fields: [{ id: 'why', kind: 'text' }] };
+  const start = () => { dropDrafts(); saveDraft(form, { why: 'typed' }); };
+  start();
+  holdDrafts('ana');
+  assert.equal(hasDrafts(), true, 'an update of the page must not lose the answers that wait');
+  assert.deepEqual(draftFor(form).values, {}, 'nobody reads the answers before a sign-in');
+  holdDrafts(null);
+  assert.equal(returnDrafts(owner => owner === 'ana'), true);
+  assert.deepEqual(draftFor(form).values, { why: 'typed' });
+  assert.equal(returnDrafts(() => true), false, 'the answers come back once');
+  start();
+  holdDrafts('ana');
+  assert.equal(returnDrafts(owner => owner === 'ben'), false);
+  assert.equal(returnDrafts(owner => owner === 'ana'), false, 'another person ends the wait');
+  start();
+  holdDrafts(null);
+  assert.equal(returnDrafts(() => true), false, 'answers without a known writer do not wait');
+  start();
+  holdDrafts('ana');
+  dropDrafts();
+  assert.equal(returnDrafts(() => true), false, 'a sign-out forgets the answers');
 });
 
 test('free feedback stays separate from a named answer in drafts, edits and history', () => {
