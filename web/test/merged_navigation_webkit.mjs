@@ -79,6 +79,15 @@ async function checkReport(page) {
   assert.equal(await page.locator('#forum-stream').count(), 0);
 }
 
+// The app leaves the sign-in screen by itself when the session works again, so each 401 lasts until the sign-in.
+async function endSession(page, ...patterns) {
+  let ended = true;
+  page.on('request', request => { if (request.url().includes('/api/auth/login')) ended = false; });
+  for (const pattern of patterns) {
+    await page.route(pattern, route => ended ? route.fulfill({ status: 401, json: {} }) : route.fallback());
+  }
+}
+
 // Hold exactly one request. A newer visit to the same URL must be able to finish.
 async function hold(page, pattern, failure) {
   const gate = Promise.withResolvers();
@@ -200,7 +209,7 @@ for (const [name, options] of [
     }
     const response = await (await list).response();
     await response.finished();
-    await page.route('**/api/artifacts/old-card', route => route.fulfill({ status: 401, json: {} }), { times: 1 });
+    await endSession(page, '**/api/artifacts/old-card', '**/api/threads');
     await visit(page, '#/artifact/old-card');
     await page.locator('#auth-password-input').fill('test');
     await page.locator('.auth-submit-btn').tap();
@@ -297,10 +306,7 @@ for (const [name, options] of [
   scenario('sign in during report to post navigation preserves the new address', async ({ page, url }) => {
     await page.goto(url + solo);
     await checkReport(page);
-    // The app leaves the sign-in screen by itself when the session works again, so the 401 lasts until the sign-in.
-    let ended = true;
-    page.on('request', request => { if (request.url().includes('/api/auth/login')) ended = false; });
-    await page.route('**/api/threads', route => ended ? route.fulfill({ status: 401, json: {} }) : route.continue());
+    await endSession(page, '**/api/threads');
     await visit(page, post);
     await page.locator('#auth-password-input').fill('test');
     await page.locator('.auth-submit-btn').tap();
