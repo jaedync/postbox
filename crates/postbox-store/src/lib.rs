@@ -2004,7 +2004,7 @@ enum FtsLex {
 }
 
 fn is_fts5_bareword_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || (!ch.is_ascii() && !ch.is_control() && !ch.is_whitespace())
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn is_fts5_ascii_ws(ch: char) -> bool {

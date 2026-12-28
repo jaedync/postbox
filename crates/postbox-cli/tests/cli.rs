@@ -3445,3 +3445,231 @@ async fn r1_l2_ask_human_peer_resolution_leading_dash_and_scope_guard() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn r2_h1_leading_empty_lines_timeout_and_keepalive_head_framing() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    let bin = env!("CARGO_BIN_EXE_postbox");
+    let dir = TempDir::new("postbox-r2-leading-crlf");
+
+    let boot = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "token",
+            "bootstrap",
+            "--scope",
+            "agent",
+        ])
+        .output()
+        .unwrap();
+    assert!(boot.status.success());
+    let agent_tok = serde_json::from_slice::<serde_json::Value>(&boot.stdout).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut daemon = tokio::process::Command::new(bin)
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--local",
+            "--addr",
+            "127.0.0.1:0",
+        ])
+        .env("POSTBOX_MAX_HTTP_CONNECTIONS", "2")
+        .env("POSTBOX_HTTP_HEADER_READ_TIMEOUT_MS", "250")
+        .env("POSTBOX_HTTP_BODY_READ_TIMEOUT_MS", "250")
+        .env("POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS", "250")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut stdout_lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(10), stdout_lines.next_line())
+        .await
+        .expect("daemon did not report listening address")
+        .unwrap()
+        .expect("daemon exited before reporting address");
+    let addr = ready
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("http://"))
+        .expect("missing http:// address in startup line")
+        .to_string();
+
+    let assert_healthz_ok = |addr: String| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut s = TcpStream::connect(&addr).await.unwrap();
+            s.write_all(
+                format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            if resp.starts_with("HTTP/1.1 200") {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 200 OK once connection permit freed, got:\n{resp}"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+
+    let assert_pair_times_out = |addr: String, payload: &'static [u8], label: &'static str| async move {
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut sock_a = TcpStream::connect(&addr).await.unwrap();
+            let mut sock_b = TcpStream::connect(&addr).await.unwrap();
+            let _ = sock_a.write_all(payload).await;
+            let _ = sock_b.write_all(payload).await;
+            let mut saw_503 = false;
+            for (idx, sock) in [&mut sock_a, &mut sock_b].into_iter().enumerate() {
+                let mut buf = [0u8; 64];
+                let closed =
+                    tokio::time::timeout(Duration::from_millis(1200), sock.read(&mut buf)).await;
+                match closed {
+                    Ok(Ok(0)) | Ok(Err(_)) => {}
+                    Ok(Ok(n)) => {
+                        let s = String::from_utf8_lossy(&buf[..n]);
+                        if s.starts_with("HTTP/1.1 503") {
+                            saw_503 = true;
+                        } else {
+                            panic!("{label}: unexpected response on socket {idx}: {s}");
+                        }
+                    }
+                    Err(_) => panic!("{label}: leading empty-line socket {idx} held permit past header timeout"),
+                }
+            }
+            if !saw_503 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < retry_deadline,
+                "{label}: permits stayed exhausted (503)"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+
+    // 1. Bare `\r\n\r\n` and `\n\n` must NOT push a phantom pending response or bypass header timeout.
+    assert_pair_times_out(addr.clone(), b"\r\n\r\n", "H1-R2 CRLFCRLF").await;
+    assert_healthz_ok(addr.clone()).await;
+
+    assert_pair_times_out(addr.clone(), b"\n\n", "H1-R2 LFLF").await;
+    assert_healthz_ok(addr.clone()).await;
+
+    // 2. Leading `\r\n\r\n` before a real `GET /healthz` must NOT leave a phantom pending entry
+    //    blocking keepalive_idle cleanup after the response completes.
+    {
+        let mut sock = TcpStream::connect(&addr).await.unwrap();
+        let req = format!("\r\n\r\nGET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(sock);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "H1-R2(2) status: {line}");
+        let mut content_len: usize = 0;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).await.unwrap();
+
+        // Keep the socket idle: server MUST close it once the 250ms keepalive_idle expires.
+        let mut eof_buf = [0u8; 16];
+        let idle_closed =
+            tokio::time::timeout(Duration::from_millis(1200), reader.read(&mut eof_buf)).await;
+        match idle_closed {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("H1-R2(2): unexpected {n} bytes on idle socket"),
+            Err(_) => panic!("H1-R2(2): keepalive_idle did not arm after \\r\\n\\r\\nGET /healthz"),
+        }
+    }
+
+    // 3. Leading `\r\n` before `HEAD /healthz` followed by `GET /api/events` on the same keep-alive
+    //    socket must still detect `is_head = true` so RespWriteState does not consume Response #2's
+    //    headers as Response #1's body and miss `text/event-stream`.
+    {
+        let mut sock = TcpStream::connect(&addr).await.unwrap();
+        let head_req = format!("\r\nHEAD /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        sock.write_all(head_req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(sock);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "H1-R2(3) HEAD status: {line}");
+        let mut head_cl: usize = 0;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                head_cl = v.trim().parse().unwrap();
+            }
+        }
+        assert!(head_cl > 0, "HEAD /healthz must report non-zero Content-Length");
+
+        // Send GET /api/events on the SAME keep-alive connection.
+        let sse_req = format!(
+            "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {agent_tok}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        reader.get_mut().write_all(sse_req.as_bytes()).await.unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "H1-R2(3) SSE status: {line}");
+        let mut saw_sse = false;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line.to_ascii_lowercase().contains("text/event-stream") {
+                saw_sse = true;
+            }
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        assert!(saw_sse, "H1-R2(3): expected text/event-stream after \\r\\nHEAD");
+
+        // Confirm SSE stream stays open past 450ms (> 250ms keepalive_idle).
+        let eof_check = tokio::time::timeout(Duration::from_millis(450), async {
+            loop {
+                let mut ev = String::new();
+                let n = reader.read_line(&mut ev).await?;
+                if n == 0 {
+                    return Ok::<bool, std::io::Error>(true);
+                }
+            }
+        })
+        .await;
+        if let Ok(Ok(true)) = eof_check {
+            panic!("H1-R2(3): SSE stream after \\r\\nHEAD was closed prematurely (RespWriteState desync)");
+        }
+    }
+
+    let _ = daemon.kill().await;
+    let _ = daemon.wait().await;
+}

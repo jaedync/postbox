@@ -951,3 +951,96 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
         assert_eq!(h.await.unwrap().status, StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn r2_m1_fts5_blocks_unicode_punctuation_term_bypass_and_keeps_unicode_words() {
+    let hub = Hub::new();
+    let agent = Principal::Agent {
+        id: "r2-unicode-worker".into(),
+    };
+    {
+        let mut store = hub.state.store.lock().unwrap();
+        let thread = store
+            .create_thread("unicode-notes", "Café Guide", Store::target_any(), [], 10)
+            .unwrap();
+        store
+            .append_message(&thread.id, &agent, "note", "Visit café and read 日本語 notes", 11)
+            .unwrap();
+    }
+
+    let pub_reply = hub
+        .api(
+            "POST",
+            "/api/artifacts",
+            &hub.human,
+            json!({
+                "kind": "markdown",
+                "title": "Café Report",
+                "body": "Visit café and read 日本語 notes",
+                "private": false,
+                "create_thread": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(pub_reply.status, StatusCode::CREATED, "{}", pub_reply.json());
+
+    // Unicode punctuation separators (`·` U+00B7, `—` U+2014) MUST NOT bypass MAX_SEARCH_QUERY_TOKENS.
+    let bad_unicode_queries = [
+        // a·b·c·...·t (20 terms joined by U+00B7 %C2%B7)
+        "a%C2%B7b%C2%B7c%C2%B7d%C2%B7e%C2%B7f%C2%B7g%C2%B7h%C2%B7i%C2%B7j%C2%B7k%C2%B7l%C2%B7m%C2%B7n%C2%B7o%C2%B7p%C2%B7q%C2%B7r%C2%B7s%C2%B7t",
+        // a—b—...—q (17 terms joined by U+2014 %E2%80%94)
+        "a%E2%80%94b%E2%80%94c%E2%80%94d%E2%80%94e%E2%80%94f%E2%80%94g%E2%80%94h%E2%80%94i%E2%80%94j%E2%80%94k%E2%80%94l%E2%80%94m%E2%80%94n%E2%80%94o%E2%80%94p%E2%80%94q",
+        // Quoted phrase with >16 words separated by U+00B7
+        "%22a%C2%B7b%C2%B7c%C2%B7d%C2%B7e%C2%B7f%C2%B7g%C2%B7h%C2%B7i%C2%B7j%C2%B7k%C2%B7l%C2%B7m%C2%B7n%C2%B7o%C2%B7p%C2%B7q%22",
+    ];
+
+    for bad_q in bad_unicode_queries {
+        let s_reply = hub
+            .api("GET", &format!("/api/search?q={bad_q}"), &hub.human, "")
+            .await;
+        assert_eq!(
+            s_reply.status,
+            StatusCode::BAD_REQUEST,
+            "M1-R2: /api/search?q={bad_q} must return 400, got {}: {}",
+            s_reply.status,
+            String::from_utf8_lossy(&s_reply.bytes)
+        );
+
+        for tok in [None, Some(hub.human.as_str())] {
+            let a_reply = match tok {
+                Some(t) => hub.api("GET", &format!("/api/artifacts?q={bad_q}"), t, "").await,
+                None => hub.request("GET", &format!("/api/artifacts?q={bad_q}"), &[]).await,
+            };
+            assert_eq!(
+                a_reply.status,
+                StatusCode::BAD_REQUEST,
+                "M1-R2: /api/artifacts?q={bad_q} (auth={}) must return 400, got {}: {}",
+                tok.is_some(),
+                a_reply.status,
+                String::from_utf8_lossy(&a_reply.bytes)
+            );
+        }
+    }
+
+    // Accented Latin (`café` = caf%C3%A9) and CJK (`日本語` = %E6%97%A5%E6%9C%AC%E8%AA%9E) still match cleanly.
+    for valid_q in ["caf%C3%A9", "%E6%97%A5%E6%9C%AC%E8%AA%9E"] {
+        let s_reply = hub
+            .api("GET", &format!("/api/search?q={valid_q}"), &hub.human, "")
+            .await;
+        assert_eq!(s_reply.status, StatusCode::OK, "valid unicode /api/search?q={valid_q}");
+        assert!(
+            !s_reply.json().as_array().unwrap().is_empty(),
+            "valid unicode /api/search?q={valid_q} returned zero hits"
+        );
+
+        let a_reply = hub
+            .request("GET", &format!("/api/artifacts?q={valid_q}"), &[])
+            .await;
+        assert_eq!(a_reply.status, StatusCode::OK, "valid unicode /api/artifacts?q={valid_q}");
+        assert!(
+            !a_reply.json()["hits"].as_array().unwrap().is_empty(),
+            "valid unicode /api/artifacts?q={valid_q} returned zero hits"
+        );
+    }
+}

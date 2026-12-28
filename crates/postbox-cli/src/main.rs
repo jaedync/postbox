@@ -835,7 +835,7 @@ const HTTP_BODY_READ_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_BODY_READ_TIMEOUT_MS";
 const DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 60_000;
 const MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 300_000;
 const HTTP_KEEPALIVE_IDLE_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS";
-const MAX_HTTP_BODY_TOTAL_DURATION: Duration = Duration::from_secs(600);
+const MAX_HTTP_BODY_TOTAL_DURATION: Duration = Duration::from_secs(900);
 const MAX_HTTP_NON_UPLOAD_BODY_DURATION: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_RESP_HEAD_INSPECT: usize = 16 * 1024;
@@ -1145,6 +1145,8 @@ enum ReqReadState {
     ReadingHeaders {
         deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
         buf: Vec<u8>,
+        discarded_bytes: usize,
+        pending_leading_cr: bool,
     },
     ReadingBody {
         idle_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
@@ -1202,6 +1204,8 @@ impl BoundedHttpStream {
         ReqReadState::ReadingHeaders {
             deadline: Box::pin(tokio::time::sleep(timeout)),
             buf: Vec::new(),
+            discarded_bytes: 0,
+            pending_leading_cr: false,
         }
     }
 
@@ -1242,15 +1246,66 @@ impl BoundedHttpStream {
                 ReqReadState::Idle { .. } | ReqReadState::AwaitingResponse => {
                     self.read_state = Self::reading_headers_state(self.timeouts.header_read);
                 }
-                ReqReadState::ReadingHeaders { deadline, buf } => {
+                ReqReadState::ReadingHeaders {
+                    deadline,
+                    buf,
+                    discarded_bytes,
+                    pending_leading_cr,
+                } => {
+                    // RFC 9112 §2.2: skip leading empty lines (\r\n or \n) before a real request
+                    // line starts, while still counting discarded bytes toward the 64 KiB cap and
+                    // enforcing header_read deadline so bare \r\n\r\n or \n\n cannot bypass timers.
+                    if buf.is_empty() {
+                        while let Some(&b) = rest.first() {
+                            if *pending_leading_cr {
+                                if b == b'\n' {
+                                    *pending_leading_cr = false;
+                                    *discarded_bytes = discarded_bytes.saturating_add(1);
+                                    rest = &rest[1..];
+                                } else {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "invalid HTTP request line",
+                                    ));
+                                }
+                            } else if b == b'\n' {
+                                *discarded_bytes = discarded_bytes.saturating_add(1);
+                                rest = &rest[1..];
+                            } else if b == b'\r' {
+                                *pending_leading_cr = true;
+                                *discarded_bytes = discarded_bytes.saturating_add(1);
+                                rest = &rest[1..];
+                            } else {
+                                break;
+                            }
+                            if *discarded_bytes > MAX_HTTP_HEADER_BLOCK_BYTES {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "HTTP request header block exceeds limit",
+                                ));
+                            }
+                        }
+                        if rest.is_empty() {
+                            if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "HTTP header read timeout",
+                                ));
+                            }
+                            break;
+                        }
+                    }
+
                     let prev_len = buf.len();
-                    let cap_take = (MAX_HTTP_HEADER_BLOCK_BYTES + 1)
+                    let remaining_budget =
+                        MAX_HTTP_HEADER_BLOCK_BYTES.saturating_sub(*discarded_bytes);
+                    let cap_take = (remaining_budget + 1)
                         .saturating_sub(prev_len)
                         .min(rest.len());
                     buf.extend_from_slice(&rest[..cap_take]);
 
                     if let Some(end) = find_http_header_end(buf) {
-                        if end > MAX_HTTP_HEADER_BLOCK_BYTES {
+                        if discarded_bytes.saturating_add(end) > MAX_HTTP_HEADER_BLOCK_BYTES {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 "HTTP request header block exceeds limit",
@@ -1290,7 +1345,7 @@ impl BoundedHttpStream {
                         continue;
                     }
 
-                    if buf.len() > MAX_HTTP_HEADER_BLOCK_BYTES {
+                    if discarded_bytes.saturating_add(buf.len()) > MAX_HTTP_HEADER_BLOCK_BYTES {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "HTTP request header block exceeds limit",
@@ -1340,6 +1395,30 @@ impl BoundedHttpStream {
         if self.pending_is_head.is_empty() && matches!(self.read_state, ReqReadState::AwaitingResponse)
         {
             self.read_state = Self::idle_state(self.timeouts.keepalive_idle);
+        }
+    }
+
+    /// Registers the active read deadline with `cx`'s waker.
+    /// Hyper may mark `read_blocked` while `AwaitingResponse` and skip calling `poll_read`
+    /// again after flushing a response; polling the timer here ensures Tokio wakes the task
+    /// when `keepalive_idle` (or a reset `body_read` timer) expires.
+    fn arm_read_timer(&mut self, cx: &mut std::task::Context<'_>) {
+        let ready = match &mut self.read_state {
+            ReqReadState::Idle { deadline } | ReqReadState::ReadingHeaders { deadline, .. } => {
+                std::future::Future::poll(deadline.as_mut(), cx).is_ready()
+            }
+            ReqReadState::ReadingBody {
+                idle_deadline,
+                total_deadline,
+                ..
+            } => {
+                std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready()
+                    || std::future::Future::poll(total_deadline.as_mut(), cx).is_ready()
+            }
+            ReqReadState::AwaitingResponse | ReqReadState::Streaming => false,
+        };
+        if ready {
+            cx.waker().wake_by_ref();
         }
     }
 
@@ -1408,7 +1487,7 @@ impl BoundedHttpStream {
 
                     rest = &rest[cap_take..];
                     if buf.len() >= MAX_RESP_HEAD_INSPECT {
-                        if contains_ascii_case_insensitive(buf, b"text/event-stream") {
+                        if is_sse_response_headers(buf) {
                             self.read_state = ReqReadState::Streaming;
                             self.resp_state = RespWriteState::Streaming;
                         } else {
@@ -1532,12 +1611,37 @@ fn parse_response_status(head: &[u8]) -> Option<u16> {
     std::str::from_utf8(&after_ver[..3]).ok()?.parse().ok()
 }
 
+fn is_sse_response_headers(head: &[u8]) -> bool {
+    if parse_response_status(head) != Some(200) {
+        return false;
+    }
+    let mut lines = head.split(|&b| b == b'\n');
+    let _status_line = lines.next();
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let val = &line[colon + 1..];
+        if name.eq_ignore_ascii_case(b"content-type")
+            && contains_ascii_case_insensitive(val, b"text/event-stream")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_response_headers(head: &[u8], is_head_req: bool) -> RespHeaderKind {
     let status = parse_response_status(head);
     if status == Some(100) {
         return RespHeaderKind::InterimContinue;
     }
-    if status == Some(101) || contains_ascii_case_insensitive(head, b"text/event-stream") {
+    if status == Some(101) || is_sse_response_headers(head) {
         return RespHeaderKind::Streaming;
     }
     if status.is_some_and(|s| (100..200).contains(&s)) {
@@ -1653,6 +1757,7 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
             std::task::Poll::Ready(Ok(n)) => {
                 if n > 0 {
                     this.observe_written(&buf[..n]);
+                    this.arm_read_timer(cx);
                 }
                 std::task::Poll::Ready(Ok(n))
             }
@@ -1679,6 +1784,9 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
                         remaining -= take;
                     }
                 }
+                if n > 0 {
+                    this.arm_read_timer(cx);
+                }
                 std::task::Poll::Ready(Ok(n))
             }
             other => other,
@@ -1693,7 +1801,14 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                this.arm_read_timer(cx);
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
     }
 
     fn poll_shutdown(
@@ -2175,9 +2290,11 @@ fn is_safe_peer_flag(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_503_BODY, BodyFraming, ChunkedDecodeState, find_http_header_end, is_safe_peer_flag,
-        is_safe_watch_id, loopback_url, parse_request_headers,
+        BUSY_503_BODY, BodyFraming, ChunkedDecodeState, MAX_HTTP_BODY_TOTAL_DURATION,
+        RespHeaderKind, find_http_header_end, is_safe_peer_flag, is_safe_watch_id, loopback_url,
+        parse_request_headers, parse_response_headers,
     };
+    use std::time::Duration;
 
     #[test]
     fn only_a_server_on_all_interfaces_needs_another_address() {
@@ -2219,5 +2336,34 @@ mod tests {
         assert!(is_safe_peer_flag("worker-1@host:0"));
         assert!(!is_safe_peer_flag("-evil-flag"));
         assert!(!is_safe_peer_flag("bad peer"));
+    }
+
+    #[test]
+    fn r2_l1_sse_detection_requires_200_content_type_and_body_cap_matches_upload() {
+        assert_eq!(MAX_HTTP_BODY_TOTAL_DURATION, Duration::from_secs(900));
+
+        let redirect = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /a/cap/text/event-stream/\r\nContent-Length: 0\r\n\r\n";
+        assert!(
+            !matches!(parse_response_headers(redirect, false), RespHeaderKind::Streaming),
+            "307 Location containing text/event-stream must not enter Streaming"
+        );
+
+        let non_ct_header = b"HTTP/1.1 200 OK\r\nX-Debug: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n";
+        assert!(
+            !matches!(parse_response_headers(non_ct_header, false), RespHeaderKind::Streaming),
+            "non-Content-Type header containing text/event-stream must not enter Streaming"
+        );
+
+        let non_200_sse = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n";
+        assert!(
+            !matches!(parse_response_headers(non_200_sse, false), RespHeaderKind::Streaming),
+            "non-200 status with text/event-stream must not enter Streaming"
+        );
+
+        let real_sse = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(matches!(
+            parse_response_headers(real_sse, false),
+            RespHeaderKind::Streaming
+        ));
     }
 }
