@@ -1005,6 +1005,13 @@ function buildDemoFixtures() {
   };
 }
 
+const isTransientStatus = (status) => status === 408 || status === 429 || status >= 500;
+
+/** True for a request that can succeed later: the connection failed, or the server was down or busy. */
+export function isTransientError(err) {
+  return err?.status == null ? err instanceof TypeError || err?.name === "TimeoutError" : isTransientStatus(err.status);
+}
+
 async function parseErrorResponse(res) {
   const raw = await res.text().catch(() => res.statusText || "");
   let message = raw || `HTTP ${res.status}`;
@@ -1648,35 +1655,30 @@ export function createApiClient({
   let lanSessionRequest = null;
   let lanSessionCount = 0;
 
-  /** Asks for the session that a server without a password gives to a browser on the LAN. */
+  /**
+   * Asks for the session that a server without a password gives to a browser on the LAN. False means that
+   * the server refused, so the reader must sign in. A server that is down or busy did not refuse: then this
+   * throws, and the caller tries again as after any lost connection.
+   */
   async function requestLanSession() {
-    try {
-      const res = await doFetch(`${baseUrl}/api/auth/lan-session`, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-        // Every request that got a 401 waits for this answer.
-        signal: AbortSignal.timeout(LAN_SESSION_TIMEOUT_MS),
-      });
-      if (res.ok) lanSessionCount += 1;
-      return res.ok;
-    } catch (err) {
-      console.warn("Could not request a LAN session:", err?.name || err);
-      return false;
-    }
+    const res = await doFetch(`${baseUrl}/api/auth/lan-session`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      // Every request that got a 401 waits for this answer.
+      signal: AbortSignal.timeout(LAN_SESSION_TIMEOUT_MS),
+    });
+    if (isTransientStatus(res.status)) throw await parseErrorResponse(res);
+    if (res.ok) lanSessionCount += 1;
+    return res.ok;
   }
 
   /**
-   * Sends a request, and sends it once more after a 401 if the server gives this browser a LAN session.
+   * Runs `send`, and runs it once more after a 401 if the server gives this browser a LAN session.
    * Requests that fail together share one LAN session request.
    */
-  async function fetchWithSession(path, options, headers = {}) {
-    const send = () => doFetch(`${baseUrl}${path}`, {
-      credentials: "same-origin",
-      ...options,
-      headers: { ...authHeaders(), ...headers },
-    });
+  async function withSession(send, signal) {
     const token = getToken?.() || "";
     const countAtStart = lanSessionCount;
     const res = await send();
@@ -1685,10 +1687,18 @@ export function createApiClient({
       lanSessionRequest ??= requestLanSession().finally(() => { lanSessionRequest = null; });
       if (!(await lanSessionRequest)) return res;
     }
-    options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     // The server reads a bearer token before the session cookie, so a refused token must go.
     if (token && getToken() === token) clearToken();
     return send();
+  }
+
+  function fetchWithSession(path, options, headers = {}) {
+    return withSession(() => doFetch(`${baseUrl}${path}`, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...authHeaders(), ...headers },
+    }), options.signal);
   }
 
   async function requestJson(path, options = {}) {
@@ -1736,6 +1746,7 @@ export function createApiClient({
 
   return {
     isDemo: false,
+    withSession,
     async listThreads() {
       return requestJson("/api/threads");
     },
@@ -2092,10 +2103,8 @@ export function createApiClient({
       }
       if (payload.feedback?.trim()) body.feedback = payload.feedback;
       if (payload.allow_partial === true) body.allow_partial = true;
-      const res = await doFetch(`${baseUrl}/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
+      const res = await fetchWithSession(`/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
         method: "POST",
-        credentials: "same-origin",
-        headers: authHeaders(),
         body: JSON.stringify(body),
       });
       if (res.status === 409) {

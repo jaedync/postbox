@@ -72,15 +72,47 @@ test("a refused LAN session keeps the 401 of the first request for the sign-in s
   assert.equal(server.requests.length, 3, "a refused request is not sent again");
 });
 
-test("a LAN session that cannot be requested leaves the 401 in place", async () => {
-  const api = createApiClient({
-    getToken: () => "",
-    fetchImpl: async (url) => {
-      if (url === LAN_SESSION) throw new TypeError("Load failed");
-      return json(401, { error: "Authentication required" });
-    },
+// A 401 opens the sign-in screen, which a hub without a password cannot pass. A hub that gave no answer
+// about the session is a connection problem, and the caller tries again.
+for (const [name, answer, status] of [
+  ["a lost connection", () => { throw new TypeError("Load failed"); }, undefined],
+  ["a restart behind a proxy", () => new Response("", { status: 502 }), 502],
+  ["a busy hub", () => json(429, { error: "slow down" }), 429],
+]) {
+  test(`${name} during the LAN session request is not a refused sign-in`, async () => {
+    const server = makeServer({ passwordless: true });
+    let down = true;
+    const api = createApiClient({
+      getToken: () => "",
+      fetchImpl: async (url, opts) => (url === LAN_SESSION && down ? answer() : server.fetchImpl(url, opts)),
+    });
+    const [list, ticket] = await Promise.allSettled([api.listThreads(), api.requestEventTicket()]);
+    assert.ok(list.reason instanceof Error && ticket.reason instanceof Error);
+    assert.deepEqual([list.reason.status, ticket.reason.status], [status, status]);
+    down = false;
+    assert.deepEqual(await api.listThreads(), [{ url: "/api/threads" }]);
   });
-  await assert.rejects(() => api.listThreads(), (err) => err.status === 401);
+}
+
+test("an answer to a form is sent again with the LAN session that replaces an ended one", async () => {
+  const server = makeServer({ passwordless: true });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });
+  await api.listThreads();
+  server.cookie = false; // the hub ended this session
+  const sent = await api.submitArtifactAnswers("form-1", { server_rev: 0, artifact_rev: 1, answers: { go: "Yes" } });
+  assert.equal(sent.conflict, false);
+  const answers = server.requests.filter((r) => r.url === "/api/artifacts/form-1/answers");
+  assert.equal(answers.length, 2);
+  assert.deepEqual(answers.map((r) => r.method), ["POST", "POST"]);
+  assert.equal(server.lanRequests().length, 2);
+});
+
+test("withSession gives the LAN session to a request that another module sends", async () => {
+  const server = makeServer({ passwordless: true });
+  const api = createApiClient({ getToken: () => "", fetchImpl: server.fetchImpl });
+  const res = await api.withSession(() => server.fetchImpl("/api/push/vapid-public-key", { method: "GET" }));
+  assert.equal(res.status, 200);
+  assert.equal(server.lanRequests().length, 1);
 });
 
 test("a valid bearer token or cookie never asks for a LAN session", async () => {

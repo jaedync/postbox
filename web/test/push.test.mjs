@@ -172,7 +172,7 @@ function browser() {
   const events = {};
   const f = {
     current: null, updates: 0, decision: "granted", config: { enabled: true, public_key: publicKey },
-    api: { isDemo: false }, container: element(), stored, calls, events,
+    api: { isDemo: false, withSession: (send) => send() }, container: element(), stored, calls, events,
     sub: {
       options: { applicationServerKey: point },
       toJSON() { return { endpoint, keys }; },
@@ -363,6 +363,21 @@ test("a live inbox closes only alerts for completed requests, including answers 
   assert.deepEqual(closed, ["complete"], "a re-ask cancels stale cleanup");
 });
 
+test("a check that starts before the browser has a session gets one, in place of an error", async () => {
+  const f = browser();
+  const answer = f.env.fetch;
+  let signedIn = false;
+  f.env.fetch = async (path, options) => signedIn ? answer(path, options) : new Response("", { status: 401 });
+  f.api.withSession = async (send) => {
+    const res = await send();
+    if (res.status !== 401) return res;
+    signedIn = true;
+    return send();
+  };
+  const { controller } = await mount(f);
+  assert.equal(controller.state, "Off");
+});
+
 test("startup does not query push permission before this browser opts in", async () => {
   const { initPush } = await import("../src/push.js");
   const f = browser();
@@ -382,7 +397,7 @@ test("startup refreshes a prior opt-in without another prompt; a new server ID r
   await click();
   f.calls.length = 0;
   f.id = "sub-2";
-  const next = initPush({ api: {}, env: f.env });
+  const next = initPush({ api: { ...f.api }, env: f.env });
   await next.ready;
   assert.equal(next.state, "On");
   assert.deepEqual(f.calls, ["register", `GET ${configPath}`, `POST ${subscriptions}`, `DELETE ${subscriptions}/sub-1`]);

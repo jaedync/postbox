@@ -73,12 +73,15 @@ function createController(api, env) {
   let render;
 
   async function request(path, method = "GET", body) {
-    const headers = { "Content-Type": "application/json" };
-    const token = loadStoredToken();
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const res = await env.fetch(path, {
-      method, headers, body: JSON.stringify(body), credentials: "same-origin",
-      mode: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000),
+    // This check can be the first request of a page, before the browser has a session.
+    const res = await api.withSession(() => {
+      const headers = { "Content-Type": "application/json" };
+      const token = loadStoredToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+      return env.fetch(path, {
+        method, headers, body: JSON.stringify(body), credentials: "same-origin",
+        mode: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000),
+      });
     });
     if (method === "DELETE" && res.status === 404) return;
     if (!res.ok) throw new Error("Push request failed");

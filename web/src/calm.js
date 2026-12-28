@@ -39,6 +39,7 @@ export function createCalmController({
   paintingBaseUrl = "/paintings",
   demoMode = false,
   getToken = null,
+  withSession = (send) => send(),
 }) {
   let activeTurn = 0;
   let activeSlotKey = "";
@@ -52,15 +53,17 @@ export function createCalmController({
   async function resolveUniversalPainting() {
     if (!demoMode) {
       try {
-        const headers = {};
-        const token = typeof getToken === "function" ? getToken() : "";
-        if (token) {
-          headers.Authorization = `Bearer ${token}`;
-        }
-        const res = await fetch("/api/calm/current", {
-          cache: "no-cache",
-          credentials: "same-origin",
-          headers,
+        const res = await withSession(() => {
+          const headers = {};
+          const token = typeof getToken === "function" ? getToken() : "";
+          if (token) {
+            headers.Authorization = `Bearer ${token}`;
+          }
+          return fetch("/api/calm/current", {
+            cache: "no-cache",
+            credentials: "same-origin",
+            headers,
+          });
         });
         if (res.ok) {
           const data = await res.json();
