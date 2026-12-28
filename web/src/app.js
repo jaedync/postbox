@@ -322,7 +322,7 @@ function keepsUnsentText() {
 
 const uiVersion = createUiVersionController({
   demoMode,
-  isBusy: () => commandHold.isHeld() || formSubmitsInFlight.size > 0 || standaloneFormSubmitsInFlight.size > 0,
+  isBusy: () => commandHold.isHeld(),
   // A reload would drop a held link, after which the default row can be read.
   // While any link is active (pending, held, opened or a linked post) the update
   // waits: a list change after the reload starts could end the link on this page.
@@ -3393,7 +3393,6 @@ async function submitDecision(thread, artifact, payload) {
       pendingSseNeedsActivity = false;
       void refreshThreads();
     }
-    uiVersion.flushPendingIfIdle();
   }
 }
 
@@ -3423,7 +3422,7 @@ function renderDecision(thread, art) {
       update({ ...art, editing: false });
       dom.mainContent.querySelector('.form-edit')?.focus();
     },
-    onSubmit: payload => submitDecision(thread, art, payload),
+    onSubmit: payload => commandHold.run(() => submitDecision(thread, art, payload)),
     onReload: async () => {
       try {
         const fresh = await loadNormalizedArtifact(art.id);
@@ -3765,7 +3764,6 @@ async function submitStandaloneDecision(artifact, payload) {
     noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
     standaloneFormSubmitsInFlight.delete(id);
-    uiVersion.flushPendingIfIdle();
   }
 }
 
@@ -3783,7 +3781,7 @@ function renderStandaloneForm(art) {
       dropDrafts(art.id);
       update({ ...art, editing: false });
     },
-    onSubmit: (payload) => submitStandaloneDecision(art, payload),
+    onSubmit: (payload) => commandHold.run(() => submitStandaloneDecision(art, payload)),
     onReload: async () => {
       try {
         const fresh = await loadNormalizedArtifact(art.id);

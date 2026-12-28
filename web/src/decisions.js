@@ -47,13 +47,13 @@ function requestClosed(id, draft, { threads, trashedThreads, view, listLoaded })
   const threadId = draft.threadId ?? row?.id;
   if (!listLoaded || threadId == null || (view.tag === 'Artifact' && view.id === id)) return false;
   if (topicGone(threadId, { threads, trashedThreads, listLoaded })) return true;
-  // A report in the topic takes the place of an answered form in the list, and the hub still takes a changed answer.
-  if (row.artifact_id && row.artifact_id !== id) return row.artifact_kind === 'form';
+  // A report can take the place of the form in the list. The delivery still names the form.
+  const isSent = delivery => delivery?.artifact_id === id && ['sent', 'delivered', 'picked_up'].includes(delivery.stage);
+  if (row.artifact_id && row.artifact_id !== id) return row.artifact_kind === 'form' || (isSent(row.delivery) && !draft.editing);
   if (row.record?.approval?.pending) return false;
-  const sent = ['sent', 'delivered', 'picked_up'].includes(deliveryFor(row)?.stage);
   // A person can change an answer that they sent, until another answer comes in.
-  if (sent && (row.artifact?.editing || row.artifact_server_rev === draft.version)) return false;
-  return sent || row.record?.state?.phase === 'settled';
+  if (isSent(row.delivery) && (row.artifact?.editing || row.artifact_server_rev === draft.version)) return false;
+  return isSent(row.delivery) || row.record?.state?.phase === 'settled';
 }
 
 function topicGone(id, { threads, trashedThreads, listLoaded }) {
@@ -75,7 +75,7 @@ export function hasDrafts(workspace = null) {
 export function saveDraft(form, values, feedback = '', boxOpen = false) {
   if (!form.id) return;
   const fields = new Map(form.fields.map(field => [field.id, JSON.stringify(field)]));
-  drafts.set(form.id, { threadId: form.thread_id ?? null, fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
+  drafts.set(form.id, { threadId: form.thread_id ?? null, editing: form.editing === true, fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
 }
 
 export function draftFor(form) {

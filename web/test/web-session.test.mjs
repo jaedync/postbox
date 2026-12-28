@@ -171,6 +171,24 @@ test("a 401 that a newer request contradicts asks the list, and the list decides
   }
 });
 
+test("each late failure of an ended session belongs to that session, and a new token keeps its failures", async () => {
+  const hub = heldHub();
+  const calls = [outcome(hub.api.sendCommand("t-1", "snooze")), outcome(hub.api.trashThread("t-1"))];
+  const list = outcome(hub.api.listThreads());
+  await hub.take("/api/threads").answer(401);
+  await list;
+  hub.api.beginSession();
+  await hub.take("/api/threads/t-1/command").answer(500, { error: "disk full" });
+  await hub.take("/api/threads/t-1/trash").drop();
+  for (const call of calls) assert.equal((await call).sessionEnded, true, "the next reader does not see it");
+
+  const kept = outcome(hub.api.sendCommand("t-1", "snooze"));
+  hub.api.beginSession();
+  await hub.take("/api/threads/t-1/command").answer(500, { error: "disk full" });
+  const error = await kept;
+  assert.deepEqual([error.message, error.sessionEnded], ["disk full", undefined]);
+});
+
 test("a check that began before a sign-in decides nothing after it", async () => {
   const hub = heldHub();
   const contradicted = async () => {

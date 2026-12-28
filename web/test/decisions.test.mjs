@@ -360,7 +360,7 @@ test('a draft holds an update while its request can still take the answer', () =
     ['a new question on the same form after an answer', asked({ artifact_server_rev: 7, artifact_rev: 4 })],
     ['a change of the reader to their own sent answer', asked({ ...answered, artifact_server_rev: 5, delivery: { stage: 'sent', artifact_id: 'a' } })],
     ['a change of a sent answer after the topic closed', asked({ ...answered, record: { state: { phase: 'settled' } }, artifact_server_rev: 5, delivery: { stage: 'picked_up', artifact_id: 'a' } })],
-    ['a change of a sent answer after an agent posted a report', asked({ ...answered, artifact_id: 'b', artifact_kind: 'markdown', delivery: null })],
+    ['the open request below a report', asked({ artifact_id: 'b', artifact_kind: 'markdown' })],
     ['an answer that the reader changes in the thread', asked({ ...answered, artifact: { id: 'a', editing: true }, delivery: { stage: 'delivered', artifact_id: 'a' } })],
   ];
   for (const [name, row] of open) assert.equal(hasDrafts(workspace(row)), true, name);
@@ -373,6 +373,15 @@ test('a draft holds an update while its request can still take the answer', () =
   dropDrafts();
 });
 
+test('a change of a sent answer holds an update below a report, and not after another request', () => {
+  dropDrafts();
+  saveDraft({ ...form, thread_id: 't', editing: true }, { why: 'typed' });
+  const sent = { ...answered, delivery: { stage: 'sent', artifact_id: 'a' } };
+  assert.equal(hasDrafts(workspace(asked({ ...sent, artifact_id: 'b', artifact_kind: 'markdown' }))), true);
+  assert.equal(hasDrafts(workspace(asked({ ...sent, artifact_id: 'b', artifact_kind: 'form' }))), false);
+  dropDrafts();
+});
+
 test('a draft of a closed request does not hold an update, and stays for the reader', () => {
   dropDrafts();
   const request = { ...form, thread_id: 't' };
@@ -382,6 +391,7 @@ test('a draft of a closed request does not hold an update, and stays for the rea
     ['settled', workspace(asked({ record: { state: { phase: 'settled' }, approval: { pending: false } } }))],
     ['deleted', workspace(null)],
     ['in the Trash', workspace(asked(), { threads: [], trashedThreads: [asked({ trashed_at: 1 })] })],
+    ['answered on another device, below a report', workspace(asked({ ...answered, artifact_id: 'b', artifact_kind: 'markdown', delivery: { stage: 'sent', artifact_id: 'a' } }))],
     ['replaced by another request', workspace(asked({ artifact_id: 'b', artifact_kind: 'form', delivery: { stage: 'waiting_human', artifact_id: 'b' } }))],
   ];
   for (const [name, now] of closed) assert.equal(hasDrafts(now), false, name);

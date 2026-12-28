@@ -1729,11 +1729,13 @@ export function createApiClient({
   let sentCount = 0;
   let newestAccepted = 0;
   let listCheck = null;
+  let endedEpoch = 0;
   const endedAnswers = new WeakSet();
 
   function moveSession(type, epoch = session.epoch) {
     const previous = session;
     session = transitionSession(session, { type, epoch });
+    if (session.tag === "SignedOut") endedEpoch = session.epoch;
     return session !== previous;
   }
 
@@ -1766,7 +1768,10 @@ export function createApiClient({
       newestAccepted = Math.max(newestAccepted, order);
       moveSession("Accepted", epoch);
     }
-    if (res.status !== 401 && !(decides && res.status === 403)) return res;
+    if (res.status !== 401 && !(decides && res.status === 403)) {
+      if (epoch <= endedEpoch) endedAnswers.add(res);
+      return res;
+    }
     // The hub accepted a newer request, so this answer can be from before a new cookie.
     if (!decides && session.epoch === epoch && order < newestAccepted) await checkWithList();
     else if (moveSession("Refused", epoch)) onSessionEnded?.();
@@ -1774,7 +1779,10 @@ export function createApiClient({
     return res;
   }
 
-  /** `sessionEnded` says that the request belongs to a session that ended: the page has no notice for it. */
+  /**
+   * `sessionEnded` says that the request belongs to a session that ended. The page has no notice for it: the
+   * next reader can be another person.
+   */
   async function errorOf(res) {
     const err = await parseErrorResponse(res);
     if (endedAnswers.has(res)) err.sessionEnded = true;
@@ -1843,12 +1851,18 @@ export function createApiClient({
     return read(await attempt());
   }
 
-  function fetchWithSession(path, options, headers = {}, rules = {}) {
-    return withSession(() => doFetch(`${baseUrl}${path}`, {
-      credentials: "same-origin",
-      ...options,
-      headers: { ...authHeaders(), ...headers },
-    }), options.signal, rules);
+  async function fetchWithSession(path, options, headers = {}, rules = {}) {
+    const { epoch } = session;
+    try {
+      return await withSession(() => doFetch(`${baseUrl}${path}`, {
+        credentials: "same-origin",
+        ...options,
+        headers: { ...authHeaders(), ...headers },
+      }), options.signal, rules);
+    } catch (err) {
+      if (epoch <= endedEpoch) err.sessionEnded = true;
+      throw err;
+    }
   }
 
   async function requestJson(path, options = {}, rules = {}) {

@@ -113,6 +113,8 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
       await run(hub);
       assert.deepEqual(hub.errors, []);
     } finally {
+      // A request that still runs has no page to answer.
+      await hub.page.unrouteAll({ behavior: 'ignoreErrors' });
       await hub.page.close();
       hub.mock.closeAll();
     }
@@ -298,6 +300,26 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await hub.notice.getByRole('button', { name: 'Dismiss' }).tap();
     hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
     await hub.notice.getByText('A newer Postbox UI is ready.').waitFor();
+  });
+
+  scenario('the error of a refused answer stays on the page before an update', async (hub) => {
+    const { page } = hub;
+    await hub.tapTopic('ask');
+    hub.answers.set('/api/artifacts/ask-form/answers', (route) => {
+      if (route.request().method() === 'GET') return null;
+      hub.version = NEWER;
+      return { ...json(500, { error: 'disk full' }), headers: { 'x-postbox-ui-version': NEWER } };
+    });
+    await page.locator('.postbox-form').getByRole('button', { name: 'Submit' }).tap();
+    await hub.notice.getByText('disk full').waitFor();
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await page.waitForResponse('**/api/activity');
+    await page.waitForTimeout(300);
+    assert.match(await hub.notice.innerText(), /disk full/);
+    assert.ok(await hub.sameDocument());
+    await hub.notice.getByRole('button', { name: 'Dismiss' }).tap();
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await hub.reloaded();
   });
 
   scenario('a new token stops a bulk Trash, and the notice says what did not change', async (hub) => {
