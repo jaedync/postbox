@@ -841,11 +841,18 @@ fn resolve_liveness_peer(
         (valid_n.clone(), valid_n, "local".to_string())
     };
 
-    if !is_human && !principal_owns_peer(state, caller_id, &resolved)? {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!("agent `{caller_id}` cannot update liveness for peer `{resolved}`"),
-        ));
+    if !is_human {
+        let owns_matching_live_peer = !resolved.contains('@')
+            && lock_inner(state)?.peers.values().any(|rec| {
+                (rec.name == resolved || rec.address == resolved)
+                    && rec.owner_principal_id == caller_id
+            });
+        if !owns_matching_live_peer && !principal_owns_peer(state, caller_id, &resolved)? {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("agent `{caller_id}` cannot update liveness for peer `{resolved}`"),
+            ));
+        }
     }
 
     Ok((resolved, short_name, machine))
