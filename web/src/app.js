@@ -97,7 +97,7 @@ import {
   resolveActiveTheme,
   saveCustomTheme,
 } from "./themes.js";
-import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
+import { createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
 import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
 import { createLibrary } from './library.js';
@@ -305,13 +305,27 @@ const demoMode = params.get("demo") === "1";
 const forumDelivery = demoMode ? null : createForumDelivery();
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
+const commandHold = createCommandHold({
+  offersUndo: () => state.notice.undo?.kind === "restore_threads",
+  onFree: () => uiVersion.flushPendingIfIdle(),
+});
+
+/** Text that a reload would lose. The draft of a request that closed does not count. */
+function keepsUnsentText() {
+  const { threads, trashedThreads, view } = state;
+  return hasDrafts({ threads, trashedThreads, view, listLoaded: threadsLoadedOnce }) ||
+    hasUnsavedFormDraft(document, area => area.closest(".postbox-form, .forum-composer") != null);
+}
+
 const uiVersion = createUiVersionController({
   demoMode,
+  isBusy: () => commandHold.isHeld() || formSubmitsInFlight.size > 0 || standaloneFormSubmitsInFlight.size > 0,
   // A reload would drop a held link, after which the default row can be read.
   // While any link is active (pending, held, opened or a linked post) the update
   // waits: a list change after the reload starts could end the link on this page.
-  // It also waits while the page cannot save its navigation state for the reload.
-  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) ||
+  // It also waits while the page cannot save its navigation state for the reload, and
+  // while it shows a new token, which the hub gives one time only.
+  hasDraft: () => keepsUnsentText() || mintedSecret !== null ||
     state.linkHold.tag !== 'None' || postLink.tag !== 'Idle' || !navigationSaved,
   reload: () => {
     saveNavigationState({ force: true });
@@ -1416,6 +1430,7 @@ function dispatch(action) {
     clearThreadRows();
     threadsLoadedOnce = false;
     formSubmitsInFlight = new Set();
+    commandsRunning = new Set();
     topicChanges.clear();
     for (const reads of [listReads, trashReads, activityReads, viewerReads, passwordReads]) reads.discard();
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
@@ -1989,7 +2004,29 @@ function rowLeaving(threadId, direction) {
   };
 }
 
-async function runThreadCommand(threadId, action) {
+let commandsRunning = new Set();
+
+/** A second press while the same command runs on a thread does nothing. An update of the page waits for the command. */
+async function runCommand(action, ids, send) {
+  const running = commandsRunning;
+  const targets = [...new Set(ids || [])].filter(id => !running.has(`${action}:${id}`));
+  if (targets.length === 0) return;
+  for (const id of targets) running.add(`${action}:${id}`);
+  try {
+    await commandHold.run(() => send(targets));
+  } finally {
+    for (const id of targets) running.delete(`${action}:${id}`);
+  }
+}
+
+const runThreadCommand = (id, action) => runCommand(action, [id], () => sendThreadCommand(id, action));
+const runBulkCommand = (ids, action) =>
+  action === "trash" ? runTrashThreads(ids) : runCommand(action, ids, targets => sendBulkCommand(targets, action));
+const runTrashThreads = (ids) => runCommand("trash", ids, trashThreads);
+const runRestoreThreads = (ids) => runCommand("restore", ids, restoreThreads);
+const runPurgeThread = (id) => runCommand("purge", [id], () => purgeThread(id));
+
+async function sendThreadCommand(threadId, action) {
   // The prediction includes the return to the list after a snooze in the open thread.
   const closes = state.view.tag === 'Thread' && state.view.id === threadId;
   const token = action === 'snooze'
@@ -2038,13 +2075,7 @@ async function runThreadCommand(threadId, action) {
   }
 }
 
-async function runBulkCommand(ids, action) {
-  const targets = [...new Set(ids || [])];
-  if (targets.length === 0) return;
-  if (action === "trash") {
-    await runTrashThreads(targets);
-    return;
-  }
+async function sendBulkCommand(targets, action) {
   const route = routeSeq;
   const signedIn = api.trackSession();
   let okCount = 0;
@@ -2093,9 +2124,7 @@ function unchangedNote(count, error) {
   return count ? ` ${count} did not change: ${error?.message || "The hub refused the command."}` : "";
 }
 
-async function runTrashThreads(ids) {
-  const targets = [...new Set(ids || [])];
-  if (targets.length === 0) return;
+async function trashThreads(targets) {
   const tokens = new Map(targets.map(id => [id, advanceToken(state, id, { type: 'THREAD_TRASHED', id })]));
   const visits = new Map(targets.map(id => [id, readerActing(id, 'trash')]));
   const route = routeSeq;
@@ -2154,9 +2183,7 @@ async function runTrashThreads(ids) {
   }
 }
 
-async function runRestoreThreads(ids) {
-  const targets = [...new Set(ids || [])];
-  if (targets.length === 0) return;
+async function restoreThreads(targets) {
   const signedIn = api.trackSession();
   let okCount = 0;
   let lastError = null;
@@ -2189,7 +2216,7 @@ async function runRestoreThreads(ids) {
   }
 }
 
-async function runPurgeThread(id) {
+async function purgeThread(id) {
   const token = advanceToken(state, id, { type: 'THREAD_PURGED', id });
   const visit = readerActing(id, 'trash');
   const route = routeSeq;
@@ -3330,7 +3357,6 @@ async function submitDecision(thread, artifact, payload) {
       receipt?.focus({ preventScroll: true });
       void animateEnter(receipt, { variant: "fade-up", durationMs: 240 });
     }
-    uiVersion.flushPendingIfIdle();
   } catch (err) {
     // The answers stay in the form. After a refused session they wait for the next sign-in.
     noticeFailure(err, "Could not send your answer. Try again.");
@@ -3341,6 +3367,7 @@ async function submitDecision(thread, artifact, payload) {
       pendingSseNeedsActivity = false;
       void refreshThreads();
     }
+    uiVersion.flushPendingIfIdle();
   }
 }
 
@@ -3705,11 +3732,11 @@ async function submitStandaloneDecision(artifact, payload) {
       conflict: null,
     };
     dispatch({ type: "ARTIFACT_LOADED", id, artifact: saved });
-    uiVersion.flushPendingIfIdle();
   } catch (err) {
     noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
     standaloneFormSubmitsInFlight.delete(id);
+    uiVersion.flushPendingIfIdle();
   }
 }
 
@@ -5124,6 +5151,7 @@ function renderTokensSlot(slot) {
     dismissBtn.addEventListener("click", () => {
       mintedSecret = null;
       renderTokensSlot(slot);
+      uiVersion.flushPendingIfIdle();
     });
     actions.append(copyBtn, dismissBtn);
     panel.append(actions);
@@ -5614,12 +5642,14 @@ function renderSettingsView() {
     if (!label) return;
     createBtn.disabled = true;
     try {
-      const created = await api.createToken({
-        scope: scopeSelect.value,
-        label,
-        principal_id: principalInput.value.trim(),
+      await commandHold.run(async () => {
+        const created = await api.createToken({
+          scope: scopeSelect.value,
+          label,
+          principal_id: principalInput.value.trim(),
+        });
+        mintedSecret = { token: created.token, label: created.label || label };
       });
-      mintedSecret = { token: created.token, label: created.label || label };
       labelInput.value = "";
       principalInput.value = "";
       dispatch({ type: "NOTICE_INFO", text: "Access token created." });
@@ -5795,7 +5825,7 @@ dom.sidebar.addEventListener("keydown", event => {
 });
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
-dom.markArtifactsRead.addEventListener('click', () => void markAllArtifactsRead());
+dom.markArtifactsRead.addEventListener('click', () => void commandHold.run(markAllArtifactsRead));
 dom.mailNavBtn?.addEventListener('click', () => dispatch({ type: 'NAVIGATE_MAIL', filter: state.lastMailFilter }));
 dom.agentsNavBtn?.addEventListener("click", () => dispatch({ type: "OPEN_AGENTS" }));
 dom.mobileTabBar?.addEventListener("click", (e) => {

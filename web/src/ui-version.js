@@ -12,6 +12,8 @@ export const RELOAD_GUARD_STORAGE_KEY = "postbox.ui_reload_guard.v1";
 export const RELOAD_TARGET_STORAGE_KEY = "postbox.reload_target.v1";
 export const RELOAD_GUARD_COOLDOWN_MS = 30_000;
 export const VISIBILITY_CHECK_MIN_INTERVAL_MS = 15_000;
+// The time to press Undo before an update reloads the page.
+export const UNDO_GRACE_MS = 10_000;
 
 const VALID_VERSION_RE = /^[a-zA-Z0-9._-]{6,64}$/;
 
@@ -94,11 +96,12 @@ export function shouldAllowAutoReload({
   return { reload: true, reason: "newer_available" };
 }
 
-export function hasUnsavedFormDraft(doc = typeof document !== "undefined" ? document : null) {
+/** `isStored` names the text areas whose text decisions.js keeps, and reports, as a draft. */
+export function hasUnsavedFormDraft(doc = typeof document !== "undefined" ? document : null, isStored = () => false) {
   if (!doc || typeof doc.querySelectorAll !== "function") return false;
   const textareas = doc.querySelectorAll("textarea");
   for (const el of textareas) {
-    if (el.disabled || el.readOnly) continue;
+    if (el.disabled || el.readOnly || isStored(el)) continue;
     if (typeof el.value === "string" && el.value.trim().length > 0) {
       return true;
     }
@@ -117,10 +120,84 @@ export function hasUnsavedFormDraft(doc = typeof document !== "undefined" ? docu
   return false;
 }
 
+/**
+ * The update of this page: Current, Announced (the hub has another version) or Reloading.
+ * Reloading keeps the state `before` it, for a reload that does not replace the page.
+ */
+export function transitionUpdate(update, event) {
+  const reloading = update.tag === "Reloading";
+  switch (event.type) {
+    case "SAME":
+      return reloading ? update : { tag: "Current" };
+    case "NEWER":
+      return reloading || update.version === event.version ? update : { tag: "Announced", version: event.version };
+    case "RELOAD":
+      return reloading ? update : { tag: "Reloading", version: event.version, before: update };
+    case "RELOAD_FAILED":
+      return reloading ? update.before : update;
+    default:
+      throw new Error(`Unknown update event: ${event.type}`);
+  }
+}
+
+/** What keeps a reload away from the reader's commands: Free, Running (a count) or Undo (its button shows). */
+export function transitionHold(hold, event) {
+  switch (event.type) {
+    case "BEGIN":
+      return { tag: "Running", count: (hold.count ?? 0) + 1 };
+    case "SETTLED":
+      if (hold.tag !== "Running") return hold;
+      if (hold.count > 1) return { tag: "Running", count: hold.count - 1 };
+      return { tag: event.undo ? "Undo" : "Free" };
+    case "EXPIRED":
+      return hold.tag === "Undo" ? { tag: "Free" } : hold;
+    default:
+      throw new Error(`Unknown hold event: ${event.type}`);
+  }
+}
+
+/** A reload between two requests of a command drops the rest of it, so an update waits for `run`. */
+export function createCommandHold({
+  offersUndo = () => false,
+  onFree = () => {},
+  graceMs = UNDO_GRACE_MS,
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+} = {}) {
+  let hold = { tag: "Free" };
+  let timer = null;
+  function move(event) {
+    const before = hold;
+    hold = transitionHold(hold, event);
+    if (hold === before) return;
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    if (hold.tag === "Undo") {
+      timer = setTimer(() => {
+        timer = null;
+        move({ type: "EXPIRED" });
+      }, graceMs);
+    }
+    if (hold.tag === "Free") onFree();
+  }
+  return {
+    isHeld: () => hold.tag !== "Free",
+    async run(work) {
+      move({ type: "BEGIN" });
+      try {
+        return await work();
+      } finally {
+        move({ type: "SETTLED", undo: offersUndo() });
+      }
+    },
+  };
+}
+
 export function createUiVersionController({
   bootedVersion = readBootedUiVersion(),
   storage = typeof window !== "undefined" ? window.sessionStorage : null,
   hasDraft = () => hasUnsavedFormDraft(),
+  isBusy = () => false,
   onUpdatePending = null,
   onReloading = null,
   reload = () => {
@@ -134,8 +211,8 @@ export function createUiVersionController({
   doc = typeof document !== "undefined" ? document : null,
 } = {}) {
   const cleanBooted = isValidUiVersion(bootedVersion) ? bootedVersion.trim() : null;
-  let pendingVersion = null;
-  let reloading = false;
+  let update = { tag: "Current" };
+  const noticed = new Set();
   let lastHealthCheckAt = 0;
   let disposed = false;
 
@@ -145,19 +222,23 @@ export function createUiVersionController({
     clearReloadGuard(storage);
   }
 
+  /** One notice for each version. A second one could replace a later notice, such as Undo. */
+  function announce(version, info) {
+    if (noticed.has(version)) return;
+    noticed.add(version);
+    onUpdatePending?.(version, info);
+  }
+
   function performReload(targetVersion, { manual = false } = {}) {
-    if (disposed || reloading) return false;
-    reloading = true;
-    if (!manual && isValidUiVersion(targetVersion)) {
-      if (!writeReloadGuard(storage, targetVersion, now())) {
-        // Without its guard an update could reload again and again: the reader decides.
-        reloading = false;
-        onUpdatePending?.(targetVersion, { loopGuarded: true });
-        return false;
-      }
-    } else if (manual) {
+    if (disposed || update.tag === "Reloading") return false;
+    if (manual) {
       clearReloadGuard(storage);
+    } else if (!writeReloadGuard(storage, targetVersion, now())) {
+      // Without its guard an update could reload again and again: the reader decides.
+      announce(targetVersion, { loopGuarded: true });
+      return false;
     }
+    update = transitionUpdate(update, { type: "RELOAD", version: targetVersion });
     onReloading?.(targetVersion);
     reload();
     return true;
@@ -166,51 +247,40 @@ export function createUiVersionController({
   function observeServerVersion(rawVersion) {
     if (disposed || demoMode || !cleanBooted) return { action: "ignored" };
     if (!isValidUiVersion(rawVersion)) return { action: "ignored" };
-    const serverVersion = rawVersion.trim();
-
-    const guard = readReloadGuard(storage);
-    const decision = shouldAllowAutoReload({
-      bootedVersion: cleanBooted,
-      serverVersion,
-      guard,
-      nowMs: now(),
-    });
-
-    if (decision.reason === "up_to_date") {
-      pendingVersion = null;
-      return { action: "up_to_date" };
-    }
-
-    pendingVersion = serverVersion;
-
-    if (decision.reason === "loop_guarded") {
-      onUpdatePending?.(serverVersion, { loopGuarded: true });
-      return { action: "deferred", reason: "loop_guarded", version: serverVersion };
-    }
-
-    if (typeof hasDraft === "function" && hasDraft()) {
-      onUpdatePending?.(serverVersion, { loopGuarded: false });
-      return { action: "deferred", reason: "unsaved_draft", version: serverVersion };
-    }
-
-    if (!performReload(serverVersion, { manual: false })) {
-      return { action: "deferred", reason: "no_guard", version: serverVersion };
-    }
-    return { action: "reloading", version: serverVersion };
+    const version = rawVersion.trim();
+    update = transitionUpdate(update, version === cleanBooted ? { type: "SAME" } : { type: "NEWER", version });
+    return updateIfIdle();
   }
 
-  function flushPendingIfIdle() {
-    if (disposed || demoMode || !pendingVersion || reloading) return false;
-    if (typeof hasDraft === "function" && hasDraft()) return false;
-    const guard = readReloadGuard(storage);
-    const decision = shouldAllowAutoReload({
+  /** Reloads for the announced version, or says what the update waits for. */
+  function updateIfIdle() {
+    if (update.tag === "Current") return { action: "up_to_date" };
+    const { version } = update;
+    if (update.tag === "Reloading") return { action: "reloading", version };
+    // This wait ends by itself after a moment, so it needs no notice.
+    if (isBusy()) return { action: "deferred", reason: "command_running", version };
+    const { reason } = shouldAllowAutoReload({
       bootedVersion: cleanBooted,
-      serverVersion: pendingVersion,
-      guard,
+      serverVersion: version,
+      guard: readReloadGuard(storage),
       nowMs: now(),
     });
-    if (!decision.reload) return false;
-    return performReload(pendingVersion, { manual: false });
+    if (reason === "loop_guarded") {
+      announce(version, { loopGuarded: true });
+      return { action: "deferred", reason, version };
+    }
+    if (hasDraft()) {
+      announce(version, { loopGuarded: false });
+      return { action: "deferred", reason: "unsaved_draft", version };
+    }
+    if (!performReload(version)) return { action: "deferred", reason: "no_guard", version };
+    return { action: "reloading", version };
+  }
+
+  /** Something that held the update ended. True when the page reloads now. */
+  function flushPendingIfIdle() {
+    if (disposed || demoMode || update.tag !== "Announced") return false;
+    return updateIfIdle().action === "reloading";
   }
 
   async function checkServerVersionNow({ force = false } = {}) {
@@ -281,18 +351,18 @@ export function createUiVersionController({
   // The reload did not replace this page (restored from the back-forward cache, an
   // aborted or empty response): let a later update start again.
   function cancelReload() {
-    reloading = false;
+    update = transitionUpdate(update, { type: "RELOAD_FAILED" });
   }
 
   return {
     bootedVersion: cleanBooted,
-    getPendingVersion: () => pendingVersion,
+    getPendingVersion: () => update.version ?? null,
     saveNavigation,
     cancelReload,
     observeServerVersion,
     flushPendingIfIdle,
     checkServerVersionNow,
-    reloadNow: () => performReload(pendingVersion || cleanBooted, { manual: true }),
+    reloadNow: () => performReload(update.version ?? cleanBooted, { manual: true }),
     dispose() {
       disposed = true;
       if (doc && typeof doc.removeEventListener === "function") {
