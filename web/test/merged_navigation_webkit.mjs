@@ -297,7 +297,10 @@ for (const [name, options] of [
   scenario('sign in during report to post navigation preserves the new address', async ({ page, url }) => {
     await page.goto(url + solo);
     await checkReport(page);
-    await page.route('**/api/threads', route => route.fulfill({ status: 401, json: {} }), { times: 1 });
+    // The app leaves the sign-in screen by itself when the session works again, so the 401 lasts until the sign-in.
+    let ended = true;
+    page.on('request', request => { if (request.url().includes('/api/auth/login')) ended = false; });
+    await page.route('**/api/threads', route => ended ? route.fulfill({ status: 401, json: {} }) : route.continue());
     await visit(page, post);
     await page.locator('#auth-password-input').fill('test');
     await page.locator('.auth-submit-btn').tap();

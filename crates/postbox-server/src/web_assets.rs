@@ -332,8 +332,8 @@ fn compressed_body(path: &str, body: &'static [u8]) -> Option<&'static [u8]> {
 /// True when the client names gzip in `Accept-Encoding` with a weight above zero.
 fn accepts_gzip(headers: &HeaderMap) -> bool {
     let refused = |parameter: &str| {
-        let weight = parameter.trim().strip_prefix("q=").and_then(|q| q.trim().parse::<f32>().ok());
-        weight.is_some_and(|q| q <= 0.0)
+        let Some((name, weight)) = parameter.split_once('=') else { return false };
+        name.trim().eq_ignore_ascii_case("q") && weight.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
     };
     headers
         .get_all(header::ACCEPT_ENCODING)
@@ -758,7 +758,7 @@ mod tests {
             let resp = app.clone().oneshot(request).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             let vary: Vec<_> = resp.headers().get_all(header::VARY).iter().map(|v| v.to_str().unwrap()).collect();
-            assert!(vary.join(",").contains("Accept-Encoding"), "{vary:?}");
+            assert!(["Cookie", "Accept-Encoding"].iter().all(|name| vary.join(",").contains(name)), "{vary:?}");
             let gzip = resp.headers().get(header::CONTENT_ENCODING).is_some_and(|v| v == "gzip");
             (gzip, axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap())
         };
@@ -770,7 +770,7 @@ mod tests {
             flate2::read::GzDecoder::new(&small[..]).read_to_end(&mut text).unwrap();
             assert_eq!(text, plain, "{path}");
         }
-        for refused in [None, Some("br"), Some("gzip;q=0"), Some("gzip; q=0.0, br")] {
+        for refused in [None, Some("br"), Some("gzip;q=0"), Some("gzip; Q=0.0, br")] {
             assert!(!get("styles.css", refused).await.0, "{refused:?}");
         }
         assert!(!get("fonts/instrument-sans-latin.woff2", Some("gzip")).await.0, "a font is compressed already");

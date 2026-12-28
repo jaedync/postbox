@@ -49,7 +49,9 @@ impl Hub {
     }
 
     async fn thread(&self, tid: &str) -> Value {
-        self.call("GET", &format!("/api/threads/{tid}"), &self.human, None).await.1
+        let (status, thread) = self.call("GET", &format!("/api/threads/{tid}"), &self.human, None).await;
+        assert_eq!(status, StatusCode::OK, "{thread}");
+        thread
     }
 
     async fn answer(&self, artifact: &str) -> (StatusCode, Value) {
@@ -63,11 +65,12 @@ async fn a_request_for_approval_and_its_event_commit_together() {
     let hub = Hub::new();
     let (tid, _) = hub.claimed_form().await;
     let (before, head) = (hub.thread(&tid).await, hub.state.event_journal.head_seq());
+    assert_eq!(before["record"]["state"]["phase"], "working", "{before}");
 
     hub.db.lock().unwrap().execute_batch("CREATE TRIGGER fail_event BEFORE INSERT ON event_replay BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
     let (status, out) = hub.command(&tid, "ask_human").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{out}");
-    assert_eq!(hub.thread(&tid).await["state"], before["state"], "a request without its event must not open");
+    assert_eq!(hub.thread(&tid).await["record"], before["record"], "a request without its event must not open");
     assert_eq!(hub.state.event_journal.head_seq(), head);
 
     hub.db.lock().unwrap().execute_batch("DROP TRIGGER fail_event;").unwrap();
