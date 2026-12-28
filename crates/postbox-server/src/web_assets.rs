@@ -333,7 +333,7 @@ fn compressed_body(path: &str, body: &'static [u8]) -> Option<&'static [u8]> {
 fn accepts_gzip(headers: &HeaderMap) -> bool {
     let refused = |parameter: &str| {
         let Some((name, weight)) = parameter.split_once('=') else { return false };
-        name.trim().eq_ignore_ascii_case("q") && weight.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+        name.trim().eq_ignore_ascii_case("q") && !weight.trim().parse::<f32>().is_ok_and(|q| q > 0.0)
     };
     headers
         .get_all(header::ACCEPT_ENCODING)
@@ -770,7 +770,7 @@ mod tests {
             flate2::read::GzDecoder::new(&small[..]).read_to_end(&mut text).unwrap();
             assert_eq!(text, plain, "{path}");
         }
-        for refused in [None, Some("br"), Some("gzip;q=0"), Some("gzip; Q=0.0, br")] {
+        for refused in [None, Some("br"), Some("gzip;q=0"), Some("gzip; Q=0.0, br"), Some("gzip;q=NaN")] {
             assert!(!get("styles.css", refused).await.0, "{refused:?}");
         }
         assert!(!get("fonts/instrument-sans-latin.woff2", Some("gzip")).await.0, "a font is compressed already");
