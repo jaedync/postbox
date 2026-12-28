@@ -23,7 +23,7 @@ export function resolveConfiguredTarget(env = process.env, opts = {}) {
   const saved = loadSavedCredentials({ env, homedir: opts.homedir, onWarning: () => {} });
   const serverUrl = (envUrl || saved?.server || "http://127.0.0.1:7740").replace(/\/+$/, "");
   const savedMatches =
-    Boolean(saved?.token) && (!envUrl || (Boolean(saved?.server) && serversMatch(saved.server, serverUrl)));
+    Boolean(saved?.token) && Boolean(saved?.server) && serversMatch(saved.server, serverUrl);
   const token = envToken || (savedMatches ? saved.token : null);
   const mode = envUrl ? "remote" : saved?.server ? "configured" : "local-default";
   return { serverUrl, token, mode };

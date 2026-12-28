@@ -17,6 +17,7 @@ import {
   serversMatch,
   stopManagedDaemon,
   transitionDaemonState,
+  validateLocalAddr,
 } from "../mcp/daemon.mjs";
 import { resolveConfiguredTarget } from "../hooks/session-hook.mjs";
 import {
@@ -2929,6 +2930,133 @@ test("Q1: MCP daemon and Claude Code session hook keep saved token bound to its 
   const hookSaved = resolveConfiguredTarget({ XDG_DATA_HOME: xdgDir }, { homedir: root });
   assert.equal(hookSaved.serverUrl, "https://hub-a.example");
   assert.equal(hookSaved.token, "TOKEN-OF-HUB-A");
+
+  await t.test("L1: malformed credentials.json missing server never attaches token in session-hook", () => {
+    const malformedXdg = path.join(root, "xdg-malformed");
+    const malformedDir = path.join(malformedXdg, "postbox");
+    fs.mkdirSync(malformedDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(malformedDir, "credentials.json"),
+      JSON.stringify({ token: "ORPHAN-HOOK-TOKEN", scope: "agent" }),
+      { mode: 0o600 },
+    );
+    const hookMalformed = resolveConfiguredTarget({ XDG_DATA_HOME: malformedXdg }, { homedir: root });
+    assert.equal(hookMalformed.serverUrl, "http://127.0.0.1:7740");
+    assert.equal(hookMalformed.token, null);
+  });
+
+  const hubB = http.createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => hubB.listen(0, "127.0.0.1", resolve));
+  const portB = hubB.address().port;
+  t.after(() => hubB.close());
+
+  const fakeBin = path.join(root, "never-run-q1.sh");
+  fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+
+  await t.test("H1 Probe 1A: POSTBOX_LOCAL_ADDR mismatch does not attach Hub A token or overwrite credentials.json", async () => {
+    const localXdg = path.join(root, "xdg-local-a");
+    const localDir = path.join(localXdg, "postbox");
+    fs.mkdirSync(localDir, { recursive: true, mode: 0o700 });
+    const localCredsFile = path.join(localDir, "credentials.json");
+    const localCredsRaw = JSON.stringify({
+      server: "http://127.0.0.1:7740",
+      token: "TOKEN-OF-LOCAL-A",
+      scope: "agent",
+    });
+    fs.writeFileSync(localCredsFile, localCredsRaw, { mode: 0o600 });
+
+    const connLocalMismatch = await ensurePostboxConnection({
+      env: { XDG_DATA_HOME: localXdg, POSTBOX_LOCAL_ADDR: `127.0.0.1:${portB}` },
+      homedir: root,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connLocalMismatch.mode, "local");
+    assert.equal(connLocalMismatch.serverUrl, `http://127.0.0.1:${portB}`);
+    assert.equal(connLocalMismatch.token, null, "Hub A token must not attach to Hub B on POSTBOX_LOCAL_ADDR");
+    assert.equal(fs.readFileSync(localCredsFile, "utf8"), localCredsRaw, "credentials.json must not be overwritten");
+  });
+
+  await t.test("H1 Probe 1B: options.dataDir remote credentials connect remotely instead of local fallback", async () => {
+    const explicitRemoteDir = path.join(root, "explicit-remote-dir");
+    fs.mkdirSync(explicitRemoteDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(explicitRemoteDir, "credentials.json"),
+      JSON.stringify({ server: "https://hub-a.example", token: "TOKEN-DATA-DIR-REMOTE", scope: "agent" }),
+      { mode: 0o600 },
+    );
+    const connDataDirRemote = await ensurePostboxConnection({
+      dataDir: explicitRemoteDir,
+      env: { XDG_DATA_HOME: path.join(root, "empty-xdg") },
+      homedir: path.join(root, "empty-home"),
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connDataDirRemote.mode, "remote");
+    assert.equal(connDataDirRemote.serverUrl, "https://hub-a.example");
+    assert.equal(connDataDirRemote.token, "TOKEN-DATA-DIR-REMOTE");
+    assert.equal(connDataDirRemote.spawned, false);
+  });
+
+  await t.test("M1: saved http://localhost loopback credentials keep their token and cross-port still rejects", async () => {
+    const localhostHome = path.join(root, "localhost-home");
+    const localhostConfigDir = path.join(localhostHome, ".config", "postbox");
+    fs.mkdirSync(localhostConfigDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(localhostConfigDir, "credentials.json"),
+      JSON.stringify({ server: `http://localhost:${portB}`, token: "TOKEN-LOCALHOST-B", scope: "agent" }),
+      { mode: 0o600 },
+    );
+    const connLocalhost = await ensurePostboxConnection({
+      env: { XDG_DATA_HOME: path.join(localhostHome, ".local", "share") },
+      homedir: localhostHome,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connLocalhost.mode, "local");
+    assert.equal(connLocalhost.serverUrl, `http://127.0.0.1:${portB}`);
+    assert.equal(connLocalhost.token, "TOKEN-LOCALHOST-B");
+    assert.equal(connLocalhost.spawned, false);
+
+    // Explicit localhost:<portB> matches saved http://localhost:<portB>, while explicit 127.0.0.1:<portB> stays strict.
+    const connExplicitLocalhost = await ensurePostboxConnection({
+      env: {
+        XDG_DATA_HOME: path.join(localhostHome, ".local", "share"),
+        POSTBOX_LOCAL_ADDR: `localhost:${portB}`,
+      },
+      homedir: localhostHome,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connExplicitLocalhost.token, "TOKEN-LOCALHOST-B");
+
+    const connExplicitIp = await ensurePostboxConnection({
+      env: {
+        XDG_DATA_HOME: path.join(localhostHome, ".local", "share"),
+        POSTBOX_LOCAL_ADDR: `127.0.0.1:${portB}`,
+      },
+      homedir: localhostHome,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connExplicitIp.token, null);
+  });
+
+  await t.test("M1: validateLocalAddr distinguishes explicit :80 from omitted port", () => {
+    assert.equal(validateLocalAddr("127.0.0.1:80"), "127.0.0.1:80");
+    assert.equal(validateLocalAddr("localhost:80"), "127.0.0.1:80");
+    assert.equal(validateLocalAddr("127.0.0.1"), "127.0.0.1:7740");
+    assert.equal(validateLocalAddr("localhost"), "127.0.0.1:7740");
+    assert.throws(() => validateLocalAddr("127.0.0.1:0"));
+    assert.throws(() => validateLocalAddr("127.0.0.1:"));
+  });
 });
 
 test("D2 / H13: MCP daemon honors saved loopback address and handles concurrent local starts without dead PIDs", async (t) => {

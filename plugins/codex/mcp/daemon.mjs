@@ -197,16 +197,21 @@ function loopbackAddrFromUrl(urlStr) {
   }
 }
 
-/**
- * Validate and normalize a local loopback `host:port` bind address.
- * @param {string} rawAddr
- */
-export function validateLocalAddr(rawAddr) {
+function parseLocalAddr(rawAddr) {
   const addr = nonEmpty(rawAddr) ?? DEFAULT_LOCAL_ADDR;
   let parsed;
   try {
     parsed = new URL(`http://${addr}`);
   } catch {
+    throw new Error(`Invalid local Postbox address: ${addr}`);
+  }
+  if (
+    parsed.username ||
+    parsed.password ||
+    (parsed.pathname && parsed.pathname !== "/") ||
+    parsed.search ||
+    parsed.hash
+  ) {
     throw new Error(`Invalid local Postbox address: ${addr}`);
   }
   const host = parsed.hostname.toLowerCase();
@@ -216,11 +221,31 @@ export function validateLocalAddr(rawAddr) {
     );
   }
   const normalizedHost = host === "localhost" ? "127.0.0.1" : host;
-  const port = Number(parsed.port || "7740");
+  const colonIdx = addr.lastIndexOf(":");
+  const hasExplicitPort = colonIdx !== -1 && colonIdx > addr.lastIndexOf("]");
+  const rawPort = hasExplicitPort ? addr.slice(colonIdx + 1) : "";
+  if (hasExplicitPort && !/^\d+$/.test(rawPort)) {
+    throw new Error(`Invalid local Postbox port in address: ${addr}`);
+  }
+  const port = hasExplicitPort ? Number(rawPort) : 7740;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid local Postbox port in address: ${addr}`);
   }
-  return `${normalizedHost}:${port}`;
+  return {
+    host,
+    normalizedHost,
+    port,
+    addr: `${normalizedHost}:${port}`,
+    rawUrl: `http://${host}:${port}`,
+  };
+}
+
+/**
+ * Validate and normalize a local loopback `host:port` bind address.
+ * @param {string} rawAddr
+ */
+export function validateLocalAddr(rawAddr) {
+  return parseLocalAddr(rawAddr).addr;
 }
 
 export function defaultDataDir({ env = process.env, homedir = os.homedir() } = {}) {
@@ -1150,7 +1175,18 @@ export async function ensurePostboxConnection(options = {}) {
   const onWarning = options.onWarning;
 
   let state = transitionDaemonState(createDaemonState(), { type: "RESOLVE" });
-  const dataDir = nonEmpty(options.dataDir) ?? defaultDataDir({ env, homedir });
+  const explicitDataDir = nonEmpty(options.dataDir);
+  const dataDir = explicitDataDir ?? defaultDataDir({ env, homedir });
+  const localCredsPath = path.join(dataDir, "credentials.json");
+  const dataDirCreds = explicitDataDir
+    ? loadSavedCredentials({
+        env,
+        homedir,
+        credentialsPath: localCredsPath,
+        onWarning,
+      })
+    : null;
+  const savedAny = dataDirCreds ?? loadSavedCredentials({ env, homedir, onWarning });
 
   // 1. Explicit remote/external server override (`POSTBOX_URL` / `POSTBOX_SERVER` or `options.serverUrl`).
   const explicitServer =
@@ -1161,9 +1197,8 @@ export async function ensurePostboxConnection(options = {}) {
     const serverUrl = explicitServer.replace(/\/+$/, "");
     let token = explicitToken;
     if (!token) {
-      const saved = loadSavedCredentials({ env, homedir, onWarning });
-      if (saved?.token && saved.server && serversMatch(saved.server, serverUrl)) {
-        token = saved.token;
+      if (savedAny?.token && savedAny.server && serversMatch(savedAny.server, serverUrl)) {
+        token = savedAny.token;
       }
     }
     state = transitionDaemonState(state, {
@@ -1183,8 +1218,7 @@ export async function ensurePostboxConnection(options = {}) {
     };
   }
 
-  // 2. Check saved credentials for a configured remote hub.
-  const savedAny = loadSavedCredentials({ env, homedir, onWarning });
+  // 2. Check saved credentials (including `<options.dataDir>/credentials.json`) for a remote hub.
   if (savedAny?.server && isRemoteUrl(savedAny.server)) {
     const token = explicitToken ?? savedAny.token ?? null;
     state = transitionDaemonState(state, {
@@ -1213,23 +1247,38 @@ export async function ensurePostboxConnection(options = {}) {
     }
   }
 
-  const localCredsPath = path.join(dataDir, "credentials.json");
-  let localCreds = loadSavedCredentials({
-    env,
-    homedir,
-    credentialsPath: localCredsPath,
-    onWarning,
-  });
-  const savedLoopbackCreds = localCreds ?? (!nonEmpty(options.dataDir) ? savedAny : null);
+  const localCreds =
+    dataDirCreds ??
+    loadSavedCredentials({
+      env,
+      homedir,
+      credentialsPath: localCredsPath,
+      onWarning,
+    });
+  const explicitLocalAddr = nonEmpty(options.localAddr) ?? nonEmpty(env.POSTBOX_LOCAL_ADDR);
+  const savedLoopbackCreds = localCreds ?? (!explicitDataDir ? savedAny : null);
   const savedLoopbackAddr = loopbackAddrFromUrl(savedLoopbackCreds?.server);
-  const localAddr = validateLocalAddr(
-    options.localAddr ?? env.POSTBOX_LOCAL_ADDR ?? savedLoopbackAddr ?? DEFAULT_LOCAL_ADDR,
+  const usedSavedLoopbackAddr = !explicitLocalAddr && Boolean(savedLoopbackAddr);
+  const parsedLocal = parseLocalAddr(
+    explicitLocalAddr ?? savedLoopbackAddr ?? DEFAULT_LOCAL_ADDR,
   );
+  const localAddr = parsedLocal.addr;
   const localServerUrl = `http://${localAddr}`;
 
-  if (!localCreds?.token && savedLoopbackCreds?.token && serversMatch(savedLoopbackCreds.server, localServerUrl)) {
-    localCreds = savedLoopbackCreds;
-  }
+  const savedMatchesLocal = (creds) => {
+    if (!creds?.token || !creds.server) return false;
+    if (serversMatch(creds.server, localServerUrl)) return true;
+    if (explicitLocalAddr && serversMatch(creds.server, parsedLocal.rawUrl)) return true;
+    if (usedSavedLoopbackAddr && creds === savedLoopbackCreds) return true;
+    return false;
+  };
+
+  let matchedLocalCreds = savedMatchesLocal(localCreds)
+    ? localCreds
+    : savedMatchesLocal(savedLoopbackCreds)
+      ? savedLoopbackCreds
+      : null;
+  const hasMismatchedSavedCreds = Boolean(savedLoopbackCreds?.token) && !matchedLocalCreds;
 
   let binPath = null;
   const resolveBin = () => {
@@ -1239,25 +1288,25 @@ export async function ensurePostboxConnection(options = {}) {
     return binPath;
   };
 
-  if (!localCreds?.token) {
-    state = transitionDaemonState(state, {
-      type: "START_BOOTSTRAP",
-      dataDir,
-      serverUrl: localServerUrl,
-    });
-    localCreds = bootstrapLocalCredentials({
-      binPath: resolveBin(),
-      dataDir,
-      serverUrl: localServerUrl,
-      env,
-    });
-  }
-
-  const token = explicitToken ?? localCreds.token;
   const pidFile = path.join(dataDir, "postbox.pid");
 
   const existingHealth = await checkHealthz(localServerUrl);
   if (existingHealth.ok) {
+    let token = explicitToken ?? matchedLocalCreds?.token ?? null;
+    if (!token && !hasMismatchedSavedCreds) {
+      state = transitionDaemonState(state, {
+        type: "START_BOOTSTRAP",
+        dataDir,
+        serverUrl: localServerUrl,
+      });
+      matchedLocalCreds = bootstrapLocalCredentials({
+        binPath: resolveBin(),
+        dataDir,
+        serverUrl: localServerUrl,
+        env,
+      });
+      token = matchedLocalCreds.token;
+    }
     const existingPid = readPidFile(pidFile);
     state = transitionDaemonState(state, {
       type: "LOCAL_HEALTHY",
@@ -1276,6 +1325,22 @@ export async function ensurePostboxConnection(options = {}) {
       pidFile,
       state,
     };
+  }
+
+  let token = explicitToken ?? matchedLocalCreds?.token ?? null;
+  if (!token && !localCreds) {
+    state = transitionDaemonState(state, {
+      type: "START_BOOTSTRAP",
+      dataDir,
+      serverUrl: localServerUrl,
+    });
+    matchedLocalCreds = bootstrapLocalCredentials({
+      binPath: resolveBin(),
+      dataDir,
+      serverUrl: localServerUrl,
+      env,
+    });
+    token = matchedLocalCreds.token;
   }
 
   const binary = resolveBin();

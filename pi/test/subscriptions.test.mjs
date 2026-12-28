@@ -957,19 +957,9 @@ test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock 
   await waitUntil(() => second.messages.some((m) => m.includes("after-reload-live")));
   await second.stop();
 
-  // Security check: if another session takes peer1 after disconnect (hub last_seen_at > release.at),
-  // reload must NOT steal peer1 or replay the other session's messages.
-  const intruderToken = seedToken(dbPath, "agent", "intruder-agent", "intruder");
-  const intruderClient = new PostboxClient({ baseUrl, token: intruderToken, principal: "intruder", transport: "http" });
-  t.after(() => intruderClient.close());
-  // Wait 1s+ boundary via polling hub clock on register so intruder last_seen_at strictly exceeds disconnect.at
-  const lastReleaseAt = store.filter((e) => e.data?.op === "cursor" && e.data?.releaseClock === "hub").at(-1).data.releasedAt;
-  const hijackDeadline = Date.now() + 3_000;
-  while (Date.now() < hijackDeadline) {
-    const hb = await ownerClient.heartbeat({ peer: peer1 });
-    if (hb.last_seen_at > lastReleaseAt) break;
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  // Security check (H2): if another session takes peer1 immediately (even in the same hub second!),
+  // GET /api/peers reports status="online" and reload must NOT steal peer1 or replay its messages.
+  await ownerClient.heartbeat({ peer: peer1 });
   await ownerClient.send({ to: peer1, text: "for-other-session-only" });
 
   const third = startPiInstance("sess-d6-reload", { now: skewedClientNow });

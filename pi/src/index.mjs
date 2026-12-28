@@ -587,6 +587,7 @@ export function decidePeerReplay({ release, currentPeer, peers }) {
       ((!name.includes("@") || !currentPeer.includes("@")) &&
         name.split("@")[0] === currentPeer.split("@")[0]);
     if (!samePeer) continue;
+    if (typeof p.status === "string" && p.status.trim().toLowerCase() !== "offline") return "deny";
     let seen = typeof p.last_seen_at === "number" && Number.isFinite(p.last_seen_at) ? p.last_seen_at : null;
     if (seen === null) return "deny";
     if (seen > 1e12) seen = Math.floor(seen / 1000);

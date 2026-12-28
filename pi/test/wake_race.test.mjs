@@ -201,15 +201,27 @@ test("decidePeerReplay is fail-closed", async () => {
     decidePeerReplay({
       release: hubRelease,
       currentPeer: "pi-proj-a1b2@host",
-      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", last_seen_at: 2000 }],
+      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: "offline", last_seen_at: 2000 }],
     }),
     "replay",
   );
+  // H2: same-second active peer registration (status != "offline") must deny replay even when last_seen_at === release.at.
+  for (const activeStatus of ["online", "stale", "idle"]) {
+    assert.equal(
+      decidePeerReplay({
+        release: hubRelease,
+        currentPeer: "pi-proj-a1b2@host",
+        peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: activeStatus, last_seen_at: 2000 }],
+      }),
+      "deny",
+      `expected status=${activeStatus} at same second to deny replay`,
+    );
+  }
   assert.equal(
     decidePeerReplay({
       release: hubRelease,
       currentPeer: "pi-proj-a1b2@host",
-      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", last_seen_at: 2001 }],
+      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: "offline", last_seen_at: 2001 }],
     }),
     "deny",
   );

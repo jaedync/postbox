@@ -560,10 +560,10 @@ export function resolveClientConfig(options = {}, runtime = {}) {
 
   const baseUrl = (explicitServer ?? saved?.server ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
   const savedTokenMatches =
-    Boolean(saved?.token) &&
-    (!explicitServer || (Boolean(saved?.server) && serversMatch(saved.server, baseUrl)));
+    Boolean(saved?.token) && Boolean(saved?.server) && serversMatch(saved.server, baseUrl);
   const token = hasExplicitToken ? optToken : (envToken ?? (savedTokenMatches ? saved.token : null));
-  const usedSavedCredentials = !explicitServer || (!hasExplicitToken && !envToken && savedTokenMatches);
+  const usedSavedCredentials =
+    (!explicitServer && Boolean(saved?.server)) || (!hasExplicitToken && !envToken && savedTokenMatches);
   const socketPath =
     options.socketPath === null
       ? null
