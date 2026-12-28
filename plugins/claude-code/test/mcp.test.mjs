@@ -14,9 +14,12 @@ import {
   detectModel,
   ensurePostboxConnection,
   httpJsonRequest,
+  serversMatch,
   stopManagedDaemon,
   transitionDaemonState,
+  validateLocalAddr,
 } from "../mcp/daemon.mjs";
+import { resolveConfiguredTarget } from "../hooks/session-hook.mjs";
 import {
   backoffDelayMs,
   createMcpRequestHandler,
@@ -2865,4 +2868,425 @@ test("L3: MCP publish_files rejects symlink swap between walk/hash and chunk upl
     (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link/i.test(err.message),
   );
   assert.equal(putBodies.length, 0, "symlink target bytes must never reach the hub");
+});
+
+test("Q1: MCP daemon and Claude Code session hook keep saved token bound to its saved server", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-q1-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const xdgDir = path.join(root, "xdg");
+  const dataDir = path.join(xdgDir, "postbox");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(dataDir, "credentials.json"),
+    JSON.stringify({ server: "https://hub-a.example/", token: "TOKEN-OF-HUB-A", scope: "agent" }),
+    { mode: 0o600 },
+  );
+
+  assert.equal(serversMatch("https://hub-a.example", "https://HUB-A.EXAMPLE:443/"), true);
+  assert.equal(serversMatch("https://hub-a.example", "http://hub-a.example"), false);
+  assert.equal(serversMatch("http://127.0.0.1:7740", "http://127.0.0.1:18090"), false);
+
+  // Explicit POSTBOX_SERVER for hub B must NOT inherit hub A's saved token.
+  const connOther = await ensurePostboxConnection({
+    env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://hub-b.example" },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(connOther.serverUrl, "https://hub-b.example");
+  assert.equal(connOther.token, null);
+
+  // Normalized matching POSTBOX_SERVER for hub A inherits hub A's saved token.
+  const connSame = await ensurePostboxConnection({
+    env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://HUB-A.EXAMPLE:443/" },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(connSame.serverUrl, "https://HUB-A.EXAMPLE:443");
+  assert.equal(connSame.token, "TOKEN-OF-HUB-A");
+
+  // Explicit POSTBOX_TOKEN always applies to hub B.
+  const connExplicit = await ensurePostboxConnection({
+    env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://hub-b.example", POSTBOX_TOKEN: "TOKEN-OF-HUB-B" },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(connExplicit.token, "TOKEN-OF-HUB-B");
+
+  // Session hook follows the exact same server-binding rule.
+  const hookOther = resolveConfiguredTarget(
+    { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://hub-b.example" },
+    { homedir: root },
+  );
+  assert.equal(hookOther.serverUrl, "https://hub-b.example");
+  assert.equal(hookOther.token, null);
+
+  const hookSame = resolveConfiguredTarget(
+    { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "https://HUB-A.EXAMPLE:443/" },
+    { homedir: root },
+  );
+  assert.equal(hookSame.token, "TOKEN-OF-HUB-A");
+
+  const hookSaved = resolveConfiguredTarget({ XDG_DATA_HOME: xdgDir }, { homedir: root });
+  assert.equal(hookSaved.serverUrl, "https://hub-a.example");
+  assert.equal(hookSaved.token, "TOKEN-OF-HUB-A");
+
+  await t.test("L1: malformed credentials.json missing server never attaches token in session-hook", () => {
+    const malformedXdg = path.join(root, "xdg-malformed");
+    const malformedDir = path.join(malformedXdg, "postbox");
+    fs.mkdirSync(malformedDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(malformedDir, "credentials.json"),
+      JSON.stringify({ token: "ORPHAN-HOOK-TOKEN", scope: "agent" }),
+      { mode: 0o600 },
+    );
+    const hookMalformed = resolveConfiguredTarget({ XDG_DATA_HOME: malformedXdg }, { homedir: root });
+    assert.equal(hookMalformed.serverUrl, "http://127.0.0.1:7740");
+    assert.equal(hookMalformed.token, null);
+  });
+
+  const hubB = http.createServer((req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => hubB.listen(0, "127.0.0.1", resolve));
+  const portB = hubB.address().port;
+  t.after(() => hubB.close());
+
+  const fakeBin = path.join(root, "never-run-q1.sh");
+  fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+
+  await t.test("H1 Probe 1A: POSTBOX_LOCAL_ADDR mismatch does not attach Hub A token or overwrite credentials.json", async () => {
+    const localXdg = path.join(root, "xdg-local-a");
+    const localDir = path.join(localXdg, "postbox");
+    fs.mkdirSync(localDir, { recursive: true, mode: 0o700 });
+    const localCredsFile = path.join(localDir, "credentials.json");
+    const localCredsRaw = JSON.stringify({
+      server: "http://127.0.0.1:7740",
+      token: "TOKEN-OF-LOCAL-A",
+      scope: "agent",
+    });
+    fs.writeFileSync(localCredsFile, localCredsRaw, { mode: 0o600 });
+
+    const connLocalMismatch = await ensurePostboxConnection({
+      env: { XDG_DATA_HOME: localXdg, POSTBOX_LOCAL_ADDR: `127.0.0.1:${portB}` },
+      homedir: root,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connLocalMismatch.mode, "local");
+    assert.equal(connLocalMismatch.serverUrl, `http://127.0.0.1:${portB}`);
+    assert.equal(connLocalMismatch.token, null, "Hub A token must not attach to Hub B on POSTBOX_LOCAL_ADDR");
+    assert.equal(fs.readFileSync(localCredsFile, "utf8"), localCredsRaw, "credentials.json must not be overwritten");
+  });
+
+  await t.test("H1 Probe 1B: options.dataDir remote credentials connect remotely instead of local fallback", async () => {
+    const explicitRemoteDir = path.join(root, "explicit-remote-dir");
+    fs.mkdirSync(explicitRemoteDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(explicitRemoteDir, "credentials.json"),
+      JSON.stringify({ server: "https://hub-a.example", token: "TOKEN-DATA-DIR-REMOTE", scope: "agent" }),
+      { mode: 0o600 },
+    );
+    const connDataDirRemote = await ensurePostboxConnection({
+      dataDir: explicitRemoteDir,
+      env: { XDG_DATA_HOME: path.join(root, "empty-xdg") },
+      homedir: path.join(root, "empty-home"),
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connDataDirRemote.mode, "remote");
+    assert.equal(connDataDirRemote.serverUrl, "https://hub-a.example");
+    assert.equal(connDataDirRemote.token, "TOKEN-DATA-DIR-REMOTE");
+    assert.equal(connDataDirRemote.spawned, false);
+  });
+
+  await t.test("M1: saved http://localhost loopback credentials keep their token and cross-port still rejects", async () => {
+    const localhostHome = path.join(root, "localhost-home");
+    const localhostConfigDir = path.join(localhostHome, ".config", "postbox");
+    fs.mkdirSync(localhostConfigDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(localhostConfigDir, "credentials.json"),
+      JSON.stringify({ server: `http://localhost:${portB}`, token: "TOKEN-LOCALHOST-B", scope: "agent" }),
+      { mode: 0o600 },
+    );
+    const connLocalhost = await ensurePostboxConnection({
+      env: { XDG_DATA_HOME: path.join(localhostHome, ".local", "share") },
+      homedir: localhostHome,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connLocalhost.mode, "local");
+    assert.equal(connLocalhost.serverUrl, `http://127.0.0.1:${portB}`);
+    assert.equal(connLocalhost.token, "TOKEN-LOCALHOST-B");
+    assert.equal(connLocalhost.spawned, false);
+
+    // Explicit localhost:<portB> matches saved http://localhost:<portB>, while explicit 127.0.0.1:<portB> stays strict.
+    const connExplicitLocalhost = await ensurePostboxConnection({
+      env: {
+        XDG_DATA_HOME: path.join(localhostHome, ".local", "share"),
+        POSTBOX_LOCAL_ADDR: `localhost:${portB}`,
+      },
+      homedir: localhostHome,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connExplicitLocalhost.token, "TOKEN-LOCALHOST-B");
+
+    const connExplicitIp = await ensurePostboxConnection({
+      env: {
+        XDG_DATA_HOME: path.join(localhostHome, ".local", "share"),
+        POSTBOX_LOCAL_ADDR: `127.0.0.1:${portB}`,
+      },
+      homedir: localhostHome,
+      binPath: fakeBin,
+      onWarning: () => {},
+    });
+    assert.equal(connExplicitIp.token, null);
+  });
+
+  await t.test("M1: validateLocalAddr distinguishes explicit :80 from omitted port", () => {
+    assert.equal(validateLocalAddr("127.0.0.1:80"), "127.0.0.1:80");
+    assert.equal(validateLocalAddr("localhost:80"), "127.0.0.1:80");
+    assert.equal(validateLocalAddr("127.0.0.1"), "127.0.0.1:7740");
+    assert.equal(validateLocalAddr("localhost"), "127.0.0.1:7740");
+    assert.throws(() => validateLocalAddr("127.0.0.1:0"));
+    assert.throws(() => validateLocalAddr("127.0.0.1:"));
+  });
+});
+
+test("D2 / H13: MCP daemon honors saved loopback address and handles concurrent local starts without dead PIDs", async (t) => {
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-d2-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. Saved loopback address in credentials.json is reused instead of spawning on port 7740.
+  const xdg1 = path.join(root, "xdg1");
+  const dataDir1 = path.join(xdg1, "postbox");
+  fs.mkdirSync(dataDir1, { recursive: true, mode: 0o700 });
+  const port1 = await getFreePort();
+  const hub1 = spawn(binPath, ["serve", "--local", "--addr", `127.0.0.1:${port1}`, "--data-dir", dataDir1], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    if (hub1.exitCode === null) {
+      hub1.kill("SIGTERM");
+    }
+  });
+  const deadline = Date.now() + 10_000;
+  let healthy = false;
+  let lastHealthErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port1}/healthz`);
+      if (r.ok) {
+        healthy = true;
+        break;
+      }
+      lastHealthErr = `HTTP ${r.status}`;
+    } catch (err) {
+      lastHealthErr = err?.cause?.code ?? err?.message ?? String(err);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(healthy, true, `hub1 did not become healthy (${lastHealthErr})`);
+  const boot = spawnSync(binPath, ["--data-dir", dataDir1, "token", "bootstrap"], { encoding: "utf8" });
+  assert.equal(boot.status, 0, boot.stderr);
+  const tok1 = JSON.parse(boot.stdout).token;
+  fs.writeFileSync(
+    path.join(dataDir1, "credentials.json"),
+    JSON.stringify({ server: `http://127.0.0.1:${port1}`, token: tok1, scope: "human" }),
+    { mode: 0o600 },
+  );
+
+  const fakeBin = path.join(root, "should-not-spawn.sh");
+  fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+  const reused = await ensurePostboxConnection({
+    env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg1 },
+    homedir: root,
+    binPath: fakeBin,
+    onWarning: () => {},
+  });
+  assert.equal(reused.mode, "local");
+  assert.equal(reused.serverUrl, `http://127.0.0.1:${port1}`);
+  assert.equal(reused.spawned, false);
+  assert.equal(reused.token, tok1);
+  hub1.kill("SIGTERM");
+
+  // 2. Concurrent ensurePostboxConnection calls on one cold dataDir both succeed and write a live PID.
+  const xdg2 = path.join(root, "xdg2");
+  const dataDir2 = path.join(xdg2, "postbox");
+  fs.mkdirSync(dataDir2, { recursive: true, mode: 0o700 });
+  const port2 = await getFreePort();
+  const boot2 = spawnSync(
+    binPath,
+    ["--data-dir", dataDir2, "token", "bootstrap", "--scope", "agent", "--principal", "local-agent"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot2.status, 0, boot2.stderr);
+  const tok2 = JSON.parse(boot2.stdout).token;
+  fs.writeFileSync(
+    path.join(dataDir2, "credentials.json"),
+    JSON.stringify({ server: `http://127.0.0.1:${port2}`, token: tok2, scope: "agent" }),
+    { mode: 0o600 },
+  );
+
+  t.after(async () => {
+    await stopManagedDaemon(dataDir2);
+  });
+
+  const [cA, cB, cC] = await Promise.all([
+    ensurePostboxConnection({
+      env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg2 },
+      homedir: root,
+      binPath,
+      onWarning: () => {},
+    }),
+    ensurePostboxConnection({
+      env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg2 },
+      homedir: root,
+      binPath,
+      onWarning: () => {},
+    }),
+    ensurePostboxConnection({
+      env: { PATH: process.env.PATH, XDG_DATA_HOME: xdg2 },
+      homedir: root,
+      binPath,
+      onWarning: () => {},
+    }),
+  ]);
+  for (const c of [cA, cB, cC]) {
+    assert.equal(c.serverUrl, `http://127.0.0.1:${port2}`);
+  }
+  assert.equal([cA, cB, cC].filter((c) => c.spawned).length, 1, "exactly one starter owns the spawned daemon");
+  const pidObj = JSON.parse(fs.readFileSync(path.join(dataDir2, "postbox.pid"), "utf8"));
+  assert.ok(Number.isInteger(pidObj.pid) && pidObj.pid > 0);
+  // Process named in postbox.pid must be alive.
+  process.kill(pidObj.pid, 0);
+});
+
+test("Q3 & Q4 / H11: MCP ask_human opens gate on owned lease, rejects non-owners, and postbox_claim renews active lease without lease_secs", async (t) => {
+  // Schema check: unimplemented lease_secs parameter is removed.
+  const claimDef = TOOL_DEFINITIONS.find((d) => d.name === "postbox_claim");
+  assert.ok(claimDef);
+  assert.equal("lease_secs" in claimDef.inputSchema.properties, false);
+  assert.deepEqual(validateToolArgs("postbox_claim", { thread_id: "thr-1" }), { thread_id: "thr-1" });
+
+  const binPath = resolvePostboxBin();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-q3q4-"));
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const port = await getFreePort();
+  const hub = spawn(binPath, ["serve", "--mode", "hub", "--addr", `127.0.0.1:${port}`, "--data-dir", dataDir], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    if (hub.exitCode === null) hub.kill("SIGTERM");
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 10_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      if ((await fetch(`${baseUrl}/healthz`)).ok) {
+        ready = true;
+        break;
+      }
+    } catch (err) {
+      if (err?.code === "ERR_INVALID_URL") throw err;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(ready, true, "hub did not start");
+
+  const boot = spawnSync(binPath, ["--data-dir", dataDir, "token", "bootstrap"], { encoding: "utf8" });
+  assert.equal(boot.status, 0, boot.stderr);
+  const humanTok = JSON.parse(boot.stdout).token;
+
+  const api = async (tok, method, route, body) => {
+    const res = await fetch(`${baseUrl}${route}`, {
+      method,
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  const agentA = (await api(humanTok, "POST", "/api/tokens", { scope: "agent", label: "a", principal_id: "worker-a" })).data.token;
+  const agentB = (await api(humanTok, "POST", "/api/tokens", { scope: "agent", label: "b", principal_id: "worker-b" })).data.token;
+
+  const mcpA = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: root,
+    POSTBOX_SERVER: baseUrl,
+    POSTBOX_TOKEN: agentA,
+    POSTBOX_PEER: "worker-a@m1",
+  });
+  const mcpB = new StdioMcpClient({
+    PATH: process.env.PATH,
+    HOME: root,
+    POSTBOX_SERVER: baseUrl,
+    POSTBOX_TOKEN: agentB,
+    POSTBOX_PEER: "worker-b@m1",
+  });
+  t.after(async () => {
+    await mcpA.close();
+    await mcpB.close();
+  });
+
+  for (const client of [mcpA, mcpB]) {
+    await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "claude-code", version: "1.0.0" },
+    });
+  }
+
+  // Q4: claim -> claim again renews for owner; non-owner claim still fails with error.
+  const t1 = (await api(humanTok, "POST", "/api/threads", { slug: "lease-test", title: "Lease test" })).data;
+  const claim1 = await mcpA.request("tools/call", { name: "postbox_claim", arguments: { thread_id: t1.id } });
+  assert.equal(claim1.result.isError, undefined, JSON.stringify(claim1.result));
+  const claimRenew = await mcpA.request("tools/call", { name: "postbox_claim", arguments: { thread_id: t1.id } });
+  assert.equal(claimRenew.result.isError, undefined, JSON.stringify(claimRenew.result));
+  const renewData = JSON.parse(claimRenew.result.content[0].text);
+  assert.equal(renewData.next.state.phase, "working");
+
+  const claimNonOwner = await mcpB.request("tools/call", { name: "postbox_claim", arguments: { thread_id: t1.id } });
+  assert.equal(claimNonOwner.result.isError, true, "non-owner claim/renew must fail with 409");
+
+  // Q3 / H11: non-owner ask_human returns error; owner ask_human opens approval gate cleanly!
+  const askNonOwner = await mcpB.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      thread_id: t1.id,
+      title: "Hijack?",
+      fields: [{ type: "confirm", id: "go", label: "Hijack?", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(askNonOwner.result.isError, true, "non-owner ask_human must return an error");
+
+  const askOwner = await mcpA.request("tools/call", {
+    name: "postbox_ask_human",
+    arguments: {
+      thread_id: t1.id,
+      title: "Deploy?",
+      fields: [{ type: "confirm", id: "go", label: "Deploy?", required: true }],
+      wait: false,
+    },
+  });
+  assert.equal(askOwner.result.isError, undefined, JSON.stringify(askOwner.result));
+  const askData = JSON.parse(askOwner.result.content[0].text);
+  assert.equal(askData.thread_gate, "pending_human_approval");
+
+  const threads = (await api(humanTok, "GET", "/api/threads")).data;
+  const row = threads.find((x) => x.id === t1.id);
+  assert.equal(row.record.state.phase, "inbox");
+  assert.equal(row.record.approval.pending, true);
 });

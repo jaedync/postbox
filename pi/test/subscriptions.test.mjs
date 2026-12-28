@@ -842,3 +842,134 @@ test("transitionReplySubscription CURSOR_RESET rebases ahead lastSeq without dro
   );
   assert.equal(unchangedDelivered.state, matched.state);
 });
+
+test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock and reuses release.peer across reload with hub clock", async (t) => {
+  const binPath = findOrBuildPostboxBinary();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-d4d6-"));
+  const dbPath = path.join(tempDir, "postbox.db");
+  const sockPath = path.join(tempDir, "local.sock");
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const boot = spawnSync(
+    binPath,
+    ["--data-dir", tempDir, "token", "bootstrap", "--principal", "owner", "--label", "d4d6"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot.status, 0, boot.stderr);
+
+  const { baseUrl } = await spawnPostboxDaemon(t, binPath, tempDir, ["--mode", "local"]);
+  await waitUntil(() => fs.existsSync(sockPath));
+
+  const humanToken = seedToken(dbPath, "human", "owner", "owner-d4d6");
+  const agentToken = seedToken(dbPath, "agent", "local-agent", "pi-d4d6");
+  const ownerClient = new PostboxClient({ baseUrl, token: humanToken, principal: "owner", transport: "http" });
+  t.after(() => ownerClient.close());
+
+  const store = [];
+  const startPiInstance = (sessionId, { now, extraClientOpts = {} } = {}) => {
+    const hooks = new Map();
+    const messages = [];
+    const errors = [];
+    const client = new PostboxClient({
+      baseUrl,
+      token: agentToken,
+      socketPath: sockPath,
+      transport: "auto",
+      env: {},
+      homedir: tempDir,
+      credentialsPath: null,
+      cwd: path.join(tempDir, "repo"),
+      ...extraClientOpts,
+    });
+    const pi = {
+      appendEntry(customType, data) {
+        store.push({ type: "custom", customType, data });
+      },
+      registerTool() {},
+      registerCommand() {},
+      on(event, handler) {
+        hooks.set(event, handler);
+      },
+      sendMessage(message) {
+        messages.push(message.content);
+        hooks.get("context_with_system")?.({ messages: [{ role: "custom", ...message }] });
+        hooks.get("turn_end")?.({ outcome: "completed" });
+      },
+    };
+    const ext = registerPostboxExtension(pi, {
+      client,
+      heartbeatIntervalMs: 80,
+      onError: (err) => errors.push(err.message),
+      ...(now ? { now } : {}),
+    });
+    const ctx = {
+      mode: "interactive",
+      cwd: path.join(tempDir, "repo"),
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getBranch: () => store,
+        getEntries: () => store,
+        getSessionName: () => undefined,
+      },
+    };
+    return {
+      client,
+      ext,
+      messages,
+      errors,
+      start: () => hooks.get("session_start")({}, ctx),
+      stop: () => hooks.get("session_shutdown")({}, ctx),
+    };
+  };
+
+  // Client wall clock is deliberately 15 seconds behind hub clock!
+  const skewedClientNow = () => Date.now() - 15_000;
+  const first = startPiInstance("sess-d6-reload", { now: skewedClientNow });
+  assert.equal(first.client.hasExplicitPeer, false);
+  assert.equal(first.client.usesHttpPresence(), true, "token present must select HTTP presence even with local.sock");
+
+  await first.start();
+  const peer1 = first.client.peer;
+  await waitUntil(() => first.ext.getWatcher()?.state.kind === "Live");
+
+  // h7: authenticated HTTP registration binds ownership so peer messages arrive without 403.
+  await ownerClient.send({ to: peer1, text: "hello-over-http-presence" });
+  await waitUntil(() => first.messages.some((m) => m.includes("hello-over-http-presence")));
+  assert.deepEqual(first.errors, []);
+
+  // Clean shutdown disconnects over HTTP and saves hub time `at` + `release.peer`.
+  await first.stop();
+  const cursorEntries = store.filter((e) => e.data?.op === "cursor" && e.data?.peer === peer1);
+  assert.ok(cursorEntries.length >= 1, "shutdown must persist release cursor entry");
+  assert.equal(cursorEntries.at(-1).data.releaseClock, "hub");
+
+  // Send a message while the session is reloading.
+  await ownerClient.send({ to: peer1, text: "missed-during-reload" });
+
+  // H12: reload with the same sessionId and skewed client clock reuses peer1 and replays gap message.
+  const second = startPiInstance("sess-d6-reload", { now: skewedClientNow });
+  await second.start();
+  assert.equal(second.client.peer, peer1, "reload without explicit peer must reuse release.peer");
+  await waitUntil(() => second.messages.some((m) => m.includes("missed-during-reload")));
+
+  // Subsequent messages to peer1 also arrive live.
+  await ownerClient.send({ to: peer1, text: "after-reload-live" });
+  await waitUntil(() => second.messages.some((m) => m.includes("after-reload-live")));
+  await second.stop();
+
+  // Security check (H2): if another session takes peer1 immediately (even in the same hub second!),
+  // GET /api/peers reports status="online" and reload must NOT steal peer1 or replay its messages.
+  await ownerClient.heartbeat({ peer: peer1 });
+  await ownerClient.send({ to: peer1, text: "for-other-session-only" });
+
+  const third = startPiInstance("sess-d6-reload", { now: skewedClientNow });
+  await third.start();
+  assert.notEqual(third.client.peer, peer1, "reload must not reuse release.peer when another session used it");
+  await waitUntil(() => third.ext.getWatcher()?.state.kind === "Live");
+  assert.equal(
+    third.messages.some((m) => m.includes("for-other-session-only")),
+    false,
+    "reload must not replay messages from a hijacked peer window",
+  );
+  await third.stop();
+});

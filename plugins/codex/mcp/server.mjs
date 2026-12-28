@@ -530,17 +530,11 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "postbox_claim",
-    description: "Claim a thread exclusively for an agent with a bounded lease (agent principal only).",
+    description: "Claim a waiting_agent thread exclusively for an agent, or renew your active working lease (agent principal only).",
     inputSchema: {
       type: "object",
       properties: {
-        thread_id: { type: "string", description: "Thread ID to claim." },
-        lease_secs: {
-          type: "integer",
-          minimum: 10,
-          maximum: 86400,
-          description: "Lease duration in seconds (default: 300).",
-        },
+        thread_id: { type: "string", description: "Thread ID to claim or renew." },
       },
       required: ["thread_id"],
       additionalProperties: false,
@@ -548,7 +542,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "postbox_handoff",
-    description: "Hand off a thread to another peer agent or back to the inbox.",
+    description: "Hand off a claimed thread to another peer agent or to 'any'.",
     inputSchema: {
       type: "object",
       properties: {
@@ -834,7 +828,6 @@ export function validateToolArgs(name, rawArgs) {
     case "postbox_claim":
       return {
         thread_id: requireString(args, "thread_id"),
-        lease_secs: optionalInt(args, "lease_secs", { min: 10, max: 86400, fallback: 300 }),
       };
 
     case "postbox_handoff":
@@ -893,13 +886,112 @@ function defaultPeerName(sessionPeer = null) {
   return raw || deriveSessionPeerAddress();
 }
 
-async function waitSliced(conn, params, peer = null, displayName = null) {
+async function anchorWatchHead(conn, params, deadline, peer = null, displayName = null) {
+  let consecutiveErrors = 0;
+  let useReplay = true;
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { kind: "timeout", lastSeq: 0 };
+    }
+    const qs = new URLSearchParams();
+    if (params.artifact_id) qs.set("artifact_id", params.artifact_id);
+    if (params.thread_id) qs.set("thread_id", params.thread_id);
+    if (params.ask_id) qs.set("ask_id", params.ask_id);
+    if (params.peer) qs.set("peer", params.peer);
+    if (params.thread_id || params.artifact_id) qs.set("replies_only", "true");
+    qs.set("since", String(Number.MAX_SAFE_INTEGER));
+    if (useReplay) {
+      qs.set("limit", "1");
+    } else {
+      qs.set("timeout_ms", "1");
+    }
+
+    const reqTimeout = Math.max(100, Math.min(remaining, MAX_SLICE_TIMEOUT_MS)) + 5_000;
+    try {
+      if (useReplay) {
+        const resp = await httpJsonRequest({
+          baseUrl: conn.serverUrl,
+          token: conn.token,
+          peer,
+          displayName,
+          method: "GET",
+          routePath: `/api/events/replay?${qs.toString()}`,
+          timeoutMs: reqTimeout,
+          acceptStatuses: [200, 404, 405],
+        });
+        if (resp.status === 404 || resp.status === 405) {
+          useReplay = false;
+          continue;
+        }
+        if (isSafeSeq(resp.data?.last_seq)) {
+          return { kind: "cursor", seq: resp.data.last_seq };
+        }
+        throw Object.assign(new Error("HTTP 200: invalid /api/events/replay page"), {
+          code: "ERR_INVALID_WAIT_PAGE",
+        });
+      }
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer,
+        displayName,
+        method: "GET",
+        routePath: `/api/wait?${qs.toString()}`,
+        timeoutMs: reqTimeout,
+        acceptStatuses: [200, 408],
+      });
+      const page = parseWaitPage(resp.status, resp.data);
+      if (page.type === "MATCH") {
+        return { kind: "matched", data: resp.data };
+      }
+      return { kind: "cursor", seq: page.lastSeq };
+    } catch (err) {
+      if (!isTransientWaitError(err)) {
+        throw err;
+      }
+      const remAfter = Math.max(0, deadline - Date.now());
+      if (remAfter <= 0) {
+        return { kind: "timeout", lastSeq: 0 };
+      }
+      consecutiveErrors += 1;
+      const delayMs = Math.min(backoffDelayMs(consecutiveErrors), remAfter);
+      const reason = String(err?.message || err?.code || "transient error")
+        .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 160);
+      process.stderr.write(
+        `[postbox-mcp] watch head probe transient error (${reason}); retrying in ${delayMs}ms (attempt #${consecutiveErrors})\n`,
+      );
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+}
+
+async function waitSliced(conn, params, peer = null, displayName = null, onCursor = null) {
+  const deadline = Date.now() + params.timeout_ms;
+  let initialCursor = params.since ?? null;
+  if (initialCursor === null) {
+    const anchored = await anchorWatchHead(conn, params, deadline, peer, displayName);
+    if (anchored.kind === "timeout") {
+      return { matched: false, timeout: true, last_seq: anchored.lastSeq };
+    }
+    if (anchored.kind === "matched") {
+      return anchored.data;
+    }
+    initialCursor = anchored.seq;
+    if (typeof onCursor === "function") {
+      onCursor(initialCursor);
+    }
+  }
   let state = Object.freeze({
     phase: "Waiting",
-    cursor: params.since ?? null,
+    cursor: initialCursor,
     consecutiveErrors: 0,
   });
-  const deadline = Date.now() + params.timeout_ms;
 
   while (state.phase === "Waiting" || state.phase === "Backoff") {
     if (state.phase === "Backoff") {
@@ -1522,15 +1614,31 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       let threadGateStatus = "not_requested";
 
       if (threadId) {
+        const commandRoute = `/api/threads/${encodeURIComponent(threadId)}/command`;
+        let humanTokenFallback = false;
         try {
           await req({
             method: "POST",
-            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            routePath: commandRoute,
             body: { action: "claim" },
           });
+        } catch (err) {
+          if (err?.status === 409) {
+            // Caller may already hold the working lease; continue and send ask_human
+            // so the hub opens the gate for the lease owner or rejects non-owners.
+          } else if (err?.status === 403) {
+            // Human tokens cannot run agent claim/ask_human commands; the form artifact still enforces via: human.
+            humanTokenFallback = true;
+            threadGateStatus = "form_live_without_agent_claim";
+          } else {
+            throw err;
+          }
+        }
+
+        if (!humanTokenFallback) {
           const asked = await req({
             method: "POST",
-            routePath: `/api/threads/${encodeURIComponent(threadId)}/command`,
+            routePath: commandRoute,
             body: { action: "ask_human" },
           });
           if (asked.data?.event_seq !== undefined) {
@@ -1543,14 +1651,6 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
             }
           }
           threadGateStatus = "pending_human_approval";
-        } catch (err) {
-          // Local auto-hosted mode bootstraps a human token; claim/ask_human commands require an agent token,
-          // while the form artifact itself still enforces `via: human` submission authority.
-          if (err?.status === 403 || err?.status === 409) {
-            threadGateStatus = "form_live_without_agent_claim";
-          } else {
-            throw err;
-          }
         }
       }
 
@@ -1611,7 +1711,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     }
 
     case "postbox_watch": {
-      const result = await waitSliced(conn, validated, peer, displayName);
+      const result = await waitSliced(conn, validated, peer, displayName, validated._onCursor ?? null);
       if (result?.matched && result?.event) {
         await ackDeliveryBestEffort(conn, peer, result.event, displayName);
         return toolJson({
@@ -1722,12 +1822,27 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     }
 
     case "postbox_claim": {
-      const resp = await req({
-        method: "POST",
-        routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/command`,
-        body: { action: "claim" },
-      });
-      return toolJson(resp.data);
+      const routePath = `/api/threads/${encodeURIComponent(validated.thread_id)}/command`;
+      try {
+        const resp = await req({
+          method: "POST",
+          routePath,
+          body: { action: "claim" },
+        });
+        return toolJson(resp.data);
+      } catch (err) {
+        if (err?.status === 409) {
+          // If the caller already holds the working lease, renew extends it by 300 s;
+          // the hub still refuses non-owners and non-working threads with HTTP 409.
+          const renewed = await req({
+            method: "POST",
+            routePath,
+            body: { action: "renew" },
+          });
+          return toolJson(renewed.data);
+        }
+        throw err;
+      }
     }
 
     case "postbox_handoff": {
@@ -2324,8 +2439,19 @@ export function createMcpRequestHandler(options = {}) {
               timeoutMs: 5_000,
             }).catch((err) => logMcpWarning("metadata update heartbeat failed", err));
           }
+          const watchCursor =
+            toolName === "postbox_watch"
+              ? {
+                  ...validated,
+                  _onCursor: (seq) => {
+                    if (validated.since === null) {
+                      validated = { ...validated, since: seq };
+                    }
+                  },
+                }
+              : validated;
           try {
-            const result = await executeTool(toolName, validated, conn, session, effectiveCwd());
+            const result = await executeTool(toolName, watchCursor, conn, session, effectiveCwd());
             return ok(result);
           } catch (err) {
             if (shouldInvalidateConn(err) && session.conn === conn) {

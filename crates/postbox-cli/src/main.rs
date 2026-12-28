@@ -21,9 +21,10 @@ use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppStat
 use postbox_store::Store;
 
 use crate::client::{
-    api_json, enforce_private_open_sqlite_permissions, enforce_private_sqlite_permissions,
-    ensure_private_dir, parse_duration_secs, precreate_private_file, resolve_server,
-    resolve_token, save_credentials, url_encode,
+    api_json, api_json_response, enforce_private_open_sqlite_permissions,
+    enforce_private_sqlite_permissions, ensure_private_dir, parse_api_json_response,
+    parse_duration_secs, precreate_private_file, resolve_server_and_token, save_credentials,
+    url_encode,
 };
 use crate::commands::{TrashCmd, run_backup, run_trash_cmd};
 use crate::password::{PasswordCmd, run_password_cmd};
@@ -340,8 +341,10 @@ enum ThreadCmd {
         #[arg(long, default_value = "note")]
         kind: String,
     },
-    /// Claim a waiting_agent thread as the authenticated agent.
+    /// Claim a waiting_agent thread as the authenticated agent, or renew your active lease.
     Claim { id: String },
+    /// Renew an active working lease owned by the authenticated agent.
+    Renew { id: String },
     /// Hand off a thread to any agent or a named agent ID.
     Handoff {
         id: String,
@@ -413,8 +416,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_data_dir = cli.data_dir.is_some();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     let sock_path = data_dir.join("local.sock");
-    let server_url = resolve_server(cli.server.as_deref(), &data_dir);
-    let bearer = resolve_token(cli.token.as_deref(), &data_dir);
+    let (server_url, bearer) =
+        resolve_server_and_token(cli.server.as_deref(), cli.token.as_deref(), &data_dir);
 
     match cli.cmd {
         Cmd::Serve {
@@ -683,6 +686,78 @@ fn sweep_thread_events(store: &mut Store, now: u64) -> Vec<ResponseEventKind> {
     events
 }
 
+/// Exclusive advisory file lock guarding single-process ownership of a Postbox data directory.
+///
+/// The lock file (`<data_dir>/serve.lock`) stays on disk after exit so concurrent starters
+/// always contend on the same inode.
+struct ServeDirLock {
+    _file: std::fs::File,
+}
+
+impl ServeDirLock {
+    fn acquire(data_dir: &Path) -> Result<Self, String> {
+        let lock_path = data_dir.join("serve.lock");
+        #[cfg(unix)]
+        {
+            use rustix::fs::{FlockOperation, Mode, OFlags};
+            use std::os::unix::fs::PermissionsExt;
+
+            let fd = rustix::fs::open(
+                &lock_path,
+                OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|e| match e {
+                rustix::io::Errno::LOOP => {
+                    format!("refusing symlink lock file {}", lock_path.display())
+                }
+                other => format!("failed to open {}: {other}", lock_path.display()),
+            })?;
+            let file = std::fs::File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("failed to inspect {}: {e}", lock_path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular lock file {}",
+                    lock_path.display()
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        format!(
+                            "failed to tighten permissions on {}: {e}",
+                            lock_path.display()
+                        )
+                    })?;
+            }
+            rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+                if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN {
+                    format!(
+                        "another postbox serve process already owns data directory {} ({})",
+                        data_dir.display(),
+                        lock_path.display()
+                    )
+                } else {
+                    format!("failed to lock {}: {e}", lock_path.display())
+                }
+            })?;
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+            Ok(Self { _file: file })
+        }
+    }
+}
+
 async fn run_serve(
     data_dir: &Path,
     mode: ServeMode,
@@ -693,16 +768,29 @@ async fn run_serve(
     policy: LanPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_private_dir(data_dir)?;
+    let serve_lock = ServeDirLock::acquire(data_dir)?;
     let bind_addr = if force_loopback && mode == ServeMode::Local {
         format!("127.0.0.1:{}", addr.rsplit(':').next().unwrap_or("7740"))
     } else {
         addr
     };
+    // Bind TCP before touching SQLite or local.sock so a failed start on an occupied port
+    // leaves any live hub's database, session history, and Unix socket untouched.
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let bind_addr = listener.local_addr()?;
+
     let db_path = data_dir.join("postbox.db");
     precreate_private_file(&db_path)?;
     enforce_private_sqlite_permissions(&db_path)?;
     let store = Store::open(&db_path, Config::default())?;
     enforce_private_open_sqlite_permissions(&db_path)?;
+    // Fail closed if the persisted event sequence cannot be read instead of silently starting at 0.
+    let _initial_event_seq = store.get_event_seq().map_err(|e| {
+        format!(
+            "failed to read persisted event sequence from {}: {e}",
+            db_path.display()
+        )
+    })?;
     let paintings_dir = std::env::var_os("POSTBOX_PAINTINGS_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -775,8 +863,6 @@ async fn run_serve(
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    let bind_addr = listener.local_addr()?;
     match (mode, active_unix_socket) {
         (ServeMode::Local, Some(sock)) => {
             println!(
@@ -820,6 +906,7 @@ async fn run_serve(
         app.into_make_service_with_connect_info::<BoundedPeerAddr>(),
     )
     .await?;
+    drop(serve_lock);
     Ok(())
 }
 
@@ -835,6 +922,9 @@ const HTTP_BODY_READ_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_BODY_READ_TIMEOUT_MS";
 const DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 60_000;
 const MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS: u64 = 300_000;
 const HTTP_KEEPALIVE_IDLE_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS";
+const DEFAULT_HTTP_WRITE_TIMEOUT_MS: u64 = 60_000;
+const MAX_HTTP_WRITE_TIMEOUT_MS: u64 = 300_000;
+const HTTP_WRITE_TIMEOUT_MS_ENV: &str = "POSTBOX_HTTP_WRITE_TIMEOUT_MS";
 const MAX_HTTP_BODY_TOTAL_DURATION: Duration = Duration::from_secs(900);
 const MAX_HTTP_NON_UPLOAD_BODY_DURATION: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BLOCK_BYTES: usize = 64 * 1024;
@@ -893,6 +983,7 @@ struct HttpStreamTimeouts {
     header_read: Duration,
     body_read: Duration,
     keepalive_idle: Duration,
+    write_progress: Duration,
 }
 
 struct BoundedTcpListener {
@@ -925,6 +1016,11 @@ impl BoundedTcpListener {
             DEFAULT_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS,
             MAX_HTTP_KEEPALIVE_IDLE_TIMEOUT_MS,
         );
+        let write_timeout_ms = parse_positive_u64_env(
+            HTTP_WRITE_TIMEOUT_MS_ENV,
+            DEFAULT_HTTP_WRITE_TIMEOUT_MS,
+            MAX_HTTP_WRITE_TIMEOUT_MS,
+        );
         Self {
             listener,
             conn_limit: Arc::new(tokio::sync::Semaphore::new(max_connections)),
@@ -934,6 +1030,7 @@ impl BoundedTcpListener {
                 header_read: Duration::from_millis(header_timeout_ms),
                 body_read: Duration::from_millis(body_timeout_ms),
                 keepalive_idle: Duration::from_millis(idle_timeout_ms),
+                write_progress: Duration::from_millis(write_timeout_ms),
             },
         }
     }
@@ -1137,20 +1234,64 @@ impl BodyFraming {
     }
 }
 
+/// Deadline timer that wakes a connection task at most once per expiry until reset.
+///
+/// Prevents a busy-spin loop when a read timer expires while hyper is flushing or awaiting
+/// a long response (`/api/wait`) without polling the read side.
+struct ArmedDeadline {
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    fired: bool,
+}
+
+impl ArmedDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+            fired: false,
+        }
+    }
+
+    fn reset(&mut self, timeout: Duration) {
+        self.sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+        self.fired = false;
+    }
+
+    fn poll_expired(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if std::future::Future::poll(self.sleep.as_mut(), cx).is_ready() {
+            self.fired = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn arm_once(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if self.fired {
+            return false;
+        }
+        if std::future::Future::poll(self.sleep.as_mut(), cx).is_ready() {
+            self.fired = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Closed lifecycle enum for the read side of an HTTP/1.1 connection.
 enum ReqReadState {
     Idle {
-        deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        deadline: ArmedDeadline,
     },
     ReadingHeaders {
-        deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        deadline: ArmedDeadline,
         buf: Vec<u8>,
         discarded_bytes: usize,
         pending_leading_cr: bool,
     },
     ReadingBody {
-        idle_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
-        total_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+        idle_deadline: ArmedDeadline,
+        total_deadline: ArmedDeadline,
         framing: BodyFraming,
     },
     AwaitingResponse,
@@ -1181,6 +1322,7 @@ struct BoundedHttpStream {
     timeouts: HttpStreamTimeouts,
     read_state: ReqReadState,
     resp_state: RespWriteState,
+    write_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     pending_is_head: std::collections::VecDeque<bool>,
 }
 
@@ -1196,13 +1338,14 @@ impl BoundedHttpStream {
             timeouts,
             read_state: Self::reading_headers_state(timeouts.header_read),
             resp_state: RespWriteState::ReadingHeaders { buf: Vec::new() },
+            write_deadline: None,
             pending_is_head: std::collections::VecDeque::new(),
         }
     }
 
     fn reading_headers_state(timeout: Duration) -> ReqReadState {
         ReqReadState::ReadingHeaders {
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            deadline: ArmedDeadline::new(timeout),
             buf: Vec::new(),
             discarded_bytes: 0,
             pending_leading_cr: false,
@@ -1211,7 +1354,7 @@ impl BoundedHttpStream {
 
     fn idle_state(timeout: Duration) -> ReqReadState {
         ReqReadState::Idle {
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            deadline: ArmedDeadline::new(timeout),
         }
     }
 
@@ -1221,8 +1364,8 @@ impl BoundedHttpStream {
         framing: BodyFraming,
     ) -> ReqReadState {
         ReqReadState::ReadingBody {
-            idle_deadline: Box::pin(tokio::time::sleep(idle_timeout)),
-            total_deadline: Box::pin(tokio::time::sleep(total_timeout)),
+            idle_deadline: ArmedDeadline::new(idle_timeout),
+            total_deadline: ArmedDeadline::new(total_timeout),
             framing,
         }
     }
@@ -1286,7 +1429,7 @@ impl BoundedHttpStream {
                             }
                         }
                         if rest.is_empty() {
-                            if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                            if deadline.poll_expired(cx) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
                                     "HTTP header read timeout",
@@ -1352,7 +1495,7 @@ impl BoundedHttpStream {
                         ));
                     }
                     rest = &rest[cap_take..];
-                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                    if deadline.poll_expired(cx) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP header read timeout",
@@ -1364,8 +1507,7 @@ impl BoundedHttpStream {
                     total_deadline,
                     framing,
                 } => {
-                    let now = tokio::time::Instant::now();
-                    idle_deadline.as_mut().reset(now + self.timeouts.body_read);
+                    idle_deadline.reset(self.timeouts.body_read);
                     let (consumed, finished) = framing.feed(rest).map_err(|()| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -1377,7 +1519,7 @@ impl BoundedHttpStream {
                         self.finish_request_read();
                         continue;
                     }
-                    if std::future::Future::poll(total_deadline.as_mut(), cx).is_ready() {
+                    if total_deadline.poll_expired(cx) {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP request body read timeout",
@@ -1401,19 +1543,20 @@ impl BoundedHttpStream {
     /// Registers the active read deadline with `cx`'s waker.
     /// Hyper may mark `read_blocked` while `AwaitingResponse` and skip calling `poll_read`
     /// again after flushing a response; polling the timer here ensures Tokio wakes the task
-    /// when `keepalive_idle` (or a reset `body_read` timer) expires.
+    /// at most once per expired deadline so an unread timer never spins.
     fn arm_read_timer(&mut self, cx: &mut std::task::Context<'_>) {
         let ready = match &mut self.read_state {
             ReqReadState::Idle { deadline } | ReqReadState::ReadingHeaders { deadline, .. } => {
-                std::future::Future::poll(deadline.as_mut(), cx).is_ready()
+                deadline.arm_once(cx)
             }
             ReqReadState::ReadingBody {
                 idle_deadline,
                 total_deadline,
                 ..
             } => {
-                std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready()
-                    || std::future::Future::poll(total_deadline.as_mut(), cx).is_ready()
+                let idle_ready = idle_deadline.arm_once(cx);
+                let total_ready = total_deadline.arm_once(cx);
+                idle_ready || total_ready
             }
             ReqReadState::AwaitingResponse | ReqReadState::Streaming => false,
         };
@@ -1422,11 +1565,29 @@ impl BoundedHttpStream {
         }
     }
 
+    /// Arms or checks the write-progress deadline whenever the underlying socket cannot accept
+    /// bytes, capping how long a stalled or non-reading client can hold a connection permit.
+    fn poll_write_stall(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let timeout = self.timeouts.write_progress;
+        let deadline = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+            self.write_deadline = None;
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP response write timeout",
+            )));
+        }
+        std::task::Poll::Pending
+    }
+
     fn observe_written(&mut self, mut rest: &[u8]) {
         if let ReqReadState::Idle { deadline } = &mut self.read_state {
-            deadline
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.timeouts.keepalive_idle);
+            deadline.reset(self.timeouts.keepalive_idle);
         }
         while !rest.is_empty() {
             match &mut self.resp_state {
@@ -1448,9 +1609,7 @@ impl BoundedHttpStream {
                                 if let ReqReadState::ReadingBody { idle_deadline, .. } =
                                     &mut self.read_state
                                 {
-                                    idle_deadline.as_mut().reset(
-                                        tokio::time::Instant::now() + self.timeouts.body_read,
-                                    );
+                                    idle_deadline.reset(self.timeouts.body_read);
                                 }
                                 buf.clear();
                             }
@@ -1703,7 +1862,7 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
             std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
             std::task::Poll::Pending => match &mut this.read_state {
                 ReqReadState::ReadingHeaders { deadline, .. } => {
-                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                    if deadline.poll_expired(cx) {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP header read timeout",
@@ -1717,9 +1876,9 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                     total_deadline,
                     ..
                 } => {
-                    if std::future::Future::poll(idle_deadline.as_mut(), cx).is_ready()
-                        || std::future::Future::poll(total_deadline.as_mut(), cx).is_ready()
-                    {
+                    let idle_expired = idle_deadline.poll_expired(cx);
+                    let total_expired = total_deadline.poll_expired(cx);
+                    if idle_expired || total_expired {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP request body read timeout",
@@ -1729,7 +1888,7 @@ impl tokio::io::AsyncRead for BoundedHttpStream {
                     }
                 }
                 ReqReadState::Idle { deadline } => {
-                    if std::future::Future::poll(deadline.as_mut(), cx).is_ready() {
+                    if deadline.poll_expired(cx) {
                         std::task::Poll::Ready(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "HTTP keep-alive idle timeout",
@@ -1756,12 +1915,20 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
                 if n > 0 {
+                    this.write_deadline = None;
                     this.observe_written(&buf[..n]);
                     this.arm_read_timer(cx);
                 }
                 std::task::Poll::Ready(Ok(n))
             }
-            other => other,
+            std::task::Poll::Pending => match this.poll_write_stall(cx) {
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                _ => std::task::Poll::Pending,
+            },
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -1773,6 +1940,9 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         let this = self.get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
             std::task::Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.write_deadline = None;
+                }
                 let mut remaining = n;
                 for slice in bufs {
                     if remaining == 0 {
@@ -1789,7 +1959,14 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
                 }
                 std::task::Poll::Ready(Ok(n))
             }
-            other => other,
+            std::task::Poll::Pending => match this.poll_write_stall(cx) {
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+                _ => std::task::Poll::Pending,
+            },
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -1804,10 +1981,15 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         let this = self.get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
             std::task::Poll::Ready(Ok(())) => {
+                this.write_deadline = None;
                 this.arm_read_timer(cx);
                 std::task::Poll::Ready(Ok(()))
             }
-            other => other,
+            std::task::Poll::Pending => this.poll_write_stall(cx),
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -1815,7 +1997,18 @@ impl tokio::io::AsyncWrite for BoundedHttpStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_shutdown(cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Pending => this.poll_write_stall(cx),
+            std::task::Poll::Ready(Err(err)) => {
+                this.write_deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
+        }
     }
 }
 
@@ -1907,9 +2100,12 @@ async fn run_approve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
 
+    let bearer = bearer.ok_or(
+        "human bearer token required for approve; pass --token, set POSTBOX_TOKEN, or save matching credentials",
+    )?;
     let normalized = user_code.trim().to_ascii_uppercase();
     let pending_path = format!("/api/auth/device/pending/{}", url_encode(&normalized));
-    let pending = api_json("GET", server, &pending_path, bearer, None).await?;
+    let pending = api_json("GET", server, &pending_path, Some(bearer), None).await?;
 
     let requested_scope = pending["requested_scope"].as_str().unwrap_or("agent");
     let granted_scope = scope
@@ -1940,7 +2136,7 @@ async fn run_approve(
     if let Some(pid) = principal {
         payload["principal_id"] = serde_json::json!(pid);
     }
-    let out = api_json("POST", server, "/api/auth/device/approve", bearer, Some(payload)).await?;
+    let out = api_json("POST", server, "/api/auth/device/approve", Some(bearer), Some(payload)).await?;
     print_json(&out)?;
     Ok(())
 }
@@ -2085,12 +2281,36 @@ async fn run_thread_cmd(
         }
         ThreadCmd::Claim { id } => {
             let path = format!("/api/threads/{}/command", url_encode(&id));
-            let out = api_json(
+            let resp = api_json_response(
                 "POST",
                 server,
                 &path,
                 bearer,
                 Some(serde_json::json!({ "action": "claim" })),
+            )
+            .await?;
+            let out = if resp.status == 409 {
+                api_json(
+                    "POST",
+                    server,
+                    &path,
+                    bearer,
+                    Some(serde_json::json!({ "action": "renew" })),
+                )
+                .await?
+            } else {
+                parse_api_json_response("POST", &path, resp)?
+            };
+            print_json(&out)?;
+        }
+        ThreadCmd::Renew { id } => {
+            let path = format!("/api/threads/{}/command", url_encode(&id));
+            let out = api_json(
+                "POST",
+                server,
+                &path,
+                bearer,
+                Some(serde_json::json!({ "action": "renew" })),
             )
             .await?;
             print_json(&out)?;
@@ -2290,11 +2510,45 @@ fn is_safe_peer_flag(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUSY_503_BODY, BodyFraming, ChunkedDecodeState, MAX_HTTP_BODY_TOTAL_DURATION,
-        RespHeaderKind, find_http_header_end, is_safe_peer_flag, is_safe_watch_id, loopback_url,
-        parse_request_headers, parse_response_headers,
+        ArmedDeadline, BUSY_503_BODY, BodyFraming, ChunkedDecodeState,
+        MAX_HTTP_BODY_TOTAL_DURATION, RespHeaderKind, ServeDirLock, find_http_header_end,
+        is_safe_peer_flag, is_safe_watch_id, loopback_url, parse_request_headers,
+        parse_response_headers,
     };
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_dir_lock_enforces_exclusive_0600_owner_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock1 = ServeDirLock::acquire(dir.path()).unwrap();
+        let lock_path = dir.path().join("serve.lock");
+        let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "serve.lock must have 0600 permissions");
+
+        let err = ServeDirLock::acquire(dir.path()).err().unwrap();
+        assert!(
+            err.contains("already owns data directory"),
+            "second lock must fail with owner error, got: {err}"
+        );
+
+        drop(lock1);
+        let lock2 = ServeDirLock::acquire(dir.path()).unwrap();
+        drop(lock2);
+
+        // Symlink lock path must be rejected via O_NOFOLLOW.
+        let sym_dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("target.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_dir.path().join("serve.lock")).unwrap();
+        let sym_err = ServeDirLock::acquire(sym_dir.path()).err().unwrap();
+        assert!(
+            sym_err.contains("symlink"),
+            "symlink serve.lock must fail closed, got: {sym_err}"
+        );
+    }
 
     #[test]
     fn only_a_server_on_all_interfaces_needs_another_address() {
@@ -2365,5 +2619,27 @@ mod tests {
             parse_response_headers(real_sse, false),
             RespHeaderKind::Streaming
         ));
+    }
+
+    #[tokio::test]
+    async fn q16_armed_deadline_fires_once_per_expiry_until_reset() {
+        let mut deadline = ArmedDeadline::new(Duration::from_secs(60));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        assert!(!deadline.arm_once(&mut cx), "must not fire before timeout");
+        deadline.reset(Duration::ZERO);
+        deadline.sleep.as_mut().await;
+        assert!(deadline.arm_once(&mut cx), "must fire once when expired");
+        assert!(!deadline.arm_once(&mut cx), "must not re-fire and spin before reset");
+        assert!(!deadline.arm_once(&mut cx), "must stay suppressed until reset");
+        assert!(deadline.poll_expired(&mut cx), "poll_expired still reports TimedOut on read");
+
+        deadline.reset(Duration::from_secs(60));
+        assert!(!deadline.arm_once(&mut cx), "reset clears fired state");
+        deadline.reset(Duration::ZERO);
+        deadline.sleep.as_mut().await;
+        assert!(deadline.arm_once(&mut cx), "fires once again after reset expires");
+        assert!(!deadline.arm_once(&mut cx), "suppressed again after second firing");
     }
 }

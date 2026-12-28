@@ -140,6 +140,31 @@ function nonEmpty(val) {
 }
 
 /**
+ * Return true when two server URLs refer to the same origin and path after
+ * scheme, host, default-port, and trailing-slash normalization.
+ * @param {unknown} a
+ * @param {unknown} b
+ */
+export function serversMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const norm = (raw) => {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+      const pathname = parsed.pathname.replace(/\/+$/, "");
+      return `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${port}${pathname}`;
+    } catch {
+      return null;
+    }
+  };
+  const na = norm(a);
+  const nb = norm(b);
+  if (na !== null && nb !== null) return na === nb;
+  return a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+}
+
+/**
  * Return true if `urlStr` points to a remote (HTTPS or non-loopback) Postbox hub.
  * @param {string} urlStr
  */
@@ -155,16 +180,38 @@ export function isRemoteUrl(urlStr) {
   }
 }
 
-/**
- * Validate and normalize a local loopback `host:port` bind address.
- * @param {string} rawAddr
- */
-export function validateLocalAddr(rawAddr) {
+function loopbackAddrFromUrl(urlStr) {
+  if (typeof urlStr !== "string" || !urlStr.trim()) return null;
+  try {
+    const parsed = new URL(urlStr.trim());
+    if (parsed.protocol !== "http:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost") return null;
+    if (parsed.pathname && parsed.pathname !== "/") return null;
+    const normalizedHost = host === "localhost" ? "127.0.0.1" : host;
+    const port = Number(parsed.port || "80");
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return `${normalizedHost}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseLocalAddr(rawAddr) {
   const addr = nonEmpty(rawAddr) ?? DEFAULT_LOCAL_ADDR;
   let parsed;
   try {
     parsed = new URL(`http://${addr}`);
   } catch {
+    throw new Error(`Invalid local Postbox address: ${addr}`);
+  }
+  if (
+    parsed.username ||
+    parsed.password ||
+    (parsed.pathname && parsed.pathname !== "/") ||
+    parsed.search ||
+    parsed.hash
+  ) {
     throw new Error(`Invalid local Postbox address: ${addr}`);
   }
   const host = parsed.hostname.toLowerCase();
@@ -174,11 +221,31 @@ export function validateLocalAddr(rawAddr) {
     );
   }
   const normalizedHost = host === "localhost" ? "127.0.0.1" : host;
-  const port = Number(parsed.port || "7740");
+  const colonIdx = addr.lastIndexOf(":");
+  const hasExplicitPort = colonIdx !== -1 && colonIdx > addr.lastIndexOf("]");
+  const rawPort = hasExplicitPort ? addr.slice(colonIdx + 1) : "";
+  if (hasExplicitPort && !/^\d+$/.test(rawPort)) {
+    throw new Error(`Invalid local Postbox port in address: ${addr}`);
+  }
+  const port = hasExplicitPort ? Number(rawPort) : 7740;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid local Postbox port in address: ${addr}`);
   }
-  return `${normalizedHost}:${port}`;
+  return {
+    host,
+    normalizedHost,
+    port,
+    addr: `${normalizedHost}:${port}`,
+    rawUrl: `http://${host}:${port}`,
+  };
+}
+
+/**
+ * Validate and normalize a local loopback `host:port` bind address.
+ * @param {string} rawAddr
+ */
+export function validateLocalAddr(rawAddr) {
+  return parseLocalAddr(rawAddr).addr;
 }
 
 export function defaultDataDir({ env = process.env, homedir = os.homedir() } = {}) {
@@ -1031,6 +1098,26 @@ function isProcessAlive(pid) {
   return true;
 }
 
+function writePidFileAtomic(pidFile, { pid, addr }) {
+  const pidTmp = `${pidFile}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  const pidPayload = `${JSON.stringify({ pid, addr, started_at: Math.floor(Date.now() / 1000) })}\n`;
+  try {
+    fs.writeFileSync(pidTmp, pidPayload, { mode: 0o600, flag: "wx" });
+    fs.renameSync(pidTmp, pidFile);
+  } catch (err) {
+    try {
+      fs.unlinkSync(pidTmp);
+    } catch (cleanupErr) {
+      if (cleanupErr?.code !== "ENOENT") {
+        process.stderr.write(
+          `[postbox] failed to remove temp pid file ${pidTmp}: ${cleanupErr?.message ?? cleanupErr}\n`,
+        );
+      }
+    }
+    throw err;
+  }
+}
+
 async function waitUntilHealthy(baseUrl, child, timeoutMs) {
   let exitInfo = null;
   const onExit = (code, signal) => {
@@ -1041,14 +1128,30 @@ async function waitUntilHealthy(baseUrl, child, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   try {
     while (Date.now() < deadline) {
+      const health = await checkHealthz(baseUrl, 800);
+      if (health.ok) {
+        const childAlive =
+          exitInfo === null &&
+          child.exitCode === null &&
+          child.signalCode === null &&
+          typeof child.pid === "number" &&
+          isProcessAlive(child.pid);
+        return { health, childAlive };
+      }
       if (exitInfo) {
+        // A concurrent starter may have won serve.lock and still be initializing.
+        // Re-check /healthz briefly before reporting an early exit failure.
+        const raceDeadline = Math.min(deadline, Date.now() + 1_500);
+        while (Date.now() < raceDeadline) {
+          const recheck = await checkHealthz(baseUrl, 800);
+          if (recheck.ok) {
+            return { health: recheck, childAlive: false };
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
         throw new Error(
           `Local postbox daemon exited early (code=${exitInfo.code}, signal=${exitInfo.signal})`,
         );
-      }
-      const health = await checkHealthz(baseUrl, 800);
-      if (health.ok) {
-        return health;
       }
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -1072,7 +1175,18 @@ export async function ensurePostboxConnection(options = {}) {
   const onWarning = options.onWarning;
 
   let state = transitionDaemonState(createDaemonState(), { type: "RESOLVE" });
-  const dataDir = nonEmpty(options.dataDir) ?? defaultDataDir({ env, homedir });
+  const explicitDataDir = nonEmpty(options.dataDir);
+  const dataDir = explicitDataDir ?? defaultDataDir({ env, homedir });
+  const localCredsPath = path.join(dataDir, "credentials.json");
+  const dataDirCreds = explicitDataDir
+    ? loadSavedCredentials({
+        env,
+        homedir,
+        credentialsPath: localCredsPath,
+        onWarning,
+      })
+    : null;
+  const savedAny = dataDirCreds ?? loadSavedCredentials({ env, homedir, onWarning });
 
   // 1. Explicit remote/external server override (`POSTBOX_URL` / `POSTBOX_SERVER` or `options.serverUrl`).
   const explicitServer =
@@ -1083,9 +1197,8 @@ export async function ensurePostboxConnection(options = {}) {
     const serverUrl = explicitServer.replace(/\/+$/, "");
     let token = explicitToken;
     if (!token) {
-      const saved = loadSavedCredentials({ env, homedir, onWarning });
-      if (saved?.token) {
-        token = saved.token;
+      if (savedAny?.token && savedAny.server && serversMatch(savedAny.server, serverUrl)) {
+        token = savedAny.token;
       }
     }
     state = transitionDaemonState(state, {
@@ -1105,8 +1218,7 @@ export async function ensurePostboxConnection(options = {}) {
     };
   }
 
-  // 2. Check saved credentials for a configured remote hub.
-  const savedAny = loadSavedCredentials({ env, homedir, onWarning });
+  // 2. Check saved credentials (including `<options.dataDir>/credentials.json`) for a remote hub.
   if (savedAny?.server && isRemoteUrl(savedAny.server)) {
     const token = explicitToken ?? savedAny.token ?? null;
     state = transitionDaemonState(state, {
@@ -1127,8 +1239,6 @@ export async function ensurePostboxConnection(options = {}) {
   }
 
   // 3. Auto-hosted local mode (zero manual setup).
-  const localAddr = validateLocalAddr(options.localAddr ?? env.POSTBOX_LOCAL_ADDR ?? DEFAULT_LOCAL_ADDR);
-  const localServerUrl = `http://${localAddr}`;
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") {
     const dirStat = fs.lstatSync(dataDir);
@@ -1137,13 +1247,38 @@ export async function ensurePostboxConnection(options = {}) {
     }
   }
 
-  const localCredsPath = path.join(dataDir, "credentials.json");
-  let localCreds = loadSavedCredentials({
-    env,
-    homedir,
-    credentialsPath: localCredsPath,
-    onWarning,
-  });
+  const localCreds =
+    dataDirCreds ??
+    loadSavedCredentials({
+      env,
+      homedir,
+      credentialsPath: localCredsPath,
+      onWarning,
+    });
+  const explicitLocalAddr = nonEmpty(options.localAddr) ?? nonEmpty(env.POSTBOX_LOCAL_ADDR);
+  const savedLoopbackCreds = localCreds ?? (!explicitDataDir ? savedAny : null);
+  const savedLoopbackAddr = loopbackAddrFromUrl(savedLoopbackCreds?.server);
+  const usedSavedLoopbackAddr = !explicitLocalAddr && Boolean(savedLoopbackAddr);
+  const parsedLocal = parseLocalAddr(
+    explicitLocalAddr ?? savedLoopbackAddr ?? DEFAULT_LOCAL_ADDR,
+  );
+  const localAddr = parsedLocal.addr;
+  const localServerUrl = `http://${localAddr}`;
+
+  const savedMatchesLocal = (creds) => {
+    if (!creds?.token || !creds.server) return false;
+    if (serversMatch(creds.server, localServerUrl)) return true;
+    if (explicitLocalAddr && serversMatch(creds.server, parsedLocal.rawUrl)) return true;
+    if (usedSavedLoopbackAddr && creds === savedLoopbackCreds) return true;
+    return false;
+  };
+
+  let matchedLocalCreds = savedMatchesLocal(localCreds)
+    ? localCreds
+    : savedMatchesLocal(savedLoopbackCreds)
+      ? savedLoopbackCreds
+      : null;
+  const hasMismatchedSavedCreds = Boolean(savedLoopbackCreds?.token) && !matchedLocalCreds;
 
   let binPath = null;
   const resolveBin = () => {
@@ -1153,25 +1288,25 @@ export async function ensurePostboxConnection(options = {}) {
     return binPath;
   };
 
-  if (!localCreds?.token) {
-    state = transitionDaemonState(state, {
-      type: "START_BOOTSTRAP",
-      dataDir,
-      serverUrl: localServerUrl,
-    });
-    localCreds = bootstrapLocalCredentials({
-      binPath: resolveBin(),
-      dataDir,
-      serverUrl: localServerUrl,
-      env,
-    });
-  }
-
-  const token = explicitToken ?? localCreds.token;
   const pidFile = path.join(dataDir, "postbox.pid");
 
   const existingHealth = await checkHealthz(localServerUrl);
   if (existingHealth.ok) {
+    let token = explicitToken ?? matchedLocalCreds?.token ?? null;
+    if (!token && !hasMismatchedSavedCreds) {
+      state = transitionDaemonState(state, {
+        type: "START_BOOTSTRAP",
+        dataDir,
+        serverUrl: localServerUrl,
+      });
+      matchedLocalCreds = bootstrapLocalCredentials({
+        binPath: resolveBin(),
+        dataDir,
+        serverUrl: localServerUrl,
+        env,
+      });
+      token = matchedLocalCreds.token;
+    }
     const existingPid = readPidFile(pidFile);
     state = transitionDaemonState(state, {
       type: "LOCAL_HEALTHY",
@@ -1190,6 +1325,22 @@ export async function ensurePostboxConnection(options = {}) {
       pidFile,
       state,
     };
+  }
+
+  let token = explicitToken ?? matchedLocalCreds?.token ?? null;
+  if (!token && !localCreds) {
+    state = transitionDaemonState(state, {
+      type: "START_BOOTSTRAP",
+      dataDir,
+      serverUrl: localServerUrl,
+    });
+    matchedLocalCreds = bootstrapLocalCredentials({
+      binPath: resolveBin(),
+      dataDir,
+      serverUrl: localServerUrl,
+      env,
+    });
+    token = matchedLocalCreds.token;
   }
 
   const binary = resolveBin();
@@ -1213,38 +1364,41 @@ export async function ensurePostboxConnection(options = {}) {
     pid: child.pid ?? null,
   });
 
-  if (child.pid) {
-    const pidTmp = `${pidFile}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    const pidPayload = `${JSON.stringify({ pid: child.pid, addr: localAddr, started_at: Math.floor(Date.now() / 1000) })}\n`;
-    try {
-      fs.writeFileSync(pidTmp, pidPayload, { mode: 0o600, flag: "wx" });
-      fs.renameSync(pidTmp, pidFile);
-    } catch (err) {
-      try {
-        fs.unlinkSync(pidTmp);
-      } catch (cleanupErr) {
-        if (cleanupErr?.code !== "ENOENT") {
-          process.stderr.write(`[postbox] failed to remove temp pid file ${pidTmp}: ${cleanupErr?.message ?? cleanupErr}\n`);
-        }
-      }
-      throw err;
-    }
-  }
-
   const startTimeoutMs =
     typeof options.startTimeoutMs === "number" && options.startTimeoutMs > 0
       ? options.startTimeoutMs
       : DEFAULT_START_TIMEOUT_MS;
 
-  await waitUntilHealthy(localServerUrl, child, startTimeoutMs);
-  child.unref();
+  const { childAlive } = await waitUntilHealthy(localServerUrl, child, startTimeoutMs);
+  if (childAlive && child.pid) {
+    writePidFileAtomic(pidFile, { pid: child.pid, addr: localAddr });
+    child.unref();
+    state = transitionDaemonState(state, {
+      type: "LOCAL_HEALTHY",
+      dataDir,
+      serverUrl: localServerUrl,
+      pid: child.pid,
+      spawned: true,
+    });
+    return {
+      mode: "local",
+      serverUrl: localServerUrl,
+      token,
+      dataDir,
+      spawned: true,
+      pid: child.pid,
+      pidFile,
+      state,
+    };
+  }
 
+  const winnerPid = readPidFile(pidFile);
   state = transitionDaemonState(state, {
     type: "LOCAL_HEALTHY",
     dataDir,
     serverUrl: localServerUrl,
-    pid: child.pid ?? null,
-    spawned: true,
+    pid: winnerPid,
+    spawned: false,
   });
 
   return {
@@ -1252,8 +1406,8 @@ export async function ensurePostboxConnection(options = {}) {
     serverUrl: localServerUrl,
     token,
     dataDir,
-    spawned: true,
-    pid: child.pid ?? null,
+    spawned: false,
+    pid: winnerPid,
     pidFile,
     state,
   };

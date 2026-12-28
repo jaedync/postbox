@@ -194,4 +194,104 @@ test("decidePeerReplay is fail-closed", async () => {
   assert.equal(decidePeerReplay({ release: null, currentPeer: "dev-2", peers: [] }), "deny");
   assert.equal(decidePeerReplay({ release, currentPeer: "dev-3", peers: [] }), "deny");
   assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "other", last_seen_at: 9999 }] }), "replay");
+
+  // Hub-clock releases compare hub times with zero slack and match full peer addresses.
+  const hubRelease = { at: 2000, peer: "pi-proj-a1b2@host", clock: "hub" };
+  assert.equal(
+    decidePeerReplay({
+      release: hubRelease,
+      currentPeer: "pi-proj-a1b2@host",
+      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: "offline", last_seen_at: 2000 }],
+    }),
+    "replay",
+  );
+  // H2: same-second active peer registration (status != "offline") must deny replay even when last_seen_at === release.at.
+  for (const activeStatus of ["online", "stale", "idle"]) {
+    assert.equal(
+      decidePeerReplay({
+        release: hubRelease,
+        currentPeer: "pi-proj-a1b2@host",
+        peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: activeStatus, last_seen_at: 2000 }],
+      }),
+      "deny",
+      `expected status=${activeStatus} at same second to deny replay`,
+    );
+  }
+  assert.equal(
+    decidePeerReplay({
+      release: hubRelease,
+      currentPeer: "pi-proj-a1b2@host",
+      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: "offline", last_seen_at: 2001 }],
+    }),
+    "deny",
+  );
+  // Different machine with the same short name must not block an exact address match.
+  assert.equal(
+    decidePeerReplay({
+      release: hubRelease,
+      currentPeer: "pi-proj-a1b2@host",
+      peers: [{ address: "pi-proj-a1b2@other-host", name: "pi-proj-a1b2", last_seen_at: 2500 }],
+    }),
+    "replay",
+  );
+});
+
+test("D6: PostboxWatcher.safeCursor preserves replay lastSeq while inbox replay is not Live", async () => {
+  const http = await import("node:http");
+  let failReplay = true;
+  const streams = new Set();
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/api/events/replay") {
+      if (failReplay) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "busy" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ events: [], last_seq: 10, has_more: false }));
+      return;
+    }
+    if (url.pathname === "/api/events") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": hello\n\n");
+      streams.add(res);
+      req.on("close", () => streams.delete(res));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const watcher = new PostboxWatcher({
+    baseUrl,
+    selfPrincipal: "dev-2@host",
+    backoff: { baseDelayMs: 25, maxDelayMs: 50 },
+  });
+  try {
+    watcher.start();
+    await waitUntil(() => streams.size === 1 && watcher.state.kind === "Live");
+    const sub = watcher.subscribe({ target: { kind: "peer", peer: "dev-2@host" }, since: 10, once: false });
+
+    // Emit live SSE frame seq=11 while replay is still failing with 503.
+    for (const s of streams) {
+      s.write(
+        `id: 11\ndata: ${JSON.stringify({ seq: 11, kind: "peer_message", to: "dev-2@host", from: "other@host", text: "buffered" })}\n\n`,
+      );
+    }
+    await waitUntil(() => watcher.cursor === "11");
+    // Stream cursor moved to 11, but safeCursor must stay at replay lastSeq (10) while not Live!
+    assert.equal(watcher.cursor, "11");
+    assert.equal(watcher.safeCursor(sub.id), "10");
+    assert.equal(watcher.safeCursor(), "10");
+
+    // Once replay drains and enters Live, safeCursor matches stream cursor (11).
+    failReplay = false;
+    await waitUntil(() => watcher.safeCursor(sub.id) === "11");
+  } finally {
+    watcher.stop();
+    for (const s of streams) s.destroy();
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  }
 });

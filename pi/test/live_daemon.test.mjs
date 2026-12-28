@@ -170,8 +170,8 @@ test("live postbox daemon: Unix RPC <10 ms, durable HTTP workflow, SSE delivery,
   const tokenB = seedToken(dbPath, "agent", "agent-b", "worker-b");
   const tokenHuman = seedToken(dbPath, "human", "owner", "human-test");
 
-  const clientA = new PostboxClient({ socketPath, baseUrl, token: tokenA, principal: "agent-a" });
-  const clientB = new PostboxClient({ socketPath, baseUrl, token: tokenB, principal: "agent-b" });
+  const clientA = new PostboxClient({ socketPath, baseUrl, token: tokenA, principal: "agent-a", transport: "unix" });
+  const clientB = new PostboxClient({ socketPath, baseUrl, token: tokenB, principal: "agent-b", transport: "unix" });
   const clientHuman = new PostboxClient({ socketPath, baseUrl, token: tokenHuman, principal: "owner" });
 
   // 1. Register both peers and verify listPeers over Unix socket.

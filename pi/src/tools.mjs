@@ -231,8 +231,13 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
       };
     }
 
-    case "postbox_claim":
-      return { thread_id: requireNonEmptyString(toolName, p, "thread_id") };
+    case "postbox_claim": {
+      const threadId = requireNonEmptyString(toolName, p, "thread_id");
+      if (p.renew !== undefined && typeof p.renew !== "boolean") {
+        throw new ToolValidationError(toolName, 'field "renew" must be a boolean');
+      }
+      return { thread_id: threadId, renew: p.renew === true };
+    }
 
     case "postbox_handoff":
       return {
@@ -678,19 +683,35 @@ export function createPostboxTools(client, options = {}) {
       {
         name: "postbox_claim",
         label: "Claim thread",
-        description: "Claim a waiting_agent thread and acquire a working lease.",
+        description: "Claim a waiting_agent thread and acquire a working lease, or renew your active lease.",
         parameters: {
           type: "object",
           properties: {
-            thread_id: { type: "string", description: "Thread ID to claim." },
+            thread_id: { type: "string", description: "Thread ID to claim or renew." },
+            renew: {
+              type: "boolean",
+              description: "Set to true to renew your active lease directly without claiming first.",
+            },
           },
           required: ["thread_id"],
         },
       },
       client,
       async (p) => {
-        const outcome = await client.sendCommand(p.thread_id, { action: "claim" });
-        return okResult(`Claimed thread ${p.thread_id}.`, outcome);
+        if (p.renew) {
+          const outcome = await client.sendCommand(p.thread_id, { action: "renew" });
+          return okResult(`Renewed lease on thread ${p.thread_id}.`, outcome);
+        }
+        try {
+          const outcome = await client.sendCommand(p.thread_id, { action: "claim" });
+          return okResult(`Claimed thread ${p.thread_id}.`, outcome);
+        } catch (err) {
+          if (err?.status === 409) {
+            const outcome = await client.sendCommand(p.thread_id, { action: "renew" });
+            return okResult(`Renewed lease on thread ${p.thread_id}.`, outcome);
+          }
+          throw err;
+        }
       },
     ),
 

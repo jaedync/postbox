@@ -463,35 +463,109 @@ pub fn save_credentials(
     Ok(path)
 }
 
-pub fn resolve_server(flag: Option<&str>, data_dir: &Path) -> String {
-    if let Some(s) = flag
-        && !s.trim().is_empty()
-    {
-        return s.trim().trim_end_matches('/').to_string();
+/// Compare two server URLs after scheme, host, default-port, and trailing-slash normalization.
+pub fn servers_match(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| -> Option<(String, String, Option<u16>, String)> {
+        let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let port = parsed.port_or_known_default();
+        let path = parsed.path().trim_end_matches('/').to_string();
+        Some((scheme, host, port, path))
+    };
+    match (norm(a), norm(b)) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
     }
-    if let Ok(env_s) = std::env::var("POSTBOX_SERVER")
-        && !env_s.trim().is_empty()
-    {
-        return env_s.trim().trim_end_matches('/').to_string();
-    }
-    if let Some(creds) = load_credentials(data_dir) {
-        return creds.server.trim_end_matches('/').to_string();
-    }
-    DEFAULT_SERVER_URL.to_string()
 }
 
-pub fn resolve_token(flag: Option<&str>, data_dir: &Path) -> Option<String> {
-    if let Some(t) = flag
-        && !t.trim().is_empty()
-    {
-        return Some(t.trim().to_string());
+/// Closed credential resolution state for CLI HTTP commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCredentials {
+    /// Target server without a bearer token (explicit server mismatch or no saved credentials).
+    Anonymous { server: String },
+    /// Explicit bearer token supplied via `--token` or `POSTBOX_TOKEN`.
+    Explicit { server: String, token: String },
+    /// Saved `(server, token)` pair from `credentials.json` bound to the matching target server.
+    SavedFor { server: String, token: String },
+}
+
+impl ResolvedCredentials {
+    pub fn into_pair(self) -> (String, Option<String>) {
+        match self {
+            Self::Anonymous { server } => (server, None),
+            Self::Explicit { server, token } | Self::SavedFor { server, token } => {
+                (server, Some(token))
+            }
+        }
     }
-    if let Ok(env_t) = std::env::var("POSTBOX_TOKEN")
-        && !env_t.trim().is_empty()
-    {
-        return Some(env_t.trim().to_string());
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Resolve one `(server, token)` credential pair from explicit flags, env vars, and saved credentials.
+///
+/// Saved tokens are bound to their saved server: when an explicit `--server` or `POSTBOX_SERVER`
+/// targets a different server (`!servers_match`), the saved token is never attached.
+pub fn resolve_credentials_from(
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    data_dir: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> ResolvedCredentials {
+    let explicit_server = non_empty_trimmed(server_flag)
+        .or_else(|| non_empty_trimmed(env_lookup("POSTBOX_SERVER").as_deref()));
+    let explicit_token = non_empty_trimmed(token_flag)
+        .or_else(|| non_empty_trimmed(env_lookup("POSTBOX_TOKEN").as_deref()));
+    let saved = load_credentials(data_dir);
+
+    if let Some(token) = explicit_token {
+        let server = explicit_server
+            .or_else(|| saved.map(|c| c.server))
+            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        return ResolvedCredentials::Explicit { server, token };
     }
-    load_credentials(data_dir).map(|c| c.token)
+
+    if let Some(target) = explicit_server {
+        let server = target.trim_end_matches('/').to_string();
+        if let Some(creds) = saved
+            && servers_match(&creds.server, &server)
+        {
+            return ResolvedCredentials::SavedFor {
+                server,
+                token: creds.token,
+            };
+        }
+        return ResolvedCredentials::Anonymous { server };
+    }
+
+    if let Some(creds) = saved {
+        return ResolvedCredentials::SavedFor {
+            server: creds.server.trim_end_matches('/').to_string(),
+            token: creds.token,
+        };
+    }
+
+    ResolvedCredentials::Anonymous {
+        server: DEFAULT_SERVER_URL.to_string(),
+    }
+}
+
+pub fn resolve_server_and_token(
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    data_dir: &Path,
+) -> (String, Option<String>) {
+    resolve_credentials_from(server_flag, token_flag, data_dir, |key| {
+        std::env::var(key).ok()
+    })
+    .into_pair()
 }
 
 pub fn url_encode(input: &str) -> String {
@@ -795,13 +869,13 @@ pub fn resolve_cli_peer(explicit: Option<&str>) -> Option<String> {
     None
 }
 
-pub async fn api_json(
+pub async fn api_json_response(
     method: &str,
     server: &str,
     path: &str,
     token: Option<&str>,
     body: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<HttpResponse, String> {
     let url = format!("{}{}", server.trim_end_matches('/'), path);
     let (peer, display_name) = resolve_cli_identity(None, None);
     let mut extra: Vec<(&str, &str)> = Vec::new();
@@ -811,9 +885,15 @@ pub async fn api_json(
     if let Some(ref n) = display_name {
         extra.push(("X-Postbox-Name", n.as_str()));
     }
-    let resp: HttpResponse =
-        http_or_https_request_with_headers(method, &url, token, &extra, body, DEFAULT_HTTP_TIMEOUT)
-            .await?;
+    http_or_https_request_with_headers(method, &url, token, &extra, body, DEFAULT_HTTP_TIMEOUT)
+        .await
+}
+
+pub fn parse_api_json_response(
+    method: &str,
+    path: &str,
+    resp: HttpResponse,
+) -> Result<Value, String> {
     if resp.status >= 400 {
         return Err(format!(
             "{method} {path} returned HTTP {}: {}",
@@ -825,6 +905,17 @@ pub async fn api_json(
     }
     serde_json::from_str(&resp.body)
         .map_err(|e| format!("invalid JSON response from {path}: {e} (body: {})", resp.body))
+}
+
+pub async fn api_json(
+    method: &str,
+    server: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let resp = api_json_response(method, server, path, token, body).await?;
+    parse_api_json_response(method, path, resp)
 }
 
 #[cfg(test)]
@@ -841,6 +932,74 @@ mod tests {
         assert!(parse_duration_secs("bad").is_err());
 
         assert_eq!(url_encode("hello world+a"), "hello%20world%2Ba");
+    }
+
+    #[test]
+    fn resolve_credentials_binds_saved_token_to_matching_server_only() {
+        let dir = tempfile::tempdir().unwrap();
+        save_credentials(dir.path(), "https://hub-a.example/", "pbx_hub_a_secret", "human")
+            .unwrap();
+
+        assert!(servers_match("https://hub-a.example", "https://HUB-A.EXAMPLE:443/"));
+        assert!(servers_match("http://127.0.0.1:80/", "http://127.0.0.1"));
+        assert!(!servers_match("https://hub-a.example", "http://hub-a.example"));
+        assert!(!servers_match("https://hub-a.example", "https://hub-b.example"));
+        assert!(!servers_match("http://127.0.0.1:7740", "http://127.0.0.1:18090"));
+
+        // Default (no overrides) uses saved server and token together.
+        assert_eq!(
+            resolve_credentials_from(None, None, dir.path(), |_| None),
+            ResolvedCredentials::SavedFor {
+                server: "https://hub-a.example".into(),
+                token: "pbx_hub_a_secret".into(),
+            }
+        );
+
+        // Explicit --server for a different host MUST NOT load hub A's saved token.
+        assert_eq!(
+            resolve_credentials_from(Some("http://127.0.0.1:18090/"), None, dir.path(), |_| None),
+            ResolvedCredentials::Anonymous {
+                server: "http://127.0.0.1:18090".into(),
+            }
+        );
+
+        // POSTBOX_SERVER for a different host MUST NOT load hub A's saved token.
+        assert_eq!(
+            resolve_credentials_from(None, None, dir.path(), |k| {
+                (k == "POSTBOX_SERVER").then(|| "https://hub-b.example".into())
+            }),
+            ResolvedCredentials::Anonymous {
+                server: "https://hub-b.example".into(),
+            }
+        );
+
+        // Normalized matching explicit server loads hub A's saved token.
+        assert_eq!(
+            resolve_credentials_from(
+                Some("https://HUB-A.EXAMPLE:443/"),
+                None,
+                dir.path(),
+                |_| None
+            ),
+            ResolvedCredentials::SavedFor {
+                server: "https://HUB-A.EXAMPLE:443".into(),
+                token: "pbx_hub_a_secret".into(),
+            }
+        );
+
+        // Explicit --token always applies to the requested server.
+        assert_eq!(
+            resolve_credentials_from(
+                Some("https://hub-b.example"),
+                Some("pbx_hub_b_explicit"),
+                dir.path(),
+                |_| None
+            ),
+            ResolvedCredentials::Explicit {
+                server: "https://hub-b.example".into(),
+                token: "pbx_hub_b_explicit".into(),
+            }
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ import {
   credentialSearchPaths,
   loadSavedCredentials,
   resolveClientConfig,
+  serversMatch,
 } from "../src/client.mjs";
 
 function findOrBuildPostboxBinary() {
@@ -269,6 +270,53 @@ test("PostboxClient config resolution follows strict priority: options > env > c
     onWarning: () => {},
   });
   assert.equal(noTokClient.token, null);
+});
+
+test("Q1: PostboxClient keeps saved token bound to its saved server and refuses cross-server reuse", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-q1-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const xdgDir = path.join(root, "xdg");
+  const credsFile = path.join(xdgDir, "postbox", "credentials.json");
+  writeCreds(credsFile, { server: "https://hub-a.example/", token: "tok-hub-a" }, 0o600);
+
+  assert.equal(serversMatch("https://hub-a.example", "https://HUB-A.EXAMPLE:443/"), true);
+  assert.equal(serversMatch("https://hub-a.example", "https://hub-b.example"), false);
+
+  // Explicit options.baseUrl pointing at hub B must NOT attach hub A's saved token.
+  const otherOpt = resolveClientConfig(
+    { baseUrl: "https://hub-b.example", env: { XDG_DATA_HOME: xdgDir }, homedir: root, onWarning: () => {} },
+  );
+  assert.equal(otherOpt.baseUrl, "https://hub-b.example");
+  assert.equal(otherOpt.token, null);
+  assert.equal(otherOpt.credentialsPath, null);
+
+  // Explicit POSTBOX_SERVER pointing at hub B must NOT attach hub A's saved token.
+  const otherEnv = resolveClientConfig(
+    { env: { XDG_DATA_HOME: xdgDir, POSTBOX_SERVER: "http://127.0.0.1:18090" }, homedir: root, onWarning: () => {} },
+  );
+  assert.equal(otherEnv.baseUrl, "http://127.0.0.1:18090");
+  assert.equal(otherEnv.token, null);
+
+  // Normalized matching explicit server loads hub A's saved token.
+  const sameNormalized = resolveClientConfig(
+    { baseUrl: "https://HUB-A.EXAMPLE:443/", env: { XDG_DATA_HOME: xdgDir }, homedir: root, onWarning: () => {} },
+  );
+  assert.equal(sameNormalized.token, "tok-hub-a");
+  assert.equal(sameNormalized.credentialsPath, credsFile);
+
+  // L1: malformed credentials.json missing `server` must never attach its token to DEFAULT_BASE_URL.
+  const malformedXdg = path.join(root, "xdg-malformed");
+  const malformedFile = path.join(malformedXdg, "postbox", "credentials.json");
+  writeCreds(malformedFile, { token: "tok-missing-server" }, 0o600);
+  const malformedCfg = resolveClientConfig({
+    env: { XDG_DATA_HOME: malformedXdg },
+    homedir: root,
+    onWarning: () => {},
+  });
+  assert.equal(malformedCfg.baseUrl, "http://127.0.0.1:7740");
+  assert.equal(malformedCfg.token, null);
+  assert.equal(malformedCfg.credentialsPath, null);
 });
 
 test("live zero-env PostboxClient loads bootstrapped credentials.json and talks to real postbox daemon", async (t) => {

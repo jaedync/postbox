@@ -147,6 +147,31 @@ export class PostboxRpcError extends Error {
 }
 
 /**
+ * Return true when two server URLs refer to the same origin and path after
+ * scheme, host, default-port, and trailing-slash normalization.
+ * @param {unknown} a
+ * @param {unknown} b
+ */
+export function serversMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const norm = (raw) => {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+      const pathname = parsed.pathname.replace(/\/+$/, "");
+      return `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${port}${pathname}`;
+    } catch {
+      return null;
+    }
+  };
+  const na = norm(a);
+  const nb = norm(b);
+  if (na !== null && nb !== null) return na === nb;
+  return a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+}
+
+/**
  * Return true when `baseUrl` points to a non-loopback or HTTPS remote Postbox hub.
  * @param {string} baseUrl
  */
@@ -516,11 +541,13 @@ export function resolveClientConfig(options = {}, runtime = {}) {
   const optBaseUrl = nonEmptyTrimmed(options.baseUrl);
   const envBaseUrl = nonEmptyTrimmed(env.POSTBOX_URL) ?? nonEmptyTrimmed(env.POSTBOX_SERVER);
 
+  const explicitServer = optBaseUrl ?? envBaseUrl ?? null;
+
   const hasExplicitToken = options.token !== undefined;
   const optToken = options.token === null ? null : nonEmptyTrimmed(options.token);
   const envToken = nonEmptyTrimmed(env.POSTBOX_TOKEN);
 
-  const needsCreds = (!optBaseUrl && !envBaseUrl) || (!hasExplicitToken && !envToken);
+  const needsCreds = !explicitServer || (!hasExplicitToken && !envToken);
   const saved =
     needsCreds && options.credentialsPath !== null
       ? loadSavedCredentials({
@@ -531,8 +558,12 @@ export function resolveClientConfig(options = {}, runtime = {}) {
         })
       : null;
 
-  const baseUrl = (optBaseUrl ?? envBaseUrl ?? saved?.server ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
-  const token = hasExplicitToken ? optToken : (envToken ?? saved?.token ?? null);
+  const baseUrl = (explicitServer ?? saved?.server ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const savedTokenMatches =
+    Boolean(saved?.token) && Boolean(saved?.server) && serversMatch(saved.server, baseUrl);
+  const token = hasExplicitToken ? optToken : (envToken ?? (savedTokenMatches ? saved.token : null));
+  const usedSavedCredentials =
+    (!explicitServer && Boolean(saved?.server)) || (!hasExplicitToken && !envToken && savedTokenMatches);
   const socketPath =
     options.socketPath === null
       ? null
@@ -540,7 +571,9 @@ export function resolveClientConfig(options = {}, runtime = {}) {
   const explicitPrincipal =
     nonEmptyTrimmed(options.principal) ??
     nonEmptyTrimmed(env.POSTBOX_PRINCIPAL) ??
-    nonEmptyTrimmed(env.POSTBOX_PEER);
+    nonEmptyTrimmed(env.POSTBOX_PEER) ??
+    nonEmptyTrimmed(env.POSTBOX_PEER_NAME);
+  const explicitPeer = Boolean(nonEmptyTrimmed(options.peer) ?? explicitPrincipal);
   const principal =
     explicitPrincipal ??
     deriveSessionPeerAddress({
@@ -576,11 +609,12 @@ export function resolveClientConfig(options = {}, runtime = {}) {
     socketPath,
     principal,
     peer,
+    explicitPeer,
     displayName,
     model,
     harness,
     transport,
-    credentialsPath: saved?.path ?? null,
+    credentialsPath: usedSavedCredentials ? (saved?.path ?? null) : null,
   });
 }
 
@@ -946,6 +980,40 @@ export class PostboxWatcher extends EventEmitter {
   /** Last SSE event cursor seen by this watcher, or null. */
   get cursor() {
     return this.#state?.cursor ?? null;
+  }
+
+  /**
+   * Safe journal cursor to persist on shutdown.
+   * While an active replay is not yet Live, live SSE frames stay buffered behind that replay;
+   * return the replay progress (`lastSeq` / `after`) instead of the advanced SSE stream cursor.
+   *
+   * @param {string | null} [subId]
+   * @returns {string | null}
+   */
+  safeCursor(subId = null) {
+    const streamRaw = this.#state?.cursor;
+    const streamSeq = typeof streamRaw === "string" && /^\d+$/.test(streamRaw) ? Number(streamRaw) : null;
+    const entries =
+      typeof subId === "string"
+        ? (this.#subscriptions.has(subId) ? [this.#subscriptions.get(subId)] : [])
+        : [...this.#subscriptions.values()];
+    let bound = streamSeq;
+    for (const entry of entries) {
+      if (!entry || entry.state.phase !== "Active") continue;
+      if (entry.replay.phase !== "Live") {
+        const replaySeq =
+          typeof entry.state.lastSeq === "number"
+            ? entry.state.lastSeq
+            : typeof entry.replay.after === "number"
+              ? entry.replay.after
+              : null;
+        if (replaySeq === null) {
+          return null;
+        }
+        bound = bound === null ? replaySeq : Math.min(bound, replaySeq);
+      }
+    }
+    return bound !== null ? String(bound) : null;
   }
 
   get state() {
@@ -1417,6 +1485,7 @@ export class PostboxClient extends EventEmitter {
     this.token = resolved.token;
     this.principal = resolved.principal;
     this.peer = resolved.peer;
+    this.hasExplicitPeer = resolved.explicitPeer;
     this.displayName = resolved.displayName;
     this.model = resolved.model;
     this.harness = resolved.harness;
@@ -1474,6 +1543,22 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
+   * Adopt a previously released peer address on session reload when no explicit peer name was configured.
+   * @param {string} peerAddress
+   */
+  setPeer(peerAddress) {
+    const clean = nonEmptyTrimmed(peerAddress);
+    if (!clean) return false;
+    if (this.peer !== clean) {
+      this.canonicalPrincipal = null;
+      this.handle = null;
+    }
+    this.peer = clean;
+    this.principal = clean;
+    return true;
+  }
+
+  /**
    * Return the active peer address (registered qualified peer when available, otherwise principal).
    */
   activePeer() {
@@ -1489,6 +1574,16 @@ export class PostboxClient extends EventEmitter {
     if (this.#resolvedTransport) return this.#resolvedTransport === "http";
     if (isRemoteBaseUrl(this.baseUrl)) return true;
     return !this.socketPath || !fs.existsSync(this.socketPath);
+  }
+
+  /**
+   * Return true when peer presence lifecycle (`register`, `heartbeat`, `disconnect`, `listPeers`)
+   * should use authenticated HTTP endpoints instead of the unauthenticated local Unix socket.
+   */
+  usesHttpPresence() {
+    if (this.transport === "http") return true;
+    if (this.transport === "unix") return false;
+    return Boolean(this.token) || this.usesHttpTransport();
   }
 
   close() {
@@ -1677,7 +1772,7 @@ export class PostboxClient extends EventEmitter {
     const resolvedDisplayName = sanitizeDisplayName(displayName) ?? this.displayName;
     const resolvedModel = extractModelName(model) ?? this.model;
     const resolvedHarness = sanitizeHarnessName(harness) ?? this.harness;
-    if (this.usesHttpTransport()) {
+    if (this.usesHttpPresence()) {
       const body = name.includes("@")
         ? { peer: name, cwd }
         : { name, machine: machine || "remote", cwd };
@@ -1692,7 +1787,7 @@ export class PostboxClient extends EventEmitter {
       }
       if (forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
       const peer = await this.httpJson("POST", "/api/peers/register", body);
-      if (this.transport === "auto") this.#resolvedTransport = "http";
+      if (this.transport === "auto" && this.usesHttpTransport()) this.#resolvedTransport = "http";
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
         if (this.peer !== peer.address) this.canonicalPrincipal = null;
         this.peer = peer.address;
@@ -1843,7 +1938,7 @@ export class PostboxClient extends EventEmitter {
   }
 
   async listPeers() {
-    if (this.usesHttpTransport()) {
+    if (this.usesHttpPresence()) {
       const peers = await this.httpJson("GET", "/api/peers");
       return Array.isArray(peers) ? peers : [];
     }
@@ -2076,6 +2171,29 @@ export class PostboxClient extends EventEmitter {
    */
   async sendCommand(threadId, commandBody) {
     return this.httpJson("POST", `/api/threads/${encodeURIComponent(threadId)}/command`, commandBody);
+  }
+
+  /**
+   * Renew an active working lease owned by this agent (`{ action: "renew" }`).
+   * @param {string} threadId
+   */
+  async renewThread(threadId) {
+    return this.sendCommand(threadId, { action: "renew" });
+  }
+
+  /**
+   * Claim a `waiting_agent` thread, or renew the active lease if this agent already owns it.
+   * @param {string} threadId
+   */
+  async claimThread(threadId) {
+    try {
+      return await this.sendCommand(threadId, { action: "claim" });
+    } catch (err) {
+      if (err?.status === 409) {
+        return this.sendCommand(threadId, { action: "renew" });
+      }
+      throw err;
+    }
   }
 
   /**

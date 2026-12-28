@@ -848,6 +848,23 @@ async fn run_exec_hook(cmd_str: &str, event: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn build_replay_head_url(
+    server: &str,
+    target: Option<&(&'static str, String)>,
+) -> String {
+    let mut params = Vec::new();
+    if let Some((key, val)) = target {
+        params.push(format!("{key}={}", url_encode(val)));
+    }
+    params.push(format!("since={MAX_SAFE_SEQ}"));
+    params.push("limit=1".to_string());
+    format!(
+        "{}/api/events/replay?{}",
+        server.trim_end_matches('/'),
+        params.join("&")
+    )
+}
+
 fn build_wait_url(
     server: &str,
     target: Option<&(&'static str, String)>,
@@ -1053,6 +1070,125 @@ pub async fn run_watch(
     .await
 }
 
+/// Outcome of anchoring the head sequence cursor before the first `/api/wait` slice when `--since` is omitted.
+enum HeadAnchor {
+    Cursor(u64),
+    Matched { seq: u64, parsed: Value },
+    TimedOut,
+}
+
+fn parse_replay_head_seq(body: &str) -> Result<u64, String> {
+    let parsed: Value =
+        serde_json::from_str(body).map_err(|_| "HTTP 200: invalid /api/events/replay page (not JSON)".to_string())?;
+    parsed
+        .get("last_seq")
+        .and_then(Value::as_u64)
+        .filter(|seq| *seq <= MAX_SAFE_SEQ)
+        .ok_or_else(|| "HTTP 200: invalid /api/events/replay page (no valid last_seq)".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn anchor_head_cursor(
+    server: &str,
+    bearer: Option<&str>,
+    target: Option<&(&'static str, String)>,
+    wait_headers: &[(&str, &str)],
+    deadline: Option<Instant>,
+    backoff: WatchBackoffConfig,
+    stderr: &mut (impl Write + Send),
+) -> Result<HeadAnchor, String> {
+    let mut consecutive_errors = 0u32;
+    let mut use_replay = true;
+
+    loop {
+        let remaining_ms = remaining_deadline_ms(deadline);
+        if remaining_ms == Some(0) {
+            return Ok(HeadAnchor::TimedOut);
+        }
+
+        let probe_timeout_ms = remaining_ms
+            .map(|rem| rem.clamp(1, MAX_SERVER_SLICE_MS))
+            .unwrap_or(MAX_SERVER_SLICE_MS);
+        let client_timeout =
+            Duration::from_millis(probe_timeout_ms.saturating_add(CLIENT_TIMEOUT_MARGIN_MS));
+
+        let url = if use_replay {
+            build_replay_head_url(server, target)
+        } else {
+            build_wait_url(server, target, Some(MAX_SAFE_SEQ), 1)
+        };
+
+        let transient_reason = match http_or_https_request_typed(
+            "GET",
+            &url,
+            bearer,
+            wait_headers,
+            None,
+            client_timeout,
+        )
+        .await
+        {
+            Ok(resp) if use_replay && resp.status == 200 => {
+                match parse_replay_head_seq(&resp.body) {
+                    Ok(seq) => return Ok(HeadAnchor::Cursor(seq)),
+                    Err(reason) => reason,
+                }
+            }
+            Ok(resp) if use_replay && matches!(resp.status, 404 | 405) => {
+                use_replay = false;
+                continue;
+            }
+            Ok(resp) if !use_replay && matches!(resp.status, 200 | 408) => {
+                match parse_wait_page(resp.status, &resp.body) {
+                    Ok((WaitPage::SliceTimedOut { last_seq, .. }, _)) => {
+                        return Ok(HeadAnchor::Cursor(last_seq));
+                    }
+                    Ok((WaitPage::Matched { seq }, parsed)) => {
+                        return Ok(HeadAnchor::Matched { seq, parsed });
+                    }
+                    Err(reason) => reason,
+                }
+            }
+            Ok(resp) if is_transient_http_status(resp.status) => {
+                format_http_error_summary(resp.status, &resp.body)
+            }
+            Ok(resp) => {
+                let route = if use_replay { "/api/events/replay" } else { "/api/wait" };
+                return Err(format!(
+                    "GET {route} returned HTTP {}: {}",
+                    resp.status, resp.body
+                ));
+            }
+            Err(RequestError::TransientTransport(err_msg)) => err_msg,
+            Err(err @ (RequestError::InvalidRequest(_) | RequestError::PermanentTransport(_))) => {
+                return Err(err.to_string());
+            }
+        };
+
+        let rem_after = remaining_deadline_ms(deadline);
+        if rem_after == Some(0) {
+            log_transient_retry_notice(stderr, &WatchLoopState::TimedOut, &transient_reason);
+            return Ok(HeadAnchor::TimedOut);
+        }
+        consecutive_errors = consecutive_errors.saturating_add(1);
+        let raw_delay =
+            backoff_delay_ms(consecutive_errors, backoff.base_delay_ms, backoff.max_delay_ms);
+        let delay_ms = match rem_after {
+            Some(rem) => raw_delay.min(rem),
+            None => raw_delay,
+        };
+        let notice_state = WatchLoopState::Backoff {
+            cursor: None,
+            consecutive_errors,
+            delay_ms,
+        };
+        log_transient_retry_notice(stderr, &notice_state, &transient_reason);
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+}
+
 /// Execute `postbox watch` with explicit backoff settings and output writers (used by tests).
 pub async fn run_watch_with_config(
     server: &str,
@@ -1071,8 +1207,54 @@ pub async fn run_watch_with_config(
     let deadline =
         resolve_watch_timeout_ms(&opts)?.map(|ms| Instant::now() + Duration::from_millis(ms));
 
+    let initial_cursor = if let Some(since) = opts.since {
+        Some(since)
+    } else {
+        let wait_headers =
+            build_identity_headers(peer_header.as_deref(), name_header.as_deref());
+        match anchor_head_cursor(
+            server,
+            bearer,
+            target.as_ref(),
+            &wait_headers,
+            deadline,
+            backoff,
+            stderr,
+        )
+        .await?
+        {
+            HeadAnchor::Cursor(seq) => Some(seq),
+            HeadAnchor::TimedOut => return Ok(WatchExit::TimedOut),
+            HeadAnchor::Matched { seq, parsed } => {
+                report_replay_gap(stderr, &parsed);
+                let after = deliver_matched_response(
+                    WatchLoopState::WaitingSlice {
+                        cursor: Some(seq),
+                        consecutive_errors: 0,
+                    },
+                    seq,
+                    &parsed,
+                    server,
+                    bearer,
+                    peer_header.as_deref(),
+                    name_header.as_deref(),
+                    nudge_target_clean.as_deref(),
+                    &opts,
+                    stdout,
+                )
+                .await?;
+                match after {
+                    WatchLoopState::Done => return Ok(WatchExit::Matched),
+                    WatchLoopState::Failed { .. } => return Ok(WatchExit::AskFailed),
+                    WatchLoopState::Delivered { seq: delivered_seq } => Some(delivered_seq),
+                    _ => Some(seq),
+                }
+            }
+        }
+    };
+
     let mut state = WatchLoopState::Idle {
-        cursor: opts.since,
+        cursor: initial_cursor,
         consecutive_errors: 0,
     };
 
@@ -2299,5 +2481,96 @@ mod tests {
         for (request, since) in srv.await.unwrap().iter().zip([40, 40, 50, 50, 50, 50]) {
             assert!(request.contains(&format!("since={since}&")), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn q6_watch_without_since_anchors_head_and_preserves_cursor_across_retries() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            // Request 1: head probe via /api/events/replay returns head seq 10.
+            // Request 2: first /api/wait?since=10 drops the socket (simulating proxy disconnect).
+            // Request 3: retry /api/wait MUST still pass since=10 and receives event seq 11.
+            for step in 0..3 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(sock);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 2 {
+                    header.clear();
+                }
+                seen.push(req_line);
+                let mut sock = reader.into_inner();
+                match step {
+                    0 => {
+                        let body = r#"{"events":[],"last_seq":10,"has_more":false,"cursor_reset":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    1 => {
+                        // Drop the connection abruptly during the first wait slice.
+                        drop(sock);
+                    }
+                    _ => {
+                        let body = r#"{"matched":true,"event":{"seq":11,"kind":"thread_reply","thread_id":"thr-q6","body":"the answer"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+            seen
+        });
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let opts = WatchOptions {
+            thread: Some("thr-q6".into()),
+            artifact: None,
+            ask: None,
+            peer: None,
+            as_peer: None,
+            name: None,
+            since: None,
+            once: true,
+            timeout: Some("5s".into()),
+            exec: None,
+            format: WatchFormat::Json,
+            ack: false,
+            no_ack: true,
+            nudge_herdr: None,
+        };
+        let exit = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            opts,
+            WatchBackoffConfig {
+                base_delay_ms: 5,
+                max_delay_ms: 20,
+            },
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(exit, Ok(WatchExit::Matched), "{stderr}");
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["seq"], 11);
+
+        let seen = srv.await.unwrap();
+        assert_eq!(seen.len(), 3, "seen: {seen:?}");
+        assert!(seen[0].contains("/api/events/replay?"), "expected replay head probe: {}", seen[0]);
+        assert!(seen[1].contains("/api/wait?") && seen[1].contains("since=10&"), "first wait must pass anchored since=10: {}", seen[1]);
+        assert!(seen[2].contains("/api/wait?") && seen[2].contains("since=10&"), "retry wait must keep anchored since=10: {}", seen[2]);
     }
 }

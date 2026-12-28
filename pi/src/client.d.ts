@@ -161,6 +161,7 @@ export class PostboxRpcError extends Error {
   constructor(code: string, message: string, cycle?: string[] | null);
 }
 
+export function serversMatch(a: unknown, b: unknown): boolean;
 export function isRemoteBaseUrl(baseUrl: string): boolean;
 
 export class PostboxHttpError extends Error {
@@ -182,6 +183,7 @@ export interface ResolvedClientConfig {
   readonly socketPath: string | null;
   readonly principal: string;
   readonly peer: string;
+  readonly explicitPeer: boolean;
   readonly displayName: string | null;
   readonly model: string | null;
   readonly harness: string | null;
@@ -300,6 +302,8 @@ export declare class PostboxWatcher extends EventEmitter {
   readonly state: ConnectionState;
   /** Last SSE event cursor seen, or null. */
   readonly cursor: string | null;
+  /** Safe cursor to persist on shutdown without advancing past a non-live replay. */
+  safeCursor(subId?: string | null): string | null;
   /** Latest known journal baseline for waits without an explicit since. */
   readonly subscriptionCursor: number | null;
   /** Journal head seq from the 408 cursor_reset answer of /api/wait, or null. */
@@ -362,9 +366,10 @@ export declare class PostboxClient extends EventEmitter {
   readonly socketPath: string | null;
   readonly baseUrl: string;
   readonly token: string | null;
-  readonly principal: string;
+  principal: string;
   canonicalPrincipal: string | null;
   peer: string;
+  readonly hasExplicitPeer: boolean;
   displayName: string | null;
   model: string | null;
   harness: string | null;
@@ -374,10 +379,12 @@ export declare class PostboxClient extends EventEmitter {
   readonly backoff: Partial<BackoffConfig>;
 
   constructor(options?: PostboxClientOptions);
+  setPeer(peerAddress: string): boolean;
   setDisplayName(nextName: string | null | undefined): boolean;
   setModel(nextModel: unknown): boolean;
   setHarness(nextHarness: string | null | undefined): boolean;
   usesHttpTransport(): boolean;
+  usesHttpPresence(): boolean;
   close(): void;
   unixRpc(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
   rpcHttp(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
@@ -410,6 +417,8 @@ export declare class PostboxClient extends EventEmitter {
     target?: string | { agent: string };
   }): Promise<ThreadSummary>;
   sendCommand(threadId: string, commandBody: ApiCommandBody): Promise<TransitionOutcome>;
+  renewThread(threadId: string): Promise<TransitionOutcome>;
+  claimThread(threadId: string): Promise<TransitionOutcome>;
   pickupNotifications(threadId: string, deliveryIds: readonly string[], batchId: string, recoverFor?: string): Promise<{ readonly accepted: readonly string[] }>;
   ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
   postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string }): Promise<StoredMessage>;
