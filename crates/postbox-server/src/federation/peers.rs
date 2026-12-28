@@ -858,6 +858,55 @@ fn resolve_liveness_peer(
     Ok((resolved, short_name, machine))
 }
 
+fn peer_matches_liveness_target(
+    rec: &FederatedPeerRecord,
+    resolved: &str,
+    exact_qualified: bool,
+) -> bool {
+    if exact_qualified {
+        rec.address == resolved
+    } else {
+        rec.address == resolved
+            || rec.name == resolved
+            || principal_matches_peer(resolved, &rec.address)
+    }
+}
+
+/// Check `inner.peers` before any SQLite write so rejected 403 and 429 liveness calls do not
+/// write to `peer_ownership` or `handles`. Return `true` when an owned peer matches.
+pub(super) fn precheck_liveness_peers(
+    inner: &super::state::FederationInner,
+    resolved: &str,
+    exact_qualified: bool,
+    caller_id: &str,
+    is_human: bool,
+) -> Result<bool, (StatusCode, String)> {
+    let mut matched_owned = false;
+    let mut foreign_match = false;
+    for rec in inner.peers.values() {
+        if peer_matches_liveness_target(rec, resolved, exact_qualified) {
+            if !is_human && rec.owner_principal_id != caller_id {
+                foreign_match = true;
+                continue;
+            }
+            matched_owned = true;
+        }
+    }
+    if !matched_owned && foreign_match {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("peer `{resolved}` is owned by another principal"),
+        ));
+    }
+    if !matched_owned && inner.peers.len() >= MAX_TOTAL_PEERS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+        ));
+    }
+    Ok(matched_owned)
+}
+
 /// `POST /api/peers/heartbeat` (authenticated): refreshes `last_seen_at` and marks peer `Online`.
 pub(super) async fn heartbeat_peer(
     State(state): State<Arc<AppState>>,
@@ -910,20 +959,18 @@ pub(super) async fn heartbeat_peer(
         let mut out = Vec::new();
         let mut fast_map = HashMap::new();
         let mut all_fast = true;
+        let mut foreign_match = false;
         let mut unticked_offline_checked = false;
         let mut any_unticked_offline = false;
         let preferred_base = preferred_name
             .as_deref()
             .and_then(postbox_store::sanitize_agent_display_name);
         for rec in inner.peers.values() {
-            let matches = if exact_qualified {
-                rec.address == resolved
-            } else {
-                rec.address == resolved
-                    || rec.name == resolved
-                    || principal_matches_peer(&resolved, &rec.address)
-            };
-            if matches && (is_human || rec.owner_principal_id == caller_id) {
+            if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
+                if !is_human && rec.owner_principal_id != caller_id {
+                    foreign_match = true;
+                    continue;
+                }
                 let eff = resolve_effective_principal_key(
                     &rec.owner_principal_id,
                     Some(&rec.address),
@@ -971,6 +1018,18 @@ pub(super) async fn heartbeat_peer(
                 }
                 out.push((rec.address.clone(), rec.owner_principal_id.clone()));
             }
+        }
+        if out.is_empty() && foreign_match {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("peer `{resolved}` is owned by another principal"),
+            ));
+        }
+        if out.is_empty() && inner.peers.len() >= MAX_TOTAL_PEERS {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+            ));
         }
         if all_fast && !out.is_empty() {
             HeartbeatSnapshot {
@@ -1136,14 +1195,7 @@ pub(super) async fn heartbeat_peer(
         let mut updated = false;
         let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
-            let matches = if exact_qualified {
-                rec.address == resolved
-            } else {
-                rec.address == resolved
-                    || rec.name == resolved
-                    || principal_matches_peer(&resolved, &rec.address)
-            };
-            if matches {
+            if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
                 if !is_human && rec.owner_principal_id != caller_id {
                     foreign_match = true;
                     continue;
@@ -1313,6 +1365,59 @@ pub(super) async fn heartbeat_peer(
     Ok(Json(resp_obj))
 }
 
+fn prepare_disconnect_insert(
+    state: &AppState,
+    resolved: &str,
+    insert_addr: &str,
+    caller_id: &str,
+    is_human: bool,
+    now: u64,
+) -> Result<(String, String), (StatusCode, String)> {
+    let exact_qualified = resolved.contains('@');
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    let existing_owner = store
+        .lookup_peer_owner(insert_addr)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !is_human
+        && existing_owner
+            .as_deref()
+            .is_some_and(|owner| owner != caller_id)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("peer `{resolved}` is owned by another principal"),
+        ));
+    }
+    if !is_human && exact_qualified {
+        match store
+            .claim_peer_ownership(insert_addr, caller_id, false, now)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            postbox_store::ClaimPeerOutcome::Claimed
+            | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
+            postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("peer `{insert_addr}` is owned by another principal"),
+                ));
+            }
+        }
+    }
+    let insert_owner = if is_human {
+        existing_owner.unwrap_or_else(|| caller_id.to_string())
+    } else {
+        caller_id.to_string()
+    };
+    let insert_handle_key = resolve_effective_principal_key(&insert_owner, Some(insert_addr));
+    let handle = store
+        .ensure_handle(&insert_handle_key, "agent", now)
+        .unwrap_or_else(|_| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
+    Ok((handle, insert_owner))
+}
+
 /// `POST /api/peers/disconnect` (authenticated): marks caller's peer `Offline` immediately
 /// and sweeps liveness so every agent waiting on this peer wakes up with `peer_offline`.
 pub(super) async fn disconnect_peer(
@@ -1336,48 +1441,31 @@ pub(super) async fn disconnect_peer(
         format!("{short_name}@{machine}")
     };
     let exact_qualified = resolved.contains('@');
-    let (precomputed_handle, insert_owner_for_new, insert_addr_owned_by_other) = {
-        let mut store = state
-            .store
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        let existing_owner = store
-            .lookup_peer_owner(&insert_addr)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let owned_by_other = !is_human
-            && existing_owner
-                .as_deref()
-                .is_some_and(|owner| owner != caller_id);
-        if !is_human && exact_qualified {
-            match store
-                .claim_peer_ownership(&insert_addr, &caller_id, false, now)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            {
-                postbox_store::ClaimPeerOutcome::Claimed
-                | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
-                postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        format!("peer `{insert_addr}` is owned by another principal"),
-                    ));
-                }
-            }
-        }
-        let insert_owner = if is_human {
-            existing_owner.unwrap_or_else(|| caller_id.clone())
-        } else {
-            caller_id.clone()
+
+    // Check `federation.inner` before any SQLite lock so full registries, foreign peers,
+    // and disconnects of existing peers avoid unneeded or spurious SQLite writes.
+    let mut insert_prep: Option<(String, String)> = {
+        let has_owned_match = {
+            let inner = lock_inner(&state)?;
+            precheck_liveness_peers(&inner, &resolved, exact_qualified, &caller_id, is_human)?
         };
-        let insert_handle_key = resolve_effective_principal_key(&insert_owner, Some(&insert_addr));
-        let handle = store
-            .ensure_handle(&insert_handle_key, "agent", now)
-            .unwrap_or_else(|_| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
-        (handle, insert_owner, owned_by_other)
+        if has_owned_match {
+            None
+        } else {
+            Some(prepare_disconnect_insert(
+                &state,
+                &resolved,
+                &insert_addr,
+                &caller_id,
+                is_human,
+                now,
+            )?)
+        }
     };
 
     let mut updated_addrs: Vec<String> = Vec::new();
     let mut listener_removed = false;
-    {
+    loop {
         // Lock in canonical `broker -> history -> inner` order so federation and broker update atomically.
         let mut b = state.broker.lock().await;
         let mut history = history::lock(&state)?;
@@ -1385,14 +1473,7 @@ pub(super) async fn disconnect_peer(
         let mut updated = false;
         let mut foreign_match = false;
         for rec in inner.peers.values_mut() {
-            let matches = if exact_qualified {
-                rec.address == resolved
-            } else {
-                rec.address == resolved
-                    || rec.name == resolved
-                    || principal_matches_peer(&resolved, &rec.address)
-            };
-            if matches {
+            if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
                 if !is_human && rec.owner_principal_id != caller_id {
                     foreign_match = true;
                     continue;
@@ -1404,7 +1485,7 @@ pub(super) async fn disconnect_peer(
                 updated = true;
             }
         }
-        if !updated && (foreign_match || insert_addr_owned_by_other) {
+        if !updated && foreign_match {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("peer `{resolved}` is owned by another principal"),
@@ -1417,13 +1498,29 @@ pub(super) async fn disconnect_peer(
                     format!("peer registry full (max {MAX_TOTAL_PEERS})"),
                 ));
             }
+            let Some((precomputed_handle, insert_owner_for_new)) = insert_prep.take() else {
+                // Concurrent eviction removed the matched peer after the pre-check.
+                // Release registry locks before locking SQLite, then retry once.
+                drop(inner);
+                drop(history);
+                drop(b);
+                insert_prep = Some(prepare_disconnect_insert(
+                    &state,
+                    &resolved,
+                    &insert_addr,
+                    &caller_id,
+                    is_human,
+                    now,
+                )?);
+                continue;
+            };
             updated_addrs.push(insert_addr.clone());
             inner.peers.insert(
                 insert_addr.clone(),
                 FederatedPeerRecord {
-                    address: insert_addr,
+                    address: insert_addr.clone(),
                     name: short_name.clone(),
-                    machine,
+                    machine: machine.clone(),
                     handle: precomputed_handle,
                     label: None,
                     owner_principal_id: insert_owner_for_new,
@@ -1465,6 +1562,7 @@ pub(super) async fn disconnect_peer(
         drop(inner);
         drop(b);
         history.observe(&state, &targets, Observation::Disconnect, now);
+        break;
     }
 
     if listener_removed {
