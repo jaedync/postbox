@@ -342,7 +342,7 @@ export const stepsText = (steps) => (steps.total === 100 ? steps.done + '%' : `$
 /** Who works on a thread now. It comes from the lease, or from the newest progress message. */
 export function liveOf(ctx, thread, messages) {
   const phase = thread.record?.state;
-  const progress = messages?.findLast((message) => message.kind === 'progress' && !messages.some((next) => next.author_handle === message.author_handle && next.kind !== 'progress' && next.created_at >= message.created_at));
+  const progress = messages?.findLast((message, at) => message.kind === 'progress' && !messages.slice(at + 1).some((next) => next.author_handle === message.author_handle && next.kind !== 'progress'));
   const handle = phase?.phase === 'working' ? thread.owner_handle ?? null : progress?.author_handle ?? null;
   if (!handle || phase?.phase === 'settled') return null;
   const agent = ctx.agentsByName.get(handle.toLowerCase());
