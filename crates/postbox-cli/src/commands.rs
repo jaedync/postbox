@@ -1,10 +1,11 @@
 //! CLI power commands: `postbox trash` and `postbox backup`.
 
+use std::ffi::OsStr;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Subcommand, ValueEnum};
-use postbox_core::Config;
 use postbox_store::Store;
 
 use crate::client::{api_json, url_encode};
@@ -110,69 +111,145 @@ pub async fn run_trash_cmd(
     Ok(())
 }
 
-struct StagingDirGuard(PathBuf);
+type BackupResult<T> = Result<T, Box<dyn std::error::Error>>;
+const STAGED_DB: &str = "backup.db";
 
-impl Drop for StagingDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+fn check_source(src: &Path) -> BackupResult<()> {
+    match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "source database {} must be a regular file, not a symbolic link", src.display()
+        ).into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(format!("source database not found at {}", src.display()).into())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
-/// Perform an atomic, WAL-safe SQLite backup via `VACUUM INTO` inside a private `0700` staging dir,
-/// apply `0600` permissions, fsync, and atomically rename to `dest_path`.
-pub fn run_backup(data_dir: &Path, dest_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let src_path = data_dir.join("postbox.db");
-    if !src_path.is_file() {
-        return Err(format!("source database not found at {}", src_path.display()).into());
+fn check_destination(dest: &Path) -> BackupResult<&OsStr> {
+    let raw = dest.as_os_str().as_encoded_bytes();
+    let name = dest.file_name()
+        .filter(|_| !raw.ends_with(b"/") && !raw.ends_with(b"/."))
+        .ok_or("provide a file path for the backup destination")?;
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() => Ok(name),
+        Ok(meta) if meta.is_dir() => Err(format!(
+            "backup destination {} is a directory; provide a file path", dest.display()
+        ).into()),
+        Ok(_) => Err(format!(
+            "backup destination {} must be a regular file, not a symbolic link", dest.display()
+        ).into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(name),
+        Err(e) => Err(e.into()),
     }
-    if dest_path.is_dir() {
-        return Err(format!(
-            "backup destination {} is a directory; provide a file path",
-            dest_path.display()
-        )
-        .into());
+}
+
+fn backup_parent(src: &Path, data_dir: &Path, dest: &Path, name: &OsStr) -> BackupResult<PathBuf> {
+    let databases = [src.canonicalize()?, data_dir.canonicalize()?.join("postbox.db")];
+    let check = |parent: &Path| -> BackupResult<()> {
+        let target = parent.join(name);
+        for db in &databases {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut reserved = db.as_os_str().to_owned();
+                reserved.push(suffix);
+                if target.starts_with(&reserved) {
+                    return Err("backup destination must not be the live database or a SQLite sidecar".into());
+                }
+            }
+        }
+        Ok(())
+    };
+    // Resolve existing symlinks before creating folders. Even a missing WAL name is reserved.
+    let mut dir = dest.parent().unwrap_or(Path::new(""));
+    let mut missing = Vec::new();
+    while !dir.as_os_str().is_empty() && !dir.try_exists()? {
+        missing.push(dir.file_name().ok_or("invalid backup directory")?);
+        dir = dir.parent().ok_or("missing backup directory")?;
     }
-    if dest_path.exists()
-        && let (Ok(src_canon), Ok(dst_canon)) = (src_path.canonicalize(), dest_path.canonicalize())
-        && src_canon == dst_canon
-    {
-        return Err("backup destination must not be the live source database".into());
+    let existing = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut parent = existing.canonicalize()?;
+    if !missing.is_empty() {
+        parent.extend(missing.into_iter().rev());
+        check(&parent)?;
+        fs::create_dir_all(&parent)?;
+        parent = parent.canonicalize()?;
     }
+    check(&parent)?;
+    Ok(parent)
+}
 
-    let dest_parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dest_parent)?;
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staging_dir = dest_parent.join(format!(".postbox-backup-{}-{nanos}", std::process::id()));
-    let mut dir_builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir_builder.mode(0o700);
-    }
-    dir_builder.create(&staging_dir)?;
-    let _guard = StagingDirGuard(staging_dir.clone());
-
-    let staged_file = staging_dir.join("backup.db");
-    let store = Store::open(&src_path, Config::default())?;
-    store.backup_to(&staged_file)?;
-    drop(store);
-
+fn staging_dir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".postbox-backup-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged_file, std::fs::Permissions::from_mode(0o600))?;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    std::fs::File::open(&staged_file)?.sync_all()?;
-    std::fs::rename(&staged_file, dest_path)?;
+    builder.tempdir_in(parent)
+}
 
-    let bytes = std::fs::metadata(dest_path)?.len();
+#[cfg(unix)]
+fn install_backup(src: &Path, parent: &Path, name: &OsStr) -> BackupResult<u64> {
+    use rustix::fs::{self as unix, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let parent_fd = unix::open(parent, flags | OFlags::DIRECTORY, Mode::empty())?;
+    let check = || -> BackupResult<()> {
+        match unix::statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(()),
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => Ok(()),
+            Ok(_) => Err("backup destination must be a regular file".into()),
+            Err(e) => Err(e.into()),
+        }
+    };
+    check()?;
+    let staging = staging_dir(parent)?;
+    let staging_name = staging.path().file_name().ok_or("missing staging directory name")?;
+    let staging_fd = unix::openat(&parent_fd, staging_name, flags | OFlags::DIRECTORY, Mode::empty())?;
+    Store::backup_file(src, &staging.path().join(STAGED_DB))?;
+    let staged = unix::openat(&staging_fd, STAGED_DB, flags | OFlags::NONBLOCK, Mode::empty())?;
+    let st = unix::fstat(&staged)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err("staged backup must be a regular file".into());
+    }
+    unix::fchmod(&staged, Mode::RUSR | Mode::WUSR)?;
+    unix::fsync(&staged)?;
+    let bytes = u64::try_from(st.st_size)?;
+    drop(staged);
+    check()?;
+    unix::renameat(&staging_fd, STAGED_DB, &parent_fd, name)?;
+    unix::fsync(&parent_fd)?;
+    staging.close()?;
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn install_backup(src: &Path, parent: &Path, name: &OsStr) -> BackupResult<u64> {
+    let staging = staging_dir(parent)?;
+    let staged = staging.path().join(STAGED_DB);
+    Store::backup_file(src, &staged)?;
+    let file = fs::File::open(&staged)?;
+    file.sync_all()?;
+    let bytes = file.metadata()?.len();
+    drop(file);
+    let target = parent.join(name);
+    check_destination(&target)?;
+    fs::rename(staged, target)?;
+    fs::File::open(parent)?.sync_all()?;
+    staging.close()?;
+    Ok(bytes)
+}
+
+/// Install a complete WAL snapshot only after syncing its contents and permissions.
+pub fn run_backup(data_dir: &Path, dest_path: &Path) -> BackupResult<()> {
+    let src_path = data_dir.join("postbox.db");
+    check_source(&src_path)?;
+    let name = check_destination(dest_path)?;
+    let parent = backup_parent(&src_path, data_dir, dest_path, name)?;
+    let bytes = install_backup(&src_path, &parent, name)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({

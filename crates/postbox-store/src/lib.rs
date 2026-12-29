@@ -660,23 +660,26 @@ fn migrate_threads_next_due_at(conn: &Connection) -> Result<(), StoreError> {
 }
 
 fn migrate_tokens(conn: &Connection) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tokens)")?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let token_cols = |c: &Connection| -> rusqlite::Result<Vec<String>> {
+        c.prepare("PRAGMA table_info(tokens)")?
+            .query_map([], |r| r.get(1))?
+            .collect()
+    };
+    let cols = token_cols(conn)?;
+    if cols.iter().any(|c| c == "scope") && cols.iter().any(|c| c == "expires_at") {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let cols = token_cols(&tx)?;
     if !cols.iter().any(|c| c == "scope") {
-        conn.execute(
-            "ALTER TABLE tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'agent'",
-            [],
-        )?;
-        conn.execute(
-            "UPDATE tokens SET scope = via WHERE via IN ('human', 'agent')",
-            [],
-        )?;
+        // A failed backfill must not leave human tokens with the new default scope.
+        tx.execute("ALTER TABLE tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'agent'", [])?;
+        tx.execute("UPDATE tokens SET scope = via WHERE via IN ('human', 'agent')", [])?;
     }
     if !cols.iter().any(|c| c == "expires_at") {
-        conn.execute("ALTER TABLE tokens ADD COLUMN expires_at INTEGER", [])?;
+        tx.execute("ALTER TABLE tokens ADD COLUMN expires_at INTEGER", [])?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2038,14 +2041,39 @@ impl Store {
     /// Perform a WAL-safe, transactionally consistent SQLite snapshot using `VACUUM INTO`.
     /// The caller must provide a non-existent destination file path.
     pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
-        let dest_str = dest.to_str().ok_or_else(|| {
-            StoreError::Sql(rusqlite::Error::InvalidParameterName(
-                "backup destination path must be valid UTF-8".into(),
-            ))
-        })?;
-        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        vacuum_into(&self.conn, backup_destination(dest)?)?;
         Ok(())
     }
+
+    /// Snapshot an existing database without creating it or running schema migrations.
+    pub fn backup_file(src: &Path, dest: &Path) -> Result<(), StoreError> {
+        let dest = backup_destination(dest)?;
+        let snapshot = |access| -> rusqlite::Result<()> {
+            let conn = Connection::open_with_flags(src, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            // query_only also forbids writes to the VACUUM INTO destination.
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;")?;
+            vacuum_into(&conn, dest)
+        };
+        match snapshot(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            // SQLite can require a writable connection to recover the WAL.
+            Err(rusqlite::Error::SqliteFailure(err, _)) if err.code == rusqlite::ErrorCode::ReadOnly => {
+                snapshot(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            }
+            result => result?,
+        }
+        Ok(())
+    }
+}
+
+fn backup_destination(dest: &Path) -> rusqlite::Result<&str> {
+    dest.to_str().ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName("backup destination path must be valid UTF-8".into())
+    })
+}
+
+fn vacuum_into(conn: &Connection, dest: &str) -> rusqlite::Result<()> {
+    conn.execute("VACUUM INTO ?1", params![dest])?;
+    Ok(())
 }
 
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
@@ -2364,6 +2392,68 @@ pub fn validate_fts5_artifact_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Each opener has its own connection and trace, even when the tests run in parallel.
+    pub(crate) fn trace_migration(conn: &Connection, run: impl FnOnce()) -> Vec<String> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        thread_local! {
+            static SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn record(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event {
+                SQL.with_borrow_mut(|log| log.push(sql.trim().trim_end_matches(';').to_ascii_uppercase()));
+            }
+        }
+        SQL.with_borrow_mut(Vec::clear);
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record));
+        run();
+        conn.trace_v2(TraceEventCodes::empty(), None);
+        assert!(conn.is_autocommit(), "migration left a transaction open");
+        let sql = SQL.take();
+        for stmt in &sql {
+            if stmt.starts_with("BEGIN") || stmt.starts_with("SAVEPOINT") {
+                assert_eq!(stmt, "BEGIN IMMEDIATE");
+            }
+        }
+        sql
+    }
+
+    pub(crate) fn assert_in_immediate(sql: &[String], prefix: &str) {
+        let pos = sql.iter().position(|s| s.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {sql:?}"));
+        let boundary = sql[..pos].iter().rev().find(|s| {
+            matches!(s.as_str(), "BEGIN IMMEDIATE" | "COMMIT" | "ROLLBACK")
+        });
+        assert_eq!(boundary.map(String::as_str), Some("BEGIN IMMEDIATE"), "{prefix} outside transaction");
+    }
+
+    #[test]
+    fn migrate_tokens_uses_begin_immediate_and_rolls_back_on_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tokens (via TEXT NOT NULL);
+             INSERT INTO tokens VALUES ('human');
+             CREATE TRIGGER fail_scope BEFORE UPDATE ON tokens BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        ).unwrap();
+        let sql = trace_migration(&conn, || {
+            assert!(migrate_tokens(&conn).unwrap_err().to_string().contains("boom"));
+        });
+        let columns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tokens') WHERE name IN ('scope', 'expires_at')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(columns, 0, "a failed backfill must roll back the new scope");
+        assert_in_immediate(&sql, "ALTER TABLE TOKENS ADD COLUMN SCOPE");
+        assert!(sql.iter().any(|s| s == "ROLLBACK"));
+        conn.execute_batch("DROP TRIGGER fail_scope").unwrap();
+        let sql = trace_migration(&conn, || migrate_tokens(&conn).unwrap());
+        assert_in_immediate(&sql, "UPDATE TOKENS");
+        assert_in_immediate(&sql, "ALTER TABLE TOKENS ADD COLUMN EXPIRES_AT");
+        let scope: String = conn.query_row("SELECT scope FROM tokens", [], |r| r.get(0)).unwrap();
+        assert_eq!(scope, "human");
+        let sql = trace_migration(&conn, || migrate_tokens(&conn).unwrap());
+        assert!(!sql.iter().any(|s| s.starts_with("BEGIN")));
+    }
 
     #[test]
     fn sqlite_cas_claim_fts_and_human_boundary() {

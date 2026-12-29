@@ -12,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
 use futures::{Stream, StreamExt, TryStreamExt};
-use postbox_artifacts::bundle::{encode_path, BundleFile, INDEX_HTML, POSTER_PATH};
+use postbox_artifacts::bundle::{
+    check_path_collisions_with_limit, encode_path, BundleFile, INDEX_HTML, MAX_BUNDLE_FILES, POSTER_PATH,
+};
 use postbox_artifacts::{content_hash_hex, ArtifactKind};
 use postbox_store::artifacts::LiveRevision;
 use serde::Deserialize;
@@ -38,6 +40,7 @@ const FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
 enum ServeError {
     NotFound,
     Expired,
+    Conflict(String),
     Internal(String),
 }
 
@@ -222,6 +225,9 @@ impl Lookup<'_> {
                 crc32: blob.crc32,
             });
         }
+        // Legacy revisions can predate validation of paths on case-insensitive disks.
+        check_path_collisions_with_limit(entries.iter().map(|entry| entry.name.as_str()), MAX_BUNDLE_FILES + 1)
+            .map_err(|err| ServeError::Conflict(err.to_string()))?;
         Ok(Target::Archive { entries, name: format!("{}.zip", safe_slug(live)) })
     }
 }
@@ -380,6 +386,10 @@ fn error_response(error: ServeError) -> Response {
     let (status, text) = match error {
         ServeError::NotFound => (StatusCode::NOT_FOUND, "not found"),
         ServeError::Expired => (StatusCode::GONE, "this link expired; open the artifact again"),
+        ServeError::Conflict(detail) => {
+            tracing::warn!(%detail, "refused zip archive with colliding artifact paths");
+            (StatusCode::CONFLICT, "this artifact has colliding file paths and cannot be downloaded as a zip archive")
+        }
         ServeError::Internal(detail) => {
             tracing::error!(%detail, "cannot serve an artifact file");
             (StatusCode::INTERNAL_SERVER_ERROR, "the hub cannot read this file")

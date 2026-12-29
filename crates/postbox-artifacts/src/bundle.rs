@@ -1,6 +1,6 @@
 //! Files of an artifact: path rules, media types, viewers and the entry file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -223,26 +223,40 @@ pub fn validate_path(path: &str) -> Result<(), ArtifactError> {
 
 /// Check every path, the count, duplicates, and a name used as a file and as a folder.
 pub fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), ArtifactError> {
-    let mut seen: HashSet<&str> = HashSet::new();
+    check_path_collisions_with_limit(paths, MAX_BUNDLE_FILES)
+}
+
+/// A download can include an inline body in addition to the uploaded files.
+pub fn check_path_collisions_with_limit<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    max_files: usize,
+) -> Result<(), ArtifactError> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
     for path in paths {
-        validate_path(path)?;
-        if !seen.insert(path) {
+        if seen.len() >= max_files {
             return Err(ArtifactError::Validation(format!(
-                "the file path {path:?} occurs twice; give each file its own path"
+                "an artifact can have at most {max_files} files; publish a zip archive or fewer files"
             )));
         }
-        if seen.len() > MAX_BUNDLE_FILES {
-            return Err(ArtifactError::Validation(format!(
-                "an artifact can have at most {MAX_BUNDLE_FILES} files; publish a zip archive or fewer files"
-            )));
+        validate_path(path)?;
+        if let Some(existing) = seen.insert(path.to_lowercase(), path) {
+            let message = if existing == path {
+                format!("the file path {path:?} occurs twice; give each file its own path")
+            } else {
+                format!("the file paths {existing:?} and {path:?} differ only in case; give each file a distinct path")
+            };
+            return Err(ArtifactError::Validation(message));
         }
     }
-    for path in &seen {
-        let mut parent = *path;
+    // A stable order gives the same diagnostic when several paths conflict.
+    let mut ordered: Vec<_> = seen.iter().collect();
+    ordered.sort_unstable_by_key(|(folded, _)| *folded);
+    for (folded, path) in ordered {
+        let mut parent = folded.as_str();
         while let Some((folder, _)) = parent.rsplit_once('/') {
-            if seen.contains(folder) {
+            if let Some(existing) = seen.get(folder) {
                 return Err(ArtifactError::Validation(format!(
-                    "{folder:?} is a file and also a folder of {path:?}"
+                    "{existing:?} is a file and also a folder of {path:?}"
                 )));
             }
             parent = folder;
@@ -371,6 +385,24 @@ mod tests {
         let many: Vec<String> = (0..=MAX_BUNDLE_FILES).map(|i| format!("f{i}")).collect();
         assert!(validate_paths(many.iter().map(String::as_str)).is_err());
         assert!(validate_paths(many[1..].iter().map(String::as_str)).is_ok());
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicates_and_prefix_collisions() {
+        for [a, b] in [
+            ["a.txt", "A.TXT"], ["Docs/a.txt", "docs/A.txt"], ["Ü.txt", "ü.txt"],
+            ["Docs", "docs/a.txt"], ["a/B", "A/b/c.txt"], ["Ü", "ü/a.txt"],
+            ["a/B", "A/b/c/d/e.txt"],
+        ] {
+            for pair in [[a, b], [b, a]] {
+                assert!(validate_paths(pair).is_err(), "{pair:?}");
+            }
+        }
+        assert!(validate_paths(["a/b", "a/c", "ab"]).is_ok());
+        let paths: Vec<_> = (0..=MAX_BUNDLE_FILES).map(|n| format!("f{n}")).collect();
+        let extra = std::iter::once_with(|| panic!("read past the file limit"));
+        assert!(validate_paths(paths.iter().map(String::as_str).chain(extra)).is_err());
+        check_path_collisions_with_limit(paths.iter().map(String::as_str), MAX_BUNDLE_FILES + 1).unwrap();
     }
 
     #[test]

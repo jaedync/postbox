@@ -166,12 +166,22 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
     Ok(cols.iter().any(|name| name == column))
 }
 
+const TRASH_COLUMNS: [(&str, &str); 3] = [
+    ("trashed_at", "INTEGER"),
+    ("purge_at", "INTEGER"),
+    ("trashed_by", "TEXT"),
+];
+
+fn has_index(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
 fn add_trash_columns(conn: &Connection, table: &str) -> Result<(), StoreError> {
-    for (col, ty) in [
-        ("trashed_at", "INTEGER"),
-        ("purge_at", "INTEGER"),
-        ("trashed_by", "TEXT"),
-    ] {
+    for (col, ty) in TRASH_COLUMNS {
         if !table_has_column(conn, table, col)? {
             conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
         }
@@ -181,12 +191,25 @@ fn add_trash_columns(conn: &Connection, table: &str) -> Result<(), StoreError> {
 
 /// Idempotent schema migration adding nullable trash metadata columns and partial indexes.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
-    add_trash_columns(conn, "threads")?;
-    add_trash_columns(conn, "artifacts")?;
-    conn.execute_batch(
+    let complete = |table: &str| -> Result<bool, StoreError> {
+        for (column, _) in TRASH_COLUMNS {
+            if !table_has_column(conn, table, column)? {
+                return Ok(false);
+            }
+        }
+        Ok(has_index(conn, &format!("idx_{table}_trashed"))?)
+    };
+    if complete("threads")? && complete("artifacts")? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    add_trash_columns(&tx, "threads")?;
+    add_trash_columns(&tx, "artifacts")?;
+    tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_threads_trashed ON threads(purge_at) WHERE trashed_at IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_artifacts_trashed ON artifacts(purge_at) WHERE trashed_at IS NOT NULL;",
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -702,6 +725,48 @@ mod tests {
     use crate::artifacts::PublishArtifactInput;
     use postbox_artifacts::scanner::PublishPolicy;
     use postbox_core::{Config, Principal};
+
+    #[test]
+    fn trash_migrate_wraps_columns_and_indexes_in_begin_immediate() {
+        use crate::tests::{assert_in_immediate, trace_migration};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE threads(id); CREATE TABLE artifacts(id);").unwrap();
+        let sql = trace_migration(&conn, || migrate(&conn).unwrap());
+        for table in ["THREADS", "ARTIFACTS"] {
+            for column in ["TRASHED_AT", "PURGE_AT", "TRASHED_BY"] {
+                assert_in_immediate(&sql, &format!("ALTER TABLE {table} ADD COLUMN {column}"));
+            }
+            assert_in_immediate(&sql, &format!("CREATE INDEX IF NOT EXISTS IDX_{table}_TRASHED"));
+        }
+        assert_eq!(sql.iter().filter(|s| *s == "BEGIN IMMEDIATE").count(), 1);
+        conn.execute_batch("DROP INDEX idx_threads_trashed").unwrap();
+        let sql = trace_migration(&conn, || migrate(&conn).unwrap());
+        assert_in_immediate(&sql, "CREATE INDEX IF NOT EXISTS IDX_THREADS_TRASHED");
+        let sql = trace_migration(&conn, || migrate(&conn).unwrap());
+        assert!(!sql.iter().any(|s| s.starts_with("BEGIN")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let store = Store::open(&path, Config::default()).unwrap();
+        store.conn.execute_batch(
+            "ALTER TABLE threads DROP COLUMN trashed_by;
+             ALTER TABLE artifacts DROP COLUMN trashed_by;
+             DROP INDEX idx_artifacts_trashed;",
+        ).unwrap();
+        drop(store);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let store = Store::open(&path, Config::default()).unwrap();
+                    for table in ["threads", "artifacts"] {
+                        assert!(table_has_column(&store.conn, table, "trashed_by").unwrap());
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn trash_state_machine_enforces_all_transitions() {

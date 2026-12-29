@@ -280,18 +280,20 @@ pub fn transition_delivery(
 
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(FORM_DELIVERIES_SCHEMA)?;
-    let versioned: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('form_deliveries') WHERE name = 'server_rev')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !versioned {
+    let versioned = |c: &Connection| -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('form_deliveries') WHERE name = 'server_rev')",
+            [],
+            |row| row.get(0),
+        )
+    };
+    if versioned(conn)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !versioned(&tx)? {
         // Old rows could retain the first pickup across edits. Only carry it
         // forward when exactly one answer could have received that pickup.
-        let tx = rusqlite::Transaction::new_unchecked(
-            conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
         tx.execute_batch(
             "ALTER TABLE form_deliveries ADD COLUMN server_rev INTEGER NOT NULL DEFAULT 0;
              UPDATE form_deliveries AS d SET server_rev = (
@@ -300,8 +302,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
                  SELECT COUNT(*) FROM artifact_form_answers fa WHERE fa.artifact_id = d.artifact_id
              );",
         )?;
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -399,23 +401,23 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         current_phase: String,
     }
 
-    // Only backfill truly unmigrated pre-v0.4.0 threads (those with NO `form_deliveries` row).
-    // Once a thread participates in v0.4.0+ delivery tracking, its live state machine owns approvals.
+    // A live delivery owns its approval state. Only the existence check can precede the lock.
+    const CANDIDATES: &str = "FROM threads t
+        JOIN artifacts a ON a.thread_id = t.id AND a.kind = 'form' AND a.trashed_at IS NULL
+        JOIN artifact_form_answers fa ON fa.artifact_id = a.id AND fa.via = 'human'
+        WHERE t.trashed_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM form_deliveries fd WHERE fd.thread_id = t.id)";
+    let pending: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {CANDIDATES})"), [], |row| row.get(0),
+    )?;
+    if !pending {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let candidates: Vec<Candidate> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.id, t.state_json, t.phase
-             FROM threads t
-             JOIN artifacts a ON a.thread_id = t.id
-               AND a.kind = 'form'
-               AND a.trashed_at IS NULL
-             JOIN artifact_form_answers fa ON fa.artifact_id = a.id
-               AND fa.via = 'human'
-             WHERE t.trashed_at IS NULL
-               AND NOT EXISTS (
-                 SELECT 1 FROM form_deliveries fd WHERE fd.thread_id = t.id
-               )
-             ORDER BY t.id ASC",
-        )?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT DISTINCT t.id, t.state_json, t.phase {CANDIDATES} ORDER BY t.id ASC",
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -439,26 +441,9 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         out
     };
 
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-
-    struct DeliveryBackfill {
-        artifact_id: String,
-        server_rev: u64,
-        answered_at: u64,
-        agent_reply: Option<(String, u64)>,
-    }
-
-    struct WorkItem {
-        thread_id: String,
-        thread_update: Option<(String, &'static str)>,
-        delivery_insert: DeliveryBackfill,
-    }
-
-    let mut work_items = Vec::new();
+    let mut modified = 0;
     for mut cand in candidates {
-        let latest_answer: Option<(String, String, i64, u64)> = conn
+        let latest_answer: Option<(String, String, i64, u64)> = tx
             .query_row(
                 &format!("SELECT a.id, fa.answers_json, fa.created_at, a.server_rev
                  FROM (SELECT id, current_rev, server_rev FROM artifacts WHERE thread_id = ?1 {LIVE_FORM_ORDER}) a
@@ -475,7 +460,7 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         let fa_created_at = fa_created_at_raw.max(0) as u64;
 
         // Verify no `agent_ask_human` command was issued after this answer.
-        let asked_after_answer: bool = conn
+        let asked_after_answer: bool = tx
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM audit
@@ -485,12 +470,10 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
                       AND at > ?2
                  )",
                 params![cand.thread_id, fa_created_at_raw],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
+                |r| r.get(0),
+            )?;
 
-        let payload_raw: Option<String> = conn
+        let payload_raw: Option<String> = tx
             .query_row(
                 "SELECT payload_json
                  FROM artifact_revisions
@@ -540,7 +523,7 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
             None
         };
 
-        let agent_reply = conn
+        let agent_reply: Option<(String, u64)> = tx
             .query_row(
                 "SELECT author, created_at
                  FROM messages
@@ -550,45 +533,22 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        work_items.push(WorkItem {
-            thread_id: cand.thread_id,
-            thread_update,
-            delivery_insert: DeliveryBackfill {
-                artifact_id,
-                server_rev,
-                answered_at: fa_created_at,
-                agent_reply,
-            },
-        });
-    }
-
-    if work_items.is_empty() {
-        return Ok(0);
-    }
-
-    let tx = rusqlite::Transaction::new_unchecked(
-        conn,
-        rusqlite::TransactionBehavior::Immediate,
-    )?;
-    let mut modified = 0usize;
-    for item in work_items {
-        if let Some((next_json, next_phase)) = item.thread_update {
+        if let Some((next_json, next_phase)) = thread_update {
             tx.execute(
                 "UPDATE threads SET state_json = ?1, phase = ?2 WHERE id = ?3",
-                params![next_json, next_phase, item.thread_id],
+                params![next_json, next_phase, cand.thread_id],
             )?;
         }
-        let answer = item.delivery_insert;
         let mut rec = transition_delivery(
             None,
             DeliveryTransitionEvent::HumanSubmitted {
-                thread_id: item.thread_id,
-                artifact_id: answer.artifact_id,
-                server_rev: answer.server_rev,
-                at: answer.answered_at,
+                thread_id: cand.thread_id,
+                artifact_id,
+                server_rev,
+                at: fa_created_at,
             },
         );
-        if let Some((author, at)) = answer.agent_reply {
+        if let Some((author, at)) = agent_reply {
             let handle = crate::forum::ensure_handle_on_conn(&tx, &author, "agent", at)?;
             rec = transition_delivery(
                 rec,
@@ -1331,6 +1291,49 @@ mod tests {
         drop(store);
         let reopened = Store::open(&db_path, postbox_core::Config::default()).unwrap();
         assert_eq!(backfill_answered_forms(&reopened.conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn delivery_init_schema_and_backfill_are_concurrent_safe_under_begin_immediate() {
+        use crate::tests::{assert_in_immediate, trace_migration};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let store = Store::open(&path, postbox_core::Config::default()).unwrap();
+        store.conn.execute_batch("ALTER TABLE form_deliveries DROP COLUMN server_rev").unwrap();
+        seed_legacy_answered_form(&store.conn, "t", "a", "{}", "{}", 500, Some(("worker", 510)));
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let workers = [0, 1].map(|_| scope.spawn(|| {
+                let conn = Connection::open(&path).unwrap();
+                start.wait();
+                let init = trace_migration(&conn, || init_schema(&conn).unwrap());
+                let mut count = 0;
+                let backfill = trace_migration(&conn, || count = backfill_answered_forms(&conn).unwrap());
+                (init, backfill, count)
+            }));
+            workers.map(|w| w.join().unwrap())
+        });
+        assert_eq!(results.iter().map(|r| r.2).sum::<usize>(), 1);
+        for (init, backfill, count) in results {
+            if init.iter().any(|s| s.starts_with("ALTER TABLE FORM_DELIVERIES")) {
+                assert_in_immediate(&init, "ALTER TABLE FORM_DELIVERIES");
+                let start = init.iter().position(|s| s == "BEGIN IMMEDIATE").unwrap();
+                assert_in_immediate(&init[start..], "SELECT EXISTS(SELECT 1 FROM PRAGMA_TABLE_INFO");
+            }
+            if count == 1 {
+                for query in ["SELECT DISTINCT T.ID", "SELECT A.ID, FA.ANSWERS_JSON", "SELECT PAYLOAD_JSON",
+                              "SELECT AUTHOR, CREATED_AT", "UPDATE THREADS", "INSERT INTO FORM_DELIVERIES"] {
+                    assert_in_immediate(&backfill, query);
+                }
+            }
+        }
+        let delivery = store.get_delivery("t").unwrap().unwrap();
+        assert_eq!((delivery.stage, delivery.server_rev), (DeliveryStage::PickedUp, 1));
+        let sql = trace_migration(&store.conn, || {
+            init_schema(&store.conn).unwrap();
+            assert_eq!(backfill_answered_forms(&store.conn).unwrap(), 0);
+        });
+        assert!(!sql.iter().any(|s| s.starts_with("BEGIN")));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::StoreError;
 
@@ -145,46 +145,53 @@ pub(super) fn table_has_column(conn: &Connection, table: &str, column: &str) -> 
     Ok(cols.iter().any(|name| name == column))
 }
 
-/// Old subscriptions have no login token. They stay inert until the human subscribes again.
-fn migrate_push_token_column(conn: &Connection) -> Result<(), StoreError> {
-    if !table_has_column(conn, "push_subscriptions", "token_id")? {
-        conn.execute("ALTER TABLE push_subscriptions ADD COLUMN token_id TEXT", [])?;
+// Another opener can finish the migration between the fast check and the write lock.
+fn migrate_missing_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    sql: &str,
+) -> Result<(), StoreError> {
+    if table_has_column(conn, table, column)? {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// Key of the session that published an artifact. It holds a host and a folder, so it never leaves
-/// the store. Older artifacts have none.
-fn migrate_session_column(conn: &Connection) -> Result<(), StoreError> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !table_has_column(&tx, "artifacts", "session")? {
-        tx.execute("ALTER TABLE artifacts ADD COLUMN session TEXT", [])?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !table_has_column(&tx, table, column)? {
+        tx.execute_batch(sql)?;
     }
     tx.commit()?;
     Ok(())
 }
 
+/// Old subscriptions have no login token. They stay inert until the human subscribes again.
+fn migrate_push_token_column(conn: &Connection) -> Result<(), StoreError> {
+    migrate_missing_column(
+        conn, "push_subscriptions", "token_id",
+        "ALTER TABLE push_subscriptions ADD COLUMN token_id TEXT",
+    )
+}
+
+/// The session key contains a host and a folder, so it never leaves the store.
+fn migrate_session_column(conn: &Connection) -> Result<(), StoreError> {
+    migrate_missing_column(conn, "artifacts", "session", "ALTER TABLE artifacts ADD COLUMN session TEXT")
+}
+
 fn migrate_revisions_private_column(conn: &Connection) -> Result<(), StoreError> {
-    if !table_has_column(conn, "artifact_revisions", "private")? {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             ALTER TABLE artifact_revisions ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
+    migrate_missing_column(
+        conn, "artifact_revisions", "private",
+        "ALTER TABLE artifact_revisions ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
              UPDATE artifact_revisions
                SET private = COALESCE(
                  (SELECT a.private FROM artifacts a WHERE a.id = artifact_revisions.artifact_id),
                  0
-               );
-             COMMIT;",
-        )?;
-    }
-    Ok(())
+               );",
+    )
 }
 
 fn migrate_hunk_reviews_rev_pk(conn: &Connection) -> Result<(), StoreError> {
-    if !table_has_column(conn, "artifact_hunk_reviews", "artifact_rev")? {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE artifact_hunk_reviews_v2 (
+    migrate_missing_column(
+        conn, "artifact_hunk_reviews", "artifact_rev",
+        "CREATE TABLE artifact_hunk_reviews_v2 (
                  artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
                  artifact_rev INTEGER NOT NULL,
                  hunk_id TEXT NOT NULL,
@@ -202,18 +209,14 @@ fn migrate_hunk_reviews_rev_pk(conn: &Connection) -> Result<(), StoreError> {
              FROM artifact_hunk_reviews r
              LEFT JOIN artifacts a ON a.id = r.artifact_id;
              DROP TABLE artifact_hunk_reviews;
-             ALTER TABLE artifact_hunk_reviews_v2 RENAME TO artifact_hunk_reviews;
-             COMMIT;",
-        )?;
-    }
-    Ok(())
+             ALTER TABLE artifact_hunk_reviews_v2 RENAME TO artifact_hunk_reviews;",
+    )
 }
 
 fn migrate_gallery_decisions_rev_pk(conn: &Connection) -> Result<(), StoreError> {
-    if !table_has_column(conn, "artifact_gallery_decisions", "artifact_rev")? {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE artifact_gallery_decisions_v2 (
+    migrate_missing_column(
+        conn, "artifact_gallery_decisions", "artifact_rev",
+        "CREATE TABLE artifact_gallery_decisions_v2 (
                  artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
                  artifact_rev INTEGER NOT NULL,
                  item_id TEXT NOT NULL,
@@ -230,11 +233,8 @@ fn migrate_gallery_decisions_rev_pk(conn: &Connection) -> Result<(), StoreError>
              FROM artifact_gallery_decisions d
              LEFT JOIN artifacts a ON a.id = d.artifact_id;
              DROP TABLE artifact_gallery_decisions;
-             ALTER TABLE artifact_gallery_decisions_v2 RENAME TO artifact_gallery_decisions;
-             COMMIT;",
-        )?;
-    }
-    Ok(())
+             ALTER TABLE artifact_gallery_decisions_v2 RENAME TO artifact_gallery_decisions;",
+    )
 }
 
 /// The empty principal is reserved for the pre-upgrade baseline, not an identity.
@@ -272,18 +272,30 @@ fn migrate_report_reads(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(ARTIFACT_SCHEMA)?;
-    migrate_session_column(conn)?;
-    if !table_has_column(conn, "artifact_form_answers", "feedback")? {
-        conn.execute("ALTER TABLE artifact_form_answers ADD COLUMN feedback TEXT", [])?;
+fn migrate_form_answer_columns(conn: &Connection) -> Result<(), StoreError> {
+    if table_has_column(conn, "artifact_form_answers", "feedback")?
+        && table_has_column(conn, "artifact_form_answers", "unanswered_json")?
+    {
+        return Ok(());
     }
-    if !table_has_column(conn, "artifact_form_answers", "unanswered_json")? {
-        conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !table_has_column(&tx, "artifact_form_answers", "feedback")? {
+        tx.execute("ALTER TABLE artifact_form_answers ADD COLUMN feedback TEXT", [])?;
+    }
+    if !table_has_column(&tx, "artifact_form_answers", "unanswered_json")? {
+        tx.execute(
             "ALTER TABLE artifact_form_answers ADD COLUMN unanswered_json TEXT NOT NULL DEFAULT '[]'",
             [],
         )?;
     }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(ARTIFACT_SCHEMA)?;
+    migrate_session_column(conn)?;
+    migrate_form_answer_columns(conn)?;
     migrate_report_reads(conn)?;
     migrate_push_token_column(conn)?;
     migrate_revisions_private_column(conn)?;
