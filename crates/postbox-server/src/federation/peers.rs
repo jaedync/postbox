@@ -9,6 +9,7 @@ use postbox_core::Principal;
 use serde::Deserialize;
 
 use crate::events::ResponseEventKind;
+use crate::liveness::AskFailureReason;
 use crate::{now_secs, AppState};
 
 use super::auth::CachedAuth;
@@ -1579,7 +1580,7 @@ pub(super) async fn disconnect_peer(
 }
 
 /// `DELETE /api/peers/routes/{peer}` (human-only): remove a durable `RemoteHttp` route from
-/// SQLite and the in-memory registry.
+/// SQLite and the in-memory registry, failing pending asks targeting that address immediately.
 pub(super) async fn remove_remote_route(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
@@ -1588,6 +1589,7 @@ pub(super) async fn remove_remote_route(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let _caller = require_human_with(&state, &headers, cached.as_ref())?;
     let (address, _, _) = parse_peer_identity(Some(&peer), None, None)?;
+    let now = now_secs();
     let removed_db = {
         let mut store = state
             .store
@@ -1597,9 +1599,9 @@ pub(super) async fn remove_remote_route(
             .remove_remote_route(&address)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
-    let removed_mem = {
+    let (removed_mem, failed_asks) = {
         let mut inner = lock_inner(&state)?;
-        if inner
+        let removed = if inner
             .peers
             .get(&address)
             .is_some_and(|rec| rec.transport == PeerTransport::RemoteHttp)
@@ -1608,7 +1610,17 @@ pub(super) async fn remove_remote_route(
             true
         } else {
             false
-        }
+        };
+        let failed = if removed_db || removed {
+            state.liveness.fail_pending_asks_for_target(
+                &address,
+                AskFailureReason::PeerOffline,
+                now,
+            )
+        } else {
+            Vec::new()
+        };
+        (removed, failed)
     };
     if !removed_db && !removed_mem {
         return Err((
@@ -1616,9 +1628,19 @@ pub(super) async fn remove_remote_route(
             format!("no remote route configured for `{address}`"),
         ));
     }
-    state.broadcast_peer_updated(now_secs());
+    for ev in &failed_asks {
+        state.publish_ask_failed(
+            ev.ask_id.clone(),
+            ev.asker.clone(),
+            ev.target.clone(),
+            &ev.reason,
+            now,
+        );
+    }
+    state.broadcast_peer_updated(now);
     Ok(Json(serde_json::json!({
         "removed": true,
         "peer": address,
+        "failed_asks": failed_asks.len(),
     })))
 }

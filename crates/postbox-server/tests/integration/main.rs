@@ -21,6 +21,7 @@ mod library;
 mod liveness_deadlock;
 mod peer_events;
 mod peer_replay;
+mod peer_wait_graph_fixes;
 mod profile_photos;
 mod sec_hub_limits_and_fts;
 mod sec_peer_ownership_isolation;
