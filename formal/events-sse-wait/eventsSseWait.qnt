@@ -1,4 +1,4 @@
-// crates/postbox-server/src/events.rs at c0876ef675e47aac0f921afd29f2a8b78eeba12c.
+// crates/postbox-server/src/events.rs at 9577fbee789d063c4355401bd463ae3f5d9a9135.
 // Section references below use this file unless they name another source.
 module eventsSseWait {
   type Fixture = Stream | Poll | Deadline | Bytes | Ceiling | Filters | Machine | Slots | Grace | Owners | Recorded | Expiry
@@ -11,7 +11,7 @@ module eventsSseWait {
                | Opened | QuotaFull | RegistryFull | Removed | SharedDrop | Pruned | Armed | Completed | Elapsed
                | Detached | Accepted | Rejected | Delivered | Unseen | Exhausted | Observed
 
-  // 28-39, 1288-1297, 1384-1397. The broadcast capacity equals CAP here.
+  // 28-39, 1295-1304, 1391-1404. The broadcast capacity equals CAP here.
   pure val CAP = 2
   pure val MAX_BYTES = 16777216
   pure val HALF = 8388608
@@ -26,8 +26,8 @@ module eventsSseWait {
   // Only the distance to u64::MAX matters in Ceiling. Owners starts with 2047 reserved entries.
   pure val TOP = 6
   pure val OWNER_ROOM = 1
-  pure val REJECT_EXHAUSTION = false
-  pure val REQUIRE_OWNER = false
+  pure val SAFE_SEQUENCE = true
+  pure val REQUIRE_OWNER = true
 
   type Pool = { active: Set[int], total: int, counts: int -> int, refs: int -> int }
   type State = {
@@ -52,7 +52,7 @@ module eventsSseWait {
   }
   action commit(w: State, r: Outcome): bool = record(w, r, [], 0, true)
 
-  // 1263-1338, 1363-1369. Sample expensive byte and owner boundaries less often in random walks.
+  // 1270-1345, 1370-1376. Sample expensive byte and owner boundaries less often in random walks.
   pure def fixtureFor(n: int): Fixture =
     if (n == 0) Bytes else if (n == 1) Owners else if (n == 2) Expiry else if (n < 12) Ceiling
     else if (n < 64) Stream else if (n < 108) Poll else if (n < 124) Deadline
@@ -70,7 +70,7 @@ module eventsSseWait {
     }, result' = Start, emitted' = [], lag' = 0, correct' = true }
   }
 
-  // 1399-1421, 1912-1930. IDs 0,1 share principal and ask. ID 2 is an unfiltered wait.
+  // 1406-1428, 1510-1537, 1957-1961. IDs 0,1 share principal and ask. ID 2 is an unfiltered wait.
   // The single connection fixtures reuse ID 2, except for ask-specific waits (0 and 3).
   pure def principal(i: int): int = if (i <= 2) 0 else if (i == 5) 1 else i - 2
   pure def key(i: int): int = if (i < 2) 0 else if (i == 3) 1 else -1
@@ -81,14 +81,14 @@ module eventsSseWait {
       counts: p.counts.setBy(principal(i), n => n + 1),
       refs: if (k < 0) p.refs else p.refs.setBy(k, n => n + 1) }
   }
-  // 878-913. Drop both guards when the last response or a cancellation ends the request.
+  // 885-920. Drop both guards when the last response or a cancellation ends the request.
   pure def release(p: Pool, i: int): Pool = {
     val k = key(i)
     { active: p.active.exclude(Set(i)), total: p.total - 1,
       counts: p.counts.setBy(principal(i), n => n - 1),
       refs: if (k < 0) p.refs else p.refs.setBy(k, n => n - 1) }
   }
-  // 949-979, 1399-1421, 1912-1930, 2612-2635, 2858-2875. Failed registration drops the slot.
+  // 956-986, 1406-1428, 1510-1537, 1957-1961, 2631-2654, 2877-2894. Failed registration drops the slot.
   action reserve(i: int): bool = {
     val p = s.pool
     val k = key(i)
@@ -106,13 +106,13 @@ module eventsSseWait {
       record(afterOpen, status, [], 0, status == expected),
     }
   }
-  // 878-913, 2934-2938. An SSE drop includes the task observing tx.closed().
+  // 885-920, 2953-2957. An SSE drop includes the task observing tx.closed().
   action remove(i: int): bool = all {
     s.fixture == Slots, s.pool.active.contains(i),
     commit({ ...s, pool: release(s.pool, i) },
       if (key(i) == 0 and s.pool.refs.get(0) > 1) SharedDrop else Removed),
   }
-  // 1422-1434. Counted entries have no age limit. Grace and owner TTLs are separate.
+  // 1429-1441. Counted entries have no age limit. Grace and owner TTLs are separate.
   action prune = all {
     s.fixture == Slots,
     commit({ ...s, pool: { ...s.pool, refs: s.pool.refs } }, Pruned),
@@ -121,12 +121,12 @@ module eventsSseWait {
   pure def flow(f: Fixture): bool = Set(Stream, Poll, Deadline).contains(f)
   pure def connected(w: State): bool = w.phase == Waiting or w.phase == Replaying
   pure def bytes(ids: List[int], sizes: List[int]): int = ids.foldl(0, (n, i) => n + sizes.nth(i - 1))
-  // 774-811. At CAP=2 at most two old entries precede the new publication.
+  // 781-818. At CAP=2 at most two old entries precede the new publication.
   pure def trim(ids: List[int], sizes: List[int]): List[int] =
     if (ids.length() > CAP or bytes(ids, sizes) > MAX_BYTES) ids.tail() else ids
   pure def retain(ids: List[int], sizes: List[int], weight: int): List[int] =
     if (weight > MAX_BYTES) [] else trim(trim(ids, sizes), sizes)
-  // 1766-1771, 1850-1888. Send under inner, including events too large to retain.
+  // 1813-1818, 1899-1933. Send under inner, including events too large to retain.
   // Tokio 1.54.1 sync/broadcast.rs:660-695. rx includes outstanding sends until a receiver poll.
   action publish(hit: bool, weight: int): bool = {
     val id = s.head + 1
@@ -141,10 +141,10 @@ module eventsSseWait {
         due: if (live and hit) s.due.append(id) else s.due }, Sent),
     }
   }
-  // 1294, 1364-1368, 1851-1855, 1874-1884. Saturating next_seq cannot represent MAX+1.
+  // 1301, 1371-1375, 1826-1829, 1919-1929. Refuse MAX before persistence or broadcast.
   action publishLast = all {
     s.fixture == Ceiling, s.issued.length() < 3, s.phase != Closed,
-    if (REJECT_EXHAUSTION and s.head == TOP - 1) commit({ ...s, phase: Closed }, Exhausted)
+    if (SAFE_SEQUENCE and s.head == TOP - 1) commit({ ...s, phase: Closed }, Exhausted)
     else {
       val seq = s.head + 1
       val nextSeq = if (seq == TOP) TOP else seq + 1
@@ -158,7 +158,7 @@ module eventsSseWait {
     val floor = if (w.ring.length() == 0) w.head + 1 else w.ring.head()
     if (floor > c + 1) floor - c - 1 else 0
   }
-  // 1904-1998, 2161-2169, 2616-2635, 2869-2900. Last-Event-ID overrides the URL.
+  // 1949-2014, 2180-2188, 2635-2654, 2888-2919. Last-Event-ID overrides the URL.
   // Modes: absent, zero, at head, ahead, valid header over ahead, invalid header, previous.
   pure def url(m: int, h: int): int =
     if (m == 0 or m == 2) h else if (m == 3 or m == 4) h + 1
@@ -184,7 +184,7 @@ module eventsSseWait {
           and (c > s.head) == (requested > s.head)),
     }
   }
-  // 1111-1150, 2652-2703, 2917-2975. Drain a ready prefix with no intervening writer.
+  // 1118-1157, 2671-2722, 2936-2994. Drain a ready prefix with no intervening writer.
   // Tokio sync/broadcast.rs:1334-1354,1424-1427. Lag replaces rx at the locked snapshot.
   action pump = {
     val behind = s.rx.length() > CAP
@@ -205,12 +205,12 @@ module eventsSseWait {
         out == expected and loss == lost),
     }
   }
-  // 2674-2679, 2794-2808. The 408 response preserves the last consumed cursor and reset flag.
+  // 2693-2698, 2813-2827. The 408 response preserves the last consumed cursor and reset flag.
   action expire = all {
     s.fixture == Deadline, s.phase == Waiting,
     commit({ ...s, phase: TimedOut, pool: release(s.pool, 2) }, Expired),
   }
-  // 878-891, 2612-2614, 2903-2904, 2937. A wait future or SSE body can drop before consumption.
+  // 885-898, 2631-2633, 2922-2923, 2956. A wait future or SSE body can drop before consumption.
   action disconnect = all {
     flow(s.fixture), connected(s),
     commit({ ...s, phase: Closed, pool: release(s.pool, 2), pending: [], rx: [], due: [] }, Dropped),
@@ -224,7 +224,7 @@ module eventsSseWait {
     | Peer => Set(Message, Reroute, Failed).contains(k) or k == Wake
     | _ => false
   }
-  // 188-197, 402-485, 2228-2360. The fixture has legacy addresses a and b, not recorded owners.
+  // 188-197, 402-485, 2247-2379. The fixture has legacy addresses a and b, not recorded owners.
   // The participant owns a. See federation/validation.rs:149-164 for the short name rule.
   pure def permits(r: Role, k: Kind): bool =
     if (Set(Replied, Failed, Message).contains(k)) r == Human or r == Participant else true
@@ -241,7 +241,7 @@ module eventsSseWait {
     }
   }
 
-  // 188-197, 418-421, 1698-1706, 1877-1884. A durable owner for a overrides its short name.
+  // 188-197, 418-421, 1745-1753, 1922-1929. A durable owner for a overrides its short name.
   // The message targets a. The replay must use the immutable owner from publication.
   action recorded(r: Role): bool = all {
     s.fixture == Recorded,
@@ -271,7 +271,7 @@ module eventsSseWait {
     }
   }
 
-  // 1912-1957, 2087-2113, 2674-2679. Timeout arms grace before Drop removes the active key.
+  // 1957-1973, 2103-2132, 2693-2698. Timeout arms grace before Drop removes the active key.
   action watch = all {
     Set(Grace, Expiry).contains(s.fixture), s.phase == Subscribing,
     commit({ ...s, pool: acquire(s.pool, 0), phase: Waiting }, Opened),
@@ -280,24 +280,24 @@ module eventsSseWait {
     Set(Grace, Expiry).contains(s.fixture), s.phase == Waiting,
     commit({ ...s, pool: release(s.pool, 0), grace: true, phase: TimedOut }, Armed),
   }
-  // 1441-1459, 1539-1544; liveness.rs:867-888. The winning watcher-only reply consumes grace.
+  // 1448-1466, 1578-1583; liveness.rs:867-888. The winning watcher-only reply consumes grace.
   action complete = all {
     s.fixture == Grace, s.phase == TimedOut, s.grace,
     commit({ ...s, grace: false, phase: Closed, head: 1 }, Completed),
   }
 
-  // 814-816, 1422-1434, 1441-1459. Advance to the reconnect deadline before pruning.
+  // 821-823, 1429-1441, 1448-1466. Advance to the reconnect deadline before pruning.
   action age = all {
     s.fixture == Expiry, s.phase == TimedOut,
     commit({ ...s, phase: Closed, grace: false }, Elapsed),
   }
 
-  // 1476-1498, 1912-1957. The first cancelled wait leaves its owner until TTL expiry.
+  // 1483-1537, 1957-1973. The owner record remains after cancellation.
   action detach = all {
     s.fixture == Owners, s.owners == Set(),
     commit({ ...s, owners: Set(0), pool: release(acquire(s.pool, 0), 0) }, Detached),
   }
-  // 1487-1497, 1936-1950. No TTL expires between the two waits.
+  // 1502-1505, 1510-1537, 1961. The owner records stay valid between waits.
   action admit = {
     val room = s.owners.size() < OWNER_ROOM
     all {
@@ -307,14 +307,14 @@ module eventsSseWait {
         phase: Waiting, pool: acquire(s.pool, 3) }, Accepted),
     }
   }
-  // 426-454, 1708-1734, 2674-2703. An unrelated responder publishes a watcher-only reply.
+  // 426-454, 1755-1781, 2693-2722. An unrelated responder publishes a watcher-only reply.
   // There are no durable participants. Both delivery paths depend on the owner record.
   action answer = all {
     s.fixture == Owners, s.phase == Waiting,
     if (s.owners.contains(1)) commit({ ...s, phase: Matched, head: 1, cursor: 1, pool: release(s.pool, 3) }, Delivered)
     else commit({ ...s, phase: TimedOut, grace: true, head: 1, cursor: 1, pool: release(s.pool, 3) }, Unseen),
   }
-  // 1363-1382. Read the journal after a finite fixture ends.
+  // 1370-1389. Read the journal after a finite fixture ends.
   action inspect = all {
     (flow(s.fixture) and not(connected(s)) and s.phase != Subscribing)
       or (s.fixture == Bytes and s.head == 4)
@@ -400,8 +400,8 @@ module eventsSseWait {
       s.visible == (if (refused) Set() else s.kindSet.exclude(privateKinds).exclude(states))
   }
 
-  val witnessCeiling = not(s.issued.length() == 3)
-  val witnessFullOwner = not(result == Unseen)
+  val witnessCeiling = not(result == Exhausted and s.issued == [TOP - 1])
+  val witnessFullOwner = not(result == Rejected and s.owners == Set(0))
   val witnessOversize = not(s.fixture == Bytes and s.head == 4 and s.sizes == [HALF, HALF, HALF + 1, MAX_BYTES + 1])
   val witnessOverflow = not(s.fixture == Stream and result == Attached and lag > 0 and s.pending.length() == 2)
   val witnessHeader = not(s.fixture == Stream and result == Attached and s.initial == 2 and s.requested == 0 and s.pending.length() == 2 and s.mode == 4)

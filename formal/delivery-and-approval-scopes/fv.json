@@ -23,7 +23,7 @@
     "withdrawalAfterRestore",
     "sameSecondReask"
   ],
-  "syncCommit": "398fbf88bfd11a7c12b75c25537c96bd10927cfa",
+  "syncCommit": "e73d60061ae0e9272a3e59fa0de58f9ddd26e66b",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
@@ -71,7 +71,7 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "1552-1689: answer transaction"
+      "what": "1599-1736: answer transaction"
     }
   ],
   "checks": [

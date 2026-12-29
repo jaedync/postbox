@@ -751,9 +751,16 @@ struct JournalInner {
 }
 
 impl JournalInner {
+    fn head_seq(&self) -> u64 {
+        // Only a restored MAX head has no representable successor. Zero is never an event ID.
+        self.next_seq.checked_sub(1).unwrap_or(u64::MAX)
+    }
+
     fn missed_after(&self, cursor: u64) -> u64 {
-        let oldest = self.buffer.front().map_or(self.next_seq, |(ev, _)| ev.seq);
-        oldest.saturating_sub(cursor.saturating_add(1))
+        match self.buffer.front() {
+            Some((ev, _)) => ev.seq.saturating_sub(cursor.saturating_add(1)),
+            None => self.head_seq().saturating_sub(cursor),
+        }
     }
 
     fn replay_after(
@@ -1140,7 +1147,7 @@ impl JournalSubscription {
                     let inner = self.inner.lock().expect("event journal mutex poisoned");
                     self.rx = self.rx.resubscribe();
                     self.replayed = inner.replay_after(self.last_seq, &self.filter, usize::MAX);
-                    self.replay_through = inner.next_seq.saturating_sub(1);
+                    self.replay_through = inner.head_seq();
                     let missed = inner.missed_after(self.last_seq);
                     if missed > 0 {
                         self.missed = self.missed.saturating_add(missed);
@@ -1291,7 +1298,7 @@ impl EventJournal {
         // another full window of potentially large payloads in the live queue.
         let tx = JournalBroadcast::channel(cap.min(32));
         let mut inner = JournalInner {
-            next_seq: initial_head_seq.saturating_add(1),
+            next_seq: initial_head_seq.checked_add(1).unwrap_or(0),
             capacity: cap,
             bytes: 0,
             buffer: VecDeque::with_capacity(cap.min(DEFAULT_RING_CAPACITY)),
@@ -1364,7 +1371,7 @@ impl EventJournal {
     pub fn head_seq(&self) -> u64 {
         self.inner
             .lock()
-            .map(|inner| inner.next_seq.saturating_sub(1))
+            .map(|inner| inner.head_seq())
             .unwrap_or(0)
     }
 
@@ -1479,11 +1486,11 @@ impl EventJournal {
         ask_id: &str,
         owner: &str,
         ttl: Duration,
-    ) {
+    ) -> Result<(), SubscribeError> {
+        let mut owners = owners_lock
+            .lock()
+            .map_err(|_| SubscribeError::AskWatcherCapacityExceeded)?;
         let now = std::time::Instant::now();
-        let Ok(mut owners) = owners_lock.lock() else {
-            return;
-        };
         if owners.len() >= MAX_ASK_WATCHER_GRACE {
             owners.retain(|_, (until, _)| *until > now);
         }
@@ -1494,7 +1501,39 @@ impl EventJournal {
             }
         } else if owners.len() < MAX_ASK_WATCHER_GRACE {
             owners.insert(ask_id.to_string(), (now + ttl, owner.to_string()));
+        } else {
+            return Err(SubscribeError::AskWatcherCapacityExceeded);
         }
+        Ok(())
+    }
+
+    fn register_ask_watcher(&self, ask_id: &str, owner: Option<&str>) -> Result<(), SubscribeError> {
+        let mut map = self
+            .ask_watchers
+            .lock()
+            .map_err(|_| SubscribeError::AskWatcherCapacityExceeded)?;
+        let max_watchers = self.max_ask_watchers.load(std::sync::atomic::Ordering::Relaxed);
+        if !map.contains_key(ask_id) && map.len() >= max_watchers {
+            map.retain(|_, entry| entry.count > 0);
+            if map.len() >= max_watchers {
+                return Err(SubscribeError::AskWatcherCapacityExceeded);
+            }
+        }
+        // A reply must not see the watcher before its owner. Check both limits before
+        // changing the count, so a failed admission needs no rollback.
+        if let Some(owner) = owner {
+            Self::claim_or_refresh_watcher_owner(
+                &self.ask_watcher_owners,
+                ask_id,
+                owner,
+                ASK_WATCHER_OWNER_TTL,
+            )?;
+        }
+        let entry = map
+            .entry(ask_id.to_owned())
+            .or_insert(AskWatcherEntry { count: 0 });
+        entry.count = entry.count.saturating_add(1);
+        Ok(())
     }
 
     /// Look up `(asker, target, recorded_owners)` from a buffered `AskFailed` event for `ask_id`, if present.
@@ -1545,8 +1584,16 @@ impl EventJournal {
 
     /// Assign the next monotonic `seq`, persist the counter durably when configured,
     /// store in the bounded ring buffer, and broadcast atomically.
+    /// On exhaustion, return the unpublished input with `seq == 0`. Use [`Self::try_publish`]
+    /// when the caller needs to distinguish refusal from a published event.
     pub fn publish(&self, event: ResponseEventKind, at: u64) -> SequencedEvent {
         self.publish_recorded(event, at, None)
+    }
+
+    /// Return `None` if the next ID has no representable successor.
+    pub fn try_publish(&self, event: ResponseEventKind, at: u64) -> Option<SequencedEvent> {
+        let published = self.publish(event, at);
+        (published.seq != 0).then_some(published)
     }
 
     /// Execute `f` and persist all emitted journal events in ONE `BEGIN IMMEDIATE` WAL
@@ -1769,6 +1816,17 @@ impl EventJournal {
             .publish_gate
             .lock()
             .expect("event journal publish mutex poisoned");
+        // The publish gate keeps this reservation stable through the write and broadcast.
+        // A persisted SQLite head fits in i64, so only the local counter can reach MAX.
+        let next_seq = self
+            .inner
+            .lock()
+            .expect("event journal mutex poisoned")
+            .next_seq;
+        if next_seq == 0 || next_seq == u64::MAX {
+            tracing::error!("event sequence exhausted; publication refused");
+            return SequencedEvent { seq: 0, at, event };
+        }
         let serialize_event = |sequenced: &SequencedEvent, owners: &PeerEventOwners| -> String {
             if owners.is_empty() {
                 serde_json::to_string(sequenced).expect("journal event is JSON")
@@ -1798,12 +1856,7 @@ impl EventJournal {
                     // Re-read the persisted head inside BEGIN IMMEDIATE so stale in-memory
                     // `next_seq` recovers monotonically across concurrent hubs (D2).
                     let persisted_head = tx_store.get_event_seq()?;
-                    let seq = self
-                        .inner
-                        .lock()
-                        .expect("event journal mutex poisoned")
-                        .next_seq
-                        .max(persisted_head.saturating_add(1));
+                    let seq = next_seq.max(persisted_head.saturating_add(1));
                     let sequenced = Arc::new(SequencedEvent {
                         seq,
                         at,
@@ -1830,11 +1883,7 @@ impl EventJournal {
             match tx_res {
                 Ok(ok) => ok,
                 Err(err) => {
-                    let seq = self
-                        .inner
-                        .lock()
-                        .expect("event journal mutex poisoned")
-                        .next_seq;
+                    let seq = next_seq;
                     tracing::error!(seq, error = %err, "failed to persist journal event");
                     let sequenced = Arc::new(SequencedEvent { seq, at, event });
                     let json = serialize_event(sequenced.as_ref(), &owners);
@@ -1848,11 +1897,7 @@ impl EventJournal {
                 }
             }
         } else {
-            let seq = self
-                .inner
-                .lock()
-                .expect("event journal mutex poisoned")
-                .next_seq;
+            let seq = next_seq;
             if let JournalStorage::Counter(p) = &self.storage
                 && let Err(err) = p.persist_seq(seq, at)
             {
@@ -1913,40 +1958,11 @@ impl EventJournal {
         // A reply that observes a watcher must also have a live receiver.
         let ask_guard = if let SubscriptionTarget::Ask { ref ask_id } = filter.target {
             let now = std::time::Instant::now();
-            let max_watchers = self
-                .max_ask_watchers
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if let Ok(mut map) = self.ask_watchers.lock() {
-                if !map.contains_key(ask_id) && map.len() >= max_watchers {
-                    map.retain(|_, entry| entry.count > 0);
-                }
-                if let Some(entry) = map.get_mut(ask_id) {
-                    entry.count = entry.count.saturating_add(1);
-                } else if map.len() < max_watchers {
-                    map.insert(ask_id.clone(), AskWatcherEntry { count: 1 });
-                } else {
-                    return Err(SubscribeError::AskWatcherCapacityExceeded);
-                }
-            }
+            self.register_ask_watcher(ask_id, filter.watcher_principal.as_deref())?;
             if let Ok(mut grace) = self.ask_watcher_grace.lock()
                 && grace.len() >= MAX_ASK_WATCHER_GRACE / 2
             {
                 grace.retain(|_, until| *until > now);
-            }
-            if let Ok(mut owners) = self.ask_watcher_owners.lock()
-                && owners.len() >= MAX_ASK_WATCHER_GRACE / 2
-            {
-                owners.retain(|_, (until, _)| *until > now);
-            }
-            // H2: Claim watcher ownership immediately at subscribe time (never overwriting an
-            // unexpired foreign owner) so concurrent streams cannot hijack watcher-only asks.
-            if let Some(ref owner) = filter.watcher_principal {
-                Self::claim_or_refresh_watcher_owner(
-                    &self.ask_watcher_owners,
-                    ask_id,
-                    owner,
-                    ASK_WATCHER_OWNER_TTL,
-                );
             }
             Some(AskWatcherGuard {
                 ask_id: ask_id.clone(),
@@ -1959,7 +1975,7 @@ impl EventJournal {
             None
         };
 
-        let head = inner.next_seq.saturating_sub(1);
+        let head = inner.head_seq();
         let through = inner.buffer.front().map_or(head, |(ev, _)| ev.seq.saturating_sub(1));
         let capacity = inner.capacity.min(limit);
         let cursor = since.unwrap_or(head);
@@ -2039,7 +2055,7 @@ impl EventJournal {
 
         let (head, through, cursor_reset, missed, mut replayed) = {
             let inner = self.inner.lock().expect("event journal mutex poisoned");
-            let head = inner.next_seq.saturating_sub(1);
+            let head = inner.head_seq();
             let through = inner
                 .buffer
                 .front()
@@ -2086,6 +2102,17 @@ impl EventJournal {
 impl JournalSubscription {
     fn arm_ask_watcher_grace(&self) {
         if let Some(ref guard) = self._ask_guard {
+            if let Some(ref owner) = guard.owner_principal
+                && let Err(err) = EventJournal::claim_or_refresh_watcher_owner(
+                    &guard.owners,
+                    &guard.ask_id,
+                    owner,
+                    ASK_WATCHER_OWNER_TTL,
+                )
+            {
+                tracing::warn!(?err, "cannot reserve an owner for watcher grace");
+                return;
+            }
             let now = std::time::Instant::now();
             if let Ok(mut grace) = guard.grace.lock() {
                 if grace.len() >= MAX_ASK_WATCHER_GRACE {
@@ -2101,14 +2128,6 @@ impl JournalSubscription {
                     grace.remove(&oldest_key);
                 }
                 grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
-            }
-            if let Some(ref owner) = guard.owner_principal {
-                EventJournal::claim_or_refresh_watcher_owner(
-                    &guard.owners,
-                    &guard.ask_id,
-                    owner,
-                    ASK_WATCHER_OWNER_TTL,
-                );
             }
         }
     }
@@ -3342,6 +3361,32 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_journal_at_sync_preserves_restored_head_and_counter() {
+        for head in [u64::MAX, u64::MAX - 1] {
+            let persister = Arc::new(RecordingPersister {
+                writes: Mutex::new(Vec::new()),
+            });
+            let journal = EventJournal::with_persistence(2, head, Some(persister.clone()));
+            assert_eq!(journal.head_seq(), head);
+            let mut live = journal.subscribe(SubscriptionTarget::All, None);
+            assert_eq!(live.last_seq(), head);
+            let event = ResponseEventKind::AskReplied {
+                ask_id: "q".into(),
+                from: "worker".into(),
+                from_handle: None,
+                from_label: None,
+                reply: "ok".into(),
+            };
+            assert_eq!(journal.publish(event, 1).seq, 0);
+            assert!(persister.writes.lock().unwrap().is_empty());
+            assert!(matches!(live.rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+            let batch = journal.replay_batch(SubscriptionTarget::All, Some(0), 2).unwrap();
+            assert_eq!((batch.last_seq, batch.missed), (head, head));
+            assert!(batch.events.is_empty());
+        }
+    }
+
+    #[test]
     fn journal_resumes_from_initial_head_seq_and_persists_monotonically() {
         let persister = Arc::new(RecordingPersister {
             writes: Mutex::new(Vec::new()),
@@ -3763,7 +3808,8 @@ mod tests {
             ask_id,
             "principal-attacker",
             Duration::from_secs(600),
-        );
+        )
+        .unwrap();
         assert_eq!(
             journal.active_ask_watcher_owner(ask_id).as_deref(),
             Some(owner)

@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "398fbf88bfd11a7c12b75c25537c96bd10927cfa",
+  "syncCommit": "e73d60061ae0e9272a3e59fa0de58f9ddd26e66b",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:402-458), check_target_access (:2228-2360), replay_handler (:2365-2508), evaluate_stream_lease (:2513-2533), wait_handler (:2582-2810), sse_events_handler (:2828-3025)"
+      "what": "JournalFilter::allows_visibility (:402-458), check_target_access (:2247-2379), replay_handler (:2384-2527), evaluate_stream_lease (:2532-2552), wait_handler (:2601-2829), sse_events_handler (:2847-3044)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2321 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2340 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",

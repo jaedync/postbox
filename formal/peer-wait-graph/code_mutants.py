@@ -58,7 +58,7 @@ REPLAY_MUTANTS = (
     ("overwrite-immediate-failure", LIVE, ((470, "inner.asks.contains_key(&ask_id)", "false"),)),
     ("late-stale", TYPES, ((277, ">=", ">"),)),
     ("non-sticky-disconnect", TYPES, ((272, "PeerStatus::Offline", "PeerStatus::Online"),)),
-    ("drop-reply-event", EVENTS, ((1232, "Some(event)", "None"),)),
+    ("drop-reply-event", EVENTS, ((1239, "Some(event)", "None"),)),
     ("drop-failure-event", LIVE, ((939, "self.event_journal.publish(", "let _ = ("),)),
 )
 

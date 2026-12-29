@@ -38,7 +38,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
    See `password_auth.rs:716-732,864-907` and `auth_settings.rs:289-321,452-475`.
 6. **Live streams (D1).** Open SSE streams and `/api/wait` requests subscribe to the token generation watch channel and re-verify the token right after journal subscription.
    Token revocation, password rotation and token expiry close the stream before another event is sent.
-   See `federation/state.rs:24-110,385-388` and `events.rs:2513-2810,2828-3025`.
+   See `federation/state.rs:24-110,385-388` and `events.rs:2532-2829,2847-3044`.
 
 ## Scope and bounds
 
@@ -55,7 +55,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
   See `artifact_files/policy.rs:45-53`, `artifact_files/serve.rs:463` and `viewer_assets.rs:61-73`.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
 - A replay in the model is a successful page. If the hub cannot read the reply history, it answers 503 without events and without a cursor.
-  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:1002-1011` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
+  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:1009-1018` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
   See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [delivery model](../delivery-and-approval-scopes/) covers consent withdrawal.
 

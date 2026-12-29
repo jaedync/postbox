@@ -1,4 +1,4 @@
-//! Conformance at c0876ef. The router uses the production reducers, guards and broadcasts.
+//! Replay Quint traces through the production router, reducers, guards and broadcasts.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::sync::Arc;
@@ -132,26 +132,42 @@ fn reply_kind(id: &str) -> Kind {
 
 #[test]
 fn sequence_exhaustion_at_sync() {
-    let journal = EventJournal::with_persistence(CAP, u64::MAX - 1, None);
-    let first = journal.publish(reply_kind("q"), 1);
-    let second = journal.publish(reply_kind("r"), 2);
-    same!(first.seq, u64::MAX);
-    same!((second.seq, journal.head_seq()), (u64::MAX, u64::MAX - 1));
+    let journal = EventJournal::with_persistence(CAP, u64::MAX - 2, None);
+    let mut live = journal.subscribe(Target::All, None);
+    let last = journal.publish(reply_kind("q"), 1);
+    same!(last.seq, u64::MAX - 1);
+    same!(
+        live.next_event().now_or_never().flatten(),
+        Some(last.clone())
+    );
+    for at in 2..=3 {
+        same!(journal.try_publish(reply_kind("r"), at), None);
+        same!(journal.head_seq(), last.seq);
+        same!(live.next_item().now_or_never(), None);
+    }
+    let mut replay = journal.subscribe(Target::All, Some(last.seq - 1));
+    same!(replay.next_event().now_or_never().flatten(), Some(last));
+    same!(replay.next_item().now_or_never(), None);
 }
 
 #[tokio::test]
 async fn full_owner_table_at_sync() {
     let h = Hub::new(None);
     tokio::task::unconstrained(async { h.fill_owners(MAX_ACTIVE_ASK_WATCHERS) }).await;
-    let wait = h.pending(AGENT, "/api/wait?ask_id=r&timeout_ms=250");
-    same!(h.journal().has_ask_watcher("r"), true);
-    h.reply("r").await;
+    for uri in ["/api/wait?ask_id=r", "/api/events?ask_id=r"] {
+        refused(&h, AGENT, uri, "ask_watcher_limit_exceeded").await;
+        same!(h.journal().active_ask_watcher_count(), 0);
+        same!(h.journal().has_ask_watcher_or_grace("r"), false);
+        same!(h.journal().subscriber_count(), 0);
+    }
+    capacity(&h, [0, AGENT, 2], [0; 3]);
+
+    // A reconnect can use the existing owner slot even when the table is full.
+    let wait = h.pending(AGENT, "/api/wait?ask_id=old0");
+    h.reply("old0").await;
+    let body = json_body(wait.await, 200).await;
+    same!(body["event"]["seq"], 1);
     same!(h.journal().head_seq(), 1);
-    let response = json_body(wait.await, 408).await;
-    same!(
-        response,
-        json!({"matched":false,"timeout":true,"last_seq":1})
-    );
     same!(h.journal().active_ask_watcher_count(), 0);
 }
 
@@ -773,16 +789,21 @@ async fn reserve(h: &Hub, slots: &mut BTreeMap<u64, Wait>, st: &Step<'_>) {
             "RegistryFull" => "ask_watcher_limit_exceeded",
             _ => panic!("unexpected admission result"),
         };
-        let r = h
-            .get(actor, uri, None)
-            .now_or_never()
-            .expect("MISMATCH: accepted excess wait");
-        same!(
-            r.headers().get("retry-after").map(|v| v.to_str().unwrap()),
-            Some("5")
-        );
-        same!(json_body(r, 429).await["code"], reason);
+        refused(h, actor, uri, reason).await;
     }
+}
+
+async fn refused(h: &Hub, actor: usize, uri: &str, reason: &str) {
+    let r = h
+        .get(actor, uri, None)
+        .now_or_never()
+        .expect("MISMATCH: accepted excess wait");
+    same!(r.status().as_u16(), 429);
+    same!(
+        r.headers().get("retry-after").map(|v| v.to_str().unwrap()),
+        Some("5")
+    );
+    same!(json_body(r, 429).await["code"], reason);
 }
 
 fn check_pool(h: &Hub, s: &Value, mirror: bool) {
@@ -883,7 +904,7 @@ impl Run {
                 );
             }
             "age" => {
-                // events.rs:814-816 uses std::time::Instant, independent of Tokio's virtual clock.
+                // events.rs:821-823 uses std::time::Instant, independent of Tokio's virtual clock.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 tokio::time::sleep_until(deadline).await;
                 h.journal().prune_expired_ask_watchers();
@@ -891,26 +912,25 @@ impl Run {
             "complete" => h.reply("q").await,
             "detach" => drop(h.pending(0, "/api/wait?ask_id=q")),
             "admit" => {
-                let ms = if list(&st.s["owners"]["#set"]).contains(&1) {
-                    30000
-                } else {
-                    500
-                };
-                self.watcher =
-                    Some(h.pending(AGENT, &format!("/api/wait?ask_id=r&timeout_ms={ms}")));
+                let uri = "/api/wait?ask_id=r";
+                match st.result {
+                    "Rejected" => refused(h, AGENT, uri, "ask_watcher_limit_exceeded").await,
+                    "Accepted" => self.watcher = Some(h.pending(AGENT, uri)),
+                    other => panic!("bad admission result {other}"),
+                }
             }
             "answer" => {
+                same!(st.result, "Delivered");
                 h.journal().publish(reply_kind("r"), 1);
-                let response = self.watcher.take().unwrap().await;
-                let ok = st.result == "Delivered";
-                let body = json_body(response, if ok { 200 } else { 408 }).await;
-                same!(body["matched"], ok);
-                let cursor = num(&st.s["cursor"]);
-                if ok {
-                    same!(body["event"]["seq"], cursor);
-                } else {
-                    same!(body["last_seq"], cursor);
-                }
+                let response = self
+                    .watcher
+                    .take()
+                    .unwrap()
+                    .now_or_never()
+                    .expect("MISMATCH: the wait missed the owner's reply");
+                let body = json_body(response, 200).await;
+                same!(body["matched"], true);
+                same!(body["event"]["seq"], num(&st.s["cursor"]));
             }
             _ => panic!("bad watcher action"),
         }
@@ -941,8 +961,16 @@ impl Run {
                 }
             }
             "publishLast" => {
-                let id = h.journal().publish(reply_kind("q"), 1).seq;
-                same!(id, u64::MAX - (6 - list(&st.s["issued"]).last().unwrap()));
+                let id = h.journal().try_publish(reply_kind("q"), 1).map(|ev| ev.seq);
+                let expected = match st.result {
+                    "Sent" => Some(u64::MAX - (6 - list(&st.s["issued"]).last().unwrap())),
+                    "Exhausted" => {
+                        same!(st.s["issued"], st.old["issued"]);
+                        None
+                    }
+                    other => panic!("bad publication result {other}"),
+                };
+                same!(id, expected);
             }
             "attach" => self.connection = attach(h, st).await,
             "pump" => pump(h, &mut self.connection, st).await,
@@ -1013,8 +1041,8 @@ fn witness(name: &str, st: &Step<'_>) -> bool {
     let total = num(&s["pool"]["total"]);
     let half = (MAX_REPLAY_BYTES / 2) as u64;
     match name.strip_prefix("witness").unwrap() {
-        "Ceiling" => list(&s["issued"]) == [5, 6, 6],
-        "FullOwner" => r == "Unseen",
+        "Ceiling" => r == "Exhausted" && list(&s["issued"]) == [5],
+        "FullOwner" => r == "Rejected" && list(&s["owners"]["#set"]) == [0],
         "OwnerSuccess" => r == "Delivered",
         "Oversize" => list(&s["sizes"]) == [half, half, half + 1, 2 * half + 1],
         "Overflow" => {

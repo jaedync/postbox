@@ -84,7 +84,7 @@ The model uses eleven separate fixtures. TLC explores all enabled orders inside 
 - Rust visits a `HashMap` during a sweep. Replay sorts simultaneous failures by ID. Those fixtures cannot overflow the FIFO.
 - The engine drops its lock before sending (`liveness.rs:586-590,649-653,723-727,805-809`). Replay checks each receiver for `Empty`, the resolution, and `Closed`.
 - Tokio 1.54.1 consumes the sender once (`sync/oneshot.rs:622-647,871-884,1171-1207`). HTTP asks with `wait: false` drop the receiver (`federation/relay.rs:924-931`).
-- The in-process router uses SQLite. Replay checks buffered terminal events from the previous cursor (`events.rs:1111-1120,1205-1258,1895-1900,1960-1998`).
+- The in-process router uses SQLite. Replay checks buffered terminal events from the previous cursor (`events.rs:1118-1127,1212-1265,1940-1945,1976-2014`).
 - A loopback HTTP sink holds inbound replies. Replay checks concurrent rejection, HTTP 503 retries, refusal completion, and success (`federation/relay.rs:1108-1206,1283-1324`).
 
 Other operations assume stable routes during dispatch and uninterrupted sweeps. The model excludes other thread interleavings, process failures, capacity pressure, and network delays.
