@@ -483,17 +483,20 @@ impl AppState {
                 name,
                 machine,
                 cwd,
-            } => self.federation.register_rpc_peer(
-                &self.store,
-                federation::RpcRegisterInput {
-                    event_seq: self.event_journal.head_seq(),
-                    raw_name: name,
-                    raw_machine: machine,
-                    cwd,
-                    owner_principal_id: None,
-                    now: now_secs(),
-                },
-            ),
+            } => {
+                let _ownership_gate = self.federation.lock_ownership().await;
+                self.federation.register_rpc_peer(
+                    &self.store,
+                    federation::RpcRegisterInput {
+                        event_seq: self.event_journal.head_seq(),
+                        raw_name: name,
+                        raw_machine: machine,
+                        cwd,
+                        owner_principal_id: None,
+                        now: now_secs(),
+                    },
+                )
+            }
             RpcRequest::ListPeers => RpcResponse::Ok {
                 event_seq: None,
                 message_id: None,
@@ -1495,6 +1498,7 @@ async fn rpc_http(
         cwd,
     } = req
     {
+        let _ownership_gate = state.federation.lock_ownership().await;
         let (_qualified, short_name, valid_machine, owner_id) =
             federation::FederationState::authorize_rpc_register(
                 &state,

@@ -314,7 +314,9 @@ impl FederationInner {
 
 /// Shared state for device-code auth, SSE tickets, and cross-machine federation.
 /// Durable tokens live exclusively in SQLite (`Store`).
+/// Lock order: `peer_ownership_gate -> inbox_gate -> sessions(history) -> inner / store / liveness`.
 pub struct FederationState {
+    pub(crate) peer_ownership_gate: tokio::sync::Mutex<()>,
     pub(super) inner: Mutex<FederationInner>,
     pub(super) sessions: Mutex<super::history::Tracker>,
     event_tickets: Arc<Mutex<HashMap<String, EventTicketRecord>>>,
@@ -331,12 +333,19 @@ impl Default for FederationState {
 impl FederationState {
     pub fn new() -> Self {
         Self {
+            peer_ownership_gate: tokio::sync::Mutex::new(()),
             inner: Mutex::new(FederationInner::new()),
             sessions: Mutex::default(),
             event_tickets: Arc::new(Mutex::new(HashMap::new())),
             allow_local_federation: AtomicBool::new(false),
             token_cache: Arc::new(TokenAuthCache::new()),
         }
+    }
+
+    /// Acquire the outer async gate serializing peer ownership and route mutations across SQLite
+    /// and `FederationInner`.
+    pub(crate) async fn lock_ownership(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.peer_ownership_gate.lock().await
     }
 
     /// Hydrate durable `RemoteHttp` routes loaded from SQLite at hub startup.

@@ -21,9 +21,10 @@
     "stageAcrossSwitch",
     "pickupAcrossSwitch",
     "withdrawalAfterRestore",
-    "sameSecondReask"
+    "sameSecondReask",
+    "revisionClearsApproval"
   ],
-  "syncCommit": "c3a440ca218d4b13c71541f04d62e236a0eddff3",
+  "syncCommit": "00dca9756f105b8401fa2bb7f82ec9641d210ca7",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
@@ -35,7 +36,7 @@
     },
     {
       "path": "crates/postbox-store/src/artifacts/publish.rs",
-      "what": "191-313,315-409,443-583,718-752: creation order, revisions and synchronization"
+      "what": "191-313,315-457,497-637,771-805: creation order, revisions, approval invalidation and synchronization"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -47,7 +48,7 @@
     },
     {
       "path": "crates/postbox-core/src/machine.rs",
-      "what": "303-486: claim, ask, approval, answer, withdrawal and handoff"
+      "what": "321-511: claim, ask, approval, answer, withdrawal, revision clear and handoff"
     },
     {
       "path": "crates/postbox-artifacts/src/form.rs",
@@ -55,11 +56,11 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "41-113,281-465,810-1074: publication, form decisions and HTTP receipts"
+      "what": "41-113,281-468,813-1077: publication, form decisions and HTTP receipts"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "749-779,1034-1224: status mapping and claim pickup"
+      "what": "752-782,1037-1227: status mapping and claim pickup"
     },
     {
       "path": "crates/postbox-server/src/trash_api.rs",
@@ -77,7 +78,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Check all 20 safety invariants on the synchronized store and server.",
+      "why": "Check all 21 safety invariants on the synchronized store and server.",
       "expect": "pass"
     },
     {
@@ -323,17 +324,17 @@
       }
     },
     {
-      "name": "mutant-other-revision",
+      "name": "mutant-revision-keeps-approval",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:924 compares only the artifact ID",
+      "mirrors": "artifacts/publish.rs:596 omits clear_thread_approval_on_tx on new artifact revisions",
       "replace": [
         {
-          "from": "g.id == id and g.rev == w.forms.get(id).rev",
-          "to": "g.id == id"
+          "from": "pure val CLEAR_APPROVAL_ON_REVISION = true",
+          "to": "pure val CLEAR_APPROVAL_ON_REVISION = false"
         }
       ],
       "expect": {
-        "violates": "unrelatedConsentStable"
+        "violates": "revisionClearsApproval"
       }
     },
     {
@@ -638,7 +639,7 @@
       "witnessWithdrawal",
       "witnessReask",
       "witnessSuperseded",
-      "witnessNewRevision",
+      "witnessRevisionClearsApproval",
       "witnessOtherForm",
       "witnessOlderWithdrawal",
       "witnessStamp",

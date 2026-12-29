@@ -441,6 +441,9 @@ async fn publish_with_auth(
     }
     if matches!(effective, Principal::Agent { .. }) {
         state.broadcast_peer_activity_for(res.artifact.thread_id.clone(), activity_handle, at);
+        if had_artifact_id && let Some(tid) = &res.artifact.thread_id {
+            notify_thread_changed(state, tid.clone(), at);
+        }
     } else if (had_artifact_id || had_thread_id) && let Some(tid) = &res.artifact.thread_id {
         notify_thread_changed(state, tid.clone(), at);
     } else if had_artifact_id {

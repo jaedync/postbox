@@ -79,6 +79,28 @@ pub enum ClaimPeerOutcome {
     OwnedByOther { owner_principal_id: String },
 }
 
+/// Closed outcome of releasing durable peer-address ownership in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleasePeerOutcome {
+    Released {
+        address: String,
+        previous_owner: String,
+    },
+    NotOwned {
+        address: String,
+    },
+}
+
+/// Closed outcome of transferring durable peer-address ownership in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferPeerOutcome {
+    Transferred {
+        address: String,
+        previous_owner: Option<String>,
+        new_owner: String,
+    },
+}
+
 /// Closed visibility scope for [`Store::query_activity_with_visibility`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityVisibility<'a> {
@@ -1055,6 +1077,97 @@ impl Store {
         };
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// Atomically remove durable ownership of `address` (including any legacy spaced rows)
+    /// inside `BEGIN IMMEDIATE`. Historical `peer_traffic` owner stamps remain untouched.
+    pub fn release_peer_ownership(&mut self, address: &str) -> Result<ReleasePeerOutcome, StoreError> {
+        let addr = normalize_peer_lookup_key(address);
+        if addr.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "peer address must not be empty".into(),
+            ));
+        }
+        let tx = self.begin_write()?;
+        let match_sql = format!(
+            "SELECT address, owner_principal_id
+             FROM peer_ownership
+             WHERE address = ?1 OR {SQL_NORMALIZED_PEER_ADDRESS} = ?1
+             ORDER BY (address = ?1) DESC, claimed_at ASC, address ASC"
+        );
+        let matches: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&match_sql)?;
+            stmt.query_map(params![addr], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let Some((_, previous_owner)) = matches.first().cloned() else {
+            tx.commit()?;
+            return Ok(ReleasePeerOutcome::NotOwned { address: addr });
+        };
+        for (matched_addr, _) in &matches {
+            tx.execute(
+                "DELETE FROM peer_ownership WHERE address = ?1",
+                params![matched_addr],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ReleasePeerOutcome::Released {
+            address: addr,
+            previous_owner,
+        })
+    }
+
+    /// Atomically transfer (or assign) durable ownership of `address` to `new_owner_principal_id`
+    /// inside `BEGIN IMMEDIATE`. Historical `peer_traffic` owner stamps remain untouched.
+    pub fn transfer_peer_ownership(
+        &mut self,
+        address: &str,
+        new_owner_principal_id: &str,
+        now: u64,
+    ) -> Result<TransferPeerOutcome, StoreError> {
+        let addr = normalize_peer_lookup_key(address);
+        let new_owner = new_owner_principal_id.trim();
+        if addr.is_empty() || new_owner.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "peer address and new owner principal must not be empty".into(),
+            ));
+        }
+        let tx = self.begin_write()?;
+        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let match_sql = format!(
+            "SELECT address, owner_principal_id
+             FROM peer_ownership
+             WHERE address = ?1 OR {SQL_NORMALIZED_PEER_ADDRESS} = ?1
+             ORDER BY (address = ?1) DESC, claimed_at ASC, address ASC"
+        );
+        let matches: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&match_sql)?;
+            stmt.query_map(params![addr], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let previous_owner = matches.first().map(|(_, owner)| owner.clone());
+        for (matched_addr, _) in &matches {
+            if matched_addr != &addr {
+                tx.execute(
+                    "DELETE FROM peer_ownership WHERE address = ?1",
+                    params![matched_addr],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(address) DO UPDATE SET
+               owner_principal_id = excluded.owner_principal_id,
+               claimed_at = excluded.claimed_at",
+            params![addr, new_owner, now_i64],
+        )?;
+        tx.commit()?;
+        Ok(TransferPeerOutcome::Transferred {
+            address: addr,
+            previous_owner,
+            new_owner: new_owner.to_string(),
+        })
     }
 
     /// Forwarded traffic has an activity record but no local journal entry.
@@ -2145,5 +2258,90 @@ mod tests {
             "PB-AUD-03: qualified principal must not match unqualified NULL-owner row: {:?}",
             leaked_q.items
         );
+    }
+
+    #[test]
+    fn release_and_transfer_peer_ownership_deduplicate_and_preserve_traffic_owners() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        // Seed a legacy spaced row and a recorded traffic row for agent-1.
+        store
+            .conn
+            .execute(
+                "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+                 VALUES('dev @ host-a', 'agent-1', 10)",
+                [],
+            )
+            .unwrap();
+        store
+            .record_activity(NewActivity {
+                kind: ActivityKind::Send,
+                correlation_id: Some("c1".into()),
+                from_peer: "dev@host-a".into(),
+                from_handle: "dev".into(),
+                to_peer: Some("other@host-a".into()),
+                to_handle: Some("other".into()),
+                thread_id: None,
+                thread_title: None,
+                body: "agent-1 private".into(),
+                status: ActivityStatus::Sent,
+                latency_ms: None,
+                created_at: 11,
+            })
+            .unwrap();
+
+        // Transfer deduplicates spaced address and updates owner atomically.
+        let xfer = store
+            .transfer_peer_ownership("dev@host-a", "agent-2", 20)
+            .unwrap();
+        assert_eq!(
+            xfer,
+            TransferPeerOutcome::Transferred {
+                address: "dev@host-a".into(),
+                previous_owner: Some("agent-1".into()),
+                new_owner: "agent-2".into(),
+            }
+        );
+        assert_eq!(
+            store.lookup_peer_owner("dev@host-a").unwrap().as_deref(),
+            Some("agent-2")
+        );
+
+        // Historical traffic remains stamped to agent-1, invisible to agent-2.
+        let feed_a2 = store
+            .query_activity_with_visibility(
+                ActivityFilter::default(),
+                ActivityVisibility::Agent {
+                    principal_id: "agent-2",
+                },
+            )
+            .unwrap();
+        assert!(feed_a2.items.is_empty());
+
+        // Release removes ownership and returns NotOwned on retry.
+        let rel = store.release_peer_ownership("dev @ host-a").unwrap();
+        assert_eq!(
+            rel,
+            ReleasePeerOutcome::Released {
+                address: "dev@host-a".into(),
+                previous_owner: "agent-2".into(),
+            }
+        );
+        assert_eq!(store.lookup_peer_owner("dev@host-a").unwrap(), None);
+        assert_eq!(
+            store.release_peer_ownership("dev@host-a").unwrap(),
+            ReleasePeerOutcome::NotOwned {
+                address: "dev@host-a".into(),
+            }
+        );
+
+        // Empty inputs rejected.
+        assert!(matches!(
+            store.release_peer_ownership("  "),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.transfer_peer_ownership("dev@host-a", "  ", 30),
+            Err(StoreError::InvalidInput(_))
+        ));
     }
 }

@@ -46,7 +46,7 @@ MUTANTS = (
     ("timeout-status", FED / "relay.rs", 998, "GATEWAY_TIMEOUT", "BAD_GATEWAY"),
     ("cycle-status", FED / "relay.rs", 807, "CONFLICT", "BAD_REQUEST"),
     ("offline-status", FED / "relay.rs", 1000, "SERVICE_UNAVAILABLE", "NOT_FOUND"),
-    ("orphan-wait", FED / "peers.rs", 1616, "&address,", "\"other\","),
+    ("orphan-wait", FED / "peers.rs", 1768, "&address,", "\"other\","),
     ("stale-finish", FED / "relay.rs", 1173, "inner.pending_remote_replies.remove(&input.correlation_id);", "if let Some(route) = inner.pending_remote_replies.remove(&input.correlation_id) { inner.peers.remove(&route.reply_to_peer); }"),
     ("wrong-send-id", FED / "relay.rs", 511, "correlation_id.clone()", "\"other\".into()"),
     ("wrong-ask-id", FED / "relay.rs", 834, "correlation_id.clone()", "\"other\".into()"),

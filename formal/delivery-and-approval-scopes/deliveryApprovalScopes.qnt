@@ -11,6 +11,7 @@ module deliveryApprovalScopes {
   pure val KEEP_BOTH = true // Each form keeps a receipt. The thread row mirrors the live form.
   pure val REVOKE_HIDDEN = true // F2: include a hidden parent in the withdrawal transaction
   pure val GUARD_TIES = true // F3: preserve pending on ambiguous legacy timestamps
+  pure val CLEAR_APPROVAL_ON_REVISION = true // D3: clear prior human approval on any new artifact revision
 
   type Life = Absent | Active | Trashed
   type Phase = WaitingAgent | Working | Inbox
@@ -35,18 +36,18 @@ module deliveryApprovalScopes {
   pure val NONE = { id: 0, server: 0, stage: WaitingHuman, delivered: 0, picked: 0 }
   pure val CLOSED = { phase: WaitingAgent, pending: false, approved: false, floor: -1, id: 0, rev: 0 }
   // Independent edge monitors. They never enable operations or supply a database value.
-  type Probe = Plain | Reopened | Superseded | NewVersion | OtherForm | HiddenOlder | Switched | Unbound | Omission | Stamped | OlderEdit | HiddenRevoke | RestoredRevoke
+  type Probe = Plain | Reopened | Superseded | RevisionCleared | OtherForm | HiddenOlder | Switched | Unbound | Omission | Stamped | OlderEdit | HiddenRevoke | RestoredRevoke
   type Checks = {
     probe: Probe, aimed: Target,
     fresh: bool, superseded: bool, trash: bool, opened: bool, scope: bool, consent: bool,
     closure: bool, withdrawal: bool, otherVersion: bool, rejected: bool, target: bool,
-    advance: bool, pickup: bool, migration: bool, repeat: bool
+    advance: bool, pickup: bool, migration: bool, repeat: bool, revisionCleared: bool
   }
   pure val OK = {
     probe: Plain, aimed: Current,
     fresh: true, superseded: true, trash: true, opened: true, scope: true, consent: true,
     closure: true, withdrawal: true, otherVersion: true, rejected: true, target: true,
-    advance: true, pickup: true, migration: true, repeat: true
+    advance: true, pickup: true, migration: true, repeat: true, revisionCleared: true
   }
   var s: World
   var result: Result
@@ -118,18 +119,23 @@ module deliveryApprovalScopes {
       superseded: top or (w.row == old.row and v == load(old)) }
   }
 
-  // artifacts/publish.rs:191-313,315-409,443-583. Server artifacts_api.rs:281-463.
+  // artifacts/publish.rs:191-313,315-456,496-636. Server artifacts_api.rs:281-468.
   action publish(id: int): bool = {
     val f = s.forms.get(id)
     val newForm = f.life == Absent
     val saved = { life: Active, rev: f.rev + 1, server: if (newForm) 0 else f.server + 1, first: 0 }
-    val w = sync({ ...s, forms: s.forms.set(id, saved) }, id)
+    val cleared = CLEAR_APPROVAL_ON_REVISION and not(newForm) and not(s.gate.pending) and s.gate.approved
+    val g = if (cleared) { ...s.gate, approved: false, id: 0, rev: 0 } else s.gate
+    val w = sync({ ...s, forms: s.forms.set(id, saved), gate: g }, id)
     val edits = editChecks(s, w, id, WaitingHuman)
+    val revCheck = newForm or not(w.gate.approved)
+    val probe = if (cleared) RevisionCleared
+                else if (not(newForm) and id != live(w)) OlderEdit else Plain
     all {
       s.thread == Active, f.life != Trashed, f.rev < MAX_REV,
       id == 1 or (s.fixture != Archive and s.forms.get(1).life != Absent),
       commit(w, if (newForm) Published else Revised,
-        { ...edits, probe: if (not(newForm) and id != live(w)) OlderEdit else Plain }, false),
+        { ...edits, revisionCleared: revCheck, probe: probe }, false),
     }
   }
 
@@ -239,7 +245,6 @@ module deliveryApprovalScopes {
       else if (s.gate.pending and view.id != id and not(beforeAsk.contains(id))) Superseded
       else if (s.gate.pending and view.id == id and beforeAsk.contains(id)) Reopened
       else if (s.gate.approved and a == No and s.gate.id != id and f.rev == s.gate.rev) OtherForm
-      else if (s.gate.approved and a == No and s.gate.id == id and not(same)) NewVersion
       else if (d == Withdrawn and view.id != id) HiddenOlder
       else if (d == Approved and f.rev == 2) Stamped else Plain
     val tests = { ...editChecks(s, w, id, Sent), probe: probe,
@@ -406,6 +411,8 @@ module deliveryApprovalScopes {
   val pickupAcrossSwitch = peak.get(view.id).picked == 0 or view == peak.get(view.id)
   val withdrawalAfterRestore = s.thread == Trashed or not(owesRevoke)
   val sameSecondReask = s.request != SameSecond or s.gate.pending
+  val revisionClearsApproval = check.revisionCleared and
+    (not(s.gate.approved) or s.gate.rev == s.forms.get(s.gate.id).rev)
 
   // Negated reachability goals. Rust checks the last edge of each named walk.
   val witnessRevise = result != Revised
@@ -418,7 +425,7 @@ module deliveryApprovalScopes {
   val witnessWithdrawal = result != Withdrawn
   val witnessReask = not(check.probe == Reopened and s.asks == 2)
   val witnessSuperseded = check.probe != Superseded
-  val witnessNewRevision = check.probe != NewVersion
+  val witnessRevisionClearsApproval = check.probe != RevisionCleared
   val witnessOtherForm = check.probe != OtherForm
   val witnessOlderWithdrawal = check.probe != HiddenOlder
   val witnessStamp = check.probe != Stamped

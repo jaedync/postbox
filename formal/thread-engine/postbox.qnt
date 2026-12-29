@@ -36,7 +36,7 @@ module postbox {
   // proposed record with the old one, before the single atomic assignment.
   type Event = Ordinary | Posted | Claim | Settle | Answered(Answer) | Expired | Woke
              | Downgraded | Asked | Extended | Reclaimed | AnsweredUnderLease
-             | Approved | PlainAnswer | Revoked
+             | Approved | PlainAnswer | Revoked | RevisionCleared
   var observation: Event
   var bad_claim: bool
   var changed_others_lease: bool
@@ -123,6 +123,7 @@ module postbox {
       | Approved => Ordinary
       | PlainAnswer => if (rec.phase == Inbox) PlainAnswer else Ordinary
       | Revoked => if (rec.phase == Settled) Revoked else Ordinary
+      | RevisionCleared => RevisionCleared
       | Settle => Ordinary
       | _ => event
     },
@@ -138,9 +139,9 @@ module postbox {
       rec.approved_by != after.approved_by and after.approved_by == "human" and
         (actor != Human or not(rec.approval_pending) or not(event == Approved or event == Answered(Accept))),
       rec.approved_by == "human" and after.approved_by != "human" and
-        not(event == Asked or event == Revoked or event == Answered(Decline)),
+        not(event == Asked or event == Revoked or event == RevisionCleared or event == Answered(Decline)),
       event == Approved and (after.approved_by != "human" or after.phase != Settled),
-      (event == PlainAnswer or event == Revoked) and
+      (event == PlainAnswer or event == Revoked or event == RevisionCleared) and
         after != { ...rec, approval_pending: false, approved_by: "" },
       event == Asked and (after.phase != Inbox or not(after.approval_pending)),
     },
@@ -241,7 +242,7 @@ module postbox {
     update({ ...humanClose(rec), approved_by: "human" }, Human, Approved),
   }
 
-  // HumanAnswer:408-415 and HumanRevoke:416-422 change only the gate, never the current lease.
+  // HumanAnswer:426-433, HumanRevoke:434-440, and ClearApproval:441-446 change only the gate, never the current lease.
   action humanAnswer: bool = all {
     rec.approval_pending,
     update({ ...rec, approval_pending: false, approved_by: "" }, Human, PlainAnswer),
@@ -249,6 +250,10 @@ module postbox {
   action humanRevoke: bool = all {
     not(rec.approval_pending) and rec.approved_by == "human",
     update({ ...rec, approved_by: "" }, Human, Revoked),
+  }
+  action clearApproval(actor: Actor): bool = all {
+    not(rec.approval_pending) and rec.approved_by == "human",
+    update({ ...rec, approved_by: "" }, actor, RevisionCleared),
   }
 
   // HumanHandoff:423-436.
@@ -320,6 +325,8 @@ module postbox {
     humanApprove,
     humanAnswer,
     humanRevoke,
+    nondet author = AUTHORS.oneOf()
+    clearApproval(author),
     nondet t = TARGETS.oneOf()
     humanHandoff(t),
     humanSnooze,
@@ -373,6 +380,7 @@ module postbox {
   val witnessHopCapReached = observation != Downgraded
   val witnessPlainAnswer = observation != PlainAnswer
   val witnessRevoked = observation != Revoked
+  val witnessRevisionCleared = observation != RevisionCleared
   val witnessReasked = observation != Asked
   val witnessAccepted = observation != Answered(Accept)
   val witnessDeclined = observation != Answered(Decline)

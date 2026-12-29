@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use postbox_artifacts::{ArtifactError, ArtifactKind};
-use postbox_core::{Principal, Target, ThreadState};
+use postbox_core::{apply, Command, Config, Principal, Target, ThreadRecord, ThreadState};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -408,6 +408,57 @@ fn write_artifact_rows(
     Ok(())
 }
 
+/// Clear any prior human approval stamp on `thread_id` (even when the parent thread is trashed)
+/// through `postbox_core::apply(Command::ClearApproval)` inside the publish transaction.
+fn clear_thread_approval_on_tx(
+    tx: &Transaction<'_>,
+    cfg: Config,
+    thread_id: &str,
+    principal: &Principal,
+    now: u64,
+) -> Result<bool, ArtifactStoreError> {
+    let row: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT state_json, trashed_at IS NOT NULL FROM threads WHERE id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((raw, trashed)) = row else {
+        return Ok(false);
+    };
+    let current: ThreadRecord = serde_json::from_str(&raw)?;
+    if current.approval.pending || current.approval.approved_by.is_none() {
+        return Ok(false);
+    }
+    let outcome = apply(&current, &Command::ClearApproval, cfg)
+        .map_err(|e| ArtifactStoreError::Artifact(ArtifactError::Validation(e.to_string())))?;
+    let next_json = serde_json::to_string(&outcome.next)?;
+    let next_phase = crate::phase_label(&outcome.next.state);
+    let next_due = crate::next_due_at(&outcome.next.state);
+    let now_i64 = now.min(i64::MAX as u64) as i64;
+    tx.execute(
+        "UPDATE threads SET state_json = ?1, phase = ?2, next_due_at = ?3,
+             updated_at = CASE WHEN ?4 THEN updated_at ELSE ?5 END
+         WHERE id = ?6",
+        params![next_json, next_phase, next_due, trashed, now_i64, thread_id],
+    )?;
+    let detail = serde_json::to_string(&Command::ClearApproval)?;
+    let actor_id = match principal {
+        Principal::Human { id } | Principal::Agent { id } => id.as_str(),
+        Principal::Public => "public",
+    };
+    tx.execute(
+        "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,?3,?4,'command',?5)",
+        params![now_i64, thread_id, principal.via_label(), actor_id, detail],
+    )?;
+    tx.execute(
+        "UPDATE approval_scopes SET approved_artifact_id = NULL, approved_artifact_rev = NULL WHERE thread_id = ?1",
+        params![thread_id],
+    )?;
+    Ok(true)
+}
+
 fn map_artifact_fts5_err(err: rusqlite::Error) -> ArtifactStoreError {
     if crate::is_fts5_query_error(&err) {
         ArtifactError::Validation("invalid search query".into()).into()
@@ -541,6 +592,8 @@ impl Store {
         )?;
         if target.next_rev == 1 {
             tx.execute("UPDATE artifacts SET session = ?2 WHERE id = ?1", params![target.artifact_id, session])?;
+        } else if let Some(ref tid) = target.thread_id {
+            clear_thread_approval_on_tx(&tx, self.cfg, tid, principal, now)?;
         }
         insert_files(&tx, &target.artifact_id, target.next_rev, &bundle.files, now)?;
         tx.commit()?;
