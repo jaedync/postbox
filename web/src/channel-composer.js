@@ -1,6 +1,6 @@
 // The box at the bottom of a conversation. It always says which agent gets the text, before the reader sends it.
 
-import { recipientFor } from './channel-model.js';
+import { onlyNames, recipientFor } from './channel-model.js';
 import { ART, button, face } from './channel-parts.js';
 import { openMenu } from './overlay.js';
 import { el, icon } from './viewers.js';
@@ -29,18 +29,18 @@ export function matchingAgents(agents, query, near = () => false) {
 
 export function recipientText(to) {
   switch (to.tag) {
-    case 'Agent': return { lead: 'Goes to', name: to.handle };
+    case 'Agent': return { lead: 'To', name: to.handle };
     case 'Away': return { lead: 'Not listening:', name: to.handle };
-    default: return { lead: 'Wakes nobody', name: null };
+    default: return { lead: to.why === 'none' ? 'No agent gets this' : 'To nobody', name: null };
   }
 }
 
 /**
- * `context()` gives { agents, thread, lead, near }. `drafts` keeps the text and the choice for each conversation,
- * so a switch of channel loses nothing.
+ * `context()` gives { agents, thread, lead, home, near }. `drafts` keeps the text, the choice and an unfinished post for
+ * each conversation, so a switch of channel loses nothing.
  */
 export function createComposer({ id, placeholder, drafts, context, send, onError }) {
-  const draft = drafts.get(id) ?? { text: '', chosen: null };
+  const draft = drafts.get(id) ?? { text: '', chosen: null, thread: null };
   drafts.set(id, draft);
   let state = 'Editing';
   let names = { items: [], at: 0, start: 0 };
@@ -60,6 +60,7 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   const recipient = () => recipientFor({ text: input.value, chosen: draft.chosen, ...context() });
 
   function grow() {
+    if (!input.offsetParent) return; // A box out of view has no height to measure.
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, MAX_ROWS_PX) + 'px';
   }
@@ -68,16 +69,16 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
     const to = recipient();
     const { lead, name } = recipientText(to);
     target.replaceChildren(...[to.tag === 'Agent' ? face({ handle: to.handle, via: 'agent' }, 18) : icon(...ART.bell), el('span', 'goes-lead', lead), name ? el('strong', null, name) : null].filter(Boolean));
-    target.dataset.to = to.tag;
+    target.dataset.to = to.why === 'none' ? 'None' : to.tag;
     target.title = to.tag === 'Agent' ? `${to.handle}: ${to.why}` : to.tag === 'Away' ? 'It can read the post later. Choose an agent that listens to get an answer now.' : 'The post stays in the channel. Name an agent with @ to wake it.';
-    submit.disabled = state === 'Sending' || !input.value.trim();
+    submit.disabled = state === 'Sending' || onlyNames(input.value);
     node.classList.toggle('is-sending', state === 'Sending');
   }
 
   function chooseTarget() {
     const { agents, near } = context();
     const items = matchingAgents(agents.filter((agent) => agent.listening), '', near).map((agent) => ({ label: agent.handle, note: agent.state === 'Working' ? 'works' : '', checked: recipient().handle === agent.handle, icon: face(agent, 22), run: () => choose(agent.handle) }));
-    openMenu(target, [items, [{ label: 'Wake nobody', icon: icon(...ART.bell), checked: recipient().tag === 'Nobody', run: () => choose('nobody') }]], { label: 'Who gets this', align: 'start' });
+    openMenu(target, [items, [{ label: 'Nobody', icon: icon(...ART.bell), checked: recipient().tag === 'Nobody', run: () => choose('nobody') }]], { label: 'Who gets this', align: 'start' });
   }
 
   function choose(handle) {
@@ -133,12 +134,12 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   async function run() {
     const text = input.value.trim();
     const next = transitionComposer(state, 'send');
-    if (next === state || !text) return;
+    if (next === state || onlyNames(text)) return;
     const to = recipient();
     state = next;
     sync();
     try {
-      await send(text, to);
+      await send(text, to, draft);
       state = transitionComposer(state, 'sent');
       if (input.value.trim() === text) input.value = '';
       draft.chosen = null;
@@ -172,6 +173,9 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
     }
     return undefined;
   });
+  // On a phone the pane hides this box, and the text can change while it is out of view.
+  let width = 0;
+  new ResizeObserver(([entry]) => { if (entry.contentRect.width !== width) { width = entry.contentRect.width; grow(); } }).observe(node);
   sync();
   return {
     id, node, sync, grow,

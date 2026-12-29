@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { matchingAgents, nameAtCaret, recipientText, transitionComposer } from '../src/channel-composer.js';
-import { partsOf, transitionLink } from '../src/channel-data.js';
+import { createChannelData, partsOf, sendPost, transitionLink } from '../src/channel-data.js';
 
 test('a press during a send does nothing, and a failed send goes back to the text', () => {
   assert.equal(transitionComposer('Editing', 'send'), 'Sending');
@@ -23,8 +23,60 @@ test('agents of this channel that listen come first', () => {
 });
 
 test('the composer says who gets the text', () => {
-  assert.deepEqual(recipientText({ tag: 'Agent', handle: 'builder' }), { lead: 'Goes to', name: 'builder' });
-  assert.deepEqual(recipientText({ tag: 'Nobody' }), { lead: 'Wakes nobody', name: null });
+  assert.deepEqual(recipientText({ tag: 'Agent', handle: 'builder' }), { lead: 'To', name: 'builder' });
+  assert.deepEqual(recipientText({ tag: 'Nobody', why: 'chosen' }), { lead: 'To nobody', name: null });
+  assert.deepEqual(recipientText({ tag: 'Nobody', why: 'none' }), { lead: 'No agent gets this', name: null });
+});
+
+test('a second try of a post goes on with the same thread, and new words take a new one', async () => {
+  const calls = [];
+  let made = 0;
+  let fail = true;
+  const api = {
+    createThread: async ({ title }) => { calls.push('create ' + title); return { id: 't' + ++made }; },
+    placeThread: async (id, channel) => { calls.push('place ' + id + ' ' + channel); },
+    trashThread: async (id) => { calls.push('trash ' + id); },
+  };
+  const deliver = async (id) => { calls.push('post ' + id); if (fail) throw new Error('409'); };
+  const draft = {};
+  await assert.rejects(sendPost(api, draft, { title: 'one', channel: 'infra', deliver }));
+  assert.equal(draft.thread.id, 't1');
+  await assert.rejects(sendPost(api, draft, { title: 'one', channel: 'infra', deliver }));
+  assert.deepEqual(calls, ['create one', 'place t1 infra', 'post t1', 'post t1']);
+  fail = false;
+  assert.equal(await sendPost(api, draft, { title: 'two', channel: 'infra', deliver }), 't2');
+  assert.deepEqual(calls.slice(4), ['trash t1', 'create two', 'place t2 infra', 'post t2']);
+  assert.equal(draft.thread, null);
+  calls.length = 0;
+  await sendPost(api, draft, { title: 'three', channel: 'general', deliver });
+  assert.deepEqual(calls, ['create three', 'post t3'], 'general holds the threads without a place');
+});
+
+test('a file that did not load loads again, and the page never takes the failure for the file', async () => {
+  let tries = 0;
+  const raw = { artifact: { id: 'a', title: 'A', current_rev: 1, kind: 'markdown' }, revision: { rev: 1, kind: 'markdown', body: 'Text' } };
+  const api = { getArtifact: async () => { tries += 1; if (tries < 3) throw Object.assign(new Error('down'), { status: 503 }); return raw; } };
+  let changed = () => {};
+  const store = createChannelData(api, { onChange: () => changed(), onError: () => {}, retryMs: 2 });
+  const thread = { id: 't', artifact_id: 'a', artifact_rev: 1, artifact_server_rev: 1 };
+  assert.equal(store.file(thread).value, null);
+  await new Promise((resolve) => { changed = () => { if (store.file(thread).value) resolve(); }; });
+  assert.equal(tries, 3);
+  assert.equal(store.file(thread).error, null);
+});
+
+test('the lists load again when the event stream starts, so an event before it is not lost', async () => {
+  let live = null;
+  let lists = 0;
+  const api = { getMe: async () => ({ handle: 'owner' }), listThreads: async () => { lists += 1; return []; }, listChannels: async () => ({ channels: [], placements: {}, work: [], views: [] }), listPeers: async () => [], getActivity: async () => ({ items: [] }),
+    subscribeEvents: (on) => { live = on.onLive; return () => {}; } };
+  const store = createChannelData(api, { onChange: () => {}, onError: () => {} });
+  await store.start();
+  assert.equal(lists, 1);
+  live({}, {});
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(lists, 2);
+  assert.equal(store.get().link, 'Live');
 });
 
 test('an event reloads only the parts that it can change, and an unknown one reloads all', () => {

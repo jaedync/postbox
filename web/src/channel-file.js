@@ -43,9 +43,11 @@ export function createFilePane(ctx, api) {
 
   return {
     close,
+    /** A page, a picture or a model has its own full screen. A document or a form takes the whole window. */
     full() {
       if (stage) stage.stage.enter();
-      else ctx.ui.full = document.getElementById('shell').toggleAttribute('data-full');
+      else ctx.ui.full = !ctx.ui.full;
+      ctx.redraw();
     },
     draw(host, thread) {
       const { value: artifact, error } = ctx.store.file(thread);

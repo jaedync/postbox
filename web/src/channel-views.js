@@ -2,7 +2,7 @@
 // (channels.js) owns the state and gives it here as `ctx`.
 
 import { stripMarkdownPreview } from './agents-view.js';
-import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, lastWordOf, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadRows } from './channel-model.js';
+import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, lastWordOf, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadOfAgent, threadRows } from './channel-model.js';
 import {
   ART, button, face, iconButton, kindOf, liveLine, nameOf, postSig, reconcile, renderDay, renderNew, renderPost, renderProgress, renderReply, renderTalk, stepsBar, stepsText, textBody, wakeText,
 } from './channel-parts.js';
@@ -52,15 +52,21 @@ export function sideRows(ctx, { detail = false } = {}) {
 
 export const levelOf = (ctx, thread) => attentionOf(thread, ctx.viewer, seenAtOf(channelOf(thread, ctx.data.directory), ctx.data.directory));
 
+/** The posts of a channel, oldest first. A post that the hub took only in part is still in its box, not here. */
+export function postsOf(ctx, name) {
+  const unsent = new Set([...ctx.ui.drafts.values()].map((draft) => draft.thread?.id).filter(Boolean));
+  return ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name && !unsent.has(thread.id)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+}
+
 export function flowRows(ctx, name, { limit, firstNew }) {
-  const all = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+  const all = postsOf(ctx, name);
   const threads = all.slice(-limit);
   const from = all.length > threads.length ? threads[0].created_at : 0;
   const talk = talkOf(ctx.data.talk, ctx.homes, name).filter((item) => item.at >= from);
   const rows = channelTimeline({ threads, talk, firstNew }).map((row, at, list) => {
     if (row.type === 'day') return { ...row, sig: dayLabel(row.at, ctx.now()), build: () => renderDay(dayLabel(row.at, ctx.now())) };
     if (row.type === 'new') return { ...row, sig: '', build: renderNew };
-    if (row.type === 'talk') return { ...row, sig: String(row.items.length), build: () => renderTalk(ctx, row) };
+    if (row.type === 'talk') return { ...row, sig: row.items.length + ':' + Boolean(row.items.at(-1).reply), build: () => renderTalk(ctx, row) };
     const before = list[at - 1];
     const unread = levelOf(ctx, row.thread) === ATTENTION.news && replyCount(row.thread) > 0 && row.thread.unread_for_human;
     const options = { unread, compact: false, after: before?.type };
@@ -108,18 +114,21 @@ const section = (key, title, extra = null) => ({ key: 'h-' + key, sig: title + (
 /** All that needs the reader, from every channel, and one line that says how the agents do. */
 export function youRows(ctx) {
   const waits = ctx.threads.filter((thread) => isRequest(thread)).sort((a, b) => b.created_at - a.created_at);
+  const options = { showChannel: true, short: ctx.phone() && waits.length > 1 }; // One question can fill a phone, and then the next one is out of sight.
   const news = ctx.threads.filter((thread) => !isRequest(thread) && replyCount(thread) > 0 && [ATTENTION.news, ATTENTION.needs].includes(levelOf(ctx, thread))).sort((a, b) => b.updated_at - a.updated_at);
   const later = ctx.threads.filter((thread) => thread.record?.state?.phase === 'snoozed').sort((a, b) => a.record.state.wake_at - b.record.state.wake_at);
   const working = ctx.agents.filter((agent) => agent.state === 'Working');
   const silent = ctx.agents.filter((agent) => agent.state === 'Silent');
   const brief = waits.length > 0;
-  const rows = [{ key: 'now', sig: JSON.stringify([brief, ...working.concat(silent).map((agent) => (brief ? agent.handle : [agent.handle, agent.note, agent.steps, minutes(ctx, agent.since)]))]), build: () => nowCard(ctx, working, silent, brief) }];
-  if (waits.length) rows.push(section('waits', 'Waits for your answer', String(waits.length)));
-  rows.push(...waits.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, 'you'), build: () => renderPost(ctx, thread, { showChannel: true }) })));
-  if (news.length) rows.push(section('news', 'New replies to you'));
+  const now = { key: 'now', sig: JSON.stringify([brief, ...working.concat(silent).map((agent) => (brief ? agent.handle : [agent.handle, agent.note, agent.steps, minutes(ctx, agent.since)]))]), build: () => nowCard(ctx, working, silent, brief) };
+  const rows = brief ? [] : [now];
+  if (waits.length) rows.push(section('waits', 'Questions for you', String(waits.length)));
+  rows.push(...waits.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, options), build: () => renderPost(ctx, thread, options) })));
+  if (news.length) rows.push(section('news', 'New replies'));
   rows.push(...news.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, 'row'), build: () => threadRow(ctx, thread) })));
   if (later.length) rows.push(section('later', 'Reminders'));
   rows.push(...later.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, 'later'), build: () => threadRow(ctx, thread, { note: wakeText(thread.record.state.wake_at, ctx.now()) }) })));
+  if (brief) rows.push(now);
   if (!waits.length && !news.length) rows.splice(1, 0, { key: 'clear', sig: '', build: () => el('div', 'empty', el('h2', null, 'Nothing waits for you'), el('p', null, 'New posts are in the channels with a bold name.')) });
   return rows;
 }
@@ -135,10 +144,13 @@ function nowCard(ctx, working, silent, brief) {
   return card;
 }
 
+/** One agent: a tap opens the thread that it works on, and the button starts a message to it. */
 function agentLine(ctx, agent) {
-  return button('agent-row', `Write to ${agent.handle}`, () => ctx.act.address(agent), face(agent, 32), el('span', 'agent-text',
+  const thread = threadOfAgent(agent.handle, ctx.threads);
+  const open = button('agent-open', thread ? `Open ${thread.title}, the thread of ${agent.handle}` : `Message ${agent.handle}`, () => (thread ? ctx.act.showThread(thread) : ctx.act.address(agent)), face(agent, 32), el('span', 'agent-text',
     el('span', 'agent-head', el('strong', null, agent.handle), agent.channel && ctx.view.place.name !== agent.channel ? el('span', 'post-place', '#' + agent.channel) : null, agentTime(ctx, agent)),
     agent.note || agent.steps ? el('span', 'agent-note', el('span', null, agent.note ?? ''), agent.steps ? stepsBar(agent.steps) : null, agent.steps ? el('span', 'live-steps', stepsText(agent.steps)) : null) : null));
+  return el('div', 'agent-row', open, agent.listening ? iconButton('Message ' + agent.handle, ART.reply, () => ctx.act.address(agent), 'agent-message') : null);
 }
 
 function agentTime(ctx, agent) {
@@ -152,7 +164,7 @@ export function agentListRows(ctx, agents) {
   return groups.flatMap(([state, title]) => {
     const some = agents.filter((agent) => agent.state === state);
     if (!some.length) return [];
-    return [section(state, title, String(some.length)), ...some.map((agent) => ({ key: 'a-' + agent.handle, sig: JSON.stringify([agent.note, agent.steps, agent.state, minutes(ctx, agent.since ?? 0), minutes(ctx, agent.signAt ?? 0), agent.listening, agent.channel, ctx.view.place.name]), build: () => agentLine(ctx, agent) }))];
+    return [section(state, title, String(some.length)), ...some.map((agent) => ({ key: 'a-' + agent.handle, sig: JSON.stringify([agent.note, agent.steps, agent.state, minutes(ctx, agent.since ?? 0), minutes(ctx, agent.signAt ?? 0), agent.listening, agent.channel, ctx.view.place.name, threadOfAgent(agent.handle, ctx.threads)?.id]), build: () => agentLine(ctx, agent) }))];
   });
 }
 
@@ -160,9 +172,9 @@ export function agentListRows(ctx, agents) {
 
 export function repliesRows(ctx, thread) {
   const { value: messages, sig, error } = ctx.store.messages(thread);
-  const { post, rows: files } = threadFiles(thread, messages, ctx.store.files(thread));
+  const { post, rows: files } = threadFiles(thread, messages, ctx.store.files(thread).value);
   const rows = [{ key: 'root', sig: postSig(ctx, post, 'pane'), build: () => renderPost(ctx, post, { inPane: true }) }];
-  if (error) return [...rows, { key: 'error', sig: '', build: () => el('p', 'pane-note', 'The replies did not load. Close the thread and open it again.') }];
+  if (error && !messages) return [...rows, { key: 'error', sig: '', build: () => el('p', 'pane-note', 'The replies did not load. The page tries again.') }];
   const replies = repliesOf(thread, messages ?? []);
   const count = replyCount(thread, messages);
   if (replies.length || files.length) rows.push({ key: 'line', sig: String(count), build: () => el('div', 'reply-line', el('span', null, count === 1 ? '1 reply' : count ? count + ' replies' : files.length ? 'Files' : 'Work')) });
@@ -194,7 +206,7 @@ export function talkRows(ctx, id) {
   const name = ctx.view.place.name;
   const { rows } = flowRows(ctx, name, { limit: Infinity, firstNew: null });
   const row = rows.find((entry) => entry.type === 'talk' && entry.items.some((item) => item.id === id));
-  if (!row) return [{ key: 'gone', sig: '', build: () => el('p', 'pane-note', 'This talk is no longer in the record of the hub.') }];
+  if (!row) return [{ key: 'gone', sig: '', build: () => el('p', 'pane-note', 'These messages are gone.') }];
   return row.items.map((item) => ({ key: item.id, sig: JSON.stringify([item.status, Boolean(item.reply), ctx.ui.expanded.has(item.id)]), build: () => {
     const node = el('article', 'post is-reply', el('div', 'post-gutter', face({ handle: item.from_handle, via: 'agent' }, 32)),
       el('div', 'post-main', el('header', 'post-head', el('span', 'post-name', item.from_handle), el('span', 'post-place', 'to ' + item.to_handle), el('span', 'post-time', dayLabel(item.at, ctx.now()) === 'Today' ? minutes(ctx, item.at) : dayLabel(item.at, ctx.now()))),

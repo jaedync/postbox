@@ -66,8 +66,14 @@ async function hub(t) {
       peer, run,
       work: (note, done, total, channel) => run('PUT', '/api/me/work', { state: 'working', note, channel, done, total }),
       say: (id, body, kind = 'message') => run('POST', `/api/threads/${id}/messages`, { kind, body }),
-      async ask(title, channel) {
-        const made = await run('POST', '/api/artifacts', { title, kind: 'form', create_thread: true, initial_phase: 'inbox', payload: { fields: [{ id: 'go', type: 'choice', label: 'Go ahead?', required: true, options: ['Yes', 'No'] }] } });
+      async post(title, body, channel) {
+        const made = await run('POST', '/api/threads', { title, slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-') });
+        await run('PUT', `/api/threads/${made.id}/channel`, { channel });
+        await run('POST', `/api/threads/${made.id}/messages`, { kind: 'message', body });
+        return made.id;
+      },
+      async ask(title, channel, fields = [{ id: 'go', type: 'choice', label: 'Go ahead?', required: true, options: ['Yes', 'No'] }], thread = null) {
+        const made = await run('POST', '/api/artifacts', { title, kind: 'form', ...(thread ? { thread_id: thread } : { create_thread: true, initial_phase: 'inbox' }), payload: { fields } });
         const id = made.thread_id ?? made.artifact?.thread_id;
         await run('PUT', `/api/threads/${id}/channel`, { channel });
         return { id, artifact: made.id ?? made.artifact?.id };
@@ -75,6 +81,15 @@ async function hub(t) {
     };
   }
   return { origin, password, agent, person: (method, path, body) => call(method, path, body, human) };
+}
+
+async function assertSoon(check, message) {
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.fail(message);
 }
 
 async function open(t, h, profile) {
@@ -156,3 +171,98 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     assert.deepEqual(faults, []);
   });
 }
+
+test('iPhone 15: new content takes no focus, no place and no mark from the reader', async (t) => {
+  const h = await hub(t);
+  const builder = await h.agent('builder');
+  await h.person('POST', '/api/channels', { name: 'infra', purpose: '' });
+  const first = await builder.ask('Name the job', 'infra', [{ id: 'name', type: 'text', label: 'What is its name?', required: true }]);
+  const names = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf', 'Hotel'];
+  for (const name of names) await builder.post('Report ' + name, 'Line of a report.\n\n'.repeat(4), 'infra');
+  const { page, faults } = await open(t, h, 'iPhone 15');
+  await page.goto(h.origin + '/channels#/c/infra');
+  await page.getByText('Report Hotel').waitFor();
+
+  // A question out of view has a way to it, and the way goes when the question is in view.
+  await page.locator('#flow').evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  const way = page.getByRole('button', { name: '1 question waits for you' });
+  await way.tap();
+  const post = page.locator(`.post[data-thread="${first.id}"]`);
+  const field = post.getByRole('textbox').first();
+  await field.tap();
+  await way.waitFor({ state: 'hidden' });
+  await field.fill('nightly');
+
+  // A step of the work draws the post again. The form keeps the caret, and the box and the tabs stay out of the way.
+  await builder.say(first.id, '1/2 Read the list', 'progress');
+  await post.getByText('Read the list').waitFor();
+  assert.equal(await field.evaluate((node) => document.activeElement === node && node.value), 'nightly');
+  assert.equal(await page.locator('#dock').isVisible(), false);
+  await post.getByRole('button', { name: 'Submit' }).tap();
+  await post.getByText('You answered: ').waitFor();
+  await post.getByText('Sent to builder').waitFor();
+
+  // Replies below the edge of the pane stay new until the reader comes to them.
+  const long = await builder.post('Long thread', 'Start', 'infra');
+  await h.person('POST', `/api/threads/${long}/messages`, { kind: 'comment', body: 'Tell me all.' });
+  await builder.say(long, 'A long answer.\n\n'.repeat(60));
+  await page.goto(h.origin + `/channels#/c/infra/t/${long}`);
+  await page.locator('.pane').getByText('Show more').waitFor();
+  await page.locator('.pane').getByText('Show more').tap();
+  await page.locator('.pane-body').evaluate((node) => { node.scrollTop = 0; });
+  await page.waitForTimeout(1500);
+  await builder.say(long, 'One more thing.');
+  await page.waitForTimeout(1500);
+  const list = async () => { const all = await h.person('GET', '/api/threads'); return (all.threads ?? all).find((thread) => thread.id === long).unread_for_human; };
+  assert.equal(await list(), true);
+  await page.locator('.pane-body').evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  await assertSoon(async () => (await list()) === false, 'the end of the thread is in view');
+
+  // A post that the hub refuses stays in its box, and the second try makes no second thread.
+  await page.goto(h.origin + '/channels#/c/infra');
+  let refuse = true;
+  await page.route('**/api/threads/*/messages', (route) => {
+    if (!refuse || route.request().method() !== 'POST') return route.continue();
+    refuse = false;
+    return route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"peer_not_listening"}' });
+  });
+  const box = page.locator('#dock .composer-input');
+  await box.fill('@builder');
+  assert.equal(await page.locator('#dock').getByRole('button', { name: 'Send' }).isDisabled(), true, 'a name alone is not a post');
+  await box.fill('Run it at four');
+  await page.locator('#dock .goes-to').getByText('builder').waitFor();
+  await page.locator('#dock').getByRole('button', { name: 'Send' }).tap();
+  await page.getByText('stopped listening').waitFor();
+  assert.equal(await box.inputValue(), 'Run it at four');
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.post').getByText('Run it at four').count(), 0);
+  await page.locator('#dock').getByRole('button', { name: 'Send' }).tap();
+  await page.locator('.post').getByText('Run it at four').waitFor();
+  const threads = await h.person('GET', '/api/threads');
+  assert.equal((threads.threads ?? threads).filter((thread) => thread.title === 'Run it at four').length, 1);
+  assert.deepEqual(faults.filter((fault) => !fault.includes('409')), []);
+});
+
+test('iPad Pro 11: an address of an older file shows that file, and Back goes to the screen before', async (t) => {
+  const h = await hub(t);
+  const builder = await h.agent('builder');
+  await h.person('POST', '/api/channels', { name: 'infra', purpose: '' });
+  const first = await builder.ask('First question', 'infra');
+  const second = await builder.ask('Second question', 'infra', undefined, first.id);
+  assert.equal(second.id, first.id);
+  const { page, faults } = await open(t, h, 'iPad Pro 11');
+  await page.route('**/api/artifacts?*', async (route) => { await new Promise((resolve) => setTimeout(resolve, 600)); await route.continue(); });
+  await page.goto(h.origin + `/channels#/c/infra/t/${first.id}/file/${first.artifact}`);
+  const pane = page.locator('.pane');
+  await pane.getByText('Loading').waitFor();
+  assert.equal(await pane.getByText('Second question').count(), 0);
+  await pane.getByRole('heading', { name: 'First question' }).waitFor();
+  assert.equal(await pane.getByText('Second question').count(), 0);
+  await pane.getByRole('button', { name: 'Full screen' }).tap();
+  await page.locator('.main').waitFor({ state: 'hidden' });
+  await pane.getByRole('button', { name: 'Leave full screen' }).tap();
+  await page.locator('.main').waitFor();
+  await pane.getByRole('button', { name: 'Close' }).tap();
+  await pane.waitFor({ state: 'hidden' });
+  assert.deepEqual(faults, []);
+});

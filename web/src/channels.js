@@ -3,23 +3,27 @@
 
 import { createApiClient } from './api.js';
 import { createAttention } from './attention.js';
-import { createChannelData } from './channel-data.js';
+import { createChannelData, sendPost } from './channel-data.js';
 import { createComposer } from './channel-composer.js';
-import { GENERAL, agentRows, authorOf, channelOf, channelRows, homesOf, isAgent, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
+import { GENERAL, agentRows, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
 import { createSwitcher } from './channel-switcher.js';
-import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, repliesRows, sideRows, talkRows, youRows } from './channel-views.js';
+import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows, youRows } from './channel-views.js';
 import { dropDrafts } from './decisions.js';
 import { closeOverlay, openMenu, openPanel } from './overlay.js';
 import { DEFAULT_FAMILY, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
+import { isRequest } from './state.js';
+import { isStageArtifact } from './stage.js';
+import { createScrollRest } from './tap-guard.js';
 import { el, icon } from './viewers.js';
 
 const PAGE = 40;
 const NEAR_END = 60;
 const SEEN_AFTER_MS = 900;
 const CLOCK_MS = 30_000;
+const PHONE = matchMedia('(max-width: 767.98px)');
 
 const $ = (id) => document.getElementById(id);
 const dom = Object.fromEntries(['shell', 'side-you', 'side-agents', 'side-list', 'side-link', 'side-add', 'side-search', 'head', 'news-bar', 'flow', 'flow-list', 'dock', 'pane', 'pane-head', 'pane-body', 'pane-list', 'pane-dock', 'tabs', 'notice'].map((id) => [id, $(id)]));
@@ -32,7 +36,7 @@ function applyTheme() {
 }
 
 export function startChannels(api) {
-  const ui = { expanded: new Set(), quietOpen: false, limits: new Map(), scroll: new Map(), drafts: new Map(), marks: new Map() };
+  const ui = { expanded: new Set(), quietOpen: false, full: false, limits: new Map(), scroll: new Map(), drafts: new Map(), marks: new Map() };
   const attention = createAttention();
   let view = viewOf(location.hash);
   let queued = false;
@@ -45,6 +49,7 @@ export function startChannels(api) {
   const ctx = {
     ui, store, view, viewer: null, data: store.get(), threads: [], channels: [], agents: [], agentsByName: new Map(), homes: new Map(),
     now: () => Math.floor(Date.now() / 1000),
+    phone: () => PHONE.matches,
     redraw: draw,
     closeMenu: () => closeOverlay(),
     open,
@@ -83,7 +88,7 @@ export function startChannels(api) {
 
   ctx.act = {
     react: (thread, message, emoji) => attempt(async () => { await api.toggleReaction(thread.id, message.id, emoji); store.touch(thread.id); }, 'The reaction was not saved. Try again.'),
-    snooze: (thread, wakeAt) => attempt(async () => { await api.sendCommand(thread.id, 'snooze', { wakeAt }); store.refresh(['threads']); notice('Postbox reminds you.'); }, 'The reminder was not set. Try again.'),
+    snooze: (thread, wakeAt) => attempt(async () => { await api.sendCommand(thread.id, 'snooze', { wakeAt }); store.refresh(['threads']); const day = dayLabel(wakeAt, ctx.now()); notice(`Reminder set for ${day === 'Today' ? '' : new Date(wakeAt * 1000).toLocaleDateString(undefined, { weekday: 'long' }) + ', '}${clockTime(wakeAt)}.`); }, 'The reminder was not set. Try again.'),
     settle: (thread) => attempt(async () => { await api.sendCommand(thread.id, 'settle'); store.refresh(['threads']); }, 'This thread cannot be marked as done now.'),
     copyLink: (thread) => attempt(async () => { await navigator.clipboard.writeText(new URL(hashOf({ place: { tag: 'Channel', name: channelOf(thread, ctx.data.directory) }, pane: { tag: 'Thread', id: thread.id, tab: 'replies' } }), location.href).href); notice('Link copied.'); }, 'The browser did not allow the copy.'),
     move: (thread, anchor) => openMenu(anchor, [ctx.channels.filter((row) => row.name !== GENERAL).map((row) => ({ label: row.name, icon: icon(...ART.hash), checked: channelOf(thread, ctx.data.directory) === row.name,
@@ -95,6 +100,7 @@ export function startChannels(api) {
       drawNow();
       docks.main?.address(agent.handle);
     },
+    showThread: (thread) => open({ place: { tag: 'Channel', name: channelOf(thread, ctx.data.directory) }, pane: { tag: 'Thread', id: thread.id, tab: 'replies' } }),
     async answer(thread, artifact, payload) {
       const result = await attempt(() => api.submitArtifactAnswers(artifact.id, payload), 'Your answer was not sent. It is still in the form. Try again.');
       if (!result) return;
@@ -103,6 +109,7 @@ export function startChannels(api) {
       store.putFile({ ...artifact, server_rev: result.server_rev, submittedAt: result.answer?.created_at ?? ctx.now(), answers: { ...(result.answer?.answers ?? payload.answers) },
         feedback: result.answer?.feedback ?? '', unanswered: result.answer?.unanswered ?? [], editing: false, reloaded: false, conflict: null });
       store.patchThread(thread.id, { ...result.thread, delivery: result.delivery ?? result.thread?.delivery ?? { stage: 'sent', artifact_id: artifact.id } });
+      if (view.place.tag === 'You') notice(isAgent(thread.artifact_author) ? 'Sent to ' + thread.artifact_author.handle + '.' : 'Sent.'); // The form leaves this list.
       store.refresh(['threads']);
     },
   };
@@ -123,7 +130,13 @@ export function startChannels(api) {
     draw();
   }
 
-  /** Back in the page goes where the address says, and it uses the history of the browser when that is the same place. */
+  /** Back goes to the screen that the reader came from. A page that opened from a link has none, so there it closes. */
+  function back() {
+    if (history.state?.from) history.back();
+    else up();
+  }
+
+  /** Close goes where the address says, and it uses the history of the browser when that is the same place. */
   function up() {
     const parent = parentOf(view);
     if (history.state?.from === hashOf(parent)) history.back();
@@ -162,6 +175,8 @@ export function startChannels(api) {
     if (store.get().link === 'SignedOut') { location.assign('/'); return; }
     derive();
     if (view.place.tag === 'You' && !location.hash) history.replaceState(null, '', hashOf(view));
+    ui.full &&= view.pane.tag === 'Thread' && view.pane.tab === 'file';
+    dom.shell.toggleAttribute('data-full', ui.full);
     dom.shell.dataset.place = view.place.tag;
     dom.shell.dataset.pane = view.pane.tag === 'None' ? 'none' : view.pane.tag === 'Thread' && view.pane.tab === 'file' ? 'wide' : 'side';
     drawSide();
@@ -214,7 +229,7 @@ export function startChannels(api) {
         ...(place.tag === 'Channels' ? [iconButton('New channel', ART.plus, (_, node) => newChannel(node))] : []));
       const pane = (tag) => open(view.pane.tag === tag ? parentOf(view) : { place, pane: { tag } });
       const people = button('btn btn-quiet head-people' + (view.pane.tag === 'Members' ? ' is-active' : ''), `${members.length} agents, ${working} at work`, () => pane('Members'), icon(...ART.people), working || members.length ? el('span', null, working ? working + ' at work' : String(members.length)) : null);
-      return el('div', 'head-row', iconButton('Back to channels', ART.back, up, 'phone-only'),
+      return el('div', 'head-row', iconButton('Back', ART.back, back, 'phone-only'),
         el('div', 'head-text', el('h1', 'head-title', el('span', 'head-hash', '#'), place.name), row?.purpose ? el('p', 'head-purpose', row.purpose) : null),
         people, iconButton('Files', ART.folder, () => pane('Files'), view.pane.tag === 'Files' ? 'is-active' : ''), iconButton('Channel options', ART.more, (_, node) => channelMenu(node, row, members)));
     });
@@ -226,10 +241,10 @@ export function startChannels(api) {
     const saved = ctx.data.directory.channels.some((channel) => channel.name === row.name);
     const leads = saved ? members.filter((agent) => agent.listening || agent.handle === row.lead) : [];
     openMenu(anchor, [
-      [{ label: row.muted ? 'Unmute' : 'Mute', note: row.muted ? '' : 'questions still count', icon: icon(...ART.bell), run: () => change(() => api.changeChannelView(row.name, { muted: !row.muted }), 'The mute was not saved. Try again.') },
+      [{ label: row.muted ? 'Unmute' : 'Mute', icon: icon(...ART.bell), run: () => change(() => api.changeChannelView(row.name, { muted: !row.muted }), 'The mute was not saved. Try again.') },
         { label: 'Mark as read', icon: icon(...ART.check), run: () => markSeen(row.name) }],
-      ...(leads.length ? [el('p', 'menu-title', 'Answers posts that name nobody'), [...leads.slice(0, 8).map((agent) => ({ label: agent.handle, checked: agent.handle === row.lead, run: () => change(() => api.changeChannel(row.name, { lead: agent.handle }), 'The lead was not saved. Try again.') })),
-        { label: 'Nobody', checked: !row.lead, run: () => change(() => api.changeChannel(row.name, { lead: '' }), 'The lead was not saved. Try again.') }]] : []),
+      ...(leads.length ? [el('p', 'menu-title', 'Default agent'), [...leads.slice(0, 8).map((agent) => ({ label: agent.handle, checked: agent.handle === row.lead, run: () => change(() => api.changeChannel(row.name, { lead: agent.handle }), 'The default agent was not saved. Try again.') })),
+        { label: 'The newest one', checked: !row.lead, run: () => change(() => api.changeChannel(row.name, { lead: '' }), 'The default agent was not saved. Try again.') }]] : []),
     ], { label: 'Channel options' });
   }
 
@@ -294,14 +309,13 @@ export function startChannels(api) {
     if (!total && !rows.length) all.push({ key: '~empty', sig: '', build: () => emptyChannel(ctx, place.name) });
     keepPlace(() => reconcile(list, all, (row) => row.build()));
     if (shown.opening && !loading) { shown.opening = false; shown.pinned &&= !shown.long; }
+    if (shown.goal && !loading) shown.goal = null;
     drawNews(place.name);
     drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
-      context: () => ({ agents: ctx.agents, lead: ctx.channels.find((row) => row.name === place.name)?.lead ?? null, near: (agent) => agent.channel === place.name }),
-      send: async (text, to) => {
-        const thread = await api.createThread({ title: titleFrom(text) });
-        await api.placeThread(thread.id, place.name);
-        await deliver(thread.id, text, to);
-        shown.pinned = true;
+      context: () => ({ agents: ctx.agents, lead: ctx.channels.find((row) => row.name === place.name)?.lead ?? null, home: place.name, near: (agent) => agent.channel === place.name }),
+      send: async (text, to, draft) => {
+        await sendPost(api, draft, { title: titleFrom(text), channel: place.name, deliver: (id) => deliver(id, text, to) });
+        if (shown.key === scrollKey()) shown.pinned = true;
         store.refresh(['directory', 'threads']);
       },
     });
@@ -311,14 +325,32 @@ export function startChannels(api) {
   function keepPlace(change) {
     const { flow } = dom;
     const top = flow.getBoundingClientRect().top;
-    const anchor = shown.pinned || shown.opening ? null : [...dom['flow-list'].children].find((node) => node.getBoundingClientRect().bottom > top);
+    // The line of agent talk moves to its newest message, so it holds no place.
+    const anchor = shown.pinned || shown.opening ? null : [...dom['flow-list'].children].find((node) => node.getBoundingClientRect().bottom > top && !node.matches('.talk-line'));
     const before = anchor?.getBoundingClientRect().top;
     change();
     settleScroll();
     if (!anchor) return;
     const now = dom['flow-list'].querySelector(`:scope > [data-key="${CSS.escape(anchor.dataset.key)}"]`);
     if (now) flow.scrollTop += now.getBoundingClientRect().top - before;
+    if (shown.goal) showGoal();
   }
+
+  /** The posts of the bar above the conversation can be out of the loaded part, so a jump loads up to its post. */
+  function jumpTo(id) {
+    const { name } = view.place;
+    const posts = postsOf(ctx, name);
+    ui.limits.set(name, Math.max(ui.limits.get(name) ?? PAGE, posts.length - posts.findIndex((thread) => thread.id === id) + 5));
+    Object.assign(shown, { pinned: false, opening: false, goal: id });
+    draw();
+  }
+
+  function showGoal() {
+    const node = postNode(shown.goal);
+    if (node) dom.flow.scrollTop += node.getBoundingClientRect().top - dom.flow.getBoundingClientRect().top - 56;
+  }
+
+  const postNode = (id) => dom['flow-list'].querySelector(`:scope > [data-key="${CSS.escape(id)}"]`);
 
   function settleScroll() {
     const { flow } = dom;
@@ -337,15 +369,27 @@ export function startChannels(api) {
     }
   }
 
-  /** A post shows its own mark for new replies, so the bar is only for posts that are out of view. */
-  function onScreen(id) {
-    const bar = [...dom['flow-list'].querySelectorAll('.post[data-thread]')].find((node) => node.dataset.thread === id)?.querySelector('.reply-bar')?.getBoundingClientRect();
+  /** `Above`, `Here` or `Below`: where a part of a post is. A post that is not loaded is older, so it is above. */
+  function whereIs(id, part) {
+    const node = postNode(id);
+    const rect = (node?.querySelector(part) ?? node)?.getBoundingClientRect();
     const box = dom.flow.getBoundingClientRect();
-    return Boolean(bar) && bar.bottom > box.top && bar.top < box.bottom;
+    if (!rect || rect.bottom < box.top + 40) return 'Above';
+    return rect.top > box.bottom - 40 ? 'Below' : 'Here';
   }
 
+  /** The bar is only for posts that are out of view. A question comes before news, because an agent waits for it. */
   function drawNews(name) {
-    const threads = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name && thread.unread_for_human && replyCount(thread) > 0 && levelOf(ctx, thread) === 'News' && thread.id !== view.pane.id && !onScreen(thread.id));
+    const posts = postsOf(ctx, name).filter((thread) => thread.id !== view.pane.id);
+    const asks = posts.filter((thread) => levelOf(ctx, thread) === 'Needs').map((thread) => ({ id: thread.id, at: whereIs(thread.id, '.form-card') })).filter((ask) => ask.at !== 'Here');
+    if (asks.length) {
+      const next = asks.findLast((ask) => ask.at === 'Above') ?? asks[0];
+      const text = asks.length === 1 ? '1 question waits for you' : `${asks.length} questions wait for you`;
+      dom['news-bar'].hidden = false;
+      reconcile(dom['news-bar'], [{ key: 'news', sig: JSON.stringify([text, next]) }], () => button('news-btn is-ask', text, () => jumpTo(next.id), icon(...(next.at === 'Above' ? ART.up : ART.down)), el('span', null, text)));
+      return;
+    }
+    const threads = posts.filter((thread) => thread.unread_for_human && replyCount(thread) > 0 && levelOf(ctx, thread) === 'News' && whereIs(thread.id, '.reply-bar') !== 'Here');
     dom['news-bar'].hidden = !threads.length;
     if (!threads.length) return;
     const text = threads.length === 1 ? 'New reply: ' + threads[0].title : `New replies in ${threads.length} threads`;
@@ -365,14 +409,22 @@ export function startChannels(api) {
     docks[slot].sync();
   }
 
-  dom.flow.addEventListener('scroll', () => {
+  /** What is in view changes with each scroll and with each picture that loads. */
+  const newsRest = createScrollRest(() => { if (view.place.tag === 'Channel' && shown) drawNews(view.place.name); });
+
+  function flowScrolled() {
     if (!shown) return;
     shown.pinned = dom.flow.scrollHeight - dom.flow.scrollTop - dom.flow.clientHeight < NEAR_END;
     armSeen();
-  }, { passive: true });
-  for (const type of ['wheel', 'touchmove', 'keydown']) dom.flow.addEventListener(type, () => { if (shown) shown.opening = false; }, { passive: true });
+    newsRest.scrolled();
+  }
+  dom.flow.addEventListener('scroll', flowScrolled, { passive: true });
+  dom['pane-body'].addEventListener('scroll', armSeen, { passive: true });
+  for (const type of ['wheel', 'touchmove', 'keydown']) dom.flow.addEventListener(type, () => { if (shown) Object.assign(shown, { opening: false, goal: null }); }, { passive: true });
+  // The keyboard of a phone makes the page low. The reader then stays at the form, not at the end of the channel.
+  dom.flow.addEventListener('focusin', (event) => { if (shown && event.target.closest('.form-card')) Object.assign(shown, { pinned: false, opening: false }); });
   // A picture that loads makes a post taller after the draw.
-  const grown = new ResizeObserver(() => { if (shown && view.place.tag === 'Channel') settleScroll(); });
+  const grown = new ResizeObserver(() => { if (shown && view.place.tag === 'Channel') { settleScroll(); newsRest.scrolled(); } });
   grown.observe(dom['flow-list']);
   grown.observe(dom.flow);
 
@@ -384,9 +436,10 @@ export function startChannels(api) {
     if (store.get().link === 'Loading') return;
     seenTimer = setTimeout(() => {
       if (document.hidden) return;
-      const phone = matchMedia('(max-width: 767.98px)').matches;
-      if (view.place.tag === 'Channel' && shown?.pinned && !(phone && view.pane.tag !== 'None')) markSeen(view.place.name, { quiet: true });
-      if (view.pane.tag === 'Thread') markThread(view.pane);
+      if (view.place.tag === 'Channel' && shown?.pinned && !ui.full && !(ctx.phone() && view.pane.tag !== 'None')) markSeen(view.place.name, { quiet: true });
+      const body = dom['pane-body'];
+      const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < NEAR_END;
+      if (view.pane.tag === 'Thread' && (atEnd || view.pane.tab === 'file')) markThread(view.pane);
     }, SEEN_AFTER_MS);
   }
 
@@ -394,7 +447,8 @@ export function startChannels(api) {
     const here = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name);
     const newest = here.reduce((at, thread) => Math.max(at, thread.created_at), 0);
     if (newest <= seenAtOf(name, ctx.data.directory)) return;
-    const save = async () => { await api.changeChannelView(name, { seen_at: ctx.now() }); store.refresh(['directory']); };
+    // The time of the newest post, not of this device: a clock that is behind would leave the post new, and mark it again and again.
+    const save = async () => { await api.changeChannelView(name, { seen_at: newest }); store.refresh(['directory']); };
     if (quiet) save().catch((error) => console.warn('The mark was not saved:', error?.status ?? error?.name));
     else void attempt(save, 'The channel was not marked as read. Try again.');
   }
@@ -422,10 +476,17 @@ export function startChannels(api) {
   const filePane = createFilePane(ctx, api);
   let paneKey = null;
 
-  /** The thread of the pane, seen with the file that the address names. */
+  /**
+   * The thread of the pane, seen with the file that the address names. `Loading` and `Gone` say that this file is not
+   * here (yet), so the pane never shows another file in its place.
+   */
   function threadOf(pane) {
     const thread = pane.tag === 'Thread' ? store.thread(pane.id) : null;
-    return thread && pane.file ? withFile(thread, store.files(thread)?.find((file) => file.id === pane.file)) : thread;
+    if (!thread) return { tag: store.get().link === 'Loading' ? 'Loading' : 'Gone', thread: null };
+    if (!pane.file || pane.file === thread.artifact_id) return { tag: 'Here', thread };
+    const files = store.files(thread).value;
+    const file = files?.find((entry) => entry.id === pane.file);
+    return file ? { tag: 'Here', thread: withFile(thread, file) } : { tag: files ? 'Gone' : 'Loading', thread };
   }
 
   function drawPane() {
@@ -434,13 +495,14 @@ export function startChannels(api) {
     if (pane.tag === 'None') { paneKey = null; filePane.close(); dom['pane-list'].replaceChildren(); dom['pane-dock'].hidden = true; docks.pane = null; return; }
     const key = JSON.stringify([pane.tag, pane.id, pane.tab, pane.file, place.name]);
     const fresh = key !== paneKey;
-    const thread = threadOf(pane);
+    const { tag, thread } = pane.tag === 'Thread' ? threadOf(pane) : { tag: 'Here', thread: null };
     const atEnd = !fresh && dom['pane-body'].scrollHeight - dom['pane-body'].scrollTop - dom['pane-body'].clientHeight < NEAR_END;
     if (fresh) { paneKey = key; filePane.close(); dom['pane-list'].replaceChildren(); dom['pane-body'].scrollTop = 0; }
     drawPaneHead(thread);
     dom['pane-dock'].hidden = !(thread && pane.tab === 'replies');
-    if (pane.tag === 'Thread' && !thread) {
-      if (store.get().link !== 'Loading') reconcile(dom['pane-list'], [{ key: 'gone', sig: '' }], () => el('p', 'pane-note', 'This thread is in the trash or does not exist.'));
+    if (tag !== 'Here') {
+      const text = tag === 'Loading' ? 'Loading' : thread ? 'This file is not in the thread.' : 'This thread is in the trash or does not exist.';
+      reconcile(dom['pane-list'], [{ key: 'gone', sig: text }], () => el('p', 'pane-note', text));
       return;
     }
     if (pane.tag === 'Thread' && pane.tab === 'file' && thread.artifact_id) { filePane.draw(dom['pane-list'], thread); return; }
@@ -465,7 +527,8 @@ export function startChannels(api) {
     const file = thread?.artifact_id;
     const count = thread ? replyCount(thread, ctx.store.messages(thread).value) : 0;
     const label = file ? kindOf(thread).label : null;
-    const sig = JSON.stringify([pane, count, label, thread?.title]);
+    const staged = Boolean(file) && isStageArtifact(store.file(thread).value ?? { kind: thread.artifact_kind });
+    const sig = JSON.stringify([pane, count, label, thread?.title, ui.full, staged, thread && channelOf(thread, ctx.data.directory)]);
     reconcile(dom['pane-head'], [{ key: 'pane-head', sig }], () => {
       const title = { Members: 'Agents', Files: 'Files', Talk: 'Between agents', Thread: 'Thread' }[pane.tag];
       const tab = (name, text) => {
@@ -473,9 +536,10 @@ export function startChannels(api) {
         node.setAttribute('aria-pressed', String(pane.tab === name));
         return node;
       };
-      const middle = file ? el('div', 'tabs', tab('file', label), tab('replies', count ? `Replies ${count}` : 'Reply')) : el('h2', 'pane-title', title);
-      const wide = file && pane.tab === 'file' ? iconButton('Full screen', ['M12 3.5h4.5V8', 'M16.2 3.8 11.5 8.5', 'M8 16.5H3.5V12', 'M3.8 16.2l4.7-4.7'], () => filePane.full()) : null;
-      return el('div', 'head-row', iconButton('Back', ART.back, up, 'phone-only'), middle, el('span', 'head-space'), wide, iconButton('Close', ART.close, up, 'wide-only'));
+      const channel = thread ? channelOf(thread, ctx.data.directory) : place.name;
+      const middle = file ? el('div', 'tabs', tab('file', label), tab('replies', count ? `Replies ${count}` : 'Reply')) : el('h2', 'pane-title', title, channel ? el('span', 'pane-place phone-only', '#' + channel) : null);
+      const wide = file && pane.tab === 'file' ? iconButton(ui.full ? 'Leave full screen' : 'Full screen', ART.full, () => filePane.full(), staged ? '' : 'wide-only' + (ui.full ? ' is-active' : '')) : null;
+      return el('div', 'head-row', iconButton('Back', ART.back, back, 'phone-only'), middle, el('span', 'head-space'), wide, iconButton('Close', ART.close, up, 'wide-only'));
     });
   }
 
@@ -487,7 +551,10 @@ export function startChannels(api) {
 
   document.addEventListener('keydown', (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); switcher.open(); return; }
-    if (event.key === 'Escape' && view.pane.tag !== 'None' && !event.defaultPrevented && !document.querySelector('dialog:modal')) { up(); return; }
+    if (event.key === 'Escape' && view.pane.tag !== 'None' && !event.defaultPrevented && !document.querySelector('dialog:modal')) {
+      if (ui.full) filePane.full(); else up();
+      return;
+    }
     const step = event.altKey && { ArrowDown: 1, ArrowUp: -1 }[event.key];
     if (!step) return;
     event.preventDefault();
@@ -498,6 +565,7 @@ export function startChannels(api) {
   });
 
   setInterval(draw, CLOCK_MS);
+  PHONE.addEventListener('change', draw);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { store.resume(); draw(); } });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   // The keyboard of a phone covers the page and does not change its height.

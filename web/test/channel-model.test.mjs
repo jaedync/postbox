@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   homesOf, talkOf,
   ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  openingOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadRows, titleFrom,
+  onlyNames, openingOf, receiptOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -56,7 +56,7 @@ test('my own last word is never news to me', () => {
 });
 
 test('a form shows its newest answer, so that answer is not a reply too, and an earlier one stays', () => {
-  const say = (id, kind, via = 'agent') => ({ id, kind, via, body: id, author_handle: via === 'human' ? 'owner' : 'builder' });
+  const say = (id, kind, via = 'agent') => ({ id, kind, via, body: kind === 'form' ? '{"fields":[]}' : id, author_handle: via === 'human' ? 'owner' : 'builder' });
   const messages = [say('ask', 'form'), say('one', 'form_answer', 'human'), say('text', 'message'), say('two', 'form_answer', 'human')];
   const answered = form('f', { message_count: 4, record: { state: { phase: 'waiting_agent' } } });
   assert.deepEqual(repliesOf(answered, messages).map((message) => message.id), ['one', 'text']);
@@ -127,12 +127,17 @@ test('the first line of a post is its title and shows once', () => {
   assert.deepEqual(splitPost('Daily digest', 'All is well'), { title: 'Daily digest', body: 'All is well' });
 });
 
-test('all agent talk between two posts is one line', () => {
-  const say = (id, at, from = 'a', to = 'b') => ({ id, at, from_handle: from, to_handle: to });
+test('all agent talk of a day is one line, at the place of its newest message and with its words', () => {
+  const say = (id, at, from = 'a', to = 'b') => ({ id, at, from_handle: from, to_handle: to, body: 'Words of ' + id });
   const posts = [thread('one', { created_at: NOW - 50 }), thread('two', { created_at: NOW - 10 })];
-  const rows = channelTimeline({ threads: posts, talk: [say('x', NOW - 40), say('y', NOW - 30, 'a', 'c'), say('z', NOW - 5)], firstNew: 'two' });
-  assert.deepEqual(rows.map((row) => row.type), ['day', 'post', 'talk', 'new', 'post', 'talk']);
-  assert.deepEqual(talkSummary(rows[2].items), { names: ['a', 'b', 'c'], messages: 2, from: NOW - 40, to: NOW - 30 });
+  const talk = [say('x', NOW - 40), say('y', NOW - 30, 'a', 'c'), say('old', NOW - 3 * 86_400)];
+  const rows = channelTimeline({ threads: posts, talk, firstNew: 'two' });
+  assert.deepEqual(rows.map((row) => row.type), ['day', 'talk', 'day', 'post', 'talk', 'new', 'post']);
+  assert.deepEqual(talkSummary(rows[4].items), { names: ['a', 'b', 'c'], messages: 2, from: NOW - 40, to: NOW - 30, last: { handle: 'a', text: 'Words of y' } });
+  const later = channelTimeline({ threads: posts, talk: [...talk, { ...say('z', NOW - 5, 'c'), reply: { from_handle: 'b', body: 'Yes.', at: NOW - 4 } }] });
+  assert.deepEqual(later.map((row) => row.type), ['day', 'talk', 'day', 'post', 'post', 'talk']);
+  assert.equal(later.at(-1).key, rows[4].key, 'the line of a day keeps its key when it moves');
+  assert.deepEqual(talkSummary(later.at(-1).items).last, { handle: 'b', text: 'Yes.' }, 'an answer is newer than its question');
 });
 
 test('notices that differ only in their numbers take one place, and a post with a person or a file never does', () => {
@@ -207,6 +212,54 @@ test('one agent gets a post: the named one, the worker, the one that asked, the 
   assert.deepEqual(to({ lead: 'builder' }), ['Agent', 'builder']);
   assert.deepEqual(to({ lead: 'builder', chosen: 'nobody' }), ['Nobody', undefined]);
   assert.deepEqual(to({}), ['Nobody', undefined]);
+});
+
+test('without a default agent, a post goes to the agent that wrote last in the channel', () => {
+  const home = [{ handle: 'old', postedAt: 5 }, { handle: 'new', postedAt: 9 }, { handle: 'far', postedAt: 20, channel: 'infra' }, { handle: 'off', postedAt: 30, listening: false }]
+    .map((agent) => ({ address: agent.handle + '@m', channel: 'postbox', listening: true, ...agent }));
+  assert.equal(recipientFor({ agents: home, home: 'postbox' }).handle, 'new');
+  assert.equal(recipientFor({ agents: home, home: 'postbox', lead: 'old' }).handle, 'old');
+  assert.deepEqual(recipientFor({ agents: home, home: 'empty' }), { tag: 'Nobody', why: 'none' });
+  assert.deepEqual(recipientFor({ agents: home, home: 'postbox', chosen: 'nobody' }), { tag: 'Nobody', why: 'chosen' });
+});
+
+test('a name alone is not a post', () => {
+  assert.equal(onlyNames('@builder '), true);
+  assert.equal(onlyNames('@builder, @a.b:'), true);
+  assert.equal(onlyNames('  '), true);
+  assert.equal(onlyNames('@builder go'), false);
+  assert.equal(onlyNames('👍'), false);
+});
+
+test('an agent opens at the thread that it works on, or else at its newest one', () => {
+  const threads = [thread('newest', { updated_at: NOW, contributors: [bot('builder')] }), thread('works', { owner_handle: 'builder', record: { state: { phase: 'working' } } }),
+    thread('other', { updated_at: NOW + 5, contributors: [owner, bot('checker')] }), form('asked', { artifact_author: bot('asker'), contributors: [] })];
+  assert.equal(threadOfAgent('builder', threads).id, 'works');
+  assert.equal(threadOfAgent('checker', threads).id, 'other');
+  assert.equal(threadOfAgent('asker', threads).id, 'asked');
+  assert.equal(threadOfAgent('nobody', threads), null);
+});
+
+test('a receipt says that an agent has the text only after the agent took it', () => {
+  const say = (more) => receiptOf({ handle: 'dev', at: NOW, now: NOW + 10, ...more });
+  assert.deepEqual(say({ stage: 'sent' }), { tag: 'Sent', text: 'Sent to dev' });
+  assert.deepEqual(say({ stage: 'delivered', now: NOW + 500 }), { tag: 'Sent', text: 'Sent to dev' });
+  assert.deepEqual(say({ stage: 'sent', now: NOW + 60 }), { tag: 'Late', text: 'dev does not have it yet' });
+  assert.deepEqual(say({ stage: 'picked_up' }), { tag: 'Has', text: 'dev has it' });
+  assert.equal(say({ stage: 'waiting_human' }), null);
+});
+
+test('the words of an agent that posts them as a form message stay, and the data of a form does not show', () => {
+  const messages = [{ id: '1', kind: 'form', body: '{"fields":[]}', author_handle: 'a', via: 'agent' }, { id: '2', kind: 'form', body: 'Please answer the form.', author_handle: 'a', via: 'agent' }];
+  assert.deepEqual(repliesOf(form('f'), messages).map((message) => message.id), ['2']);
+});
+
+test('an archived channel shows again while a question waits in it', () => {
+  const place = directory({ f: 'postbox' });
+  place.channels[1].state = 'archived';
+  const names = (threads) => channelRows({ directory: place, threads, viewer: owner, now: NOW }).map((row) => row.name);
+  assert.ok(names([form('f')]).includes('postbox'));
+  assert.ok(!names([]).includes('postbox'));
 });
 
 test('quick switch puts channels first and takes # and @', () => {

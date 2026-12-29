@@ -77,7 +77,7 @@ export function channelRows({ directory, threads, viewer, now, agents = [] }) {
     if (row) row.working += 1;
   }
   return [...rows.values()]
-    .filter((row) => row.state !== 'archived' && (row.name !== GENERAL || row.at > 0 || rows.size === 1))
+    .filter((row) => (row.state !== 'archived' || row.needs > 0) && (row.name !== GENERAL || row.at > 0 || rows.size === 1))
     .map((row) => ({ ...row, muted: muted.has(row.name), quiet: row.needs === 0 && !row.news && row.working === 0 && now - row.at > QUIET_SECS && now - (row.created_at ?? 0) > QUIET_SECS }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -106,6 +106,9 @@ export function authorOf(thread, messages = null) {
   return sender ? { handle: sender, via: 'agent' } : { handle: 'unknown', via: 'agent' };
 }
 
+/** Some clients save the data of a form as a message. The card of the form shows it. */
+const isFormData = (message) => message.kind === 'form' && /^\s*\{/.test(message.body ?? '');
+
 /**
  * The text that opened a thread is the post itself, so it is not a reply. The card of a form shows
  * its questions and its newest answer, so the messages with the same words are not replies.
@@ -116,7 +119,7 @@ export function repliesOf(thread, messages) {
   const answers = messages.filter((message) => message.kind === 'form_answer');
   const shown = new Set(new Map(answers.map((message) => [formAnswerOf(message)?.title, message])).values());
   if (isRequest(thread)) shown.delete(answers.at(-1));
-  return messages.filter((message) => message !== opening && message.kind !== 'form' && !shown.has(message));
+  return messages.filter((message) => message !== opening && !isFormData(message) && !shown.has(message));
 }
 
 /** The same thread, seen with one of its files. Only the newest file of a thread can wait for an answer. */
@@ -204,15 +207,24 @@ function foldNotices(threads) {
   return folded;
 }
 
+/** All that agents said to each other in one day, at the place of its newest message. */
+function foldTalk(talk) {
+  const days = new Map();
+  for (const item of [...talk].sort((a, b) => a.at - b.at)) {
+    const day = dayKey(item.at);
+    days.set(day, [...(days.get(day) ?? []), item]);
+  }
+  return [...days].map(([day, items]) => ({ at: items.at(-1).at, key: 'talk-' + day, items }));
+}
+
 /**
  * The rows of a channel, oldest first: a line for each day, the line for new posts, the posts, and one line
- * for all that agents said to each other between two posts.
+ * for each day of talk between agents.
  */
 export function channelTimeline({ threads, talk = [], firstNew = null }) {
   const posts = foldNotices(threads);
   let newAt = threads.find((thread) => thread.id === firstNew)?.created_at ?? Infinity;
-  const says = talk.map((item) => ({ at: item.at, item }));
-  const all = [...posts, ...says].sort((a, b) => a.at - b.at || (a.thread ? 0 : 1) - (b.thread ? 0 : 1));
+  const all = [...posts, ...foldTalk(talk)].sort((a, b) => a.at - b.at || (a.thread ? 0 : 1) - (b.thread ? 0 : 1));
   const rows = [];
   let day = null;
   for (const entry of all) {
@@ -228,9 +240,7 @@ export function channelTimeline({ threads, talk = [], firstNew = null }) {
       rows.push({ type: 'post', key: entry.thread.id, at: entry.at, thread: entry.thread, earlier: entry.earlier });
       continue;
     }
-    const open = rows.at(-1);
-    if (open?.type === 'talk') open.items.push(entry.item);
-    else rows.push({ type: 'talk', key: 'talk-' + entry.item.id, at: entry.at, items: [entry.item] });
+    rows.push({ type: 'talk', key: entry.key, at: entry.at, items: entry.items });
   }
   return rows;
 }
@@ -241,7 +251,9 @@ export function talkSummary(items) {
     for (const name of [item.from_handle, item.to_handle]) if (name) count.set(name, (count.get(name) ?? 0) + 1);
   }
   const names = [...count].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name]) => name);
-  return { names, messages: items.length, from: items[0].at, to: items.at(-1).at };
+  const newest = items.at(-1);
+  const last = newest.reply?.body ? { handle: newest.reply.from_handle, text: newest.reply.body } : { handle: newest.from_handle, text: newest.body ?? '' };
+  return { names, messages: items.length, from: items[0].at, to: newest.at, last };
 }
 
 /** `4/9 Run the checks` or `40% Run the checks`. Text without a measure is a note. */
@@ -331,12 +343,29 @@ export function talkOf(items, homes, name) {
   return items.filter((item) => homeOf(item) === name);
 }
 
+/** When each agent wrote last in a thread. */
+function postTimes(threads) {
+  const times = new Map();
+  for (const thread of threads) {
+    for (const person of [thread.artifact_author, ...(thread.contributors ?? [])]) if (isAgent(person)) times.set(person.handle, Math.max(times.get(person.handle) ?? 0, lastAt(thread)));
+  }
+  return times;
+}
+
+/** Where a tap on an agent goes: the thread that it works on, or else its newest one. */
+export function threadOfAgent(handle, threads) {
+  const works = threads.filter((thread) => thread.owner_handle === handle && thread.record?.state?.phase === 'working');
+  const wrote = works.length ? works : threads.filter((thread) => [thread.artifact_author, ...(thread.contributors ?? [])].some((person) => isAgent(person) && person.handle === handle));
+  return [...wrote].sort((a, b) => lastAt(b) - lastAt(a))[0] ?? null;
+}
+
 const STATE_ORDER = { Working: 0, Silent: 1, Idle: 2, Offline: 3 };
 
 /** Every agent that is online, with its channel. The channel comes from its report, then from its newest post. */
 export function agentRows({ peers, directory, threads, now }) {
   const works = new Map(directory.work.map((work) => [work.handle, work]));
   const homes = homesOf({ directory, threads: threads.filter((thread) => now - lastAt(thread) <= RECENT_MEMBER_SECS) });
+  const posted = postTimes(threads);
   const rows = new Map();
   for (const peer of peers) {
     if (!peer.handle || peer.status === 'offline') continue;
@@ -347,7 +376,7 @@ export function agentRows({ peers, directory, threads, now }) {
     rows.set(peer.handle, {
       handle: peer.handle, via: 'agent', address: peer.address, listening: peer.forum_listening === true && peer.status === 'online',
       state, note: work?.note ?? null, steps: work?.steps ?? null, since: work?.since ?? peer.last_activity_at ?? null, seen: peer.last_seen_at ?? 0,
-      signAt: seenAt(peer, work) || null, channel: homes.get(peer.handle) ?? null, model: peer.model ?? null, harness: peer.harness ?? null,
+      signAt: seenAt(peer, work) || null, channel: homes.get(peer.handle) ?? null, postedAt: posted.get(peer.handle) ?? 0, model: peer.model ?? null, harness: peer.harness ?? null,
     });
   }
   return [...rows.values()].sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.handle.localeCompare(b.handle));
@@ -355,9 +384,10 @@ export function agentRows({ peers, directory, threads, now }) {
 
 /**
  * Who gets a new post. One agent wakes, never all of them. A name in the text wins. In a thread comes the agent
- * that holds the work, then the one that asked, then the newest writer. In a channel comes its lead.
+ * that holds the work, then the one that asked, then the newest writer. In a channel comes its lead, and without a
+ * lead the agent of the channel that posted last. `home` is the name of that channel.
  */
-export function recipientFor({ text = '', agents, thread = null, lead = null, chosen = null }) {
+export function recipientFor({ text = '', agents, thread = null, lead = null, home = null, chosen = null }) {
   const byName = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent]));
   const pick = (handle, why) => {
     const agent = handle && byName.get(String(handle).toLowerCase());
@@ -367,7 +397,7 @@ export function recipientFor({ text = '', agents, thread = null, lead = null, ch
     if (!byName.has(name)) continue;
     return pick(name, 'named') ?? { tag: 'Away', handle: byName.get(name).handle, why: 'named' };
   }
-  if (chosen === 'nobody') return { tag: 'Nobody' };
+  if (chosen === 'nobody') return { tag: 'Nobody', why: 'chosen' };
   if (chosen) return pick(chosen, 'chosen') ?? { tag: 'Away', handle: chosen, why: 'chosen' };
   if (thread) {
     const writers = (thread.contributors ?? []).filter(isAgent).map((person) => person.handle);
@@ -377,7 +407,22 @@ export function recipientFor({ text = '', agents, thread = null, lead = null, ch
       if (found) return found;
     }
   }
-  return pick(lead, 'leads the channel') ?? { tag: 'Nobody' };
+  const [near] = home && !thread ? agents.filter((agent) => agent.listening && agent.channel === home).sort((a, b) => (b.postedAt ?? 0) - (a.postedAt ?? 0)) : [];
+  return pick(lead, 'the default agent of the channel') ?? pick(near?.handle, 'wrote last in the channel') ?? { tag: 'Nobody', why: 'none' };
+}
+
+/** A name wakes an agent, and with no other words the agent has nothing to do. */
+export function onlyNames(text) {
+  return !String(text).replace(/(^|[^\w@/.])@[a-z0-9][\w.-]{0,79}/gi, '$1').replace(/[\s,;:.]+/g, '');
+}
+
+const LATE_SECS = 45;
+
+/** What a sender knows about its text. Only `picked_up` means that the agent has it. */
+export function receiptOf({ stage, handle, at, now }) {
+  if (stage === 'picked_up') return { tag: 'Has', text: handle + ' has it' };
+  if (stage === 'sent' && now - at > LATE_SECS) return { tag: 'Late', text: handle + ' does not have it yet' };
+  return stage === 'sent' || stage === 'delivered' ? { tag: 'Sent', text: 'Sent to ' + handle } : null;
 }
 
 function score(query, text) {

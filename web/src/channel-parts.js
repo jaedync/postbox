@@ -3,15 +3,14 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, replyCount, repliesOf, splitPost, talkSummary,
+  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, receiptOf, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
 import { renderFormArtifact, renderMarkdownFragment } from './renderers.js';
-import { formatDeliveryStatus, isRequest } from './state.js';
+import { isRequest } from './state.js';
 import { ICONS, el, icon } from './viewers.js';
 
-const LATE_PICKUP_SECS = 45;
 const LONG_CHARS = 420;
 const LONG_LINES = 7;
 // A form of this size fits a phone screen, so the reader answers it in the conversation. A long background is
@@ -35,6 +34,7 @@ export const ART = Object.freeze({
   bell: ['M5.2 13.5V9a4.8 4.8 0 0 1 9.6 0v4.5l1.2 1.4H4z', 'M8.4 17h3.2'],
   search: ['M9 3.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 9 3.8', 'M12.8 12.8 16.4 16.4'],
   send: ['M10 16V4.6', 'M5.2 9.2 10 4.4l4.8 4.8'],
+  up: ['M5 12l5-5 5 5'], down: ['M5 8l5 5 5-5'], full: ['M12 3.5h4.5V8', 'M16.2 3.8 11.5 8.5', 'M8 16.5H3.5V12', 'M3.8 16.2l4.7-4.7'],
   plus: ICONS.plus, pulse: ['M2.8 10.5h3.4l2-5 3.4 9.4 2-4.4h3.6'],
 });
 
@@ -73,7 +73,30 @@ export function face(person, size = 36) {
   return createAvatarNode(person.handle, person.via, size);
 }
 
-/** Children keep their node while their signature stays the same, so an open form keeps its focus and its text. */
+/**
+ * A post draws again when a reply or a step of the work comes. The form in it stays in the page while the form itself is
+ * the same, so the reader keeps the focus, the caret and the keyboard.
+ */
+function keepForm(old, fresh) {
+  const kept = old.querySelector(':scope > .post-main > .form-card[data-form]');
+  const next = fresh.querySelector(':scope > .post-main > .form-card[data-form]');
+  if (!kept || kept.dataset.form !== next?.dataset.form) return false;
+  const swap = (from, to, stays, goes) => {
+    for (const node of [...from.childNodes]) if (node !== stays) node.remove();
+    let before = true;
+    for (const node of [...to.childNodes]) {
+      if (node === goes) before = false;
+      else if (before) stays.before(node);
+      else from.append(node);
+    }
+  };
+  swap(kept.parentElement, next.parentElement, kept, next);
+  swap(old, fresh, kept.parentElement, fresh.querySelector(':scope > .post-main'));
+  old.className = fresh.className;
+  return true;
+}
+
+/** Children keep their node while their signature stays the same. */
 const signatures = new WeakMap();
 export function reconcile(host, rows, build) {
   const have = new Map([...host.children].map((node) => [node.dataset.key, node]));
@@ -86,7 +109,10 @@ export function reconcile(host, rows, build) {
       node = build(row);
       node.dataset.key = row.key;
       signatures.set(node, row.sig);
-      if (old) {
+      if (old && keepForm(old, node)) {
+        signatures.set(old, row.sig);
+        node = old;
+      } else if (old) {
         if (at === old) at = node;
         old.replaceWith(node);
       }
@@ -244,19 +270,29 @@ export function wholeForm(ctx, thread, artifact) {
   });
 }
 
-function answerLine(ctx, thread, artifact) {
-  const rows = answerRows(artifact.fields, artifact.answers);
-  const shown = rows.slice(0, 2);
-  const lines = shown.map((row) => el('span', 'answer-value', row.values.join(', ').replace(/\s*\(recommended[^)]*\)\s*/i, ' ').trim()));
-  const rest = rows.length - shown.length;
-  const status = formatDeliveryStatus(thread.delivery);
-  const facts = [rest > 0 ? `${rest} more` : null, artifact.feedback ? 'with a note' : null, status?.label ?? null].filter(Boolean).join(' · ');
-  return button('answer-card', `Open the answer to ${thread.title}`, () => ctx.openThread(thread, 'file'),
-    el('span', 'answer-mark', icon(...ART.check)),
-    el('span', 'answer-text', el('span', 'answer-head', artifact.unanswered?.length ? 'You answered in part' : 'You answered'), ...lines, facts ? el('span', 'file-facts', facts) : null));
+/** What became of the answer: the agent took it, or it did not yet. A thread that is done needs no receipt. */
+function answerReceipt(ctx, thread, artifact) {
+  const delivery = thread.delivery;
+  if (!delivery?.stage || thread.record?.state?.phase === 'settled') return null;
+  const handle = delivery.picked_up_by_handle || delivery.delivered_to_handle || delivery.handle || (isAgent(thread.artifact_author) ? thread.artifact_author.handle : 'the agent');
+  return receiptOf({ stage: delivery.stage, handle, at: artifact.submittedAt, now: ctx.now() });
 }
 
-export function formCard(ctx, thread, { inPane = false } = {}) {
+function receiptNode(receipt) {
+  return el('p', 'post-receipt' + (receipt.tag === 'Late' ? ' is-late' : ''), receipt.tag === 'Has' ? icon(...ART.check) : null, receipt.text);
+}
+
+/** An answered form is one quiet line: what the reader said. The file pane has the questions. */
+function answerLine(ctx, thread, artifact) {
+  const said = answerRows(artifact.fields, artifact.answers).map((row) => row.values.join(', ').replace(/\s*\(recommended[^)]*\)\s*/i, ' ').trim());
+  const words = [...said, artifact.feedback ? 'with a note' : null].filter(Boolean).join(' · ');
+  const head = artifact.unanswered?.length ? 'You answered in part: ' : 'You answered: ';
+  const line = button('answer-line', head + words, () => ctx.openThread(thread, 'file'), icon(...ART.check), el('span', 'answer-words', el('span', 'answer-head', head), words));
+  const receipt = answerReceipt(ctx, thread, artifact);
+  return receipt ? el('div', 'answer', line, receiptNode(receipt)) : line;
+}
+
+export function formCard(ctx, thread, { inPane = false, short = false } = {}) {
   const { value: artifact } = ctx.store.file(thread);
   if (!artifact) return el('div', 'form-card is-loading');
   // A form that nobody answered stays open, also when its thread does not wait for the reader.
@@ -265,7 +301,7 @@ export function formCard(ctx, thread, { inPane = false } = {}) {
   if (!waits) return button('doc-card', `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), el('span', 'file-tile', icon(...ART.form)), el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', 'Questions · closed')));
   const card = el('section', 'form-card');
   card.setAttribute('aria-label', thread.title);
-  if (inPane || !fitsInline(artifact)) {
+  if (inPane || short || !fitsInline(artifact)) {
     const started = Object.keys(draftFor(artifact).values).length > 0;
     const count = artifact.fields.length;
     const lead = stripMarkdownPreview(artifact.description ?? '').slice(0, 200) || artifact.fields.slice(0, 2).map((field) => field.label).join(' · ');
@@ -274,6 +310,8 @@ export function formCard(ctx, thread, { inPane = false } = {}) {
       button('btn btn-primary', started ? 'Continue' : 'Answer', () => ctx.openThread(thread, 'file'))));
     return card;
   }
+  const { sig } = ctx.store.file(thread);
+  card.dataset.form = JSON.stringify([artifact.id, sig, Boolean(artifact.editing), artifact.conflict ?? null, thread.delivery?.stage ?? null]);
   card.append(wholeForm(ctx, thread, artifact));
   return card;
 }
@@ -329,9 +367,8 @@ function receiptLine(ctx, thread, message) {
   const notice = ctx.store.messages(thread).notices.find((entry) => entry.message_id === message?.id);
   if (!notice) return null;
   const agent = ctx.agents.find((entry) => entry.address === notice.notify_peer)?.handle ?? notice.notify_peer.split('@')[0];
-  if (notice.status === 'picked_up') return el('p', 'post-receipt', icon(...ART.check), `${agent} has it · ${clockTime(notice.picked_up_at)}`);
-  const late = ctx.now() - notice.requested_at > LATE_PICKUP_SECS;
-  return el('p', 'post-receipt' + (late ? ' is-late' : ''), late ? `${agent} did not take it yet` : `Sent to ${agent}`);
+  const receipt = receiptOf({ stage: notice.status === 'picked_up' ? 'picked_up' : 'sent', handle: agent, at: notice.requested_at, now: ctx.now() });
+  return receiptNode(receipt.tag === 'Has' ? { ...receipt, text: `${receipt.text} · ${clockTime(notice.picked_up_at)}` } : receipt);
 }
 
 function stateTag(ctx, thread) {
@@ -363,24 +400,25 @@ export function postSig(ctx, thread, options) {
   const detail = ctx.store.messages(thread);
   const file = thread.artifact_id ? ctx.store.file(thread) : null;
   const live = liveOf(ctx, thread, detail.value);
-  return JSON.stringify([thread.title, thread.updated_at, thread.message_count, thread.record?.state, thread.delivery?.stage, thread.unread_for_human, thread.artifact_rev,
+  const late = file?.value?.submittedAt && thread.delivery?.stage === 'sent' ? answerReceipt(ctx, thread, file.value)?.tag : null;
+  return JSON.stringify([late, thread.title, thread.updated_at, thread.message_count, thread.record?.state, thread.delivery?.stage, thread.unread_for_human, thread.artifact_rev,
     detail.sig ?? null, file?.sig ?? null, file?.value?.editing ?? null, file?.value?.conflict ?? null, ctx.ui.expanded.has(thread.id), live, live && Math.floor((ctx.now() - live.signAt) / 60),
     replyCount(thread) ? ago(ctx.now() - thread.updated_at) : null, options, ctx.data.directory.placements[thread.id]]);
 }
 
 /** The form or the file of a post. Under the words of another writer, the card names the agent that brought it. */
-function attachment(ctx, thread, { inPane, under }) {
+function attachment(ctx, thread, { inPane, short = false, under }) {
   const isForm = thread.artifact_kind === 'form';
   const sender = thread.artifact_author;
   const from = under && sender?.handle && sender.handle !== under.handle
     ? [el('p', 'post-from', face(sender, 20), el('strong', null, sender.handle), isForm ? 'asks' : 'added a file')] : [];
   if (!isForm) return [...from, fileCard(ctx, thread)];
   const title = under ? ctx.store.file(thread).value?.title : thread.title;
-  return [...from, ...(title ? [el('h3', 'post-title', title)] : []), formCard(ctx, thread, { inPane })];
+  return [...from, ...(title ? [el('h3', 'post-title', title)] : []), formCard(ctx, thread, { inPane, short })];
 }
 
-/** One post of a channel. `inPane` is the same post at the top of its thread. */
-export function renderPost(ctx, thread, { compact = false, showChannel = false, inPane = false, unread = false } = {}) {
+/** One post of a channel. `inPane` is the same post at the top of its thread, and `short` is one of many questions in a list. */
+export function renderPost(ctx, thread, { compact = false, showChannel = false, inPane = false, unread = false, short = false } = {}) {
   const { value: messages } = ctx.store.messages(thread);
   const author = authorOf(thread, messages);
   const first = openingOf(thread, messages);
@@ -398,12 +436,12 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   }
   const receipt = first && receiptLine(ctx, thread, first);
   if (receipt) main.append(receipt);
-  if (thread.artifact_id) main.append(...attachment(ctx, thread, { inPane, under: first && author }));
+  if (thread.artifact_id) main.append(...attachment(ctx, thread, { inPane, short, under: first && author }));
   const reactions = pills(ctx, thread, first);
   if (reactions) main.append(reactions);
   const live = liveOf(ctx, thread, messages);
   if (live) main.append(liveLine(ctx, live));
-  const bar = inPane ? null : replyBar(ctx, thread, messages, unread);
+  const bar = inPane || short ? null : replyBar(ctx, thread, messages, unread);
   if (bar) main.append(bar);
   node.append(el('div', 'post-gutter', face(author, 36)), main, tools(ctx, thread, first, { reply: !inPane }));
   return node;
@@ -433,14 +471,14 @@ export function renderProgress(ctx, message) {
   return el('div', 'live-row', liveLine(ctx, live));
 }
 
-/** All that agents said to each other between two posts, in one quiet line. */
+/** All that agents said to each other in one day, in one quiet line with the newest words. */
 export function renderTalk(ctx, row) {
-  const { names, messages } = talkSummary(row.items);
-  const shown = names.length > 2 ? `${names[0]} and ${names.length - 1} more` : names.join(' and ');
-  return button('talk-line', `Open what ${shown} said`, () => ctx.open({ place: ctx.view.place, pane: { tag: 'Talk', id: row.items[0].id } }),
-    el('span', 'faces', ...names.slice(0, 2).map((handle) => face({ handle, via: 'agent' }, 20))),
-    el('span', 'talk-text', el('span', null, shown), el('span', 'talk-count', messages === 1 ? ' · 1 message' : ` · ${messages} messages`)),
-    timeNode(row.items.at(-1).at));
+  const { names, messages, last } = talkSummary(row.items);
+  const others = names.filter((name) => name !== last.handle);
+  return button('talk-line', `${messages} ${messages === 1 ? 'message' : 'messages'} between ${names.join(', ')}`, () => ctx.open({ place: ctx.view.place, pane: { tag: 'Talk', id: row.items[0].id } }),
+    el('span', 'faces', ...[last.handle, ...others].slice(0, 2).map((handle) => face({ handle, via: 'agent' }, 20))),
+    el('span', 'talk-text', el('span', 'talk-who', last.handle), el('span', 'talk-words', stripMarkdownPreview(last.text).slice(0, 160))),
+    el('span', 'talk-count', messages === 1 ? '1 message' : messages + ' messages'));
 }
 
 export function renderDay(text) {

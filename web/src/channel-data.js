@@ -2,8 +2,11 @@
 
 import { normalizeActivityPayload } from './agents-view.js';
 import { normalizeArtifact } from './api.js';
+import { GENERAL } from './channel-model.js';
 
 const SETTLE_MS = 120;
+const RETRY_MS = 4000;
+const MAX_RETRY_MS = 60_000;
 const PARTS = Object.freeze(['threads', 'directory', 'peers', 'talk']);
 const TALK_KINDS = new Set(['send', 'ask', 'reply', 'peer_send', 'peer_ask', 'peer_reply']);
 
@@ -35,7 +38,28 @@ export function transitionLink(link, event) {
   }
 }
 
-export function createChannelData(api, { onChange, onError }) {
+/**
+ * A post in a channel is three writes: the thread, its place and its text. The draft keeps the thread, so a second
+ * try goes on with it. Other words need another title, so then the empty thread goes to the trash.
+ */
+export async function sendPost(api, draft, { title, channel, deliver }) {
+  if (draft.thread && draft.thread.title !== title) {
+    const { id } = draft.thread;
+    draft.thread = null;
+    await api.trashThread(id);
+  }
+  draft.thread ??= { id: (await api.createThread({ title })).id, title, placed: channel === GENERAL };
+  if (!draft.thread.placed) {
+    await api.placeThread(draft.thread.id, channel);
+    draft.thread.placed = true;
+  }
+  await deliver(draft.thread.id);
+  const { id } = draft.thread;
+  draft.thread = null;
+  return id;
+}
+
+export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }) {
   const data = {
     link: 'Loading', me: null, threads: [], peers: [], talk: [],
     directory: { channels: [], placements: {}, work: [], views: [] },
@@ -90,22 +114,37 @@ export function createChannelData(api, { onChange, onError }) {
     if (!timer && !running) timer = setTimeout(flush, SETTLE_MS);
   }
 
-  /** One cache entry for each id. `sig` names the version, and an entry with an older version loads again. */
+  /**
+   * One cache entry for each id. `sig` names the version of the value, and an entry with an older version loads again.
+   * After a failure the entry keeps its old value and version, and it waits longer before each next try.
+   */
   function cached(store, id, sig, load) {
-    const entry = store.get(id) ?? { sig: null, value: null, promise: null, wanted: null };
+    const entry = store.get(id) ?? { sig: null, value: null, promise: null, wanted: null, error: null, tries: 0, wait: null };
     store.set(id, entry);
-    if (entry.sig === sig || (entry.promise && entry.wanted === sig)) return entry;
-    entry.wanted = sig;
+    if (entry.sig === sig || (entry.wanted === sig && (entry.promise || entry.wait))) return entry;
+    clearTimeout(entry.wait);
+    Object.assign(entry, { wanted: sig, wait: null });
     entry.promise = load().then((value) => {
       if (entry.wanted !== sig) return;
-      Object.assign(entry, { sig, value, promise: null, error: null });
+      Object.assign(entry, { sig, value, promise: null, error: null, tries: 0 });
       onChange('detail');
     }, (error) => {
       if (entry.wanted !== sig) return;
-      Object.assign(entry, { sig, promise: null, error });
+      const wait = setTimeout(() => { entry.wait = null; onChange('detail'); }, Math.min(retryMs * 2 ** entry.tries, MAX_RETRY_MS));
+      Object.assign(entry, { promise: null, error, tries: entry.tries + 1, wait });
       onChange('detail');
     });
     return entry;
+  }
+
+  /** The network is back, or the reader looks at the page again: each failed load tries again now. */
+  function retryNow() {
+    for (const store of [details, files, lists]) {
+      for (const entry of store.values()) {
+        clearTimeout(entry.wait);
+        Object.assign(entry, { wait: null, tries: 0 });
+      }
+    }
   }
 
   async function loadFile(id, rev) {
@@ -136,7 +175,8 @@ export function createChannelData(api, { onChange, onError }) {
       move('loaded');
       onChange('data');
       stop = api.subscribeEvents({
-        onLive: (_, { reconnected } = {}) => { move('live'); if (reconnected) refresh(); },
+        // The lists came before the stream, so a change between the two shows only after one more load.
+        onLive: () => { move('live'); retryNow(); refresh(); },
         onReconnecting: () => move('lost'),
         onOffline: () => move('lost'),
         onAuthRequired: () => move('refused'),
@@ -148,7 +188,7 @@ export function createChannelData(api, { onChange, onError }) {
       });
     },
     stop: () => stop?.(),
-    resume: () => { stop?.checkLiveness?.(); refresh(); },
+    resume: () => { stop?.checkLiveness?.(); retryNow(); refresh(); },
     refresh,
     thread: (id) => data.threads.find((thread) => thread.id === id) ?? null,
     messages(thread) {
@@ -156,11 +196,11 @@ export function createChannelData(api, { onChange, onError }) {
       const entry = cached(details, thread.id, threadSig(thread, stamps.get(thread.id) ?? 0), () => loadMessages(thread.id));
       return { value: entry.value?.messages ?? null, notices: entry.value?.notices ?? [], error: entry.error ?? null, sig: entry.sig };
     },
-    /** All files of a thread, or null before they load. The list of threads has only the newest one. */
+    /** All files of a thread: `value` is null before they load. The list of threads has only the newest one. */
     files(thread) {
-      if (!thread.artifact_id) return [];
+      if (!thread.artifact_id) return { value: [], error: null };
       const sig = [thread.artifact_id, thread.artifact_rev, thread.artifact_server_rev].join(':');
-      return cached(lists, thread.id, sig, async () => (await api.listArtifacts({ thread_id: thread.id })).artifacts ?? []).value;
+      return cached(lists, thread.id, sig, async () => (await api.listArtifacts({ thread_id: thread.id })).artifacts ?? []);
     },
     file(thread) {
       const sig = [thread.artifact_rev, thread.artifact_server_rev, thread.delivery?.stage === 'waiting_human'].join(':');
@@ -186,7 +226,7 @@ export function createChannelData(api, { onChange, onError }) {
     },
     reloadFile(id) {
       const entry = files.get(id);
-      if (entry) Object.assign(entry, { sig: null, wanted: null });
+      if (entry) Object.assign(entry, { sig: null, wanted: null, tries: 0 });
       onChange('detail');
     },
   };
