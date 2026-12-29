@@ -30,7 +30,7 @@ import {
   transitionWatchState,
   validateToolArgs,
 } from "../mcp/server.mjs";
-import { publishPaths } from "../mcp/publish_files.mjs";
+import { draftPaths, publishPaths } from "../mcp/publish_files.mjs";
 
 const SERVER_SCRIPT = path.resolve(import.meta.dirname, "../mcp/server.mjs");
 
@@ -2868,6 +2868,101 @@ test("L3: MCP publish_files rejects symlink swap between walk/hash and chunk upl
     (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link/i.test(err.message),
   );
   assert.equal(putBodies.length, 0, "symlink target bytes must never reach the hub");
+});
+
+test("PB-H4 / PB-M1 / PB-M6: MCP publish_files blocks .env/.git symlink & ref bypasses, intermediate-dir TOCTOU, and oversized growth", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink test");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-pb3-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const siteDir = path.join(root, "site");
+  const subDir = path.join(siteDir, "sub");
+  const gitDir = path.join(siteDir, ".git");
+  const outsideDir = path.join(root, "outside");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(gitDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  fs.writeFileSync(path.join(siteDir, ".env"), "SECRET=mcp-env\n");
+  fs.writeFileSync(path.join(gitDir, "config"), "[core]\n");
+  fs.writeFileSync(path.join(subDir, "data.txt"), "safe-mcp-data");
+  fs.writeFileSync(
+    path.join(siteDir, "page.html"),
+    '<title>MCP</title><a href=".env">e</a><img src=".git/config"><a href="alias.bin">a</a><img src="sub/data.txt">',
+  );
+  fs.symlinkSync(path.join(siteDir, ".env"), path.join(siteDir, "alias.bin"));
+  fs.symlinkSync(path.join(gitDir, "config"), path.join(subDir, "gitlink"));
+
+  // PB-H4: folder walk, page references, and explicit path reject .env and .git targets.
+  const folderDraft = await draftPaths(["site"], { cwd: root });
+  assert.deepEqual([...folderDraft.files.keys()].sort(), ["page.html", "sub/data.txt"]);
+
+  const pageDraft = await draftPaths(["site/page.html"], { cwd: root });
+  assert.deepEqual([...pageDraft.files.keys()], ["sub/data.txt"]);
+
+  await assert.rejects(draftPaths(["site/.env"], { cwd: root }), (err) => err?.name === "PublishError");
+  await assert.rejects(draftPaths(["site/alias.bin"], { cwd: root }), (err) => err?.name === "PublishError");
+  await assert.rejects(draftPaths(["site/.git/config"], { cwd: root }), (err) => err?.name === "PublishError");
+
+  // PB-M1: intermediate directory symlink swap between hash and PUT upload fails closed.
+  fs.linkSync(path.join(subDir, "data.txt"), path.join(outsideDir, "data.txt"));
+  const putBodies = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url, "http://hub");
+    if (url.pathname === "/api/blobs/check") {
+      fs.rmSync(subDir, { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, subDir);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ missing: JSON.parse(body).sha256 }));
+      return;
+    }
+    if (req.method === "PUT") putBodies.push(body.toString("utf8"));
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ offset: body.length, complete: true }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  await assert.rejects(
+    publishPaths({
+      paths: ["site"],
+      cwd: root,
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      headers: {},
+      check: false,
+    }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link|outside/i.test(err.message),
+  );
+  assert.equal(putBodies.length, 0);
+
+  // PB-M6: growing HTML past INLINE_BODY_BYTES between stat and read does not inline an oversized body.
+  const growDir = path.join(root, "grow");
+  fs.mkdirSync(growDir, { recursive: true });
+  const growPage = path.join(growDir, "index.html");
+  const growImg = path.join(growDir, "pic.png");
+  fs.writeFileSync(growPage, '<title>Grow</title><img src="pic.png">');
+  fs.writeFileSync(growImg, "png");
+
+  const origRealpath = fs.promises.realpath;
+  let grew = false;
+  fs.promises.realpath = async function wrappedRealpath(target, ...rest) {
+    if (!grew && path.resolve(String(target)) === growImg) {
+      grew = true;
+      fs.appendFileSync(growPage, "z".repeat(1024 * 1024 + 256));
+    }
+    return origRealpath.call(this, target, ...rest);
+  };
+  t.after(() => {
+    fs.promises.realpath = origRealpath;
+  });
+
+  const grownDraft = await draftPaths(["grow/index.html"], { cwd: root });
+  assert.equal(grew, true);
+  assert.equal(grownDraft.body, undefined);
+  assert.equal(grownDraft.entry, "index.html");
 });
 
 test("Q1: MCP daemon and Claude Code session hook keep saved token bound to its saved server", async (t) => {

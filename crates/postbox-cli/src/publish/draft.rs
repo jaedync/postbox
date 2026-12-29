@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use postbox_artifacts::bundle::{default_entry, viewer_for, Viewer};
 use serde_json::Value;
 
-use super::source::{file_title_for, open_regular_nofollow, stem, FileSet};
+use super::source::{check_explicit_path, file_title_for, open_regular_nofollow, stem, FileSet};
 use super::PublishKind;
 
 /// A larger document goes up as a file, because the hub keeps a body in its database.
@@ -32,6 +32,44 @@ pub struct Draft {
     pub warnings: Vec<String>,
 }
 
+enum BoundedReadError {
+    Io(std::io::Error),
+    TooLarge,
+    InvalidUtf8,
+}
+
+fn read_bounded_utf8<R: Read>(reader: R, limit: u64) -> Result<String, BoundedReadError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() as u64 > limit {
+        return Err(BoundedReadError::TooLarge);
+    }
+    String::from_utf8(bytes).map_err(|_| BoundedReadError::InvalidUtf8)
+}
+
+fn read_text_bounded(path: &Path, limit: u64) -> Result<String, BoundedReadError> {
+    let file = open_regular_nofollow(path).map_err(BoundedReadError::Io)?;
+    if file.metadata().map_err(BoundedReadError::Io)?.len() > limit {
+        return Err(BoundedReadError::TooLarge);
+    }
+    read_bounded_utf8(file, limit)
+}
+
+fn format_read_error(path: &Path, limit_mb: u64, err: BoundedReadError) -> String {
+    match err {
+        BoundedReadError::Io(e) => format!("cannot read {}: {e}", path.display()),
+        BoundedReadError::TooLarge => {
+            format!("{} is larger than {limit_mb} MB; use --kind files", path.display())
+        }
+        BoundedReadError::InvalidUtf8 => {
+            format!("cannot read {}: stream did not contain valid UTF-8", path.display())
+        }
+    }
+}
+
 fn structured_kind(text: &str) -> Option<PublishKind> {
     let parsed: Value = serde_json::from_str(text).ok()?;
     match parsed.get("kind").and_then(Value::as_str) {
@@ -52,9 +90,11 @@ fn infer_kind(real: &Path, display_path: &Path) -> Result<PublishKind, String> {
         "html" | "htm" => PublishKind::Html,
         "md" | "markdown" => PublishKind::Markdown,
         "diff" | "patch" => PublishKind::Diff,
-        "json" if regular_size(real)? <= INLINE_BODY_BYTES => {
-            structured_kind(&read_text(real)?).unwrap_or(PublishKind::Files)
-        }
+        "json" => match read_text_bounded(real, INLINE_BODY_BYTES) {
+            Ok(text) => structured_kind(&text).unwrap_or(PublishKind::Files),
+            Err(BoundedReadError::TooLarge | BoundedReadError::InvalidUtf8) => PublishKind::Files,
+            Err(err) => return Err(format_read_error(real, INLINE_BODY_BYTES / (1024 * 1024), err)),
+        },
         _ => PublishKind::Files,
     })
 }
@@ -72,11 +112,8 @@ fn regular_size(path: &Path) -> Result<u64, String> {
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
-    let fail = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
-    let mut file = open_regular_nofollow(path).map_err(fail)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(fail)?;
-    Ok(text)
+    read_text_bounded(path, MAX_STRUCTURED_BYTES)
+        .map_err(|e| format_read_error(path, MAX_STRUCTURED_BYTES / (1024 * 1024), e))
 }
 
 /// Draft of a kind that the hub reads as text or as JSON.
@@ -103,6 +140,7 @@ fn file_draft(path: &Path, kind: Option<PublishKind>) -> Result<Draft, String> {
     let real = path
         .canonicalize()
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    check_explicit_path(path, &real)?;
     let bytes = regular_size(&real)?;
     if bytes == 0 {
         return Err(format!("{} is empty", path.display()));
@@ -128,9 +166,18 @@ fn file_draft(path: &Path, kind: Option<PublishKind>) -> Result<Draft, String> {
         let kind = if kind == PublishKind::Html { kind } else { PublishKind::Files };
         return Ok(files_draft(kind, title, Some(name), set));
     }
-    set.files.remove(&name);
-    let draft = text_draft(kind, title, read_text(&entry_real)?)?;
-    Ok(Draft { files: set.files, warnings: set.warnings, ..draft })
+    match read_text_bounded(&entry_real, INLINE_BODY_BYTES) {
+        Ok(text) => {
+            set.files.remove(&name);
+            let draft = text_draft(kind, title, text)?;
+            Ok(Draft { files: set.files, warnings: set.warnings, ..draft })
+        }
+        Err(BoundedReadError::TooLarge) => {
+            let kind = if kind == PublishKind::Html { kind } else { PublishKind::Files };
+            Ok(files_draft(kind, title, Some(name), set))
+        }
+        Err(err) => Err(format_read_error(&entry_real, INLINE_BODY_BYTES / (1024 * 1024), err)),
+    }
 }
 
 fn folder_name(path: &Path) -> Result<String, String> {
@@ -167,16 +214,26 @@ fn many_draft(paths: &[PathBuf], kind: Option<PublishKind>) -> Result<Draft, Str
     Ok(files_draft(kind.unwrap_or(PublishKind::Files), title, None, set))
 }
 
+fn draft_from_reader<R: Read>(reader: R, kind: Option<PublishKind>, limit: u64) -> Result<Draft, String> {
+    let text = read_bounded_utf8(reader, limit).map_err(|err| match err {
+        BoundedReadError::Io(e) => format!("cannot read artifact from stdin: {e}"),
+        BoundedReadError::TooLarge => format!(
+            "stdin artifact is larger than {} MB; save it to a file and publish the file",
+            limit / (1024 * 1024)
+        ),
+        BoundedReadError::InvalidUtf8 => {
+            "cannot read artifact from stdin: stream did not contain valid UTF-8".into()
+        }
+    })?;
+    text_draft(kind.unwrap_or(PublishKind::Markdown), "stdin-artifact".into(), text)
+}
+
 /// Read the paths of the command. No path, or "-", reads stdin.
 pub fn draft(paths: &[PathBuf], kind: Option<PublishKind>) -> Result<Draft, String> {
     match paths {
         [only] if only.as_os_str() != "-" && !only.is_dir() => file_draft(only, kind),
         [] | [_] if paths.first().is_none_or(|p| p.as_os_str() == "-") => {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|e| format!("cannot read artifact from stdin: {e}"))?;
-            text_draft(kind.unwrap_or(PublishKind::Markdown), "stdin-artifact".into(), text)
+            draft_from_reader(std::io::stdin().lock(), kind, MAX_STRUCTURED_BYTES)
         }
         _ => many_draft(paths, kind),
     }
@@ -280,5 +337,67 @@ mod tests {
         // Direct read_text on an uncanonicalized symlink must still fail closed.
         let err = read_text(&link_html).unwrap_err();
         assert!(err.contains("cannot read"), "read_text must refuse symlinks, got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pb_h4_draft_rejects_explicit_env_and_git_files() {
+        let dir = folder(&[
+            (".env", "SECRET=1"),
+            (".ENV.local", "SECRET=2"),
+            (".git/config", "[core]"),
+            ("ok.txt", "safe"),
+        ]);
+        let alias = dir.path().join("alias.txt");
+        std::os::unix::fs::symlink(dir.path().join(".env"), &alias).unwrap();
+
+        for blocked in [".env", ".ENV.local", ".git/config", "alias.txt"] {
+            assert!(
+                draft(&[dir.path().join(blocked)], None).is_err(),
+                "draft({blocked}) must fail closed"
+            );
+        }
+        assert!(
+            draft(&[dir.path().join("ok.txt"), dir.path().join(".env")], None).is_err(),
+            "multi-file draft containing .env must fail closed"
+        );
+    }
+
+    #[test]
+    fn pb_m6_read_text_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("oversize.txt");
+        std::fs::write(&big, vec![b'a'; (MAX_STRUCTURED_BYTES as usize) + 1]).unwrap();
+        let err = read_text(&big).unwrap_err();
+        assert!(
+            err.contains("larger than"),
+            "read_text must reject files exceeding MAX_STRUCTURED_BYTES, got: {err}"
+        );
+
+        let small = dir.path().join("bounded.txt");
+        std::fs::write(&small, vec![b'b'; 128]).unwrap();
+        assert!(matches!(read_text_bounded(&small, 64), Err(BoundedReadError::TooLarge)));
+        assert_eq!(read_text_bounded(&small, 128).ok().as_deref(), Some("b".repeat(128).as_str()));
+    }
+
+    #[test]
+    fn pb_m6_draft_from_reader_caps_unbounded_stdin() {
+        let err = draft_from_reader(std::io::repeat(b'a'), None, MAX_STRUCTURED_BYTES).unwrap_err();
+        assert!(
+            err.contains("larger than 32 MB"),
+            "infinite stdin must stop at MAX_STRUCTURED_BYTES + 1, got: {err}"
+        );
+
+        let ok = draft_from_reader(b"# Hello\n".as_slice(), None, MAX_STRUCTURED_BYTES).unwrap();
+        assert_eq!(ok.kind, PublishKind::Markdown);
+        assert_eq!(ok.content, Content::Text("# Hello\n".into()));
+    }
+
+    #[test]
+    fn pb_h4_explicit_file_inside_user_cache_dir_remains_publishable() {
+        let dir = folder(&[(".cache/project/report.md", "# Cached report\nBody")]);
+        let made = draft(&[dir.path().join(".cache/project/report.md")], None).unwrap();
+        assert_eq!(made.kind, PublishKind::Markdown);
+        assert_eq!(made.title, "Cached report");
     }
 }
