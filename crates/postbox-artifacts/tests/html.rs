@@ -239,6 +239,182 @@ fn css_tokens_keep_local_paint_and_data_but_drop_imports_and_remote_urls() {
     );
     assert_eq!(html.matches("data:image/png;base64,AA==").count(), 3);
     let local =
-        "background:image-set('data:image/png;base64,AA==' 1x,url(data:image/png;base64,BBB=) 2x)";
+        "background:image-set('data:image/png;base64,AA==' 1x,url(data:image/png;base64,BBA=) 2x)";
     assert!(sanitize_document(&format!("<style>p{{{local}}}</style>")).contains(local));
+}
+
+#[test]
+fn pb_aud_02_css_blocks_var_env_and_nested_urls_in_image_functions() {
+    // Path A: nested function or parenthesized block must not reset strings_are_urls.
+    for css in [
+        r#"body{background-image:image-set(var(--x,"https://example.invalid/a") 1x)}"#,
+        r#"body{background-image:-webkit-image-set(var(--x,"https://example.invalid/a") 1x)}"#,
+        r#"body{background-image:image(var(--x,"https://example.invalid/a"))}"#,
+        r#"@font-face{src:src(var(--x,"https://example.invalid/a"))}"#,
+        r#"body{background-image:image-set(env(--x,"https://example.invalid/a") 1x)}"#,
+        r#"body{background-image:image-set(attr(data-u,"https://example.invalid/a") 1x)}"#,
+        r#"body{background-image:image-set(("https://example.invalid/a") 1x)}"#,
+        r#"body{background-image:image-set(foo("https://example.invalid/a") 1x)}"#,
+        r#"body{background-image:url(var(--x,"https://example.invalid/a"))}"#,
+    ] {
+        let html = sanitize_document(&format!("<style>{css}</style><p>x</p>"));
+        assert!(!html.contains("example.invalid"), "leaked URL for `{css}`: {html}");
+        assert!(!html.to_ascii_lowercase().contains("var("), "var() survived for `{css}`: {html}");
+        assert!(!html.to_ascii_lowercase().contains("env("), "env() survived for `{css}`: {html}");
+        assert!(html.contains("<p>x</p>"), "body lost for `{css}`: {html}");
+    }
+
+    // Path B: custom property indirection cannot smuggle URLs into image-set/image/src.
+    for call in [
+        "image-set(var(--u) 1x)",
+        "-webkit-image-set(var(--u) 1x)",
+        "image(var(--u))",
+        "src(var(--u))",
+        "image-set(env(--u) 1x)",
+        "image-set(attr(data-u) 1x)",
+        "image-set((var(--u)) 1x)",
+        "image-set(foo(var(--u)) 1x)",
+        r"im\61ge-set(v\61r(--u) 1x)",
+        "url(var(--u))",
+    ] {
+        let css = format!(":root{{--u:\"https://example.invalid/a\"}}body{{background-image:{call}}}");
+        let html = sanitize_document(&format!("<style>{css}</style><p>x</p>"));
+        assert!(
+            !html.to_ascii_lowercase().contains("var(--u)")
+                && !html.to_ascii_lowercase().contains(r"v\61r(--u)")
+                && !html.to_ascii_lowercase().contains("env(--u)")
+                && !html.to_ascii_lowercase().contains("attr(data-u)"),
+            "substitution function survived inside `{call}`: {html}"
+        );
+    }
+
+    // Legitimate var() and env() outside URL-taking functions remain intact.
+    let safe = sanitize_document(
+        "<style>:root{--ink:#222}p{color:var(--ink);padding-top:env(safe-area-inset-top)}</style><p>ok</p>",
+    );
+    assert!(safe.contains("color:var(--ink)"), "safe var() dropped: {safe}");
+    assert!(safe.contains("padding-top:env(safe-area-inset-top)"), "safe env() dropped: {safe}");
+}
+
+#[test]
+fn pb_aud_08_sanitize_document_rejects_svg_and_octet_stream_data_uris() {
+    for vector in [
+        r#"<img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>">"#,
+        r#"<img src="data:image/svg+xml;base64,PHN2Zy8+">"#,
+        r#"<svg><image href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>"/></svg>"#,
+        r#"<svg><image xlink:href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>"#,
+        r#"<style>p{background:url("data:image/svg+xml,<svg onload='alert(1)'/>")}</style><p>x</p>"#,
+        r#"<style>p{background:image-set("data:image/svg+xml;base64,PHN2Zy8+" 1x)}</style><p>x</p>"#,
+        r#"<style>@font-face{src:url(data:application/octet-stream;base64,AA==)}</style><p>x</p>"#,
+        r#"<style>@font-face{src:url(data:application/font-woff;base64,AA==)}</style><p>x</p>"#,
+        r#"<style>@font-face{src:url(data:application/x-font-ttf;base64,AA==)}</style><p>x</p>"#,
+        r#"<style>@font-face{src:url(data:font/svg+xml;base64,PHN2Zy8+)}</style><p>x</p>"#,
+        r#"<style>@font-face{src:url(data:font/woff2,not-base64)}</style><p>x</p>"#,
+        r#"<style>@font-face{src:url(data:font/woff2;base64,)}</style><p>x</p>"#,
+        r#"<img src="data:image/png,not-base64">"#,
+    ] {
+        let html = sanitize_document(vector);
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("svg+xml"), "svg+xml leaked for `{vector}`: {html}");
+        assert!(!lower.contains("octet-stream"), "octet-stream leaked for `{vector}`: {html}");
+        assert!(!lower.contains("application/font-"), "legacy application/font leaked for `{vector}`: {html}");
+        assert!(!lower.contains("application/x-font-"), "legacy x-font leaked for `{vector}`: {html}");
+        assert!(!lower.contains("not-base64"), "non-base64 data URI leaked for `{vector}`: {html}");
+        assert!(!lower.contains("data:font/woff2;base64,)"), "empty font data URI leaked for `{vector}`: {html}");
+    }
+
+    // Explicit safe raster images and explicit safe font MIME types are preserved.
+    let valid_fonts = sanitize_document(
+        "<style>@font-face{src:url(data:font/woff2;base64,AA==),url(data:font/woff;base64,AA==),url(data:font/ttf;base64,AA==),url(data:font/otf;base64,AA==)}</style><p>ok</p>",
+    );
+    for mime in ["font/woff2", "font/woff", "font/ttf", "font/otf"] {
+        assert!(
+            valid_fonts.contains(&format!("data:{mime};base64,AA==")),
+            "safe font {mime} dropped: {valid_fonts}"
+        );
+    }
+
+    // Non-canonical base64 raster and font data URIs are rejected, as are oversized font URIs.
+    let bad_b64 = sanitize_document(
+        "<style>p{background:image-set(url(data:image/png;base64,BBB=) 1x)}@font-face{src:url(data:font/woff2;base64,BBB=)}</style><img src=\"data:image/png;base64,BBB=\">",
+    );
+    assert!(!bad_b64.contains("BBB="), "non-canonical base64 leaked: {bad_b64}");
+
+    let big_font = format!(
+        "<style>@font-face{{src:url(data:font/woff2;base64,{})}}</style><p>ok</p>",
+        "A".repeat(2 * 1024 * 1024)
+    );
+    let big_out = sanitize_document(&big_font);
+    assert!(!big_out.contains("data:font/woff2"), "oversized font data URI leaked");
+    assert!(big_out.contains("<p>ok</p>"));
+
+    // Backslash protocol-relative URLs are also rejected in sanitize_document HTML and CSS.
+    for bad in [r"\\evil.example/x", r"\/evil.example/y", r"/\evil.example/z"] {
+        let html = sanitize_document(&format!(
+            r#"<style>p{{background:url("{bad}");mask:image-set("{bad}" 1x)}}</style><a href="{bad}">a</a><img src="{bad}"><svg><image href="{bad}"/></svg>"#
+        ));
+        assert!(!html.contains("evil.example"), "protocol-relative URL leaked for {bad:?}: {html}");
+    }
+}
+
+#[test]
+fn pb_aud_02_property_fuzz_nested_css_image_set_and_var_combinations() {
+    let url_fns = [
+        "image-set",
+        "IMAGE-SET",
+        "-webkit-image-set",
+        "image",
+        "src",
+        r"im\61ge-set",
+        r"s\72 c",
+        r"s\000072c",
+    ];
+    let wrappers = ["(", "foo(", "if(", "calc(", "["];
+    let closers = [")", ")", ")", ")", "]"];
+    let payloads = [
+        r#"var(--u)"#,
+        r#"var(--x, "https://example.invalid/p")"#,
+        r#"v\61r(--u, "https://example.invalid/p")"#,
+        r#"env(--u, "https://example.invalid/p")"#,
+        r#"e\6ev(--u)"#,
+        r#"attr(data-u)"#,
+        r#""https://example.invalid/p""#,
+        r#"url("https://example.invalid/p")"#,
+        r#"url(var(--u))"#,
+        r#""data:image/svg+xml;base64,PHN2Zy8+""#,
+        r#"url(data:application/octet-stream;base64,AA==)"#,
+    ];
+
+    let mut seed: u64 = 0xb7e1_5162_8aed_2a6a;
+    for case in 0..240 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let url_fn = url_fns[(seed as usize) % url_fns.len()];
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let payload = payloads[(seed as usize) % payloads.len()];
+        // Mix shallow (1..=6) and over-limit (34..=38) nesting depths.
+        let depth = if case % 12 == 0 {
+            34 + (case % 5)
+        } else {
+            1 + (case % 6)
+        };
+
+        let mut expr = payload.to_string();
+        for _ in 0..depth {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let idx = (seed as usize) % wrappers.len();
+            expr = format!("{}{expr}{}", wrappers[idx], closers[idx]);
+        }
+        let css = format!("body{{background-image:{url_fn}({expr} 1x)}}");
+        let html = sanitize_document(&format!("<style>{css}</style><p>ok</p>"));
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("example.invalid"), "case {case} leaked URL: {html}");
+        assert!(!lower.contains("svg+xml"), "case {case} leaked svg+xml: {html}");
+        assert!(!lower.contains("octet-stream"), "case {case} leaked octet-stream: {html}");
+        assert!(!lower.contains("var("), "case {case} leaked var(): {html}");
+        assert!(!lower.contains(r"v\61r("), "case {case} leaked escaped var(): {html}");
+        assert!(!lower.contains("env("), "case {case} leaked env(): {html}");
+        assert!(!lower.contains(r"e\6ev("), "case {case} leaked escaped env(): {html}");
+        assert!(!lower.contains("attr("), "case {case} leaked attr(): {html}");
+        assert!(html.contains("<p>ok</p>"), "case {case} dropped body: {html}");
+    }
 }

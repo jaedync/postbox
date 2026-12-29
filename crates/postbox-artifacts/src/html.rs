@@ -5,10 +5,12 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use ammonia::Builder;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use cssparser::{ParseError, Parser, SourcePosition, Token};
 use scraper::{ElementRef, Html};
 
 use crate::markdown::escape_html;
+use crate::media::is_safe_data_image;
 
 const HTML: &str = "a abbr address article aside b bdi bdo blockquote br button caption cite code col
     colgroup data datalist dd del details dfn div dl dt em fieldset figcaption figure footer form h1
@@ -36,25 +38,41 @@ const COMMON: &str = "id class style lang dir role title hidden tabindex width h
 const BLOCKED: &str =
     "script iframe object embed base meta link foreignObject template noscript applet math";
 
-fn data_image(url: &str) -> bool {
-    url.get(..11)
-        .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"))
+// Match the data image limit so embedded font data URIs stay bounded too.
+const MAX_DATA_FONT_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_safe_data_font(raw: &str) -> bool {
+    if raw.len() > MAX_DATA_FONT_BYTES {
+        return false;
+    }
+    let Some((header, payload)) = raw.split_once(',') else {
+        return false;
+    };
+    let supported = [
+        "data:font/woff2;base64",
+        "data:font/woff;base64",
+        "data:font/ttf;base64",
+        "data:font/otf;base64",
+    ]
+    .iter()
+    .any(|mime| header.eq_ignore_ascii_case(mime));
+    supported && !payload.is_empty() && STANDARD.decode(payload).is_ok()
 }
 
 fn css_url(url: &str) -> bool {
-    url.starts_with('#')
-        || data_image(url)
-        || [
-            "data:font/",
-            "data:application/font-",
-            "data:application/x-font-",
-            "data:application/octet-stream;",
-        ]
+    url.starts_with('#') || is_safe_data_image(url) || is_safe_data_font(url)
+}
+
+fn is_url_taking_function(name: &str) -> bool {
+    ["image-set", "-webkit-image-set", "src", "image"]
         .iter()
-        .any(|p| {
-            url.get(..p.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(p))
-        })
+        .any(|n| name.eq_ignore_ascii_case(n))
+}
+
+fn is_css_substitution_function(name: &str) -> bool {
+    ["var", "env", "attr"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 // CSS escapes, comments, quoted URLs and nested functions need a tokenizer, not a regex.
@@ -91,7 +109,10 @@ fn filter_tokens<'i>(
                     continue;
                 }
             }
-            Token::Function(name) if name.eq_ignore_ascii_case("expression") => {
+            Token::Function(name)
+                if name.eq_ignore_ascii_case("expression")
+                    || (strings_are_urls && is_css_substitution_function(name)) =>
+            {
                 input.parse_nested_block(|nested| {
                     while nested.next().is_ok() {}
                     Ok(())
@@ -102,8 +123,9 @@ fn filter_tokens<'i>(
             | Token::CurlyBracketBlock
             | Token::SquareBracketBlock => {
                 // These functions can use a quoted string without an explicit url().
-                let urls = matches!(token, Token::Function(name) if ["image-set", "-webkit-image-set", "src", "image"]
-                    .iter().any(|n| name.eq_ignore_ascii_case(n)));
+                // Propagate `strings_are_urls` so nested functions or blocks cannot reset it.
+                let urls = strings_are_urls
+                    || matches!(token, Token::Function(name) if is_url_taking_function(name));
                 input.parse_nested_block(|nested| {
                     filter_tokens(nested, depth + 1, urls, out, copied)
                 })?;
@@ -131,8 +153,8 @@ fn filter_css(source: &str) -> String {
 
 fn attribute<'a>(tag: &str, name: &str, value: &'a str) -> Option<Cow<'a, str>> {
     match name {
-        "href" if value.starts_with('#') || (tag == "image" && data_image(value)) => {}
-        "src" if tag == "img" && data_image(value) => {}
+        "href" if value.starts_with('#') || (tag == "image" && is_safe_data_image(value)) => {}
+        "src" if tag == "img" && is_safe_data_image(value) => {}
         "src" | "href" => return None,
         "style" | "fill" | "stroke" | "clip-path" | "mask" | "filter" | "marker-start"
         | "marker-mid" | "marker-end" => {
