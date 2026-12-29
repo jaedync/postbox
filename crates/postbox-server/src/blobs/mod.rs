@@ -1,16 +1,17 @@
 //! Content-addressed blob files in `<data_dir>/blobs`. SQLite holds the index.
 //!
-//! Lock order: hash lock, then the store mutex. File I/O never runs under the store mutex.
+//! Lock order: upload, hash state, then the store mutex. File I/O never runs under the store mutex.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use postbox_store::artifacts::BlobRecord;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify};
 
 pub mod api;
 pub mod gc;
@@ -95,12 +96,37 @@ pub enum BlobState {
     Complete { size: u64 },
 }
 
-type HashLock = Arc<AsyncMutex<()>>;
+/// Only writers wait for a request body. Probes synchronize with install and GC instead.
+#[derive(Default)]
+struct HashLock {
+    upload: AsyncMutex<()>,
+    state: AsyncMutex<()>,
+    pins: AtomicUsize,
+}
+
+impl HashLock {
+    /// Skip active files instead of tying up the blocking pool behind network or disk I/O.
+    fn try_collect(&self) -> Option<(MutexGuard<'_, ()>, MutexGuard<'_, ()>)> {
+        let upload = self.upload.try_lock().ok()?;
+        let state = self.state.try_lock().ok()?;
+        (self.pins.load(Ordering::Acquire) == 0).then_some((upload, state))
+    }
+}
+
+/// Keep a prepared digest or a temporary filename out of both GC passes.
+#[must_use]
+pub struct BlobPin(Arc<HashLock>);
+
+impl Drop for BlobPin {
+    fn drop(&mut self) {
+        self.0.pins.fetch_sub(1, Ordering::Release);
+    }
+}
 
 pub struct BlobStore {
     root: PathBuf,
     config: BlobConfig,
-    locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    locks: Mutex<HashMap<String, Weak<HashLock>>>,
     gc_request: Notify,
 }
 
@@ -130,17 +156,25 @@ impl BlobStore {
         self.tmp_dir().join(format!("{sha256}.part"))
     }
 
-    /// One lock per hash: uploads of the same file, and garbage collection, run in turn.
-    fn hash_lock(&self, sha256: &str) -> HashLock {
+    /// Register before validation or file creation, never between GC's check and unlink.
+    pub(crate) async fn pin(&self, name: &str) -> BlobPin {
+        let lock = self.hash_lock(name);
+        let guard = lock.state.lock().await;
+        lock.pins.fetch_add(1, Ordering::Relaxed);
+        drop(guard);
+        BlobPin(lock)
+    }
+
+    fn hash_lock(&self, name: &str) -> Arc<HashLock> {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(lock) = locks.get(sha256).and_then(Weak::upgrade) {
+        if let Some(lock) = locks.get(name).and_then(Weak::upgrade) {
             return lock;
         }
         if locks.len() >= LOCK_SWEEP_LEN {
             locks.retain(|_, lock| lock.strong_count() > 0);
         }
-        let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(sha256.to_string(), Arc::downgrade(&lock));
+        let lock = Arc::new(HashLock::default());
+        locks.insert(name.to_string(), Arc::downgrade(&lock));
         lock
     }
 
@@ -209,11 +243,6 @@ impl BlobStore {
         sync_dir(&folder)?;
         sync_dir(&self.root)
     }
-}
-
-/// Proof that this task owns one hash.
-struct HashGuard {
-    _guard: OwnedMutexGuard<()>,
 }
 
 fn file_len(path: &Path) -> io::Result<Option<u64>> {
