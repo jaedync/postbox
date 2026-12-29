@@ -70,28 +70,31 @@ cargo clippy "${OFFLINE_FLAG[@]}" --workspace --all-targets -- -D warnings
 step "2/8 Rust workspace and formal conformance tests"
 cargo test "${OFFLINE_FLAG[@]}" --workspace
 
-step "3/8 Formal verification drift check (formal/thread-engine and formal/auth-toctou)"
+step "3/8 Formal verification drift check (thread-engine, peer-wait-graph, and auth-toctou)"
 FV_SCRIPT="${FV_MJS:-}"
 if [[ -z "$FV_SCRIPT" ]] && command -v fv.mjs >/dev/null 2>&1; then
   FV_SCRIPT="$(command -v fv.mjs)"
 fi
 
-if [[ -n "$FV_SCRIPT" && -f "$FV_SCRIPT" ]]; then
-  node "$FV_SCRIPT" drift formal/thread-engine
-else
-  node -e '
-    const fs = require("node:fs");
-    const { execFileSync } = require("node:child_process");
-    const manifest = JSON.parse(fs.readFileSync("formal/thread-engine/fv.json", "utf8"));
-    const paths = manifest.covers.map((c) => c.path);
-    const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();
-    if (diff) {
-      console.error("Formal verification drift detected after " + manifest.syncCommit + ":\n" + diff);
-      process.exit(1);
-    }
-    console.log("in sync: no covered file changed after " + manifest.syncCommit);
-  '
-fi
+for suite in formal/thread-engine formal/peer-wait-graph; do
+  if [[ -n "$FV_SCRIPT" && -f "$FV_SCRIPT" ]]; then
+    node "$FV_SCRIPT" drift "$suite"
+  else
+    node -e '
+      const fs = require("node:fs");
+      const { execFileSync } = require("node:child_process");
+      const suite = process.argv[1];
+      const manifest = JSON.parse(fs.readFileSync(suite + "/fv.json", "utf8"));
+      const paths = manifest.covers.map((c) => c.path);
+      const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();
+      if (diff) {
+        console.error("Formal verification drift detected in " + suite + " after " + manifest.syncCommit + ":\n" + diff);
+        process.exit(1);
+      }
+      console.log("in sync (" + suite + "): no covered file changed after " + manifest.syncCommit);
+    ' "$suite"
+  fi
+done
 ./scripts/verify-formal-auth.sh --drift-only
 
 step "4/8 Build postbox binary for Node integration tests"

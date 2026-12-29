@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run each Postbox mutation in an isolated copy. Require a replay failure."""
+"""Run each Postbox mutation in an isolated copy. Require a replay or race-test failure."""
 
 import os
 from pathlib import Path
@@ -20,35 +20,67 @@ TEST = "peer_wait_graph_model"
 
 # Pin both the line and the fragment. Identical removal calls occur in
 # different lock regions. Moving a call requires a fresh review at drift.
-MUTANTS = (
-    ("skip-self", LIVE, 179, "from == to", "false"),
-    ("skip-hop", LIVE, 208, "visited.insert(next.clone())", "false && visited.insert(next.clone())"),
-    ("collapse-parallel", LIVE, 230, "+= 1", "= 1"),
-    ("drop-both", LIVE, 241, "*count <= 1", "*count <= 2"),
-    ("leak-reply-edge", LIVE, 556, "inner.wait_graph.remove_edge(ask_id);", ""),
-    ("leak-cancel-edge", LIVE, 619, "inner.wait_graph.remove_edge(ask_id);", ""),
-    ("leak-sweep-edge", LIVE, 697, "inner.wait_graph.remove_edge(&ask_id);", ""),
-    ("pending-duplicate", LIVE, 363, "&& matches!", "&& false && matches!"),
-    ("no-history-limit", LIVE, 310, "> MAX_TERMINAL_ASK_HISTORY", "> MAX_TERMINAL_ASK_HISTORY + 1"),
-    ("wrong-victim", LIVE, 311, "pop_front", "pop_back"),
-    ("wrong-reply", LIVE, 129, "{ reply, at }", "{ reply: reply.to_uppercase(), at }"),
-    ("retry-terminal", LIVE, 135, "Err(AskLifecycleError::AlreadyTerminal)", "Ok(AskLifecycle::Replied { reply: String::new(), at: 0 })"),
-    ("round-down", LIVE, 341, "clamped.div_ceil(1000)", "(clamped / 1000)"),
-    ("default-timeout", LIVE, 334, "DEFAULT_ASK_TIMEOUT_MS", "1"),
-    ("late-deadline", LIVE, 654, ">=", ">"),
-    ("ignore-stale", LIVE, 669, "=> Some((", "=> false.then_some(("),
-    ("ignore-offline", LIVE, 663, "=> Some((", "=> false.then_some(("),
-    ("skip-notification", LIVE, 710, "let _ = tx.send(AskResolution::Failed(reason));", "drop((tx, reason));"),
-    ("skip-reply-wake", LIVE, 561, "let _ = sender.send(AskResolution::Replied { from, text });", "drop((sender, from, text));"),
-    ("prune-early", PEERS, 91, "PEER_PRUNE_AFTER_SECS", "PEER_OFFLINE_AFTER_SECS"),
-    ("lose-remote", STATE, 248, "==", "!="),
-    ("foreign-reply", RELAY, 998, "enforce_ask_target(state, principal, &input.correlation_id)?;", ""),
-    ("stuck-forward", RELAY, 1070, "RetryForward", "BeginForward"),
-    ("late-stale", TYPES, 277, ">=", ">"),
-    ("drop-reply-event", EVENTS, 1232, "Some(event)", "None"),
-    ("drop-failure-event", LIVE, 833, "self.event_journal.publish(", "let _ = ("),
-    ("uncapped-timeout", LIVE, 335, ".clamp(1, MAX_ASK_TIMEOUT_MS)", ".max(1)"),
-    ("non-sticky-disconnect", TYPES, 272, "PeerStatus::Offline", "PeerStatus::Online"),
+# Format: (name, path, [(line, old, new), ...])
+REPLAY_MUTANTS = (
+    ("skip-self", LIVE, ((179, "from == to", "false"),)),
+    ("skip-hop", LIVE, ((208, "visited.insert(next.clone())", "false && visited.insert(next.clone())"),)),
+    ("collapse-parallel", LIVE, ((230, "+= 1", "= 1"),)),
+    ("drop-both", LIVE, ((241, "*count <= 1", "*count <= 2"),)),
+    ("leak-reply-edge", LIVE, ((584, "inner.wait_graph.remove_edge(ask_id);", ""),)),
+    ("leak-cancel-edge", LIVE, ((647, "inner.wait_graph.remove_edge(ask_id);", ""),)),
+    ("leak-route-edge", LIVE, ((713, "inner.wait_graph.remove_edge(&ask_id);", ""),)),
+    ("leak-sweep-edge", LIVE, ((795, "inner.wait_graph.remove_edge(&ask_id);", ""),)),
+    ("pending-duplicate", LIVE, ((362, "inner.asks.contains_key(&ask_id)", "false && inner.asks.contains_key(&ask_id)"),)),
+    (
+        "allow-terminal-reuse",
+        LIVE,
+        ((362, "inner.asks.contains_key(&ask_id)", "inner.asks.get(&ask_id).is_some_and(|r| matches!(r.lifecycle, AskLifecycle::Pending { .. }))"),),
+    ),
+    ("no-history-limit", LIVE, ((310, "> MAX_TERMINAL_ASK_HISTORY", "> MAX_TERMINAL_ASK_HISTORY + 1"),)),
+    ("wrong-victim", LIVE, ((311, "pop_front", "pop_back"),)),
+    ("wrong-reply", LIVE, ((129, "{ reply, at }", "{ reply: reply.to_uppercase(), at }"),)),
+    ("retry-terminal", LIVE, ((135, "Err(AskLifecycleError::AlreadyTerminal)", "Ok(AskLifecycle::Replied { reply: String::new(), at: 0 })"),)),
+    ("round-down", LIVE, ((341, "clamped.div_ceil(1000)", "(clamped / 1000)"),)),
+    ("default-timeout", LIVE, ((334, "DEFAULT_ASK_TIMEOUT_MS", "1"),)),
+    ("uncapped-timeout", LIVE, ((335, ".clamp(1, MAX_ASK_TIMEOUT_MS)", ".max(1)"),)),
+    ("late-deadline", LIVE, ((752, ">=", ">"),)),
+    ("ignore-stale", LIVE, ((767, "=> Some((", "=> false.then_some(("),)),
+    ("ignore-offline", LIVE, ((761, "=> Some((", "=> false.then_some(("),)),
+    ("skip-notification", LIVE, ((808, "let _ = tx.send(AskResolution::Failed(reason));", "drop((tx, reason));"),)),
+    ("skip-reply-wake", LIVE, ((589, "let _ = sender.send(AskResolution::Replied { from, text });", "drop((sender, from, text));"),)),
+    ("prune-early", PEERS, ((92, "PEER_PRUNE_AFTER_SECS", "PEER_OFFLINE_AFTER_SECS"),)),
+    ("keep-removed-route-asks", PEERS, ((1614, "removed_db || removed", "false && (removed_db || removed)"),)),
+    ("lose-remote", STATE, ((248, "==", "!="),)),
+    ("foreign-reply", RELAY, ((1074, "enforce_ask_target(state, principal, &input.correlation_id)?;", ""),)),
+    ("stuck-forward", RELAY, ((1152, "RetryForward", "BeginForward"),)),
+    ("skip-presence-precheck", RELAY, ((754, "let Some(reason) = target_unavailable", "let Some(reason) = Option::<AskFailureReason>::None"),)),
+    ("skip-return-reservation", RELAY, ((752, "inner.pending_remote_replies.contains_key(&correlation_id)", "false"),)),
+    ("overwrite-immediate-failure", LIVE, ((470, "inner.asks.contains_key(&ask_id)", "false"),)),
+    ("late-stale", TYPES, ((277, ">=", ">"),)),
+    ("non-sticky-disconnect", TYPES, ((272, "PeerStatus::Offline", "PeerStatus::Online"),)),
+    ("drop-reply-event", EVENTS, ((1232, "Some(event)", "None"),)),
+    ("drop-failure-event", LIVE, ((939, "self.event_journal.publish(", "let _ = ("),)),
+)
+
+# F5 lock-ordering and internal writer mutations caught by multi-threaded unit race tests.
+RACE_MUTANTS = (
+    (
+        "release-before-refusal",
+        RELAY,
+        (
+            (1134, "let mut inner = lock_inner(state)?;", "lock_inner(state)?.pending_remote_replies.remove(&input.correlation_id);"),
+            (1145, "inner.pending_remote_replies.remove(&input.correlation_id);", ""),
+        ),
+    ),
+    (
+        "release-before-replied",
+        RELAY,
+        (
+            (1163, "let mut inner = lock_inner(state)?;", "lock_inner(state)?.pending_remote_replies.remove(&input.correlation_id);"),
+            (1173, "inner.pending_remote_replies.remove(&input.correlation_id);", ""),
+        ),
+    ),
+    ("overwrite-remote-replied", LIVE, ((414, "inner.asks.contains_key(ask_id)", "false"),)),
 )
 
 
@@ -69,9 +101,9 @@ def snapshot(dst):
 
 
 def cargo(work, env, *args):
-    command = ["cargo", "test", "--locked", "--offline", "-p", "postbox-server", "--test", TEST]
+    command = ["cargo", "test", "--locked", "--offline", "-p", "postbox-server", *args]
     # Stop rustc and the test binary too, before the scratch directory closes.
-    with subprocess.Popen([*command, *args], cwd=work, env=env, text=True,
+    with subprocess.Popen(command, cwd=work, env=env, text=True,
                           start_new_session=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc:
         try:
@@ -86,12 +118,12 @@ def cargo(work, env, *args):
         return subprocess.CompletedProcess(proc.args, proc.returncode, output)
 
 
-def run(work, env, name=None):
-    result = cargo(work, env)
+def run_replay(work, env, name=None):
+    result = cargo(work, env, "--test", TEST)
     log = result.stdout
     if name is None:
         if result.returncode or "test replay_quint ... ok" not in log:
-            raise RuntimeError(f"baseline failed:\n{log[-4000:]}")
+            raise RuntimeError(f"replay baseline failed:\n{log[-4000:]}")
         return
     if result.returncode == 0:
         raise RuntimeError(f"survived: {name}")
@@ -99,74 +131,35 @@ def run(work, env, name=None):
     if (result.returncode != 101 or "test replay_quint ... FAILED" not in log
             or "test result: FAILED" not in log or f"tests/{TEST}.rs:" not in log):
         raise RuntimeError(f"{name}: expected a replay assertion failure:\n{log[-4000:]}")
-    print(f"caught {name}", flush=True)
+    print(f"caught {name} (replay)", flush=True)
 
 
-def mutate(work, env, name, path, line, old, new):
+def run_race(work, env, name=None):
+    result = cargo(work, env, "--lib", "federation::relay::race_tests")
+    log = result.stdout
+    if name is None:
+        if result.returncode or "test result: ok. 5 passed" not in log:
+            raise RuntimeError(f"race baseline failed:\n{log[-4000:]}")
+        return
+    if result.returncode == 0:
+        raise RuntimeError(f"survived: {name}")
+    if (result.returncode != 101 or "test result: FAILED" not in log
+            or "src/federation/relay.rs:" not in log):
+        raise RuntimeError(f"{name}: expected a race_tests assertion failure:\n{log[-4000:]}")
+    print(f"caught {name} (race)", flush=True)
+
+
+def mutate(work, env, runner, name, path, edits):
     source = work / path
     original = source.read_text()
     lines = original.splitlines(keepends=True)
-    if line > len(lines) or lines[line - 1].count(old) != 1:
-        raise RuntimeError(f"{name}: review changed source at {path}:{line}")
-    lines[line - 1] = lines[line - 1].replace(old, new)
+    for line, old, new in edits:
+        if line > len(lines) or lines[line - 1].count(old) != 1:
+            raise RuntimeError(f"{name}: review changed source at {path}:{line}")
+        lines[line - 1] = lines[line - 1].replace(old, new)
     try:
         source.write_text("".join(lines))
-        run(work, env, name)
-    finally:
-        source.write_text(original)
-
-
-# Probe F4 in the actual offline HTTP path, just after the engine lock drops.
-REVERSE = """
-    let reverse = state.liveness.register_ask(
-        "reverse".into(), liveness_to.clone(), liveness_from.clone(), at, 300_000,
-    );
-    assert!(matches!(reverse, Err(RegisterAskError::CycleDetected { cycle })
-        if cycle == ["b@node", "a", "b@node"]));
-    eprintln!("reverse wait saw the unverified edge");
-"""
-
-
-# Schedule a second worker's public register_ask call after the route lock
-# drops and before the terminal writer takes the engine lock. Neither the
-# writer nor the test oracle changes. These are probes, not mutant kills.
-INTERPOSE = """
-    let mut rx = state.liveness.register_ask(
-        input.correlation_id.clone(), "a".into(), "b@node".into(), at, 300_000,
-    ).unwrap();
-"""
-CHECK_CLOSED = """
-    assert_eq!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
-    assert!(state.liveness.sweep(at + 300, &[]).is_empty());
-    eprintln!("dropped sender; deadline sweep returned no events");
-"""
-
-
-def check_schedules(work, env):
-    source = work / RELAY
-    original = source.read_text()
-    lines = original.splitlines(keepends=True)
-    if "state.check_target_liveness" not in lines[744]:
-        raise RuntimeError(f"review target admission at {RELAY}:745")
-    lines[744] = REVERSE + lines[744]
-    for start, end in [(1059, 1063), (1081, 1083)]:
-        if lines[start - 2].strip() != ".remove(&input.correlation_id);":
-            raise RuntimeError(f"review the route release at {RELAY}:{start - 1}")
-        lines[start - 1] = INTERPOSE + lines[start - 1]
-        lines[end - 1] += CHECK_CLOSED
-    try:
-        source.write_text("".join(lines))
-        admission = cargo(work, env, "unavailable_target_admission_at_sync", "--", "--nocapture")
-        if admission.returncode or "reverse wait saw the unverified edge" not in admission.stdout:
-            raise RuntimeError(f"unexpected admission schedule:\n{admission.stdout[-4000:]}")
-        print("reproduced F4: a concurrent reverse wait saw the offline edge", flush=True)
-        result = cargo(work, env, "remote_completion_")
-        log = result.stdout
-        if (result.returncode != 101 or log.count("unmatched wait after remote completion") != 2
-                or log.count("dropped sender; deadline sweep returned no events") != 2
-                or log.count("left: 1\n right: 0") != 2):
-            raise RuntimeError(f"unexpected return schedules:\n{log[-4000:]}")
-        print("reproduced both F5 schedules: closed receiver and one orphan edge", flush=True)
+        runner(work, env, name)
     finally:
         source.write_text(original)
 
@@ -180,12 +173,16 @@ def main():
         snapshot(work)
         env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"), CARGO_BUILD_JOBS="4",
                    CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_TERM_COLOR="never")
-        run(work, env)
-        check_schedules(work, env)
-        for mutation in MUTANTS:
-            mutate(work, env, *mutation)
-        run(work, env)
-    print(f"caught {len(MUTANTS)}/{len(MUTANTS)} Rust mutations; both controls passed")
+        run_replay(work, env)
+        run_race(work, env)
+        for name, path, edits in REPLAY_MUTANTS:
+            mutate(work, env, run_replay, name, path, edits)
+        for name, path, edits in RACE_MUTANTS:
+            mutate(work, env, run_race, name, path, edits)
+        run_replay(work, env)
+        run_race(work, env)
+    total = len(REPLAY_MUTANTS) + len(RACE_MUTANTS)
+    print(f"caught {total}/{total} Rust mutations ({len(REPLAY_MUTANTS)} replay, {len(RACE_MUTANTS)} race); all controls passed")
 
 
 def interrupted(signum, _frame):
