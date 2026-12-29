@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use postbox_artifacts::bundle::{default_entry, viewer_for, Viewer};
 use serde_json::Value;
 
-use super::source::{check_explicit_path, file_title_for, open_regular_nofollow, stem, FileSet};
+use super::source::{check_explicit_path, check_reference_root, file_title_for, open_regular_nofollow, stem, FileSet};
 use super::PublishKind;
 
 /// A larger document goes up as a file, because the hub keeps a body in its database.
@@ -141,6 +141,11 @@ fn file_draft(path: &Path, kind: Option<PublishKind>) -> Result<Draft, String> {
         .canonicalize()
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     check_explicit_path(path, &real)?;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent_root = folder
+        .canonicalize()
+        .map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
+    check_reference_root(path, folder, &parent_root)?;
     let bytes = regular_size(&real)?;
     if bytes == 0 {
         return Err(format!("{} is empty", path.display()));
@@ -366,7 +371,8 @@ mod tests {
     #[test]
     fn pb_m6_read_text_enforces_size_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let big = dir.path().join("oversize.txt");
+        let root = dir.path().canonicalize().unwrap();
+        let big = root.join("oversize.txt");
         std::fs::write(&big, vec![b'a'; (MAX_STRUCTURED_BYTES as usize) + 1]).unwrap();
         let err = read_text(&big).unwrap_err();
         assert!(
@@ -374,7 +380,7 @@ mod tests {
             "read_text must reject files exceeding MAX_STRUCTURED_BYTES, got: {err}"
         );
 
-        let small = dir.path().join("bounded.txt");
+        let small = root.join("bounded.txt");
         std::fs::write(&small, vec![b'b'; 128]).unwrap();
         assert!(matches!(read_text_bounded(&small, 64), Err(BoundedReadError::TooLarge)));
         assert_eq!(read_text_bounded(&small, 128).ok().as_deref(), Some("b".repeat(128).as_str()));
@@ -395,9 +401,33 @@ mod tests {
 
     #[test]
     fn pb_h4_explicit_file_inside_user_cache_dir_remains_publishable() {
-        let dir = folder(&[(".cache/project/report.md", "# Cached report\nBody")]);
+        let dir = folder(&[
+            (".cache/report.html", "<title>Top Cache</title>"),
+            (".cache/project/report.md", "# Cached report\nBody"),
+        ]);
+        let top = draft(&[dir.path().join(".cache/report.html")], None).unwrap();
+        assert_eq!(top.kind, PublishKind::Html);
+        assert_eq!(top.title, "Top Cache");
+
         let made = draft(&[dir.path().join(".cache/project/report.md")], None).unwrap();
         assert_eq!(made.kind, PublishKind::Markdown);
         assert_eq!(made.title, "Cached report");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_h1_draft_rejects_symlinked_git_reference_root_for_html_and_diff() {
+        let dir = folder(&[
+            ("workspace/.git/config", "[core]\n"),
+            ("workspace/public/page.html", "<title>R</title><img src=\"config\">"),
+            ("workspace/public/item.diff", "--- a\n+++ b\n"),
+        ]);
+        let ws = dir.path().join("workspace");
+        std::os::unix::fs::symlink(ws.join("public/page.html"), ws.join(".git/page.html")).unwrap();
+        std::os::unix::fs::symlink(ws.join("public/item.diff"), ws.join(".git/item.diff")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git"), ws.join("docs")).unwrap();
+
+        assert!(draft(&[ws.join("docs/page.html")], None).is_err());
+        assert!(draft(&[ws.join("docs/item.diff")], None).is_err());
     }
 }

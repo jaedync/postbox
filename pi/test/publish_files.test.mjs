@@ -495,3 +495,113 @@ test("PB-H4: explicit file inside user .cache folder remains publishable while f
   const site = await draftPaths(["site"], { cwd: dir });
   assert.deepEqual([...site.files.keys()], ["index.html"]);
 });
+
+test("R1-H1: addFile and fileDraft reject symlinked excluded reference roots (.git, .env*) while keeping .cache parents publishable", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink test");
+  const dir = folder(t, {
+    "workspace/.git/config": "[core]\n",
+    "workspace/.env.dir/secret.txt": "SECRET=1\n",
+    "workspace/public/page.html": '<title>R</title><img src="config">',
+    "workspace/public/envpage.html": '<title>E</title><img src="secret.txt">',
+    "workspace/public/item.diff": "--- a\n+++ b\n",
+    ".cache/report.html": '<title>Top Cache</title><img src="pic.png">',
+    ".cache/pic.png": "png",
+    ".cache/project/report.html": '<title>Nested Cache</title><img src="pic.png">',
+    ".cache/project/pic.png": "png",
+  });
+  const ws = path.join(dir, "workspace");
+  fs.symlinkSync(path.join(ws, "public/page.html"), path.join(ws, ".git/page.html"));
+  fs.symlinkSync(path.join(ws, "public/item.diff"), path.join(ws, ".git/item.diff"));
+  fs.symlinkSync(path.join(ws, ".git"), path.join(ws, "docs"));
+  fs.symlinkSync(path.join(ws, "public/envpage.html"), path.join(ws, ".env.dir/page.html"));
+  fs.symlinkSync(path.join(ws, ".env.dir"), path.join(ws, "envdocs"));
+
+  await assert.rejects(
+    draftPaths(["workspace/docs/page.html"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+  await assert.rejects(
+    draftPaths(["page.html"], { cwd: path.join(ws, ".git") }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+  await assert.rejects(
+    draftPaths(["workspace/docs/item.diff"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+  await assert.rejects(
+    draftPaths(["workspace/envdocs/page.html"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /secrets/i.test(err.message),
+  );
+
+  const topCache = await draftPaths([".cache/report.html"], { cwd: dir });
+  assert.equal(topCache.kind, "html");
+  assert.equal(topCache.title, "Top Cache");
+  assert.deepEqual([...topCache.files.keys()], ["pic.png"]);
+
+  const nestedCache = await draftPaths([".cache/project/report.html"], { cwd: dir });
+  assert.equal(nestedCache.kind, "html");
+  assert.equal(nestedCache.title, "Nested Cache");
+  assert.deepEqual([...nestedCache.files.keys()], ["pic.png"]);
+});
+
+test("R1-L1: procfs-less Linux fallback executes post-open symlink and inode verification", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux procfs fallback test");
+  const dir = folder(t, {
+    "site/sub/data.txt": "safe-inside-bytes",
+    "outside/placeholder.txt": "x",
+  });
+  const subDir = path.join(dir, "site/sub");
+  const insideFile = path.join(subDir, "data.txt");
+  const outsideDir = path.join(dir, "outside");
+  fs.linkSync(insideFile, path.join(outsideDir, "data.txt"));
+
+  const origOpen = fs.promises.open;
+  const origReadlink = fs.promises.readlink;
+  const origExistsSync = fs.existsSync;
+  let swapped = false;
+
+  fs.existsSync = function wrappedExistsSync(target) {
+    if (String(target) === "/proc/self/fd") return false;
+    return origExistsSync.call(this, target);
+  };
+  fs.promises.readlink = async function wrappedReadlink(target, ...rest) {
+    if (String(target).startsWith("/proc/self/fd/")) {
+      const err = new Error("ENOENT: no procfs");
+      err.code = "ENOENT";
+      throw err;
+    }
+    return origReadlink.call(this, target, ...rest);
+  };
+  fs.promises.open = async function wrappedOpen(target, ...rest) {
+    if (!swapped && path.resolve(String(target)) === insideFile) {
+      swapped = true;
+      fs.rmSync(subDir, { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, subDir);
+    }
+    return origOpen.call(this, target, ...rest);
+  };
+  t.after(() => {
+    fs.promises.open = origOpen;
+    fs.promises.readlink = origReadlink;
+    fs.existsSync = origExistsSync;
+  });
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ missing: [] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  await assert.rejects(
+    publishPaths({
+      paths: ["site"],
+      cwd: dir,
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      headers: {},
+      check: false,
+    }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link|changed/i.test(err.message),
+  );
+  assert.equal(swapped, true);
+});

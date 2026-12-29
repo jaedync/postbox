@@ -2904,6 +2904,17 @@ test("PB-H4 / PB-M1 / PB-M6: MCP publish_files blocks .env/.git symlink & ref by
   await assert.rejects(draftPaths(["site/alias.bin"], { cwd: root }), (err) => err?.name === "PublishError");
   await assert.rejects(draftPaths(["site/.git/config"], { cwd: root }), (err) => err?.name === "PublishError");
 
+  // R1-H1: symlinked reference root pointing into .git must also fail closed.
+  const pubDir = path.join(root, "public");
+  fs.mkdirSync(pubDir, { recursive: true });
+  fs.writeFileSync(path.join(pubDir, "r.html"), '<title>R</title><img src="config">');
+  fs.symlinkSync(path.join(pubDir, "r.html"), path.join(gitDir, "r.html"));
+  fs.symlinkSync(gitDir, path.join(root, "docs"));
+  await assert.rejects(
+    draftPaths(["docs/r.html"], { cwd: root }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+
   // PB-M1: intermediate directory symlink swap between hash and PUT upload fails closed.
   fs.linkSync(path.join(subDir, "data.txt"), path.join(outsideDir, "data.txt"));
   const putBodies = [];

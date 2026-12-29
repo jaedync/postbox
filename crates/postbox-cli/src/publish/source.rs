@@ -56,8 +56,8 @@ fn path_exclusion(rel: &Path) -> Option<ExclusionReason> {
     let mut skipped = false;
     for comp in rel.components() {
         if let std::path::Component::Normal(part) = comp {
-            let Some(name) = part.to_str() else { continue };
-            match segment_exclusion(name) {
+            let name = part.to_string_lossy();
+            match segment_exclusion(&name) {
                 Some(ExclusionReason::SecretEnv) => return Some(ExclusionReason::SecretEnv),
                 Some(ExclusionReason::SkippedEntry) => skipped = true,
                 None => {}
@@ -67,19 +67,12 @@ fn path_exclusion(rel: &Path) -> Option<ExclusionReason> {
     skipped.then_some(ExclusionReason::SkippedEntry)
 }
 
-fn explicit_path_exclusion(path: &Path) -> Option<ExclusionReason> {
+fn ancestor_path_exclusion(path: &Path) -> Option<ExclusionReason> {
     let mut skipped = false;
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        match segment_exclusion(name) {
-            Some(ExclusionReason::SecretEnv) => return Some(ExclusionReason::SecretEnv),
-            Some(ExclusionReason::SkippedEntry) => skipped = true,
-            None => {}
-        }
-    }
     for comp in path.components() {
         if let std::path::Component::Normal(part) = comp {
-            let Some(name) = part.to_str() else { continue };
-            if is_env_name(name) {
+            let name = part.to_string_lossy();
+            if is_env_name(&name) {
                 return Some(ExclusionReason::SecretEnv);
             }
             let lower = name.to_ascii_lowercase();
@@ -91,8 +84,46 @@ fn explicit_path_exclusion(path: &Path) -> Option<ExclusionReason> {
     skipped.then_some(ExclusionReason::SkippedEntry)
 }
 
+fn explicit_path_exclusion(path: &Path) -> Option<ExclusionReason> {
+    let mut skipped = false;
+    if let Some(part) = path.file_name() {
+        let name = part.to_string_lossy();
+        match segment_exclusion(&name) {
+            Some(ExclusionReason::SecretEnv) => return Some(ExclusionReason::SecretEnv),
+            Some(ExclusionReason::SkippedEntry) => skipped = true,
+            None => {}
+        }
+    }
+    match ancestor_path_exclusion(path) {
+        Some(ExclusionReason::SecretEnv) => Some(ExclusionReason::SecretEnv),
+        Some(ExclusionReason::SkippedEntry) => Some(ExclusionReason::SkippedEntry),
+        None => skipped.then_some(ExclusionReason::SkippedEntry),
+    }
+}
+
 pub(super) fn check_explicit_path(given: &Path, real: &Path) -> Result<(), String> {
     let reason = match (explicit_path_exclusion(given), explicit_path_exclusion(real)) {
+        (Some(ExclusionReason::SecretEnv), _) | (_, Some(ExclusionReason::SecretEnv)) => {
+            Some(ExclusionReason::SecretEnv)
+        }
+        (Some(ExclusionReason::SkippedEntry), _) | (_, Some(ExclusionReason::SkippedEntry)) => {
+            Some(ExclusionReason::SkippedEntry)
+        }
+        (None, None) => None,
+    };
+    match reason {
+        Some(ExclusionReason::SecretEnv) => {
+            Err(format!("refusing to publish {}: it can hold secrets", given.display()))
+        }
+        Some(ExclusionReason::SkippedEntry) => {
+            Err(format!("refusing to publish {}: excluded path", given.display()))
+        }
+        None => Ok(()),
+    }
+}
+
+pub(super) fn check_reference_root(given: &Path, folder: &Path, root: &Path) -> Result<(), String> {
+    let reason = match (ancestor_path_exclusion(folder), ancestor_path_exclusion(root)) {
         (Some(ExclusionReason::SecretEnv), _) | (_, Some(ExclusionReason::SecretEnv)) => {
             Some(ExclusionReason::SecretEnv)
         }
@@ -385,6 +416,7 @@ impl FileSet {
         // The links of a document start at the folder that the user named, not at a link target.
         let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let root = folder.canonicalize().map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
+        check_reference_root(file, folder, &root)?;
         self.insert(name.clone(), real)?;
         let mut pending = vec![name.clone()];
         while let Some(document) = pending.pop() {
@@ -714,5 +746,101 @@ mod tests {
 
         let err = read_document(&walked).unwrap_err();
         assert!(err.contains("cannot read"), "expected read_document to reject intermediate symlink swap, got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_h1_add_file_rejects_symlinked_excluded_reference_root_and_allows_cache_parent() {
+        let dir = tree(&[
+            ("workspace/.git/config", "[core]\n\trepositoryformatversion = 0\n"),
+            ("workspace/.env.dir/secret.txt", "SECRET=1\n"),
+            ("workspace/public/page.html", "<title>R</title><img src=\"config\">"),
+            ("workspace/public/envpage.html", "<title>E</title><img src=\"secret.txt\">"),
+            (".cache/report.html", "<title>Top Cache</title><img src=\"pic.png\">"),
+            (".cache/pic.png", "png"),
+            (".cache/project/page.html", "<title>Nested Cache</title><img src=\"pic.png\">"),
+            (".cache/project/pic.png", "png"),
+        ]);
+        let ws = dir.path().join("workspace");
+        std::os::unix::fs::symlink(ws.join("public/page.html"), ws.join(".git/page.html")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git"), ws.join("docs")).unwrap();
+        std::os::unix::fs::symlink(ws.join("public/envpage.html"), ws.join(".env.dir/page.html")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".env.dir"), ws.join("envdocs")).unwrap();
+
+        let mut git_set = FileSet::default();
+        assert!(
+            git_set.add_file(&ws.join("docs/page.html")).is_err(),
+            "docs -> .git reference root must be rejected, got files: {:?}",
+            git_set.files
+        );
+
+        let mut env_set = FileSet::default();
+        let env_err = env_set.add_file(&ws.join("envdocs/page.html")).unwrap_err();
+        assert!(
+            env_err.contains("secrets"),
+            "envdocs -> .env.dir reference root must fail as secrets, got: {env_err}"
+        );
+
+        // Both direct `.cache/report.html` and nested `.cache/project/page.html` must stay publishable.
+        let mut cache_top = FileSet::default();
+        cache_top.add_file(&dir.path().join(".cache/report.html")).unwrap();
+        let top_names: Vec<&str> = cache_top.files.keys().map(String::as_str).collect();
+        assert_eq!(top_names, ["pic.png", "report.html"]);
+
+        let mut cache_nested = FileSet::default();
+        cache_nested.add_file(&dir.path().join(".cache/project/page.html")).unwrap();
+        let nested_names: Vec<&str> = cache_nested.files.keys().map(String::as_str).collect();
+        assert_eq!(nested_names, ["page.html", "pic.png"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r1_m2_non_utf8_env_symlink_targets_are_excluded() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tree(&[
+            ("site/index.html", "<title>Safe</title>"),
+            ("site/ok.txt", "ok"),
+            ("site/page.html", "<a href=\"alias.txt\">a</a>\n<a href=\"apple.txt\">b</a>\n<img src=\"ok.txt\">"),
+        ]);
+        let site = dir.path().join("site");
+        let non_utf8_env = site.join(OsStr::from_bytes(b".env.\xff"));
+        let non_utf8_apple = site.join(OsStr::from_bytes(b"._\xff"));
+        std::fs::write(&non_utf8_env, b"SECRET=nonutf8").unwrap();
+        std::fs::write(&non_utf8_apple, b"resource-fork").unwrap();
+        std::os::unix::fs::symlink(&non_utf8_env, site.join("alias.txt")).unwrap();
+        std::os::unix::fs::symlink(&non_utf8_apple, site.join("apple.txt")).unwrap();
+
+        let mut folder_set = FileSet::default();
+        folder_set.add_folder(&site, "").unwrap();
+        let folder_names: Vec<&str> = folder_set.files.keys().map(String::as_str).collect();
+        assert_eq!(
+            folder_names,
+            ["index.html", "ok.txt", "page.html"],
+            "non-UTF-8 .env/._ symlink targets leaked in folder walk: {:?}",
+            folder_set.files
+        );
+
+        let mut page_set = FileSet::default();
+        page_set.add_file(&site.join("page.html")).unwrap();
+        let page_names: Vec<&str> = page_set.files.keys().map(String::as_str).collect();
+        assert_eq!(
+            page_names,
+            ["ok.txt", "page.html"],
+            "non-UTF-8 .env/._ symlink targets leaked in locate: {:?}",
+            page_set.files
+        );
+
+        let mut explicit_env = FileSet::default();
+        assert!(
+            explicit_env.add_file(&site.join("alias.txt")).is_err(),
+            "explicit add_file on symlink to non-UTF-8 .env.* must fail closed"
+        );
+        let mut explicit_apple = FileSet::default();
+        assert!(
+            explicit_apple.add_file(&site.join("apple.txt")).is_err(),
+            "explicit add_file on symlink to non-UTF-8 ._* must fail closed"
+        );
     }
 }

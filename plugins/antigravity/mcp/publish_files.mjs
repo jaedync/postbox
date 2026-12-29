@@ -64,11 +64,8 @@ function pathExclusion(relPath) {
   return skipped ? "skipped" : null;
 }
 
-function explicitPathExclusion(filePath) {
+function ancestorPathExclusion(filePath) {
   let skipped = false;
-  const baseReason = segmentExclusion(path.basename(filePath));
-  if (baseReason === "env") return "env";
-  if (baseReason === "skipped") skipped = true;
   for (const part of filePath.split(/[\\/]+/)) {
     if (part === "" || part === ".") continue;
     if (isEnvName(part)) return "env";
@@ -79,9 +76,31 @@ function explicitPathExclusion(filePath) {
   return skipped ? "skipped" : null;
 }
 
+function explicitPathExclusion(filePath) {
+  let skipped = false;
+  const baseReason = segmentExclusion(path.basename(filePath));
+  if (baseReason === "env") return "env";
+  if (baseReason === "skipped") skipped = true;
+  const ancReason = ancestorPathExclusion(filePath);
+  if (ancReason === "env") return "env";
+  if (ancReason === "skipped") skipped = true;
+  return skipped ? "skipped" : null;
+}
+
 function assertAllowedExplicitPath(given, real) {
   const a = explicitPathExclusion(given);
   const b = explicitPathExclusion(real);
+  if (a === "env" || b === "env") {
+    throw new PublishError(`refusing to publish ${given}: it can hold secrets`);
+  }
+  if (a === "skipped" || b === "skipped") {
+    throw new PublishError(`refusing to publish ${given}: excluded path`);
+  }
+}
+
+function assertAllowedReferenceRoot(given, folder, root) {
+  const a = ancestorPathExclusion(folder);
+  const b = ancestorPathExclusion(root);
   if (a === "env" || b === "env") {
     throw new PublishError(`refusing to publish ${given}: it can hold secrets`);
   }
@@ -230,27 +249,27 @@ async function openRegularNoFollow(file, { expectedIdentity = null, rootReal = n
     ) {
       throw new PublishError(`${file} changed during the upload; publish again`);
     }
+    let fdPath = null;
     if (process.platform === "linux") {
-      let fdPath = null;
       try {
         fdPath = await fsp.readlink(`/proc/self/fd/${handle.fd}`);
       } catch (err) {
         if (err?.code !== "ENOENT" || fs.existsSync("/proc/self/fd")) throw err;
       }
-      if (fdPath !== null) {
-        if (fdPath !== resolved) {
-          const err = new Error(`refusing to follow symbolic link or moved path ${file}`);
-          err.code = "ELOOP";
-          throw err;
+    }
+    if (fdPath !== null) {
+      if (fdPath !== resolved) {
+        const err = new Error(`refusing to follow symbolic link or moved path ${file}`);
+        err.code = "ELOOP";
+        throw err;
+      }
+      if (rootReal !== null) {
+        if (!inside(rootReal, fdPath)) {
+          throw new PublishError(`${file} ${OUTSIDE}`);
         }
-        if (rootReal !== null) {
-          if (!inside(rootReal, fdPath)) {
-            throw new PublishError(`${file} ${OUTSIDE}`);
-          }
-          const fdExcl = pathExclusion(path.relative(rootReal, fdPath));
-          if (fdExcl === "env") throw new PublishError(`refusing to publish ${file}: it can hold secrets`);
-          if (fdExcl === "skipped") throw new PublishError(`refusing to publish ${file}: excluded path`);
-        }
+        const fdExcl = pathExclusion(path.relative(rootReal, fdPath));
+        if (fdExcl === "env") throw new PublishError(`refusing to publish ${file}: it can hold secrets`);
+        if (fdExcl === "skipped") throw new PublishError(`refusing to publish ${file}: excluded path`);
       }
     } else {
       await assertNoSymlinkSegments(resolved, { checkFinal: true });
@@ -441,7 +460,9 @@ class FileSet {
     const real = await fsp.realpath(file);
     assertAllowedExplicitPath(file, real);
     // The links of a document start at the folder that the caller named, not at a link target.
-    const root = await fsp.realpath(path.dirname(file));
+    const parentDir = path.dirname(file);
+    const root = await fsp.realpath(parentDir);
+    assertAllowedReferenceRoot(file, parentDir, root);
     const st = await fsp.lstat(real);
     if (!st.isFile()) throw new PublishError(`cannot read ${file}: EINVAL`);
     this.insert(name, real, { rootReal: null, expectedIdentity: { dev: st.dev, ino: st.ino } });
@@ -524,6 +545,9 @@ async function fileDraft(file, wantedKind) {
   const name = path.basename(file);
   const real = await fsp.realpath(file);
   assertAllowedExplicitPath(file, real);
+  const parentDir = path.dirname(file);
+  const parentRoot = await fsp.realpath(parentDir);
+  assertAllowedReferenceRoot(file, parentDir, parentRoot);
   const initialStat = await fsp.lstat(real);
   if (!initialStat.isFile()) throw new PublishError(`cannot read ${file}: EINVAL`);
   if (initialStat.size === 0) throw new PublishError(`${file} is empty`);
