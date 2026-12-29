@@ -16,7 +16,7 @@ export const post = (seq, label, thread = topic) => ({
   thread_id: thread, body: label,
 });
 
-// pi/src/client.mjs:1131-1158,1192-1241. The driver supplies matched frames.
+// pi/src/client.mjs:1133-1160,1194-1243. The driver supplies matched frames.
 // A new watcher owns new handles, even when the persisted branch is the same.
 export function transport() {
   const subscriptions = new Map();
@@ -80,7 +80,7 @@ export async function session(register, { store = [], client = transport(), host
     const fault = state.fault;
     state.fault = "None";
     if (fault === "Throw") throw new Error("send refused");
-    if (fault === "Reject") return;
+    if (fault === "Reject") return Promise.reject(new Error("send rejected"));
     const queue = !options.triggerTurn && state.active ? boundary : history;
     queue.push({ role: "custom", ...message });
     if (options.triggerTurn && !state.settling) state.active = true;
