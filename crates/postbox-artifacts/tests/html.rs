@@ -297,6 +297,98 @@ fn pb_aud_02_css_blocks_var_env_and_nested_urls_in_image_functions() {
 }
 
 #[test]
+fn pb_aud_02_r1_h1_blocks_custom_functions_inherit_and_if_in_url_contexts() {
+    // 1. Direct CSS @function returning a remote URL string inside image-set/image/src.
+    for url_fn in ["image-set(--u() 1x)", "-webkit-image-set(--u() 1x)", "image(--u())", "src(--u())"] {
+        let css = format!(
+            r#"@function --u(){{result:"https://example.invalid/leak"}}body{{background-image:{url_fn}}}"#
+        );
+        let html = sanitize_document(&format!("<style>{css}</style><p>ok</p>"));
+        let body_rule = html.split("body{").nth(1).unwrap_or(&html);
+        assert!(
+            !body_rule.to_ascii_lowercase().contains("--u("),
+            "custom function survived in `{url_fn}`: {html}"
+        );
+        assert!(html.contains("<p>ok</p>"), "body lost: {html}");
+    }
+
+    // 2. CSS @function wrapping var(--s) called inside image-set().
+    let wrapped = sanitize_document(
+        r#"<style>:root{--s:"https://example.invalid/leak"}@function --u(){result:var(--s)}body{background-image:image-set(--u() 1x)}</style><p>ok</p>"#,
+    );
+    let wrapped_rule = wrapped.split("body{").nth(1).unwrap_or(&wrapped);
+    assert!(
+        !wrapped_rule.to_ascii_lowercase().contains("--u("),
+        "@function wrapping var() survived: {wrapped}"
+    );
+
+    // 3. CSS Values 5 inherit(--u) inside image-set(), image(), src().
+    for url_fn in [
+        "image-set(inherit(--u) 1x)",
+        "image-set(INHERIT(--u) 1x)",
+        r"image-set(inh\65rit(--u) 1x)",
+        "image(inherit(--u))",
+        "src(inherit(--u))",
+        "image-set((inherit(--u)) 1x)",
+    ] {
+        let css = format!(
+            r#":root{{--u:"https://example.invalid/leak"}}body{{background-image:{url_fn}}}"#
+        );
+        let html = sanitize_document(&format!("<style>{css}</style><p>ok</p>"));
+        let lower = html.to_ascii_lowercase();
+        assert!(
+            !lower.contains("inherit(") && !lower.contains(r"inh\65rit("),
+            "inherit() survived in `{url_fn}`: {html}"
+        );
+    }
+
+    // 4. CSS-escaped dashed custom function (-\2d u(), \2d\2d u()) inside URL-taking functions.
+    for escaped in [
+        r"image-set(-\2d u() 1x)",
+        r"image-set(\2d\2d u() 1x)",
+        r"image(-\2d u())",
+        r"src(-\2d u())",
+        r"im\61ge-set((-\2d u()) 1x)",
+    ] {
+        let css = format!(
+            r#"@function --u(){{result:"https://example.invalid/leak"}}body{{background-image:{escaped}}}"#
+        );
+        let html = sanitize_document(&format!("<style>{css}</style><p>ok</p>"));
+        let body_rule = html.split("body{").nth(1).unwrap_or(&html).to_ascii_lowercase();
+        assert!(
+            !body_rule.contains(r"-\2d") && !body_rule.contains(r"\2d\2d"),
+            "escaped custom function survived in `{escaped}`: {html}"
+        );
+    }
+
+    // 5. CSS Values 5 if(...) inside image-set(), image(), src() (including escaped i\66()).
+    for cond in [
+        r#"image-set(if(style(--x:1): "https://example.invalid/leak") 1x)"#,
+        r#"image-set(IF(style(--x:1): --u()) 1x)"#,
+        r#"image-set(i\66(style(--x:1): inherit(--u)) 1x)"#,
+        r#"image(if(media(width > 0px): "https://example.invalid/leak"))"#,
+        r#"src(if(style(--x:1): "https://example.invalid/leak"))"#,
+    ] {
+        let html = sanitize_document(&format!("<style>body{{background-image:{cond}}}</style><p>ok</p>"));
+        let lower = html.to_ascii_lowercase();
+        assert!(
+            !lower.contains("example.invalid")
+                && !lower.contains("if(")
+                && !lower.contains(r"i\66("),
+            "if() survived in `{cond}`: {html}"
+        );
+    }
+
+    // Non-URL properties keep custom functions, inherit(), and if() intact.
+    let safe = sanitize_document(
+        "<style>@function --accent(){result:#123}p{color:--accent();border-color:inherit(--ink);background-color:if(style(--dark:1): #111; else: #eee)}</style><p>ok</p>",
+    );
+    assert!(safe.contains("color:--accent()"), "safe custom fn dropped: {safe}");
+    assert!(safe.contains("border-color:inherit(--ink)"), "safe inherit() dropped: {safe}");
+    assert!(safe.contains("background-color:if("), "safe if() dropped: {safe}");
+}
+
+#[test]
 fn pb_aud_08_sanitize_document_rejects_svg_and_octet_stream_data_uris() {
     for vector in [
         r#"<img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>">"#,
@@ -378,6 +470,12 @@ fn pb_aud_02_property_fuzz_nested_css_image_set_and_var_combinations() {
         r#"env(--u, "https://example.invalid/p")"#,
         r#"e\6ev(--u)"#,
         r#"attr(data-u)"#,
+        r#"--u()"#,
+        r#"-\2d u()"#,
+        r#"inherit(--u)"#,
+        r#"inh\65rit(--u)"#,
+        r#"if(style(--x:1): "https://example.invalid/p")"#,
+        r#"i\66(style(--x:1): --u())"#,
         r#""https://example.invalid/p""#,
         r#"url("https://example.invalid/p")"#,
         r#"url(var(--u))"#,
@@ -415,6 +513,12 @@ fn pb_aud_02_property_fuzz_nested_css_image_set_and_var_combinations() {
         assert!(!lower.contains("env("), "case {case} leaked env(): {html}");
         assert!(!lower.contains(r"e\6ev("), "case {case} leaked escaped env(): {html}");
         assert!(!lower.contains("attr("), "case {case} leaked attr(): {html}");
+        assert!(!lower.contains("--u("), "case {case} leaked --u(): {html}");
+        assert!(!lower.contains(r"-\2d"), "case {case} leaked escaped --u(): {html}");
+        assert!(!lower.contains("inherit("), "case {case} leaked inherit(): {html}");
+        assert!(!lower.contains(r"inh\65rit("), "case {case} leaked escaped inherit(): {html}");
+        assert!(!lower.contains("if("), "case {case} leaked if(): {html}");
+        assert!(!lower.contains(r"i\66("), "case {case} leaked escaped if(): {html}");
         assert!(html.contains("<p>ok</p>"), "case {case} dropped body: {html}");
     }
 }

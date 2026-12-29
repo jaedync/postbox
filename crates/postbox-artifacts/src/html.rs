@@ -70,9 +70,10 @@ fn is_url_taking_function(name: &str) -> bool {
 }
 
 fn is_css_substitution_function(name: &str) -> bool {
-    ["var", "env", "attr"]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
+    name.starts_with("--")
+        || ["var", "env", "attr", "inherit", "if"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 // CSS escapes, comments, quoted URLs and nested functions need a tokenizer, not a regex.
