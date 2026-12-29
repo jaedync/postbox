@@ -1,0 +1,688 @@
+{
+  "spec": "piWakeLedger.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "2ab352a023b866c835ef0d4e746b76b6ad20d501",
+  "covers": [
+    {
+      "path": "pi/src/index.mjs",
+      "what": "Durable ledger, volatile overlay, turn hooks, pickup RPCs, idle timers and peer recovery."
+    },
+    {
+      "path": "pi/src/forum.mjs",
+      "what": "Pickup validation, effective phases, topic keys and scheduling."
+    },
+    {
+      "path": "pi/src/replay.mjs",
+      "what": "Live frames, overlap, snapshot pages, timeout, reset and close."
+    },
+    {
+      "path": "pi/src/connection.mjs",
+      "what": "Wake filter, cursor updates, dispatch and retry timing."
+    },
+    {
+      "path": "pi/src/client.mjs",
+      "what": "Subscription matching, replay loop, frame delivery and reset boundary."
+    },
+    {
+      "path": "crates/postbox-store/src/notifications.rs",
+      "what": "Pickup transaction, saved results and recovery contract for the hub fixture."
+    },
+    {
+      "path": "crates/postbox-server/src/events.rs",
+      "what": "Replay page limit, cursor, last sequence and has_more contract."
+    }
+  ],
+  "invariants": [
+    "NoLostOrDuplicateDelivery",
+    "EpochArchiveConsistency",
+    "NoRevivedBatch",
+    "ResetIsolation",
+    "CompletionCache",
+    "BusyDeliveryLivenessSafety",
+    "HeldOwnership",
+    "ExactTurn",
+    "BoundaryContinuation",
+    "Interruption",
+    "QueueOnce",
+    "OneContextCopy",
+    "RequestRescue",
+    "FreshTopicProgress",
+    "MatchAdvances",
+    "DeferredStart",
+    "SingleOwnerForumPickup",
+    "ReceiptValidation",
+    "StaleReceipt",
+    "RecoveryAddress",
+    "PickupResult",
+    "ReplaySpillCompleteness",
+    "BufferBound",
+    "ReplayOrder",
+    "SnapshotFence",
+    "RebaseClearsQueue",
+    "ClosedIsFinal",
+    "PeerReplayFailClosed",
+    "VerifiedOnly",
+    "InboxContinuity",
+    "SuppressSelf",
+    "WakeFilter",
+    "ResumeCursor",
+    "RetryDeadline"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Retention skips archived batches.",
+      "expect": {
+        "violates": "EpochArchiveConsistency"
+      }
+    },
+    {
+      "name": "at-sync-reload",
+      "why": "A reload clears volatile retention.",
+      "expect": {
+        "violates": "NoRevivedBatch"
+      }
+    },
+    {
+      "name": "at-sync-send",
+      "why": "A failed send loses its held slot.",
+      "expect": {
+        "violates": "BusyDeliveryLivenessSafety"
+      }
+    },
+    {
+      "name": "at-sync-spill",
+      "why": "Overlap ends a spill with another page available.",
+      "expect": {
+        "violates": "ReplaySpillCompleteness"
+      }
+    },
+    {
+      "name": "at-sync-buffer",
+      "why": "The Live state drops the spill boundary.",
+      "expect": {
+        "violates": "BufferBound"
+      }
+    },
+    {
+      "name": "at-sync-esc",
+      "why": "A new post between abort and settlement can stay hidden.",
+      "expect": {
+        "violates": "FreshTopicProgress"
+      }
+    },
+    {
+      "name": "at-sync-boundary",
+      "why": "Pi rejects a continuation without a successful append.",
+      "expect": {
+        "violates": "BoundaryContinuation"
+      }
+    },
+    {
+      "name": "at-sync-rest",
+      "invariants": [
+        "NoLostOrDuplicateDelivery",
+        "ResetIsolation",
+        "CompletionCache",
+        "HeldOwnership",
+        "ExactTurn",
+        "Interruption",
+        "QueueOnce",
+        "OneContextCopy",
+        "RequestRescue",
+        "MatchAdvances",
+        "DeferredStart",
+        "SingleOwnerForumPickup",
+        "ReceiptValidation",
+        "StaleReceipt",
+        "RecoveryAddress",
+        "PickupResult",
+        "ReplayOrder",
+        "SnapshotFence",
+        "RebaseClearsQueue",
+        "ClosedIsFinal",
+        "PeerReplayFailClosed",
+        "VerifiedOnly",
+        "InboxContinuity",
+        "SuppressSelf",
+        "WakeFilter",
+        "ResumeCursor",
+        "RetryDeadline"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fixed",
+      "why": "Persist supersession, retry refused or rejected sends, and finish the spill snapshot.",
+      "replace": [
+        {
+          "from": "pure val FIXED = false",
+          "to": "pure val FIXED = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-discard-archive",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:384 drops the evacuation write.",
+      "replace": [
+        {
+          "from": "archive: w.pending",
+          "to": "archive: Set()"
+        }
+      ],
+      "expect": {
+        "violates": "NoLostOrDuplicateDelivery"
+      }
+    },
+    {
+      "name": "mutant-omit-retain",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:475 omits the retention transition.",
+      "replace": [
+        {
+          "from": "val retain = same and interrupted",
+          "to": "val retain = false and interrupted"
+        }
+      ],
+      "expect": {
+        "violates": "EpochArchiveConsistency"
+      }
+    },
+    {
+      "name": "mutant-skip-archive",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1106 skips every archived recovery.",
+      "replace": [
+        {
+          "from": "if (keep) x else enqueue",
+          "to": "if (keep or w.epoch == 1) x else enqueue"
+        }
+      ],
+      "expect": {
+        "violates": "NoRevivedBatch"
+      }
+    },
+    {
+      "name": "mutant-reuse-epoch",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:375 reuses the old epoch.",
+      "replace": [
+        {
+          "from": "epoch: w.epoch + 1",
+          "to": "epoch: w.epoch"
+        }
+      ],
+      "expect": {
+        "violates": "ResetIsolation"
+      }
+    },
+    {
+      "name": "mutant-forget-delivered",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:323 forgets the delivered sequence.",
+      "replace": [
+        {
+          "from": "marked: w.marked.union(seqs)",
+          "to": "marked: w.marked"
+        }
+      ],
+      "expect": {
+        "violates": "CompletionCache"
+      }
+    },
+    {
+      "name": "mutant-drop-queued",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1090 marks the batch without scheduling it.",
+      "replace": [
+        {
+          "from": "enqueue({ ...w, ready: true, overlay: Queued }, 1, refuse)",
+          "to": "{ ...w, ready: true, overlay: Queued }"
+        }
+      ],
+      "expect": {
+        "violates": "BusyDeliveryLivenessSafety"
+      }
+    },
+    {
+      "name": "mutant-no-idle-watch",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1028 skips the idle watch during compaction.",
+      "replace": [
+        {
+          "from": "timer: x.runState == Idle or x.runState == Starting",
+          "to": "timer: x.runState == Starting"
+        }
+      ],
+      "expect": {
+        "violates": "HeldOwnership"
+      }
+    },
+    {
+      "name": "mutant-current-only",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1205 rejects archived context matches.",
+      "replace": [
+        {
+          "from": "turn: members(w.history).intersect(w.pending.union(w.archive))",
+          "to": "turn: members(w.history).intersect(w.pending)"
+        }
+      ],
+      "expect": {
+        "violates": "ExactTurn"
+      }
+    },
+    {
+      "name": "mutant-no-continuation",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1249 omits the continuation request.",
+      "replace": [
+        {
+          "from": "turn: Set(), more: if (FIXED) runnable else deliver",
+          "to": "turn: Set(), more: false"
+        }
+      ],
+      "expect": {
+        "violates": "BoundaryContinuation"
+      }
+    },
+    {
+      "name": "mutant-ignore-abort",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:493 keeps a stopped request queued.",
+      "replace": [
+        {
+          "from": "and w.overlay == Queued) Interrupted",
+          "to": "and w.overlay == Queued) Queued"
+        }
+      ],
+      "expect": {
+        "violates": "Interruption"
+      }
+    },
+    {
+      "name": "mutant-double-send",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:988 submits the same message twice.",
+      "replace": [
+        {
+          "from": "history: x.history.concat(sent)",
+          "to": "history: x.history.concat(sent).concat(sent)"
+        }
+      ],
+      "expect": {
+        "violates": "QueueOnce"
+      }
+    },
+    {
+      "name": "mutant-no-start-watch",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:993 forgets the deferred start watchdog.",
+      "replace": [
+        {
+          "from": "timer: defer or (retry.length()",
+          "to": "timer: (retry.length()"
+        }
+      ],
+      "expect": {
+        "violates": "DeferredStart"
+      }
+    },
+    {
+      "name": "mutant-ignore-owner",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:362 also dispatches rejected notifications.",
+      "replace": [
+        {
+          "from": "val won = c.owner == A",
+          "to": "val won = true"
+        }
+      ],
+      "expect": {
+        "violates": "SingleOwnerForumPickup"
+      }
+    },
+    {
+      "name": "mutant-foreign-id",
+      "base": "fixed",
+      "mirrors": "pi/src/forum.mjs:20 allows an ID outside the request.",
+      "replace": [
+        {
+          "from": "val acceptsForeign = false",
+          "to": "val acceptsForeign = true"
+        }
+      ],
+      "expect": {
+        "violates": "ReceiptValidation"
+      }
+    },
+    {
+      "name": "mutant-late-receipt",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1043 ignores the epoch after the pickup await.",
+      "replace": [
+        {
+          "from": "a: Retired, recorded: c.recorded",
+          "to": "a: Retired, recorded: c.recorded + 1"
+        }
+      ],
+      "expect": {
+        "violates": "StaleReceipt"
+      }
+    },
+    {
+      "name": "mutant-old-address",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1041 omits the previous peer address.",
+      "replace": [
+        {
+          "from": "renamed: true, recover: true",
+          "to": "renamed: true, recover: false"
+        }
+      ],
+      "expect": {
+        "violates": "RecoveryAddress"
+      }
+    },
+    {
+      "name": "mutant-omit-pickup",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1045 skips the pickup entry.",
+      "replace": [
+        {
+          "from": "accepted: won, recorded: c.recorded + 1",
+          "to": "accepted: won, recorded: c.recorded"
+        }
+      ],
+      "expect": {
+        "violates": "PickupResult"
+      }
+    },
+    {
+      "name": "mutant-no-spill-flag",
+      "base": "fixed",
+      "mirrors": "pi/src/replay.mjs:54 drops the spill flag on overflow.",
+      "replace": [
+        {
+          "from": "spilled: spill or r.spilled",
+          "to": "spilled: r.spilled"
+        }
+      ],
+      "expect": {
+        "violates": "ReplaySpillCompleteness"
+      }
+    },
+    {
+      "name": "mutant-over-cap",
+      "base": "fixed",
+      "mirrors": "pi/src/replay.mjs:52 allows one extra pending frame.",
+      "replace": [
+        {
+          "from": "val spill = r.count == MAX_PENDING",
+          "to": "val spill = r.count > MAX_PENDING"
+        }
+      ],
+      "expect": {
+        "violates": "BufferBound"
+      }
+    },
+    {
+      "name": "mutant-old-after",
+      "base": "fixed",
+      "mirrors": "pi/src/replay.mjs:86 leaves the cursor before the page.",
+      "replace": [
+        {
+          "from": "...r, after: last, lo:",
+          "to": "...r, after: r.after, lo:"
+        }
+      ],
+      "expect": {
+        "violates": "ReplayOrder"
+      }
+    },
+    {
+      "name": "mutant-early-drain",
+      "base": "fixed",
+      "mirrors": "pi/src/replay.mjs:61 treats an old timeout as current.",
+      "replace": [
+        {
+          "from": "val behind = r.spilled and 0 < r.through",
+          "to": "val behind = not(timeout) and r.spilled and 0 < r.through"
+        }
+      ],
+      "expect": {
+        "violates": "SnapshotFence"
+      }
+    },
+    {
+      "name": "mutant-ignore-rebase",
+      "base": "fixed",
+      "mirrors": "pi/src/replay.mjs:35 ignores the reset boundary.",
+      "replace": [
+        {
+          "from": "...initialReplay(false), rebased: true",
+          "to": "...r, rebased: true"
+        }
+      ],
+      "expect": {
+        "violates": "RebaseClearsQueue"
+      }
+    },
+    {
+      "name": "mutant-live-close",
+      "base": "fixed",
+      "mirrors": "pi/src/replay.mjs:33 switches to live on cancellation.",
+      "replace": [
+        {
+          "from": "debt: 0 }, Closed, 0, 0",
+          "to": "debt: 0 }, Live, 0, 0"
+        }
+      ],
+      "expect": {
+        "violates": "ClosedIsFinal"
+      }
+    },
+    {
+      "name": "mutant-hub-slack",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:580 gives hub timestamps local slack.",
+      "replace": [
+        {
+          "from": "if (example == Local) SLACK else 0",
+          "to": "if (example == Local) SLACK else SLACK"
+        }
+      ],
+      "expect": {
+        "violates": "PeerReplayFailClosed"
+      }
+    },
+    {
+      "name": "mutant-wrong-peer",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:626 accepts a mismatched identity.",
+      "replace": [
+        {
+          "from": "val accept = not(wrong)",
+          "to": "val accept = true"
+        }
+      ],
+      "expect": {
+        "violates": "VerifiedOnly"
+      }
+    },
+    {
+      "name": "mutant-skip-rewind",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:916 resumes at the latest message instead of registration.",
+      "replace": [
+        {
+          "from": "rewind: if (accept) p.since",
+          "to": "rewind: if (accept) p.seen"
+        }
+      ],
+      "expect": {
+        "violates": "InboxContinuity"
+      }
+    },
+    {
+      "name": "mutant-self-wake",
+      "base": "fixed",
+      "mirrors": "pi/src/connection.mjs:93 ignores the canonical actor.",
+      "replace": [
+        {
+          "from": "if (e == Self) Suppress",
+          "to": "if (e == Self) Deliver"
+        }
+      ],
+      "expect": {
+        "violates": "SuppressSelf"
+      }
+    },
+    {
+      "name": "mutant-allow-digest",
+      "base": "fixed",
+      "mirrors": "pi/src/connection.mjs:104 accepts digest traffic.",
+      "replace": [
+        {
+          "from": "if (e == Match) Deliver",
+          "to": "if (e == Match or e == Digest) Deliver"
+        }
+      ],
+      "expect": {
+        "violates": "WakeFilter"
+      }
+    },
+    {
+      "name": "mutant-stale-cursor",
+      "base": "fixed",
+      "mirrors": "pi/src/connection.mjs:202 keeps the previous cursor.",
+      "replace": [
+        {
+          "from": "cursor: k.cursor + 1",
+          "to": "cursor: k.cursor"
+        }
+      ],
+      "expect": {
+        "violates": "ResumeCursor"
+      }
+    },
+    {
+      "name": "mutant-early-retry",
+      "base": "fixed",
+      "mirrors": "pi/src/connection.mjs:246 opens the transport before the deadline.",
+      "replace": [
+        {
+          "from": "link(if (early) { ...k",
+          "to": "link(if (false) { ...k"
+        }
+      ],
+      "expect": {
+        "violates": "RetryDeadline"
+      }
+    },
+    {
+      "name": "mutant-duplicate-context",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1193 keeps multiple copies in the request.",
+      "replace": [
+        {
+          "from": "visible: members(w.history).size()",
+          "to": "visible: w.history.length()"
+        }
+      ],
+      "expect": {
+        "violates": "OneContextCopy"
+      }
+    },
+    {
+      "name": "mutant-omit-rescue",
+      "base": "fixed",
+      "mirrors": "pi/src/index.mjs:1125 omits the last continuation for unread text.",
+      "replace": [
+        {
+          "from": "rescued: w.unread",
+          "to": "rescued: false"
+        }
+      ],
+      "expect": {
+        "violates": "RequestRescue"
+      }
+    },
+    {
+      "name": "mutant-block-retained",
+      "base": "fixed",
+      "mirrors": "pi/src/forum.mjs:60 blocks new windows with retained batches.",
+      "replace": [
+        {
+          "from": "visible: retained, early:",
+          "to": "visible: false, early:"
+        }
+      ],
+      "expect": {
+        "violates": "FreshTopicProgress"
+      }
+    },
+    {
+      "name": "mutant-drop-matches",
+      "base": "fixed",
+      "mirrors": "pi/src/client.mjs:870 drops all matched events.",
+      "replace": [
+        {
+          "from": "val forward = x.hi > r.delivered",
+          "to": "val forward = false"
+        }
+      ],
+      "expect": {
+        "violates": "MatchAdvances"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 260,
+    "steps": 22,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessStall",
+      "witnessControl",
+      "witnessRescue",
+      "witnessDedup",
+      "witnessArchive",
+      "witnessRetain",
+      "witnessOther",
+      "witnessThrow",
+      "witnessReject",
+      "witnessBoundary",
+      "witnessBusy",
+      "witnessCollision",
+      "witnessArchiveRead",
+      "witnessCompaction",
+      "witnessSettle",
+      "witnessEsc",
+      "witnessRepeat",
+      "witnessOwnerA",
+      "witnessOwnerB",
+      "witnessRecover",
+      "witnessRename",
+      "witnessOld",
+      "witnessWinner",
+      "witnessReceipt",
+      "witnessRetry",
+      "witnessLate",
+      "witnessSpill",
+      "witnessStaleSpill",
+      "witnessShort",
+      "witnessTimeout",
+      "witnessTail",
+      "witnessReset",
+      "witnessPage",
+      "witnessClose",
+      "witnessWrong",
+      "witnessIdentity",
+      "witnessRetryTime"
+    ]
+  }
+}
