@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "f3550dddd858a5dec1ed9c4b375d67382b406598",
+  "syncCommit": "c3a440ca218d4b13c71541f04d62e236a0eddff3",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -65,7 +65,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:808-1072)"
+      "what": "post_answers human gate (:810-1074)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
